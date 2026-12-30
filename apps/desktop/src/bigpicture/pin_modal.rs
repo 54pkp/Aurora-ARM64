@@ -4524,9 +4524,65 @@ mod tests {
         assert!(native_pin_layout(Rect::ZERO, 1.5, PinInputMode::Numeric).is_none());
     }
 
+    // A focused PIN cell is not just a white rectangle: the vector View
+    // badge and other controller glyphs also use HIGH_EMPHASIS == FOCUS_BG.
+    // paint_pin_cell paints the inside GREYNEUTRAL_8 outline at exactly the
+    // same rectangle, corner geometry, clip and transform as its focus fill.
+    // Pick the actual uniquely outlined key independently of its label clip
+    // so a wrong label, clipping or hit geometry still fails the tests below.
+    fn painted_pin_focus_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
+        use super::super::steam_skin::SpPalette;
+
+        let mut focused = shapes.iter().filter_map(|filled| {
+            let egui::Shape::Rect(fill) = &filled.shape else { return None; };
+            if fill.fill != SpPalette::FOCUS_BG { return None; }
+            let outlined = shapes.iter().any(|painted| {
+                let egui::Shape::Rect(outline) = &painted.shape else { return false; };
+                outline.rect == fill.rect
+                    && outline.corner_radius == fill.corner_radius
+                    && outline.stroke.color == SpPalette::GREYNEUTRAL_8
+                    && outline.stroke.width > 0.0
+                    && outline.stroke_kind == StrokeKind::Inside
+                    && painted.clip_rect == filled.clip_rect
+                    && painted.transform_after_tessellation == filled.transform_after_tessellation
+            });
+            outlined.then_some(fill.rect)
+        });
+        let rect = focused.next().expect("a focused PIN cell with its actual outline was painted");
+        assert!(focused.next().is_none(), "more than one outlined PIN focus cell was painted");
+        rect
+    }
+
+    #[test]
+    fn m22u_pin_focus_fixture_rejects_earlier_white_glyph_fill() {
+        use super::super::steam_skin::SpPalette;
+        use egui::epaint::ClippedShape;
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(320., 240.));
+        let glyph = Rect::from_min_size(pos2(18., 32.), vec2(28., 20.));
+        let key = Rect::from_min_size(pos2(105., 116.), vec2(92., 48.));
+        let shapes = [
+            // Same colors and outlines as the View badge and paint_pin_cell.
+            ClippedShape::new(viewport, egui::Shape::rect_filled(
+                glyph, CornerRadius::same(10), SpPalette::HIGH_EMPHASIS)),
+            ClippedShape::new(viewport, egui::Shape::rect_stroke(
+                glyph, CornerRadius::same(10), Stroke::new(1., SpPalette::FOCUS_INK), StrokeKind::Middle)),
+            // An unrelated matching-color line under a different clip cannot certify the badge.
+            ClippedShape::new(glyph, egui::Shape::rect_stroke(
+                glyph, CornerRadius::same(10), Stroke::new(1., SpPalette::GREYNEUTRAL_8), StrokeKind::Inside)),
+            ClippedShape::new(viewport, egui::Shape::rect_filled(
+                key, CornerRadius::same(2), SpPalette::FOCUS_BG)),
+            ClippedShape::new(viewport, egui::Shape::rect_stroke(
+                key, CornerRadius::same(2), Stroke::new(1., SpPalette::GREYNEUTRAL_8), StrokeKind::Inside)),
+        ];
+        assert_eq!(shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG => Some(r.rect),
+            _ => None,
+        }), Some(glyph), "the original first-white selector must actually be ambiguous");
+        assert_eq!(painted_pin_focus_rect(&shapes), key);
+    }
+
     #[test]
     fn w52_pin_large_type_dock_and_drift_use_the_painted_pad_target() {
-        use super::super::steam_skin::SpPalette;
         use super::super::steam_ui::{modals::{draw_pin_modal_in, PinHostEntrance, PinModalViewSpec}, settings_paint};
 
         let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
@@ -4543,7 +4599,7 @@ mod tests {
             assert!(pad.push_digit(0, &ctrl, 10)); // one synthetic token enables Backspace; never submit
             let paint = |focus, docked: bool, events| {
                 let mut response = None;
-                let out = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(full), focused: true, events, ..Default::default()
                 }, |ui| {
                     if docked { super::super::osk::reserve_keyboard_rect(ui.ctx(), dock); }
@@ -4557,11 +4613,12 @@ mod tests {
                     response = Some((body, draw_pin_modal_in(ui, full, body, 1.5, true, &spec,
                         PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 })));
                 });
+                // This offline fixture intentionally discards texture deltas.
+                // Clear before assertions so an actual assertion failure remains
+                // the first failure rather than aborting in the delta destructor.
+                out.textures_delta.clear();
                 let (body, (events, ready)) = response.unwrap();
-                let selected = out.shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG => Some(r.rect),
-                    _ => None,
-                }).expect("selected keypad action was painted");
+                let selected = painted_pin_focus_rect(&out.shapes);
                 let mut size = 0.0;
                 for &cell in KeypadCell::GRID.iter().flatten() {
                     let label = match cell {
@@ -4651,7 +4708,6 @@ mod tests {
 
     #[test]
     fn w52_pin_painted_keyboard_moves_keypad_and_footer_not_the_veil() {
-        use super::super::steam_skin::SpPalette;
         use super::super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal_in};
 
         let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
@@ -4667,7 +4723,7 @@ mod tests {
                     };
                     let mut stable = None;
                     for frame in 0..4 {
-                        let mut ready = false;
+                        let mut outcome = None;
                         let mut body = Rect::ZERO;
                         let mut footer = Rect::ZERO;
                         let shake = if frame >= 2 { Some(0.04) } else { None };
@@ -4684,13 +4740,13 @@ mod tests {
                             super::super::osk::reserve_keyboard_rect(ui.ctx(), keyboard);
                             let cover = ui.max_rect().intersect(ctx.content_rect()).intersect(ui.clip_rect());
                             (body, footer) = pin_host_layout(cover, scale, super::super::osk::painted_keyboard_rect(&ctx));
-                            let (events, reviewed) = draw_pin_modal_in(ui, cover, body, scale, true, &spec,
+                            outcome = Some(draw_pin_modal_in(ui, cover, body, scale, true, &spec,
                                 PinHostEntrance { opened_frame: 0, active: true, allow_motion: false,
-                                    feedback_scroll: if frame >= 2 { 20.0 } else { 0.0 } });
-                            assert_eq!(events, Default::default());
-                            ready = reviewed;
+                                    feedback_scroll: if frame >= 2 { 20.0 } else { 0.0 } }));
                         });
                         out.textures_delta.clear();
+                        let (events, ready) = outcome.expect("painted PIN frame");
+                        assert_eq!(events, Default::default());
                         let (clear, back) = pin_footer_targets(footer, scale).unwrap();
                         for rect in [body, clear, back] {
                             assert!(full.contains_rect(rect) && !keyboard.intersect(rect).is_positive());
@@ -4698,10 +4754,7 @@ mod tests {
                         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                             if r.rect == full && r.fill == Color32::from_black_alpha(217))));
                         if !ready { continue; }
-                        let confirm = out.shapes.iter().find_map(|s| match &s.shape {
-                            egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG => Some(r.rect),
-                            _ => None,
-                        }).expect("focused action was painted");
+                        let confirm = painted_pin_focus_rect(&out.shapes);
                         let label_clip = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
                             egui::Shape::Text(t) if t.galley.job.text == label => Some(s.clip_rect),
                             _ => None,

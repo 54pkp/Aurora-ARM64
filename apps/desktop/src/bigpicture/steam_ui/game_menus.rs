@@ -7246,6 +7246,17 @@ fn paint_general_cloud_switch(
     scope: Option<Id>,
 ) -> bool {
     let enabled = general_cloud_switch_ready(ui, id, rect, clip, scope);
+    // A still-eligible switch may reflow or scroll out of the viewport while
+    // its exact-geometry activation lease is being renewed. Keep its logical
+    // row in controller traversal so Down cannot skip to Launch Options.
+    // This registration has no pointer response and must not consume an
+    // activation as a write; a genuinely locked switch has no row at all.
+    if !enabled && scope.is_some() && ui.is_enabled() && ui.is_visible()
+        && rect.is_finite() && rect.is_positive()
+    {
+        if focus.current == Some(id) { focus.take_press(); }
+        let _ = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+    }
     match layout {
         GeneralCloudSwitchLayout::Compact => {
             if enabled { general_fold::toggle(ui, focus, id, rect, clip, label, on, s) }
@@ -13449,7 +13460,6 @@ mod tests {
                 ui::install_fonts(&ctx);
                 paint::set_reduced_motion_ctx(&ctx, true);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
-                let drawer = Rect::from_min_max(screen.min, screen.max - vec2(0.0, 42.0 * frame));
                 let mut bp = BigPicture::default();
                 bp.settings.set_accessibility_for_test(AccessibilityConfig::default());
                 let mut model = sample_game_gear_model(false, true);
@@ -13463,10 +13473,23 @@ mod tests {
                     let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
                     let mut manage_hit = None;
+                    let mut painted = None;
                     let mut out = ctx.run_ui(raw, |ui| {
-                        let s = launcher_detail_panel_scale(drawer, frame, ppp, true, mode);
+                        // The shell derives its drawer from the actual ROOT Ui
+                        // after egui has applied DPI/point rounding, not from
+                        // the pre-frame requested screen rectangle.
+                        let viewport = ui.max_rect();
+                        let actual_ppp = ui.ctx().pixels_per_point();
+                        assert!((actual_ppp - ppp).abs() < 0.001);
+                        assert!((viewport.width() * actual_ppp - 1920.0).abs() <= 1.0
+                            && (viewport.height() * actual_ppp - 1080.0).abs() <= 1.0,
+                            "unexpected physical ROOT {viewport:?} at {actual_ppp}");
+                        let drawer = Rect::from_min_max(viewport.min,
+                            viewport.max - vec2(0.0, 42.0 * frame));
+                        painted = Some((viewport, drawer));
+                        let s = launcher_detail_panel_scale(drawer, frame, actual_ppp, true, mode);
                         // A mixed/stale Auto stamp cannot reinterpret a committed Manual frame.
-                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen,
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), viewport,
                             Some(ViewScalePreference::Auto { restore: 1.3 }), frame);
                         paint_launcher_detail_gear_header_if_eligible(&mut bp, ui, drawer, s, now, state, true, mode);
                         assert_eq!(draw_gear_menu(state, ui, drawer, s, now, 0.0, &model), (None, false));
@@ -13474,12 +13497,15 @@ mod tests {
                         assert!(take_qa84_detail_gear_backdrop_scoped(ui, drawer, model.app_id).is_none());
                     });
                     out.textures_delta.clear();
+                    let (viewport, drawer) = painted.expect("actual ROOT and drawer");
                     assert_eq!(out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
-                        if r.rect == screen && r.fill == Color32::from_black_alpha(217))).count(), 1);
-                    manage_hit
+                        if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count(), 1,
+                        "exactly one full ROOT D01 veil at DPR {ppp} Manual {factor}: {viewport:?}");
+                    (manage_hit, drawer)
                 };
                 let _ = render(&mut state, vec![]);
-                let row = render(&mut state, vec![]).expect("visible Manage hit target");
+                let (row, drawer) = render(&mut state, vec![]);
+                let row = row.expect("visible Manage hit target");
                 assert_eq!(state.input_guard.observed.iter().find(|w| w.id == manage).map(|w| w.rect), Some(row));
                 assert!((row.width() - 280.0 * frame).abs() < 0.5);
                 assert!((row.height() - (48.0 * frame).max(paint::MIN_HIT_TARGET_PX)).abs() < 0.5);
@@ -17684,6 +17710,53 @@ mod tests {
                 out.textures_delta.clear();
             }
             assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
+    fn w52_cloud_reflow_keeps_navigation_without_arming_old_confirm() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let first = Id::unique("w52-cloud-reflow-first");
+        let row = Id::unique("w52-cloud-reflow-switch");
+        let tail = Id::unique("w52-cloud-reflow-tail");
+        let scope = Some(row.with("same-copy"));
+        for layout in [GeneralCloudSwitchLayout::Compact, GeneralCloudSwitchLayout::Odin,
+            GeneralCloudSwitchLayout::Classic]
+        {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut focus = Focus::default();
+            focus.current = Some(first);
+            let mut time = 0.0;
+            let upper = Rect::from_min_size(pos2(90.0, 90.0), vec2(680.0, 62.0));
+            let offscreen = Rect::from_min_size(pos2(90.0, 650.0), upper.size());
+            let visible = Rect::from_min_size(pos2(90.0, 220.0), upper.size());
+            let shifted = visible.translate(vec2(0.0, 12.0));
+            let mut render = |rect: Rect, direction, confirm, lease, expected, registered| {
+                time += 0.1;
+                let mut wrote = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), time: Some(time), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, direction, confirm);
+                    let _ = focus.item(ui, first, upper, clip, Place::Page);
+                    wrote = paint_general_cloud_switch(ui, &mut focus, row, rect, clip,
+                        "Fixture Cloud", None, true, layout, 1.0, lease);
+                    let _ = focus.item(ui, tail, rect.translate(vec2(0.0, 90.0)), clip, Place::Page);
+                    focus.end(&[first], first);
+                    assert_eq!(focus.current, Some(expected));
+                    assert_eq!(focus.exists(row), registered);
+                });
+                out.textures_delta.clear();
+                wrote
+            };
+            // The offscreen logical row is reachable, even before any write
+            // lease exists. Reflow/scroll then retains its exact navigation ID.
+            assert!(!render(offscreen, None, false, scope, first, true));
+            assert!(!render(visible, Some(Dir::Down), false, scope, row, true));
+            assert!(!render(shifted, None, true, scope, row, true));
+            assert!(!render(shifted, None, false, scope, row, true));
+            assert!(render(shifted, None, true, scope, row, true));
         }
     }
 

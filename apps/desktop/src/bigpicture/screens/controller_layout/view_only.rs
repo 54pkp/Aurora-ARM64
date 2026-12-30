@@ -2544,6 +2544,20 @@ mod tests {
         wrapped.textures_delta.clear();
     }
 
+    // These headless browse tests inspect paint shapes, not GPU textures. Retire the
+    // delta before returning, so skipping a follow-up frame or failing a paint/input
+    // assertion cannot drop a live delta and hide the original test failure.
+    fn browse_test_frame<T>(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        mut draw: impl FnMut(&mut egui::Ui) -> T,
+    ) -> (T, Vec<egui::epaint::ClippedShape>) {
+        let mut observed = None;
+        let mut output = ctx.run_ui(input, |ui| observed = Some(draw(ui)));
+        output.textures_delta.clear();
+        (observed.expect("browse test painted a frame"), output.shapes)
+    }
+
     #[test]
     fn w52_view_empty_browse_is_current_visible_and_source_scoped() {
         let scope=visit();
@@ -2562,34 +2576,38 @@ mod tests {
             let mut focus=Focus::default();
             focus.current=Some(scope.browse_id());
             let input=||egui::RawInput{screen_rect:Some(screen),..Default::default()};
-            let mut neutral=ctx.run_ui(input(),|ui|{
+            let ((intent, has_browse, visible_focus), neutral) = browse_test_frame(&ctx, input(), |ui| {
                 focus.begin(ui,None,false);
-                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
-                    &snapshot,&choice,selection,false,true).1,None);
-                assert!(focus.exists(scope.browse_id()));
-                assert!(focus.focused().is_some_and(|(rect,_)|ui.clip_rect().contains_rect(rect)));
+                let (_, intent) = draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                    &snapshot,&choice,selection,false,true);
+                (intent, focus.exists(scope.browse_id()),
+                    focus.focused().is_some_and(|(rect,_)|ui.clip_rect().contains_rect(rect)))
             });
-            assert!(neutral.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(i18n::t!("No source layout")))));
-            assert!(!neutral.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==i18n::t!("Unknown"))));
-            neutral.textures_delta.clear();
+            assert_eq!(intent, None);
+            assert!(has_browse);
+            assert!(visible_focus);
+            assert!(neutral.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(i18n::t!("No source layout")))));
+            assert!(!neutral.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==i18n::t!("Unknown"))));
             for (armed,expected) in [(false,None),(true,Some(ViewLayoutIntent::Browse))] {
-                let mut out=ctx.run_ui(input(),|ui|{
+                let (intent, _) = browse_test_frame(&ctx, input(), |ui| {
                     focus.begin(ui,None,true);
-                    assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
-                        &snapshot,&choice,selection,false,armed).1,expected);
+                    draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                        &snapshot,&choice,selection,false,armed).1
                 });
-                out.textures_delta.clear();
+                assert_eq!(intent, expected);
             }
-            let mut clipped=ctx.run_ui(input(),|ui|{
+            let ((clipped, stale), _) = browse_test_frame(&ctx, input(), |ui| {
                 ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),50.0)));
                 focus.begin(ui,None,true);
-                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
-                    &snapshot,&choice,selection,false,true).1,None);
+                let (_, clipped) = draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                    &snapshot,&choice,selection,false,true);
                 let old=ReadOnlyVisit{generation:scope.generation+1,..scope};
-                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,old,
-                    &snapshot,&choice,selection,false,true).1,None);
+                let (_, stale) = draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,old,
+                    &snapshot,&choice,selection,false,true);
+                (clipped, stale)
             });
-            clipped.textures_delta.clear();
+            assert_eq!(clipped, None);
+            assert_eq!(stale, None);
         }
         snapshot.set_browse_available(false);
         assert!(!snapshot.can_browse(selection));
@@ -2622,38 +2640,36 @@ mod tests {
                 snapshot.set_source_read(Some(state));
                 let mut focus=Focus::default();
                 focus.current=Some(scope.browse_id());
-                let mut hit=None;
                 let input=||egui::RawInput{screen_rect:Some(screen),..Default::default()};
-                let neutral=ctx.run_ui(input(),|ui|{
-                    focus.begin(ui,None,false);
-                    assert_eq!(draw_selected(ui,&mut focus,10.0,70.0,480.0,scale,scope,
-                        &snapshot,&choice,selection,false,true).1,None);
-                    let [status,back,browse]=crate::shell::painted_controller_view_empty(ui.ctx());
-                    assert!(status.is_some()&&back.is_some());
-                    assert_eq!(browse.is_some(),show_browse);
-                    hit=browse;
-                    assert_eq!(focus.exists(scope.browse_id()),show_browse);
-                    if let Some(browse)=browse {
-                        assert_eq!(focus.focused().map(|(r,_)|r),Some(browse));
-                        assert!(ui.clip_rect().contains_rect(browse));
-                    }
-                });
-                assert!(neutral.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                let ((intent, [status, back, browse], has_browse, focused, clip), neutral) =
+                    browse_test_frame(&ctx, input(), |ui| {
+                        focus.begin(ui,None,false);
+                        let (_, intent) = draw_selected(ui,&mut focus,10.0,70.0,480.0,scale,scope,
+                            &snapshot,&choice,selection,false,true);
+                        (intent, crate::shell::painted_controller_view_empty(ui.ctx()),
+                            focus.exists(scope.browse_id()), focus.focused().map(|(r,_)|r), ui.clip_rect())
+                    });
+                assert_eq!(intent, None);
+                assert!(status.is_some()&&back.is_some());
+                assert_eq!(browse.is_some(),show_browse);
+                assert_eq!(has_browse,show_browse);
+                assert!(neutral.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
                     if t.galley.text().contains(t!("Desktop Configuration")) && t.galley.text().contains(label))));
-                if let Some(hit)=hit {
-                    for clipped in [false,true] {
-                        let mut focus=Focus::default();
-                        focus.current=Some(scope.browse_id());
-                        let _=ctx.run_ui(input(),|ui|{
-                            if clipped {
-                                ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),hit.center().y)));
-                            }
-                            focus.begin(ui,None,true);
-                            let (_,intent)=draw_selected(ui,&mut focus,10.0,70.0,480.0,scale,scope,
-                                &snapshot,&choice,selection,false,true);
-                            assert_eq!(intent,(!clipped).then_some(ViewLayoutIntent::Browse));
-                        });
-                    }
+                let Some(hit) = browse else { continue };
+                assert_eq!(focused, Some(hit));
+                assert!(clip.contains_rect(hit));
+                for clipped in [false,true] {
+                    let mut focus=Focus::default();
+                    focus.current=Some(scope.browse_id());
+                    let (intent, _) = browse_test_frame(&ctx, input(), |ui| {
+                        if clipped {
+                            ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),hit.center().y)));
+                        }
+                        focus.begin(ui,None,true);
+                        draw_selected(ui,&mut focus,10.0,70.0,480.0,scale,scope,
+                            &snapshot,&choice,selection,false,true).1
+                    });
+                    assert_eq!(intent,(!clipped).then_some(ViewLayoutIntent::Browse));
                 }
             }
         }

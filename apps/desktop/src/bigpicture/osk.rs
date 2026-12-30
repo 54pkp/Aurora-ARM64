@@ -2469,6 +2469,18 @@ impl OskState {
     pub(super) fn bind_activity_cursor(&mut self, target: Id, text: &str, saved: Option<ActivityCursor>) {
         let changed = self.active_target != Some(target);
         self.sync_target(target, text);
+        // Activity's visit-local reply uses the same private-field policy as
+        // edit_template_search_physical. Establish it before restoring any
+        // committed selection or observing this visit's painted surface.
+        // Its first real transition calls reset_edit_state (intentionally
+        // retires IME/preedit and prior owner), so doing that on the first
+        // physical edit would discard a fresh/restored selection witness.
+        // The shared launcher status editor already establishes its own
+        // policy; never change that or another owner here.
+        if changed && self.local_draft {
+            self.configure_private_field_pinyin(true,
+                i18n::language() == i18n::Lang::SimplifiedChinese);
+        }
         if changed && let Some(saved) = saved { self.restore_activity_cursor(text, saved); }
     }
 
@@ -2570,6 +2582,7 @@ mod w52_activity_edit_restore_tests {
         let mut k=OskState::local_draft();
         let mut other=String::from("B");
         k.bind_activity_cursor(a,&text,None); k.caret=pos;
+        assert!(k.chinese_layout, "visit policy must be installed before its first paint");
         let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
         let _=ctx.run_ui(input(vec![shift_right()]),|_| {
             k.route_activity_ime(&ctx,a);
@@ -2601,6 +2614,54 @@ mod w52_activity_edit_restore_tests {
         k.bind_activity_cursor(a,&text,Some(reversed));
         assert_eq!(k.caret,pos); assert_eq!(k.chat_selection_range(&text),Some(pos..pos+1));
         assert!(delete_after_caret(&mut k,&mut text)); assert_eq!(text,format!("{prefix}末"));
+    }
+
+    #[test]
+    fn w52_activity_new_local_keyboard_retains_reversed_cursor_before_first_physical_edit() {
+        let ctx=egui::Context::default();
+        let target=Id::new("synthetic-new-activity-visit");
+        let mut text=String::from("abc");
+        let saved=ActivityCursor::capture(&text,1,Some(2),false);
+        // The real thread detail creates a new local keyboard on reopen.
+        let mut k=OskState::local_draft();
+        assert!(!k.chinese_layout);
+        k.bind_activity_cursor(target,&text,Some(saved));
+        assert!(k.chinese_layout);
+        assert_eq!(k.caret,1);
+        assert_eq!(k.chat_selection_range(&text),Some(1..2));
+        let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,target));
+        out.textures_delta.clear();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit{text:"fixture".into(),active_range_chars:None})
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert!(k.activity_ime_armed && k.activity_ime_composing);
+            assert_eq!(text,"abc");
+            assert_eq!(k.chat_selection_range(&text),Some(1..2));
+            k.observe_activity_selection(&ctx,target);
+        });
+        out.textures_delta.clear();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("X".into())),egui::Event::Text("X".into())
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(text,"aXc");
+            assert_eq!(k.caret,2);
+            assert!(k.chat_selection_range(&text).is_none());
+            assert!(!k.activity_ime_armed && !k.activity_ime_composing);
+            k.observe_activity_selection(&ctx,target);
+        });
+        out.textures_delta.clear();
+        let mut out=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("late".into()))
+        ]),|_| {
+            k.route_activity_ime(&ctx,target);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(text,"aXc");
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

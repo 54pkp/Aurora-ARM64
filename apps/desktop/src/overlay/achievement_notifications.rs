@@ -781,10 +781,12 @@ mod tests {
         let admitted = Instant::now();
         let ttl = admitted + PENDING_TOAST_TTL;
         let mut n = Notifications::default();
-        n.start(7);
-        let a = |name: &str| Achievement { name: name.into(), ..Achievement::default() };
-        n.queue_completion(&a("First game card"), admitted, Duration::ZERO);
-        n.queue_completion(&a("Second game card"), admitted, Duration::ZERO);
+        // Drive the real stored-completion admission path. Default
+        // Achievement is a locked progress row, not an unlock.
+        n.start_at(7, 100);
+        let a = |name: &str| Achievement { name: name.into(), unlocked: true, ..Achievement::default() };
+        n.enqueue_stored_at(7, &[a("First game card"), a("Second game card")], admitted, 100);
+        assert_eq!(n.queue.len(), 2);
         assert_eq!(n.advance(admitted, true), Some(ttl));
         assert_eq!(n.advance(admitted + Duration::from_secs(9), false), None);
         assert_eq!(n.queue.front().unwrap().admitted, admitted);
@@ -797,13 +799,21 @@ mod tests {
         assert_eq!(n.advance(ttl, true), None);
         assert!(n.queue.is_empty());
 
-        n.queue_completion(&a("Unpainted old game"), ttl, Duration::ZERO);
+        n.enqueue_stored_at(7, &[a("Unpainted old game")], ttl, 120);
         assert!(n.advance(ttl, true).is_some());
-        n.start(8);
+        n.start_at(8, 120);
+        assert_eq!(n.session, Some((8, 120)));
         assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
-        n.enqueue_stored_at(7, &[a("Late old game")], ttl, 0);
+        n.enqueue_stored_at(7, &[a("Late old game")], ttl, 120);
         assert_eq!(n.advance(ttl, true), None);
-        n.enqueue_stored_at(8, &[a("Current game")], ttl, 0);
+        // A locked same-key notification must not consume the actual fresh
+        // completion. A known prelaunch timestamp also remains ineligible.
+        let current = a("Current game");
+        n.enqueue_stored_at(8, &[Achievement { unlocked: false, ..current.clone() },
+            Achievement { unlock_time: 119, ..current.clone() }], ttl, 120);
+        assert!(n.seen_keys.is_empty() && n.queue.is_empty());
+        assert_eq!(n.advance(ttl, true), None);
+        n.enqueue_stored_at(8, &[current], ttl, 120);
         assert_eq!(n.advance(ttl, true), Some(ttl + PENDING_TOAST_TTL));
         let shown = n.active.as_ref().unwrap();
         assert_eq!(shown.achievement.name, "Current game");
@@ -1348,9 +1358,11 @@ mod tests {
     #[test]
     fn w45_dated_poll_keeps_its_age_across_wait_and_app_switch() {
         let mut n = Notifications::default();
-        n.start(7);
-        n.session = Some((7, 70));
-        n.stored_since = 70;
+        // Use one coherent synthetic Unix clock for the launch generation,
+        // receipt and unlock timestamp. Never mix wall-clock now with 70/114.
+        n.start_at(7, 70);
+        assert_eq!(n.session, Some((7, 70)));
+        assert_eq!(n.stored_since, 70);
         let now = Instant::now() + Duration::from_secs(30);
         let row = |name: &str, unlock_time| Achievement {
             name: name.into(), unlock_time, unlocked: true, ..Default::default()
@@ -1371,14 +1383,21 @@ mod tests {
         assert_eq!(n.active.as_ref().unwrap().achievement.name, immediate.name);
         assert!(n.queue.is_empty() && n.waiting.is_empty());
 
-        n.start(0);
+        n.start_at(0, 114);
         n.enqueue_stored_at(7, &[immediate.clone()], reenter, 114);
-        n.start(8);
+        n.start_at(8, 114);
         n.enqueue_at(7, 70, &[(3, immediate)], reenter, 114);
-        assert!(n.active.is_none() && n.queue.is_empty());
+        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
         let (_, epoch) = n.session.unwrap();
-        n.enqueue_at(8, epoch, &[(1, row("Current game unlock", 114))], reenter, 114);
+        assert_eq!(epoch, 114);
+        let current = row("Current game unlock", 114);
+        n.enqueue_at(8, epoch, &[(1, Achievement { unlock_time: 113, ..current.clone() })], reenter, 114);
+        assert!(!n.seen.contains(&1) && n.queue.is_empty());
+        n.enqueue_at(8, epoch, &[(1, current)], reenter, 114);
+        assert_eq!(n.queue.len(), 1);
         assert_eq!(n.queue[0].achievement.name, "Current game unlock");
+        assert_eq!(n.queue[0].admitted, reenter);
+        assert_eq!(n.advance(reenter, true), Some(reenter + PENDING_TOAST_TTL));
     }
 
     #[test]

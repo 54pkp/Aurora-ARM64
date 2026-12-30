@@ -266,6 +266,10 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         && wheel.abs()<=0.01 && draft.drag.is_none()) { return true; }
     let mut drag_delta=0.0;
     let mut scrolling=false;
+    // egui extends small widget hit targets beyond their painted rectangle.
+    // Preserve the real down/up pair independently of Response::clicked().
+    // A release without this modal's prior down is never an edit.
+    let mut tap_endpoints = None;
     if allowed {
         if pressed {
             // If both edges arrived in one frame, the release must not
@@ -277,7 +281,9 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
                 // The first movement sample beyond the threshold can be the
                 // release itself. It must not turn into a click on lift.
                 if (down || released) && (pos-*start).length()>8.0*s { *dragging=true; }
+                if wheel.abs()>0.01 || input.raw_move { *dragging=true; }
                 if *dragging { drag_delta=pos.y-last.y; *last=pos; scrolling=true; }
+                else if released { tap_endpoints=Some((*start,pos)); }
             }
         }
         if released || !down { draft.drag=None; }
@@ -345,7 +351,14 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
                 if matches!(item,Item::Check(_)){egui::WidgetType::CheckBox}else{egui::WidgetType::Button},
                 ui.is_enabled(),checked,item.label()));
         }
-        if allowed && !scrolling && wheel.abs()<=0.01 && !input.raw_move && hit.activated {
+        // A native controller confirm is unchanged. A pointer activation
+        // additionally needs both physical edges inside this very row: no
+        // scrollbar/gutter slop, release-only hit, or neighbouring row.
+        let exact_tap=tap_endpoints.is_some_and(|(start,end)|
+            visible.contains(start) && visible.contains(end));
+        let controller_confirm=input.confirm && !contact;
+        if allowed && !scrolling && wheel.abs()<=0.01 && !input.raw_move
+            && hit.activated && (controller_confirm || exact_tap) {
             if fully_visible {picked=Some(item);}
             else {
                 let start=rect.top()-body.top()+draft.offset;
@@ -651,6 +664,18 @@ mod tests {
             let gutter=pos2(row.right()+0.5,row.center().y);
             assert!(!pass(&mut draft,&[],pointer(gutter,true)));
             assert!(!pass(&mut draft,&[],pointer(gutter,false)));
+            assert_eq!(draft.values.next,before);
+            // The near-edge slop also cannot manufacture a row press when
+            // only one of the two physical endpoints is inside the row.
+            let inner=pos2(row.right()-0.5,row.center().y);
+            for (start,end) in [(gutter,inner),(inner,gutter)] {
+                assert!(!pass(&mut draft,&[],vec![]));
+                assert!(!pass(&mut draft,&[],pointer(start,true)));
+                assert!(!pass(&mut draft,&[],pointer(end,false)));
+                assert_eq!(draft.values.next,before);
+            }
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(!pass(&mut draft,&[],pointer(inner,false)));
             assert_eq!(draft.values.next,before);
             assert!(!pass(&mut draft,&[],vec![]));
             assert!(!pass(&mut draft,&[],vec![]));

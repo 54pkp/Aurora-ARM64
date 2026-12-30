@@ -97,6 +97,7 @@ mod tests {
 
     #[test]
     fn mixed_projection_clips_an_unrepacked_sparse_tail_at_150_percent_and_auto() {
+        use egui::emath::{GUI_ROUNDING, GuiRounding};
         use gallery::RecentRailCategory as C;
         let tabs = [C::SteamOsCompatible, C::AllGames, C::Installed, C::Favorites,
             C::Collections, C::NonSteam, C::Soundtracks]
@@ -109,9 +110,11 @@ mod tests {
                 egui::pos2(view.right(), card.center().y),
             );
             let id = TextureId::User(97);
-            let out = egui::Context::default().run_ui(
+            let mut root_clip = Rect::NOTHING;
+            let mut out = egui::Context::default().run_ui(
                 egui::RawInput { screen_rect: Some(view), ..Default::default() },
                 |ui| {
+                    root_clip = ui.painter().clip_rect();
                     let painter = ui.painter().with_clip_rect(footer);
                     let mut cards = [None; 12];
                     cards[7] = Some(SizedTexture::new(id, vec2(300.0, 450.0)));
@@ -120,12 +123,47 @@ mod tests {
                             flanks: [SteamGlyph::Lb,SteamGlyph::Rb], heading: "Collection", cards});
                 },
             );
-            let (clip, mesh) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            // This synthetic test inspects shapes, never submits an egui
+            // frame to a renderer. Consume the unused atlas delta before any
+            // geometry assertion, including the failure path.
+            out.textures_delta.clear();
+
+            // run_ui creates its root painter from viewport_rect(), which
+            // deliberately rounds UI coordinates to egui's 1/32-point grid.
+            // Compute the required intersection independently and compare
+            // exactly, rather than tolerate clipping/reflow changes.
+            let rounded_view = view.round_ui();
+            assert_eq!(root_clip, rounded_view);
+            let expected = footer.intersect(view).intersect(rounded_view);
+            let residual = view.right() - rounded_view.right();
+            assert!(residual.abs() <= GUI_ROUNDING * 0.5);
+            if unit == 1.10 {
+                // Auto: raw right 1488.8499755859375, rounded 1488.84375.
+                // This is an actual inward viewport clip, not float noise
+                // that grants permission to paint beyond the root.
+                assert!(residual > 0.0);
+                assert_ne!(expected, footer);
+            } else {
+                assert_eq!(expected, footer);
+            }
+            let mut meshes = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Mesh(mesh) if mesh.texture_id == id => Some((shape.clip_rect, mesh)),
                 _ => None,
-            }).expect("sparse final art keeps its measured ordinal");
-            assert_eq!(clip, footer);
+            });
+            let (clip, mesh) = meshes.next().expect("sparse final art keeps its measured ordinal");
+            assert!(meshes.next().is_none(), "one sparse source is painted once");
+            assert_eq!(clip, expected);
+            assert!(clip.is_positive() && footer.contains_rect(clip) && root_clip.contains_rect(clip));
+            assert_eq!(clip.bottom(), footer.bottom());
+            // Counterexamples: a lost footer would expose the lower half;
+            // repacking the lone sparse source toward ordinal zero is wrong.
+            assert_ne!(clip, view.intersect(rounded_view));
+            assert!(!clip.contains_rect(card) && clip.intersect(card).is_positive());
+            let first = gallery::captured_card_rect(view.min, unit, 0, false);
+            assert!(!mesh.vertices.is_empty());
             assert!(mesh.vertices.iter().all(|vertex| card.expand(1.0).contains(vertex.pos)));
+            assert!(mesh.vertices.iter().all(|vertex| !first.expand(1.0).contains(vertex.pos)));
+            assert!(mesh.vertices.iter().any(|vertex| clip.contains(vertex.pos)));
             assert!(mesh.vertices.iter().any(|vertex| vertex.pos.y > footer.bottom()));
         }
     }
