@@ -47,6 +47,14 @@ Context clones share it, independent contexts do not. Use one consumer
 throughout a Context's life; do not mix this helper with an explicit cache
 for different frames of the same Context.
 
+When several games, pages, or scale factors reuse one Context, keep its
+cache across the entire loop. The second page may receive only a partial
+font atlas update. Constructing a new cache in each iteration loses the
+original atlas even if every individual frame calls `finish`. Exercise the
+second page in the regression. Pass the native `egui::Context` or its clone
+to existing callbacks. Avoid wrapping it in another context type or
+introducing a separate per-fixture mutex and data key.
+
 Tests that inspect texture uploads or sample rendered pixels should keep a
 single explicit `FrameTextures::default()` and use
 `textures.with_frame(&mut out, |frame, output| { ... })` (sample
