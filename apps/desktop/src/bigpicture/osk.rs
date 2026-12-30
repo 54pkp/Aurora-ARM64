@@ -11,6 +11,7 @@ use super::paint;
 use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
 use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
+pub(crate) use super::steam_ui::chrome::launcher_caret::ActivityCursor;
 use super::steam_ui::chrome::launcher_caret::{
     launcher_caret_from_paint, osk_cluster, osk_cluster_spans, osk_snap_caret,
 };
@@ -1107,6 +1108,7 @@ struct ChatSelection {
 
 #[derive(Clone, Copy)]
 struct ChatSelectionSurface {
+    activity: bool,
     target: Id,
     viewport: egui::ViewportId,
     frame: u64,
@@ -1223,6 +1225,9 @@ pub struct OskState {
     pub selected_all: bool,
     chat_selection: Option<ChatSelection>,
     chat_selection_surface: Option<ChatSelectionSurface>,
+    activity_ime_armed: bool,
+    activity_ime_composing: bool,
+    activity_ime_frame: Option<(egui::ViewportId,u64)>,
     active_target: Option<Id>,
     launcher_paste: Option<LauncherPaste>,
     retired_steam_layer: RetiredSteamLayer,
@@ -1341,6 +1346,7 @@ impl Default for OskState {
             selected_all: false,
             chat_selection: None,
             chat_selection_surface: None,
+            activity_ime_armed: false, activity_ime_composing: false, activity_ime_frame: None,
             active_target: None,
             launcher_paste: None,
             retired_steam_layer: RetiredSteamLayer::default(),
@@ -2358,6 +2364,9 @@ impl OskState {
     pub(super) fn clear_chat_selection_surface(&mut self) {
         self.chat_selection = None;
         self.chat_selection_surface = None;
+        self.activity_ime_armed=false;
+        self.activity_ime_composing=false;
+        self.activity_ime_frame=None;
     }
 
     // Called by the authenticated chat composer, never by a plain/secret
@@ -2365,17 +2374,106 @@ impl OskState {
     pub(super) fn observe_chat_selection_surface(
         &mut self, ctx: &egui::Context, target: super::ChatTarget,
     ) {
-        let target = Id::unique(("bp-osk-chat", target));
+        self.observe_selection_owner(ctx, Id::unique(("bp-osk-chat", target)), false);
+    }
+
+    pub(super) fn observe_activity_selection(&mut self, ctx: &egui::Context, target: Id) {
+        self.observe_selection_owner(ctx, target, true);
+    }
+
+    fn observe_selection_owner(&mut self, ctx: &egui::Context, target: Id, activity: bool) {
         if self.active_target == Some(target) {
             let v = ctx.viewport_id();
             let frame = ctx.cumulative_frame_nr();
-            if self.chat_selection_surface.is_none_or(|prior| {
-                prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
+            if self.chat_selection_surface.map_or(!activity, |prior| {
+                prior.activity != activity || prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
             }) {
                 self.chat_selection = None;
             }
-            self.chat_selection_surface = Some(ChatSelectionSurface { target, viewport: v, frame });
+            self.chat_selection_surface = Some(ChatSelectionSurface { activity, target, viewport: v, frame });
         }
+    }
+
+    /// Normalize the actual platform commit in event order, without saving
+    /// preedit characters. A late commit from the old target cannot insert.
+    #[allow(deprecated)] // Accept older backends’ Enabled/Disabled, too.
+    pub(super) fn route_activity_ime(&mut self, ctx: &egui::Context, target: Id) {
+        use egui::{Event, ImeEvent, Key};
+        let live = self.active_target == Some(target) && self.chat_selection_surface_current(ctx)
+            && self.chat_selection_surface.is_some_and(|s| s.activity) && super::handoff::focused(ctx);
+        if !live { self.activity_ime_armed=false; self.activity_ime_composing=false; }
+        let stamp=(ctx.viewport_id(),ctx.cumulative_frame_nr());
+        let replay=self.activity_ime_frame==Some(stamp) || ctx.current_pass_index()!=0 || ctx.will_discard();
+        let touched=ctx.input_mut(|i| {
+            if !self.activity_ime_composing && !i.events.iter().any(|e| matches!(e,Event::Ime(_))) {
+                return false;
+            }
+            let events=std::mem::take(&mut i.events);
+            let editing=self.activity_ime_composing || events.iter().any(|e| matches!(e,
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit {..} | ImeEvent::DeleteSurrounding {..})));
+            let cancel=editing && events.iter().any(draft_escape_edge);
+            // A surrounding-text replacement requires its own verified context.
+            // Don't apply just the insertion portion to this local selection.
+            let replacement=events.iter().any(|e| matches!(e,Event::Ime(ImeEvent::DeleteSurrounding {..})));
+            let echo: Vec<bool> = events.iter().enumerate().map(|(n,e)| {
+                let Event::Text(value)=e else {return false;};
+                [n.checked_sub(1),n.checked_add(1)].into_iter().flatten()
+                    .any(|k| matches!(events.get(k),Some(Event::Ime(ImeEvent::Commit(text))) if value==text))
+            }).collect();
+            for (n,event) in events.into_iter().enumerate() {
+                match event {
+                    Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel => {
+                        self.activity_ime_armed=true; self.activity_ime_composing=!text.is_empty();
+                    }
+                    Event::Ime(ImeEvent::Commit(text)) => {
+                        if live && !replay && !cancel && !replacement && self.activity_ime_armed && !text.is_empty() {
+                            i.events.push(Event::Text(text));
+                        }
+                        self.activity_ime_armed=false; self.activity_ime_composing=false;
+                    }
+                    Event::Ime(ImeEvent::Enabled) if live && !replay && !cancel => self.activity_ime_armed=true,
+                    Event::Ime(ImeEvent::Disabled | ImeEvent::DeleteSurrounding {..}) => {
+                        self.activity_ime_armed=false; self.activity_ime_composing=false;
+                    }
+                    Event::Ime(_) => {}
+                    Event::Text(_) if echo[n] || self.activity_ime_composing || cancel || replacement => {}
+                    Event::Key { key:Key::Enter|Key::Escape|Key::Space|Key::Backspace|Key::Delete|
+                        Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown,.. } if editing => {}
+                    other => i.events.push(other),
+                }
+            }
+            if cancel { self.activity_ime_armed=false; self.activity_ime_composing=false; }
+            editing
+        });
+        if touched {
+            self.activity_ime_frame=Some(stamp);
+            self.reserve_physical_draft_frame(ctx);
+        }
+    }
+
+    pub(super) fn activity_cursor(&self, target: Id, text: &str) -> Option<ActivityCursor> {
+        if self.active_target != Some(target) { return None; }
+        let anchor = self.chat_selection_range(text).and_then(|_| self.chat_selection.map(|s| s.anchor));
+        Some(ActivityCursor::capture(text, self.caret, anchor, self.selected_all))
+    }
+
+    pub(super) fn restore_activity_cursor(&mut self, text: &str, saved: ActivityCursor) {
+        if !saved.current(text) { return; }
+        self.caret = saved.caret;
+        self.selected_all = saved.all;
+        self.chat_selection = saved.anchor.map(|anchor| ChatSelection {
+            anchor, active: self.caret, revision: Id::new(text),
+        });
+    }
+
+    pub(super) fn bind_activity_cursor(&mut self, target: Id, text: &str, saved: Option<ActivityCursor>) {
+        let changed = self.active_target != Some(target);
+        self.sync_target(target, text);
+        if changed && let Some(saved) = saved { self.restore_activity_cursor(text, saved); }
+    }
+
+    pub(super) fn activity_selection_range(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        if self.selected_all { Some(0..text.chars().count()) } else { self.chat_selection_range(text) }
     }
 
     fn chat_selection_surface_current(&self, ctx: &egui::Context) -> bool {
@@ -2450,6 +2548,73 @@ impl OskState {
     }
 }
 
+
+#[cfg(test)]
+mod w52_activity_edit_restore_tests {
+    use super::*;
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {focused:true,events,..Default::default()}
+    }
+    fn shift_right() -> egui::Event {
+        egui::Event::Key {key:egui::Key::ArrowRight,physical_key:None,pressed:true,
+            repeat:false,modifiers:egui::Modifiers::SHIFT}
+    }
+    #[test]
+    fn w52_activity_real_selection_reopens_reversed_uses_ime_once_and_rejects_late_commit() {
+        let ctx=egui::Context::default();
+        let a=Id::new("synthetic-status-A"); let b=Id::new("synthetic-status-B");
+        let prefix="中Ae\u{301}".repeat(60);
+        let pos=prefix.chars().count();
+        let mut text=format!("{prefix}👩‍🚀末");
+        let mut k=OskState::local_draft();
+        let mut other=String::from("B");
+        k.bind_activity_cursor(a,&text,None); k.caret=pos;
+        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        let _=ctx.run_ui(input(vec![shift_right()]),|_| {
+            k.route_activity_ime(&ctx,a);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(k.chat_selection_range(&text),Some(pos..pos+3));
+            k.observe_activity_selection(&ctx,a);
+        });
+        let saved=k.activity_cursor(a,&text).unwrap();
+        k.bind_activity_cursor(b,&other,Some(saved));
+        assert_eq!(k.caret,1); assert!(k.chat_selection_range(&other).is_none());
+        let _=ctx.run_ui(input(vec![egui::Event::Ime(egui::ImeEvent::Commit("旧".into()))]),|_| {
+            k.route_activity_ime(&ctx,b); edit_template_search_physical(&mut k,&mut other,&ctx,false);
+            assert_eq!(other,"B");
+        });
+        k.bind_activity_cursor(a,&text,Some(saved));
+        assert_eq!(k.caret,pos+3);
+        let _=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
+        let _=ctx.run_ui(input(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit{text:"han".into(),active_range_chars:None}),
+            egui::Event::Ime(egui::ImeEvent::Commit("汉".into())),egui::Event::Text("汉".into()),
+        ]),|_| {
+            k.route_activity_ime(&ctx,a);
+            edit_template_search_physical(&mut k,&mut text,&ctx,false);
+            assert_eq!(text,format!("{prefix}汉末")); assert_eq!(k.caret,pos+1);
+            assert!(k.chat_selection_range(&text).is_none()); assert!(k.physical_draft_frame(&ctx));
+        });
+        let reversed=ActivityCursor::capture(&text,pos,Some(pos+1),false);
+        k.bind_activity_cursor(b,&other,None);
+        k.bind_activity_cursor(a,&text,Some(reversed));
+        assert_eq!(k.caret,pos); assert_eq!(k.chat_selection_range(&text),Some(pos..pos+1));
+        assert!(delete_after_caret(&mut k,&mut text)); assert_eq!(text,format!("{prefix}末"));
+    }
+
+    #[test]
+    fn w52_activity_avoid_band_never_overlaps_either_dock() {
+        let screen=Rect::from_min_max(pos2(12.0,20.0),pos2(812.0,420.0));
+        for h in [0.0_f32,153.5,400.0,999.0] {
+            let h_clamped=h.min(400.0_f32);
+            let top=activity_editor_band(screen,h,true);
+            let bottom=activity_editor_band(screen,h,false);
+            assert_eq!((top.top(),top.bottom()),(20.0+h_clamped,420.0));
+            assert_eq!((bottom.top(),bottom.bottom()),(20.0,420.0-h_clamped));
+        }
+    }
+}
 
 #[cfg(test)]
 mod w35_owned_asset_tests {
@@ -2955,8 +3120,13 @@ fn edit_physical_with_managed_paste(
     let mut pairs = pairs.into_iter().peekable();
     let mut position = 0;
     let composing = state.composing();
-    let chat_selection_visible = chat_paste && state.chat_selection_surface_current(ctx);
-    let extend_selection = chat_selection_visible && !arrows_navigate && !composing;
+    // Only the painted Activity editor opts in. This does not grant chat's
+    // paste, multiline or clipboard permissions to a visit-local reply.
+    let activity_owner = state.chat_selection_surface.is_some_and(|s| s.activity);
+    let activity_visible = activity_owner && state.chat_selection_surface_current(ctx);
+    if activity_owner && !activity_visible { state.clear_chat_selection_surface(); }
+    let chat_selection_visible = (chat_paste || activity_visible) && state.chat_selection_surface_current(ctx);
+    let extend_selection = chat_selection_visible && (!arrows_navigate || activity_visible) && !composing;
     if chat_paste && (!chat_selection_visible || arrows_navigate) {
         state.clear_chat_selection_surface();
     }
@@ -4680,6 +4850,16 @@ pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, 
     }
 }
 
+/// The destination field follows the same measured dock as the keyboard.
+pub(super) fn activity_editor_band(screen: Rect, keyboard_height: f32, dock_top: bool) -> Rect {
+    let h = keyboard_height.clamp(0.0, screen.height().max(0.0));
+    if dock_top {
+        Rect::from_min_max(pos2(screen.left(), screen.top()+h), screen.max)
+    } else {
+        Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom()-h))
+    }
+}
+
 /// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
     if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) {
@@ -5042,6 +5222,13 @@ fn draw_overlay_pass(
         return Vec::new();
     }
     let physical_draft = state.physical_draft_frame(ui.ctx());
+    let activity_ime_frame = state.activity_ime_frame == Some((ui.ctx().viewport_id(),ui.ctx().cumulative_frame_nr()));
+    if (state.activity_ime_composing || activity_ime_frame) && (input.back || input.toggle) {
+        // Only the system composition layer closes on this physical edge.
+        state.activity_ime_armed=false; state.activity_ime_composing=false;
+        state.discard_presses(); state.cancel_confirm();
+        input=OskInput::default();
+    }
     // Save the original competing input batch before popup/trigger routing
     // consumes it. A native slide never shares an edit with A/RT/other keys.
     let native_extended_competing = input.confirm || input.dir.is_some() || input.lt || input.rt

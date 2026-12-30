@@ -309,10 +309,11 @@ impl StatusDraftKey {
     pub(crate) fn session(self) -> (SteamId, u64) { (self.owner, self.login) }
 }
 
-// Only text and the delivery uncertainty cross a navigation boundary. A page
+// Only text, its scalar selection and delivery uncertainty cross navigation. A page
 // visit, gesture, review, or live request handle must not be rehydrated.
 pub(crate) struct ParkedStatusDraft {
     text: String,
+    cursor: Option<crate::bigpicture::osk::ActivityCursor>,
     uncertain: bool,
 }
 
@@ -320,6 +321,7 @@ impl ParkedStatusDraft {
     pub(crate) fn reopen(self, scope: StatusScope, serial: u64) -> DetailStatusDraft {
         let mut draft = DetailStatusDraft::new(scope, serial);
         draft.text = self.text;
+        draft.cursor = self.cursor;
         if self.uncertain {
             draft.editing = false;
             draft.feedback = StatusFeedback::Unknown;
@@ -347,6 +349,7 @@ pub(crate) struct DetailStatusDraft {
     pub(crate) serial: u64,
     pub(crate) revision: u64,
     pub(crate) text: String,
+    pub(crate) cursor: Option<crate::bigpicture::osk::ActivityCursor>,
     pub(crate) editing: bool,
     pub(crate) reviewed: bool,
     pub(crate) feedback: StatusFeedback,
@@ -358,7 +361,7 @@ pub(crate) struct DetailStatusDraft {
 impl DetailStatusDraft {
     pub(crate) const MAX_CHARS: usize = 1000;
     pub(crate) fn new(scope: StatusScope, serial: u64) -> Self {
-        Self { scope, serial, revision: 0, text: String::new(), editing: true, reviewed: false,
+        Self { scope, serial, revision: 0, text: String::new(), cursor: None, editing: true, reviewed: false,
             feedback: StatusFeedback::None, pending: None, submitted: None, reason: None }
     }
     pub(crate) fn submission_len(&self) -> usize { self.text.trim().chars().count() }
@@ -405,7 +408,7 @@ impl DetailStatusDraft {
             || matches!(self.feedback, StatusFeedback::Sending | StatusFeedback::Unknown);
         // If there is a pending handle, dropping it revokes local delivery.
         // That does not prove an in-flight request did not reach Steam.
-        (uncertain || !self.text.is_empty()).then(|| ParkedStatusDraft { text: self.text, uncertain })
+        (uncertain || !self.text.is_empty()).then(|| ParkedStatusDraft { text: self.text, cursor: if uncertain { None } else { self.cursor }, uncertain })
     }
     pub(crate) fn start_edit(&mut self, intent: StatusIntent) -> bool {
         if intent.action != StatusAction::Edit || !self.matches(intent) || self.editing
