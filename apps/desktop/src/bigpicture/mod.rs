@@ -5517,10 +5517,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     // poll() runs even when ROOT is hidden. Stop playback/old preview without
     // waiting for a renderer, and retire the previous account/game scope.
     bp.startup_movie.check_login(ctx,app.state.steam_id,app.state.launch_epoch);
-    if !signed_in || !app.state.online() || !bp.active || playing || app.exiting || app.demo {
+    bp.startup_movie.watch_entry_login((signed_in && app.state.steam_id != 0)
+        .then_some(app.state.steam_id), app.state.launch_epoch, std::time::Instant::now());
+    if !bp.active || playing || app.exiting || app.demo {
+        bp.startup_movie.leave(ctx);
+    } else if signed_in && (bp.is_lock_screen_active() || bp.pin_modal_open()) {
         bp.startup_movie.retire(ctx);
     } else if !focused {
         bp.startup_movie.hide(ctx);
+        if !signed_in || !app.state.online() { bp.startup_movie.wait_for_live_login(ctx); }
+    } else if !signed_in || !app.state.online() {
+        bp.startup_movie.wait_for_live_login(ctx);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if signed_in && !app.demo && !app.exiting && (bp.active || playing) {
@@ -12726,7 +12733,16 @@ impl BigPicture {
         let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
         let mut movie_guide = None;
-        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
+        let launch_home = self.page() == Page::Tab(Tab::Home);
+        // A fresh Home navigation/action before authentication completes
+        // wins over a delayed first-entry movie. Do not swallow that input.
+        let movie_entry_interacted = !self.queued.is_empty() || self.pointer_hint.is_some()
+            || ctx.input(|i| i.events.iter().any(|event| matches!(event,
+                egui::Event::Key { pressed: true, .. }
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. })));
+        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit,launch_home,movie_entry_interacted) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
