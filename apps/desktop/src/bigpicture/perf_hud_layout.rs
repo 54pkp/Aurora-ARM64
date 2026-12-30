@@ -2438,7 +2438,7 @@ mod tests {
                 } else {
                     original = Some((layout.rows.len(), layout.panel_rect));
                 }
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
             }
         }
     }

@@ -213,7 +213,7 @@ mod tests {
                         assert_eq!(rows.focus.current, Some(row_id));
                         assert_eq!(ui.ctx().memory(|m| m.focused()), Some(row_id));
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     if level.is_visible() {
                         assert!(after > 100.0);
                         if let Some(expected) = final_y { assert_eq!(after, expected); }
@@ -246,7 +246,7 @@ mod tests {
                 assert_eq!(rows.y, 100.0);
             });
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == caption)));
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 

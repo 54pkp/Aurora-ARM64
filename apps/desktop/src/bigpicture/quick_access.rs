@@ -3956,7 +3956,7 @@ fn m29j_qam_soundtrack_wait_requires_new_neutral_and_visible_press() {
             }
             result.1 = rows.focus.current;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     assert_eq!(draw(Some(key), false, true), (None, Some(from)));
