@@ -342,7 +342,7 @@
                 && !viewport.contains_rect(target)
         }
 
-        fn keep_installed_verify_status_focus(ui: &Ui, focus: &mut Focus, row: Id, target: Rect, clip: Rect) {
+        fn keep_installed_verify_status_focus(ui: &mut Ui, focus: &mut Focus, row: Id, target: Rect, clip: Rect) {
             // Register only logical focus for the existing focused row, with
             // neither a pointer hit nor an actionable controller edge.
             focus.take_press();
@@ -1509,7 +1509,7 @@
             let verify_hold = !qa_legacy && verify_available && verify_pending.is_some();
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let verify_hold = false;
-            let draw_action_styled = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
+            let draw_action_styled = |ui: &mut Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>, danger: bool| {
                 let clip = clip.intersect(ui.clip_rect());
                 let base_h = (if odin_body { card_detail_h } else { row_h }).max(paint::MIN_HIT_TARGET_PX);
@@ -1633,7 +1633,7 @@
                 };
                 if focus_here { focus.hide_ring(); }
                 if shown.is_positive() {
-                    let p = p.with_clip_rect(shown);
+                    let p = ui.painter().with_clip_rect(shown);
                     let radius = primitives::corner_radius(2.0 * s);
                     p.rect_filled(rect, radius, if focus_here {
                         SpPalette::SETTINGS_FOCUS_END
@@ -1664,11 +1664,11 @@
                 }
                 (pressed, target)
             };
-            let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
+            let draw_action = |ui: &mut Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>| {
                 draw_action_styled(ui, focus, y, row, title, caption, disabled, false)
             };
-            let action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id, title: &str,
+            let action = |ui: &mut Ui, focus: &mut Focus, y: &mut f32, row: Id, title: &str,
                           caption: &str, disabled: Option<&str>| {
                 draw_action_styled(ui, focus, y, row, title, caption, disabled, false).0
             };
