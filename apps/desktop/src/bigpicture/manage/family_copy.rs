@@ -1089,6 +1089,9 @@ struct BlockWitness {
     authority: family::ScopedValue<()>,
     epoch: u64,
     owners: Vec<SteamId>,
+    // The same owner pool can select a different preferred borrowing source.
+    // A fresh activity report is not permission to reuse the old modal.
+    preferred: Option<SteamId>,
     pool: CopyOccupancy,
 }
 
@@ -1108,7 +1111,8 @@ impl BlockWitness {
         }
         // Use the existing live ownership and occupancy, not inferred seats
         // or a substitute copy. Keep personal copies out of this borrowed flow.
-        let family::Ownership::Borrowed { owners, .. } = family::inspect(state, key.1).ownership else {
+        let family::Ownership::Borrowed { owners, lender, preferred_selected } =
+            family::inspect(state, key.1).ownership else {
             return None;
         };
         let observed_at = Instant::now();
@@ -1117,8 +1121,9 @@ impl BlockWitness {
         if owners.is_empty() || owners.contains(&key.0) || !pool.matches_owners(&owners) {
             return None;
         }
+        let preferred = if preferred_selected { Some(lender.filter(|id| owners.contains(id))?) } else { None };
         Some((Self { authority: family::ScopedValue::new(state, ())?, epoch: state.launch_epoch,
-            owners, pool }, deadline))
+            owners, preferred, pool }, deadline))
     }
 
     fn available(&self) -> usize {
@@ -1133,8 +1138,42 @@ impl BlockWitness {
     fn owner_lines(&self, state: &State) -> Vec<String> {
         self.owners.iter().map(|&owner| {
             let member = identity::label(state, owner);
-            format!("{member} · {}", copy_use_note(self.pool.copy_use(owner)))
+            let mut line = format!("{member} · {}", copy_use_note(self.pool.copy_use(owner)));
+            if self.preferred == Some(owner) {
+                line.push_str(&format!(" · {}", t!("PREFERRED COPY")));
+            }
+            // Occupation of the pool alone cannot attribute a player to a
+            // particular owner. Only the report's exact pair names a holder.
+            if let Some(holder) = self.pool.reported_holder(owner) {
+                line.push_str(&format!("\n{}", t!("{member} is currently playing this game.",
+                    member = identity::label(state, holder))));
+            }
+            line
         }).collect()
+    }
+
+    fn presentation(&self, state: &State, key: Key) -> (&'static str, Vec<String>, bool) {
+        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
+        let title = match family_launch_block(state, key.1) {
+            Some(FamilyLaunchBlock::AllCopiesInUse) if self.owners.len() == 1 => t!("Borrowed copy in use"),
+            Some(FamilyLaunchBlock::AllCopiesInUse) => t!("All family copies in use"),
+            Some(FamilyLaunchBlock::PreferredLenderBusy) => t!("Preferred copy in use"),
+            None if self.owners.iter().any(|&owner| self.pool.copy_use(owner) == CopyUse::Unknown) =>
+                t!("Copy availability unknown"),
+            None => t!("Steam Family"),
+        };
+        let mut lines = vec![t!("Copies not in use by other family members: {available} of {total}",
+            available = self.available(), total = self.owners.len())];
+        let can_review = self.can_review(state, key);
+        if can_review {
+            lines.push(t!("Review a copy not in use by another family member.").to_owned());
+        } else if self.available() == 0 || self.owners.iter().any(|&owner| self.pool.copy_use(owner) == CopyUse::Unknown) {
+            // Aggregate spare capacity may be true while every individual
+            // unused copy remains unproved. Never imply a launch or swap.
+            lines.push(wait_for_copy_note().to_owned());
+        }
+        lines.extend(self.owner_lines(state));
+        (title, lines, can_review)
     }
 }
 
@@ -1193,11 +1232,18 @@ impl BlockSheet {
             open_chooser: false, origin_scroll: Scroller::default(), offset: 0.0, last_buttons: None })
     }
 
+    fn presentation(&self, state: &State) -> (&'static str, Vec<String>, bool) {
+        self.witness.as_ref().map_or_else(
+            || (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false),
+            |w| w.presentation(state, self.key),
+        )
+    }
+
     fn observe(&mut self, state: &State) -> Option<Instant> {
         let presented = self.witness.as_ref()?;
         if let Some((current, deadline)) = BlockWitness::current(state, self.key)
             && current.authority == presented.authority && current.epoch == presented.epoch
-            && current.owners == presented.owners
+            && current.owners == presented.owners && current.preferred == presented.preferred
         {
             if &current != presented {
                 // A report replacement changes the action surface even when
@@ -1320,8 +1366,20 @@ fn block_button_visible(ui: &Ui, rect: Rect, clip: Rect, icon: &str, label: &str
     !g.elided && g.size().x <= width + 0.01 && g.size().y <= rect.height()
 }
 
-pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, app: AppId) -> bool {
+fn block_body_rows(ui: &Ui, title: &str, details: &[String], width: f32, s: f32)
+    -> Vec<(std::sync::Arc<egui::Galley>, egui::Color32)>
+{
     use super::super::steam_skin::SpPalette;
+    let texts = std::iter::once((title, w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS))
+        .chain(details.iter().map(|text| (text.as_str(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12)));
+    texts.map(|(text, font, color)| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+        job.wrap.break_anywhere = true;
+        (ui.painter().layout_job(job), color)
+    }).collect()
+}
+
+pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, app: AppId) -> bool {
     use super::super::steam_ui::modals::zoo;
     let Some(mut sheet) = bp.manage.family_block_sheet.take() else { return false };
     let same_visit = sheet.key.1 == app && bp.page() == Page::GameManage(app)
@@ -1356,33 +1414,7 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         sheet.last_buttons = None;
     }
     let deadline = sheet.observe(&f.app.state);
-    let (title, details, review) = if let Some(w) = &sheet.witness {
-        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
-        let title = match family_launch_block(&f.app.state, app) {
-            Some(FamilyLaunchBlock::AllCopiesInUse) if w.owners.len() == 1 => t!("Borrowed copy in use"),
-            Some(FamilyLaunchBlock::AllCopiesInUse) => t!("All family copies in use"),
-            Some(FamilyLaunchBlock::PreferredLenderBusy) => t!("Preferred copy in use"),
-            None => t!("Steam Family"),
-        };
-        let mut lines = vec![t!("Copies not in use by other family members: {available} of {total}",
-            available = w.available(), total = w.owners.len())];
-        let can_review = w.can_review(&f.app.state, sheet.key);
-        if w.available() == 0 {
-            lines.push(wait_for_copy_note().to_owned());
-        } else if can_review {
-            lines.push(t!("Review a copy not in use by another family member.").to_owned());
-        }
-        if let [lender] = w.owners.as_slice() {
-            if let Some(holder) = w.pool.reported_holder(*lender) {
-                lines.push(t!("{member} is currently playing this game.", member = identity::label(&f.app.state, holder)));
-            }
-        } else {
-            lines.extend(w.owner_lines(&f.app.state));
-        }
-        (title, lines, can_review)
-    } else {
-        (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false)
-    };
+    let (title, details, review) = sheet.presentation(&f.app.state);
     identity::request_family_display_at(ui.ctx(), deadline);
     let view = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     if view.is_finite() && view.is_positive() {
@@ -1390,14 +1422,7 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, review, [48.0*s; 2]);
         let desired = [block_button_height(ui, icons::X, t!("Close"), measure.width(), s),
             block_button_height(ui, icons::STACK, t!("View copies"), measure.width(), s)];
-        let texts = std::iter::once((title, w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS))
-            .chain(details.iter().map(|text| (text.as_str(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12)));
-        let mut rows = Vec::new();
-        for (text, font, color) in texts {
-            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, measure.width().max(1.0));
-            job.wrap.break_anywhere = true;
-            rows.push((ui.painter().layout_job(job), color));
-        }
+        let rows = block_body_rows(ui, title, &details, measure.width(), s);
         let gap = 8.0 * s;
         let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
             + gap * rows.len().saturating_sub(1) as f32;
@@ -3042,6 +3067,116 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 10, account: "replacement fixture".into() });
         assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
         assert!(sheet.last_buttons.is_none());
+    }
+
+    #[test]
+    fn w52_m25d_family_sheet_binds_exact_owner_holder_and_preferred_context() {
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9]);
+        // Same display name, distinct owner and actual user; another app with
+        // the same title and owners is independently read.
+        group.shared[0].name = "Synthetic same game title".into();
+        group.shared.push(model::SharedApp { app_id: 92, owners: vec![8, 9],
+            name: "Synthetic same game title".into(), ..Default::default() });
+        group.preferred.push((92, 8));
+        w47_copy_catalogue(&mut state, &group);
+        for owner in [8, 9] {
+            state.personas.insert(owner, model::Persona { steam_id: owner,
+                name: "Synthetic identical member title and very long alias ".repeat(4), ..Default::default() });
+        }
+        let a = model::FamilyPlayingMember { member: 8, owner: 9 };
+        let b = model::FamilyPlayingMember { member: 9, owner: 8 };
+        // Reports are aggregate notifications: install both exact rows together.
+        state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 12, apps: vec![
+            model::FamilyRunningApp { app_id: 91, playing_members: vec![a, b] },
+            model::FamilyRunningApp { app_id: 92, playing_members: vec![] },
+        ] });
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(key.1));
+        bp.set_family_copy_panel(&ctx, &state, key, true);
+        let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
+        assert!(sheet.observe(&state).is_some());
+        let other = Catalog::read(&state, (7, 92)).unwrap();
+        assert_eq!(other.copy_use(8), CopyUse::NotInUseByOther);
+        let (title, lines, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("All family copies in use"));
+        assert!(!review);
+        let own8 = lines.iter().find(|line| line.starts_with("#8 ")).unwrap();
+        let own9 = lines.iter().find(|line| line.starts_with("#9 ")).unwrap();
+        assert!(own8.contains(t!("PREFERRED COPY")) && own8.contains("\n") && own8.contains("#9 "));
+        assert!(!own9.contains(t!("PREFERRED COPY")) && own9.contains("\n") && own9.contains("#8 "));
+
+        // Partial capacity without named owner remains a passive wait line.
+        w47_copy_running(&mut state, 91, vec![model::FamilyPlayingMember { member: 8, owner: 0 }]);
+        assert!(sheet.observe(&state).is_some());
+        let (title, lines, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Copy availability unknown"));
+        assert!(!review && lines.iter().any(|line| line == wait_for_copy_note()));
+        for line in lines.iter().filter(|line| line.starts_with('#')) {
+            assert!(line.contains(t!("Copy use not verified")) && !line.contains("\n"));
+        }
+        w47_copy_running(&mut state, 91, vec![b]);
+        assert!(sheet.observe(&state).is_some());
+        assert!(sheet.presentation(&state).2, "fresh known unused alternative is review-only");
+        // A different preferred source and an activity read can arrive between
+        // paints. Neither should revive the old modal's action or attribution.
+        state.apply(&Event::PreferredCopyChanged { request_id: 5, steam_id: 7,
+            family_id: 12, app_id: 91, lender: 9, result: Ok(()) });
+        w47_copy_running(&mut state, 91, vec![a]);
+        assert!(sheet.observe(&state).is_none());
+        let (title, lines, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Copy availability unknown"));
+        assert!(!review && lines.len() == 1 && !lines[0].contains('#'));
+        assert!(sheet.last_buttons.is_none());
+        assert!(bp.cancel_family_review());
+        assert_eq!(bp.page(), Page::GameManage(key.1));
+        assert!(bp.manage.family_block_sheet.as_ref().unwrap().closing);
+        assert!(bp.manage.family_copy.pending.is_none());
+        assert_eq!(family::copy_source(&state, 91), family::CopySource::Preferred(9));
+    }
+
+    #[test]
+    fn w52_m25d_family_sheet_sole_owner_and_actual_localized_body_keep_close() {
+        let key = (7, 91);
+        let (mut state, _) = w47_copy_fixture(&[8]);
+        for owner in [8, 9] {
+            state.personas.insert(owner, model::Persona { steam_id: owner,
+                name: format!("Synthetic member {owner} with a very long copy label ").repeat(4),
+                ..Default::default() });
+        }
+        w47_copy_running(&mut state, 91, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        let sheet = BlockSheet::open(&state, key, 1, 1).unwrap();
+        for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::Spanish, i18n::Lang::Russian, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let (title, details, review) = sheet.presentation(&state);
+                assert!(!review);
+                assert_eq!(title, t!("Borrowed copy in use"));
+                let owner = details.last().unwrap();
+                assert!(owner.contains(&identity::label(&state, 8)));
+                assert!(owner.contains(&identity::label(&state, 9)));
+                let ctx = egui::Context::default();
+                let view = Rect::from_min_size(pos2(10.0, 10.0), vec2(760.0, 540.0));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    for scale in [1.0, 1.42, 1.5] {
+                        let (_, measure, _, _) = block_sheet_layout_measured(view, scale, 1.0, false, [48.0*scale; 2]);
+                        let rows = block_body_rows(ui, title, &details, measure.width(), scale);
+                        assert_eq!(rows.len(), details.len()+1);
+                        for (row, text) in rows.iter().zip(std::iter::once(title).chain(details.iter().map(String::as_str))) {
+                            assert_eq!(row.0.text(), text);
+                            assert!(!row.0.elided && row.0.size().x <= measure.width()+1.0);
+                        }
+                        let gap = 8.0*scale;
+                        let h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>() + gap*rows.len().saturating_sub(1) as f32;
+                        let close_h = block_button_height(ui, icons::X, t!("Close"), measure.width(), scale);
+                        let (card, body, close, next) = block_sheet_layout_measured(view, scale, h, false, [close_h, 48.0*scale]);
+                        assert!(next.is_none() && view.contains_rect(card) && body.bottom() < close.top());
+                        assert!(block_button_visible(ui, close, card, icons::X, t!("Close"), scale));
+                    }
+                });
+                out.textures_delta.clear();
+            });
+        }
     }
 
     #[test]
