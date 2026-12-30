@@ -470,14 +470,20 @@ impl PinReturnOrigin {
 struct PinFeedbackPresentation {
     ready: bool,
     kind: Option<std::mem::Discriminant<PinFeedback>>,
+    wrong_remaining: Option<u32>,
     error_started_at: Option<std::time::Instant>,
 }
 
 impl PinFeedbackPresentation {
     fn new(ready: bool, feedback: Option<PinFeedback>, error_started_at: Option<std::time::Instant>) -> Self {
+        let wrong_remaining = match feedback {
+            Some(PinFeedback::WrongAttempts { remaining }) => Some(remaining),
+            _ => None,
+        };
         Self {
             ready,
             kind: feedback.map(|value| std::mem::discriminant(&value)),
+            wrong_remaining,
             error_started_at,
         }
     }
@@ -1664,8 +1670,14 @@ impl PinLockModal {
         let cover = ui.max_rect().intersect(ctx.content_rect()).intersect(ui.clip_rect());
         let (screen, footer) = pin_host_layout(cover, s, super::osk::painted_keyboard_rect(&ctx));
         let surface = PinEntrySurface::new(screen, footer, s, ctx.pixels_per_point(), steam);
+        let covered_by_app_overlay = pin_app_surface_covered(
+            f.app.exiting,
+            f.app.launch_popup.is_some(),
+            f.app.overlay.is_visible(),
+        );
         let visible = scope_valid && ctx.viewport_id() == egui::ViewportId::ROOT
-            && !bp.chat_input_blocked && super::handoff::focused(&ctx)
+            && !bp.chat_input_blocked && !covered_by_app_overlay
+            && super::handoff::focused(&ctx)
             && ui.is_visible() && ui.is_enabled() && surface.is_some();
         let visibility_retired = self.observe_entry_visibility(frame_nr, visible);
         let surface_retired = surface.filter(|_| visible)
@@ -1843,11 +1855,13 @@ impl PinLockModal {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             let outcome = self.back_batch(frame_nr, primary_down);
-            if outcome == PinModalOutcome::Pending {
-                bp.retire_pin_input();
-                ctx.stop_dragging();
-            }
-            return outcome;
+            if outcome == PinModalOutcome::Cancelled { return outcome; }
+            // Mandatory Back clears but never removes the cover or footer.
+            bp.retire_pin_input();
+            ctx.stop_dragging();
+            self.keep_focus_visible(input_locked);
+            presses.clear();
+            armed = false;
         }
         // Native input must also have room for a complete keypad. Recovery actions
         // retain their existing path when a keyboard leaves only the footer.
@@ -2351,6 +2365,7 @@ impl PinLockModal {
                 if outcome == PinModalOutcome::Pending {
                     bp.retire_pin_input();
                     ctx.stop_dragging();
+                    self.keep_focus_visible(input_locked);
                 }
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
                 ctx.request_repaint();
@@ -2822,6 +2837,10 @@ fn paint_pin_footer(ui: &Ui, rect: Rect, label: &str, hint: &str, scale: f32, in
     let galley = pin_footer_galley(&p, text, label, hint, scale, ink);
     let pos = Align2::CENTER_CENTER.anchor_size(text.center(), galley.size()).min;
     p.galley(pos, galley, ink);
+}
+
+fn pin_app_surface_covered(exiting: bool, launch_popup: bool, ingame_overlay: bool) -> bool {
+    exiting || launch_popup || ingame_overlay
 }
 
 fn sanitize_scale(scale: f32) -> f32 {
@@ -5355,6 +5374,95 @@ mod tests {
         assert!(matches!(cue, Some(Cue::Back)));
         assert_eq!(modal.entered_len(), 0);
         assert!(!ctrl.is_configured());
+    }
+
+    #[test]
+    fn w52_m28o_app_overlay_cover_retires_draft_and_fences_repeated_input() {
+        assert!(!pin_app_surface_covered(false, false, false));
+        assert!(pin_app_surface_covered(true, false, false));
+        assert!(pin_app_surface_covered(false, true, false));
+        assert!(pin_app_surface_covered(false, false, true));
+
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
+        assert!(!modal.observe_entry_visibility(10, !pin_app_surface_covered(false, false, false)));
+        modal.feed_presses(&[], 10);
+        assert_eq!(modal.mandatory_frame_armed(11, true, true), (false, true));
+        for d in [4, 3, 2, 1] {
+            assert!(modal.push_digit(d, &ctrl, 100));
+        }
+        assert_eq!(modal.submit(&mut ctrl, 100), PinModalOutcome::Pending);
+        assert!(matches!(modal.stage, ConfigureStage::ConfirmSecond { .. }));
+        assert!(modal.push_digit(4, &ctrl, 101));
+
+        // Covering the PIN modal with a top-level launch popup or overlay must
+        // wipe both setup stages and fence repeated input until a quiet frame.
+        assert!(modal.observe_entry_visibility(12, !pin_app_surface_covered(false, true, false)));
+        assert_eq!(modal.entered_len(), 0);
+        assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+        assert!(modal.mandatory_input_fenced);
+
+        modal.feed_presses(&[(Press::A, false), (Press::Y, false)], 13);
+        assert!(modal.pending_presses.is_empty());
+        assert!(!modal.observe_entry_visibility(13, !pin_app_surface_covered(false, true, false)));
+        assert_eq!(modal.mandatory_frame_armed(13, false, false), (false, false));
+
+        // Uncovering still keeps held/repeated presses fenced until neutral.
+        assert!(!modal.observe_entry_visibility(14, !pin_app_surface_covered(false, false, false)));
+        modal.feed_presses(&[(Press::A, false)], 14);
+        assert!(modal.pending_presses.is_empty());
+        assert_eq!(modal.mandatory_frame_armed(14, true, modal.entry_neutral(14, true)), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(15, true, modal.entry_neutral(15, true)), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(16, true, true), (true, false));
+        assert!(!ctrl.is_configured());
+    }
+
+    #[test]
+    fn w52_m28o_wrong_attempt_scroll_resets_even_on_same_clock_tick_but_cooldown_tick_keeps_scroll() {
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Middle, Id::new("m28o-feedback"));
+        let key = Id::new(("bp-pin-feedback-offset", layer));
+        let same_tick = std::time::Instant::now();
+        let mut prev = None;
+
+        PinFeedbackPresentation::new(true, Some(PinFeedback::WrongAttempts { remaining: 2 }), Some(same_tick))
+            .reset_if_replaced(&mut prev, &ctx, layer);
+        ctx.data_mut(|d| d.insert_temp(key, (Id::new("attempt-1"), 42.0_f32)));
+
+        // Next failed attempt on the same monotonic tick still resets scroll.
+        PinFeedbackPresentation::new(true, Some(PinFeedback::WrongAttempts { remaining: 1 }), Some(same_tick))
+            .reset_if_replaced(&mut prev, &ctx, layer);
+        assert!(ctx.data(|d| d.get_temp::<(Id, f32)>(key)).is_none());
+
+        // Cooldown countdown ticks preserve the user's scroll position.
+        PinFeedbackPresentation::new(true, Some(PinFeedback::Cooldown { remaining_secs: 5 }), Some(same_tick))
+            .reset_if_replaced(&mut prev, &ctx, layer);
+        ctx.data_mut(|d| d.insert_temp(key, (Id::new("cooldown"), 36.0_f32)));
+        PinFeedbackPresentation::new(true, Some(PinFeedback::Cooldown { remaining_secs: 4 }), Some(same_tick))
+            .reset_if_replaced(&mut prev, &ctx, layer);
+        assert_eq!(ctx.data(|d| d.get_temp::<(Id, f32)>(key)), Some((Id::new("cooldown"), 36.0_f32)));
+    }
+
+    #[test]
+    fn w52_m28o_mandatory_cancel_during_cooldown_keeps_safe_cancel_focus() {
+        use super::super::system::family_pin::{MandatoryPinTrigger, PinLockState};
+        let mut ctrl = configured_controller("1234"); // synthetic local fixture only
+        let scope = PinSessionScope::new(Some(17), 5).unwrap();
+        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        let challenge = ctrl.mandatory_challenge().unwrap();
+        let mut modal = PinLockModal::open_mandatory(challenge, 100);
+        for now in [100, 101, 102] {
+            for _ in 0..MIN_PIN_LEN {
+                assert!(modal.push_digit(9, &ctrl, now));
+            }
+            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+        }
+        assert!(matches!(ctrl.state(), PinLockState::CooldownUntil(_)));
+        assert_eq!(modal.back_batch(10, false), PinModalOutcome::Pending);
+        modal.keep_focus_visible(true);
+        assert_eq!(modal.focused_cell(), KeypadCell::Cancel);
+        assert!(modal.mandatory_input_fenced);
+        assert_eq!(ctrl.mandatory_challenge(), Some(challenge));
     }
 
 }
