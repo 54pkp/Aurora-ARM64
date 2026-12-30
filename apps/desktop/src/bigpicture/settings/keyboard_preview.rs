@@ -12,7 +12,12 @@ pub(super) struct Scope {
     wake: u64,
 }
 impl Scope {
-    pub(super) fn pointer_id(self) -> Id { osk_position_dropdown::theme_preview_focus_id().with(self) }
+    /// A held touch belongs to the painted surface on which it began. A
+    /// density or clip change can leave the button's logical rect unchanged.
+    pub(super) fn pointer_id(self, ctx: &egui::Context, clip: Rect) -> Id {
+        osk_position_dropdown::theme_preview_focus_id().with((self, ctx.pixels_per_point().to_bits(),
+            [clip.min.x, clip.min.y, clip.max.x, clip.max.y].map(f32::to_bits)))
+    }
 
     fn root_matches(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
         root(bp) && self.visit == osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)
@@ -393,6 +398,33 @@ mod tests {
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpr);
             let mut out=ctx.run_ui(raw, |ui|{
                 assert_eq!(preview.observe_button(ui.ctx(),Some(original),r,r.expand(1.)),expected);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_keyboard_preview_pointer_lease_keys_include_current_clip_and_density() {
+        let ctx = egui::Context::default();
+        let bp = BigPicture::default();
+        let original = Scope {
+            visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+            owner: 42, epoch: 3, wake: 1,
+        };
+        let clip = Rect::from_min_size(pos2(20., 20.), vec2(120., 80.));
+        // The button itself may keep the same logical rect when the surrounding
+        // clip or pixels-per-point changes; a held press must not inherit it.
+        let mut prior = None;
+        for (dpr, same_as_prior) in [(1.0, false), (1.0, true), (1.5, false), (1.5, true)] {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let key = original.pointer_id(ui.ctx(), clip);
+                assert_eq!(prior == Some(key), same_as_prior);
+                assert_ne!(key, original.pointer_id(ui.ctx(), clip.expand(1.)));
+                assert_ne!(key, Scope { owner: 43, ..original }.pointer_id(ui.ctx(), clip));
+                assert_ne!(key, Scope { epoch: 4, ..original }.pointer_id(ui.ctx(), clip));
+                prior = Some(key);
             });
             out.textures_delta.clear();
         }

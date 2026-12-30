@@ -5818,3 +5818,113 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
         assert_eq!(bp.focus.current, bp.settings.root_row_ids.first().copied());
     });
 }
+
+// Drive the actual Keyboard page, not a hand-built row list or a forced target.
+// Inputs are synthetic; never select the Points Shop or dispatch an OSK key.
+#[test]
+fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
+    use crate::bigpicture::Press;
+    with_slim_settings_host(|_, app| {
+        // Keep the offline fixture client and isolated preview profile. Only its
+        // in-memory frame snapshot is signed in, so the real gated shop row exists.
+        app.demo = false;
+        app.state = client::State::default();
+        for event in [client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: 17, account: "keyboard-fixture".into() },
+            client::Event::LaunchEpoch { owner: 17, epoch: 3 },
+            client::Event::Link(client::Link::Online)] { app.state.apply(&event); }
+        for (scale, density) in [(1.0_f32, 1.0_f32), (1.42, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            bp.settings.accessibility_loaded = true;
+            bp.settings.osk_prefs_loaded = true;
+            let before = bp.settings.osk_prefs.clone();
+            notifications::publish_osk_prefs(&ctx, &before);
+            let theme = osk_position_dropdown::theme_root_focus_id();
+            let preview = osk_position_dropdown::theme_preview_focus_id();
+            let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+            let mut now = 1.0;
+            let mut paint = |bp: &mut BigPicture, direction: Option<Dir>, a: bool, b: bool,
+                events: Vec<egui::Event>, dpr: f32| {
+                now += 0.1;
+                bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+                let mut raw = egui::RawInput { focused: true, screen_rect: Some(screen),
+                    time: Some(now), events, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut direction = direction;
+                let mut presses: Vec<_> = [(Press::A, a), (Press::B, b)].into_iter()
+                    .filter_map(|(p, down)| down.then_some((p, false))).collect();
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, true);
+                    if input.blocks_background { bp.focus.pause_frame(); } else {
+                        bp.focus.begin(ui, direction.take(), presses.iter().any(|(p, _)| *p == Press::A));
+                    }
+                    presses.clear();
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: scale, view: screen, pad: 24.0, now, x: false, y: false, lt: false,
+                        rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    page(bp, ui, &mut f);
+                    draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
+                    bp.focus.end(&[nav_id(KEYBOARD)], super::super::top_search_id());
+                });
+                out.textures_delta.clear();
+                assert!(actions.is_empty(), "preview must not dispatch a keyboard, preferences or Store action");
+                assert_eq!(bp.page(), Page::Settings);
+                assert_eq!(bp.settings.section, KEYBOARD);
+                assert_eq!(bp.settings.osk_prefs, before);
+                assert!(!bp.settings.osk_theme_dropdown.is_open() && !bp.osk_open());
+                (bp.focus.current, bp.settings.keyboard_preview.is_open())
+            };
+            let neutral = |bp: &mut BigPicture, frame: &mut dyn FnMut(&mut BigPicture,
+                Option<Dir>, bool, bool, Vec<egui::Event>, f32) -> (Option<Id>, bool)| {
+                frame(bp, None, false, false, vec![], density);
+            };
+            neutral(&mut bp, &mut paint);
+            neutral(&mut bp, &mut paint);
+            assert_eq!(paint(&mut bp, Some(Dir::Right), false, false, vec![], density), (Some(theme), false));
+            neutral(&mut bp, &mut paint);
+            assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], density), (Some(shop), false));
+            assert_eq!(paint(&mut bp, Some(Dir::Up), false, false, vec![], density), (Some(theme), false));
+            assert_eq!(paint(&mut bp, Some(Dir::Right), true, false, vec![], density), (Some(preview), false),
+                "moving horizontally must not replay mixed A");
+            assert_eq!(paint(&mut bp, Some(Dir::Left), false, false, vec![], density), (Some(theme), false));
+            assert_eq!(paint(&mut bp, Some(Dir::Right), false, false, vec![], density), (Some(preview), false));
+            neutral(&mut bp, &mut paint);
+            assert!(paint(&mut bp, None, true, false, vec![], density).1, "fresh A must open the preview");
+            neutral(&mut bp, &mut paint);
+            assert_eq!(paint(&mut bp, None, false, true, vec![], density), (Some(preview), false));
+            neutral(&mut bp, &mut paint);
+            assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], density), (Some(shop), false));
+
+            // Use the exact *painted* button, not a reference pixel, at each
+            // scale. Releasing an old contact after a settled DPR change cannot
+            // open; a separate fresh touchscreen tap must still work.
+            neutral(&mut bp, &mut paint);
+            let pos = ctx.read_response(preview).expect("visible independent button").rect.center();
+            let touch = |pos, pressed| vec![
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos, force: None },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            assert!(!paint(&mut bp, None, false, false, touch(pos, true), density).1);
+            let new_dpr = density + 0.25;
+            for _ in 0..2 { assert!(!paint(&mut bp, None, false, false, vec![], new_dpr).1); }
+            assert!(!paint(&mut bp, None, false, false, touch(pos, false), new_dpr).1);
+            paint(&mut bp, None, false, false, vec![], new_dpr);
+            let pos = ctx.read_response(preview).expect("new density button").rect.center();
+            assert!(!paint(&mut bp, None, false, false, touch(pos, true), new_dpr).1);
+            assert!(paint(&mut bp, None, false, false, touch(pos, false), new_dpr).1);
+            assert!(!crate::builtin::store::Store::native_points_present(&ctx));
+        }
+    });
+}
