@@ -7680,3 +7680,7 @@
 "Copy availability recheck failed." = "Не удалось повторно проверить доступность копии."
 "No verified CPU, GPU or system power-limit range or readback." = "Для ЦП, ГП и системы не подтверждены ни диапазон лимита мощности, ни его текущее значение по данным устройства."
 "Use a performance profile for policy, not watts." = "Профиль производительности задаёт политику энергопотребления, а не лимит мощности в ваттах."
+
+# M21C runtime views
+"Swap Quick Chat Options" = "Поменять местами варианты быстрых сообщений"
+"Waiting for the approved game stream" = "Ожидание разрешённого видеопотока игры"

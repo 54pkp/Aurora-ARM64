@@ -7563,3 +7563,7 @@
 "Copy availability recheck failed." = "No se pudo volver a comprobar la disponibilidad de la copia."
 "No verified CPU, GPU or system power-limit range or readback." = "No se ha verificado el rango del límite de potencia ni la lectura de su valor actual para la CPU, la GPU o el sistema."
 "Use a performance profile for policy, not watts." = "El perfil de rendimiento permite elegir la política de energía, no fijar un límite en vatios."
+
+# M21C runtime views
+"Swap Quick Chat Options" = "Intercambiar opciones de chat rápido"
+"Waiting for the approved game stream" = "Esperando el flujo de vídeo del juego autorizado"

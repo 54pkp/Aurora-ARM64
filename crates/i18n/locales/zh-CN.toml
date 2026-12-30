@@ -7557,3 +7557,7 @@
 "Copy availability recheck failed." = "未能重新检查副本是否可用。"
 "No verified CPU, GPU or system power-limit range or readback." = "CPU、GPU 和系统的功耗上限范围及当前上限读数均未得到验证。"
 "Use a performance profile for policy, not watts." = "用性能配置选择电源策略，而不是设置具体瓦数。"
+
+# M21C runtime views
+"Swap Quick Chat Options" = "交换快速聊天选项"
+"Waiting for the approved game stream" = "正在等待已授权的游戏画面流"
