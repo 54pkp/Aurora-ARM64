@@ -268,9 +268,15 @@ pub(in crate::bigpicture) fn layout_reader_view_hint(p:&egui::Painter,room:f32,s
     let plus=Rect::from_min_size(pos2(first.right()+gap,0.0),vec2(0.48*h,h));
     let last=Rect::from_min_size(pos2(plus.right()+gap,0.0),vec2(widths[1],h));
     let gap_text=8.0*s;
-    let inline=room-last.right()-gap_text>=140.0*s;
+    // Independent text and UI scales can make a localized hint far wider
+    // than the control-scaled heuristic. Give wrapped labels the whole row
+    // rather than packing them beside the chord into a narrow strip.
+    let text=t!("Toggle screen reader on this page").to_owned();
+    let inline_room=room-last.right()-gap_text;
+    let inline=inline_room>=140.0*s
+        && p.layout_no_wrap(text.clone(),font.clone(),egui::Color32::PLACEHOLDER).size().x<=inline_room;
     let x=if inline{last.right()+gap_text}else{0.0};
-    let action=p.layout(t!("Toggle screen reader on this page").into(),font,egui::Color32::PLACEHOLDER,(room-x).max(1.0));
+    let action=p.layout(text,font,egui::Color32::PLACEHOLDER,(room-x).max(1.0));
     let y=if inline{(h-action.size().y).max(0.0)*0.5}else{h+5.0*s};
     Some(ReaderViewHint{keys:[first,last],plus,at:pos2(x,y),height:h.max(y+action.size().y),action})
 }
@@ -362,6 +368,17 @@ fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_tex
             format!("{} {}%",which.label(),which.get(prefs))}
     })
 }
+// A label is an attestation of the painted control, not simply a lookup
+// of the most recently saved preference. Reject missing/NaN/wrong thumbs.
+fn matches_text_thumb(slider: &WideSlider, fraction: Option<f32>, shown: u8) -> bool {
+    let min = TEXT_SCALE_STEPS[0];
+    let max = TEXT_SCALE_STEPS[TEXT_SCALE_STEPS.len()-1];
+    slider.enabled && slider.kind == WideSliderKind::TextScale
+        && slider.steps == TEXT_SCALE_STEPS.len() && (min..=max).contains(&shown)
+        && fraction.is_some_and(|f| (0.0..=1.0).contains(&f)
+            && (f - f32::from(shown-min)/f32::from(max-min)).abs() <= 1e-5)
+}
+
 fn public_row_label(
     row: &Row, cfg: &AccessibilityConfig, reduced_motion: bool, shown_text_pct: u8,
     text_preview: Option<(u8, u8)>, filter_feedback: Option<FilterOutputFeedback>,
@@ -377,10 +394,9 @@ fn public_row_label(
         *expected == cfg.ui_text_scale_pct && (100..=150).contains(next)
     });
     let label = if key == "disp-acc-text-scale" {
-        let Row::Choice { value, wide_slider: Some(slider), .. } = row else { return None };
+        let Row::Choice { value, wide_slider: Some(slider), slider_fraction, .. } = row else { return None };
         let shown = draft.map_or(cfg.ui_text_scale_pct, |(_, next)| next);
-        if !slider.enabled || slider.kind != WideSliderKind::TextScale
-            || !(100..=150).contains(&shown) || shown != shown_text_pct
+        if !matches_text_thumb(slider, *slider_fraction, shown) || shown != shown_text_pct
             || *value != format!("{shown}%") {
             return None;
         }
@@ -416,6 +432,29 @@ fn public_row_label(
         let name = t!("Mono Audio");
         if *enabled { format!("{name} {}", on_off(*on)) } else { name.to_owned() }
     } else {
+        let prefs = cfg.reader_settings();
+        match key {
+            "disp-acc-high-contrast" | "disp-acc-reduced-motion" | "disp-reader-enabled" => {
+                let expected = match key {
+                    "disp-acc-high-contrast" => cfg.high_contrast,
+                    "disp-acc-reduced-motion" => reduced_motion,
+                    _ => prefs.enabled,
+                };
+                let Row::Toggle { on, enabled: true, .. } = row else { return None };
+                if *on != expected { return None; }
+            }
+            LANGUAGE_ROW => {
+                let Row::Choice { value, wide_slider: None, step, .. } = row else { return None };
+                let menu = step.menu.as_ref()?;
+                let (wire, caption) = menu.selected.and_then(|i| menu.entries.get(i))?;
+                let expected = language_caption(prefs.language, i18n::language());
+                if wire != prefs.language.wire() || *caption != expected || *value != expected {
+                    return None;
+                }
+            }
+            "disp-reader-retry" if !matches!(row, Row::Button { .. }) => return None,
+            _ => {}
+        }
         if let Some(which) = Slider::ALL.into_iter().find(|which| which.key() == key) {
             let Row::Choice { value, wide_slider: Some(slider), slider_fraction, .. } = row
                 else { return None; };
@@ -512,13 +551,18 @@ fn display_scale_label(
                 else { on_off(false).to_owned() };
             (key, format!("{name} {status}"), preview.and_then(|p| p.view()).is_some())
         }
-        Row::Choice { key, value, wide_slider: Some(slider), .. } if slider.enabled => {
+        Row::Choice { key, value, wide_slider: Some(slider), slider_fraction, .. } if slider.enabled => {
             let (name, pct, edited) = match (key.as_str(), slider.kind) {
-                ("disp-acc-text-scale", WideSliderKind::TextScale) if (100..=150).contains(&text) =>
+                ("disp-acc-text-scale", WideSliderKind::TextScale) if matches_text_thumb(slider, *slider_fraction, text) =>
                     (t!("UI Text Scale"), text, preview.and_then(|p| p.text()).is_some()),
                 ("gen-scale", WideSliderKind::ViewScale) => {
                     let ViewScalePreference::Manual(size) = shown_view? else { return None; };
-                    if !(0.85..=1.5).contains(&size) { return None; }
+                    let fraction = (*slider_fraction)?;
+                    if !(0.85..=1.5).contains(&size) || !(0.0..=1.0).contains(&fraction)
+                        || slider.steps != super::super::account::SIZES.len()
+                        || (super::super::account::view_slider_fraction(size) - fraction).abs() > 1e-5 {
+                        return None;
+                    }
                     (t!("Interface size"), (size * 100.0).round() as u8, preview.and_then(|p| p.view()).is_some())
                 }
                 _ => return None,
@@ -616,9 +660,9 @@ mod tests{
     fn w52_reader_view_hint_actual_native_geometry_remains_below_original_toggle(){
         let ctx=egui::Context::default();
         for scale in [1.0,1.25,1.42,1.5]{
-            for room in [110.0,190.0,400.0]{
+            for (room,text_zoom) in [(110.0,1.0),(190.0,1.0),(400.0,1.0),(110.0,1.5),(190.0,1.5),(400.0,1.5)]{
                 let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
-                    let hint=layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0*scale)).unwrap();
+                    let hint=layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0*scale*text_zoom)).unwrap();
                     let base=Rect::from_min_size(pos2(10.0,20.0),vec2(room,76.0*scale));
                     let origin=pos2(base.left(),base.bottom()+3.0*scale);
                     let hint_area=Rect::from_min_size(origin,vec2(room,hint.height));
@@ -837,10 +881,15 @@ mod tests{
         let ctx = egui::Context::default();
         let scope = arb::Scope { owner: 1, login: 2, visit: 3, layer: arb::Layer::Page };
         let auto = ViewScalePreference::Auto { restore: 1.0 };
-        let slider = |key: &str, kind, value: &str| use_wide_slider(
-            choice(key, "private title", "private note", value.into(), false, false,
+        let slider = |key: &str, kind, value: &str| {
+            let pct = value.trim_end_matches('%').parse::<u8>().unwrap_or(100);
+            let fraction = if kind == WideSliderKind::ViewScale {
+                super::super::super::account::view_slider_fraction(f32::from(pct)/100.0)
+            } else { (f32::from(pct)-100.0)/50.0 };
+            use_wide_slider(choice(key, "private title", "private note", value.into(), false, false,
                 step_act(|_,_,_,_| panic!("reader cannot change a preference"))),
-            WideSlider { kind, steps: 6, enabled: true }, 0.0);
+                WideSlider { kind, steps: 6, enabled: true }, fraction)
+        };
         for pct in [85_u8, 100, 115, 125, 130, 150] {
             let manual = ViewScalePreference::Manual(f32::from(pct) / 100.0);
             let draft = SettingsScalePreview { section:DISPLAY, frame:ctx.cumulative_frame_nr(), visit:3,
@@ -892,7 +941,7 @@ mod tests{
         let slider = |value:u8, kind| use_wide_slider(
             choice("disp-acc-text-scale", "private fixture", "private note", format!("{value}%"), false, false,
                 step_act(|_,_,_,_| panic!("reading never changes text scale"))),
-            WideSlider { kind, steps: 6, enabled: true }, 0.0);
+            WideSlider { kind, steps: 6, enabled: true }, (f32::from(value)-100.0)/50.0);
         let save = action_row("disp-scale-save", icons::CHECK, "private fixture", act(|_,_,_|{}));
         let cancel = action_row("disp-scale-cancel", icons::X, "private fixture", act(|_,_,_|{}));
         let name = t!("UI Text Scale");
@@ -915,6 +964,38 @@ mod tests{
         assert!(public_row_label(&slider(125,WideSliderKind::ViewScale), &cfg,false,125,Some((100,125)),None).is_none());
         assert!(public_row_label(&slider(100,WideSliderKind::TextScale), &cfg,false,125,Some((100,125)),None).is_none());
         assert!(public_row_label(&save,&cfg,false,125,Some((115,125)),None).is_none());
+    }
+
+    #[test]
+    fn m28g_accessibility_reader_rejects_stale_toggle_language_and_text_thumb() {
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:1,since:2,in_game:false,wake:0};
+        let mut cfg=AccessibilityConfig::default();
+        let mut prefs=cfg.reader_settings();
+        prefs.enabled=true;
+        prefs.language=ReaderLanguage::French;
+        cfg.set_reader_settings(prefs);
+        for (key,expected) in [("disp-reader-enabled",true),("disp-acc-high-contrast",false),
+            ("disp-acc-reduced-motion",true)] {
+            let mut row=toggle(key,"synthetic","",expected,act(|_,_,_|{}));
+            assert!(public_row_label(&row,&cfg,true,100,None,None).is_some());
+            if let Row::Toggle{on,..}=&mut row{*on=!*on;}
+            assert!(public_row_label(&row,&cfg,true,100,None,None).is_none());
+            if let Row::Toggle{on,enabled,..}=&mut row{*on=expected;*enabled=false;}
+            assert!(public_row_label(&row,&cfg,true,100,None,None).is_none());
+        }
+        let mut language=language_row(prefs,scope);
+        assert!(public_row_label(&language,&cfg,true,100,None,None).is_some());
+        if let Row::Choice{step,..}=&mut language{step.menu.as_mut().unwrap().selected=Some(0);}
+        assert!(public_row_label(&language,&cfg,true,100,None,None).is_none());
+        let mut text=use_wide_slider(choice("disp-acc-text-scale","","","125%".into(),false,false,
+            step_act(|_,_,_,_|{})),WideSlider{kind:WideSliderKind::TextScale,steps:6,enabled:true},0.5);
+        assert!(public_row_label(&text,&cfg,true,125,Some((100,125)),None).is_some());
+        assert!(display_scale_label(&text,None,125,None,None).is_some());
+        for fraction in [None,Some(f32::NAN),Some(0.0),Some(0.8)] {
+            if let Row::Choice{slider_fraction,..}=&mut text{*slider_fraction=fraction;}
+            assert!(public_row_label(&text,&cfg,true,125,Some((100,125)),None).is_none());
+            assert!(display_scale_label(&text,None,125,None,None).is_none());
+        }
     }
 
     #[test]

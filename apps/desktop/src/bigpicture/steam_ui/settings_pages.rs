@@ -3880,6 +3880,33 @@ mod row_renderer {
         }
     }
 
+    // The noninteractive reader chord belongs to the measured toggle card
+    // for scroll following, never to its hit target. If the combined card
+    // cannot fit, retain the actual toggle range rather than hiding it.
+    fn reader_hint_focus_span(row: (Id, f32, f32), full_bottom: f32, view: f32) -> (Id, f32, f32) {
+        let (id, top, bottom) = row;
+        if top.is_finite() && bottom.is_finite() && full_bottom.is_finite()
+            && view.is_finite() && top < bottom && bottom <= full_bottom
+            && full_bottom-top <= view {
+            (id, top, full_bottom)
+        } else {
+            row
+        }
+    }
+
+    #[test]
+    fn m28g_reader_chord_reveal_includes_measured_hint_only_when_it_fits() {
+        let id=Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-enabled"));
+        for zoom in [1.0,1.25,1.5] {
+            let row=(id,20.0,20.0+76.0*zoom);
+            let full=row.2+45.0*zoom;
+            assert_eq!(reader_hint_focus_span(row,full,full-row.1+1.0),(id,row.1,full));
+            assert_eq!(reader_hint_focus_span(row,full,row.2-row.1),row);
+            assert_eq!(reader_hint_focus_span(row,row.2-1.0,300.0),row);
+            assert_eq!(reader_hint_focus_span(row,f32::NAN,300.0),row);
+        }
+    }
+
     #[test]
     fn w52_power_group_bands_scroll_with_the_first_control_at_all_text_scales() {
         let ctx = egui::Context::default();
@@ -6504,6 +6531,18 @@ mod row_renderer {
                         } else {
                             register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, action_rect, &label)
                         };
+                        if reader_hint.is_some() {
+                            let bounds = reader_hint_focus_span(
+                                (id, action_rect.top()-row_top, action_rect.bottom()-row_top),
+                                r.bottom()-row_top, row_clip.height()-8.0*s);
+                            if let Some(last)=rendered_rows.last_mut().filter(|row| row.0==id) {
+                                *last=bounds;
+                            }
+                            if let Some(first)=first_row.as_mut().filter(|row| row.0==id) {
+                                *first=bounds;
+                            }
+                            if hit.focused { reveal=Some(bounds); }
+                        }
                         let toggle_row = if nickname_preview {
                             Rect::from_min_max(shown.min, pos2(shown.right(), (shown.top()+base_h).min(shown.bottom())))
                         } else { shown };

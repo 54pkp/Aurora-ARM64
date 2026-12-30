@@ -108,6 +108,23 @@ fn instance_ended(birth: u64, stat: std::io::Result<String>) -> bool {
     }
 }
 
+// Unlike the general Steam availability check, this verdict is tied to the
+// exact client that was alive before delegation. A replacement is not proof
+// the old request is still being serviced, and only complete idle snapshots
+// can advance the grace period.
+fn original_client_lost(
+    since: &mut Option<Instant>,
+    now: Instant,
+    observed: Option<Launch>,
+    exact_exit: impl FnOnce() -> bool,
+) -> bool {
+    if observed != Some(Launch::Other) || !exact_exit() {
+        *since = None;
+        return false;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= Duration::from_secs(5)
+}
+
 pub(super) fn live_start(pid: u32) -> Option<u64> {
     process_start(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
@@ -705,6 +722,7 @@ pub(super) fn follow(
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut client_gone = None;
+    let mut original_gone = None;
     // Identity for observation only; never grants permission to close Steam.
     let watched_client = original.or_else(client);
     let mut last_game = None;
@@ -792,6 +810,15 @@ pub(super) fn follow(
             return Ok(FollowOutcome { idle_client, run, terminal });
         }
         if !watch.seen {
+            if original_client_lost(&mut original_gone, now, observed, || {
+                original.is_some_and(|(pid, birth)| {
+                    // A missing procfs mount is not evidence of process exit.
+                    live_start(std::process::id()).is_some()
+                        && instance_ended(birth, std::fs::read_to_string(format!("/proc/{pid}/stat")))
+                })
+            }) {
+                return Err("The Steam client that received this request exited before the game started. Check Steam, then press Play again.".into());
+            }
             // Prefer the lightweight PID file over parsing registry.vdf every tick.
             if client().is_some() || super::steam_running() {
                 client_gone = None;
@@ -1346,6 +1373,27 @@ mod tests {
         assert_eq!(w.sample(t(10), Some(Launch::Other)), Action::Wait);
         assert_eq!(w.sample(t(12), Some(Launch::Other)), Action::Finished);
         assert!(w.confirm_finished(t(12), None, Some(Launch::Other)));
+    }
+
+    #[test]
+    fn w52_m28o_original_client_loss_requires_quiet_and_exact_exit() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let exited = || instance_ended(42, Err(io::ErrorKind::NotFound.into()));
+        let mut since = None;
+        assert!(!original_client_lost(&mut since, at(0), Some(Launch::Other), exited));
+        assert!(!original_client_lost(&mut since, at(4), Some(Launch::Other),
+            || instance_ended(42, Err(io::ErrorKind::PermissionDenied.into()))));
+        assert_eq!(since, None);
+        for noise in [None, Some(Launch::Installer), Some(Launch::Busy), Some(Launch::Game)] {
+            assert!(!original_client_lost(&mut since, at(5), Some(Launch::Other), exited));
+            assert!(!original_client_lost(&mut since, at(11), noise, || panic!("not quiet")));
+            assert_eq!(since, None);
+        }
+        assert!(!original_client_lost(&mut since, at(12), Some(Launch::Other), exited));
+        assert!(!original_client_lost(&mut since, at(16), Some(Launch::Other), exited));
+        assert!(original_client_lost(&mut since, at(17), Some(Launch::Other), exited));
+        assert!(!original_client_lost(&mut since, at(18), Some(Launch::Other), || false));
     }
 
     #[test]

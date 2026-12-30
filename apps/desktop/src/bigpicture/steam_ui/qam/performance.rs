@@ -808,6 +808,108 @@ impl DisabledSliderCaption {
     }
 }
 
+/// Measure a disabled/paused/unread Performance slider row so wrapped localized
+/// captions never overlap the neutral rail or stop legend.
+pub(crate) fn disabled_performance_slider_height(
+    p: &Painter,
+    width: f32,
+    scale: f32,
+    title: &str,
+    reason: &str,
+    has_stops: bool,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let caption = DisabledSliderCaption::measure(p, width, s, title, reason);
+    let base = if has_stops { 76.0 } else { 64.0 };
+    let caption_bottom = if caption.stacked {
+        caption.stacked_caption_end()
+    } else {
+        20.0 * s + 0.5 * caption.title.size().y.max(caption.reason.size().y) + 3.0 * s
+    };
+    let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
+    let legend = if has_stops {
+        p.fonts_mut(|fonts| fonts.row_height(&w::font_bold(10.0 * s)))
+    } else {
+        0.0
+    };
+    let min_rail_y = caption_bottom + radius + 2.0 * s;
+    let needed = ((min_rail_y + radius + legend + s) / s).ceil();
+    (base + caption.extra_height()).max(needed)
+}
+
+/// Paint a disabled, paused, pending, or unread Performance slider. Renders
+/// only the neutral unfilled track and passive stop labels — never a selected
+/// thumb, blue active fill, active tick, or focus highlight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_disabled_performance_slider(
+    p: &Painter,
+    rect: Rect,
+    title: &str,
+    reason: &str,
+    stops: &[&str],
+    scale: f32,
+    opacity: f32,
+) {
+    let visible = rect.intersect(p.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() {
+        return;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let p = p.with_clip_rect(visible);
+    paint_qam_field_surface(&p, rect, false, s);
+    let caption = DisabledSliderCaption::measure(&p, rect.width(), s, title, reason);
+    let (inset_left, inset_right) = performance_rail_insets(rect.width(), s);
+    let left = rect.left() + inset_left;
+    let right = rect.right() - inset_right;
+    let width = right - left;
+    let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
+    let has_stops = (2..=8).contains(&stops.len());
+    let legend_font = w::font_bold(10.0 * s);
+    let legend_h = if has_stops {
+        p.fonts_mut(|fonts| fonts.row_height(&legend_font))
+    } else {
+        0.0
+    };
+    let caption_bottom = if caption.stacked {
+        caption.stacked_caption_end()
+    } else {
+        20.0 * s + 0.5 * caption.title.size().y.max(caption.reason.size().y) + 3.0 * s
+    };
+    let rail_y = (rect.bottom() - if has_stops {
+        (30.0 * s).max(radius + legend_h + s)
+    } else {
+        (18.0 * s).max(radius + s)
+    }).max(rect.top() + caption_bottom + radius + 2.0 * s);
+    let track_height = SpMetrics::SLIDER_TRACK_HEIGHT * s;
+    let rail_clip = caption.rail_clip(rect).intersect(visible);
+    if width > 2.0 * radius && rail_y + track_height * 0.5 <= rect.bottom() && rail_clip.is_positive() {
+        let mut disabled = p.with_clip_rect(rail_clip);
+        disabled.set_opacity(opacity * 0.55);
+        let rail = Rect::from_min_max(
+            pos2(left, rail_y - track_height * 0.5),
+            pos2(right, rail_y + track_height * 0.5),
+        );
+        // Unfilled neutral rail only: never depict a selected stop, blue fill,
+        // upright active tick, or handle circle for an unavailable/paused slider.
+        disabled.rect_filled(rail, paint::radius(track_height * 0.5), SpPalette::SLIDER_TRACK_UNFILLED);
+        let travel = rail.shrink2(egui::vec2(radius, 0.0));
+        let legend_y = rail_y + radius;
+        if has_stops && travel.is_positive() && legend_y + legend_h <= rect.bottom() {
+            let ink = Color32::from_rgb(150, 150, 150);
+            let step = travel.width() / (stops.len() - 1) as f32;
+            for (i, stop) in stops.iter().enumerate() {
+                let (x, align, text_width) = match (stops.len(), i) {
+                    (2, 0) => (left, Align2::LEFT_TOP, (0.45 * width).max(1.0)),
+                    (2, _) => (right, Align2::RIGHT_TOP, (0.45 * width).max(1.0)),
+                    _ => (travel.left() + i as f32 * step, Align2::CENTER_TOP, (step * 0.9).min(48.0 * s).max(1.0)),
+                };
+                paint::line(&disabled, pos2(x, legend_y), align, stop, legend_font.clone(), ink, text_width);
+            }
+        }
+    }
+    caption.paint(&p, rect, opacity);
+}
+
 /// Overlay labels retain the existing five stops; the selected stop is already
 /// shown by the thumb, so deliberately do not repeat its text beside the title.
 #[allow(clippy::too_many_arguments)]
@@ -911,6 +1013,10 @@ pub(crate) fn paint_performance_slider(
     if !primitives::rect_is_finite(rect) || !visible.is_positive() {
         return Rect::NOTHING;
     }
+    // Invalid projections must look disabled and issue no focus highlight or
+    // input target. Only a normalized finite fraction from the typed host admits a thumb.
+    let fraction = fraction.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
+    let focused = focused && fraction.is_some();
     let s = primitives::sanitize_scale(scale);
     let p = p.with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
@@ -961,9 +1067,6 @@ pub(crate) fn paint_performance_slider(
     let rail_clip = Rect::from_min_max(pos2(rect.left(), rail_clip_top), rect.right_bottom())
         .intersect(visible);
     let rail_painter = p.with_clip_rect(rail_clip);
-    // Invalid projections must look disabled and issue no input target.
-    // Only a normalized finite fraction from the typed host admits a thumb.
-    let fraction = fraction.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
     let travel = if let Some(fraction) = fraction {
         primitives::paint_sp_slider_control(&rail_painter, rail, fraction,
             None, focused, false, s, true, motion)
@@ -2508,6 +2611,105 @@ mod tests {
                 );
                 assert!(ctx.read_response(Id::unique(("bp-qa", row))).is_none());
                 output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn m28c_disabled_and_off_performance_sliders_paint_unfilled_rail_without_thumb_or_focus() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
+        let cases: &[(&str, &str, &[&str], &[f32])] = &[
+            ("Performance overlay level", "Loading…", &["Off", "1", "2", "3", "4"], &[299.0, 402.0]),
+            ("FPS limit", "暂时无法读取实际帧率限制。请返回正在运行的游戏后重试。", &["24", "120"], &[130.0, 299.0]),
+            ("Scaling mode", "Waiting for a runtime receipt", &["Auto", "Integer", "Fit", "Stretch", "Fill"], &[145.0, 299.0, 402.0]),
+            ("Scaling filter", "Read-only", &["Linear", "Pixel", "FSR"], &[299.0, 402.0]),
+            ("Sharpness", "Impossible de lire les paramètres actuels.", &[], &[140.0, 299.0]),
+        ];
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for &(title, reason, stops, widths) in cases {
+                for &width in widths {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut row = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let has_stops = (2..=8).contains(&stops.len());
+                        let h = disabled_performance_slider_height(
+                            ui.painter(), width * s, s, title, reason, has_stops,
+                        );
+                        assert!(h >= if has_stops { 76.0 } else { 64.0 });
+                        row = Rect::from_min_size(pos2(36.0, 40.0), vec2(width * s, h * s));
+                        paint_disabled_performance_slider(ui.painter(), row, title, reason, stops, s, 1.0);
+                    });
+                    out.textures_delta.clear();
+                    let rails: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
+                        Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
+                            && row.contains_rect(r.rect)
+                            && (r.rect.height() - SpMetrics::SLIDER_TRACK_HEIGHT * s).abs() < 0.01 => Some(r.rect),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(rails.len(), 1, "{title} @ w={width} s={s}: expected one neutral rail");
+                    for draw in &out.shapes {
+                        match &draw.shape {
+                            Shape::Circle(c) => panic!(
+                                "{title} @ w={width} s={s}: disabled slider must never paint thumb circle at {:?}",
+                                c.center
+                            ),
+                            Shape::Rect(r) => {
+                                assert_ne!(r.fill, SpPalette::BLUE_8, "{title}: no active blue fill");
+                                assert_ne!(r.fill, SpPalette::GREYNEUTRAL_8, "{title}: no focus highlight");
+                            }
+                            Shape::LineSegment { points, stroke } => {
+                                assert_ne!(stroke.color, SpPalette::BLUE_8, "{title}: no active blue tick");
+                                assert!((points[0].x - points[1].x).abs() > 0.01,
+                                    "{title}: no upright tick line");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let find = |text: &str| out.shapes.iter().find_map(|draw| match &draw.shape {
+                        Shape::Text(t) if t.galley.text() == text => Some((
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                            draw.clip_rect,
+                            t.galley.elided,
+                        )),
+                        _ => None,
+                    });
+                    let (title_box, title_clip, title_elided) = find(title).expect("title painted");
+                    let (reason_box, reason_clip, reason_elided) = find(reason).expect("reason painted");
+                    assert!(!title_elided && !reason_elided);
+                    assert!(title_clip.expand(0.5).contains_rect(title_box));
+                    assert!(reason_clip.expand(0.5).contains_rect(reason_box));
+                    assert!(title_box.bottom() < rails[0].top() + 0.01);
+                    assert!(reason_box.bottom() < rails[0].top() + 0.01);
+                }
+            }
+
+            // Even when a caller passes focused=true, an Off or invalid fraction
+            // must paint no focus highlight, no blue fill, no thumb, and return NOTHING.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            for invalid in [None, Some(f32::NAN), Some(-0.25), Some(1.25)] {
+                let mut bar = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let h = paired_performance_row_height(ui.painter(), 299.0 * s, s, "FPS limit", "Off (120 Hz)");
+                    let row = Rect::from_min_size(pos2(36.0, 40.0), vec2(299.0 * s, h * s));
+                    bar = paint_performance_slider(
+                        ui.painter(), row, "FPS limit", "Off (120 Hz)", invalid,
+                        &["24", "120"], true, s, None,
+                    );
+                });
+                out.textures_delta.clear();
+                assert_eq!(bar, Rect::NOTHING);
+                for draw in &out.shapes {
+                    match &draw.shape {
+                        Shape::Circle(_) => panic!("off/invalid slider must not paint a thumb"),
+                        Shape::Rect(r) => {
+                            assert_ne!(r.fill, SpPalette::BLUE_8);
+                            assert_ne!(r.fill, SpPalette::GREYNEUTRAL_8, "off/invalid slider must not paint focus surface");
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }

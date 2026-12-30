@@ -128,6 +128,20 @@ impl Decoder {
         }
         Ok(Self(st))
     }
+    /// Restore exactly the same 48 kHz mono state as new(), using the
+    /// allocation already owned by this Decoder. Opus create itself calls
+    /// init; init clears and initializes that same caller-owned storage.
+    pub(crate) fn reset(&mut self) -> bool {
+        // SAFETY: this pointer was created for mono by Decoder::new, is
+        // exclusively owned and has sufficient size for the identical shape.
+        unsafe { sys::opus_decoder_init(self.0, SAMPLE_RATE as i32, 1) == sys::OPUS_OK }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_identity(&self) -> usize {
+        self.0 as usize
+    }
+
     /// Opus packets can decode to up to 120 ms, split by mixer into 20 ms.
     pub fn decode(&mut self, p: &[u8], out: &mut [f32]) -> Result<usize, String> {
         if !valid_packet(p) || out.len() < FRAME {
@@ -299,6 +313,32 @@ mod tests {
             total += samples;
         }
         assert_eq!(total as u64 * 1000, 140 * 20 * u64::from(SAMPLE_RATE));
+    }
+
+    #[test]
+    fn m28k_decoder_reinitialization_reuses_storage_and_matches_fresh_state() {
+        let mut encoder = Encoder::new().unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let mut pcm = [0.0; MAX_DECODED];
+        let identity = decoder.allocation_identity();
+        for tick in 0..4 {
+            let n = encoder.encode(&synthetic_speech(tick), &mut packet).unwrap();
+            assert_eq!(decoder.decode(&packet[..n], &mut pcm).unwrap(), FRAME);
+        }
+        assert_eq!(decoder.conceal(&mut pcm).unwrap(), FRAME);
+        // Fresh decoder of the same input shape is the previous reset
+        // behavior. The reused native allocation must have that exact state.
+        let mut fresh = Decoder::new().unwrap();
+        assert!(decoder.reset());
+        assert_eq!(decoder.allocation_identity(), identity);
+        for tick in 4..8 {
+            let n = encoder.encode(&synthetic_speech(tick), &mut packet).unwrap();
+            let mut expected = [0.0; MAX_DECODED];
+            assert_eq!(decoder.decode(&packet[..n], &mut pcm).unwrap(), FRAME);
+            assert_eq!(fresh.decode(&packet[..n], &mut expected).unwrap(), FRAME);
+            assert_eq!(&pcm[..FRAME], &expected[..FRAME]);
+        }
     }
 
     #[test]

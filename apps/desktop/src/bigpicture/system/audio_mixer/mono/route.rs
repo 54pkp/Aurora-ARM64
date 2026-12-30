@@ -5,7 +5,7 @@
 //! stereo inlet and the physical sink's own channel map:
 //! https://docs.pipewire.org/page_module_loopback.html
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{NODE_PREFIX as PREFIX, RECEIPT_AGE};
 use std::time::Instant;
@@ -229,35 +229,45 @@ impl Graph {
         }
         Some(Target { node, device_id, device_serial, ports })
     }
-    fn no_bypass(&self, target: &Target, outlet: &Node) -> bool {
-        // The default may have been selected but an existing playback stream
-        // can still be wired directly to the physical speaker (e.g. an
-        // explicit per-app override). Such a bypass is not mono confirmation.
-        // Never take ownership of those external stream links or migrate them.
-        // A live player can already be routed to a second hardware sink
-        // while both default interfaces still report our inlet. Other idle
-        // sinks and monitor/capture links are not a bypass. Inspect the graph
-        // already sampled; never open, move or mute an external stream.
-        // A live edge to another nonvirtual playback sink is still a
-        // bypass when its device metadata disappears during hot unplug or
-        // re-enumeration. Requiring a fully resolved device here would turn
-        // that torn external output into a false affirmative Mono receipt.
-        let hardware: BTreeSet<_> = self.rows.iter()
-            .filter(|r| interface(r, "Node")
-                && matches!(props(r)["media.class"].as_str(), Some("Audio/Sink" | "Audio/Duplex"))
-                && !flag(&props(r)["node.virtual"]))
-            .filter_map(id).collect();
-        self.rows.iter().filter(|r| interface(r, "Link")).all(|link| {
+    fn playback_readback(&self, target: &Target, outlet: &Node) -> Readback {
+        // A playing application can be moving to another output while both
+        // default APIs still name our inlet. A dangling playback edge neither
+        // proves a bypass nor proves that playback still traverses mono.
+        let mut hardware = BTreeSet::new();
+        let mut players = BTreeSet::new();
+        let mut destinations = BTreeMap::new();
+        for row in self.rows.iter().filter(|r| interface(r, "Node")) {
+            let Some(node) = id(row) else { continue };
+            let p = props(row);
+            let class = p["media.class"].as_str().filter(|s| !s.is_empty());
+            // Duplicate node IDs have no unambiguous destination class.
+            destinations.entry(node).and_modify(|known| *known = false).or_insert(class.is_some());
+            if matches!(class, Some("Audio/Sink" | "Audio/Duplex")) && !flag(&p["node.virtual"]) {
+                hardware.insert(node);
+            }
+            if class == Some("Stream/Output/Audio") {
+                players.insert(node);
+            }
+        }
+        let mut readback = Readback::Confirmed;
+        for link in self.rows.iter().filter(|r| interface(r, "Link")) {
             let info = &link["info"];
+            let source = integer(&info["output-node-id"]);
             let sink = integer(&info["input-node-id"]);
             if sink == Some(target.node.id) {
-                integer(&info["output-node-id"]) == Some(outlet.id)
-            } else {
-                // An existing link need not already be audible; no affirmative
-                // system-wide receipt while it is paused, negotiating or torn.
-                !sink.is_some_and(|s| hardware.contains(&s))
+                if source != Some(outlet.id) { return Readback::Revoked; }
+            } else if sink.is_some_and(|id| hardware.contains(&id)) {
+                // Active, paused and negotiating foreign hardware edges all
+                // disprove the graph, even if another edge is unresolved.
+                return Readback::Revoked;
+            } else if source.is_some_and(|id| players.contains(&id))
+                && !sink.is_some_and(|id| destinations.get(&id) == Some(&true)) {
+                // Loss of a destination during hot unplug: withdraw On for
+                // the existing bounded resample. Never select or mute here.
+                readback = Readback::Unavailable;
             }
-        })
+        }
+        readback
     }
     fn any_mono(&self) -> bool {
         self.rows.iter().any(|r| interface(r,"Node")
@@ -439,15 +449,14 @@ impl Plan {
         outlet: Option<&Node>,
     ) -> Readback {
         let Some(graph) = graph else { return Readback::Unavailable };
-        if self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
-            && graph.pair(self, pid, &self.target).is_some_and(|(i, o)| {
-                inlet == Some(&i) && outlet == Some(&o) && graph.no_bypass(&self.target, &o)
-            })
-        {
-            Readback::Confirmed
-        } else {
-            Readback::Revoked
+        if self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet {
+            if let Some((i, o)) = graph.pair(self, pid, &self.target) {
+                if inlet == Some(&i) && outlet == Some(&o) {
+                    return graph.playback_readback(&self.target, &o);
+                }
+            }
         }
+        Readback::Revoked
     }
 
     fn activation_readback(
@@ -477,7 +486,8 @@ impl Plan {
             };
         }
         *saw_inlet_default = true;
-        if graph.pair(self, pid, &self.target).is_some() && graph.no_bypass(&self.target, outlet) {
+        if graph.pair(self, pid, &self.target).is_some()
+            && graph.playback_readback(&self.target, outlet) == Readback::Confirmed {
             Readback::Confirmed
         } else {
             // Same graph and owners; permit links to settle without reasserting
@@ -814,10 +824,10 @@ mod tests {
         let seen = graph(&rows,&p.inlet).unwrap();
         let (inlet,outlet) = seen.pair(&p,44,&p.target).unwrap();
         assert!(p.can_restore(&seen,44,Some(&inlet)));
-        assert!(seen.no_bypass(&p.target,&outlet));
+        assert_eq!(seen.playback_readback(&p.target,&outlet), Readback::Confirmed);
         let mut bypass = rows.clone();
         bypass.push(json!({"id":17,"type":"PipeWire:Interface:Link","info":{"output-node-id":777,"output-port-id":778,"input-node-id":5,"input-port-id":6,"state":"active"}}));
-        assert!(!graph(&bypass,&p.inlet).unwrap().no_bypass(&p.target,&outlet));
+        assert_eq!(graph(&bypass,&p.inlet).unwrap().playback_readback(&p.target,&outlet), Readback::Revoked);
         assert!(Plan::new(&seen,"second").is_none()); // no stacked loopback
         assert!(seen.pair(&p,45,&p.target).is_none());
         let mut broken = rows.clone();
@@ -887,6 +897,67 @@ mod tests {
             assert_eq!((fresh.target.node.id, fresh.target.device_serial), (21,200));
             assert_ne!(fresh.inlet, plan.inlet);
         }
+    }
+
+    #[test]
+    fn w52_m28j_mono_withdraws_old_bluetooth_receipt_until_playback_destination_resolves() {
+        let bt = "bluez_output.headphones";
+        let mut rows = graph_rows();
+        rows[2]["metadata"][0]["value"]["name"] = json!(bt);
+        rows[2]["metadata"][1]["value"]["name"] = json!(bt);
+        rows[3]["info"]["props"]["device.api"] = json!("bluez5");
+        rows[4]["info"]["props"]["node.name"] = json!(bt);
+        let plan = Plan::new(&graph(&rows, bt).unwrap(), "bt").unwrap();
+        create(&mut rows, &plan);
+        rows.extend([
+            json!({"id":24,"type":"PipeWire:Interface:Node","info":{"props":{
+                "object.serial":240,"node.name":"player","media.class":"Stream/Output/Audio"}}}),
+            port(25,24,"FL","out"), port(26,24,"FR","out"),
+        ]);
+        let edge = |id:u32, output:u32, dest:u32, input:u32| json!({
+            "id":id,"type":"PipeWire:Interface:Link","info":{"output-node-id":24,
+            "output-port-id":output,"input-node-id":dest,"input-port-id":input,"state":"active"}
+        });
+        rows.extend([edge(27,25,9,11), edge(28,26,9,12)]);
+        let old = graph(&rows, &plan.inlet).unwrap();
+        let (i,o) = old.pair(&plan, 44, &plan.target).unwrap();
+        let classify = |g: &Graph| plan.readback(Some(g), 44, Some(&i), Some(&o));
+        let mut authority = RestoreAuthority::default();
+        authority.published();
+        assert_eq!(authority.observe(classify(&old)), Readback::Confirmed);
+
+        // The player now points elsewhere. Its link can outlive the old
+        // destination, or arrive before the built-in sink is enumerated.
+        let n = rows.len();
+        rows[n-2] = edge(27,25,21,22);
+        rows[n-1] = edge(28,26,21,23);
+        let torn = graph(&rows, &plan.inlet).unwrap();
+        assert_eq!(authority.observe(classify(&torn)), Readback::Unavailable);
+        assert!(authority.release_target(&plan, &torn, 44, Some(&i), Some(&o)).is_none());
+        let mut saw_inlet = true;
+        assert_eq!(plan.activation_readback(Some(&torn),44,Some(&i),Some(&o),&mut saw_inlet),
+            Readback::Unavailable);
+        // Capture-only or unrelated monitor routing is not player evidence.
+        let mut capture = rows.clone();
+        let player = capture.iter_mut().find(|r| id(r) == Some(24)).unwrap();
+        player["info"]["props"]["media.class"] = json!("Audio/Source");
+        assert_eq!(classify(&graph(&capture, &plan.inlet).unwrap()), Readback::Confirmed);
+
+        rows.extend([
+            json!({"id":20,"type":"PipeWire:Interface:Device","info":{"props":{
+                "object.serial":200,"device.api":"alsa"}}}),
+            json!({"id":21,"type":"PipeWire:Interface:Node","info":{"props":{
+                "object.serial":210,"device.id":20,"node.name":"alsa_output.builtin","media.class":"Audio/Sink"}}}),
+            port(22,21,"FL","in"), port(23,21,"FR","in"),
+        ]);
+        // A second torn edge must never mask the proved bypass, in either order.
+        rows.push(edge(29,25,40,41));
+        for _ in 0..2 {
+            assert_eq!(authority.observe(classify(&graph(&rows, &plan.inlet).unwrap())), Readback::Revoked);
+            rows.reverse();
+        }
+        assert!(!authority.permits_probe());
+        assert!(authority.release_target(&plan, &old, 44, Some(&i), Some(&o)).is_none());
     }
 
     #[test]

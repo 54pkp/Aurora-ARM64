@@ -628,6 +628,8 @@ fn re5_header_layout_with_reason(
     re5_header_layout_with_activity(screen, scale, left, flags, battery_text, reason_width, Re5Activity::default())
 }
 
+const RE5_BELL_LANE: usize = 5;
+const RE5_BELL_ENTRY_MIN: f32 = 32.0;
 const RE5_RECORDING_LANE: usize = 7;
 const RE5_BLUETOOTH_LANE: usize = 9;
 const RE5_CLOCK_LANE: usize = 12;
@@ -754,26 +756,35 @@ fn re5_header_layout_with_text(
     // Preserve the real reason's minimum and the same last-resort compression
     // at extreme widths; the old stock geometry is unchanged with no reason.
     let status_space = (allocation_space - reason_floor).max(0.0);
-    // After every live cell's floor, protect the trailing reading and square.
+    // After every live cell's floor, protect the account, bell and clock cells.
     // The clock can grow into spare room, but its extra width must not shrink
-    // a portrait that can fit without cutting the clock's reading floor.
+    // the account square or bell entry when they can fit without cutting the
+    // clock's reading floor.
     let surplus = (status_space - status_minimum).max(0.0);
     let clock_need = (desired[RE5_CLOCK_LANE].min(128.0 * nominal) - floors[RE5_CLOCK_LANE]).max(0.0);
+    let bell_need = if flags.bell {
+        (RE5_BELL_ENTRY_MIN * nominal - floors[RE5_BELL_LANE])
+            .clamp(0.0, (desired[RE5_BELL_LANE] - floors[RE5_BELL_LANE]).max(0.0))
+    } else { 0.0 };
     let avatar_need = if flags.avatar {
         (desired[RE5_AVATAR_LANE] - floors[RE5_AVATAR_LANE]).max(0.0)
     } else { 0.0 };
-    let trailing_need = clock_need + avatar_need;
+    let trailing_need = clock_need + bell_need + avatar_need;
     let trailing_fit = (surplus / trailing_need.max(0.001)).min(1.0);
     let trailing_budget = trailing_need * trailing_fit;
     let mut clock_priority = clock_need * trailing_fit;
+    let mut bell_priority = bell_need * trailing_fit;
     let mut avatar_priority = avatar_need * trailing_fit;
     let square_need = ((RE5_AVATAR_SIDE + RE5_AVATAR_LEADING_GAP) * nominal
         - floors[RE5_AVATAR_LANE]).clamp(0.0, avatar_need);
     // Transfer only from the clock's surplus, not its floor, and only
-    // enough to fit the square and gap. Other live cells keep their share.
+    // enough to keep the account square+gap and bell entry reachable.
     let square_shortfall = (square_need - avatar_priority).max(0.0).min(clock_priority);
     avatar_priority += square_shortfall;
     clock_priority -= square_shortfall;
+    let bell_shortfall = (bell_need - bell_priority).max(0.0).min(clock_priority);
+    bell_priority += bell_shortfall;
+    clock_priority -= bell_shortfall;
     let compression = if status_space >= status_ideal { 1.0 } else {
         ((surplus - trailing_budget) / (status_ideal - status_minimum - trailing_budget).max(0.001))
             .clamp(0.0, 1.0)
@@ -785,6 +796,7 @@ fn re5_header_layout_with_text(
         if !shown[i] { return 0.0; }
         if compression == 1.0 { return desired[i] * reduced; }
         let priority = match i {
+            RE5_BELL_LANE => bell_priority,
             RE5_CLOCK_LANE => clock_priority,
             RE5_AVATAR_LANE => avatar_priority,
             _ => 0.0,

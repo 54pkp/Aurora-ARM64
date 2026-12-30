@@ -2293,7 +2293,7 @@ fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: Header
     };
     if !battery.visible() { return; }
     let no_level = battery.percent.is_none();
-    if !no_level && !matches!(battery.kind, Unknown | External | Stopped | Fault)
+    if !no_level && !matches!(battery.kind, Unknown | External | Stopped | Fault | Low)
         && !(matches!(battery.kind, Full | Charging) && !battery.external)
     {
         return; // already painted by the unchanged measured battery painter
@@ -2310,6 +2310,7 @@ fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: Header
     let q = |x, y| c + vec2(x, y) * u;
     let ink = match battery.kind {
         Fault => SpPalette::DESTRUCTIVE_RED,
+        Low if battery.critical || battery.percent.is_some_and(|pct| pct <= 10) => SpPalette::DESTRUCTIVE_RED,
         Low => SpPalette::BATTERY_LOW_YELLOW,
         _ => SpPalette::HIGH_EMPHASIS,
     };
@@ -2381,6 +2382,28 @@ fn header_battery_reserved_ink(
     }))
 }
 
+/// Static, non-identifying Wi-Fi state label shared by Home links and passive
+/// non-Home status cells so offline/connecting state stays reachable everywhere.
+fn header_wifi_reading(wifi: HeaderWifi) -> String {
+    let reason = match wifi {
+        HeaderWifi::Connected(_) => t!("Connected"),
+        HeaderWifi::Connecting => t!("Connecting…"),
+        HeaderWifi::Disconnected => t!("Disconnected"),
+        HeaderWifi::Unknown => t!("Unknown"),
+    };
+    format!("{} · {reason}", t!("Wi-Fi"))
+}
+
+fn expose_passive_header_status(ui: &Ui, cell: Rect, key: &'static str, label: &str) -> Option<egui::Response> {
+    if !ui.is_enabled() || !ui.is_visible() || label.is_empty() {
+        return None;
+    }
+    let rect = header_clipped_cell(cell, ui.clip_rect()).filter(|r| r.is_positive())?;
+    let response = ui.interact(rect, Id::unique(key), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    Some(response.on_hover_text(label))
+}
+
 /// Use the already published geometry and existing Settings gate; expose
 /// static labels without leaking provider values into the QA label.
 fn draw_home_status_links(
@@ -2400,15 +2423,9 @@ fn draw_home_status_links(
         if let Some(resp) = &hit.response {
             let label = link.label();
             if link == HomeStatusLink::Wifi {
-                let reason = match wifi {
-                    HeaderWifi::Connected(_) => t!("Connected"),
-                    HeaderWifi::Connecting => t!("Connecting…"),
-                    HeaderWifi::Disconnected => t!("Disconnected"),
-                    HeaderWifi::Unknown => t!("Unknown"),
-                };
                 // Only a static, non-identifying radio state enters the
                 // tooltip/accessibility text. QA keeps the same navigation ID.
-                let radio = format!("{} · {reason}", t!("Wi-Fi"));
+                let radio = header_wifi_reading(wifi);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {radio}")));
                 resp.clone().on_hover_text(radio);
             } else if let Some(detail) = header_battery_reading(battery) {
@@ -3124,6 +3141,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         adjust_launcher_search_field(bp, &frame_ctx, screen, s, &page, group, &mut next);
         next
     };
+    let home_wifi_linked = register_right && !suppressed && page == route_page
+        && group == initial_group && bp.page_focus_epoch == visit
+        && contacts.visible(Status::Wifi).is_some();
+    let home_battery_linked = register_right && !suppressed && page == route_page
+        && group == initial_group && bp.page_focus_epoch == visit
+        && contacts.visible(Status::Battery).is_some();
     if suppressed || page != route_page || group != initial_group || !register_right
         || bp.page_focus_epoch != visit || paint_layout != layout
     {
@@ -3338,21 +3361,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         let cloud_label = cloud.label();
         let download_label = dl_summary.filter(|d| d.focus_target().is_none())
             .map(|d| capsule_status(d.phase));
+        let wifi_label = (!home_wifi_linked).then(|| header_wifi_reading(header_wifi));
+        let battery_label = (!home_battery_linked).then(|| header_battery_reading(battery)).flatten();
         for (cell, key, label) in [
             (cells.cloud_sync, "bp-header-cloud-sync", cloud_label.as_deref()),
             (cells.recording_save, "bp-header-recording-save", recording_save.then(|| t!("Saving recording clip…"))),
             (paint_layout.recording_rect, "bp-header-recording-state", recording_header_label(recording)),
             (paint_layout.download_rect, "bp-header-download-state", download_label),
+            (Some(paint_layout.wifi_rect), "bp-header-wifi-state", wifi_label.as_deref()),
+            (paint_layout.battery_rect, "bp-header-battery-state", battery_label.as_deref()),
         ] {
-            if let Some((rect, label)) = cell.and_then(|r| header_clipped_cell(r, ui.clip_rect()))
-                .filter(|r| r.is_positive()).zip(label)
-            {
+            if let Some((rect, label)) = cell.zip(label) {
                 // Static status label only; no new button, focus item, speech
-                // priority or action. The existing live download link remains
-                // the sole actionable download cell.
-                let response = ui.interact(rect, Id::unique(key), Sense::hover());
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
-                response.on_hover_text(label);
+                // priority or action. Existing Home/download links keep ownership.
+                let _ = expose_passive_header_status(ui, rect, key, label);
             }
         }
     }
@@ -5402,10 +5424,8 @@ mod tests {
                 continue;
             }
 
-            // Real painted Menu art: one white plate and exactly three dark,
-            // horizontal, separated bars wholly within both the plate and
-            // the Options hit. The compact Xbox Home plate is distinct from
-            // the normal-height Menu on ordinary Xbox/Nintendo routes.
+            // Real painted Menu art: a white plate contains the device's
+            // physical Menu mark, while the hit still dispatches Press::Start.
             let plates: Vec<_> = shapes.iter().filter_map(|shape| match shape {
                 egui::Shape::Rect(r) if r.fill == SpPalette::HIGH_EMPHASIS
                     && r.rect.is_positive() && options.contains_rect(r.rect) => Some(r.rect),
@@ -5413,6 +5433,14 @@ mod tests {
             }).collect();
             assert_eq!(plates.len(), 1, "{family:?} {odin:?}: one Options plate");
             let plate = plates[0];
+            if family == GlyphFamily::Nintendo {
+                assert_eq!(bars.len(), 2, "Switch Options paints +, not Xbox Menu");
+                assert!(bars.iter().all(|rect| plate.contains_rect(*rect)));
+                assert!(bars[0].width() > bars[0].height());
+                assert!(bars[1].height() > bars[1].width());
+                assert!(bars.iter().all(|rect| rect.center().distance(plate.center()) < 0.05));
+                continue;
+            }
             let compact = expected_glyph == SteamGlyph::XboxStart;
             let glyph_height = plate.width() / if compact { 1.15 } else { 1.35 };
             let expected_height = if compact { glyph_height * 0.52 } else { glyph_height };
@@ -8941,6 +8969,166 @@ mod tests {
                 && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162
         ));
         assert!(has_wash, "Home footer without news underlay must paint SteamOS translucent wash instead of flat #070A0D");
+    }
+
+    #[test]
+    fn m28j_simultaneous_status_microbadges_protect_account_and_bell_across_scales() {
+        use HeaderStatusAction as A;
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let flags = Re5Indicators {
+            controller: true, download: true, settings: true, support: true,
+            bell: true, chat: true, recording: true, party: true, bluetooth: true,
+            battery: true, avatar: true,
+        };
+        let clock = "11:59:59 PM (UTC+08:00)";
+        let reason = SteamConnectionStatus::GoOnlineFailed.label();
+        let group = SteamHeaderGroup::for_route(&Page::Tab(Tab::Home));
+        for left in [Re5Left::Icon, Re5Left::Expanded] {
+            for (width, scale) in [(600.0, 1.5), (720.0, 1.42), (960.0, 1.25), (1353.5, 1.42), (1920.0, 1.5)] {
+                let screen = Rect::from_min_size(pos2(9.0, 5.0), vec2(width, 720.0));
+                for factor in [1.0_f32, 1.25, 1.5] {
+                    let mut observed = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let height = header_height_with_text(screen, scale, factor);
+                        let nominal = re5_header_nominal_unit(scale, height);
+                        let unit = nominal * factor;
+                        let width_of = |text: &str, font: FontId| {
+                            let g = ui.painter().layout_no_wrap(text.to_owned(), font, SpPalette::HIGH_EMPHASIS);
+                            primitives::chrome_galley_bounds(&g).width()
+                        };
+                        let reason_w = scaled_header_reason_width(
+                            ui.ctx(), group, Some(reason), scale, nominal, factor, height,
+                        );
+                        let layout = re5_header_layout_with_text(
+                            screen, scale, left, flags, true, reason_w,
+                            Re5Activity {
+                                cloud_sync: true,
+                                recording_save: true,
+                                clock_ink_width: Some(width_of(clock, w::font_medium(16.0 * unit))),
+                            },
+                            Re5TextSizing {
+                                factor,
+                                battery_ink_width: header_battery_reserved_ink(ui.ctx(), true, true, factor, unit),
+                                download_ink_width: Some(width_of("42%", w::font_bold((SpTypography::BADGE_TINY + 1.5) * unit))),
+                            },
+                        );
+                        let live = layout.live.unwrap();
+                        let cells = [
+                            Some(layout.search_rect), live.reason, live.controller, layout.download_rect,
+                            live.cloud_sync, live.settings, live.support, Some(layout.bell_rect), live.chat,
+                            live.recording_save, layout.recording_rect, live.party, layout.bt_rect,
+                            Some(layout.wifi_rect), layout.battery_rect, Some(layout.clock_rect), live.avatar_hit,
+                        ].map(Option::unwrap);
+                        for (i, cell) in cells.iter().enumerate() {
+                            assert!(cell.is_positive() && layout.bar_rect.contains_rect(*cell));
+                            assert!(cells.iter().skip(i + 1).all(|other| !cell.intersect(*other).is_positive()));
+                        }
+                        let bell = visible_header_target(layout.bell_rect, layout.bar_rect, screen)
+                            .expect("bell entry must stay fully visible");
+                        let avatar = visible_header_target(live.avatar_hit.unwrap(), layout.bar_rect, screen)
+                            .expect("account entry must stay fully visible");
+                        assert!(bell.width() >= (RE5_BELL_ENTRY_MIN * nominal).min(layout.bar_rect.width()) - 0.05,
+                            "bell entry squeezed to {} at width={width} scale={scale} factor={factor}", bell.width());
+                        assert!((layout.avatar_rect.width() - RE5_AVATAR_SIDE * nominal).abs() < 0.05,
+                            "account square squeezed to {} at width={width} scale={scale} factor={factor}", layout.avatar_rect.width());
+                        assert!(layout.avatar_rect.left() - layout.clock_rect.right() >= RE5_AVATAR_LEADING_GAP * nominal - 0.05);
+
+                        let mut state = sample_top_state();
+                        state.clock_text = clock;
+                        state.unread_notifications = 4;
+                        state.download_summary = Some(HeaderDownload::Task {
+                            phase: CapsulePhase::Network,
+                            progress: Some((0.42, "42%")),
+                        });
+                        state.recording = HeaderRecording::Recording;
+                        state.battery_percent = Some(15);
+                        state.battery_charging = false;
+                        paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state,
+                            Some(PageChrome::Home), None, HeaderWifi::Disconnected, false);
+                        let low = HeaderBatteryDisplay {
+                            kind: HeaderBatteryKind::Low, percent: Some(15), external: false,
+                            critical: false, charge_limit: None, power_source: Some(false),
+                        };
+                        paint_header_battery_mark(ui.painter(), &layout, low);
+                        let _ = paint_steam_connection_reason(ui.painter(), &layout, reason).unwrap();
+                        observed = Some((layout, bell, avatar));
+                    });
+                    out.textures_delta.clear();
+                    let (layout, bell, avatar) = observed.unwrap();
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                        if c.fill == SpPalette::BLUE_8 && bell.contains(c.center))));
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                        if c.fill == SpPalette::DESTRUCTIVE_RED && layout.recording_rect.unwrap().contains(c.center))));
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == SpPalette::DESTRUCTIVE_RED && points.iter().all(|pt| layout.wifi_rect.contains(*pt)))));
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.rect == layout.avatar_rect && r.fill == SpPalette::GREYNEUTRAL_7)));
+
+                    let mut shown = [None; A::ALL.len()];
+                    shown[A::Bell as usize] = Some(bell);
+                    shown[A::Avatar as usize] = Some(avatar);
+                    shown[A::Download as usize] = layout.download_rect;
+                    shown[A::Wifi as usize] = Some(layout.wifi_rect);
+                    shown[A::Battery as usize] = layout.battery_rect;
+                    let id = HeaderStatusIdentity { bell: Some((7, 11)), avatar: Some((7, 11)), ..Default::default() };
+                    let mut gate = HeaderStatusGate::default();
+                    gate.show_with_identity(1, (1, 7, 11), shown, None, id);
+                    gate.show_with_identity(2, (1, 7, 11), shown, Some(bell.center()), id);
+                    assert!(gate.accepts(A::Bell, true, Some(bell.center())));
+                    assert!(gate.accepts(A::Avatar, false, None));
+                    gate.show_with_identity(3, (1, 7, 11), shown, Some(avatar.center()), id);
+                    assert!(gate.accepts(A::Avatar, true, Some(avatar.center())));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m28j_low_battery_measured_mark_and_non_home_passive_disclosures() {
+        use HeaderBatteryKind::*;
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let flags = Re5Indicators {
+            download: true, bell: true, recording: true, battery: true, avatar: true, ..Default::default()
+        };
+        for (kind, percent, external, critical, expected_ink) in [
+            (Low, Some(15), false, false, Some(SpPalette::BATTERY_LOW_YELLOW)),
+            (Low, Some(22), false, false, Some(SpPalette::BATTERY_LOW_YELLOW)),
+            (Low, Some(8), false, true, Some(SpPalette::DESTRUCTIVE_RED)),
+            (Charging, Some(80), true, false, None),
+            (Full, Some(100), true, false, None),
+        ] {
+            let mut icon_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let layout = re5_header_layout_with_text(
+                    screen, 1.42, Re5Left::Expanded, flags, true, Some(180.0),
+                    Re5Activity::default(), Re5TextSizing { factor: 1.5, battery_ink_width: Some(65.0), download_ink_width: None },
+                );
+                let cell = layout.battery_rect.unwrap();
+                let icon = Rect::from_min_size(cell.min, vec2((30.0 * layout.status_unit).min(0.52 * cell.width()), cell.height()));
+                icon_rect = icon;
+                let battery = HeaderBatteryDisplay { kind, percent, external, critical, charge_limit: None, power_source: Some(external) };
+                paint_header_battery_mark(ui.painter(), &layout, battery);
+                let wifi_label = header_wifi_reading(HeaderWifi::Disconnected);
+                assert!(wifi_label.contains(t!("Wi-Fi")) && wifi_label.contains(t!("Disconnected")));
+                let wifi_resp = expose_passive_header_status(ui, layout.wifi_rect, "bp-header-wifi-state", &wifi_label)
+                    .expect("non-Home Wi-Fi exposes passive status disclosure");
+                assert_eq!(wifi_resp.rect, layout.wifi_rect);
+                assert_eq!(wifi_resp.sense, Sense::hover());
+                let bat_label = header_battery_reading(battery).unwrap();
+                let bat_resp = expose_passive_header_status(ui, cell, "bp-header-battery-state", &bat_label)
+                    .expect("non-Home Battery exposes passive status disclosure");
+                assert_eq!(bat_resp.rect, cell);
+                assert_eq!(bat_resp.sense, Sense::hover());
+                assert!(!wifi_resp.rect.intersect(bat_resp.rect).is_positive());
+            });
+            out.textures_delta.clear();
+            let painted_dot = out.shapes.iter().any(|s| s.clip_rect == icon_rect
+                && matches!(&s.shape, egui::Shape::Circle(c) if Some(c.fill) == expected_ink));
+            assert_eq!(painted_dot, expected_ink.is_some(), "mark mismatch for {kind:?} {percent:?}");
+        }
     }
 
 }

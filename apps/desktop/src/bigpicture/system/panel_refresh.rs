@@ -1025,6 +1025,14 @@ impl SwayPanelReadback {
         Some(Self { current, scope })
     }
 
+    // Exact presentation may be available from a legacy read-only report.
+    // A no-op or rollback receipt must satisfy the same unique, restorable
+    // timing and connector identity as a write, not just a rounded label.
+    fn transaction_rate(&self) -> Option<OdinRefreshRate> {
+        let rate = OdinRefreshRate::from_mhz(self.current.mhz)?;
+        (self.refresh_target(rate)? == self.current).then_some(rate)
+    }
+
     fn refresh_target(&self, rate: OdinRefreshRate) -> Option<SwayPanelTiming> {
         let scope = self.scope.as_ref()?;
         let unique_at = |rate| {
@@ -1100,72 +1108,69 @@ pub(crate) fn parse_kscreen_doctor_outputs_refresh(
     output_name: &str,
 ) -> Option<OdinRefreshRate> {
     let clean = strip_ansi_csi(raw);
-    let mut in_target = false;
+    let (mut in_target, mut seen, mut enabled) = (false, false, false);
+    let mut selected = None;
     for line in clean.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("Output:") {
-            in_target = trimmed.split_whitespace().any(|tok| tok == output_name);
+        if let Some(header) = trimmed.strip_prefix("Output:") {
+            let mut fields = header.split_whitespace();
+            let index = fields.next();
+            in_target = fields.next() == Some(output_name);
+            if in_target {
+                if seen || index?.parse::<u32>().is_err() { return None; }
+                seen = true;
+            }
             continue;
         }
-        if !in_target {
-            continue;
+        if !in_target { continue; }
+        match trimmed {
+            "enabled" => { enabled = true; continue; }
+            "disabled" | "disconnected" => return None,
+            _ => {}
         }
-        for token in trimmed.split_whitespace() {
-            if !token.contains('*') {
-                continue;
-            }
-            let Some((_, after_at)) = token.split_once('@') else {
-                continue;
-            };
-            let hz_str: String = after_at
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            if let Ok(hz_f) = hz_str.parse::<f32>()
-                && hz_f.is_finite()
-                && hz_f > 0.0
-            {
-                if let Some(rate) = OdinRefreshRate::from_hz(hz_f.round() as u32) {
-                    return Some(rate);
-                }
-            }
+        let Some(modes) = trimmed.strip_prefix("Modes:") else { continue; };
+        for token in modes.split_whitespace().filter(|t| t.contains('*')) {
+            // A second marked mode, even in the same nominal family, cannot
+            // confirm the current timing of the fixed-raster Plasma setter.
+            if selected.is_some() { return None; }
+            let data = token.trim_end_matches(['*', '!']);
+            if token[data.len()..].matches('*').count() != 1 { return None; }
+            let (index, mode) = data.split_once(':')?;
+            let _ = index.parse::<u32>().ok()?;
+            let (geometry, hz) = mode.split_once('@')?;
+            let (width, height) = geometry.split_once('x')?;
+            if (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?)
+                != (ODIN3_NATIVE_WIDTH, ODIN3_NATIVE_HEIGHT) { return None; }
+            let hz = hz.parse::<f64>().ok()?;
+            if !hz.is_finite() || hz <= 0.0 { return None; }
+            selected = Some(OdinRefreshRate::from_hz(hz.round() as u32)?);
         }
     }
-    None
+    if enabled { selected } else { None }
 }
 
 /// Probe the live Odin 3 `DSI-1` refresh rate read-only via Sway `GET_OUTPUTS`
 /// when a Sway IPC socket is active, or `kscreen-doctor -o` under Plasma/KWin.
 pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
     #[cfg(target_os = "linux")]
-    { probe_live_odin3_refresh_rate_while(&|| true) }
+    {
+        // Resume and detached baseline discovery are read-only, but must
+        // bind the same backend as the writer. A missing managed Sway head
+        // is unknown; an installed kscreen-doctor is not fallback evidence.
+        let endpoint = BoundRefresh::open()?;
+        if endpoint.path.is_some() {
+            OdinRefreshRate::from_mhz(endpoint.probe_mhz()?)
+        } else {
+            endpoint.probe()
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     { None }
 }
 
 #[cfg(target_os = "linux")]
-fn probe_live_odin3_refresh_rate_while(current: &impl Fn() -> bool) -> Option<OdinRefreshRate> {
+fn probe_plasma_refresh_rate_while(current: &impl Fn() -> bool) -> Option<OdinRefreshRate> {
     if !current() { return None; }
-    if let Some(swaysock) = resolve_swaysock() {
-        let swaymsg = resolve_swaymsg_bin();
-        let output = match bounded_refresh_output_while(&mut build_sway_get_outputs_command(&swaymsg, Some(&swaysock)), current) {
-            Ok(out) => out,
-            Err(err) => {
-                tracing::warn!(
-                    swaymsg = %swaymsg.display(),
-                    swaysock = %swaysock.display(),
-                    error = %err,
-                    "bounded swaymsg panel refresh probe failed"
-                );
-                return None;
-            }
-        };
-        if output.status.success() {
-            let stdout = std::str::from_utf8(&output.stdout).ok()?;
-            return parse_sway_get_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
-        }
-        return None;
-    }
     let output = bounded_refresh_output_while(std::process::Command::new("kscreen-doctor").arg("-o"), current).ok()?;
     if output.status.success() {
         let stdout = std::str::from_utf8(&output.stdout).ok()?;
@@ -1649,6 +1654,11 @@ fn apply_and_persist_candidate(
     ))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn plasma_refresh_allowed(explicit_sway: bool, managed_odin: bool, kde: bool) -> bool {
+    !explicit_sway && !managed_odin && kde
+}
+
 #[cfg(target_os = "linux")]
 struct BoundRefresh {
     path: Option<PathBuf>,
@@ -1663,6 +1673,11 @@ impl BoundRefresh {
         (m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() })
             .then_some((m.dev(), m.ino()))
     }
+    fn plasma_session() -> bool {
+        plasma_refresh_allowed(std::env::var_os("SWAYSOCK").is_some(),
+            std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1"),
+            std::env::var_os("KDE_FULL_SESSION").is_some())
+    }
     fn open() -> Option<Self> {
         if let Some(path) = resolve_swaysock() {
             let stamp = Self::stamp(&path)?;
@@ -1675,9 +1690,7 @@ impl BoundRefresh {
         }
         // Preserve the existing nonmanaged Plasma path only. Never switch
         // compositor after a managed Sway socket disappears.
-        (std::env::var_os("SWAYSOCK").is_none()
-            && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
-            && std::env::var_os("KDE_FULL_SESSION").is_some())
+        Self::plasma_session()
             .then_some(Self { path: None, stamp: None, sway_scope: SwayRefreshFence::default() })
     }
     fn valid(&self) -> bool {
@@ -1686,7 +1699,7 @@ impl BoundRefresh {
                 && Self::stamp(path) == self.stamp
                 && parse_sway_ipc_socket_pid(path.file_name().and_then(|n| n.to_str()).unwrap_or(""), unsafe { libc::geteuid() })
                     .is_some_and(|pid| is_live_sway_ipc_socket(path, unsafe { libc::geteuid() }, pid)),
-            None => resolve_swaysock().is_none() && std::env::var_os("SWAYSOCK").is_none(),
+            None => Self::plasma_session() && resolve_swaysock().is_none(),
         }
     }
     fn sway_sample(&self, path: &Path, current: &impl Fn() -> bool) -> Option<SwayPanelReadback> {
@@ -1709,12 +1722,16 @@ impl BoundRefresh {
         self.probe_current(&|| true)
     }
     fn probe_current(&self, current: &impl Fn() -> bool) -> Option<OdinRefreshRate> {
-        if !current() || !self.valid() { return None; }
-        let rate = match &self.path {
-            Some(path) => OdinRefreshRate::from_mhz(self.sway_sample(path, current)?.current.mhz),
-            None => probe_live_odin3_refresh_rate_while(current),
-        };
-        (current() && self.valid()).then_some(rate).flatten()
+        match &self.path {
+            // sway_sample also permanently retires the transaction if this
+            // endpoint disappears, before any rollback can be attempted.
+            Some(path) => self.sway_sample(path, current)?.transaction_rate(),
+            None => {
+                if !current() || !self.valid() { return None; }
+                let rate = probe_plasma_refresh_rate_while(current);
+                (current() && self.valid()).then_some(rate).flatten()
+            }
+        }
     }
     fn apply(&self, rate: OdinRefreshRate) -> Result<(), &'static str> {
         self.apply_current(rate, &|| true)
@@ -2389,6 +2406,89 @@ mod tests {
         assert!(build_sway_output_mode_cmd("DSI-1; exec sh", 1080, 1920, 60).is_err());
         assert!(build_sway_output_mode_cmd("DSI-1", 0, 1920, 60).is_err());
         assert!(build_sway_output_mode_cmd("DSI-1", 1080, 1920, 481).is_err());
+    }
+
+    #[test]
+    fn w52_m28k_resume_fallback_requires_one_enabled_plasma_panel() {
+        // No environment mutation, compositor, device, or commands.
+        for sway in [false, true] {
+            for managed in [false, true] {
+                for kde in [false, true] {
+                    assert_eq!(plasma_refresh_allowed(sway, managed, kde),
+                        (sway, managed, kde) == (false, false, true));
+                }
+            }
+        }
+        let read = |raw: &str| parse_kscreen_doctor_outputs_refresh(raw, "DSI-1");
+        let panel = "Output: 1 DSI-1\nenabled\nconnected\nModes: 0:1080x1920@119.880! 1:1080x1920@59.940*!\n";
+        let tv = "Output: 2 DP-1 DSI-1\nenabled\nModes: 0:1920x1080@120*\n";
+        assert_eq!(read(&format!("{tv}{panel}")), Some(OdinRefreshRate::Hz60));
+        assert_eq!(read(&format!("{panel}{tv}")), Some(OdinRefreshRate::Hz60));
+        assert_eq!(read(tv), None);
+        for invalid in [
+            panel.replace("enabled", "disabled"), panel.replace("connected", "disconnected"),
+            panel.replace("enabled", ""), panel.replace("Modes:", "Model:"),
+            panel.replace("119.880!", "119.880*"), panel.replace("59.940*!", "59.940garbage*"),
+            panel.replace("59.940*!", "59.940!"), panel.replace("1080x1920", "1920x1080"),
+            format!("{panel}Output: 3 DSI-1\ndisabled\n"),
+        ] {
+            assert_eq!(read(&invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn w52_m28k_fractional_telemetry_is_not_a_noop_or_rollback_receipt() {
+        use serde_json::json;
+        use std::cell::Cell;
+        use OdinRefreshRate::{Hz60, Hz120};
+        let mode = |refresh: u32| json!({"width":1080,"height":1920,"refresh":refresh});
+        let panel = |id: u32, mhz: u32| json!({"name":"DSI-1","id":id,"active":true,
+            "power":true,"transform":"normal","current_mode":mode(mhz),
+            "modes":[mode(59_940),mode(119_880)]});
+        let input = |row: Value| json!([row]);
+        let mut no_identity = panel(1, 59_940);
+        no_identity["id"] = json!(0);
+        let mut ambiguous = panel(1, 59_940);
+        ambiguous["modes"] = json!([mode(59_940),mode(60_000),mode(119_880)]);
+        for row in [no_identity, ambiguous] {
+            let outputs = input(row);
+            assert_eq!(observed_native_panel_mhz(&outputs), Some(59_940));
+            let fence = SwayRefreshFence::default();
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("panel_refresh.json");
+            let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || Some(Hz120));
+            let result = store.apply_and_persist_with(PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(Hz60), true, |_| panic!("unexpected setter"),
+                || fence.accept(SwayPanelReadback::from_outputs(&outputs))?.transaction_rate());
+            assert!(result.is_err());
+            assert_eq!(store.baseline(), Hz120);
+            assert!(!path.exists());
+        }
+
+        // Lost head after a positive SET: a replacement with the selected
+        // nominal rate cannot receipt success or receive the old rollback.
+        let fence = SwayRefreshFence::default();
+        let replaced = Cell::new(false);
+        let writes = Cell::new(0);
+        let sample = || {
+            let row = if replaced.get() { panel(42, 59_940) } else { panel(7, 119_880) };
+            fence.accept(SwayPanelReadback::from_outputs(&input(row)))
+        };
+        let result = reconcile_refresh_target(Hz60, |next| {
+            let target = sample().and_then(|obs| obs.refresh_target(next)).ok_or("retired head")?;
+            assert_eq!(target.mhz, 59_940);
+            writes.set(writes.get() + 1);
+            replaced.set(true);
+            Ok(())
+        }, || sample()?.transaction_rate(), || true);
+        assert!(result.is_err());
+        assert_eq!(writes.get(), 1);
+        replaced.set(false);
+        assert!(sample().is_none());
+        let fresh = SwayRefreshFence::default();
+        let current = fresh.accept(SwayPanelReadback::from_outputs(&input(panel(42, 59_940)))).unwrap();
+        assert_eq!(current.transaction_rate(), Some(Hz60));
+        assert_eq!(current.refresh_target(Hz120).unwrap().mhz, 119_880);
     }
 
     #[test]

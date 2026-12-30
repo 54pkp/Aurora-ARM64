@@ -187,6 +187,21 @@ pub(super) enum DetailReadback {
     Awaiting(Transport),
 }
 
+impl Snapshot {
+    pub(super) fn allows_detail_control(&self, action: Transport) -> bool {
+        matches!(action, Transport::Previous | Transport::Pause | Transport::Resume | Transport::Next)
+            && admitted(self, self.generation, action)
+    }
+}
+
+impl DetailReadback {
+    // A ready control belongs to the exact painted actor receipt, not just
+    // a row or track number. Waiting never carries actionable state.
+    pub(super) fn confirms_detail_control(&self, shown: &Snapshot, action: Transport) -> bool {
+        matches!(self, Self::Ready(current, _) if current == shown && current.allows_detail_control(action))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Grant {
     owner: u64,
@@ -417,7 +432,8 @@ impl Active {
         }
         let pending = self.pending?;
         (pending.generation == clock.generation
-            && matches!(pending.action, Transport::Pause | Transport::Resume | Transport::Seek(_)))
+            && matches!(pending.action, Transport::Previous | Transport::Pause | Transport::Resume
+                | Transport::Next | Transport::Seek(_)))
             .then_some(DetailReadback::Awaiting(pending.action))
     }
 
@@ -754,9 +770,12 @@ pub(super) fn detail_readback(
     retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
     active.as_mut()?.detail_view(
         app_id,
-        |clock| album.tracks.iter().any(|track| clock.matches_track(&album.root_dir, &track.path)),
+        |clock| detail_album_contains(album, clock),
         ClockStamp::now(),
     )
+}
+fn detail_album_contains(album: &local::soundtrack::SoundtrackAlbum, clock: &TrackClockView) -> bool {
+    album.tracks.iter().any(|track| clock.matches_track(&album.root_dir, &track.path))
 }
 
 // An actual surface press captures only an existing current session. The
@@ -826,6 +845,27 @@ fn enqueue_media_ticket(a: &mut Active, ticket: MediaKeyTicket, stamp: ClockStam
 }
 
 pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> bool {
+    transport_checked(app, generation, action, |active, stamp| {
+        active.published_view_at(stamp).is_some_and(|read| admitted(read, generation, action))
+    })
+}
+
+pub(super) fn transport_detail_control(
+    app: &SteamApp, app_id: u32, album: &local::soundtrack::SoundtrackAlbum,
+    shown: &Snapshot, action: Transport,
+) -> bool {
+    // Match the exact visible album and full receipt under the same lock as
+    // queue admission, so a changed live capability cannot race the click.
+    transport_checked(app, shown.generation, action, |active, stamp| {
+        active.detail_view(app_id, |clock| detail_album_contains(album, clock), stamp)
+            .is_some_and(|read| read.confirms_detail_control(shown, action))
+    })
+}
+
+fn transport_checked(
+    app: &SteamApp, generation: u64, action: Transport,
+    receipt_allows: impl FnOnce(&mut Active, ClockStamp) -> bool,
+) -> bool {
     let Some(s) = SERVICE.get().and_then(Option::as_ref) else {
         return false;
     };
@@ -836,8 +876,7 @@ pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> b
     let Some(a) = v.as_mut() else { return false };
     let stamp=ClockStamp::now();
     let now=stamp.mono;
-    if !a.published_view_at(stamp).is_some_and(|read| admitted(read, generation, action))
-        || !a.admits_seek(generation,action,stamp) {
+    if !receipt_allows(a, stamp) || !a.admits_seek(generation,action,stamp) {
         return false;
     }
     if action == Transport::Stop {
@@ -1615,6 +1654,62 @@ mod tests {
             assert_eq!(active.published_view(later), Some(&next));
             assert!(active.pending.is_none());
         }
+    }
+
+    #[test]
+    fn m28o_library_skip_requires_exact_ready_actor_receipt() {
+        let root = PathBuf::from("synthetic");
+        let relative = PathBuf::from("disc-1/silent-a.flac");
+        let grant = Grant {
+            owner: 1, epoch: 1, catalog_turn: 1, app_id: 2,
+            root: root.clone(), installed: (1, None, None),
+        };
+        let mut active = Active::new(grant.clone(), 5);
+        let start = Instant::now();
+        let stamp = ClockStamp::from(start);
+        let first = Snapshot {
+            app_id: 2, title: "Synthetic A".into(), paused: false,
+            can_next: true, can_previous: false, generation: 6,
+        };
+        let values = ClockValues::new(Some(1), Some(99), true);
+        assert!(active.worker_clock_readback(5, &grant, first.generation,
+            Some(first.clone()), &relative, Some(values), stamp));
+        let contains = |view: &TrackClockView| view.matches_track(&root, &root.join(&relative));
+        let before = active.detail_view(2, contains, stamp).unwrap();
+        assert!(before.confirms_detail_control(&first, Transport::Next));
+        assert!(before.confirms_detail_control(&first, Transport::Pause));
+        assert!(!before.confirms_detail_control(&first, Transport::Previous));
+        assert!(!before.confirms_detail_control(&first, Transport::Seek(33)));
+        assert!(active.detail_view(9, contains, stamp).is_none());
+        assert!(active.detail_view(2, |_| false, stamp).is_none());
+
+        active.pending = Some(PendingTransport {
+            generation: first.generation, action: Transport::Next, queued_at: start, started_at: None,
+        });
+        let waiting = active.detail_view(2, contains, stamp).unwrap();
+        assert!(matches!(waiting, DetailReadback::Awaiting(Transport::Next)));
+        assert!(!waiting.confirms_detail_control(&first, Transport::Next));
+        assert!(active.begin_pending(first.generation, Transport::Next, start));
+        assert!(!active.begin_pending(first.generation, Transport::Next, start));
+        assert!(active.close_readback(first.generation));
+        assert!(active.detail_view(2, contains, stamp).is_none());
+
+        let later = start + Duration::from_millis(20);
+        let new_stamp = ClockStamp::from(later);
+        let last = Snapshot {
+            generation: 7, title: "Synthetic B".into(), can_next: false, can_previous: true, ..first.clone()
+        };
+        let last_path = PathBuf::from("disc-1/silent-b.flac");
+        assert!(!active.worker_clock_readback(5, &grant, first.generation,
+            Some(first.clone()), &relative, Some(values), new_stamp));
+        assert!(active.worker_clock_readback(5, &grant, last.generation,
+            Some(last.clone()), &last_path, Some(values), new_stamp));
+        assert!(active.pending.is_none());
+        let after = active.detail_view(2, |view| view.matches_track(&root, &root.join(&last_path)), new_stamp).unwrap();
+        assert!(!after.confirms_detail_control(&first, Transport::Next));
+        assert!(!after.confirms_detail_control(&last, Transport::Next));
+        assert!(after.confirms_detail_control(&last, Transport::Previous));
+        assert!(!after.confirms_detail_control(&Snapshot { can_previous: false, ..last.clone() }, Transport::Previous));
     }
 
     #[test]

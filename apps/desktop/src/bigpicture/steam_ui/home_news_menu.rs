@@ -370,7 +370,12 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     if !stride.is_finite() || stride <= 0.0 { return false; }
     let Some(dx) = article_return_gap(r.gap_columns * stride, rail.card_w, rail.width) else { return false; };
     let body = clip.intersect(home.view);
-    if !body.is_finite() || !body.is_positive() { return false; }
+    if !body.is_finite() || !body.is_positive() {
+        // Zoom or layout can temporarily clip the returning rail entirely.
+        // Wait for real geometry without spending the same-visit receipt.
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    }
     let Some(dy) = article_return_gap(r.gap_y * home.scale, rail.img_h + rail.meta_h, body.height()) else { return false; };
     let x = i as f32 * stride - dx;
     let y = bp.scroller("page").pos + row_top - body.top() - dy;
@@ -505,6 +510,22 @@ mod article_return_tests {
             if new_login { current.login_epoch += 1; }
             let target = news_card_id(Some(&current), model.news.last().unwrap());
             assert_ne!(old_id, target, "focus is still bound to the live language");
+            if !new_login {
+                // Even a ready, reordered feed can have a fully clipped
+                // first paint during a viewport/layout transition.
+                let empty_clip = Rect::from_min_max(close_view.min, close_view.min);
+                let before = bp.scroller("page").pos;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(close_view), focused: true, ..Default::default()
+                }, |ui| {
+                    begin_home_open_frame(&bp, ui, close_view, HomeTab::WhatsNew, Some((42, 7)), 1.5, false, false);
+                    assert!(!restore_article(&mut bp, ui, Some(&current), &model, close_rail, 180.0, empty_clip));
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                    assert_eq!(bp.scroller("page").pos, before);
+                    assert!(ui.ctx().data(|d| d.get_temp::<ArticleReturn>(article_return_id(ui.ctx())).is_some()));
+                });
+                out.textures_delta.clear();
+            }
             let events = if old_release {
                 vec![egui::Event::PointerButton { pos: pos2(80.0, 205.0),
                     button: egui::PointerButton::Primary, pressed: false,

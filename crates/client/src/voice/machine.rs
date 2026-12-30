@@ -201,9 +201,9 @@ pub struct Machine {
     microphone_grant: Option<VoiceCallScope>,
     active: Option<Active>,
     incoming: Vec<VoiceInviteTicket>,
-    // A local decline suppresses retransmissions of that exact invitation until
-    // the authenticated session changes, not future calls from that peer.
-    declined_invites: BTreeSet<(SteamId, u64)>,
+    // A local decline or expiry suppresses retransmissions of that exact
+    // invitation until the authenticated session changes.
+    retired_invites: BTreeSet<(SteamId, u64)>,
     next_invite_generation: u64,
     muted: bool,
     deaf: bool,
@@ -215,7 +215,7 @@ impl Machine {
     pub fn new(me: SteamId, settings: VoiceSettings) -> Self {
         Self {
             me, generation: 0, session: None, highest_epoch: 0, microphone_grant: None,
-            active: None, incoming: Vec::new(), declined_invites: BTreeSet::new(),
+            active: None, incoming: Vec::new(), retired_invites: BTreeSet::new(),
             next_invite_generation: 0, muted: true, deaf: false, ringing: false, settings,
         }
     }
@@ -475,12 +475,28 @@ impl Machine {
             Input::Disconnected => {
                 self.reset_microphone();
                 self.incoming.clear();
-                self.declined_invites.clear();
+                self.retired_invites.clear();
                 if self.active.is_some() {
                     self.finish(CallEnd::Failed("The connection to Steam was lost".into()), false, &mut out);
                 }
             }
         }
+        self.update_ring(&mut out);
+        out
+    }
+
+    /// Retire the exact locally dismissed/expired invitation only. A local
+    /// expiry is not a remote Ended event and cannot terminate an active room.
+    pub(super) fn retire_invite(&mut self, scope: VoiceSessionScope, ticket: VoiceInviteTicket) -> Vec<Action> {
+        if self.session != Some(scope) || !self.matches_invite(ticket) { return Vec::new(); }
+        self.incoming.retain(|current| *current != ticket);
+        self.retired_invites.insert((ticket.peer, ticket.voice_chat));
+        let mut out = Vec::new();
+        self.update_ring(&mut out);
+        out
+    }
+
+    fn update_ring(&mut self, out: &mut Vec<Action>) {
         // Ring while a friend is calling (and you're not already talking to
         // someone), or while you wait for them to pick up.
         let in_call = self.active.as_ref().is_some_and(|a| a.phase == CallPhase::InCall);
@@ -490,7 +506,6 @@ impl Machine {
             self.ringing = ring;
             out.push(Action::Ring(ring));
         }
-        out
     }
 
     fn op(&mut self, op: VoiceOp, out: &mut Vec<Action>) {
@@ -521,7 +536,7 @@ impl Machine {
             VoiceOp::Decline(ticket) => {
                 if self.matches_invite(ticket) {
                     self.incoming.retain(|current| *current != ticket);
-                    self.declined_invites.insert((ticket.peer, ticket.voice_chat));
+                    self.retired_invites.insert((ticket.peer, ticket.voice_chat));
                     out.push(Action::AnswerCall { friend: ticket.peer, voice_chat: ticket.voice_chat, accept: false });
                 }
             }
@@ -986,7 +1001,7 @@ impl Machine {
                 // actionable tickets are projected without a session.
                 if from == 0 || from == self.me || voice_chat == 0
                     || self.session.is_some() && self.active.is_some()
-                    || self.declined_invites.contains(&(from, voice_chat))
+                    || self.retired_invites.contains(&(from, voice_chat))
                     || self.incoming.iter().any(|ticket| ticket.peer == from || ticket.voice_chat == voice_chat)
                 { return; }
                 let Some(generation) = self.next_invite_generation.checked_add(1) else { return; };
@@ -1434,6 +1449,48 @@ mod tests {
         assert!(notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND }).is_empty());
         assert_eq!(m.state().incoming, [FRIEND]);
         assert_eq!(phase(&m), Some(CallPhase::InCall));
+    }
+
+    #[test]
+    fn m28k_local_invite_retirement_is_not_a_room_end_or_microphone_regrant() {
+        let mut m = scoped_machine();
+        let session = m.session_scope().unwrap();
+        // Even an overlapping chat ID in this pure reducer fixture cannot
+        // turn a local ticket's expiry into a server Ended for the live room.
+        notice(&mut m, Notice::CallRequested { voice_chat: 77, from: FRIEND });
+        let expired = m.invitation(FRIEND).unwrap();
+        in_room(&mut m);
+        let room = m.call_scope().unwrap();
+        assert!(m.retire_invite(session, expired).is_empty());
+        assert!(m.invitation(FRIEND).is_none());
+        assert_eq!(m.call_scope(), Some(room));
+        assert!(m.muted() && !m.microphone_authorized());
+
+        let actions = notice(&mut m, Notice::Rejoin { group: 10, room: 20 });
+        assert!(actions.contains(&Action::Transmit(false)));
+        let retry = m.call_scope().unwrap();
+        assert_ne!(room, retry);
+        assert!(m.retire_invite(session, expired).is_empty());
+        assert!(m.handle_call(room, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        assert!(m.handle_call(room, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert_eq!(m.call_scope(), Some(retry));
+        assert!(m.muted() && !m.microphone_authorized());
+        assert!(reply(&mut m, Reply::Offer(Err("synthetic refused".into())))
+            .iter().any(|action| matches!(action, Action::Ended(CallEnd::Failed(_)))));
+        assert!(m.call_scope().is_none());
+
+        // The retired exact invitation cannot reappear after a failed room
+        // connection. A distinct chat from the same peer remains eligible.
+        assert!(notice(&mut m, Notice::CallRequested { voice_chat: 77, from: FRIEND }).is_empty());
+        assert_eq!(notice(&mut m, Notice::CallRequested { voice_chat: 78, from: FRIEND }), [Action::Ring(true)]);
+        let new = m.invitation(FRIEND).unwrap();
+        assert_eq!(m.revoke_session(session), [Action::Ring(false)]);
+        let recovered = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        m.bind_session(recovered);
+        assert!(m.handle_session(session, Input::Op(VoiceOp::Accept(new))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: 78, from: FRIEND })).is_empty());
+        assert!(m.state().incoming_tickets.is_empty());
+        assert!(m.call_scope().is_none() && m.muted() && !m.microphone_authorized());
     }
 
     #[test]

@@ -11,16 +11,24 @@ struct Visit {
     viewport: egui::ViewportId,
     visit: u64,
     opened: u64,
+    // A release belongs to the layout in which the press was presented.
+    // ViewportId alone does not change on resize or a new display scale.
+    layout: [u32; 5],
 }
 
 impl Visit {
+    fn for_frame(ctx: &egui::Context, visit: u64, opened: u64) -> Self {
+        let r = ctx.content_rect();
+        Self { viewport: ctx.viewport_id(), visit, opened,
+            layout: [ctx.pixels_per_point(), r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits) }
+    }
+
     fn capture(bp: &BigPicture, ctx: &egui::Context) -> Option<Self> {
         (bp.active && bp.is_steam_skin() && !bp.in_game()
             && bp.page() == Page::Settings && bp.settings.section == ACCESSIBILITY
             && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
             && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
-            .then_some(Self { viewport: ctx.viewport_id(), visit: bp.page_focus_epoch,
-                opened: bp.page_since.to_bits() })
+            .then(|| Self::for_frame(ctx, bp.page_focus_epoch, bp.page_since.to_bits()))
     }
 
     fn current(self, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
@@ -47,6 +55,14 @@ struct EdgeFence {
     retire_pointer: bool,
 }
 impl EdgeFence {
+    fn present_frame(&mut self, visit: Option<Visit>, actual: Observed, ctx: &egui::Context)
+        -> (Option<Presented>, bool)
+    {
+        let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
+            i.pointer.primary_pressed() || i.pointer.primary_released()));
+        (self.present(visit, ctx.cumulative_frame_nr(), actual, down, edge), down)
+    }
+
     fn present(&mut self, visit: Option<Visit>, frame: u64, actual: Observed,
         down: bool, edge: bool) -> Option<Presented>
     {
@@ -121,12 +137,9 @@ fn readback_repaint(actual: Observed) -> Option<std::time::Duration> {
 pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
     let visit = Visit::capture(bp, ctx).filter(|_| crate::bigpicture::handoff::focused(ctx));
     let supported = native_supported();
-    let frame = ctx.cumulative_frame_nr();
-    let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
-        i.pointer.primary_pressed() || i.pointer.primary_released()));
     let panel = &mut bp.settings.mono_audio;
     let actual = panel.controller.snapshot();
-    let shown = panel.edge.present(visit.filter(|_| supported), frame, actual, down, edge);
+    let (shown, down) = panel.edge.present_frame(visit.filter(|_| supported), actual, ctx);
     let enabled = shown.is_some_and(|shown| !shown.blocked && !shown.actual.pending);
     // An idle page must retire a checked switch when the worker loses the
     // route. Repaint from shared readback only while this visit is visible and
@@ -158,7 +171,55 @@ pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
 mod tests {
     use super::*;
     fn visit() -> Visit {
-        Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2 }
+        Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2, layout: [0; 5] }
+    }
+
+    #[test]
+    fn w52_m28j_scaled_mono_release_never_retargets_a_new_output() {
+        fn frame(ctx: &egui::Context, gate: &mut EdgeFence, observed: Observed,
+            scale: f32, width: f32, pressed: Option<bool>) -> Presented
+        {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 450.0))),
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            if let Some(pressed) = pressed {
+                let pos = egui::pos2(width * 0.8, 160.0);
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE });
+            }
+            let mut shown = None;
+            ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                shown = gate.present_frame(Some(Visit::for_frame(ctx, 7, 11)), observed, ctx).0;
+            }).textures_delta.clear();
+            shown.unwrap()
+        }
+        // Keep the old confirmed receipt through the release itself: the
+        // worker can publish its failed readback one UI frame later.
+        for (start, end, width) in [(1.0,1.5,800.0), (2.0,1.0,800.0), (1.5,1.5,640.0)] {
+            let ctx = egui::Context::default();
+            let mut gate = EdgeFence::default();
+            let on = Observed { enabled: true, input_epoch: 1, ..Default::default() };
+            frame(&ctx,&mut gate,on,start,800.0,None);
+            let held = frame(&ctx,&mut gate,on,start,800.0,Some(true));
+            assert!(!held.blocked);
+            let released = frame(&ctx,&mut gate,on,end,width,Some(false));
+            assert_ne!(held.visit, released.visit);
+            assert!(released.blocked);
+            assert_eq!(gate.accept(held,on,true), None);
+            assert_eq!(gate.accept(released,on,true), None);
+            let pending = Observed { pending:true, input_epoch:2, ..Default::default() };
+            let torn = frame(&ctx,&mut gate,pending,end,width,None);
+            assert!(!torn.actual.enabled && torn.blocked);
+            let off = Observed { pending:false, failure:Some(MonoFailure::Readback), ..pending };
+            let changed = frame(&ctx,&mut gate,off,end,width,None);
+            assert!(changed.blocked && !changed.actual.enabled);
+            let fresh = frame(&ctx,&mut gate,off,end,width,None);
+            assert_eq!(gate.accept(fresh,off,true), Some(true)); // fresh explicit retry only
+        }
     }
 
     #[test]
@@ -306,7 +367,7 @@ fn w52_mono_visible_confirmed_switch_repaints_and_rejects_equal_looking_new_rout
     assert_eq!(readback_repaint(Observed { pending: true, ..off }), Some(Duration::from_millis(100)));
     assert_eq!(readback_repaint(off), None);
     let mut gate = EdgeFence::default();
-    let visit = Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2 };
+    let visit = Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2, layout: [0; 5] };
     gate.present(Some(visit), 1, on, false, false);
     let old = gate.present(Some(visit), 2, on, true, true).unwrap();
     assert_eq!(gate.accept(old, replacement, true), None);
