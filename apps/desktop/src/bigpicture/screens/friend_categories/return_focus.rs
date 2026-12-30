@@ -1,7 +1,107 @@
 //! Logical category return address. It stores no display name, ordinal or
 //! rectangle; only the current roster may give the address a live geometry.
 use super::{Partition, Revision, header_id, row_id, same_session, valid_revision};
-use egui::Id;
+use egui::{Id, Ui};
+use std::sync::Arc;
+
+use super::Collapse;
+use super::super::{BigPicture, FriendRoster, FriendSectionOrder};
+
+/// Use the nearest surviving header in the previously presented order. A
+/// successor wins ties; names and new ordinals never stand in for old IDs.
+fn nearest_live_header(
+    prior: &[FriendSectionOrder], live: &[FriendSectionOrder], removed: usize,
+) -> Option<Id> {
+    let live_headers: std::collections::HashMap<_, _> = live.iter()
+        .filter_map(|section| section.header_id().map(|id| (section.partition(), id)))
+        .collect();
+    let (before, selected_and_after) = prior.split_at(removed);
+    let mut next = selected_and_after.iter().skip(1);
+    let mut prev = before.iter().rev();
+    for _ in 1..prior.len() {
+        if let Some(id) = next.next().into_iter().chain(prev.next())
+            .find_map(|section| live_headers.get(&section.partition()).copied())
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub(in super::super) fn repair_presented_projection(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State,
+    roster: &Arc<FriendRoster>, custom: &Collapse, returned: bool,
+) -> bool {
+    // The order cache is rebuilt even behind a menu or OSK. It is not
+    // evidence that the old category focus or contact has already retired.
+    if !ui.is_enabled() || !super::super::super::handoff::focused(ui.ctx())
+        || ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0
+    {
+        return false;
+    }
+    let key = Id::unique(("bp-friends-presented-projection", bp.in_game(), ui.ctx().viewport_id()));
+    let previous = ui.data_mut(|d| {
+        let previous = d.get_temp::<Arc<FriendRoster>>(key);
+        d.insert_temp(key, roster.clone());
+        previous
+    });
+    let Some(old) = previous.filter(|_| !returned) else { return false; };
+    let selected = bp.focus.current.and_then(|key| {
+        old.sections.iter().enumerate().find_map(|(index, section)| {
+            if section.header_id() == Some(key) {
+                Some((index, None))
+            } else {
+                section.row_by_focus.get(&key).and_then(|&i| section.members.get(i))
+                    .map(|&sid| (index, Some(sid)))
+            }
+        })
+    });
+    let live_section = selected.and_then(|(index, _)| {
+        let partition = old.sections[index].partition();
+        roster.sections.iter().find(|section| section.partition() == partition)
+    });
+    let category_hidden = old.stamp != roster.stamp && selected.is_some_and(|(index, member)| {
+        old.sections[index].category.is_some() && !live_section.is_some_and(|section| {
+            if let Some(sid) = member {
+                section.members.contains(&sid) && section.still_live(state, sid)
+                    && !section.collapsed(&bp.friends_collapsed, custom)
+            } else {
+                section.header_id().is_some()
+            }
+        })
+    });
+    let projection_changed = (old.revision != roster.revision || old.category_prefs != roster.category_prefs
+        || old.owner_login != roster.owner_login) && (old.revision.is_some() || roster.revision.is_some());
+    if !(projection_changed || category_hidden) {
+        return false;
+    }
+    if let Some((index, member)) = selected {
+        let category = old.sections[index].category.is_some();
+        let same = old.owner_login == roster.owner_login && old.revision.zip(roster.revision)
+            .is_some_and(|(a, b)| valid_revision(a) && valid_revision(b) && same_session(a, b));
+        bp.focus.current = same.then(|| {
+            live_section.and_then(|section| {
+                if let Some(sid) = member.filter(|sid| section.members.contains(sid)
+                    && section.still_live(state, *sid)
+                    && !section.collapsed(&bp.friends_collapsed, custom))
+                {
+                    return Some(section.row_id(sid));
+                }
+                section.header_id()
+            }).or_else(|| {
+                // If the section itself vanished, focus (never activate) a
+                // current proven neighbor, not a reused rectangle or name.
+                (category && live_section.is_none())
+                    .then(|| nearest_live_header(&old.sections, &roster.sections, index)).flatten()
+            })
+        }).flatten().or_else(|| category.then(|| Id::unique("bp-friends-tab-friends")));
+        bp.focus.by_pointer = false;
+        bp.focus.moved = category;
+    }
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    true
+}
 
 #[derive(Clone, Copy)]
 pub(in super::super) struct Origin {
@@ -255,5 +355,77 @@ fn m26o_favorite_return_follows_actual_sorted_row_or_original_header_once() {
             restored = true;
         });
         assert!(restored);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m28z_friend_projection_keeps_the_live_neighbor_after_a_covered_delete() {
+    use super::super::{Page, Tab};
+    use crate::bigpicture::focus::Place;
+    let frame = egui::RawInput { focused: true, ..Default::default() };
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let state = client::State::default(); // no authenticated data or RPC
+    let prefs = Default::default();
+    let collapse = Collapse::default();
+    let build = |revision: Revision, ids: &[i32]| {
+        let sections = ids.iter().map(|&id| {
+            let mut section = FriendSectionOrder::from_members(None, vec![17], Vec::new(), Vec::new());
+            section.category = Some((id, "Same display name".into()));
+            section.bind_revision(revision);
+            section
+        }).collect();
+        Arc::new(FriendRoster { stamp: revision.3, owner_login: (revision.0, revision.1),
+            revision: Some(revision), category_prefs: prefs, sections, online: 1, total: 1, first: None })
+    };
+    let initial = (1, 2, 0, 10);
+    let renamed = (1, 2, 0, 11);
+    let deleted = (1, 2, 0, 12);
+    let filtered = (1, 2, 0, 13);
+    let foreign = (1, 2, 1, 14);
+    let old = build(initial, &[2, 258, 514, 770]);
+    let mut now = build(renamed, &[2, 258, 514, 770]);
+    Arc::get_mut(&mut now).unwrap().sections[1].category.as_mut().unwrap().1 = "Renamed".into();
+    let updated = build(deleted, &[770, 2, 1026, 514]);
+    let filtered = build(filtered, &[2, 770]);
+    let reconnected = build(foreign, &[2, 770]);
+    bp.focus.current = Some(header_id(initial, 258));
+
+    for (roster, enabled, expected, retired) in [
+        (&old, true, header_id(initial, 258), false),
+        (&now, true, header_id(renamed, 258), true),
+        (&updated, false, header_id(renamed, 258), false),
+        (&updated, true, header_id(deleted, 514), true),
+        (&updated, true, header_id(deleted, 514), false),
+        (&filtered, true, header_id((1, 2, 0, 13), 2), true),
+        (&reconnected, true, Id::unique("bp-friends-tab-friends"), true),
+    ] {
+        let mut ran = false;
+        let mut out = ctx.run_ui(frame.clone(), |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            ui.add_enabled_ui(enabled, |ui| {
+                bp.focus.begin(ui, None, true);
+                assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+                assert_eq!(repair_presented_projection(&mut bp, ui, &state, roster, &collapse, false), retired);
+                assert_eq!(bp.focus.current, Some(expected));
+                if retired {
+                    assert!(bp.focus.moved);
+                    assert!(!bp.focus.take_press(), "old A must not fire on the recovered header");
+                }
+                if enabled {
+                    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 40.0));
+                    let hit = bp.focus.item(ui, expected, rect, rect, Place::Page);
+                    if retired {
+                        assert!(!hit.activated);
+                    }
+                    bp.focus.end(&[expected], Id::NULL);
+                }
+                ran = true;
+            });
+        });
+        out.textures_delta.clear();
+        assert!(ran);
     }
 }

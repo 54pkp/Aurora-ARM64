@@ -27178,7 +27178,6 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         custom.observe(revision,&ids);
     }
     ui.data_mut(|d|d.insert_temp(collapse_key,custom.clone()));
-    let previous=ui.data(|d|d.get_temp::<std::sync::Arc<FriendRoster>>(Id::unique("bp-friends-roster-order")));
     let roster = friend_roster_with_categories(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed,
         native_order,category_owner,prefs,&custom);
     // mod.rs pairs focus.pause_frame() with content.disable() for QAM, menus and OSK.
@@ -27306,6 +27305,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
 
         chat_invites::close_group_management_tab(bp, ui);
+        let projection_retired = friend_categories::return_focus::repair_presented_projection(
+            bp, ui, &f.app.state, &roster, &custom, returned,
+        );
+        let retired = returned || projection_retired;
         let compact = f.app.prefs.friends_compact;
         let nickname_parens = f.app.prefs.friends_nickname_parens;
         let voice_row = Rect::from_min_size(pos2(f_left, sy),
@@ -27317,56 +27320,6 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         if roster.total == 0 {
             empty(bp, ui, f, sy, icons::USERS, t!("No friends yet"), t!("Friends you add on Steam show up here."), None);
             return (sy - top + 300.0 * vs).max(f.view.height());
-        }
-
-        // A changed revision/settings projection retires the original painted
-        // action. Restore only the same live category/ordinary partition and
-        // friend, never a different row at the old coordinate or ordinal.
-        let category_missing = previous.as_ref().is_some_and(|old| old.stamp != roster.stamp && old.sections.iter()
-            .filter(|sec| sec.category.is_some())
-            .any(|sec| bp.focus.current.is_some_and(|key| {
-                let member = sec.row_by_focus.get(&key).and_then(|&i| sec.members.get(i)).copied();
-                if member.is_none() && sec.header_id() != Some(key) { return false; }
-                !roster.sections.iter().any(|live| live.partition() == sec.partition()
-                    && match member {
-                        Some(sid) => live.members.contains(&sid) && live.still_live(&f.app.state,sid)
-                            && !live.collapsed(&bp.friends_collapsed,&custom),
-                        None => live.header_id().is_some(),
-                    })
-            })));
-        let projection_retired=active&&!returned&&previous.as_ref().is_some_and(|old|
-            ((old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
-            && (old.revision.is_some()||roster.revision.is_some())) || category_missing);
-        let retired = returned || projection_retired;
-        if projection_retired {
-            let current=bp.focus.current;
-            let original=previous.as_ref().and_then(|old|{
-                let same=old.owner_login==roster.owner_login&&old.revision.zip(roster.revision)
-                    .is_some_and(|(a,b)|friend_categories::same_session(a,b));
-                if !same{return None;}
-                let key=current?;
-                old.sections.iter().find_map(|section|{
-                    if section.header_id()==Some(key){Some((section.partition(),None))}
-                    else{section.row_by_focus.get(&key).and_then(|&i|section.members.get(i).copied())
-                        .map(|sid|(section.partition(),Some(sid)))}
-                })
-            });
-            let belonged=previous.as_ref().is_some_and(|old|current.is_some_and(|key|old.sections.iter()
-                .any(|sec|sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key))));
-            if belonged{
-                let old_category = previous.as_ref().is_some_and(|old| current.is_some_and(|key|
-                    old.sections.iter().any(|sec| sec.category.is_some() &&
-                        (sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key)))));
-                bp.focus.current=original.and_then(|(partition,sid)|roster.sections.iter()
-                    .find(|sec|sec.partition()==partition).and_then(|sec|{
-                        if let Some(sid)=sid.filter(|sid|sec.members.contains(sid)&&sec.still_live(&f.app.state,*sid)){
-                            if !sec.collapsed(&bp.friends_collapsed,&custom){return Some(sec.row_id(sid));}
-                        }
-                        sec.header_id()
-                    })).or_else(|| old_category.then(|| Id::unique("bp-friends-tab-friends")));
-                bp.focus.by_pointer=false;bp.focus.moved=old_category;
-            }
-            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
         }
 
         let input_scope=Id::new(("native-friends-category-visit",category_owner,f.app.state.launch_epoch,
