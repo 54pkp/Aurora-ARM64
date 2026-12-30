@@ -39,14 +39,23 @@ fn insert(out: &mut Vec<String>, language: &str) {
 
 pub(crate) fn declared(common: &vdf::Obj) -> Vec<String> {
     let mut result = Vec::new();
-    // Prefer current support flags. Do not union stale legacy languages
-    // into an authoritative set, or turn a subtitle-only flag into a UI.
-    for key in ["supported_languages", "languages"] {
+    // Prefer current support flags. If they have no positive entries, a
+    // legacy field can fill unknown keys but cannot override a known denial.
+    let mut denied = std::collections::HashSet::new();
+    for (key, modern) in [("supported_languages", true), ("languages", false)] {
         let Some(items) = common.obj(key) else { continue };
-        for (name, value) in items.iter() {
-            let supported = value.as_obj().and_then(|v| v.str("supported")).or_else(|| value.as_str());
+        for (raw_name, value) in items.iter() {
+            let Some(name) = token(raw_name) else { continue };
+            let supported = value
+                .as_obj()
+                .and_then(|v| v.str("supported"))
+                .or_else(|| value.as_str());
             if supported.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")) {
-                insert(&mut result, name);
+                if (modern || !denied.contains(&name)) && !result.contains(&name) {
+                    result.push(name);
+                }
+            } else if modern && supported.is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false")) {
+                denied.insert(name);
             }
         }
         if !result.is_empty() {
@@ -573,7 +582,7 @@ mod tests {
         let info = vdf::parse(
             r#"
           "common" {
-            "languages" { "stale" "1" }
+            "languages" { "stale" "1" "french" "1" }
             "supported_languages" {
                "japanese" { "supported" "true" }
                "french" { "supported" "0" "full_audio" "true" }
@@ -588,6 +597,31 @@ mod tests {
         assert_eq!(declared(info.obj("common").unwrap()), ["japanese", "schinese"]);
         let legacy = vdf::parse(r#""common" { "languages" { "danish" "1" "dutch" "0" } }"#).unwrap();
         assert_eq!(declared(legacy.obj("common").unwrap()), ["danish"]);
+
+        for denial in [r#"{ "supported" "0" }"#, r#""FaLsE""#] {
+            let contradicted = vdf::parse(&format!(
+                r#""common" {{
+                    "supported_languages" {{
+                        "FrEnCh" {denial}
+                        "japanese" {{ "subtitles" "1" }}
+                    }}
+                    "languages" {{ "french" "1" "japanese" "1" }}
+                }}"#
+            ))
+            .unwrap();
+            assert_eq!(declared(contradicted.obj("common").unwrap()), ["japanese"]);
+        }
+
+        let denied_only = vdf::parse(
+            r#""common" {
+                "supported_languages" { "french" { "supported" "false" } }
+                "languages" { "french" "1" }
+            }"#,
+        )
+        .unwrap();
+        assert!(declared(denied_only.obj("common").unwrap()).is_empty());
+        let absent = vdf::parse(r#""common" { "name" "Fixture" }"#).unwrap();
+        assert!(declared(absent.obj("common").unwrap()).is_empty());
     }
 
     #[test]

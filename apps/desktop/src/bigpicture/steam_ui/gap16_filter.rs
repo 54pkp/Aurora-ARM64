@@ -3834,13 +3834,14 @@ mod w40_library_filter_tests {
         assert_eq!(lookup(&english,id).label,"Ukrainian");
         let choice=lookup(&chinese,id);
         assert_eq!(choice.action,Some(LibraryAction::SetFacetLanguage(Some("ukrainian".into()))));
-        // Known aliases merge to one canonical key, while distinct unknown keys
-        // that happen to format to the same display caption stay separate.
+        // Known aliases still merge; distinct unknown keys retain their action
+        // and now get a visible cue when their ordinary captions collide.
         assert_eq!(chinese.iter().filter(|row| row.label == "简体中文").count(), 1);
         assert_eq!(lookup(&chinese, Id::unique(("gap16-language", "schinese"))).action,
             Some(LibraryAction::SetFacetLanguage(Some("schinese".into()))));
         let keys=[Id::unique(("gap16-language","foo bar")),Id::unique(("gap16-language","foo_bar"))];
-        assert_eq!(lookup(&chinese,keys[0]).label,lookup(&chinese,keys[1]).label);
+        assert_eq!(lookup(&chinese,keys[0]).label,r"Foo bar [foo\u{20}bar]");
+        assert_eq!(lookup(&chinese,keys[1]).label,"Foo bar [foo_bar]");
         assert_ne!(lookup(&chinese,keys[0]).action,lookup(&chinese,keys[1]).action);
         let mut drawer=LibraryFilterDrawerState::new(1.0);
         drawer.bind_scope(m.filter_scope.unwrap());
@@ -3914,11 +3915,12 @@ mod w40_library_filter_tests {
                 row.id == id("zh-cn") || row.id == id("schinese")).collect();
             assert_eq!(merged_sc.len(), 1);
             assert_eq!(merged_sc[0].id, id("schinese"));
-            let same_caption: Vec<_> = rows.iter().filter(|row|
+            let disambiguated: Vec<_> = rows.iter().filter(|row|
                 row.id == id("custom lang") || row.id == id("custom_lang")).collect();
-            assert_eq!(same_caption[0].id, id("custom lang"));
-            assert_eq!(same_caption[1].id, id("custom_lang"));
-            assert_eq!(same_caption[0].label, same_caption[1].label);
+            assert_eq!(disambiguated[0].id, id("custom lang"));
+            assert_eq!(disambiguated[1].id, id("custom_lang"));
+            assert_eq!(disambiguated[0].label, r"Custom lang [custom\u{20}lang]");
+            assert_eq!(disambiguated[1].label, "Custom lang [custom_lang]");
         }
 
         // Drive the actual centered drawer at narrow width and 150%.
@@ -3981,6 +3983,91 @@ mod w40_library_filter_tests {
         assert_eq!(drawer.focus.current, Some(id("german")), "reopening restores the raw anchor");
         assert_eq!(drawer.draft_for_live(&m, None).unwrap().gap16_facets.language.as_deref(),
             Some("english"));
+    }
+
+    #[test]
+    fn m30g_language_collision_captions_keep_distinct_favorites_matches_at_narrow_scale() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        let mut m = model(LibraryTab::Favorites, "");
+        m.gap16_languages = [
+            "custom_lang", "custom__lang", "All languages",
+            "french", "fr", "\u{202e}blocked", "\u{2066}blocked",
+            r"Blocked [\u{202e}blocked]",
+        ].map(str::to_owned).to_vec();
+        let id = |key: &str| Id::unique(("gap16-language", key));
+        let should_match = ["custom_lang".to_owned()];
+        let other = ["custom__lang".to_owned()];
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let selection = FilterValues::from_model(&m, None);
+        let initial = language_names::choices(&m, &selection, English);
+        assert_eq!(initial[0].label, "All languages");
+        let action = initial.iter().find(|row| row.id == id("custom_lang"))
+            .unwrap().action.clone().unwrap();
+        assert!(!drawer.draft_for_live(&m, None).unwrap().gap16_facets.language.is_some());
+        drawer.stage_filter(action);
+        drawer.focus.current = Some(id("custom_lang"));
+        let draft = drawer.draft_for_live(&m, None).unwrap();
+        let filter = filter_for_draft(&draft, m.sort_mode);
+        assert!(filter.extra.catalog_matches(&[], &should_match));
+        assert!(!filter.extra.catalog_matches(&[], &other));
+        assert!(!filter.extra.catalog_matches(&[], &[]));
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 400.0));
+        m.gap16_languages.reverse();
+        for (frame, lang) in [English, SimplifiedChinese].into_iter().enumerate() {
+            let mut selection = FilterValues::from_model(&m, None);
+            selection.language = draft.gap16_facets.language.clone();
+            let choices = language_names::choices(&m, &selection, lang);
+            let lookup = |key| choices.iter().find(|row| row.id == id(key)).unwrap();
+            let first = lookup("custom_lang");
+            let second = lookup("custom__lang");
+            assert_eq!(first.label, "Custom lang [custom_lang]");
+            assert_eq!(second.label, "Custom lang [custom__lang]");
+            assert!(first.checked && !second.checked);
+            assert_eq!(first.action, Some(LibraryAction::SetFacetLanguage(None)));
+            assert_eq!(second.action,
+                Some(LibraryAction::SetFacetLanguage(Some("custom__lang".into()))));
+            assert_eq!(choices.iter().filter(|row| row.id == id("french")).count(), 1);
+            assert_eq!(lookup("french").label, i18n::library_language_name(lang, "french").into_owned());
+            let unsafe_keys = [lookup("\u{202e}blocked"), lookup("\u{2066}blocked")];
+            assert_eq!(unsafe_keys[0].label, r"Blocked [\u{202e}blocked] [\u{202e}blocked]");
+            assert_ne!(unsafe_keys[0].label, unsafe_keys[1].label);
+            assert!(unsafe_keys.iter().all(|row| row.label.is_ascii()));
+            assert!(choices.iter().map(|row| row.label.to_lowercase())
+                .collect::<std::collections::HashSet<_>>().len() == choices.len());
+
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(frame as f64 + 1.0),
+                focused: true, ..Default::default()
+            }, |ui| {
+                let p = ui.painter();
+                let scale = 1.5;
+                let mut y = 20.0;
+                for row in [first, second] {
+                    let h = checkbox_height(p, screen, 29.0 * scale, scale, row);
+                    let layout = FacetCheckboxLayout::new(screen, y, h, scale);
+                    let galley = p.layout(row.label.clone(), w::font(14.0 * scale), INK,
+                        layout.label.width());
+                    assert!(galley.size().y < h && screen.contains_rect(layout.label));
+                    assert!(!draw_checkbox(&mut drawer, ui, p, screen, y, h, scale, INK, row, false));
+                    y += h + 4.0;
+                }
+            });
+            for row in [first, second] {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == row.label)));
+            }
+            textures.finish(&mut out);
+            assert_eq!(drawer.focus.current, Some(first.id));
+        }
+        drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("custom__lang".into())));
+        let draft = drawer.draft_for_live(&m, None).unwrap();
+        let filter = filter_for_draft(&draft, m.sort_mode);
+        assert!(!filter.extra.catalog_matches(&[], &should_match));
+        assert!(filter.extra.catalog_matches(&[], &other));
     }
 
     #[test]

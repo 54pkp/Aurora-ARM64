@@ -3,6 +3,42 @@
 //! variants, regional variants, and unknown values stay distinct.
 use super::{Choice, FilterValues, Id, LibraryAction, LibraryModel, unique_language_choices};
 use i18n::Lang;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+// The cue is a key, not a new language name or a change to selection identity.
+// Keep product keys legible; show arbitrary legacy characters as visible escapes.
+fn key_cue(key: &str) -> String {
+    let mut cue = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            cue.push(c);
+        } else {
+            write!(&mut cue, "\\u{{{:x}}}", u32::from(c)).expect("String write");
+        }
+    }
+    cue
+}
+
+fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)]) {
+    let mut counts = HashMap::from([(all_label.to_lowercase(), 1usize)]);
+    for (order, _, _) in options.iter() {
+        *counts.entry(order.clone()).or_default() += 1;
+    }
+    for (order, key, row) in options {
+        // Preserve the sentinel caption, all ordinary names, and original sort.
+        if counts[order.as_str()] > 1 {
+            let cue = key_cue(key);
+            loop {
+                write!(&mut row.label, " [{cue}]").expect("String write");
+                // An arbitrary existing caption may already contain our suffix.
+                if !counts.contains_key(&row.label.to_lowercase()) {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn choices(m: &LibraryModel, selection: &FilterValues, ui_language: Lang) -> Vec<Choice> {
     let mut rows=vec![Choice {
@@ -30,10 +66,10 @@ pub(super) fn choices(m: &LibraryModel, selection: &FilterValues, ui_language: L
         };
         (order, key, row)
     }).collect();
-    // Sort the captions the user sees, not the unrelated metadata keys.
-    // Keep distinct canonical keys (including unknown values whose captions
-    // coincide) separate and deterministically ordered.
+    // Keep the translated base caption order and its canonical-key tie break,
+    // even when an extra cue is needed to tell two keys apart.
     options.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    distinguish_labels(&rows[0].label, &mut options);
     rows.extend(options.into_iter().map(|(_, _, row)| row));
     rows
 }
