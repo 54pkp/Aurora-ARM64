@@ -5858,6 +5858,7 @@ mod tests {
         };
         let event=|request:std::sync::Weak<()>,epoch:u64,ids:Vec<model::AppId>|
             client::Event::DiscoveryQueueScoped{owner:7,launch_epoch:epoch,request,result:Ok(ids)};
+        assert!(store.bp_discovery_enter_visit(20));
         with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,false));
         let old=pending(rx.try_recv().unwrap());
         with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,true));
@@ -5873,6 +5874,7 @@ mod tests {
         run_tick(&mut store,&state);
         assert!(rebuilt.upgrade().is_none());
         assert!(store.discovery.is_none());
+        assert!(store.bp_discovery_enter_visit(21));
         assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),None);
         let current=pending(rx.try_recv().unwrap());
         run_event(&mut store,&state,&event(rebuilt,11,vec![77]));
@@ -5882,12 +5884,20 @@ mod tests {
         assert!(current.upgrade().is_none());
         state.apply(&client::Event::LaunchEpoch{owner:7,epoch:12});
         state.apply(&client::Event::Link(client::Link::Online));
+        assert!(store.bp_discovery_enter_visit(22));
         assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),None);
         let fresh=pending(rx.try_recv().unwrap());
         run_event(&mut store,&state,&event(current,11,vec![88]));
         run_event(&mut store,&state,&event(fresh.clone(),12,vec![0,5,5,8]));
         run_event(&mut store,&state,&event(fresh,12,vec![123])); // duplicate cannot replace staged result
-        assert_eq!(with_ctx(&state,&tx,|ctx|store.bp_discovery_state(ctx)),Some(Ok(vec![5,8])));
+        assert!(store.discovery.is_none(), "the receipt must be staged until a Discovery draw");
+        // A valid queue receipt does not authorize showing recommendations.
+        // Reconnect retired the old account preference scope, and this fixture
+        // supplies no fresh exclusion readback for epoch 12.
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        assert_eq!(store.discovery, Some(Ok(vec![5, 8])));
+        assert_eq!(store.recommendation_preference, super::RecommendationPreference::Awaiting);
+        assert!(store.bp_discovery_card(0).is_none());
         assert!(!store.discovery_wait);
         with_ctx(&state,&tx,|ctx|store.bp_discovery_ask(ctx,true));
         let cancelled=pending(rx.try_recv().unwrap());
