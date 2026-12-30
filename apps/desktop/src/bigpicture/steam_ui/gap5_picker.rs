@@ -198,6 +198,52 @@ struct OptionRow {
     height: f32,
 }
 
+// Real Settings listbox metrics (official CSS at the current logical unit).
+// Width is the maximum real label plus both paddings, with the measured
+// 280 CSS minimum. No checkmark column or unrelated popup dimensions.
+fn settings_metrics(
+    p: &Painter, screen: Rect, options: &[&str], css: f32, access: PickerAccess, min_hit: f32,
+) -> Option<gap5_geometry::PickerMetrics> {
+    if !screen.is_finite() || !css.is_finite() || css <= 0.0
+        || screen.width() < 2.0 * min_hit || screen.height() < min_hit {
+        return None;
+    }
+    let font_size = 16.0 * css * super::settings_paint::text_scale_factor(access.text_pct);
+    if !font_size.is_finite() || font_size <= 0.0 { return None; }
+    let label_width = options.iter().map(|label|
+        p.layout_no_wrap((*label).into(), w::font(font_size), Color32::WHITE).size().x
+    ).fold(0.0_f32, f32::max);
+    let gutter = (8.0 * css).min((screen.width() - 2.0 * min_hit) * 0.5);
+    let padding = 14.0 * css;
+    let width = (label_width + 2.0 * padding).max(280.0 * css)
+        .max(2.0 * min_hit).min(screen.width() - 2.0 * gutter);
+    Some(gap5_geometry::PickerMetrics {
+        width, max_height: screen.height(), font_size,
+        padding: padding.min(width * 0.20), compact: false,
+    })
+}
+
+// Listbox chrome has transparent outer margins; the rows themselves are
+// square and there is no bordered/shadowed dialog card or second scrim.
+// Preserve the native shell's four outside strips and scope their IDs to
+// this actual owner, without making padding/scroll slivers clickable rows.
+fn settings_outside_clicked(ui: &Ui, screen: Rect, card: Rect, id: Id) -> bool {
+    let card = card.intersect(screen);
+    let strips = [
+        Rect::from_min_max(screen.min, pos2(screen.right(), card.top())),
+        Rect::from_min_max(pos2(screen.left(), card.bottom()), screen.max),
+        Rect::from_min_max(pos2(screen.left(), card.top()), pos2(card.left(), card.bottom())),
+        Rect::from_min_max(pos2(card.right(), card.top()), pos2(screen.right(), card.bottom())),
+    ];
+    let mut clicked = false;
+    for (i, strip) in strips.into_iter().enumerate() {
+        if strip.is_positive() {
+            clicked |= ui.interact(strip, id.with(("settings-outside", i)), egui::Sense::click()).clicked();
+        }
+    }
+    clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
@@ -232,6 +278,27 @@ pub(crate) fn show_catalog(
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
     submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false)
+}
+
+/// Only the explicitly routed Settings family uses this appearance. All
+/// focus, scroll, touch drain, accessible widget and selection logic is the
+/// same actual native picker engine, including the one-frame terminal fence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_settings_options(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, css: f32, scale: f32, cancel: Option<usize>,
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
+        None, cancel, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_catalog_impl(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
+    selected: Option<usize>, unit: f32, scale: f32, title: &str,
+    submenu: Option<usize>, cancel: Option<usize>, settings: bool,
+) -> SpDropdownOutcome {
     let state_key = id.with("picker-state");
     let terminal_key = id.with("picker-terminal-frame");
     let frame = ui.ctx().cumulative_frame_nr();
@@ -247,19 +314,25 @@ pub(crate) fn show_catalog(
     let min_hit = paint::MIN_HIT_TARGET_PX;
     let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     let access = PickerAccess::from_ui(ui);
-    let Some(metrics) = gap5_geometry::picker_metrics(
-        menu, screen.width(), screen.height(), unit, access.text_pct, min_hit,
-    ).filter(|_| !options.is_empty() && primitives::rect_is_finite(screen))
+    let p = ui.painter();
+    let metrics = if settings {
+        settings_metrics(p, screen, options, unit, access, min_hit)
+    } else {
+        gap5_geometry::picker_metrics(menu, screen.width(), screen.height(), unit, access.text_pct, min_hit)
+    };
+    let Some(metrics) = metrics.filter(|_| !options.is_empty() && primitives::rect_is_finite(screen))
     else {
         focus.take_press();
         finish();
         return SpDropdownOutcome::Cancelled;
     };
-    let colors = PickerColors::new(access.contrast);
+    let mut colors = PickerColors::new(access.contrast);
+    if settings && !access.contrast {
+        colors.ink = Color32::from_rgb(184, 188, 191);
+    }
     let n = options.len();
-    let p = ui.painter();
     let pad = metrics.padding;
-    let mut font = w::font_medium(metrics.font_size);
+    let mut font = if settings { w::font(metrics.font_size) } else { w::font_medium(metrics.font_size) };
     let line_height = |font: &FontId| {
         p.layout_no_wrap("Mg".into(), font.clone(), Color32::WHITE).size().y.max(1.0)
     };
@@ -271,7 +344,7 @@ pub(crate) fn show_catalog(
     let check_size = (24.0 * unit).max(14.0).min(metrics.width * 0.17);
     // The reference sheet has no extra heading. Adaptive/contrast variants
     // get a consistent, non-selectable title above the scrolling options.
-    let title_galley = ((metrics.compact || access.contrast || access.text_pct > 100)
+    let title_galley = (!settings && (metrics.compact || access.contrast || access.text_pct > 100)
         && !title.is_empty()).then(|| {
         wrapped_label(p, title, font.clone(), metrics.width - 2.0 * pad, 1)
     });
@@ -286,27 +359,46 @@ pub(crate) fn show_catalog(
     // at four lines when a short list can show the rest of its identity.
     let max_lines = (((max_view_height - 2.0 * y_pad) / line_h).floor() as usize).max(1);
     let rows: Vec<_> = options.iter().enumerate().map(|(i, label)| {
-        let left = if menu == Menu::Gyro && i > 0 && i + 1 < n {
+        let left = if !settings && menu == Menu::Gyro && i > 0 && i + 1 < n {
             (99.0 * unit).min(metrics.width * 0.20).max(pad)
         } else { pad };
-        let text_width = metrics.width - left - pad - check_size - pad * 0.4;
+        let text_width = if settings { metrics.width - left - pad }
+            else { metrics.width - left - pad - check_size - pad * 0.4 };
         let galley = wrapped_label(p, label, font.clone(), text_width, max_lines);
+        let natural = if settings { 48.0 * unit } else { menu.height(i, n) * unit };
         OptionRow {
             height: gap5_geometry::picker_row_height(
-                menu.height(i, n) * unit, galley.size().y, y_pad, min_hit, max_view_height,
+                natural, galley.size().y, y_pad, min_hit, max_view_height,
             ),
             galley,
             left,
         }
     }).collect();
 
-    let total: f32 = rows.iter().map(|row| row.height).sum();
+    // The official listbox includes transparent 15/40 CSS scroll padding
+    // and a separate 2 CSS separator before Cancel. On small viewports
+    // preserve room for at least one complete physical target.
+    let outer_pad = if settings { 55.0_f32.min(((max_view_height - min_hit) / unit).max(0.0)) * unit }
+        else { 0.0 };
+    let top_pad = outer_pad * (15.0 / 55.0);
+    let bottom_pad = outer_pad - top_pad;
+    let cancel_gap = if settings && cancel.is_some() { 2.0 * unit } else { 0.0 };
+    let total: f32 = rows.iter().map(|row| row.height).sum::<f32>() + top_pad + bottom_pad + cancel_gap;
     let view_height = total.min(max_view_height);
     let card = Rect::from_center_size(screen.center(), vec2(metrics.width, title_height + view_height));
     let body = Rect::from_min_max(pos2(card.left(), card.top() + title_height), card.max);
-    let shell = primitives::sp_modal_shell(ui, screen, card, 1.0, None, scale);
+    let dismissed_outside = if settings {
+        // Real same-frame Glow dialog callback (3 CSS Gaussian and single
+        // 0.85 veil). Never use an extra legacy modal shell scrim or card.
+        super::modal_backdrop_gl::paint_dialog_backdrop(p, screen, unit, 1.0);
+        settings_outside_clicked(ui, screen, card, id)
+    } else {
+        primitives::sp_modal_shell(ui, screen, card, 1.0, None, scale).dismissed_outside
+    };
     let chrome = p.with_clip_rect(card);
-    chrome.rect_filled(card, CornerRadius::ZERO, colors.base);
+    if !settings {
+        chrome.rect_filled(card, CornerRadius::ZERO, colors.base);
+    }
     if let Some(galley) = title_galley {
         paint::line_galley(&chrome, pos2(card.left() + pad, card.top() + title_height * 0.5),
             Align2::LEFT_CENTER, title, galley, colors.ink);
@@ -343,10 +435,12 @@ pub(crate) fn show_catalog(
         (wheel, i.pointer.interact_pos(), pressed, down, released, contact,
             i.key_pressed(egui::Key::Escape))
     });
+    let mut row_heights: Vec<_> = rows.iter().map(|row| row.height).collect();
+    if settings { row_heights.extend([top_pad, bottom_pad, cancel_gap]); }
     let geometry = PickerGeometry {
         clip: screen,
         body,
-        row_heights: rows.iter().map(|row| row.height).collect(),
+        row_heights,
         pixels_per_point: ui.ctx().pixels_per_point(),
     };
     let (new_frame, reflow, retired) = state.observe(frame, geometry, option_snapshot, contact);
@@ -355,10 +449,11 @@ pub(crate) fn show_catalog(
     } else {
         (0.0, state.drag.is_some_and(|drag| drag.dragging))
     };
-    if reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape {
+    let wheel_reflow = settings && wheel != 0.0;
+    if reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow {
         focus.take_press();
     }
-    if reflow || retired || !new_frame || escape {
+    if reflow || retired || !new_frame || escape || wheel_reflow {
         // Keep today's geometry registered for the next genuine press, but
         // don't let a contact from a different rectangle move or choose focus.
         focus.retire_drawer_pointer_for_repaint();
@@ -366,15 +461,17 @@ pub(crate) fn show_catalog(
     let previous = Some((if !reflow && !state.reveal {
         state.active.unwrap_or(usize::MAX)
     } else { usize::MAX }, state.offset));
-    let above = rows[..active].iter().map(|row| row.height).sum();
+    let above = rows[..active].iter().map(|row| row.height).sum::<f32>() + top_pad
+        + if cancel.is_some_and(|i| active >= i) { cancel_gap } else { 0.0 };
     let offset = gap5_geometry::scroll(previous, active, above, above + rows[active].height,
         body.height(), total, if new_frame && !reflow && !retired { wheel + drag } else { 0.0 });
     state.reveal = false;
     let p = p.with_clip_rect(body);
-    let mut y = body.top() - offset;
+    let mut y = body.top() - offset + top_pad;
     let mut picked = None;
     let mut rects = Vec::with_capacity(n);
     for (i, (label, row)) in options.iter().zip(&rows).enumerate() {
+        if cancel == Some(i) { y += cancel_gap; }
         let rect = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), row.height));
         rects.push(rect);
         y += row.height;
@@ -391,7 +488,7 @@ pub(crate) fn show_catalog(
                 ui.is_enabled(), selected == Some(i), *label,
             ));
         }
-        if hit.activated && !scrolling {
+        if hit.activated && !scrolling && !wheel_reflow {
             let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
             let fully_revealed = rect.top() + 0.01 >= body.top()
                 && rect.bottom() - 0.01 <= body.bottom();
@@ -415,6 +512,8 @@ pub(crate) fn show_catalog(
         let ink = if focused { colors.focus_ink } else { colors.ink };
         if focused {
             p.rect_filled(rect, 0, colors.focus);
+        } else if settings {
+            p.rect_filled(rect, 0, colors.base);
         } else if checked {
             p.rect_filled(rect, 0, colors.selected);
         }
@@ -430,18 +529,21 @@ pub(crate) fn show_catalog(
             let stroke = Stroke::new((unit * 2.5).max(1.0), ink);
             label_painter.line_segment([center + vec2(-half, -half), tip], stroke);
             label_painter.line_segment([tip, center + vec2(-half, half)], stroke);
-        } else if checked {
+        } else if checked && !settings {
             p.text(pos2(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER,
                 icons::CHECK, w::font(check_size), ink);
         }
-        if cancel == Some(i) {
+        if cancel == Some(i) && settings {
+            let gap = Rect::from_min_max(pos2(rect.left(), rect.top() - cancel_gap), rect.right_top());
+            p.rect_filled(gap, 0, if access.contrast { colors.edge } else { Color32::BLACK });
+        } else if cancel == Some(i) {
             // The separator belongs to the root dismissal row, not an extra
             // focusable item. Use the same clipped row bounds as its hit.
             label_painter.hline(rect.x_range(), rect.top(),
                 Stroke::new((unit * 3.0).max(1.0), if access.contrast { colors.edge } else { Color32::BLACK }));
         }
     }
-    if total > body.height() + 0.5 {
+    if (!settings || access.contrast) && total > body.height() + 0.5 {
         let h = (body.height() * body.height() / total).clamp(12.0_f32.min(body.height()), body.height());
         let top = body.top() + (body.height() - h) * offset / (total - body.height());
         let right = body.right() - 2.0;
@@ -451,7 +553,7 @@ pub(crate) fn show_catalog(
     if access.contrast {
         chrome.rect_stroke(card, 0, Stroke::new(1.0, colors.edge), StrokeKind::Inside);
     }
-    let closed = (new_frame && !reflow && !retired && !scrolling && shell.dismissed_outside)
+    let closed = (new_frame && !reflow && !retired && !scrolling && !wheel_reflow && dismissed_outside)
         || (new_frame && escape);
     if closed || picked.is_some() {
         finish();
@@ -476,6 +578,52 @@ mod tests {
         fonts.families.insert(w::font_medium(30.0).family, fallback);
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn w52_settings_option_sheet_actual_square_rows_regular_text_and_cancel_gap() {
+        let rows = ["Default", "Built-in output", "Cancel"];
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(1353.5, 719.5));
+        for (s, ppp) in [(1.0, 1.0), (1.25, 1.0), (1.42, 1.42), (1.5, 1.42)] {
+            let ctx = test_context();
+            let mut focus = Focus::default();
+            let key = Id::unique("settings-short-fixture");
+            let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let mut output = ctx.run_ui(raw, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                assert_eq!(show_settings_options(ui, &mut focus, body, key, &rows, Some(0), s, s, Some(2)),
+                           SpDropdownOutcome::Open);
+                let state = ui.ctx().data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap();
+                let geom = state.geometry.unwrap();
+                assert!(body.contains_rect(geom.body));
+                assert!((geom.body.width() - 280.0*s).abs() < 0.05);
+                assert!((geom.body.height() - 201.0*s).abs() < 0.05);
+                assert!((geom.row_heights[0] - 48.0*s).abs() < 0.05);
+                for (actual, expected) in geom.row_heights[3..].iter().zip([15.0*s, 40.0*s, 2.0*s]) {
+                    assert!((*actual - expected).abs() < 0.05);
+                }
+                assert!((geom.pixels_per_point - ppp).abs() < 0.01);
+                assert_eq!(focus.current, Some(key.with(0usize)));
+            });
+            let gid = ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap().geometry.unwrap();
+            let focus_rect = Rect::from_min_size(pos2(gid.body.left(), gid.body.top()+15.0*s),
+                vec2(gid.body.width(), 48.0*s));
+            let focus_painted = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::WHITE && (r.rect.min-focus_rect.min).length() < 0.05
+                    && (r.rect.max-focus_rect.max).length() < 0.05 && r.corner_radius == CornerRadius::ZERO));
+            assert!(focus_painted, "actual full-width square focus row");
+            for label in rows {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == label && !t.galley.elided
+                        && t.galley.job.sections.iter().all(|sec| sec.format.font_id.family == egui::FontFamily::Proportional))),
+                    "only real regular labels: {label}");
+            }
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

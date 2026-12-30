@@ -6,6 +6,8 @@ use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
 pub(super) mod keyboard_layout_picker;
 #[path = "../steam_ui/settings_pages/keyboard_rails.rs"]
 pub(super) mod keyboard_rails;
+#[path = "option_sheet.rs"]
+mod option_sheet;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -1300,7 +1302,14 @@ impl ListedDropdown {
             ctx.request_repaint();
             return None; // the opening A or pointer click is never a selection
         }
-        let menu = gap4_menu(origin.section, origin.row);
+        let official_sheet = option_sheet::applies(origin.section, origin.row);
+        let menu = if official_sheet {
+            // The dedicated appearance does not change the real option
+            // source, order or selection. Reuse the existing picker engine.
+            Some(crate::bigpicture::steam_ui::gap5_geometry::Menu::Proton)
+        } else {
+            gap4_menu(origin.section, origin.row)
+        };
         let (screen, s) = if menu.is_some() {
             (screen, s) // measured adaptive option sheets own their individual row sizes
         } else {
@@ -1309,8 +1318,12 @@ impl ListedDropdown {
             };
             surface
         };
-        let unit = menu.map(|_| gap4_unit.unwrap_or_else(||
-            crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)));
+        let unit = if official_sheet {
+            Some(option_sheet::css_unit(screen, s, ctx.pixels_per_point()))
+        } else {
+            menu.map(|_| gap4_unit.unwrap_or_else(||
+                crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)))
+        };
         let pointer = picker_pointer_active(ui);
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         let moved_in_batch = input.raw_move || input.dir.is_some();
@@ -1359,7 +1372,12 @@ impl ListedDropdown {
             if more_index.is_some() { visible.push(t!("More options")); }
             let cancel_index = (!self.resolution_more).then_some(visible.len());
             if cancel_index.is_some() { visible.push(t!("Cancel")); }
-            let shown = if indices.is_some() {
+            let shown = if official_sheet {
+                // Same focus, drag/reflow, terminal-frame, and real source
+                // admission as the other native measured pickers.
+                crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
+                    ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
+            } else if indices.is_some() {
                 crate::bigpicture::steam_ui::gap5_picker::show_catalog(ui, &mut self.focus, screen, sheet_id, menu,
                     &visible, checked, unit, s, if self.resolution_more { t!("More options") } else { &origin.title },
                     more_index, cancel_index)
@@ -1663,6 +1681,66 @@ fn w51_listed_picker_geometry_detects_independent_text_contrast_and_dpr() {
     {
         assert_eq!(geometry.observe_layout(frame, bounds, 1.0, Some(0.6), Some(appearance), false),
             (expected, false), "appearance changed without logical viewport/scale/unit changing");
+    }
+}
+
+#[test]
+fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact_source() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (section, key) in [(COMPATIBILITY,"compat-tool"), (AUDIO,"audio-output-device"),
+        (AUDIO,"audio-input-source"),(DOWNLOADS,"dl-region"),
+        (ACCESSIBILITY,"disp-acc-colorblind"),(ACCESSIBILITY,"disp-reader-language")] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,620.0));
+        let old = Rect::from_min_size(pos2(10.0,45.0),vec2(830.0,515.0));
+        let short = Rect::from_min_size(pos2(35.0,60.0),vec2(320.0,220.0));
+        let row=Id::unique(("bp-set-row",section,key));
+        let mut sheet=ListedDropdown::default();
+        let mut time=0.0;
+        let mut draw=|sheet:&mut ListedDropdown, clip:Rect, open:bool, dir:Option<Dir>,
+            confirm:bool, raw_move:bool, events:Vec<Event>| {
+            time+=0.25;
+            let mut result=None;
+            let mut hit=None;
+            let mut raw=egui::RawInput { focused:true,screen_rect:Some(screen),time:Some(time),events,..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
+            let mut out=ctx.run_ui(raw,|ui|{
+                let step=keyed_menu_step((0..12).map(|i|(i.to_string(),
+                    format!("Option {i}: a very long localized choice with several words for wrapping"))),
+                    Some(10),|_,_,_,_|panic!("fixture must never write settings"));
+                let origin=ListedChoiceOrigin { section,row,title:"Fixture title".into(),value:"10".into(),
+                    options:step.menu.clone().unwrap() };
+                sheet.route_row(&ctx,origin,step,open);
+                result=sheet.draw(ui,clip,1.5,&SettingsDropdownFrame{dir,confirm,raw_move,..Default::default()},None)
+                    .map(|(s,r,pick)|{assert_eq!((s,r),(section,row));pick.map(|(_,i)|i)});
+                hit=sheet.focus.current.and_then(|id|ctx.read_response(id)).map(|r|r.interact_rect);
+            });
+            out.textures_delta.clear();
+            (result,hit)
+        };
+        assert_eq!(draw(&mut sheet,old,true,None,true,false,vec![]).0,None);
+        let (_,hit)=draw(&mut sheet,old,false,None,false,false,vec![]);
+        let hit=hit.expect("actual selected row hit");
+        assert!(old.contains_rect(hit) && hit.height()>=paint::MIN_HIT_TARGET_PX-0.01);
+        let point=hit.center();
+        let edge=|pressed|Event::PointerButton{pos:point,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        assert_eq!(draw(&mut sheet,old,false,None,false,false,vec![Event::PointerMoved(point),edge(true)]).0,None);
+        assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![edge(false)]).0,None,
+            "old physical contact/confirm cannot activate a new option geometry");
+        assert_eq!(draw(&mut sheet,short,false,None,false,false,vec![]).0,None);
+        assert_eq!(draw(&mut sheet,short,false,None,true,true,vec![]).0,None,
+            "mixed same-frame confirm/move cannot write");
+        // Reveal the two real remaining rows (last option, Cancel) and only
+        // a fresh explicit edge may dismiss. The return ticket is the exact
+        // originating row and never contains a write.
+        for _ in 0..2 {
+            assert_eq!(draw(&mut sheet,short,false,Some(Dir::Down),false,true,vec![]).0,None);
+        }
+        assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![]).0,Some(None));
+        assert!(!sheet.is_open());
     }
 }
 
@@ -2971,7 +3049,13 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
             .is_some_and(|(origin, _)| gap4_menu(origin.section, origin.row).is_some()) {
             gap7_view_unit(bp, ui.ctx(), f.view, f.s)
         } else { None };
-        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, f.s, input, reference) {
+        let sheet_screen = if bp.settings.listed_dropdown.opened.as_ref()
+            .is_some_and(|(origin, _)| option_sheet::applies(origin.section, origin.row)) {
+            // f.view is the live body between the actual reserved top and
+            // bottom chrome, not guessed pixel bands or an old row rect.
+            screen.intersect(f.view)
+        } else { screen };
+        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, sheet_screen, f.s, input, reference) {
             restore_listed_choice(bp, section, row);
             if let Some((step, index)) = pick {
                 (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
