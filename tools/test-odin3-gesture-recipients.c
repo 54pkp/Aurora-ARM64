@@ -12,8 +12,11 @@ static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "%s:%d: %s\n", \
     __FILE__, __LINE__, #x); exit(1); } } while (0)
 struct wl_list { struct wl_list *prev, *next; };
-struct wl_listener { struct wl_list link; void (*notify)(struct wl_listener *, void *); };
-struct wl_signal { struct wl_list listener_list; };
+struct wl_listener {
+    struct wl_list link; void (*notify)(struct wl_listener *, void *);
+    uint64_t registration;
+};
+struct wl_signal { struct wl_list listener_list; uint64_t last_registration; };
 static void wl_list_init(struct wl_list *l) { l->next=l->prev=l; }
 static void wl_list_insert(struct wl_list *p, struct wl_list *e) {
     e->next=p->next; e->prev=p; p->next->prev=e; p->next=e;
@@ -24,18 +27,34 @@ static bool wl_list_empty(const struct wl_list *l) { return l->next==l; }
 #define wl_list_for_each(s,h,m) for (s=wl_container_of((h)->next,s,m); \
     &s->m!=(h); s=wl_container_of(s->m.next,s,m))
 #define wl_resource_for_each(s,h) wl_list_for_each(s,h,link)
-static void wl_signal_add(struct wl_signal *s, struct wl_listener *l) { wl_list_insert(&s->listener_list,&l->link); }
-static void signal_init(struct wl_signal *s) { wl_list_init(&s->listener_list); }
-/* Mutable signal walk: callbacks can unlink themselves and other listeners. */
-static void emit(struct wl_signal *s) {
-    struct wl_list pos,stop,*list=&s->listener_list;
-    wl_list_insert(list,&pos); wl_list_insert(list->prev,&stop);
-    while (pos.next!=&stop) {
-        struct wl_listener *l=wl_container_of(pos.next,l,link);
-        wl_list_remove(&pos); wl_list_insert(&l->link,&pos);
-        l->notify(l,NULL);
+static void wl_signal_add(struct wl_signal *s, struct wl_listener *l) {
+    /* Re-adding even the same listener is a new registration. */
+    if (s->last_registration == UINT64_MAX) abort();
+    l->registration = ++s->last_registration;
+    wl_list_insert(&s->listener_list, &l->link);
+}
+static void signal_init(struct wl_signal *s) {
+    wl_list_init(&s->listener_list);
+    s->last_registration = 0;
+}
+/* Only a numeric cursor survives a callback. Head insertions keep the live
+ * list in descending registration order; rescanning this small fixture skips
+ * detached/rebound listeners without retaining a link into freed storage.
+ * A recursive emit gets its own cutoff including registrations made by then. */
+static struct wl_listener *next_registered(struct wl_signal *s, uint64_t through) {
+    for (struct wl_list *p = s->listener_list.next; p != &s->listener_list; p = p->next) {
+        struct wl_listener *l = wl_container_of(p, l, link);
+        if (l->registration <= through) return l;
     }
-    wl_list_remove(&pos); wl_list_remove(&stop);
+    return NULL;
+}
+static void emit(struct wl_signal *s) {
+    uint64_t through = s->last_registration;
+    struct wl_listener *l;
+    while ((l = next_registered(s, through)) != NULL) {
+        through = l->registration - 1;
+        l->notify(l, NULL);
+    }
 }
 
 struct wl_client { unsigned oom; };
@@ -276,7 +295,66 @@ static void seat_client_instances(enum odin_viewport_gesture_kind k) {
     CHECK(r[2].begin==1 && r[2].end==1 && !r[2].cancel);
     finish(&f); CHECK(wl_list_empty(&other.events.destroy.listener_list));
 }
+/* Exercise real fixture registration, not a copy of the dispatch algorithm. */
+struct signal_case {
+    struct wl_signal signal;
+    struct wl_listener head, rebound, tail;
+    char trace[12];
+    size_t n;
+    bool nested;
+};
+static void marked(struct signal_case *p, char tag) {
+    CHECK(p->n + 1 < sizeof(p->trace));
+    p->trace[p->n++] = tag;
+    p->trace[p->n] = 0;
+}
+static void signal_tail(struct wl_listener *l, void *data) {
+    (void)data;
+    struct signal_case *p = wl_container_of(l, p, tail);
+    marked(p, 'T');
+}
+static void signal_retired(struct wl_listener *l, void *data) {
+    (void)data;
+    struct signal_case *p = wl_container_of(l, p, rebound);
+    marked(p, 'X'); /* A listener removed before delivery must not run. */
+}
+static void signal_rebound(struct wl_listener *l, void *data) {
+    (void)data;
+    struct signal_case *p = wl_container_of(l, p, rebound);
+    marked(p, 'R');
+}
+static void signal_head(struct wl_listener *l, void *data) {
+    (void)data;
+    struct signal_case *p = wl_container_of(l, p, head);
+    marked(p, 'H');
+    wl_list_remove(&l->link);
+    wl_list_remove(&p->rebound.link);
+    p->rebound.notify = signal_rebound;
+    wl_signal_add(&p->signal, &p->rebound);
+    if (p->nested) emit(&p->signal);
+}
+static void signal_mutation(bool nested) {
+    struct signal_case p = { .nested = nested };
+    signal_init(&p.signal);
+    p.tail.notify = signal_tail;
+    p.rebound.notify = signal_retired;
+    p.head.notify = signal_head;
+    wl_signal_add(&p.signal, &p.tail);
+    wl_signal_add(&p.signal, &p.rebound);
+    wl_signal_add(&p.signal, &p.head);
+    emit(&p.signal);
+    CHECK(strcmp(p.trace, nested ? "HRTT" : "HT") == 0);
+    emit(&p.signal);
+    CHECK(strcmp(p.trace, nested ? "HRTTRT" : "HTRT") == 0);
+    wl_list_remove(&p.rebound.link);
+    wl_list_remove(&p.tail.link);
+    CHECK(wl_list_empty(&p.signal.listener_list));
+    emit(&p.signal);
+    CHECK(strcmp(p.trace, nested ? "HRTTRT" : "HTRT") == 0);
+}
 int main(void) {
+    signal_mutation(false);
+    signal_mutation(true);
     for (int k=ODIN_VIEWPORT_HOLD;k<=ODIN_VIEWPORT_SWIPE;k++) {
         memberships(k); reentry(k); empty_and_wrap(k); seat_client_instances(k);
         for(int how=0;how<=13;how++) revoke(k,how);
