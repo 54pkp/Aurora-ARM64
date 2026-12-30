@@ -1171,6 +1171,14 @@ pub(super) struct ListedDropdown {
     resolution_back_frame: Option<u64>,
 }
 
+// Compatibility's captured native listbox contains the actual catalog only.
+// Its footer/Back and outside scrim already own dismissal; an extra Cancel
+// row would be a fictional focus target among the real compatibility tools.
+fn compatibility_tool_listbox(origin: &ListedChoiceOrigin) -> bool {
+    origin.section == COMPATIBILITY
+        && origin.row == Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"))
+}
+
 fn game_cap_menu(origin:&ListedChoiceOrigin) -> bool {
     origin.section==DISPLAY && origin.row==Id::unique(("bp-set-row",DISPLAY,"disp-max-game-resolution"))
         && !origin.options.entries.is_empty()
@@ -1388,7 +1396,8 @@ impl ListedDropdown {
                 origin.options.selected.filter(|&selected| selected < names.len()).and_then(|selected|
                     indices.iter().position(|i| *i==selected).or(more_index)));
             if more_index.is_some() { visible.push(t!("More options")); }
-            let cancel_index = (!self.resolution_more).then_some(visible.len());
+            let cancel_index = (!self.resolution_more && !compatibility_tool_listbox(origin))
+                .then_some(visible.len());
             if cancel_index.is_some() { visible.push(t!("Cancel")); }
             let shown = if official_sheet {
                 // Same focus, drag/reflow, terminal-frame, and real source
@@ -1790,14 +1799,138 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
         assert_eq!(draw(&mut sheet,short,false,None,false,false,vec![]).0,None);
         assert_eq!(draw(&mut sheet,short,false,None,true,true,vec![]).0,None,
             "mixed same-frame confirm/move cannot write");
-        // Reveal the two real remaining rows (last option, Cancel) and only
-        // a fresh explicit edge may dismiss. The return ticket is the exact
-        // originating row and never contains a write.
-        for _ in 0..2 {
+        // The compatibility list has no invented Cancel option; its real
+        // last row must be reachable and its existing Escape/Back closes with
+        // no write. Other measured sheets retain their explicit Cancel row.
+        if section == COMPATIBILITY {
             assert_eq!(draw(&mut sheet,short,false,Some(Dir::Down),false,true,vec![]).0,None);
+            let sheet_id = row.with(("listed-options", section, sheet.opened.as_ref().unwrap().1));
+            assert_eq!(sheet.focus.current, Some(sheet_id.with(11usize)));
+            assert!(ctx.read_response(sheet_id.with(12usize)).is_none());
+            let escape = Event::Key { key: egui::Key::Escape, physical_key: None,
+                pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![escape]).0,Some(None));
+        } else {
+            for _ in 0..2 {
+                assert_eq!(draw(&mut sheet,short,false,Some(Dir::Down),false,true,vec![]).0,None);
+            }
+            assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![]).0,Some(None));
         }
-        assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![]).0,Some(None));
         assert!(!sheet.is_open());
+    }
+}
+
+#[test]
+fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and_returns_exact_source() {
+    use crate::bigpicture::Press;
+    let source = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+    let title = "Synthetic compatibility setting header";
+    let labels: Vec<_> = (0..16).map(|i| if i == 0 { "Automatic (fixture)".to_owned() }
+        else { format!("Tool fixture {i} — 长名称 localized compatibility version with multiple words") }).collect();
+    for (scale, ppp, text_pct, width, height) in [
+        (1.0, 1.0, 100, 1353.5, 761.5), (1.25, 1.0, 125, 960.0, 540.0),
+        (1.42, 1.42, 100, 960.0, 430.0), (1.5, 1.42, 150, 340.0, 270.0),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+        let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(width, height - 40.0));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(COMPATIBILITY, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let mut time = 0.0;
+        let mut drive = |bp: &mut BigPicture, open: bool, available: bool,
+            selected: usize, revision: u64, mut presses: Vec<(Press, bool)>| {
+            time += 0.25;
+            let mut result = None;
+            let mut focused = None;
+            let mut focus_rect = None;
+            let mut input = egui::RawInput { focused: true, screen_rect: Some(screen),
+                time: Some(time), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let captured = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                assert!(open || (captured.blocks_background && presses.is_empty()));
+                if available {
+                    // Same-key/different-revision uses the real origin equality
+                    // gate. Labels are fabricated fixture data only, never
+                    // copied from the installed tool catalogue or written.
+                    let step = keyed_menu_step(labels.iter().enumerate().map(|(i, label)|
+                        (format!("fixture:{revision}:{i}"), label.clone())), Some(selected),
+                        |_,_,_,_| panic!("no compatibility preference write in this fixture"));
+                    route_listed_setting_row(bp, &ctx, source, title, &labels[selected], true, open, step);
+                } else {
+                    bp.settings.listed_dropdown.retire_row(COMPATIBILITY, source);
+                }
+                if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, body, scale, &captured, None) {
+                    restore_listed_choice(bp, section, row);
+                    assert_eq!((section, row), (COMPATIBILITY, source));
+                    result = Some(pick.map(|(step, index)| {
+                        // Observe the exact still-current option identity; do
+                        // not execute the callback or touch a real setting.
+                        let key = step.menu.unwrap().entries[index].0.clone();
+                        (index, key)
+                    }));
+                }
+                if let Some((origin, opened)) = &bp.settings.listed_dropdown.opened {
+                    assert_eq!(origin.options.entries.len(), labels.len());
+                    assert_eq!(origin.options.selected, Some(selected));
+                    let sheet = source.with(("listed-options", COMPATIBILITY, *opened));
+                    if let Some(id) = bp.settings.listed_dropdown.focus.current {
+                        focused = (0..labels.len()).find(|&i| sheet.with(i) == id);
+                        assert!(focused.is_some(), "no focus on synthetic option");
+                        assert!(ctx.read_response(sheet.with(labels.len())).is_none());
+                        focus_rect = ctx.read_response(id).map(|r| r.interact_rect);
+                    }
+                }
+            });
+            out.textures_delta.clear();
+            if let Some(index) = focused {
+                let rect = focus_rect.expect("current real option has a hit receipt");
+                assert!(body.contains_rect(rect) && rect.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO
+                        && r.rect.intersect(body).height() + 0.01 >= paint::MIN_HIT_TARGET_PX)));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == labels[index] && !t.galley.elided
+                        && body.intersects(t.galley.mesh_bounds.translate(t.pos.to_vec2())))));
+                assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == title || t.galley.job.text == t!("Cancel"))));
+            }
+            (result, focused)
+        };
+        let initial = labels.len() - 2;
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![]), (None, None));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![]), (None, Some(initial)));
+        assert_eq!(drive(&mut bp, false, true, initial, 7,
+            vec![(Press::Move(Dir::Down), false),(Press::A, false)]), (None, Some(initial+1)));
+        bp.focus.current = None;
+        // Actual host B owns the batch and returns the exact source. A must
+        // not pick the last real tool or reopen the just-closed list.
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![(Press::B, false),(Press::A, false)]), (None, None));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(bp.settings.last_focus, Some(source));
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![]), (None, None));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![]), (None, Some(initial)));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![(Press::A, false)]), (Some(None), None));
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![]), (None, None));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![]), (None, Some(initial)));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![(Press::Move(Dir::Down), false)]), (None, Some(initial+1)));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![(Press::A, false)]),
+            (Some(Some((initial+1, format!("fixture:7:{}",initial+1)))), None));
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![]), (None, None));
+        assert_eq!(drive(&mut bp, false, true, initial, 7, vec![]), (None, Some(initial)));
+        assert_eq!(drive(&mut bp, false, true, initial, 8, vec![(Press::A, false)]), (Some(None), None));
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(drive(&mut bp, true, true, initial, 7, vec![]), (None, None));
+        assert_eq!(drive(&mut bp, false, false, initial, 7, vec![(Press::A, false)]), (Some(None), None));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
     }
 }
 
