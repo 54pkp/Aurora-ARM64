@@ -11096,6 +11096,7 @@ impl BigPicture {
         // Refresh before every edge. The backend coalesces against its own current device and
         // projects bounded pending writes so a held key advances, without hardware access here.
         self.sys_status = self.system.snapshot(true, Some(ctx));
+        nav_sound::observe_system_audio(&self.sys_status);
         let status = &self.sys_status;
         match key {
             Press::VolumeStep(d) if status.can_set_volume => {
@@ -11139,6 +11140,7 @@ impl BigPicture {
             _ => {}
         }
         self.sys_status = self.system.snapshot(true, Some(ctx));
+        nav_sound::observe_system_audio(&self.sys_status);
         self.level_hud.show_for(&self.sys_status,
             if matches!(key, Press::BrightnessStep(_)) { Kind::brightness(&self.sys_status) }
                 else { Kind::volume(&self.sys_status) }, now);
@@ -11457,6 +11459,7 @@ impl BigPicture {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         osk::set_launcher_caret_scope(&ctx, None, screen, s);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
+        nav_sound::observe_system_audio(&self.sys_status);
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         {
             let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
