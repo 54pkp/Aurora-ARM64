@@ -112,7 +112,12 @@ pub(in crate::bigpicture::quick_access) struct FrameInput {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Action { Load, Retry, Topic(TopicId), Page(Read), Back }
+enum Action { Load, Retry, Topic(TopicId), Page(Read), Back, ThreadEndBack }
+impl Action {
+    fn is_back(self) -> bool {
+        matches!(self, Self::Back | Self::ThreadEndBack)
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 struct Painted { action: Action, rect: Rect }
 
@@ -365,7 +370,7 @@ impl View {
     }
 
     fn accept(&mut self, key: Action, scroll: f32, page: Option<&Page>) -> Option<Intent> {
-        if key == Action::Back { return self.back(); }
+        if key.is_back() { return self.back(); }
         if self.access != Access::Ready || !self.scope.is_some_and(Scope::eligible) { return None; }
         let current = self.read?;
         match key {
@@ -625,6 +630,7 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
         if let Some(p)=p {painted.push(p);}
         if hit {hits.push(key);}
     };
+    let start_y = rows.y;
     paragraph(rows,t!("Big Picture discussions"),true);
     paragraph(rows,t!("Read-only"),false);
     button(rows,Action::Back,t!("Back"),true);
@@ -687,12 +693,19 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
                 if let Some(prev)=previous(page.read) {button(rows,Action::Page(prev),t!("Previous"),true);}
                 if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
                 else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
+                // Long threads scroll the heading's Back out of view. Give
+                // the last reply an equally scoped, independently witnessed
+                // return target, without changing the physical Back edge.
+                let viewport = rows.clip.intersect(rows.ui.clip_rect());
+                if viewport.is_positive() && rows.y - start_y > viewport.height() {
+                    button(rows,Action::ThreadEndBack,t!("Back"),true);
+                }
             }
             (Status::Ready(_),None)=>paragraph(rows,t!("Discussion unavailable"),false),
         }
     }
-    let hit=if hits.contains(&Action::Back) {Some(Action::Back)}
-        else if hits.len()==1 {hits.first().copied()} else {None};
+    let hit=hits.iter().copied().find(|key| key.is_back())
+        .or_else(|| if hits.len()==1 { hits.first().copied() } else { None });
     (painted,hit)
 }
 
@@ -1110,6 +1123,107 @@ mod tests {
             let pointer=|pressed| Event::PointerButton{pos:at,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
             assert!(frame(&mut v,s2,None,false,false,vec![Event::PointerMoved(at),pointer(true)]).0.is_none());
             assert!(matches!(frame(&mut v,s2,None,false,false,vec![pointer(false)]).0,Some(Intent::Read{..})));
+        }
+    }
+
+    #[test]
+    fn w53_qam_discussion_reconnect_drops_late_same_topic_and_empty_list_returns_to_opener() {
+        use client::hub::big_picture_topics::TopicPage;
+
+        let mut view = View::default();
+        let original = scope(1);
+        let opener = origin();
+        let topic = TopicId::new(42).unwrap();
+        view.observe(Some(original), Access::Ready, opener);
+        let first = load(&mut view);
+        let root_page = page(first.read(), "First visit");
+        assert!(view.complete(first, Ok(&root_page)).is_some());
+        let stale = read_intent(view.accept(Action::Topic(topic), 33.0, Some(&root_page)));
+        let stale_page = thread(stale.read());
+
+        let offline = Scope { visit: Visit { online: false, ..original.visit }, authorization_epoch: 2, ..original };
+        view.observe(Some(offline), Access::Offline, opener);
+        assert!(view.complete(stale, Ok(&stale_page)).is_none());
+        assert!(view.bookmark.is_none() && view.accept(Action::Load, 0.0, None).is_none());
+
+        let online = Scope { visit: Visit { transport: 4, ..original.visit }, authorization_epoch: 3, ..original };
+        view.observe(Some(online), Access::Ready, opener);
+        let fresh = load(&mut view);
+        assert!(view.complete(fresh, Ok(&root_page)).is_some());
+        let current = read_intent(view.accept(Action::Topic(topic), 19.0, Some(&root_page)));
+        assert_eq!(current.read(), stale.read());
+        assert_ne!(current.attempt(), stale.attempt());
+        assert!(view.complete(stale, Ok(&stale_page)).is_none());
+        assert!(matches!(view.status, Status::Waiting(ticket) if ticket == current));
+        assert!(view.complete(current, Ok(&thread(current.read()))).is_some());
+
+        assert!(matches!(view.back(), Some(Intent::Restore(_))));
+        let reopened = load(&mut view);
+        let empty = Page::Topics(TopicPage { read: reopened.read(), total: 0, rows: vec![], next: None, has_more: false });
+        let landing = view.complete(reopened, Ok(&empty)).expect("empty current list is a valid receipt");
+        assert!(landing == view.home_position());
+        assert!(matches!(view.accept(Action::Back, 0.0, Some(&empty)), Some(Intent::Exit(pos)) if pos == opener));
+    }
+
+    #[test]
+    fn w53_qam_discussion_long_reply_keeps_native_back_available_at_scroll_end() {
+        use super::super::super::STEAM_QAM_BOTTOM_SPACE;
+        for (scale, pointer) in [(1.0, false), (1.42, true), (1.5, false), (1.5, true)] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 440.0));
+            let style = Gap12::for_surface(clip, clip, 1.0, scale, true).unwrap();
+            let theme = Theme::daylight();
+            let mut focus = Focus::default();
+            let mut view = View::default();
+            let s = scope(1);
+            let topic = TopicId::new(42).unwrap();
+            view.observe_from(Some(s), Access::Ready, origin(), Some(topic));
+            let ticket = load(&mut view);
+            let content = paged_thread(ticket.read(), 1);
+            view.complete(ticket, Ok(&content)).expect("current long discussion");
+            let tail = view.action_id(Action::ThreadEndBack);
+            let header = view.action_id(Action::Back);
+            assert_ne!(tail, header);
+            let mut frame = |view: &mut View, scroll: f32, prefer_tail: bool, press: bool, events: Vec<Event>| {
+                if prefer_tail { focus.current = Some(tail); }
+                let mut result = None;
+                let mut end_y = 0.0;
+                let mut focused = None;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(clip), focused: true, events, ..Default::default() }, |ui| {
+                    let body = clipped_child(ui, clip, clip);
+                    focus.begin(&body, None, press);
+                    let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus,
+                        clip, span: style.span(clip), y: 12.0 - scroll, s: scale,
+                        active: true, place: Place::Page, open_style: true };
+                    result = view.draw(&mut rows, Some(style), FrameInput { scope: s, access: Access::Ready,
+                        foreground: true, neutral: !press, back: false, scroll }, Some(&content));
+                    end_y = rows.y;
+                    focused = rows.focus.focused().map(|(rect, _)| rect);
+                });
+                out.textures_delta.clear();
+                (result, end_y, focused)
+            };
+            let (first, extent, _) = frame(&mut view, 0.0, false, false, vec![]);
+            assert!(first.is_none() && extent > clip.bottom());
+            let scroll = extent + STEAM_QAM_BOTTOM_SPACE * scale - clip.bottom();
+            let (cold, _, _) = frame(&mut view, scroll, true, true, vec![]);
+            assert!(cold.is_none(), "old geometry must not accept confirm");
+            let (neutral, _, rect) = frame(&mut view, scroll, true, false, vec![]);
+            assert!(neutral.is_none());
+            let rect = rect.expect("tail Back receives actual native focus");
+            assert!(clip.contains_rect(rect));
+            let intent = if pointer {
+                let at = rect.center();
+                let event = |pressed| Event::PointerButton {
+                    pos: at, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                };
+                assert!(frame(&mut view, scroll, false, false, vec![Event::PointerMoved(at), event(true)]).0.is_none());
+                frame(&mut view, scroll, false, false, vec![event(false)]).0
+            } else {
+                frame(&mut view, scroll, true, true, vec![]).0
+            };
+            assert!(matches!(intent, Some(Intent::Exit(pos)) if pos == origin()));
         }
     }
 
