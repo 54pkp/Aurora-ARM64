@@ -152,6 +152,9 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    if wishlist_groups_scope(bp, ui, f).is_none() {
+        ui.ctx().data_mut(|d| d.remove::<WishlistGroupsHandle>(wishlist_groups_key(ui)));
+    }
     retire_friend_category_return_elsewhere(bp, ui.ctx());
     store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
@@ -16732,6 +16735,66 @@ fn store_status_readout(ui: &Ui, f: &Frame, top: f32, icon: &str, title: &str, b
     super::steam_skin_store_extra::paint_store_status(ui.painter(), area, (icon, title, body), colors, f.s);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WishlistGroupsScope {
+    owner: model::SteamId,
+    epoch: u64,
+    login: u64,
+    connection: u64,
+    entered_at: u64,
+    page_epoch: u64,
+}
+
+type WishlistGroupsHandle = std::sync::Arc<std::sync::Mutex<WishlistGroups>>;
+
+struct WishlistGroups {
+    scope: WishlistGroupsScope,
+    last_frame: u64,
+    painted: Option<(u64,Id)>,
+    watch: Option<client::WishlistCategoryWatch>,
+    selected: Option<u64>,
+    refused: bool,
+}
+
+fn wishlist_groups_key(ui: &Ui) -> Id {
+    Id::unique(("bp-wish-category-groups",ui.ctx().viewport_id()))
+}
+
+fn wishlist_groups_scope(bp: &BigPicture, ui: &Ui, f: &Frame) -> Option<WishlistGroupsScope> {
+    if bp.page()!=Page::Wishlist || !bp.active || bp.in_game() || bp.menu.is_some()
+        || bp.quick_access.is_some() || bp.pin_modal_open() || bp.is_lock_screen_active()
+        || bp.launch_modal_owns_input() || bp.guide_chord_sheet
+        || bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+        || f.app.demo || f.app.exiting || !ui.is_enabled() || !ui.is_visible()
+        || !crate::bigpicture::handoff::focused(ui.ctx())
+    { return None; }
+    let login=f.app.qam_identity_epochs().0;
+    if login==0 { return None; }
+    let state=&f.app.state;
+    Some(WishlistGroupsScope{
+        owner:super::identity::viewer(state)?,epoch:state.launch_epoch,login,
+        connection:state.store_preferences_connection()?,
+        entered_at:bp.page_since.to_bits(),page_epoch:bp.page_focus_epoch,
+    })
+}
+
+fn wishlist_next_group(ids:&[u64], current:Option<u64>, backward:bool)->Option<u64> {
+    let n=ids.len();
+    if n==0 { return None; }
+    let index=current.and_then(|id|ids.iter().position(|&other|id==other));
+    let next=match (index,backward) {
+        (Some(i),false)=>(i+1)%n,
+        (Some(i),true)=>(i+n-1)%n,
+        (None,false)=>0,
+        (None,true)=>n-1,
+    };
+    Some(ids[next])
+}
+
+fn wishlist_group_rows(rows:&[WishlistRow], members:&[AppId])->Vec<WishlistRow> {
+    rows.iter().filter(|row| members.binary_search(&row.app_id).is_ok()).cloned().collect()
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
     use super::steam_skin_store_extra as ssse;
@@ -16762,6 +16825,23 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         .unwrap_or((WishlistFilter::All, WishlistSort::Rank, 0));
     let prev_filter = filter;
     let prev_sort = sort;
+    let group_key=wishlist_groups_key(ui);
+    let group_scope=wishlist_groups_scope(bp,ui,f);
+    let group_handle=group_scope.map(|scope|ui.ctx().data_mut(|d|{
+        if let Some(existing)=d.get_temp::<WishlistGroupsHandle>(group_key)
+            && existing.lock().is_ok_and(|prior|prior.scope==scope
+                && (prior.last_frame==frame||prior.last_frame.checked_add(1)==Some(frame)))
+        {
+            return existing;
+        }
+        let group=std::sync::Arc::new(std::sync::Mutex::new(WishlistGroups{
+            scope,last_frame:frame,painted:None,watch:None,selected:None,refused:false,
+        }));
+        d.insert_temp(group_key,group.clone());
+        group
+    }));
+    let mut group=group_handle.as_ref().and_then(|handle|handle.lock().ok());
+    if let Some(group)=group.as_mut() {group.last_frame=frame;}
 
     heading(ui, f, &mut y, t!("Your wishlist"));
 
@@ -16775,6 +16855,13 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     };
     let view_epoch = f.app.state.launch_epoch;
     let view_ready = members == ssse::WishlistMembership::Ready;
+    if !view_ready && let Some(group)=group.as_mut() {
+        // Stop the old actor read immediately if its wishlist membership
+        // ceases to be ready, even before a new ticket has been published.
+        group.watch=None;
+        group.refused=group.selected.is_some();
+        group.painted=None;
+    }
     let scope_key = focus_key.with("scope");
     let membership_scope=Id::unique((owner,view_epoch,visit,f.app.demo));
     let scope = Id::unique((membership_scope,
@@ -16899,16 +16986,124 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         ui.ctx().request_repaint();
     }
 
-    if filter != prev_filter || sort != prev_sort {
+    let mut selected_rows=None;
+    let mut group_unknown=None;
+    let mut group_banner=None;
+    let mut group_projection=Id::unique("bp-wish-no-group");
+    if let Some(group)=group.as_mut().filter(|_|view_ready) {
+        use client::WishlistCategoryReadout as Readout;
+        let mut readout=group.watch.as_ref().map(|w|w.readout(&f.app.state));
+        if matches!(&readout,Some(Readout::Unavailable(client::WishlistCategoryError::NotCurrent))){
+            group.watch=None;
+            group.refused=true;
+        }
+        let watches=group.watch.as_ref().map(|w|w.view_id());
+        let is_loading=matches!(&readout,Some(Readout::Loading|Readout::Saving));
+        let ready=match &readout {
+            Some(Readout::Ready(snapshot))=>snapshot.categories(&f.app.state)
+                .map(|rows|(snapshot.request_id(),rows)),
+            _=>None,
+        };
+        let control=Id::unique((group.scope,watches,ready.map(|(v,_)|v),is_loading,group.refused));
+        let armed=group.painted.is_some_and(|(old,version)|old.checked_add(1)==Some(frame)&&version==control)
+            && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+        let group_chip=|bp:&mut BigPicture, label:&str, key:&str, x:&mut f32, y:&mut f32|{
+            place_chip(bp,ui,f,control.with(key),None,label,false,x,y)&&armed
+        };
+        let start=group.watch.is_none()&&!group.refused
+            && group_chip(bp,t!("Wishlist category"),"categories",&mut x,&mut y);
+        let refresh=(group.watch.is_some()||group.refused)&&!is_loading
+            && group_chip(bp,t!("Refresh"),"refresh-groups",&mut x,&mut y);
+        let clear=group.selected.is_some()
+            && group_chip(bp,t!("Clear"),"clear-group",&mut x,&mut y);
+        let mut step=None;
+        let mut conflicting_steps=false;
+        if ready.is_some_and(|(_,rows)|!rows.is_empty()) {
+            let label=t!("Wishlist category");
+            let prev=group_chip(bp,&format!("\u{2039} {label}"),"previous-group",&mut x,&mut y);
+            let next=group_chip(bp,&format!("{label} \u{203a}"),"next-group",&mut x,&mut y);
+            conflicting_steps=prev&&next;
+            if prev!=next {step=Some(prev);}
+        }
+        // An ambiguous batch has no winner. All commands here are local
+        // state changes or explicit reads; never a notification/wishlist edit.
+        if !conflicting_steps && start as usize+refresh as usize+clear as usize+step.is_some() as usize==1 {
+            if start||refresh {
+                group.watch=f.app.client.try_watch_wishlist_category_membership(&f.app.state);
+                group.refused=group.watch.is_none();
+                readout=group.watch.as_ref().map(|_|Readout::Loading);
+            } else if clear {
+                group.selected=None;
+            } else if let (Some(back),Some((_,rows)))=(step,ready) {
+                let ids:Vec<_>=rows.iter().map(client::WishlistCategory::id).collect();
+                group.selected=wishlist_next_group(&ids,group.selected,back);
+            }
+            ui.ctx().request_repaint();
+        }
+        group.painted=Some((frame,control));
+
+        let status=match &readout {
+            Some(Readout::Loading|Readout::Saving)=>{
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                Some(t!("Loading?"))
+            }
+            Some(Readout::Unavailable(_))=>Some(t!("Wishlist categories are unavailable.")),
+            None if group.refused=>Some(t!("Wishlist categories are unavailable.")),
+            _=>None,
+        };
+        if let Some(id)=group.selected {
+            let proof=match &readout {
+                Some(Readout::Ready(snapshot))=>snapshot.categories(&f.app.state)
+                    .and_then(|rows|rows.iter().find(|row|row.id()==id).map(|row|(snapshot,rows,row))),
+                _=>None,
+            };
+            if let Some((snapshot,rows,row))=proof
+                && let Some(apps)=snapshot.member_app_ids(&f.app.state,id)
+            {
+                selected_rows=Some(wishlist_group_rows(&all_rows,apps));
+                group_projection=Id::unique((group.scope,id,snapshot.request_id(),true));
+                let name=row.name_for_current_visual_ui();
+                let duplicate_group=rows.iter().filter(|other|other.name_for_current_visual_ui().trim()==name.trim());
+                let total=duplicate_group.clone().count();
+                let position=1+duplicate_group.filter(|other|other.id()<id).count();
+                group_banner=Some(if total>1 {
+                    format!("{position}/{total}  {name}  ({})",apps.len())
+                } else {format!("{name}  ({})",apps.len())});
+            } else {
+                group_projection=Id::unique((group.scope,id,group.watch.as_ref().map(|w|w.view_id()),false));
+                group_unknown=Some(status.unwrap_or_else(||t!("Wishlist categories are unavailable.")));
+            }
+        } else if let Some(status)=status {
+            group_banner=Some(status.to_owned());
+        } else if matches!(&readout,Some(Readout::Ready(snapshot))
+            if snapshot.categories(&f.app.state).is_some_and(|rows|rows.is_empty()))
+        {
+            group_banner=Some(t!("No wishlist categories to show.").to_owned());
+        }
+    }
+    let same_group=ui.ctx().data_mut(|d|{
+        let key=scope_key.with("category-projection");
+        let old=d.get_temp::<Id>(key);
+        d.insert_temp(key,group_projection);
+        old==Some(group_projection)
+    });
+    if filter != prev_filter || sort != prev_sort || !same_group {
         page = 0;
         pending_focus = None;
     }
     y += 86.0 * s;
+    if let Some(label)=group_banner {
+        // Private group names are paint-only, not widget IDs or metadata.
+        let rect=ssse::paint_wishlist_summary(ui.painter(),pos2(left,y),&label,
+            if steam_skin {super::steam_skin::SpPalette::GREYNEUTRAL_12}else{f.t.text_dim},width,s);
+        y=rect.bottom()+12.0*s;
+    }
 
-    let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
+    let visible = if group_unknown.is_some() {Vec::new()}
+        else {filter_and_sort_wishlist_rows(selected_rows.as_deref().unwrap_or(&all_rows),filter,sort)};
     // Rebind a surviving exact AppID across quote-driven sorting, including
     // a market replacement for this same wishlist visit, not another owner.
-    if same_membership && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
+    if same_membership && same_group && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
         && let Some(anchor) = wishlist_row_anchor_page(&visible, bp.focus.current)
     {
         page = anchor;
@@ -16920,12 +17115,32 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         row.app_id,Some(row.price_label.as_str()),row.discount)).collect();
     let card_ids=visible.iter().flat_map(|row|[
         Id::unique(("bp-wish-row",row.app_id)),Id::unique(("bp-wish-remove",row.app_id))]).collect();
-    store_shelf::fence_wishlist(bp,ui,Id::unique((scope,view_ready,filter as u8,sort as u8,page)),
-        card_ids,offer_ids,pos2(left,y),width,s,ui.clip_rect().intersect(f.view),same_membership,
+    store_shelf::fence_wishlist(bp,ui,Id::unique((scope,view_ready,filter as u8,sort as u8,page,group_projection)),
+        card_ids,offer_ids,pos2(left,y),width,s,ui.clip_rect().intersect(f.view),same_membership&&same_group,
         Id::unique(if filter==WishlistFilter::OnSale {"bp-wish-filter-sale"} else {"bp-wish-filter-all"}));
+    if let Some(status)=group_unknown {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(state_key, (filter,sort,0usize));
+            d.remove::<ssse::WishlistPageFocus>(focus_key);
+        });
+        store_status_readout(ui,f,y,icons::HEART,status,"");
+        return y-top+380.0*s;
+    }
+    if selected_rows.as_ref().is_some_and(Vec::is_empty) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(state_key, (filter,sort,0usize));
+            d.remove::<ssse::WishlistPageFocus>(focus_key);
+        });
+        store_status_readout(ui,f,y,icons::HEART,t!("No matching games"),"");
+        return y-top+380.0*s;
+    }
     if visible.is_empty() {
         use ssse::{WishlistEmpty, WishlistMembership};
-        let empty_state = ssse::wishlist_empty(members, all_rows.len(), offers);
+        let (row_count,filtered_offers)=if let Some(rows)=selected_rows.as_ref() {
+            (rows.len(),ssse::WishlistOffers::observe(rows.iter().map(|r|r.discount),batch_done,
+                batch.as_ref().is_some_and(|b|b.done&&b.error.is_some())))
+        } else {(all_rows.len(),offers)};
+        let empty_state = ssse::wishlist_empty(members,row_count,filtered_offers);
         let next_page = match empty_state {
             WishlistEmpty::EmptyWishlist | WishlistEmpty::NoMatchingGames => 0,
             WishlistEmpty::MembersPending | WishlistEmpty::OffersPending => page,
@@ -16949,7 +17164,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
                 Some((icons::STORE, t!("Store"))),
             ),
             WishlistEmpty::OffersPending => {
-                offer_message = offers.message();
+                offer_message = filtered_offers.message();
                 (offer_message.as_str(), "", None)
             }
             WishlistEmpty::NoMatchingGames => (
@@ -17025,7 +17240,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         let ids: Vec<AppId> = page_rows.iter().map(|row| row.app_id).collect();
         let manual = bp.focus.last_dir.is_some() || ui.input(|i| i.key_pressed(egui::Key::Tab)
             || i.pointer.any_pressed() || (bp.focus.by_pointer && i.pointer.delta() != egui::Vec2::ZERO));
-        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), frame, manual, &ids) {
+        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort).with(group_projection), frame, manual, &ids) {
             bp.focus.current = Some(id);
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
@@ -17081,7 +17296,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             // destination. Clearing it now makes Focus::end fall back to the All chip.
             pending_focus = visible[next_start..next_end].iter().find(|row| row.app_id != 0).map(|row|
                 super::steam_skin_store_extra::WishlistPageFocus { owner, issued_frame: frame,
-                    view: wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), first_app: row.app_id });
+                    view: wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort).with(group_projection), first_app: row.app_id });
             let sc = bp.scroller("page");
             sc.pos = 0.0;
             sc.target = 0.0;
@@ -33419,6 +33634,24 @@ mod steam_skin_screens_tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn m28v_wishlist_group_quick_select_and_exact_filter_intersection() {
+        let first=WishlistRow{app_id:7,rank:1,added:2,name:"same".into(),discount:Some(0),price_label:"".into()};
+        let second=WishlistRow{app_id:9,rank:2,added:1,name:"same".into(),discount:Some(25),price_label:"".into()};
+        let rows=vec![first,second];
+        assert!(wishlist_group_rows(&rows,&[]).is_empty());
+        assert_eq!(wishlist_group_rows(&rows,&[7])[0].app_id,7);
+        assert_eq!(wishlist_group_rows(&rows,&[9])[0].app_id,9);
+        let filtered=filter_and_sort_wishlist_rows(&wishlist_group_rows(&rows,&[7]),
+            client::wishlist::WishlistFilter::OnSale,client::wishlist::WishlistSort::Rank);
+        assert!(filtered.is_empty());
+        assert_eq!(wishlist_next_group(&[5,6,9],None,false),Some(5));
+        assert_eq!(wishlist_next_group(&[5,6,9],None,true),Some(9));
+        assert_eq!(wishlist_next_group(&[5,6,9],Some(9),false),Some(5));
+        assert_eq!(wishlist_next_group(&[9,5,6],Some(9),true),Some(6));
+        assert_eq!(wishlist_next_group(&[],Some(9),false),None);
     }
 
     #[test]

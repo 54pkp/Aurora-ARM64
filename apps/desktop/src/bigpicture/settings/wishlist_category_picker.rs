@@ -376,6 +376,28 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         t!("Wishlist category notifications"),false)
 }
 
+// Use original IDs for stable, visual-only disambiguation. Private names
+// never enter focus state, widget metadata or a readback witness.
+fn duplicate_visual_ordinals<'a>(
+    items: &[RowModel], name: &impl Fn(u64) -> Option<&'a str>,
+) -> std::collections::HashMap<u64, (usize, usize)> {
+    let mut names: std::collections::HashMap<&str, Vec<u64>> = Default::default();
+    for row in items {
+        if let Choice::Category(id) = row.choice
+            && let Some(label) = name(id)
+        {
+            names.entry(label.trim()).or_default().push(id);
+        }
+    }
+    let mut ordinals = std::collections::HashMap::new();
+    for mut ids in names.into_values().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable();
+        let count = ids.len();
+        ordinals.extend(ids.into_iter().enumerate().map(|(index, id)| (id, (index + 1, count))));
+    }
+    ordinals
+}
+
 fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
     items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame,
     title_text:&str, recovery:bool) -> Option<Choice> {
@@ -524,6 +546,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     #[cfg(test)]
     surface.visible_rows.clear();
     let mut picked=None;
+    let duplicates = duplicate_visual_ordinals(&items, &name);
     for (i,row) in items.iter().enumerate() {
         let rect=Rect::from_min_size(pos2(body.left(),body.top()+i as f32*row_h-surface.offset),vec2(body.width(),row_h));
         let visible=rect.intersect(body).intersect(ui.clip_rect());
@@ -562,8 +585,17 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         };
         if label_rect.is_positive() {
             let lines=(label_rect.height()/(font.size*1.22)).floor().max(1.0) as usize;
+            let decorated;
             let label=match row.choice {
-                Choice::Category(id)=>name(id).unwrap_or(""),
+                Choice::Category(id)=>{
+                    let label = name(id).unwrap_or("");
+                    if let Some((ordinal,total)) = duplicates.get(&id) {
+                        // Prefix the hint so long names cannot truncate away
+                        // their only distinct part.
+                        decorated = format!("{ordinal}/{total}  {label}");
+                        decorated.as_str()
+                    } else { label }
+                }
                 Choice::DisableAll=>t!("Disable all category notifications"),
                 Choice::Refresh=>t!("Refresh"),
             };
@@ -657,6 +689,32 @@ fn draw_recovery(picker: &mut Picker, ui: &Ui, body: Rect, scale: f32,
         rows, |_| None, input, label, true) == Some(Choice::Refresh)
 }
 
+fn refresh_watch(picker: &mut Picker, f: &Frame) {
+    // A refresh is a new read, never an edit or a cached receipt.
+    if let Some(watch) = f.app.client.try_watch_wishlist_categories(&f.app.state)
+        && watch.owner() == picker.scope.owner && watch.login_epoch() == picker.scope.epoch
+    {
+        picker.watch = watch;
+        picker.failed = false;
+    } else {
+        picker.failed = true;
+    }
+}
+
+fn draw_ready<'a>(
+    surface: &mut Surface, ui: &Ui, body: Rect, scale: f32, opened: u64, version: u64,
+    mut items: Vec<RowModel>, name: impl Fn(u64) -> Option<&'a str>, input: &SettingsDropdownFrame,
+) -> Option<Choice> {
+    let is_empty = items.is_empty();
+    items.push(RowModel { choice: Choice::Refresh, checked: false, count: 0 });
+    if is_empty {
+        draw_rows(surface,ui,body,scale,opened,version,items,
+            name,input,t!("No wishlist categories to show."),false)
+    } else {
+        draw_list(surface,ui,body,scale,opened,version,items,name,input)
+    }
+}
+
 pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&SettingsDropdownFrame) {
     let ctx=ui.ctx();
     let Some(mut picker)=bp.settings.listed_dropdown.wishlist_categories.take() else {return;};
@@ -713,12 +771,7 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
             // Retire the recovery button even on failed admission, so a
             // repeated pass/contact cannot produce a second request.
             picker.recovery=None;
-            if let Some(watch)=f.app.client.try_watch_wishlist_categories(&f.app.state)
-                && watch.owner()==picker.scope.owner && watch.login_epoch()==picker.scope.epoch
-            {
-                picker.watch=watch;
-                picker.failed=false;
-            }
+            refresh_watch(&mut picker,f);
             ctx.request_repaint();
         }
     } else if picker.failed {
@@ -734,21 +787,24 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
         if let Some(snapshot)=ready {
             if let Some(rows)=snapshot.categories(&f.app.state) {
                 match project(rows) {
-                    Some(items) if !items.is_empty()=>{
-                        let choice=draw_list(&mut picker.surface,ui,body,f.s,picker.opened,snapshot.request_id(),
-                            items,|id|rows.iter().find(|r|r.id()==id).map(|r|r.name_for_current_visual_ui()),input);
-                        if let Some(edit)=choice.and_then(Choice::edit)
+                    Some(items)=>{
+                        let choice=draw_ready(&mut picker.surface,ui,body,f.s,picker.opened,snapshot.request_id(),items,
+                            |id|rows.iter().find(|r|r.id()==id).map(WishlistCategory::name_for_current_visual_ui),input);
+                        if let Some(choice) = choice
                             && Scope::current(bp,f,ctx)==Some(picker.scope)
                             && snapshot.is_current(&f.app.state) && !ctx.will_discard()
                             && ctx.current_pass_index()==0
                         {
-                            picker.pending=f.app.client.try_set_wishlist_category_notifications(
-                                &f.app.state,&picker.watch,&snapshot,edit);
-                            if picker.pending.is_none(){picker.failed=true;}
+                            if choice == Choice::Refresh {
+                                refresh_watch(&mut picker,f);
+                            } else if let Some(edit) = choice.edit() {
+                                picker.pending=f.app.client.try_set_wishlist_category_notifications(
+                                    &f.app.state,&picker.watch,&snapshot,edit);
+                                if picker.pending.is_none(){picker.failed=true;}
+                            }
                             ctx.request_repaint();
                         }
                     }
-                    Some(_)=>message(&mut picker.surface,ui,body,f.s,t!("No wishlist categories to show.")),
                     None=>message(&mut picker.surface,ui,body,f.s,t!("Wishlist categories are unavailable.")),
                 }
             } else {
@@ -771,6 +827,57 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m28v_wishlist_duplicate_visual_hint_keeps_exact_id_across_reorder() {
+        let name = |id| match id {
+            7 => Some("Synthetic group"), 9 => Some("Synthetic group "),
+            23 => Some("Other group"), _ => None,
+        };
+        let before = project_values([(9,1,true),(23,1,false),(7,1,false)]).unwrap();
+        let after = project_values([(7,1,true),(9,1,false),(23,1,false)]).unwrap();
+        let duplicates = duplicate_visual_ordinals(&before,&name);
+        assert_eq!(duplicates, duplicate_visual_ordinals(&after,&name));
+        assert_eq!(duplicates.get(&7),Some(&(1,2)));
+        assert_eq!(duplicates.get(&9),Some(&(2,2)));
+        assert!(!duplicates.contains_key(&23));
+        assert_eq!(Choice::Category(9).edit(),Some(WishlistCategoryEdit::Flip(9)));
+        assert_eq!(Choice::Refresh.edit(),None);
+    }
+
+    #[test]
+    fn m28v_wishlist_known_empty_refresh_never_becomes_a_late_edit() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO,vec2(720.0,480.0));
+        let opened = ctx.cumulative_frame_nr();
+        let mut surface = Surface::default();
+        let mut time = 0.0;
+        let mut frame = |version, rows: Option<Vec<RowModel>>, confirm| {
+            time += 1.0/120.0;
+            let mut selected = None;
+            let mut out = ctx.run_ui(egui::RawInput{
+                focused:true,screen_rect:Some(screen),time:Some(time),..Default::default()
+            },|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                if let Some(rows) = rows.clone() {
+                    selected = draw_ready(&mut surface,ui,screen,1.5,opened,version,rows,
+                        |_|Some("Synthetic group"),&SettingsDropdownFrame{confirm,..Default::default()});
+                } else {
+                    message(&mut surface,ui,screen,1.5,"Synthetic pending");
+                }
+            });
+            out.textures_delta.clear();
+            selected
+        };
+        let loaded = project_values([(71,0,false)]).unwrap();
+        assert_eq!(frame(1,Some(vec![]),true),None);
+        assert_eq!(frame(1,Some(vec![]),false),None);
+        assert_eq!(frame(1,Some(vec![]),true),Some(Choice::Refresh));
+        assert_eq!(frame(2,None,true),None);
+        assert_eq!(frame(3,Some(loaded.clone()),true),None);
+        assert_eq!(frame(3,Some(loaded.clone()),false),None);
+        assert_eq!(frame(3,Some(loaded),true),Some(Choice::Refresh));
+    }
 
     #[test]
     fn m26a_wishlist_failed_edit_can_only_read_again_after_a_fresh_paint() {

@@ -2,9 +2,12 @@
 //! Separate from ordinary notification preferences and wishlist item changes.
 //! No actual user ID appears in either service request.
 use crate::wishlist_categories::*;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use model::AppId;
 use net::{Connection, Packet, emsg, eresult};
 use prost::{Message, encoding::{self, WireType}};
 use proto::webui::{
+    CWishlistCategory, CWishlistGetItemCategoriesRequest, CWishlistGetItemCategoriesResponse,
     CWishlistGetWishlistCategoriesRequest, CWishlistGetWishlistCategoriesResponse,
     CWishlistSetWishlistCategoryNotificationsRequest,
     CWishlistSetWishlistCategoryNotificationsRequestCategorySettings,
@@ -16,6 +19,7 @@ use tokio::sync::{oneshot,watch};
 use WishlistCategoryError as E;
 type Rows=Vec<WishlistCategory>;
 const GET:&str="Wishlist.GetWishlistCategories#1";
+const GET_ITEM:&str="Wishlist.GetItemCategories#1";
 const SET:&str="Wishlist.SetWishlistCategoryNotifications#1";
 const MAX_WIRE:usize=64*1024;
 const MAX_ROWS:usize=256;
@@ -31,7 +35,7 @@ fn take_message<'a>(rest:&mut &'a [u8],ty:WireType)->Result<&'a [u8],E> {
     let (head,tail)=input.split_at(n);*rest=tail;Ok(head)
 }
 
-fn strict_row(mut bytes:&[u8])->Result<(),E> {
+fn strict_row(mut bytes:&[u8],full:bool)->Result<(),E> {
     let mut seen=[false;4];
     while !bytes.is_empty(){
         let (tag,ty)=encoding::decode_key(&mut bytes).map_err(|_|E::InvalidReply)?;
@@ -49,10 +53,10 @@ fn strict_row(mut bytes:&[u8])->Result<(),E> {
                 || (tag==4 && n>1){return Err(E::InvalidReply);}
         }
     }
-    if seen.into_iter().all(|v|v){Ok(())}else{Err(E::InvalidReply)}
+    if seen[0] && (!full || seen.into_iter().all(|v|v)){Ok(())}else{Err(E::InvalidReply)}
 }
 
-fn decode_rows(body:&[u8])->Result<Rows,E> {
+fn wire_row_count(body:&[u8],full:bool)->Result<usize,E> {
     if body.len()>MAX_WIRE{return Err(E::TooLarge);}
     // Validate exact wire cardinality and primitive domains BEFORE prost can
     // apply last-value-wins or accept noncanonical bools. The documented
@@ -64,13 +68,22 @@ fn decode_rows(body:&[u8])->Result<Rows,E> {
         if tag!=1{return Err(E::InvalidReply);}
         count+=1;
         if count>MAX_ROWS{return Err(E::TooLarge);}
-        strict_row(take_message(&mut rest,ty)?)?;
+        strict_row(take_message(&mut rest,ty)?,full)?;
     }
+    Ok(count)
+}
+
+fn decode_rows(body:&[u8])->Result<Rows,E> {
+    let count=wire_row_count(body,true)?;
     let reply=CWishlistGetWishlistCategoriesResponse::decode(body).map_err(|_|E::InvalidReply)?;
-    if reply.categories.len()!=count{return Err(E::InvalidReply);}
+    decode_categories(count,reply.categories)
+}
+
+fn decode_categories(count:usize,categories:Vec<CWishlistCategory>)->Result<Rows,E> {
+    if categories.len()!=count{return Err(E::InvalidReply);}
     let mut ids=HashSet::with_capacity(count);
     let mut rows=Vec::with_capacity(count);
-    for row in reply.categories {
+    for row in categories {
         let id=row.categoryid.ok_or(E::InvalidReply)?;
         let name=row.name.ok_or(E::InvalidReply)?;
         let item_count=u32::try_from(row.item_count.ok_or(E::InvalidReply)?).map_err(|_|E::InvalidReply)?;
@@ -127,6 +140,80 @@ async fn read(conn:&Connection,scope:Scope)->Result<Rows,E> {
         .await.map_err(|_|E::TimedOut)?.map_err(|_|E::ReadUnavailable)?;
     if !scope.authenticated(conn,&packet){return Err(E::ReadUnavailable);}
     decode_rows(&packet.body)
+}
+
+async fn read_item(conn:&Connection,scope:Scope,appid:AppId)->Result<Vec<u64>,E> {
+    if appid==0 || !scope.uses(conn){return Err(E::NotCurrent);}
+    // This owner-only privilege-1 method takes just an AppID. No fallback
+    // to anonymous transport, web keys or another account.
+    let header=proto::CMsgProtoBufHeader{target_job_name:Some(GET_ITEM.into()),steamid:Some(scope.owner),..Default::default()};
+    let packet=tokio::time::timeout(CALL_TIMEOUT,conn.request_with(
+        emsg::SERVICE_METHOD_CALL_FROM_CLIENT,header,&CWishlistGetItemCategoriesRequest{appid:Some(appid)}
+    )).await.map_err(|_|E::TimedOut)?.map_err(|_|E::ReadUnavailable)?;
+    if !scope.authenticated(conn,&packet){return Err(E::ReadUnavailable);}
+    decode_item_ids(&packet.body)
+}
+
+fn decode_item_ids(body:&[u8])->Result<Vec<u64>,E> {
+    // The category directory owns presentation metadata. The per-item RPC
+    // may omit those protobuf optional fields; only exact IDs are needed.
+    let count=wire_row_count(body,false)?;
+    let reply=CWishlistGetItemCategoriesResponse::decode(body).map_err(|_|E::InvalidReply)?;
+    if reply.categories.len()!=count {return Err(E::InvalidReply);}
+    let mut seen=HashSet::with_capacity(count);
+    reply.categories.into_iter().map(|row|
+        row.categoryid.filter(|id|seen.insert(*id)).ok_or(E::InvalidReply)).collect()
+}
+
+fn prove_membership(
+    rows:&[WishlistCategory], source:&[AppId], observed:Vec<(AppId,Vec<u64>)>,
+)->Result<std::collections::BTreeMap<u64,Vec<AppId>>,E> {
+    let mut groups:std::collections::BTreeMap<u64,Vec<AppId>>=rows.iter().map(|row|(row.id,Vec::new())).collect();
+    let mut seen=HashSet::with_capacity(source.len());
+    for (app,item_rows) in observed {
+        if source.binary_search(&app).is_err() || !seen.insert(app){return Err(E::InvalidReply);}
+        for id in item_rows {
+            // Never infer a match by category name or display position.
+            groups.get_mut(&id).ok_or(E::StaleSnapshot)?.push(app);
+        }
+    }
+    if seen.len()!=source.len(){return Err(E::ReadUnavailable);}
+    for row in rows {
+        let members=groups.get_mut(&row.id).ok_or(E::InvalidReply)?;
+        members.sort_unstable();
+        if members.len()!=row.item_count as usize || members.windows(2).any(|pair|pair[0]==pair[1]){
+            return Err(E::ReadbackMismatch);
+        }
+    }
+    Ok(groups)
+}
+
+async fn read_membership(conn:&Connection,scope:Scope,view:&View,source:MembershipSource)
+    ->Result<(Rows,Membership),E>
+{
+    tokio::time::timeout(Duration::from_secs(24),async {
+        if !view.live()||!source.live(){return Err(E::NotCurrent);}
+        let rows=read(conn,scope).await?;
+        if !view.live()||!source.live(){return Err(E::NotCurrent);}
+        // No lookup fan-out if the service positively reported no groups.
+        let groups=if rows.is_empty(){
+            Default::default()
+        }else{
+            let source_live=&source;
+            let observed:Vec<_>=stream::iter(source.app_ids.iter().copied())
+                .map(|appid|async move{
+                    if !view.live()||!source_live.live(){return Err(E::NotCurrent);}
+                    Ok((appid,read_item(conn,scope,appid).await?))
+                })
+                .buffer_unordered(4).try_collect().await?;
+            prove_membership(&rows,&source.app_ids,observed)?
+        };
+        if !view.live()||!source.live(){return Err(E::NotCurrent);}
+        let after=read(conn,scope).await?;
+        if !view.live() || !source.live() || !scope.uses(conn){return Err(E::NotCurrent);}
+        if !same_snapshot(&rows,&after){return Err(E::StaleSnapshot);}
+        Ok((after,Membership{source,groups:Arc::new(groups)}))
+    }).await.map_err(|_|E::TimedOut)?
 }
 
 async fn write(conn:&Connection,scope:Scope,
@@ -207,7 +294,7 @@ where R:FnMut()->RF, RF:Future<Output=Result<Rows,E>>,
     WriteOutcome{rows:Some(after),result}
 }
 
-pub(super) enum Outcome { Read(Result<Rows,E>), Write(WriteOutcome) }
+pub(super) enum Outcome { Read(Result<Rows,E>), Members(Result<(Rows,Membership),E>), Write(WriteOutcome) }
 pub(super) enum Completion {
     Closed(u64),
     Finished{scope:Scope,view:u64,request:u64,outcome:Outcome},
@@ -246,14 +333,20 @@ impl Gate {
     }
 
     fn publish(&mut self,scope:Scope,request:u64,result:Result<Rows,E>)->Option<WishlistCategorySnapshot> {
+        self.publish_with_membership(scope,request,result.map(|rows|(rows,None)))
+    }
+
+    fn publish_with_membership(
+        &mut self,scope:Scope,request:u64,result:Result<(Rows,Option<Membership>),E>,
+    )->Option<WishlistCategorySnapshot> {
         self.current=None;
         let view=self.view.as_ref().filter(|view|view.live())?;
-        let rows=match result {
+        let (rows,membership)=match result {
             Ok(rows)=>rows,Err(e)=>{view.tx.send_replace(WishlistCategoryReadout::Unavailable(e));return None;}
         };
         let witness=Arc::new(());
         let snapshot=WishlistCategorySnapshot{scope,view_id:view.id,request_id:request,rows:rows.into(),
-            view_lease:view.lease.clone(),witness:Arc::downgrade(&witness)};
+            view_lease:view.lease.clone(),witness:Arc::downgrade(&witness),membership};
         self.current=Some((witness,snapshot.clone()));
         view.tx.send_replace(WishlistCategoryReadout::Ready(snapshot.clone()));
         Some(snapshot)
@@ -274,7 +367,7 @@ impl Gate {
         let id=match &intent {Intent::Watch{id,..}|Intent::Set{id,..}=>*id};
         if !self.admits_request(id){reject(intent,E::NotCurrent);return;}
         match intent {
-            Intent::Watch{id,owner,epoch,lease,tx}=>{
+            Intent::Watch{id,owner,epoch,lease,tx,membership}=>{
                 let view=View{id,lease,tx};
                 if !scope.belongs(owner,epoch)||!view.live()||id<=self.latest_view {
                     view.tx.send_replace(WishlistCategoryReadout::Unavailable(E::NotCurrent));return;
@@ -283,8 +376,13 @@ impl Gate {
                 self.latest_view=id;self.scope=Some(scope);self.view=Some(view.clone());self.request=Some(id);
                 let conn=conn.clone();
                 self.job=Some(Box::pin(async move{
-                    let result=if view.live(){read(&conn,scope).await}else{Err(E::NotCurrent)};
-                    Completion::Finished{scope,view:id,request:id,outcome:Outcome::Read(result)}
+                    let outcome = match membership {
+                        Some(source) if view.live() => Outcome::Members(read_membership(&conn,scope,&view,source).await),
+                        Some(_) => Outcome::Members(Err(E::NotCurrent)),
+                        None if view.live() => Outcome::Read(read(&conn,scope).await),
+                        None => Outcome::Read(Err(E::NotCurrent)),
+                    };
+                    Completion::Finished{scope,view:id,request:id,outcome}
                 }));
             }
             Intent::Set{id,snapshot,edit,reply}=>{
@@ -293,7 +391,7 @@ impl Gate {
                 let Some(actual)=self.current_snapshot(scope,&snapshot)else{
                     let _=reply.send(Err(E::StaleSnapshot));return;
                 };
-                if id<=actual.request_id || !edit.has_change(&actual.rows){let _=reply.send(Err(E::StaleSnapshot));return;}
+                if id<=actual.request_id || actual.membership.is_some() || !edit.has_change(&actual.rows){let _=reply.send(Err(E::StaleSnapshot));return;}
                 let before=actual.rows.clone();
                 let Some(view)=self.view.as_ref().cloned()else{let _=reply.send(Err(E::NotCurrent));return;};
                 let response=Reply::new(reply);
@@ -333,6 +431,9 @@ impl Gate {
             ||self.view.as_ref().is_none_or(|v|!v.live()){self.retire();return;}
         match outcome{
             Outcome::Read(result)=>{self.publish(scope,request,result);}
+            Outcome::Members(result)=>{
+                self.publish_with_membership(scope,request,result.map(|(rows,proof)|(rows,Some(proof))));
+            }
             Outcome::Write(outcome)=>{
                 let readback=match outcome.rows{
                     Some(rows)=>self.publish(scope,request,Ok(rows)),
@@ -360,6 +461,31 @@ mod tests {
     }
     fn encode(rows:Vec<CWishlistCategory>)->Vec<u8>{CWishlistGetWishlistCategoriesResponse{categories:rows}.encode_to_vec()}
     #[test]
+    fn m28v_wishlist_group_requires_complete_exact_membership_even_for_empty() {
+        let mut a=row(7,"same",false);a.item_count=1;
+        let mut b=row(9,"same",false);b.item_count=0;
+        let rows=[a.clone(),b];
+        let map=prove_membership(&rows,&[3,29],vec![(29,vec![]),(3,vec![7])]).unwrap();
+        assert_eq!(map[&7],[3]);assert!(map[&9].is_empty());
+        assert!(prove_membership(&rows,&[3,29],vec![(3,vec![7])]).is_err());
+        assert!(prove_membership(&rows,&[3,29],vec![(3,vec![7]),(3,vec![])]).is_err());
+        assert!(prove_membership(&rows,&[3,29],vec![(3,vec![]),(29,vec![])]).is_err());
+        assert!(prove_membership(&rows,&[3,29],vec![(3,vec![9]),(29,vec![])]).is_err());
+        assert!(prove_membership(&rows,&[3,29],vec![(3,vec![71]),(29,vec![])]).is_err());
+    }
+
+    #[test]
+    fn m28v_wishlist_item_reply_validates_presence_of_exact_unique_ids() {
+        let row=CWishlistCategory{categoryid:Some(7),..Default::default()};
+        let reply=|categories|CWishlistGetItemCategoriesResponse{categories}.encode_to_vec();
+        assert_eq!(decode_item_ids(&reply(vec![row.clone()])),Ok(vec![7]));
+        assert_eq!(decode_item_ids(&[]),Ok(vec![]));
+        assert!(decode_item_ids(&reply(vec![row.clone(),row])).is_err());
+        assert!(decode_item_ids(&reply(vec![CWishlistCategory::default()])).is_err());
+        assert!(decode_item_ids(&[0x10,0x01]).is_err());
+    }
+
+    #[test]
     fn w52_wishlist_categories_strict_empty_rows_and_unknown_wire() {
         assert!(decode_rows(&[]).unwrap().is_empty());
         let good=encode(vec![wire(9,"synthetic alpha",true),wire(7,"synthetic beta",false)]);
@@ -381,11 +507,11 @@ mod tests {
         let mut negative=wire(9,"synthetic",true);negative.item_count=Some(-1);
         assert_eq!(decode_rows(&encode(vec![negative])),Err(E::InvalidReply));
         let mut repeated=wire(9,"synthetic",true).encode_to_vec();repeated.extend([0x20,0]);
-        assert_eq!(strict_row(&repeated),Err(E::InvalidReply));
+        assert_eq!(strict_row(&repeated,true),Err(E::InvalidReply));
         let mut unknown=wire(9,"synthetic",true).encode_to_vec();unknown.extend([0x28,1]);
-        assert_eq!(strict_row(&unknown),Err(E::InvalidReply));
+        assert_eq!(strict_row(&unknown,true),Err(E::InvalidReply));
         let mut bad_bool=wire(9,"synthetic",true).encode_to_vec();*bad_bool.last_mut().unwrap()=2;
-        assert_eq!(strict_row(&bad_bool),Err(E::InvalidReply));
+        assert_eq!(strict_row(&bad_bool,true),Err(E::InvalidReply));
         assert_eq!(decode_rows(&[0x10,1]),Err(E::InvalidReply));
         assert_eq!(decode_rows(&[0x0a,8,1]),Err(E::InvalidReply));
         assert_eq!(decode_rows(&vec![0;MAX_WIRE+1]),Err(E::TooLarge));
