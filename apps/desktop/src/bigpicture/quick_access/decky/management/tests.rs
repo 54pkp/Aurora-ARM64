@@ -538,6 +538,32 @@ fn w52_plugin_focus_current_filtered_row_excludes_duplicate_or_retired_identity(
 }
 
 #[test]
+fn w52_m27a_catalog_back_never_lands_on_replaced_former_name() {
+    let mut catalog = w52_plugin_focus_catalog();
+    let filter = controls::PluginSearch::fixture("").filter();
+    let selected = Selection::Loader(1);
+    let anchor = CatalogOpener::capture(&catalog, selected, &filter).unwrap();
+    let expected = selected.id(&catalog).unwrap();
+    catalog.entries.swap(0, 1);
+    catalog.local.plugins.swap(0, 1);
+    assert_eq!(anchor.target(&catalog, &filter), Some(expected));
+    // Same display name/version/row ID still aliases a different manifest.
+    for plugin in &mut catalog.local.plugins { plugin.api_version = Some(99); }
+    assert_eq!(anchor.target(&catalog, &filter), None);
+    let mut genuine = catalog.local.plugins[0].clone();
+    genuine.name = "New Synthetic Package".into();
+    catalog.local.plugins.push(genuine.clone());
+    catalog.entries.push(manage::Entry {
+        name: genuine.name.clone(), version: genuine.version.clone(), hidden: false, disabled: false,
+    });
+    let new_row = Selection::Loader(catalog.entries.len() - 1).id(&catalog).unwrap();
+    assert_eq!(anchor.target(&catalog, &filter), Some(new_row));
+    assert_eq!(anchor.target(&catalog, &controls::PluginSearch::fixture("LongPlugin").filter()), None);
+    catalog.local.unavailable = true;
+    assert_eq!(anchor.target(&catalog, &filter), None);
+}
+
+#[test]
 fn w52_plugin_focus_uninstall_return_stale_ordinal_and_renderer_retirement() {
     let mut page = Management::default();
     let mut section = SectionState::default();
