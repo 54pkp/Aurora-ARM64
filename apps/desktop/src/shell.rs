@@ -2849,7 +2849,7 @@ pub(crate) fn reserve_left_drawer_rect(ctx: &egui::Context, rect: Rect) {
     reserve_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()), rect);
 }
 
-fn painted_left_drawer_rect(ctx: &egui::Context) -> Option<Rect> {
+pub(crate) fn painted_left_drawer_rect(ctx: &egui::Context) -> Option<Rect> {
     current_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()))
 }
 

@@ -867,6 +867,18 @@ impl LauncherToastStack {
         Rect::from_min_size(pos2(self.x(), y), vec2(self.width, height))
     }
 
+    fn entry_sweep(&self, mut band: Rect) -> Rect {
+        if self.corner.x() == egui::Align::Min { band.min.x = self.viewport.left(); }
+        else { band.max.x = self.viewport.right(); }
+        band
+    }
+
+    fn left_drawer_blocks_overflow(&self, ctx: &egui::Context, band: Rect) -> bool {
+        band.is_positive() && crate::shell::painted_left_drawer_rect(ctx).is_some_and(|drawer| {
+            drawer.expand(8.0 * self.scale).intersects(self.entry_sweep(band))
+        })
+    }
+
     fn band(&self, header: Rect, footer: Rect, bottom_inset: f32,
         focus: Option<Rect>, hud: Option<Rect>) -> Rect
     {
@@ -878,9 +890,7 @@ impl LauncherToastStack {
         // Reserve the entry sweep as well as the final column. Subtract the
         // real same-pass hardware HUD and the focused target together; choosing
         // a clear band for one in isolation can still obscure the other.
-        let mut sweep = band;
-        if self.corner.x() == egui::Align::Min { sweep.min.x = self.viewport.left(); }
-        else { sweep.max.x = self.viewport.right(); }
+        let sweep = self.entry_sweep(band);
         let mut bands = vec![(top, bottom)];
         for region in [focus, hud].into_iter().flatten()
             .filter(|r| r.is_finite() && r.is_positive())
@@ -997,6 +1007,34 @@ impl LauncherToastStack {
     }
 }
 
+#[test]
+fn m29l_left_drawer_exit_strip_routes_only_conflicting_overflow_to_shell() {
+    for (width, corner, conflict) in [
+        (1280.0, Align2::LEFT_TOP, true),
+        (1280.0, Align2::RIGHT_BOTTOM, false),
+        (360.0, Align2::RIGHT_BOTTOM, true),
+    ] {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 540.0));
+        let header = Rect::from_min_max(viewport.min, pos2(width, 48.0));
+        let footer = Rect::from_min_max(pos2(0.0, 492.0), viewport.max);
+        let stack = LauncherToastStack { viewport, width: 320.0, scale: 1.0, text: 1.0, corner };
+        let band = stack.band(header, footer, 48.0, None, None);
+        let closing = Rect::from_min_max(pos2(0.0, 48.0), pos2(120.0, 492.0));
+        for (time, draw) in [(0.1, true), (0.2, false)] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport),
+                time: Some(time),
+                ..Default::default()
+            }, |ui| {
+                if draw { crate::shell::reserve_left_drawer_rect(ui.ctx(), closing); }
+                assert_eq!(stack.left_drawer_blocks_overflow(ui.ctx(), band), draw && conflict);
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
 fn request_launcher_toast_expiry(ctx: &egui::Context, toasts: &[crate::app::Toast], now: f64) {
     if let Some(until) = toasts.iter().map(|toast| toast.until)
         .filter(|until| until.is_finite() && *until > now).min_by(f64::total_cmp)
@@ -1068,6 +1106,9 @@ pub(crate) fn handle_launcher_toast_overflow(
     if hud.is_none() && complete && band.contains_rect(stack.legacy_rect(legacy_height, bottom_inset)) {
         return false;
     }
+    // Back may restore LauncherBase before the last painted left strip
+    // retires. Only a conflicting overflow band must use the shell solver.
+    if stack.left_drawer_blocks_overflow(ctx, band) { return false; }
     request_launcher_toast_expiry(ctx, &app.toasts, now);
     if band.is_positive() && width >= 80.0 * scale {
         let reduced = toast_reduced_motion(&mut app.bigpicture, &app.prefs);
