@@ -11,7 +11,7 @@ use egui::Id;
 use model::AppId;
 
 use super::super::system::audio_mixer::{
-    AppAudioStream, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner,
+    AppAudioStream, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
     parse_pulse_stream_sample, set_stream_mute,
 };
 #[cfg(test)]
@@ -277,6 +277,13 @@ impl Binding {
     }
 
     fn row_key(&self) -> String {
+        // Preserve navigation only for a current positively observed same
+        // track that moves to another sink. Binding::eq and every write/readback
+        // still use the exact old route, including sink serial and generation.
+        if let Some(track)=self.receipt.focus_identity(){
+            return format!("app-volume:{:?}:{:?}:{}:{:?}",self.owner,self.kind,self.numeric_id,track);
+        }
+        // Legacy synthetic/unproven rows cannot use route-independent IDs.
         format!(
             "app-volume:{:?}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
             self.owner,
@@ -692,10 +699,13 @@ fn sample_pulse_tracks(
             });
         }
     }
-    if confirm_inventory {
-        // Route and process probes can outlive the initial list. Re-read the
-        // native rows before admission/readback and use their current levels,
-        // never the old list's gain or mute. Passive mixer polling is unchanged.
+    if confirm_inventory || sample.streams.iter().any(|row|row.pulse_receipt.is_some_and(|r|r.track_owner.is_some())) {
+        // Route and process probes can outlive the initial list. Even a passive
+        // publication with positive identity proof must confirm the native rows
+        // before claiming their current levels. A replacement/reroute receives
+        // only the second list's observation, never the prior owner proof.
+        // No extra command for empty/unproven passive inventory; keep the
+        // existing 16-distinct-PID budget, final sink/server and worker guards.
         let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
         retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
         sample = latest;
@@ -1134,6 +1144,76 @@ impl GameProcesses {
     }
 }
 
+// The real host refreshes mixer state every four seconds. Hold the *logical
+// focus only* for at most two of those periods when the selected observed
+// track temporarily disappears. No gain, mute, touch, or worker lease lives
+// here. A new/unknown track cannot inherit it, and explicit navigation wins.
+const MISSING_TRACK_FOCUS_MAX:Duration=Duration::from_secs(8);
+
+struct MissingTrackFocus {
+    id:Id,
+    track:PulseTrackFocus,
+    numeric_id:u32,
+    owner:AudioScope,
+    kind:BindingKind,
+    deadline:Instant,
+}
+
+#[derive(Default)]
+struct TrackFocusHold(Option<MissingTrackFocus>);
+impl TrackFocusHold {
+    fn prepare(&mut self,current:Option<Id>,now:Instant){
+        if self.0.as_ref().is_some_and(|old|current!=Some(old.id) || now>=old.deadline || !old.kind.is_live()){
+            self.0=None;
+        }
+    }
+    fn remember(&mut self,binding:&Binding,current:Option<Id>,now:Instant){
+        let (Some(owner),Some(track),Some(id))=(binding.owner,binding.receipt.focus_identity(),current)else{return;};
+        if owner.account==0 || owner.login==0 || !binding.kind.is_live(){return;}
+        let row=binding.row_id();
+        if id!=row && (!matches!(&binding.kind,BindingKind::Mixer)
+            || id!=qa_id(&format!("{}:mute",binding.row_key()))){return;}
+        let Some(deadline)=now.checked_add(MISSING_TRACK_FOCUS_MAX)else{return;};
+        self.0=Some(MissingTrackFocus{id,track,numeric_id:binding.numeric_id,owner,kind:binding.kind.clone(),deadline});
+    }
+    fn remember_gate(&mut self,gate:&Gate,current:Option<Id>,now:Instant){
+        let Some(b)=gate.displayed.as_ref()else{return;};
+        // An independently observed gain must not renew an absent mute
+        // placeholder forever (or vice versa). Require the actual control.
+        let visible=(current==Some(b.row_id()) && gate.gain_rect.is_some())
+            || (current==Some(qa_id(&format!("{}:mute",b.row_key()))) && gate.mute_rect.is_some());
+        if visible{self.remember(b,current,now);}
+    }
+    fn valid_missing(&mut self,current:Option<Id>,latest:Option<Publication<'_>>,now:Instant)->Option<Id>{
+        self.prepare(current,now);
+        let hold=self.0.as_ref()?;
+        if latest.is_some_and(|p|p.owner!=Some(hold.owner) || (p.backend==StreamBackend::ObservedPulseSinkInput
+            && p.streams.iter().any(|s|numeric_id(&s.stream_id)==Some(hold.numeric_id)
+                && s.pulse_receipt.is_some_and(|r|r.serial!=hold.track.serial
+                    || r.focus_identity().is_some_and(|key|key!=hold.track))))){
+            self.0=None;
+            return None;
+        }
+        Some(hold.id)
+    }
+    fn show_missing(&mut self,rows:&mut DrawerRows<'_>,latest:Option<Publication<'_>>,
+        now:Instant,reason:&str)->bool{
+        if !rows.active || !rows.ui.is_enabled() || rows.ui.ctx().will_discard(){self.0=None;return false;}
+        let Some(id)=self.valid_missing(rows.focus.current,latest,now)else{return false;};
+        if rows.focus.exists(id){return false;}
+        // The note is the real current geometry. Empty hit clip registers a
+        // focus-only unavailable item (like the prior offscreen reveal path).
+        // Discard its Hit entirely, including any old confirm used to reveal.
+        // No current volume/mute, no old label, no action, no pointer Response.
+        let y=rows.y;
+        rows.note(reason);
+        let rect=egui::Rect::from_min_max(egui::pos2(rows.span.min,y),
+            egui::pos2(rows.span.max,rows.y));
+        let _=rows.focus.item(rows.ui,id,rect,egui::Rect::NOTHING,rows.place);
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gate {
     displayed: Option<Binding>,
@@ -1155,6 +1235,7 @@ pub(super) struct Gate {
     group_rows: BTreeMap<u32, Gate>,
     group_current: Option<Id>,
     group_member: bool,
+    focus_hold: TrackFocusHold,
 }
 
 impl Drop for Gate {
@@ -1167,6 +1248,7 @@ impl Gate {
     pub(super) fn reset(&mut self) {
         self.reset_single();
         self.clear_group();
+        self.focus_hold=Default::default();
     }
 
     pub(super) fn retire_steam_launch(&mut self) {
@@ -1368,9 +1450,40 @@ impl Gate {
         rows.note(super::t!("No single running game is confirmed. Use the mixer."));
     }
 
+    fn remember_focus(&self,hold:&mut TrackFocusHold,current:Option<Id>,now:Instant){
+        hold.remember_gate(self,current,now);
+        for gate in self.group_rows.values(){hold.remember_gate(gate,current,now);}
+    }
+    fn take_focus_hold(&mut self,rows:&DrawerRows<'_>,now:Instant)->TrackFocusHold{
+        let mut hold=std::mem::take(&mut self.focus_hold);
+        hold.prepare(rows.focus.current,now);
+        self.remember_focus(&mut hold,rows.focus.current,now);
+        hold
+    }
+    fn finish_focus_hold(&mut self,mut hold:TrackFocusHold,rows:&mut DrawerRows<'_>,
+        latest:Option<Publication<'_>>,now:Instant){
+        hold.prepare(rows.focus.current,now);
+        self.remember_focus(&mut hold,rows.focus.current,now);
+        hold.show_missing(rows,latest,now,super::t!("Unavailable"));
+        self.focus_hold=hold;
+    }
+
     /// Production game audio preserves the slider shape even when the raw
     /// publication is absent or ambiguous. No sample must look like 0%.
     pub(super) fn draw_live_game(
+        &mut self, rows:&mut DrawerRows<'_>,step:Step,game:AppId,
+        latest:Option<Publication<'_>>,usable:bool,pending:bool,
+    )->Option<Intent>{
+        let now=Instant::now();
+        let mut hold=self.take_focus_hold(rows,now);
+        if hold.0.as_ref().is_some_and(|old|old.kind!=BindingKind::Steam(game)){hold.0=None;}
+        let intent=self.draw_live_game_inner(rows,step,game,latest,usable,pending);
+        // The host synchronizes owner/launch and resets this gate before a
+        // different visit. Do not hold an ambiguous/other game's anchor.
+        self.finish_focus_hold(hold,rows,latest,now);
+        intent
+    }
+    fn draw_live_game_inner(
         &mut self,
         rows: &mut DrawerRows<'_>,
         step: Step,
@@ -1400,6 +1513,19 @@ impl Gate {
     /// Same dedicated row for a uniquely owned local shortcut, including
     /// profile=None. No default-sink fallback.
     pub(super) fn draw_live_shortcut(
+        &mut self,rows:&mut DrawerRows<'_>,step:Step,authority:Option<&ShortcutAuthority>,
+        latest:Option<Publication<'_>>,usable:bool,pending:bool,
+    )->Option<Intent>{
+        let now=Instant::now();
+        let mut hold=self.take_focus_hold(rows,now);
+        if !authority.is_some_and(|a|a.is_live() && hold.0.as_ref().is_none_or(|old|
+            old.kind==BindingKind::Shortcut(a.clone()))){hold.0=None;}
+        let intent=self.draw_live_shortcut_inner(rows,step,authority,latest,usable,pending);
+        self.finish_focus_hold(hold,rows,latest,now);
+        intent
+    }
+
+    fn draw_live_shortcut_inner(
         &mut self,
         rows: &mut DrawerRows<'_>,
         step: Step,
@@ -1974,6 +2100,7 @@ pub(super) fn restore_mixer_parent(section: &mut super::SectionState, opener: Id
 pub(super) struct Mixer {
     rows: BTreeMap<u32, Gate>,
     track_births: TrackBirths,
+    focus_hold: TrackFocusHold,
 }
 
 fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
@@ -2026,6 +2153,7 @@ fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow
 impl Mixer {
     pub(super) fn reset(&mut self) {
         self.rows.clear();
+        self.focus_hold=Default::default();
     }
 
     pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
@@ -2046,16 +2174,26 @@ impl Mixer {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
+        let now=Instant::now();
+        self.focus_hold.prepare(rows.focus.current,now);
+        for gate in self.rows.values(){self.focus_hold.remember_gate(gate,rows.focus.current,now);}
         let Some(latest) = publication else {
-            self.reset();
-            rows.note(super::t!("Cannot read audio output."));
+            // Temporary sample loss drops every existing writable Gate/lease.
+            // HostControls::sync_audio_scope/reset already clears the hold on
+            // account, game visit, drawer exit or actual loss of UI ownership.
+            self.rows.clear();
+            if !self.focus_hold.show_missing(rows,None,now,super::t!("Cannot read audio output.")){
+                rows.note(super::t!("Cannot read audio output."));
+            }
             return None;
         };
         self.track_births.observe(latest);
         let tracks = active_tracks(latest);
         if tracks.is_empty() {
-            self.reset();
-            rows.note(super::t!("Unavailable"));
+            self.rows.clear();
+            if !self.focus_hold.show_missing(rows,Some(latest),now,super::t!("Unavailable")){
+                rows.note(super::t!("Unavailable"));
+            }
             return None;
         }
         let mut counts = BTreeMap::new();
@@ -2080,14 +2218,27 @@ impl Mixer {
             let gate = unique_id(stream)
                 .map(|id| self.rows.entry(id).or_default())
                 .unwrap_or(&mut temporary);
+            // Retain only the selected focus metadata if this exact control
+            // really registers in the current pass, even with a busy action
+            // budget. Avoid cloning the full candidate for every other row.
+            let mut offered_focus=TrackFocusHold::default();
+            if let Some(binding)=presentation.as_ref(){
+                offered_focus.remember(binding,rows.focus.current,now);
+            }
             let next = gate.draw_stream(
                 rows, step, stream, latest.backend, &name,
                 presentation, usable, &readonly_key, pending || intent.is_some(), true,
             );
+            if offered_focus.0.as_ref().is_some_and(|h|
+                rows.focus.current==Some(h.id) && rows.focus.exists(h.id)){
+                self.focus_hold=offered_focus;
+            }
+            self.focus_hold.remember_gate(gate,rows.focus.current,now);
             if intent.is_none() {
                 intent = next;
             }
         }
+        self.focus_hold.show_missing(rows,Some(latest),now,super::t!("Unavailable"));
         intent
     }
 }
@@ -3423,6 +3574,166 @@ mod tests {
         assert!(select(Some(42),w37_live_game(&rows)).is_none());
     }
 
+
+    // Offline command fixture, including both stable sink identities. It
+    // never opens audio, changes the default sink or touches a real process.
+    fn hotplug_tracks(raw:&str)->Vec<AppAudioStream>{
+        let sinks=format!("{W15_SINK}Sink #11\n    Properties:\n        object.serial = \"502\"\n");
+        observe_pulse_tracks(&mut |tool,args|match(tool,args){
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sink-inputs"])=>Some(raw.to_owned()),
+            ("pactl",["list","sinks"])=>Some(sinks.clone()),
+            ("/usr/bin/cat",["/proc/19/stat"])=>Some(w15_start(19,732)),
+            ("/usr/bin/cat",["/proc/20/stat"])=>Some(w15_start(20,733)),
+            _=>panic!("unexpected synthetic hotplug command"),
+        },None).unwrap()
+    }
+
+    #[test]
+    fn w52_hotplug_same_track_focus_does_not_reuse_route_write_or_touch(){
+        let raw=w37_secure_game_track(41,74,19,38);
+        let moved_raw=raw.replace("Sink: 9\n","Sink: 11\n").replace("Mute: no\n","Mute: yes\n");
+        let a=hotplug_tracks(&raw);
+        let b=hotplug_tracks(&moved_raw);
+        let p=w37_live_game(&a);let q=w37_live_game(&b);
+        let old=select_stream(None,p,&a[0]).unwrap();
+        let current=select_stream(None,q,&b[0]).unwrap();
+        assert_eq!(old.row_id(),current.row_id()); // same proven track navigation
+        assert_ne!(old,current); // strict command route deliberately different
+        assert!(old.verified_stream(q).is_none());
+        assert_eq!(b[0].observed_pulse_mute(),Some(true));
+        let id=old.row_id();
+        let pad=Gesture::Pad{previous:Some(id),current:Some(id)};
+        let pressed=Gesture::Pointer{pressed:true,down:true,released:false,captured:true};
+        let released=Gesture::Pointer{pressed:false,down:false,released:true,captured:true};
+        let mut gate=Gate::default();
+        assert!(gate.reduce(1,Some(&old),pad,false,None).is_none());
+        let original=gate.reduce(2,Some(&old),pressed,false,Some(45)).unwrap();
+        assert!(original.active());
+        assert!(gate.reduce(3,Some(&current),released,false,Some(5)).is_none());
+        assert!(!original.active() && original.authorize(q).is_none());
+        assert!(!execute_pulse(&original,100,||true,|_,_|panic!("retired route reached worker")));
+        assert!(gate.reduce(4,Some(&current),released,false,Some(5)).is_none());
+        let fresh=gate.reduce(5,Some(&current),pressed,false,Some(50)).unwrap();
+        assert_eq!(fresh.authorize(q),Some(("41",TrackChange::Volume(50))));
+        let recreated=hotplug_tracks(&moved_raw.replace("object.serial = \"74\"","object.serial = \"99\""));
+        let r=w37_live_game(&recreated);
+        let new=select_stream(None,r,&recreated[0]).unwrap();
+        assert_ne!(new.row_id(),current.row_id());
+        assert!(gate.reduce(6,Some(&new),released,false,Some(7)).is_none());
+        assert!(!fresh.active());
+    }
+
+    #[test]
+    fn w52_passive_mixer_rechecks_positive_track_before_publishing_current_levels(){
+        let first=w37_secure_game_track(41,74,19,38);
+        let same=w37_secure_game_track(41,74,19,0).replace("Mute: no\n","Mute: yes\n");
+        let moved=same.replace("Sink: 9\n","Sink: 11\n");
+        let replacement=moved.replace("object.serial = \"74\"","object.serial = \"99\"");
+        let sinks=format!("{W15_SINK}Sink #11\n    Properties:\n        object.serial = \"502\"\n");
+        for (latest,expected,proof) in [
+            (same.as_str(),Some((Some(0),Some(true))),true),
+            (moved.as_str(),Some((Some(0),Some(true))),false),
+            (replacement.as_str(),Some((Some(0),Some(true))),false),
+            ("",None,false),
+        ]{
+            let (mut lists,mut births)=(0,0);
+            let rows=observe_pulse_tracks(&mut |tool,args|match(tool,args){
+                ("pactl",["info"])=>Some(W15_INFO.into()),
+                ("pactl",["list","sink-inputs"])=>{lists+=1;Some(if lists==1{first.clone()}else{latest.to_owned()})},
+                ("pactl",["list","sinks"])=>Some(sinks.clone()),
+                ("/usr/bin/cat",["/proc/19/stat"])=>{births+=1;Some(w15_start(19,732))},
+                _=>panic!("unexpected synthetic passive command"),
+            },None).unwrap();
+            assert_eq!((lists,births),(2,1));
+            assert_eq!(rows.first().map(|s|(s.observed_pulse_volume(),s.observed_pulse_mute())),expected);
+            assert_eq!(rows.first().is_some_and(|s|s.pulse_receipt.is_some_and(|r|r.track_owner.is_some())),proof);
+        }
+        let mut lists=0;
+        let empty=observe_pulse_tracks(&mut |tool,args|match(tool,args){
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sink-inputs"])=>{lists+=1;Some(String::new())},
+            ("pactl",["list","sinks"])=>Some(sinks.clone()),
+            _=>panic!("empty inventory must not probe a process"),
+        },None).unwrap();
+        assert!(empty.is_empty());assert_eq!(lists,1);
+    }
+
+    #[test]
+    fn w52_hotplug_missing_mixer_focus_rearms_only_exact_return_and_mute_readback(){
+        let first=w37_secure_game_track(41,74,19,38);
+        let second=w37_secure_game_track(42,75,19,21);
+        let initial=hotplug_tracks(&format!("{first}{second}"));
+        let now_second=second.replace("Sink: 9\n","Sink: 11\n").replace("Mute: no\n","Mute: yes\n");
+        let returned=hotplug_tracks(&format!("{first}{now_second}"));
+        let replacement=hotplug_tracks(&format!("{first}{}",now_second.replace("object.serial = \"75\"","object.serial = \"90\"")));
+        let p=w37_live_game(&initial);let q=w37_live_game(&returned);let r=w37_live_game(&replacement);
+        let exact=select_stream(None,p,&initial[1]).unwrap();
+        let new=select_stream(None,q,&returned[1]).unwrap();
+        let replacement=select_stream(None,r,&replacement[1]).unwrap();
+        assert_eq!(exact.row_id(),new.row_id());assert_ne!(new.row_id(),replacement.row_id());
+        let id=qa_id(&format!("{}:mute",exact.row_key()));
+        let ctx=egui::Context::default();
+        ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut focus=Focus::default();
+        focus.current=Some(id);
+        let mut mixer=Mixer::default();
+        let theme=Theme::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.,900.));
+        let mut draw=|latest:Option<Publication<'_>>,press:bool|{
+            let mut result=None;let mut observed=false;
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let before=focus.current;
+                focus.begin_drawer(ui,None,press,|_|false,false);
+                let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:screen,
+                    span:Rangef::new(120.,640.),y:60.,s:1.,active:true,place:Place::Page,open_style:true};
+                result=mixer.draw(&mut rows,Step{item:before,delta:0},latest,true,false);
+                observed=rows.focus.exists(id);
+                rows.focus.end(&[exact.row_id()],exact.row_id());
+            });
+            output.textures_delta.clear();
+            (result,focus.current,observed)
+        };
+        assert!(draw(Some(p),false).0.is_none());
+        let old=draw(Some(p),true).0.expect("fresh same mute");
+        assert_eq!(old.authorize(p),Some(("42",TrackChange::Mute{was:false,set:true})));
+        let (sent,focused,registered)=draw(None,true);
+        assert!(sent.is_none() && registered && focused==Some(id));
+        assert!(!old.active());
+        let (sent,focused,registered)=draw(Some(q),true);
+        assert!(sent.is_none() && registered && focused==Some(id)); // old confirm is not a new visit
+        assert!(draw(Some(q),false).0.is_none());
+        let new=draw(Some(q),true).0.expect("new explicit mute gesture and readback");
+        assert_eq!(new.authorize(q),Some(("42",TrackChange::Mute{was:true,set:false})));
+        assert!(draw(None,false).0.is_none());assert!(!new.active());
+        let (sent,focused,registered)=draw(Some(r),true);
+        assert!(sent.is_none() && !registered && focused!=Some(id));
+    }
+
+    #[test]
+    fn w52_hotplug_missing_focus_scope_expiry_and_explicit_move_fail_closed(){
+        let streams=hotplug_tracks(&w37_secure_game_track(41,74,19,38));
+        let p=w37_live_game(&streams);
+        let b=select_stream(None,p,&streams[0]).unwrap();
+        let now=Instant::now();
+        let mut hold=TrackFocusHold::default();let id=b.row_id();
+        hold.remember(&b,Some(id),now);
+        assert_eq!(hold.valid_missing(Some(id),None,now+Duration::from_secs(4)),Some(id));
+        assert!(hold.valid_missing(Some(id),None,now+MISSING_TRACK_FOCUS_MAX).is_none());
+        hold.remember(&b,Some(id),now);
+        assert!(hold.valid_missing(Some(Id::new("other-row")),None,now).is_none());
+        hold.remember(&b,Some(id),now);
+        assert!(hold.valid_missing(Some(id),Some(Publication{owner:Some(AudioScope{account:999,..w15_owner()}),..p}),now).is_none());
+        let mute_id=qa_id(&format!("{}:mute",b.row_key()));
+        hold.remember(&b,Some(mute_id),now);
+        let mut gate=Gate::default();
+        gate.displayed=Some(b);
+        gate.gain_rect=Some(egui::Rect::from_min_size(Pos2::ZERO,vec2(20.,20.)));
+        hold.remember_gate(&gate,Some(mute_id),now+Duration::from_secs(7));
+        assert!(hold.valid_missing(Some(mute_id),None,now+MISSING_TRACK_FOCUS_MAX).is_none(),
+            "the sibling gain must not extend missing mute focus");
+    }
 
     #[test]
     fn w52_hotswap_sink_claims_survive_torn_and_duplicate_rows() {
