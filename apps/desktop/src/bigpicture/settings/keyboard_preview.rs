@@ -50,6 +50,7 @@ struct Visit {
     painted: Option<u64>,
     back: bool,
     touch: Option<Touch>,
+    geometry: SettingsPickerGeometry,
 }
 impl Visit {
     fn fresh(&self, frame: u64) -> bool {
@@ -72,7 +73,7 @@ impl Visit {
 pub(super) struct Preview {
     visit: Option<Visit>,
     closed: Option<(egui::ViewportId, u64)>,
-    opener: Option<(Scope, Rect, Rect, u64)>,
+    opener: Option<(Scope, Rect, Rect, u64, u32)>,
 }
 impl Preview {
     pub(super) fn is_open(&self) -> bool { self.visit.is_some() }
@@ -88,9 +89,10 @@ impl Preview {
         let frame = ctx.cumulative_frame_nr();
         let next = owner.filter(|_| rect.is_positive() && clip.contains_rect(rect));
         let previous = self.opener.take();
-        self.opener = next.map(|s| (s, rect, clip, frame));
-        next.is_some_and(|s| previous.is_some_and(|(old,r,c,seen)|
-            old==s && r==rect && c==clip && seen.checked_add(1)==Some(frame)))
+        let dpr = ctx.pixels_per_point().to_bits();
+        self.opener = next.map(|s| (s, rect, clip, frame, dpr));
+        next.is_some_and(|s| previous.is_some_and(|(old,r,c,seen,old_dpr)|
+            old==s && r==rect && c==clip && dpr==old_dpr && seen.checked_add(1)==Some(frame)))
     }
 
     fn close(&mut self, ctx: &egui::Context) {
@@ -151,7 +153,7 @@ pub(super) fn open(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> bool 
     let scroll = bp.scroller("rows");
     let scroll = (scroll.pos, scroll.target);
     bp.settings.keyboard_preview.visit = Some(Visit { scope, prefs: bp.settings.osk_prefs.clone(),
-        scroll, opened: ctx.cumulative_frame_nr(), painted: None, back: false, touch: None });
+        scroll, opened: ctx.cumulative_frame_nr(), painted: None, back: false, touch: None, geometry: Default::default() });
     restore_listed_choice(bp, KEYBOARD, osk_position_dropdown::theme_preview_focus_id());
     ctx.request_repaint();
     true
@@ -208,8 +210,17 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let frame = ctx.cumulative_frame_nr();
     let fresh = visit.fresh(frame) && !ctx.will_discard() && ctx.current_pass_index() == 0;
     let back = std::mem::take(&mut visit.back);
-    if fresh && back { finish(bp,&ctx,visit,true); return; }
     let s = primitives::sanitize_scale(f.s);
+    let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect());
+    let contact = picker_pointer_active(ui);
+    let (reflow, retired) = visit.geometry.observe_surface(&ctx, screen, s, None, contact);
+    let stable = fresh && !reflow && !retired;
+    if stable && !contact && back { finish(bp,&ctx,visit,true); return; }
+    if !screen.is_finite() || !screen.is_positive() {
+        visit.touch = None; visit.painted = None;
+        bp.settings.keyboard_preview.visit = Some(visit);
+        return;
+    }
     let pad = (18.0*s).min(screen.width()*0.06);
     let card = Rect::from_center_size(screen.center(), vec2(screen.width()*0.94, screen.height()*0.88));
     let _shell = primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
@@ -237,7 +248,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
         i.pointer.primary_down(),i.pointer.primary_released()));
     let hit = close.is_positive() && card.contains_rect(close) && ui.clip_rect().contains_rect(close);
-    let close_now = visit.touch_close(frame,close,pos,pressed,down,released,fresh && hit);
+    let close_now = visit.touch_close(frame,close,pos,pressed,down,released,stable && hit);
     if close_now { finish(bp,&ctx,visit,true); return; }
     if painted || hit { visit.painted=Some(frame); }
     bp.settings.keyboard_preview.visit=Some(visit);
@@ -251,7 +262,7 @@ mod tests {
     fn w52_theme_preview_touch_requires_fresh_exact_button_and_never_replays_open_edge() {
         let mut v=Visit { scope:Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(
             &BigPicture::default(),&egui::Context::default()),owner:42,epoch:1,wake:0 },
-            prefs:OskPreferences::default(),scroll:(17.,23.),opened:1,painted:Some(1),back:false,touch:None };
+            prefs:OskPreferences::default(),scroll:(17.,23.),opened:1,painted:Some(1),back:false,touch:None,geometry:Default::default() };
         let r=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
         let p=Some(r.center());
         assert!(!v.fresh(1));
@@ -300,7 +311,7 @@ mod tests {
         let make=|bp:&BigPicture|Visit {scope:Scope {
             visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(bp,&ctx),
             owner:42,epoch:1,wake:0},prefs:OskPreferences::default(),scroll:(37.,51.),
-            opened:0,painted:Some(1),back:true,touch:None};
+            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default()};
         let first=make(&bp);
         finish(&mut bp,&ctx,first,true);
         assert_eq!(bp.settings.last_focus,Some(osk_position_dropdown::theme_preview_focus_id()));
@@ -332,6 +343,58 @@ mod tests {
             });
             output.textures_delta.clear();
             assert_eq!(ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(before.clone()));
+        }
+    }
+
+    #[test]
+    fn w52_keyboard_preview_dpr_matches_native_scale_and_keeps_short_grid_without_input() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(12., 19.), vec2(1352., 760.));
+        for dpr in [1.0, 1.42, 1.5] {
+            for pct in [75, 100, 125] {
+                let prefs = OskPreferences { scale_pct:pct, ..OskPreferences::default() };
+                notifications::publish_osk_prefs(&ctx, &prefs);
+                let mut native = osk::OskState::default();
+                native.apply_preferences(prefs.clone());
+                let mut raw = egui::RawInput { screen_rect:Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpr);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let full = Rect::from_min_size(screen.min+vec2(22.,22.),vec2(1250.,650.));
+                    let native_h = osk::overlay_height_for_ctx(ui.ctx(),ui.ctx().content_rect(),1.5,&native);
+                    let shown = osk::paint_theme_preview(ui,&ui::Theme::default(),full,1.5,&prefs)
+                        .expect("complete actual keyboard");
+                    assert!((shown.height()-native_h).abs()<0.1, "DPR {dpr}, keyboard {pct}%");
+                    for h in [100., 145., 215.] {
+                        let area = Rect::from_min_size(screen.min+vec2(33.,48.),vec2(520.,h));
+                        let shown = osk::paint_theme_preview(ui,&ui::Theme::default(),area,1.5,&prefs)
+                            .expect("preview survives a board shorter than five live hit rows");
+                        assert!(area.contains_rect(shown) && (shown.height()-h).abs()<0.1);
+                        assert!(shown.width()>120.);
+                    }
+                    assert!(osk::painted_keyboard_rect(ui.ctx()).is_none());
+                });
+                out.textures_delta.clear();
+                assert_eq!(ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(prefs));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_keyboard_preview_dpr_opener_repaints_same_logical_rect_after_density_change() {
+        let ctx = egui::Context::default();
+        let bp = BigPicture::default();
+        let original = Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
+            owner:42,epoch:1,wake:0 };
+        let r=Rect::from_min_size(pos2(20.,20.),vec2(44.,44.));
+        let mut preview=Preview::default();
+        for (dpr,expected) in [(1.,false),(1.,true),(1.5,false),(1.5,true)] {
+            let mut raw=egui::RawInput::default();
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpr);
+            let mut out=ctx.run_ui(raw, |ui|{
+                assert_eq!(preview.observe_button(ui.ctx(),Some(original),r,r.expand(1.)),expected);
+            });
+            out.textures_delta.clear();
         }
     }
 
