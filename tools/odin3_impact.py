@@ -53,6 +53,18 @@ HEADLESS = ("tools/steam-ui-headless/", "apps/desktop/src/bigpicture", "apps/des
             "apps/desktop/src/shell.rs", "apps/desktop/src/builtin/", "apps/desktop/src/overlay",
             "apps/desktop/Cargo.toml", "crates/client/", "crates/model/", "crates/i18n/",
             "crates/store/", "crates/ui/", "vendor/egui", "vendor/epaint")
+# The official app_strings() scan in f7fc0525e:crates/i18n/src/lib.rs
+# reads every .rs file under these roots. Conservatively follow the same
+# paths rather than trying to parse Rust macro literals in Git hunks.
+CATALOG_ROOTS = ("apps/desktop/src/", "apps/installer/src/", "crates/ui/src/", "crates/video/src/")
+CATALOG_TESTS = (
+    "tests::every_language_covers_all_strings",
+    "tests::w91_every_catalog_entry_is_non_empty_and_balanced",
+)
+# crates/ui/src/lib.rs compiles the desktop helper with #[path] for tests.
+# The four other modules use its shared texture owner in their real tests.
+UI_TEXTURE_CONSUMERS = ("test_textures", "native_style", "steam_text", "theme", "widgets")
+
 # Cross-boundary routes are triggered by source path, but each emitted case
 # must match a real module scope (or exact changed function leaf) in --list.
 RISK = (
@@ -407,13 +419,27 @@ def select(root: pathlib.Path, base: str, head: str, available: dict[str, list[s
     if missing:
         _note("historical desktop cases unavailable (not run): " + ", ".join(missing))
 
+    catalog_paths = {path for path in paths if path.endswith(".rs") and path.startswith(CATALOG_ROOTS)}
+    catalog_missing = []
+    catalog_matched = False
+    if catalog_paths:
+        for name in CATALOG_TESTS:
+            if name in exact.get("i18n", ()):
+                add("i18n", name)
+                catalog_matched = True
+            else:
+                catalog_missing.append(name)
+        if catalog_missing:
+            _note("catalog guards unavailable (not run): " + ", ".join(catalog_missing))
+
     for path in paths:
         if _any(path, ("apps/desktop/src/odin_resume", "tools/test_odin3_resume.py",
                        "tools/odin3-resume", "tools/odin3-decky-host-check/", "tools/steam-ui-headless/")):
             continue
         scope = _module(path, available)
         global_change = _any(path, GLOBAL)
-        if not global_change and (scope is None or pathlib.PurePosixPath(path).suffix not in CODE):
+        catalog = path in catalog_paths
+        if not global_change and not catalog and (scope is None or pathlib.PurePosixPath(path).suffix not in CODE):
             if pathlib.PurePosixPath(path).suffix in CODE and not _independent([path]):
                 uncertain.append(path)
             continue
@@ -443,7 +469,12 @@ def select(root: pathlib.Path, base: str, head: str, available: dict[str, list[s
                     if suite == "vk_overlay" and suite not in available and "VkLayer_aurora_overlay" in available:
                         suite = "VkLayer_aurora_overlay"
                     candidates[suite].update(prefixes)
-        hit = False
+        if path == "crates/ui/src/widgets.rs":
+            # Inline stickers exercise the shared widget animation clock.
+            candidates["ui"].add("steam_text")
+        elif path == "apps/desktop/src/test_textures.rs":
+            candidates["ui"].update(UI_TEXTURE_CONSUMERS)
+        hit = catalog and catalog_matched
         for suite, prefixes in candidates.items():
             if suite in independent_suites:
                 continue
@@ -466,6 +497,11 @@ def select(root: pathlib.Path, base: str, head: str, available: dict[str, list[s
     result = {suite: list(names) for suite, names in selected.items() if names}
     if uncertain:
         _note("no matching primary test for changed paths (unverified): " + ", ".join(sorted(set(uncertain))))
+    # Legacy desktop-only inventories can still replay their actual cases.
+    # If the caller supplied the i18n suite, partial names must not hide a
+    # missing guard; preserve every verified selection for the replay.
+    if catalog_missing and "i18n" in available:
+        raise ImpactError("missing exact i18n catalog guards: " + ", ".join(catalog_missing), result)
     if production and not matched:
         raise ImpactError("changed source has no primary test match in exact inventory", result)
     if not result:

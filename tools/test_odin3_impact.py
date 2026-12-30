@@ -86,6 +86,87 @@ class ImpactTests(unittest.TestCase):
         got, _ = self.select(head, {"aurora": [other, name]})
         self.assertEqual(got, {"aurora": [name]})
 
+    def test_catalog_guards_cover_each_official_rust_scan_root(self):
+        guards = [
+            "tests::every_language_covers_all_strings",
+            "tests::w91_every_catalog_entry_is_non_empty_and_balanced",
+        ]
+        # These are the official recursive scan roots, including installer
+        # (which has no existing primary suite in this selector).
+        for root in ("apps/desktop/src", "apps/installer/src", "crates/ui/src", "crates/video/src"):
+            with self.subTest(root=root):
+                self.put(root + "/nested/new_label.rs", 'fn label() { let _ = i18n::t!("New label"); }\n')
+                head = self.commit()
+                got, _ = self.select(head, {"i18n": [guards[0] + "_more", "other::" + guards[0],
+                                                     "tests::translations_keep_placeholders", *guards, guards[0]]})
+                self.assertEqual(got, {"i18n": guards})
+                self.base = head  # Put only this root in the next diff.
+
+    def test_catalog_guards_cover_independent_rust_path_without_replaying_resume(self):
+        self.put("apps/desktop/src/odin_resume/input.rs", 'fn label() { let _ = t!("Wake label"); }\n')
+        head = self.commit()
+        guards = ["tests::every_language_covers_all_strings",
+                  "tests::w91_every_catalog_entry_is_non_empty_and_balanced"]
+        got, _ = self.select(head, {"i18n": guards, "aurora": [impact.RESUME_HISTORY[0]],
+                                    "resume": ["input::tests::wake"]})
+        self.assertEqual(got, {"i18n": guards})
+
+    def test_catalog_guards_do_not_match_non_scan_paths_or_extensions(self):
+        for path in ("crates/client/src/news.rs", "crates/ui/examples/icon_png.rs",
+                     "apps/desktop/src_extra/page.rs", "apps/installer/build.rs",
+                     "crates/video/src/fixture.txt"):
+            self.put(path, 'const LABEL: &str = r#"t!("Not scanned")"#;\n')
+        head = self.commit()
+        primary = "news::tests::real"
+        got, _ = self.select(head, {"client": [primary], "i18n": [
+            "tests::every_language_covers_all_strings",
+            "tests::w91_every_catalog_entry_is_non_empty_and_balanced",
+        ]})
+        self.assertEqual(got, {"client": [primary]})
+
+    def test_catalog_guards_missing_from_list_are_not_substituted(self):
+        self.put("apps/desktop/src/bigpicture/menu.rs", 'fn label() { let _ = t!("New label"); }\n')
+        head = self.commit()
+        primary = "bigpicture::menu::tests::current"
+        coverage = "tests::every_language_covers_all_strings"
+        balance = "tests::w91_every_catalog_entry_is_non_empty_and_balanced"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(impact.ImpactError) as ctx:
+            impact.select(self.root, self.base, head, {"aurora": [primary], "i18n": [coverage, balance + "_fake"]})
+        self.assertEqual(ctx.exception.selected, {"aurora": [primary], "i18n": [coverage]})
+        self.assertIn(balance, str(ctx.exception))
+        got, notes = self.select(head, {"aurora": [primary]})
+        self.assertEqual(got, {"aurora": [primary]})
+        self.assertIn("catalog guards unavailable (not run)", notes)
+
+    def test_widget_change_selects_ui_widgets_and_verified_steam_text_consumer(self):
+        self.put("crates/ui/src/widgets.rs", "fn updated() {}\n")
+        head = self.commit()
+        widgets = "widgets::markup_tests::animation_state_repaints_and_loops_after_completion"
+        steam_text = "steam_text::tests::received_sticker_synthetic_two_frame_gif_uses_the_widgets_animation_clock"
+        unrelated = "calendar_tests::m29l_locale_clock_and_decimal_units_cover_all_supported_languages"
+        got, _ = self.select(head, {"ui": [widgets, steam_text, unrelated, "widgets_extra::tests::lookalike"],
+                                    "aurora": [widgets, steam_text]})
+        self.assertEqual(got, {"ui": [widgets, steam_text]})
+
+    def test_shared_texture_harness_selects_real_ui_regressions_not_all_ui(self):
+        self.put("apps/desktop/src/test_textures.rs", "fn revised() {}\n")
+        head = self.commit()
+        ui_cases = [
+            "test_textures::tests::m28lm_real_run_ui_atlas_generated_image_and_free",
+            "widgets::markup_tests::animation_state_repaints_and_loops_after_completion",
+            "steam_text::tests::w52_emoticon_slot_geometry_does_not_change_when_pixels_disappear",
+        ]
+        got, _ = self.select(head, {"ui": [*ui_cases, "calendar_tests::unrelated", "test_textures_shadow::test"]})
+        self.assertEqual(got, {"ui": ui_cases})
+
+    def test_catalog_file_preserves_existing_i18n_module_selection(self):
+        self.put("crates/i18n/locales/zh-CN.toml", 'Hello = "Hello"\n')
+        head = self.commit()
+        old_case = "tests::translations_keep_placeholders"
+        balance = "tests::w91_every_catalog_entry_is_non_empty_and_balanced"
+        got, _ = self.select(head, {"i18n": [old_case, balance]})
+        self.assertEqual(got, {"i18n": [old_case, balance]})
+
     def test_rename_matches_old_and_new_names(self):
         self.put("crates/client/src/from.rs", "fn x() {}\n")
         first = self.commit()
