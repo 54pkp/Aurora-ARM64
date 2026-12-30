@@ -1079,6 +1079,15 @@ fn scoped_popup_failure_copy(
     scope: &client::LaunchScope, outcome: &client::LaunchOutcome, native: bool, zh_cn: bool,
 ) -> Option<String> {
     use client::NativeLauncherReason::{Code, Signal};
+    // Fixed display copy for the current, already applied Steam preflight.
+    // It does not enter the Offline Retry/Cloud review paths.
+    if let client::LaunchOutcome::Failed(reason) = outcome
+        && let Some(kind @ crate::offline_ui::OfflinePlayRecovery::RememberedSteamSignInRequired) =
+            crate::offline_ui::OfflinePlayRecovery::from_reason(reason)
+        && kind.matches_phase(scope.phase)
+    {
+        return Some(kind.advice().to_owned());
+    }
     // Exact current terminal only. A tool key can be sensitive even when
     // syntactically valid; offer the nameless recovery, never echo that key.
     if native && let client::LaunchOutcome::Failed(reason) = outcome {
@@ -5209,6 +5218,27 @@ mod tests {
             state.playing_revision = 1;
             state.launch_epoch = 2;
         }
+    }
+
+    #[test]
+    fn scoped_steam_remembered_sign_in_feedback_does_not_create_a_recovery_action() {
+        use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+        use crate::offline_ui::OfflinePlayRecovery;
+        const REASON: &str = "This game runs through the official Steam client. Steam can only start offline for an account it remembers: sign in to Steam once with \"Remember me\" while online.";
+        let expected = OfflinePlayRecovery::RememberedSteamSignInRequired.advice();
+        let spawn = LaunchScope { owner: 1, login_epoch: 2, app_id: 42, turn: 3, phase: LaunchPhase::Spawn };
+        let prepare = LaunchScope { phase: LaunchPhase::Prepare, ..spawn };
+        let exact = LaunchOutcome::Failed(REASON.into());
+        let extra = LaunchOutcome::Failed(format!("{REASON}\nprivate_fixture"));
+        for native in [false, true] {
+            assert_eq!(scoped_popup_failure_copy(&spawn, &exact, native, false).as_deref(), Some(expected));
+            assert_ne!(scoped_popup_failure_copy(&prepare, &exact, native, false).as_deref(), Some(expected));
+            let generic = scoped_popup_failure_copy(&spawn, &extra, native, false).unwrap();
+            assert_ne!(generic, expected);
+            assert!(!generic.contains("private_fixture"));
+        }
+        assert!(ReviewFailureKind::from_outcome(&exact).is_none());
+        assert!(ordinary_failure_destination(Some(&exact)).is_none());
     }
 
     #[test]
