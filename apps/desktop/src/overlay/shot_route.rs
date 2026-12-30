@@ -229,14 +229,15 @@ impl Route {
 // revocations remain visible to the worker even while its Route is sealed.
 #[derive(Clone)]
 struct PublicationWitness {
-    ticket:Ticket,scope:RecordingScope,proof:PublicProof,expires:Instant,synced_at:Instant,
+    ticket:Ticket,scope:RecordingScope,path:ActivePath,expires:Instant,synced_at:Instant,
 }
 impl PublicationWitness {
     fn recent(&self,now:Instant)->bool{
         now<self.expires&&now.checked_duration_since(self.synced_at).is_some_and(|age|age<ROOT_TTL)
     }
     fn matches(&self,ticket:Ticket,proof:PublicProof,now:Instant)->bool{
-        self.ticket==ticket&&self.proof==proof&&self.recent(now)
+        self.ticket==ticket&&self.recent(now)
+            && matches!(self.path,ActivePath::Public{proof:p,saving:true,..} if p==proof)
     }
 }
 static DEFERRED_REVOKE:AtomicBool=AtomicBool::new(false);
@@ -310,7 +311,7 @@ pub(super) fn active() -> Option<(Ticket, RecordingScope, ActivePath)> {
     }
     // For ROOT's saving branch only: this never admits a frame or receipt.
     let p=publication_snapshot(Instant::now())?;
-    Some((p.ticket,p.scope,ActivePath::Public{proof:p.proof,saving:true,synced_at:p.synced_at}))
+    Some((p.ticket,p.scope,p.path))
 }
 pub(super) fn begin(ticket: Ticket, scope: RecordingScope, now: Instant) -> bool {
     try_route().is_some_and(|mut r|r.begin(ticket,scope,now))
@@ -373,12 +374,45 @@ pub(super) fn commit_public_save<T>(ticket:Ticket,proof:PublicProof,
     {
         let mut marker=publication().try_lock().map_err(|_|"public screenshot publication busy")?;
         if marker.is_some(){return Err("public screenshot publication busy".into());}
-        *marker=Some(PublicationWitness{ticket,scope:scope.clone(),proof,expires:*expires,synced_at:*synced_at});
+        *marker=Some(PublicationWitness{ticket,scope:scope.clone(),
+            path:ActivePath::Public{proof,saving:true,synced_at:*synced_at},expires:*expires,synced_at:*synced_at});
     }
     let _marker=PublicationMarker;
     let allowed=||public_commit_proven(&r,ticket,proof,Instant::now(),
         client::ingame::parent_screenshot_allowed(),deferred_denies(ticket));
     if !allowed(){return Err("public screenshot ticket revoked".into());}
+    commit(&allowed)
+}
+
+fn native_commit_proven(r:&Route,ticket:Ticket,scope:&RecordingScope,
+    now:Instant,parent:bool,deferred:bool)->bool{
+    parent&&!deferred&&r.allowed(ticket,scope,now)
+}
+
+/// Bounded, already prepared lossless game frame publication. ROOT never
+/// blocks on this lock; changed identity/scope or a cover can set deferred
+/// revoke/finish while the writer is active. The actual same-surface
+/// snapshot and receiver deadline are additionally checked by its caller.
+pub(super) fn commit_native_save<T>(ticket:Ticket,scope:&RecordingScope,
+    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,String>)->Result<T,String>{
+    let r=try_route().ok_or("game screenshot route busy")?;
+    let now=Instant::now();
+    if !native_commit_proven(&r,ticket,scope,now,client::ingame::parent_screenshot_allowed(),deferred_denies(ticket)){
+        return Err("game screenshot ticket revoked".into());
+    }
+    let Some((_,live,expires,ActivePath::Native))=r.active.as_ref()else{
+        return Err("game screenshot ticket unavailable".into());
+    };
+    let Some((_,synced_at))=r.current else{return Err("game screenshot route unavailable".into());};
+    {
+        let mut marker=publication().try_lock().map_err(|_|"game screenshot publication busy")?;
+        if marker.is_some(){return Err("game screenshot publication busy".into());}
+        *marker=Some(PublicationWitness{ticket,scope:live.clone(),path:ActivePath::Native,expires:*expires,synced_at});
+    }
+    let _marker=PublicationMarker;
+    let allowed=||native_commit_proven(&r,ticket,scope,Instant::now(),
+        client::ingame::parent_screenshot_allowed(),deferred_denies(ticket));
+    if !allowed(){return Err("game screenshot ticket revoked".into());}
     commit(&allowed)
 }
 
@@ -533,6 +567,37 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_publication_requires_exact_live_scope_and_no_deferred_revoke(){
+        let t=Instant::now();
+        let mut r=Route::default();
+        r.publish(Some(identity()),t);
+        assert!(r.request(t));
+        let ticket=r.pending(t).unwrap();
+        assert!(r.begin(ticket,scope(),t));
+        let marker=PublicationWitness{ticket,scope:scope(),path:ActivePath::Native,
+            expires:t+CAPTURE_TTL,synced_at:t};
+        assert!(marker.recent(t));
+        assert!(!marker.matches(ticket,proof(),t)); // native cannot prove public
+        assert!(native_commit_proven(&r,ticket,&scope(),t,true,false));
+        assert!(!native_commit_proven(&r,ticket,&scope(),t,false,false));
+        assert!(!native_commit_proven(&r,ticket,&scope(),t,true,true));
+        let mut other=scope();other.output="other".into();
+        assert!(!native_commit_proven(&r,ticket,&other,t,true,false));
+        assert!(!native_commit_proven(&r,ticket,&scope(),t+ROOT_TTL,true,false));
+        // Guide/QAM or lost foreground retires the original request; returning
+        // to the same app/viewport cannot re-authorize the held frame.
+        r.publish(None,t+Duration::from_millis(1));
+        r.publish(Some(identity()),t+Duration::from_millis(2));
+        assert!(!native_commit_proven(&r,ticket,&scope(),t+Duration::from_millis(2),true,false));
+        assert!(r.request(t+Duration::from_millis(2)));
+        let fresh=r.pending(t+Duration::from_millis(2)).unwrap();
+        assert_ne!(fresh,ticket);
+        assert!(r.begin(fresh,scope(),t+Duration::from_millis(2)));
+        assert!(native_commit_proven(&r,fresh,&scope(),t+Duration::from_millis(2),true,false));
+        assert!(!native_commit_proven(&r,ticket,&scope(),t+Duration::from_millis(2),true,false));
+    }
+
+    #[test]
     fn final_public_saving_marker_is_non_authorizing_and_exact(){
         let t=Instant::now();
         let mut r=Route::default();
@@ -541,7 +606,7 @@ mod tests {
         let ticket=r.pending(t).unwrap();
         assert!(r.begin_public(ticket,scope(),proof(),t));
         assert!(r.accept_public(ticket,&scope(),proof(),t));
-        let marker=PublicationWitness{ticket,scope:scope(),proof:proof(),expires:t+CAPTURE_TTL,synced_at:t};
+        let marker=PublicationWitness{ticket,scope:scope(),path:ActivePath::Public{proof:proof(),saving:true,synced_at:t},expires:t+CAPTURE_TTL,synced_at:t};
         assert!(marker.matches(ticket,proof(),t));
         assert!(public_commit_proven(&r,ticket,proof(),t,true,false));
         assert!(!public_commit_proven(&r,ticket,proof(),t,false,false));

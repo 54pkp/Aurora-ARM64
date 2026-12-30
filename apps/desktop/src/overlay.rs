@@ -2632,7 +2632,7 @@ impl Overlay {
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
         self.achievement_cues = AchievementCueGate { since: unix_now_secs(), ..Default::default() };
         self.screenshot_saves.clear();
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.asked = false;
         self.enabled = app_id != 0 && enabled;
         self.checked = None;
@@ -2753,7 +2753,7 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         self.flush_notes();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.achievement_window_visible = false;
         self.achievements = Default::default();
         self.game = None;
@@ -3153,12 +3153,12 @@ impl Overlay {
         self.panels.active_pin_opacity(self.enabled)
     }
 
-    fn retire_presentation(&mut self, app_id: AppId) {
+    fn retire_presentation(&mut self, app_id: AppId, boundary: session_isolation::PresentationBoundary) {
         if let Some(s) = &self.ingame {
             release_overlay_focus(&s.ctx, true);
         }
         session_isolation::retire_presentation(
-            app_id, &mut self.achievement_notifications, &mut self.screenshot_receipts,
+            app_id, boundary, &mut self.achievement_notifications, &mut self.screenshot_receipts,
             (&mut self.focused, &mut self.had_focus, &mut self.game_window),
         );
         self.capture_gate = Default::default();
@@ -3333,7 +3333,7 @@ impl Overlay {
         self.fps = None;
         self.present_history.clear();
         let app_id = self.game.map_or(0, |(id, _)| id);
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::Renderer);
         self.screenshot_saves.clear();
         self.post_game_shots = Default::default();
         self.panels.clear_for_account();
@@ -3407,7 +3407,7 @@ impl Overlay {
         self.raise_pages = false;
         self.community = Default::default();
         self.achievements = Default::default();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.timer = OverlayTimerState::new();
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
@@ -3826,6 +3826,17 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
             && app.state.launching.is_none()
             && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
+        if let ShotOrigin::NativeGameFrame { ticket } = source {
+            // A successful result from the sealed native publisher is bound
+            // to the original full owner, login and game ticket. Do this
+            // BEFORE receipt log/debounce/gallery/toast, not just at paint.
+            let (login_generation,game_instance)=app.qam_identity_epochs();
+            if app.demo || app.state.phase!=client::state::Phase::LoggedIn
+                || !key.native_receipt_context(ticket.identity,app.state.steam_id,
+                    app.state.launch_epoch,login_generation,current,idle,
+                    app.state.playing,app.state.playing_revision,game_instance)
+            {continue;}
+        }
         let receipt_now = Instant::now();
         let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
             current_account, idle, receipt_now);
@@ -4831,14 +4842,27 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
             && shot_route::allowed(ticket, &scope, Instant::now());
         let res = (|| {
             if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
+            let expected=screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
                 .map_err(|e| e.detail())?;
-            let png = screenshot_receipts::capture_game_only_png(&scope, &allowed)?;
-            // The native function revalidates its own scene around every frame
-            // and encode. Revalidate ROOT/parent/request again before any save.
-            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::save_local_screenshot_png(&steam_root, account_id, app_id, true, false, &png)
-                .map_err(|e| e.detail())
+            let mut captured=screenshot_receipts::capture_game_only_png(&scope,&allowed)?;
+            let png=captured.take_png().ok_or_else(||t!("Screenshot save worker stopped.").to_owned())?;
+            // Preserve the same lossless game PNG. The original live
+            // compositor snapshot owns the frame through preparation and
+            // final publication; never re-acquire from a newer window.
+            let prepared=client::ingame::prepare_native_shot_png(png)
+                .map_err(|_|t!("Screenshot save worker stopped.").to_owned())?;
+            if !allowed()||!captured.is_live(){return Err(t!("Screenshot save worker stopped.").into());}
+            shot_route::commit_native_save(ticket,&scope,|scope_allowed|{
+                let final_allowed=||!tx.is_closed()&&Instant::now()<deadline
+                    && client::ingame::parent_screenshot_allowed()
+                    && captured.is_live()&&scope_allowed();
+                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                    .map_err(|e|e.detail())?;
+                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                client::ingame::publish_prepared_native_shot_png(&target,prepared,&final_allowed)
+                    .map_err(|_|t!("Screenshot save worker stopped.").to_owned())
+            })
         })();
         shot_route::finish(ticket);
         let _ = tx.send(res);
@@ -9611,7 +9635,7 @@ mod overlay_page_tests {
         let ctx = egui::Context::default();
         let mut ach = achievement_notifications::Notifications::default();
         ach.start(7);
-        ach.enqueue_stored(7, &[model::Achievement::default()]);
+        ach.enqueue_stored(7, &[model::Achievement { unlocked: true, ..Default::default() }]);
         ach.update(true, &ctx);
         assert!(ach.visible());
         let mut hud = HudQuiet::default();
@@ -9663,7 +9687,7 @@ mod overlay_page_tests {
             sync_overlay_active_skin_ctx(&ctx, steam_skin);
             let mut achievements = achievement_notifications::Notifications::default();
             achievements.start(7);
-            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), ..Default::default() }]);
+            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), unlocked: true, ..Default::default() }]);
             achievements.update(true, &ctx);
             let render = || {
                 let mut occupied = None;

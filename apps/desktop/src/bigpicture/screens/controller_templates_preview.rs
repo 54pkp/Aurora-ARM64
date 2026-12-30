@@ -83,6 +83,7 @@ struct Active {
     context: Context,
     old_scroll: (f32, f32),
     list_scroll: (f32, f32),
+    list_return_pending: bool,
     preferred: Id,
 }
 
@@ -91,7 +92,7 @@ pub(in crate::bigpicture) struct State {
     active: Option<Active>,
     closed_frame: Option<u64>,
     closed_context: Option<Context>,
-    return_to: Option<Origin>,
+    return_to: Option<(Origin, (f32, f32))>,
 }
 
 fn opener_id(game: AppId) -> Id {
@@ -164,7 +165,7 @@ fn open_from_hit(bp: &mut BigPicture, ui: &Ui, origin: Origin, rect: Rect, activ
     bp.settings.controller_templates = State {
         active: Some(Active {
             origin, screen: Screen::List, phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(),
-            old_scroll, list_scroll: (0.0, 0.0), preferred: back,
+            old_scroll, list_scroll: (0.0, 0.0), list_return_pending: false, preferred: back,
         }),
         ..State::default()
     };
@@ -194,12 +195,13 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
             state.screen = Screen::List;
             state.phase_frame = now;
             state.preferred = template_id(game, template);
-            set_scroll(bp, state.list_scroll);
-            focus_row(bp, state.preferred);
+            // Input capture precedes identity checks in draw. Preserve the card
+            // and position, but do not write them into an unverified visit.
+            state.list_return_pending = true;
         }
         (Screen::List, Intent::Back) => {
             bp.settings.controller_templates.active = Some(state);
-            return invalidate(bp);
+            return close(bp, true);
         }
         _ => {
             bp.settings.controller_templates.active = Some(state);
@@ -212,15 +214,19 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
 }
 
 pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) -> bool {
+    bp.settings.controller_templates.return_to = None;
+    close(bp, false)
+}
+
+fn close(bp: &mut BigPicture, requested_back: bool) -> bool {
     let Some(state) = bp.settings.controller_templates.active.take() else { return false };
     bp.settings.controller_templates.closed_frame = Some(state.context.cumulative_frame_nr());
     bp.settings.controller_templates.closed_context = Some(state.context.clone());
-    let game = state.origin.game;
-    if bp.page() == Page::Controller(game) {
-        set_scroll(bp, state.old_scroll);
-        bp.settings.controller_templates.return_to = Some(state.origin.clone());
-        focus_row(bp, opener_id(game));
-    }
+    // Direct Back can arrive before this frame has sampled the login/visit.
+    // Do not write the old page's focus or scroller until its own entry draws.
+    bp.settings.controller_templates.return_to =
+        (requested_back && bp.page() == Page::Controller(state.origin.game))
+            .then_some((state.origin, state.old_scroll));
     state.context.request_repaint();
     true
 }
@@ -283,18 +289,40 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
+fn restore_list(bp: &mut BigPicture, origin: Option<&Origin>) -> bool {
+    let Some(state) = bp.settings.controller_templates.active.as_mut() else { return false; };
+    if !state.list_return_pending || state.screen != Screen::List || origin != Some(&state.origin) {
+        return false;
+    }
+    state.list_return_pending = false;
+    let (scroll, card) = (state.list_scroll, state.preferred);
+    set_scroll(bp, scroll);
+    focus_row(bp, card);
+    true
+}
+
 fn restore_opener(bp: &mut BigPicture, origin: &Origin) {
     // A deferred opener restore belongs to the original visit, not merely
     // another account/session that opens the same AppID before the next draw.
-    if bp.settings.controller_templates.return_to.take().as_ref() == Some(origin) {
+    if let Some((expected, scroll)) = bp.settings.controller_templates.return_to.take()
+        && expected == *origin
+    {
+        set_scroll(bp, scroll);
         focus_row(bp, opener_id(origin.game));
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
-    let Some(origin) = live_origin(bp, ui, f, game) else { return };
-    restore_opener(bp, &origin);
+    let Some(origin) = live_origin(bp, ui, f, game) else {
+        bp.settings.controller_templates.return_to = None;
+        return;
+    };
+    if owner_in_front(bp) && ui.is_enabled() && handoff::focused(ui.ctx()) {
+        restore_opener(bp, &origin);
+    } else {
+        bp.settings.controller_templates.return_to = None;
+    }
     let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER,
         t!("Templates"), t!("Read-only"));
     open_from_hit(bp, ui, origin, rect, hit.activated);
@@ -461,9 +489,12 @@ fn draw(
         invalidate(bp);
         return Some(0.0);
     }
-    let (screen, game) = (active.screen, active.origin.game);
-    bp.preferred = Some(active.preferred);
-    let armed = frame > active.phase_frame && ui.ctx().current_pass_index() == 0
+    let (screen, game, preferred, phase_frame) =
+        (active.screen, active.origin.game, active.preferred, active.phase_frame);
+    let returning = restore_list(bp, origin);
+    if returning { ui.ctx().request_repaint(); }
+    bp.preferred = Some(preferred);
+    let armed = !returning && frame > phase_frame && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -517,7 +548,12 @@ fn draw(
             }
         }
     }
-    if let Some(intent) = picked { update(bp, intent); }
+    if let Some(intent) = picked {
+        update(bp, intent);
+        // A painted click already holds this frame's matching origin. Captured
+        // and direct Back instead settle at the start of a validated list draw.
+        restore_list(bp, origin);
+    }
     let scroll_reserve = if fixed_back { footer_h } else { 0.0 };
     Some((y - top).max(0.0) + 24.0 * s + scroll_reserve)
 }
@@ -757,6 +793,8 @@ mod tests {
             bp.back(1.0);
             assert_eq!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
         });
+        // The overview's first paint proves it is still this exact visit.
+        frame(&ctx, |_| restore_opener(&mut bp, &current));
         assert_eq!(bp.focus.current, Some(opener_id(current.game)));
         assert_eq!(get_scroll(&mut bp), (29., 51.));
         frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
@@ -822,6 +860,8 @@ mod tests {
             assert!(capture(&mut bp, ui.ctx(), &mut input, true));
             assert!(input.is_empty());
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
+                egui::Color32::WHITE).is_some());
         });
         assert_eq!(bp.focus.current, Some(template_id(current.game, template)));
     }
@@ -869,20 +909,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_prepaint_back_cannot_restore_old_template_card_in_another_login() {
+        let ctx = Context::default();
+        let owner = origin(54321);
+        let mut bp = virtual_controller(&ctx, owner.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, owner.clone(), view(), true)));
+        frame(&ctx, |_| {
+            set_scroll(&mut bp, (58., 63.));
+            assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout)));
+        });
+        let newer = Origin { ui_login: owner.ui_login + 1, ..owner.clone() };
+        let new_focus = Id::unique("next-login-card");
+        bp.focus.current = Some(new_focus);
+        set_scroll(&mut bp, (5., 8.));
+        frame(&ctx, |ui| {
+            let mut input = vec![(Press::B, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut input, true) && input.is_empty());
+            assert_eq!(bp.focus.current, Some(new_focus));
+            assert_eq!(get_scroll(&mut bp), (5., 8.));
+            assert_eq!(draw(&mut bp, ui, Some(&newer), view(), 40., 0., 900., 1.,
+                egui::Color32::WHITE), Some(0.0));
+        });
+        assert!(!is_open(&bp) && bp.settings.controller_templates.return_to.is_none());
+        assert_eq!(bp.focus.current, Some(new_focus));
+        assert_eq!(get_scroll(&mut bp), (5., 8.));
+    }
+
+    #[test]
     fn w45_template_return_does_not_replay_into_reconnected_same_app() {
         let ctx = Context::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx, current.game);
         frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, |_| assert!(invalidate(&mut bp)));
+        frame(&ctx, |_| assert!(handle_direct_back(&mut bp)));
+        assert!(bp.settings.controller_templates.return_to.is_some());
         let other = Id::unique("synthetic-other-focus");
         bp.focus.current = Some(other);
+        set_scroll(&mut bp, (7.0, 9.0));
         let newer = Origin { actor_login: current.actor_login + 1, ..current.clone() };
         restore_opener(&mut bp, &newer);
         assert_eq!(bp.focus.current, Some(other));
         assert!(bp.settings.controller_templates.return_to.is_none());
 
-        bp.settings.controller_templates.return_to = Some(current.clone());
+        assert_eq!(get_scroll(&mut bp), (7.0, 9.0));
+        bp.settings.controller_templates.return_to = Some((current.clone(), (29.0, 51.0)));
         restore_opener(&mut bp, &current);
         assert_eq!(bp.focus.current, Some(opener_id(current.game)));
         assert!(bp.settings.controller_templates.return_to.is_none());
@@ -906,13 +976,18 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
                 assert!(open_from_hit(&mut bp, ui, first.clone(), rect, true));
             });
+            let next_focus = Id::unique("replacement-page-focus");
+            bp.focus.current = Some(next_focus);
+            set_scroll(&mut bp, (11.0, 17.0));
             frame(&ctx, |ui| {
                 assert_eq!(draw(&mut bp, ui, Some(&changed), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
                 assert!(transition_frame(&bp, ui.ctx()));
             });
             assert!(!is_open(&bp));
             assert!(!super::super::controller_view::is_open(&bp));
-            assert_eq!(bp.focus.current, Some(opener_id(first.game)));
+            assert_eq!(bp.focus.current, Some(next_focus));
+            assert_eq!(get_scroll(&mut bp), (11.0, 17.0));
+            assert!(bp.settings.controller_templates.return_to.is_none());
         }
         let mut bp = virtual_controller(&ctx, first.game);
         bp.skin.set_skin(ActiveSkin::AuroraDefault);
