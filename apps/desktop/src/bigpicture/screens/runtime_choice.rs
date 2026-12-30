@@ -2531,4 +2531,105 @@ mod tests {
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
     }
+
+    #[test]
+    fn w53_runtime_wine_cellar_missing_added_version_change_and_game_switch_readback() {
+        use client::runtime_config::CompatToolOrigin::{CustomCompatTool, ValveProton};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+
+        let make_tool = |name: &str, display: &str, app_id: Option<AppId>| -> CompatTool {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = root.join(name.trim());
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("proton");
+            std::fs::write(&script, b"fixture").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            CompatTool { app_id, name: name.into(), display: display.into(), dir, runtime_app: None }
+        };
+
+        let wc_arm = make_tool("WineCellar-Proton-11-arm64", "Wine Cellar Proton 11", None);
+        let x86 = make_tool("proton_11", "Proton 11 (ARM64)", Some(4_628_710));
+        let blank = CompatTool {
+            app_id: None,
+            name: "   ".into(),
+            display: "   ".into(),
+            dir: root.join("blank"),
+            runtime_app: None,
+        };
+        let volume: LibraryId = serde_json::from_value(serde_json::json!({
+            "root":"/synthetic-library","canonical":"/synthetic-library","boot":"fixture",
+            "mount":1,"unique_mount":1,"mount_point":"/synthetic-library",
+            "device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+        })).unwrap();
+        let src = Source { volume, native: Some((false, true)) };
+        let registry = [
+            DiscoveredTool {
+                name: wc_arm.name.clone(),
+                display: wc_arm.display.clone(),
+                origin: CustomCompatTool,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: x86.name.clone(),
+                display: x86.display.clone(),
+                origin: ValveProton,
+                arm64: false,
+            },
+        ];
+
+        // Blank item is excluded; ARM64 Wine Cellar tool is usable and sorted first;
+        // x86 Proton is blocked from applying and never carries an ARM64 label.
+        let rows = catalog_rows(root, &src, vec![blank, x86.clone(), wc_arm.clone()], &registry);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].check.choice.as_deref(), Some("WineCellar-Proton-11-arm64"));
+        assert!(rows[0].check.can_apply());
+        assert!(rows[0].label.contains("ARM64"));
+        assert_eq!(rows[1].check.choice.as_deref(), Some("proton_11"));
+        assert_eq!(rows[1].check.issue, Some(Issue::Architecture));
+        assert!(!rows[1].check.can_apply());
+        assert!(rows[1].label.contains("x86-64") && !rows[1].label.contains("ARM64"));
+
+        // Terminal unavailable review for x86 tool never writes on secondary action.
+        assert_eq!(
+            review_secondary(&rows[1].check, &rows[1].check, &None, &None, || {
+                panic!("x86 Proton must never be saved")
+            }),
+            ApplyReview::Rechecked
+        );
+
+        // Installed list version change (new version file) invalidates open review and opener ID.
+        let before = rows[0].check.clone();
+        std::fs::write(wc_arm.dir.join("version"), b"11.0-2").unwrap();
+        let after_rows = catalog_rows(root, &src, vec![wc_arm.clone()], &registry);
+        let after = after_rows[0].check.clone();
+        assert_ne!(before.witness, after.witness);
+        assert_eq!(
+            apply_review(&before, &after, &None, &None, || panic!("changed version must re-review")),
+            ApplyReview::Changed
+        );
+        let visit_a = Id::new(("game", 101_u32, 1_u64));
+        let visit_b = Id::new(("game", 202_u32, 1_u64));
+        let opener = catalog_focus_id(visit_a, before.choice.as_deref(), before.witness.as_ref());
+        let updated = catalog_focus_id(visit_a, after.choice.as_deref(), after.witness.as_ref());
+        let refresh = visit_a.with("refresh");
+        assert_ne!(opener, updated);
+        assert_eq!(review_return_row(opener, refresh, |id| id == updated || id == refresh), Some(refresh));
+
+        // Missing Wine Cellar tool triggers warning and reset; switching games drops old visit.
+        let mut missing = Check {
+            choice: Some("WineCellar-Removed-arm64".into()),
+            tool: None,
+            runtime: None,
+            witness: None,
+            linux: false,
+            issue: Some(Issue::Missing),
+            source: Some(src),
+        };
+        assert!(missing.can_reset_pin());
+        assert!(missing_compat_tool_warning(&missing).is_some_and(|w| w.contains("WineCellar-Removed-arm64")));
+        assert!(reset_to_automatic_with(&mut missing, || true));
+        assert!(missing.choice.is_none());
+        assert!(!picker_continues(visit_a, visit_b, 10, 11));
+    }
 }
