@@ -1083,6 +1083,7 @@ struct DetailPaintStyle {
     high_contrast: bool,
     native_rail: bool,
     native_ambient: bool,
+    action_hit_floor: f32,
 }
 
 impl DetailPaintStyle {
@@ -1092,6 +1093,7 @@ impl DetailPaintStyle {
             high_contrast: interface_high_contrast.unwrap_or_else(|| detail_high_contrast(ui)),
             native_rail: false,
             native_ambient: false,
+            action_hit_floor: paint::MIN_HIT_TARGET_PX,
         }
     }
 
@@ -2408,9 +2410,12 @@ fn community_shot_current(ui: &Ui, id: Id, shot: &StoreShot) -> bool {
     })
 }
 
+fn detail_hit_rect_with_floor(rect: Rect, min: f32) -> Rect {
+    Rect::from_center_size(rect.center(), vec2(rect.width().max(min), rect.height().max(min)))
+}
+
 fn detail_secondary_hit_rect(rect: Rect) -> Rect {
-    Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)))
+    detail_hit_rect_with_floor(rect, paint::MIN_HIT_TARGET_PX)
 }
 
 fn detail_secondary_hit_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
@@ -2423,16 +2428,24 @@ fn detail_secondary_hit_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
 // touch target on an exceptionally small viewport. Do not let the focus
 // system expand those slots into a neighboring action's hit region.
 fn detail_action_slot_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
-    if detail_action_slot_can_host_hit(rect) {
-        detail_secondary_hit_clip(ui, rect, clip)
-    } else {
-        Rect::NOTHING
-    }
+    detail_action_slot_clip_with_floor(ui, rect, clip, paint::MIN_HIT_TARGET_PX)
+}
+
+fn detail_action_slot_clip_with_floor(ui: &Ui, rect: Rect, clip: Rect, min: f32) -> Rect {
+    let hit_rect = detail_hit_rect_with_floor(rect, min);
+    if detail_action_slot_can_host_hit_with_floor(rect, min)
+        && primitives::rect_is_finite(hit_rect) && clip.contains_rect(hit_rect) && ui.clip_rect().contains_rect(hit_rect) {
+        clip
+    } else { Rect::NOTHING }
 }
 
 fn detail_action_slot_can_host_hit(rect: Rect) -> bool {
+    detail_action_slot_can_host_hit_with_floor(rect, paint::MIN_HIT_TARGET_PX)
+}
+
+fn detail_action_slot_can_host_hit_with_floor(rect: Rect, min: f32) -> bool {
     primitives::rect_is_finite(rect) && rect.is_positive()
-        && rect.expand(0.01).contains_rect(detail_secondary_hit_rect(rect))
+        && rect.expand(0.01).contains_rect(detail_hit_rect_with_floor(rect, min))
 }
 
 fn detail_secondary_scope_key(primary: Id, bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
@@ -2473,12 +2486,20 @@ pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app
 fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSecondaryAction,
     rect: Rect, clip: Rect, hit: &super::super::focus::Hit, eligible: bool,
     controller_eligible: bool, navigation_batch: bool) -> bool {
-    let hit_rect = detail_secondary_hit_rect(rect);
+    observe_detail_secondary_with_floor(ui,id,scope,action,rect,clip,hit,eligible,
+        controller_eligible,navigation_batch,paint::MIN_HIT_TARGET_PX)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_detail_secondary_with_floor(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSecondaryAction,
+    rect: Rect, clip: Rect, hit: &super::super::focus::Hit, eligible: bool,
+    controller_eligible: bool, navigation_batch: bool, min_hit_points: f32) -> bool {
+    let hit_rect = detail_hit_rect_with_floor(rect, min_hit_points);
     let geometry = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
     let action_clip = if matches!(action, DetailSecondaryAction::Workshop) {
         detail_secondary_hit_clip(ui, rect, clip)
     } else {
-        detail_action_slot_clip(ui, rect, clip)
+        detail_action_slot_clip_with_floor(ui, rect, clip, min_hit_points)
     };
     let visible = if eligible && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
@@ -2870,13 +2891,14 @@ fn draw_inner_observed(
         && primitives::rect_is_finite(view)
         && view.width() >= 760.0 * frame_scale.min(1.42)
         && view.height() >= 330.0 * frame_scale.min(1.42);
+    let pixels_per_point = ui.ctx().pixels_per_point();
     let root = super::detail_body_paint::standard_auto_root_scale(
-        screen, view, ui.ctx().pixels_per_point(), standard_142, auto_view,
+        screen, view, pixels_per_point, standard_142, auto_view,
         super::chrome::root_launcher_geometry_scale(ui.ctx()),
     );
     let s = root.unwrap_or_else(||
-        detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142));
-    let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
+        detail_reference_scale(screen, view, frame_scale, pixels_per_point, standard_142));
+    let mut style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
         .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
         .map(|d| d.as_secs());
@@ -2911,7 +2933,7 @@ fn draw_inner_observed(
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
     let layout = if calibrated {
-        detail_hero_layout_golden(view, top, header_h, model.is_soundtrack, show_stop_square, s)
+        detail_hero_layout_golden(view, top, header_h, model.is_soundtrack, show_stop_square, s, pixels_per_point)
     } else if style.native_rail {
         let install = matches!(model.primary_cta, PrimaryCtaKind::Install) && !model.is_soundtrack
             && super::gap2_wide(view,s);
@@ -2919,6 +2941,9 @@ fn draw_inner_observed(
     } else {
         compute_detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s)
     };
+    // The exact same layout floor is used by the live action row's clip,
+    // focus registration, shared button and gesture receipt (no conversion here).
+    style.action_hit_floor = layout.action_hit_floor;
 
     // BasicUI fixes its glass to the launcher viewport. Keep the original
     // canvas for overlaid, high-contrast and non-launcher Detail states.
@@ -3042,7 +3067,7 @@ fn draw_inner_observed(
         (secondary_id, layout.icon_btn_rects[0]),
         (gear_id, layout.icon_btn_rects[1]),
     ];
-    let usable = |slot: Option<Rect>| slot.is_some_and(detail_action_slot_can_host_hit);
+    let usable = |slot: Option<Rect>| slot.is_some_and(|r| detail_action_slot_can_host_hit_with_floor(r, style.action_hit_floor));
     let enabled = usable(slots[0].1) && family_available && match remedy {
         Some(_) => scope.is_some() || fixture,
         // A current running AppID can outlive its local copy. The library
@@ -3063,7 +3088,7 @@ fn draw_inner_observed(
     let primary_navigation = input.start || input.lb || input.rb
         || bp.focus.last_dir.is_some() || bp.focus.moved;
     let primary_clip = clip.intersect(view);
-    let primary_hit_clip = detail_action_slot_clip(ui, layout.play_btn_rect, primary_clip);
+    let primary_hit_clip = detail_action_slot_clip_with_floor(ui, layout.play_btn_rect, primary_clip, style.action_hit_floor);
     // An offscreen but adequately sized control may still be revealed.
     // A retired operation (including Stop after exit) or physically
     // undersized slot cannot own A, even as the preferred logical focus.
@@ -3090,8 +3115,8 @@ fn draw_inner_observed(
                 FamilyRemedy::ViewStore => t!("Store Page"),
                 FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
             };
-            primitives::sp_button(ui, focus, play_id, layout.play_btn_rect, primary_hit_clip,
-                Some(icons::INFO), label, SpButtonKind::Neutral, None, s)
+            primitives::sp_button_with_hit_floor(ui, focus, play_id, layout.play_btn_rect, primary_hit_clip,
+                Some(icons::INFO), label, SpButtonKind::Neutral, None, s, style.action_hit_floor)
         } else {
             paint_model_cta(ui, focus, play_id, layout.play_btn_rect, primary_clip, model, style, &prepared.cta)
         }
@@ -3100,9 +3125,9 @@ fn draw_inner_observed(
     let accepted = if fixture {
         enabled && hit.activated
     } else {
-        observe_detail_secondary(ui, play_id, binding, DetailSecondaryAction::Primary,
+        observe_detail_secondary_with_floor(ui, play_id, binding, DetailSecondaryAction::Primary,
             layout.play_btn_rect, primary_clip, &hit, enabled && action.is_none() && bp.focus.last_dir.is_none(),
-            primary_controller, primary_navigation)
+            primary_controller, primary_navigation, style.action_hit_floor)
     };
     if accepted && action.is_none() && auxiliary.is_none()
         && (remedy.is_none() || !bp.focus.moved)
@@ -3125,23 +3150,24 @@ fn draw_inner_observed(
     if let Some(stop_rect) = layout.stop_btn_rect {
         let id = detail_stop_id(model.app_id);
         let controller = detail_secondary_controller(bp, id);
-        let usable = detail_action_slot_can_host_hit(stop_rect);
+        let usable = detail_action_slot_can_host_hit_with_floor(stop_rect, style.action_hit_floor);
         let mut inert_stop_focus = super::super::focus::Focus::default();
         let stop_focus = if usable { &mut bp.focus } else { &mut inert_stop_focus };
-        let stop_hit = ui.add_enabled_ui(usable, |ui| primitives::sp_button(
+        let stop_hit = ui.add_enabled_ui(usable, |ui| primitives::sp_button_with_hit_floor(
             ui,
             stop_focus,
             id,
             stop_rect,
-            detail_action_slot_clip(ui, stop_rect, secondary_clip),
+            detail_action_slot_clip_with_floor(ui, stop_rect, secondary_clip, style.action_hit_floor),
             Some(icons::STOP),
             "",
             SpButtonKind::Danger,
             None,
             s,
+            style.action_hit_floor,
         )).inner;
-        if observe_detail_secondary(ui, id, input.secondary_scope, DetailSecondaryAction::Stop,
-            stop_rect, secondary_clip, &stop_hit, secondary_eligible, controller, secondary_navigation)
+        if observe_detail_secondary_with_floor(ui, id, input.secondary_scope, DetailSecondaryAction::Stop,
+            stop_rect, secondary_clip, &stop_hit, secondary_eligible, controller, secondary_navigation, style.action_hit_floor)
             && action.is_none() {
             action = Some(GameDetailAction::StopRunning);
         }
@@ -3161,9 +3187,9 @@ fn draw_inner_observed(
                 ui, &mut bp.focus, id, fav_rect, secondary_clip, icons::STAR,
                 if model.favorite { t!("Remove from Favorites") } else { t!("Add to Favorites") }, if model.favorite { SpPalette::AMBER } else { SpPalette::HIGH_EMPHASIS }, style,
             );
-            if observe_detail_secondary(ui, id, input.secondary_scope,
+            if observe_detail_secondary_with_floor(ui, id, input.secondary_scope,
                 DetailSecondaryAction::Favorite { was_favorite: model.favorite },
-                fav_rect, secondary_clip, &fav_hit, secondary_eligible, controller, secondary_navigation)
+                fav_rect, secondary_clip, &fav_hit, secondary_eligible, controller, secondary_navigation, style.action_hit_floor)
                 && action.is_none() {
                 action = Some(GameDetailAction::ToggleFavorite);
             }
@@ -3175,9 +3201,9 @@ fn draw_inner_observed(
                 ui, &mut bp.focus, id, gear_rect, secondary_clip, icons::GEAR,
                 t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
-            if observe_detail_secondary(ui, id, input.secondary_scope,
+            if observe_detail_secondary_with_floor(ui, id, input.secondary_scope,
                 DetailSecondaryAction::Gear { soundtrack: model.is_soundtrack },
-                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation)
+                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation, style.action_hit_floor)
                 && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
             }
@@ -3190,8 +3216,8 @@ fn draw_inner_observed(
                 ui, &mut bp.focus, id, ctrl_rect, secondary_clip, icons::CONTROLLER,
                 t!("Controller layout"), SpPalette::HIGH_EMPHASIS, style,
             );
-            if observe_detail_secondary(ui, id, input.secondary_scope, DetailSecondaryAction::Controller,
-                ctrl_rect, secondary_clip, &ctrl_hit, secondary_eligible, controller, secondary_navigation)
+            if observe_detail_secondary_with_floor(ui, id, input.secondary_scope, DetailSecondaryAction::Controller,
+                ctrl_rect, secondary_clip, &ctrl_hit, secondary_eligible, controller, secondary_navigation, style.action_hit_floor)
                 && action.is_none() {
                 action = Some(GameDetailAction::OpenController);
             }
@@ -3207,9 +3233,9 @@ fn draw_inner_observed(
             if let (Some(q), Some(first)) = (qa_detail.as_deref_mut(), qa_start) {
                 q.gear(ui, first, gear_rect, clip, detail_gear_id(model.app_id), &gear_hit);
             }
-            if observe_detail_secondary(ui, id, input.secondary_scope,
+            if observe_detail_secondary_with_floor(ui, id, input.secondary_scope,
                 DetailSecondaryAction::Gear { soundtrack: model.is_soundtrack },
-                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation)
+                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation, style.action_hit_floor)
                 && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
             }
@@ -3224,7 +3250,7 @@ fn draw_inner_observed(
             let manage_focused = secondary_eligible && ui.is_enabled()
                 && bp.focus.current == Some(detail_gear_id(model.app_id))
                 && layout.icon_btn_rects[1].is_some_and(|rect|
-                    detail_action_slot_clip(ui, rect, secondary_clip).is_positive());
+                    detail_action_slot_clip_with_floor(ui, rect, secondary_clip, style.action_hit_floor).is_positive());
             note.paint(ui.painter(), row, s, manage_focused);
         } else {
             super::detail_body_paint::paint_detail_family_evidence(ui.painter(), row,
@@ -3745,17 +3771,17 @@ fn paint_model_cta(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
     model: &GameDetailModel, style: DetailPaintStyle, (icon, label, kind, progress): &CtaPaint,
 ) -> super::super::focus::Hit {
-    let hit_clip = detail_action_slot_clip(ui, rect, clip);
+    let hit_clip = detail_action_slot_clip_with_floor(ui, rect, clip, style.action_hit_floor);
     if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Play) {
         detail_installed_play_button(ui, focus, id, rect, hit_clip, label, style)
     } else if !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Install)
         && style.native_ambient && !style.high_contrast
     {
-        detail_native_install_button(ui, focus, id, rect, hit_clip, clip, label, style.scale)
+        detail_native_install_button(ui, focus, id, rect, hit_clip, clip, label, style.scale, style.action_hit_floor)
     } else if let Some((command, phase)) = detail_transfer_copy(model) {
         paint_detail_transfer_cta(ui, focus, id, rect, hit_clip, command, phase, label, *icon, *progress, style)
     } else {
-        primitives::sp_button(ui, focus, id, rect, hit_clip, *icon, label, *kind, *progress, style.scale)
+        primitives::sp_button_with_hit_floor(ui, focus, id, rect, hit_clip, *icon, label, *kind, *progress, style.scale, style.action_hit_floor)
     }
 }
 
@@ -3795,7 +3821,7 @@ fn paint_detail_transfer_cta(
         return Hit { focused: false, activated: false, glow: 0.0, response: None };
     }
     let s = primitives::sanitize_scale(style.scale);
-    let mut hit = focus.item(ui, id, detail_secondary_hit_rect(rect), clip, Place::Page);
+    let mut hit = focus.item(ui, id, detail_hit_rect_with_floor(rect, style.action_hit_floor), clip, Place::Page);
     let mut pressed = false;
     if let Some(response) = hit.response.take() {
         pressed = response.is_pointer_button_down_on();
@@ -3884,17 +3910,14 @@ fn paint_detail_transfer_cta(
 /// shell is flat blue with the glyph and label in the leading action slots.
 fn detail_native_install_button(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    paint_clip: Rect, label: &str, scale: f32,
+    paint_clip: Rect, label: &str, scale: f32, min_hit_points: f32,
 ) -> super::super::focus::Hit {
     use super::super::focus::{Hit, Place};
     if !primitives::rect_is_finite(rect) {
         return Hit { focused: false, activated: false, glow: 0.0, response: None };
     }
     let s = primitives::sanitize_scale(scale);
-    let hit_rect = Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX),
-        rect.height().max(paint::MIN_HIT_TARGET_PX),
-    ));
+    let hit_rect = detail_hit_rect_with_floor(rect, min_hit_points);
     let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
     hit.response = hit.response.map(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand));
     let p = ui.painter();
@@ -3949,10 +3972,7 @@ fn detail_installed_play_button(
     if !primitives::rect_is_finite(rect) {
         return Hit { focused: false, activated: false, glow: 0.0, response: None };
     }
-    let hit_rect = Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX),
-        rect.height().max(paint::MIN_HIT_TARGET_PX),
-    ));
+    let hit_rect = detail_hit_rect_with_floor(rect, style.action_hit_floor);
     let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
     hit.response = hit.response.map(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand));
 
@@ -3974,12 +3994,9 @@ fn detail_icon_button(
     if !primitives::rect_is_finite(rect) {
         return Hit { focused: false, activated: false, glow: 0.0, response: None };
     }
-    let hit_rect = Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX),
-        rect.height().max(paint::MIN_HIT_TARGET_PX),
-    ));
-    let mut hit = if detail_action_slot_can_host_hit(rect) {
-        focus.item(ui, id, hit_rect, detail_action_slot_clip(ui, rect, clip), Place::Page)
+    let hit_rect = detail_hit_rect_with_floor(rect, style.action_hit_floor);
+    let mut hit = if detail_action_slot_can_host_hit_with_floor(rect, style.action_hit_floor) {
+        focus.item(ui, id, hit_rect, detail_action_slot_clip_with_floor(ui, rect, clip, style.action_hit_floor), Place::Page)
     } else {
         Hit { focused: false, activated: false, glow: 0.0, response: None }
     };
@@ -7033,7 +7050,7 @@ mod tests {
             let origin = pos2(23.0, 17.0);
             let viewport = Rect::from_min_size(origin, vec2(1353.5*s, 761.5*s));
             let view = Rect::from_min_max(pos2(viewport.left(), viewport.top()+40.0*s), viewport.max);
-            let layout = detail_hero_layout_golden(view, view.top(), 40.0*s, false, false, s);
+            let layout = detail_hero_layout_golden(view, view.top(), 40.0*s, false, false, s, 1.0);
             let note = detail_family_note_rect(view, layout.play_btn_rect, s);
             close(note.left()-origin.x, 38.0*s);
             close(note.top()-origin.y, 422.5*s);
@@ -8368,7 +8385,7 @@ mod tests {
                 share:None,family:None,primary_scope:None,secondary_scope:None,
             },&model,None,None,None,None,DetailNavView::default(),true);
             assert!(action.is_none());
-            let expected=detail_hero_layout_golden(view,view.top(),56.8,false,false,1.42)
+            let expected=detail_hero_layout_golden(view,view.top(),56.8,false,false,1.42,ui.ctx().pixels_per_point())
                 .icon_btn_rects[1].unwrap();
             let actual=ui.ctx().read_response(id).expect("real gear target").interact_rect;
             assert!((actual.width()-68.16).abs()<0.5 && (actual.height()-68.16).abs()<0.5);
@@ -8405,14 +8422,14 @@ mod tests {
             );
             assert!(old_header > reserved);
             let top = view.top();
-            let layout = detail_hero_layout_golden(view, top, actual_header, false, true, s);
+            let layout = detail_hero_layout_golden(view, top, actual_header, false, true, s, ppp);
             close((layout.hero_rect.top() - screen.top()) * ppp, 0.0);
             for rect in [Some(layout.play_btn_rect), layout.stop_btn_rect,
                 layout.icon_btn_rects[0], layout.icon_btn_rects[1]].into_iter().flatten() {
                 close((rect.top() - screen.top()) * ppp, 520.43);
                 close(rect.height() * ppp, 68.16);
             }
-            let scrolled = detail_hero_layout_golden(view, top - 21.0, actual_header, false, true, s);
+            let scrolled = detail_hero_layout_golden(view, top - 21.0, actual_header, false, true, s, ppp);
             close(scrolled.play_btn_rect.top(), layout.play_btn_rect.top() - 21.0);
             let (left, width) = super::super::tab_band_paint::detail_tab_content_span(view, s);
             let strip = super::super::tab_band_paint::detail_tab_flow(
@@ -9595,9 +9612,9 @@ mod tests {
             let scale = detail_reference_scale(ctx.content_rect(), view, 1.8,
                 ctx.pixels_per_point(), true);
             let header = detail_action_header_height(ui.max_rect(), view, 1.8, true);
-            let nominal = detail_hero_layout_golden(view, view.top(), header, false, false, scale);
+            let nominal = detail_hero_layout_golden(view, view.top(), header, false, false, scale, ctx.pixels_per_point());
             let top = view.top() - (nominal.play_btn_rect.center().y - view.top());
-            let visible = detail_hero_layout_golden(view, top, header, false, false, scale);
+            let visible = detail_hero_layout_golden(view, top, header, false, false, scale, ctx.pixels_per_point());
             assert!(visible.play_btn_rect.top() < view.top() && visible.play_btn_rect.bottom() > view.top());
             let (_, action) = draw_inner(&mut bp, ui, DetailDrawInput {
                 view, top, scale: 1.8, lb: false, rb: false, start: false,
@@ -9860,6 +9877,7 @@ mod tests {
                     screen_rect: Some(screen), ..Default::default()
                 }, |ui| paint_detail_facts(ui.painter(), stats, &facts, DetailPaintStyle {
                     scale: s, native_rail, high_contrast, native_ambient: false,
+                    action_hit_floor: paint::MIN_HIT_TARGET_PX,
                 }, None));
                 frame.textures_delta.clear();
                 let find = |label: &str| frame.shapes.iter().find_map(|item| match &item.shape {
@@ -10037,7 +10055,7 @@ mod tests {
                 for running in [false, true] {
                     let view = Rect::from_min_size(pos2(0.0, 40.0), vec2(width, 680.0));
                     let scoped = detail_hero_layout_scoped(view, view.top(), 40.0, false, running, scale, true, false);
-                    let golden = detail_hero_layout_golden(view, view.top(), 40.0, false, running, scale);
+                    let golden = detail_hero_layout_golden(view, view.top(), 40.0, false, running, scale, 1.0);
                     for layout in [scoped, golden] {
                         let targets = [Some(layout.play_btn_rect), layout.stop_btn_rect,
                             layout.icon_btn_rects[0], layout.icon_btn_rects[1]];
@@ -10060,6 +10078,114 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn w52_detail_golden_native_action_registry_uses_real_ppp_and_no_auto_leak() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        // Actual production Play, Resume, Stop, Controller and Gear registry.
+        // At 2x the face is 34.08 points, not the old 44 points/88 pixels.
+        for ppp in [1.0,1.42,2.0] {
+            for (mode,auto,css) in [
+                (Some(ViewScalePreference::Auto{restore:1.3}),true,1.42),
+                (Some(ViewScalePreference::Manual(1.3)),false,1.38),
+                (None,true,1.38),
+                (Some(ViewScalePreference::Auto{restore:1.3}),false,1.38),
+            ] {
+                for running in [false,true] {
+                    let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0/ppp,1080.0/ppp));
+                    let view=Rect::from_min_max(pos2(0.0,56.8/ppp),pos2(1920.0/ppp,1021.0/ppp));
+                    let ctx=egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut bp=BigPicture::default();
+                    let mut model=sample_game_model(DetailTab::Activity);
+                    model.primary_cta=if running {PrimaryCtaKind::Running{can_resume:true}} else {PrimaryCtaKind::Play};
+                    let mut raw=egui::RawInput{screen_rect:Some(screen),..Default::default()};
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                    let mut out=ctx.run_ui(raw,|ui|{
+                        assert!((ui.ctx().pixels_per_point()-ppp).abs()<0.001);
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,mode,1.38/ppp);
+                        ui.set_clip_rect(screen);
+                        let gear_id=detail_gear_id(model.app_id);
+                        bp.focus.current=Some(gear_id);
+                        bp.focus.begin(ui,None,false);
+                        let header=if css==1.42 {56.8/ppp}
+                            else {detail_action_header_height(ui.max_rect(),view,1.38/ppp,true)};
+                        let (_,action,_,_)=draw_inner_observed(&mut bp,ui,DetailDrawInput{
+                            view,top:view.top(),scale:1.38/ppp,lb:false,rb:false,start:false,
+                            glyph_family:GlyphFamily::SteamDeck,logo_anchor:None,
+                            interface_high_contrast:Some(false),steam_launcher:true,
+                            standard_text_scale:true,steam_art:None,store_shots:Vec::new(),social:None,share:None,
+                            family:None,primary_scope:None,secondary_scope:None,
+                        },&model,None,None,None,None,DetailNavView::default(),auto);
+                        assert!(action.is_none());
+                        let layout=detail_hero_layout_golden(view,view.top(),header,false,running,css/ppp,ppp);
+                        let ids=[detail_play_id(model.app_id),detail_stop_id(model.app_id),
+                            detail_controller_id(model.app_id),gear_id];
+                        let faces=[Some(layout.play_btn_rect),layout.stop_btn_rect,layout.icon_btn_rects[0],layout.icon_btn_rects[1]];
+                        let mut seen=Vec::new();
+                        for (i,(id,face)) in ids.into_iter().zip(faces).enumerate() {
+                            let actual=ui.ctx().viewport(|v|v.this_pass.widgets.get(id).map(|r|r.interact_rect));
+                            if let Some(face)=face {
+                                let hit=actual.expect("actual same-pass action target");
+                                let registered=ui.ctx().read_response(id).expect("actual response").rect;
+                                let expected_w=(if i==0 {210.0}else{48.0})*css;
+                                assert!((hit.width()*ppp-expected_w).abs()<0.05);
+                                assert!((hit.height()*ppp-48.0*css).abs()<0.05);
+                                assert!(((hit.center()-face.center()).length()*ppp)<0.05);
+                                assert!(((registered.width()-face.width())*ppp).abs()<0.05);
+                                assert!(((registered.height()-face.height())*ppp).abs()<0.05);
+                                assert!(!hit.contains(hit.right_center()+vec2(1.0/ppp,0.0)));
+                                assert!(seen.iter().all(|r: &Rect|!r.intersect(hit).is_positive()));
+                                seen.push(hit);
+                            } else {
+                                assert!(actual.is_none(),"no stale Stop registry in a non-running game");
+                            }
+                        }
+                        assert_eq!(seen.len(),if running{4}else{3});
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_detail_physical_button_floor_keeps_legacy_and_clipped_slots_distinct() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let mut raw=egui::RawInput{screen_rect:Some(screen),..Default::default()};
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(2.0);
+        let mut out=ctx.run_ui(raw,|ui|{
+            ui.set_clip_rect(screen);
+            let min=super::super::detail_body_paint::golden_action_hit_floor(ui.ctx().pixels_per_point());
+            let small=Rect::from_min_size(pos2(100.0,160.0),vec2(34.08,34.08));
+            let legacy=small.translate(vec2(100.0,0.0));
+            let invalid=Rect::from_min_size(pos2(100.0,250.0),vec2(21.0,34.08));
+            assert!(detail_action_slot_can_host_hit_with_floor(small,min));
+            assert!(!detail_action_slot_can_host_hit(small));
+            assert!(!detail_action_slot_can_host_hit_with_floor(invalid,min));
+            let clipped=Rect::from_min_max(screen.min,pos2(small.right()-0.5,screen.bottom()));
+            assert!(!detail_action_slot_clip_with_floor(ui,small,clipped,min).is_positive());
+            assert!(detail_action_slot_clip_with_floor(ui,small,screen,min).is_positive());
+            let mut focus=super::super::super::focus::Focus::default();
+            focus.begin(ui,None,false);
+            let a=Id::new("golden-physical-stop");
+            let b=Id::new("generic-legacy");
+            primitives::sp_button_with_hit_floor(ui,&mut focus,a,small,screen,Some(icons::STOP),"",
+                SpButtonKind::Danger,None,0.71,min);
+            primitives::sp_button(ui,&mut focus,b,legacy,screen,Some(icons::STOP),"",
+                SpButtonKind::Danger,None,0.71);
+            let got=ui.ctx().viewport(|v|v.this_pass.widgets.get(a).unwrap().interact_rect);
+            let old=ui.ctx().viewport(|v|v.this_pass.widgets.get(b).unwrap().interact_rect);
+            assert!((got.height()*2.0-68.16).abs()<0.05);
+            assert!((got.width()*2.0-68.16).abs()<0.05);
+            assert!((old.height()-paint::MIN_HIT_TARGET_PX).abs()<0.01);
+            assert!((old.width()-paint::MIN_HIT_TARGET_PX).abs()<0.01);
+            assert!(!got.intersect(old).is_positive());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

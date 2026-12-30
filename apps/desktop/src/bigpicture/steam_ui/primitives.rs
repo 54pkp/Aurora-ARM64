@@ -1748,15 +1748,39 @@ pub(crate) fn sp_button(
     progress: Option<f32>,
     scale: f32,
 ) -> Hit {
+    sp_button_with_hit_floor(ui, focus, id, rect, clip, icon, label, kind, progress,
+        scale, paint::MIN_HIT_TARGET_PX)
+}
+
+/// Same button painter and Focus registration; only the calibrated Detail
+/// action row provides its physical hit floor already converted to points.
+/// The ordinary public entry above retains precisely its old logical floor.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_button_with_hit_floor(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    icon: Option<&str>,
+    label: &str,
+    kind: SpButtonKind,
+    progress: Option<f32>,
+    scale: f32,
+    min_hit_points: f32,
+) -> Hit {
     if !rect_is_finite(rect) {
         return empty_hit();
     }
     let s = sanitize_scale(scale);
+    let min = if min_hit_points.is_finite() && min_hit_points > 0.0 {
+        min_hit_points
+    } else { paint::MIN_HIT_TARGET_PX };
     let hit_rect = Rect::from_center_size(
         rect.center(),
         vec2(
-            rect.width().max(paint::MIN_HIT_TARGET_PX),
-            rect.height().max(paint::MIN_HIT_TARGET_PX),
+            rect.width().max(min),
+            rect.height().max(min),
         ),
     );
     let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
