@@ -2585,7 +2585,7 @@ fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ti
     let ticket = QamMixerTicket {
         receipt: QamMixerReceipt {
             request_id: 21, invocation_generation: 1,
-            endpoint: QamMixerEndpoint::Track { id: "11".into(), original: orig },
+            endpoint: QamMixerEndpoint::Track { id: "11".into(), original: orig, app_identity: Default::default() },
             outcome: QamMixerOutcome::Accepted,
         },
         lease: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2593,6 +2593,7 @@ fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ti
     };
     let after = |r, id: &str, pct| MixerSnapshot {
         streams: vec![AppAudioStream {
+            app_identity: Default::default(),
             stream_id: id.into(), app_name: "Synthetic".into(), binary_name: "synthetic".into(),
             app_id: Some(8), secure_pid: None, pulse_receipt: Some(r), volume_pct: pct, muted: false,
         }],
@@ -2602,6 +2603,13 @@ fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ti
     assert_eq!(ticket.report(now, true, Some(&after(orig, "11", 0))).confirmed_levels(), Some((Some(0), Some(false))));
     assert!(ticket.report(now, true, Some(&after(orig, "11", 1))).is_unconfirmed());
     assert!(ticket.report(now, false, Some(&after(orig, "11", 0))).is_unconfirmed());
+    // The levels and every numeric native field still match. A new
+    // container claimant cannot complete the old track's receipt.
+    let mut changed = after(orig, "11", 0);
+    let tagged = audio_mixer::parse_pactl_list_sink_inputs(
+        "Sink Input #11\nSink: 3\nProperties:\n\t\tapplication.id = \"org.fixture.Other\"\n");
+    changed.streams[0].app_identity = tagged[0].app_identity.clone();
+    assert!(ticket.report(now, true, Some(&changed)).is_rejected_stale());
     assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { serial: 81, ..orig }, "11", 0))).is_rejected_stale());
     assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { track_owner: None, ..orig }, "11", 0))).is_rejected_stale());
 }

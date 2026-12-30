@@ -3896,6 +3896,7 @@ mod tests {
         use crate::bigpicture::system::audio_mixer::{AppAudioStream, PulseStreamReceipt};
 
         let initial = AppAudioStream {
+            app_identity: Default::default(),
             stream_id: "91".into(),
             app_name: "fixture-game".into(),
             binary_name: "fixture".into(),
@@ -3964,6 +3965,7 @@ mod tests {
             AppAudioStream, PulseStreamReceipt, unique_game_playback_hint,
         };
         let mut stream = AppAudioStream {
+            app_identity: Default::default(),
             stream_id: "91".into(),
             app_name: "fixture-game".into(),
             binary_name: "fixture".into(),
@@ -4405,6 +4407,7 @@ mod tests {
 
         const START: u64 = 9_000_000_000;
         let base_stream = AppAudioStream {
+            app_identity: Default::default(),
             stream_id: "91".into(),
             app_name: "fixture-game".into(),
             binary_name: "fixture".into(),

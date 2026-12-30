@@ -1888,6 +1888,7 @@ impl<E: Executor> Host<E> {
                 .streams
                 .into_iter()
                 .map(|st| AppAudioStream {
+                    app_identity: Default::default(),
                     stream_id: st.id,
                     app_name: st.friendly_name,
                     binary_name: String::new(),
