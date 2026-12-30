@@ -116,12 +116,24 @@ fn overlay(mut lower: ScopedAxisTuning, layer: ScopedAxisTuning) -> ScopedAxisTu
         }
     }
     lower.gyro_gate = layer.gyro_gate.or(lower.gyro_gate);
+    // Only the resolved destination is live. Discard inactive response data
+    // in this projection (not in the saved layout) on every stack transition.
+    if lower.gyro_mode != GyroBehaviorMode::AsMouse {
+        lower.gyro_mouse_response = Default::default();
+    }
+    if lower.gyro_mode != GyroBehaviorMode::AsRightStick {
+        lower.gyro_stick_response = Default::default();
+    }
     lower
 }
 
 fn resolve(catalog: &Catalog, base: &Value, parent: &Value, groups: &[NativeAxisGroup],
     stack: &[String]) -> Option<ScopedAxisTuning> {
-    if gyro_source_review_pending(groups, parent) { return None; }
+    // A matching layer label is not permission to read another game's or
+    // manual layout's base tuning. Reject mixed proofs before any fallback.
+    if gyro_parent_scope(parent).as_ref() != Some(parent)
+        || gyro_device_scope(parent).as_ref() != Some(base)
+        || gyro_source_review_pending(groups, parent) { return None; }
     let mut effect = gyro_route_tuning(groups, base, Some(parent)).unwrap_or_default();
     for (i, key) in stack.iter().enumerate() {
         if stack[..i].contains(key) { return None; }
@@ -227,6 +239,8 @@ mod tests {
         assert_eq!((lower.gyro_mode,lower.gyro_stick_response.deadzone_deg_s,lower.gyro_gate),(AsRightStick,Some(5),Some(gate)));
         let upper=eval(&["Aim","Zoom"]);
         assert_eq!((upper.gyro_mode,upper.gyro_mouse_response.sensitivity_pct,upper.gyro_gate),(AsMouse,Some(150),Some(gate)));
+        assert_eq!(lower.gyro_mouse_response,ScopedGyroResponse::default());
+        assert_eq!(upper.gyro_stick_response,ScopedGyroResponse::default());
         assert_eq!(eval(&["Aim"]),lower);
         assert_eq!(eval(&[]),base_only);
         assert!(resolve(&catalog,&base,&parent,&groups,&["Aim".into(),"Aim".into()]).is_none());
@@ -243,6 +257,11 @@ mod tests {
         let replacement_base=gyro_device_scope(&replacement).unwrap();
         assert!(required(&groups,&replacement)); // same physical connection: denial only
         assert!(resolve(&catalog,&replacement_base,&replacement,&groups,&["Aim".into()]).is_none());
+        for (key,value) in [("game",json!(43)),("choice",json!({"Custom":"different"})),
+            ("layout_sha256",json!("b".repeat(64)))] {
+            let mut foreign=parent.clone();foreign[key]=value;
+            assert!(resolve(&catalog,&base,&foreign,&groups,&["Aim".into()]).is_none());
+        }
         let mut another=parent.clone(); another["set"]="Menu".into();another["index"]=1.into();
         assert!(!required(&groups,&another));
         let local=resolve(&catalog,&base,&another,&groups,&["Aim".into()]).unwrap();
