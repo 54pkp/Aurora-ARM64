@@ -2860,6 +2860,12 @@ fn execute_adaptive_light<B:Backend>(backend:&mut B,job:&Job,ticket:&adaptive::W
 
 fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool,
     apply_audio: impl Fn(&mut B, &Request, bool, &dyn Fn() -> bool) -> (Option<Audio>, bool)) -> Report {
+    execute_with_proofs(backend, job, running, apply_audio, adaptive::WriteTicket::live)
+}
+
+fn execute_with_proofs<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool,
+    apply_audio: impl Fn(&mut B, &Request, bool, &dyn Fn() -> bool) -> (Option<Audio>, bool),
+    adaptive_live: impl Fn(&adaptive::WriteTicket) -> bool) -> Report {
     let started = Instant::now();
     backend.begin(started + if job.read_levels { DRAWER_LEVEL_BUDGET } else { Duration::from_secs(3) });
     let mut report = Report { network_generation: job.network_generation, ..Report::default() };
@@ -2873,7 +2879,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let raw = key.raw_target(*pct);
         let before = backend.light();
         if let Some(ticket)=job.adaptive_light.as_ref() {
-            let valid=||fresh() && ticket.live();
+            let valid=||fresh() && adaptive_live(ticket);
             // Never use the generic path/name fallback for automatic intent.
             // Revoking only this ticket does not revoke audio in this job.
             (report.light,report.light_error)=execute_adaptive_light(backend,job,ticket,key,raw,
@@ -3123,9 +3129,20 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     report
 }
 
+// The slow worker may finish a healthy new probe between the fast worker's
+// pinned write and raw readback. Keep its real capture and arrival times.
+struct AmbientReceipt {
+    id: u64,
+    at: Instant,
+    received: Instant,
+    sample: Result<ambient_light::Sample, AmbientIssue>,
+    panel: Option<adaptive::Panel>,
+}
+
 #[derive(Default)]
 struct State {
     ambient: ambient_light::Cache,
+    held_ambient: Option<AmbientReceipt>,
     adaptive: adaptive::Adaptive,
     resume: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
     queued: Job,
@@ -3935,7 +3952,46 @@ impl State {
         if job.read_levels || job.light.is_some() {
             self.light_gen = self.light_gen.wrapping_add(1);
         }
+        let write = job.adaptive_light.clone();
         self.complete_job(job, report, None);
+        if let Some(receipt) = self.held_ambient.take()
+            && self.ambient.pending_matches(receipt.id)
+        {
+            let now = Instant::now();
+            if !self.current() || self.shutdown || self.unavailable {
+                self.retire_ambient();
+            } else if !write.as_ref().is_some_and(|t| t.still_owned(self, now)) {
+                // Explicit Off, manual override or owner/wake change cannot
+                // resurrect the captured proof, even if the display returns.
+                self.ambient.invalidate();
+                self.adaptive.probe = None;
+            } else {
+                if self.ambient.adaptive_sample(now).is_none() {
+                    self.revoke_adaptive();
+                }
+                self.publish_ambient(receipt);
+            }
+        }
+    }
+
+    fn publish_ambient(&mut self, receipt: AmbientReceipt) {
+        let AmbientReceipt { id, at, received, sample, panel } = receipt;
+        let source = sample.as_ref().ok().map(|s| s.source);
+        self.ambient.complete(id, at, received, sample);
+        let now = Instant::now();
+        self.adaptive.probe = if self.manual_light_blocked() {
+            None
+        } else {
+            source.zip(panel).and_then(|(source, panel)| {
+                let (actual, sample, _) = self.ambient.adaptive_sample(now)?;
+                (actual == source && sample.sampled_at == at
+                    && self.adaptive.accepts_probe(source, sample.source_generation, &panel))
+                    .then_some(adaptive::Probe { sampled: at, source, panel })
+            })
+        };
+        if self.adaptive.probe.is_none() && self.adaptive.has_session() {
+            self.revoke_adaptive();
+        }
     }
 
     fn complete_slow(&mut self, report: Report, started_audio_gen: u64, started_light_gen: u64) {
@@ -4079,20 +4135,16 @@ impl State {
             let (at, sample) = report.ambient.take()
                 .filter(|(owner, _, _)| *owner == ticket)
                 .map_or((now, Err(AmbientIssue::Stale)), |(_, at, sample)| (at, sample));
-            let admitted=self.ambient.pending_matches(ticket);
-            let source=sample.as_ref().ok().map(|sample|sample.source);
-            self.ambient.complete(ticket, at, now, sample);
-            if admitted {
-                self.adaptive.probe = if self.manual_light_blocked() {
-                    None
+            let receipt = AmbientReceipt { id: ticket, at, received: now, sample,
+                panel: report.adaptive_panel.take() };
+            if self.ambient.pending_matches(ticket) {
+                if self.active_fast.adaptive_light.as_ref().is_some_and(|write|
+                    write.can_order_receipt(self, &receipt)) {
+                    // One pending read per cache. Do not replace the write's sample
+                    // or refresh its clock before its original readback settles.
+                    self.held_ambient = Some(receipt);
                 } else {
-                    source.zip(report.adaptive_panel.take()).and_then(|(source,panel)|
-                        self.ambient.adaptive_sample(now).filter(|(actual,sample,_)|
-                            *actual==source && sample.sampled_at==at)
-                            .map(|_|adaptive::Probe{sampled:at,source,panel}))
-                };
-                if self.adaptive.probe.is_none() && self.adaptive.has_session(){
-                    self.revoke_adaptive();
+                    self.publish_ambient(receipt);
                 }
             }
         }

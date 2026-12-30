@@ -111,6 +111,28 @@ impl WriteTicket {
         let Ok(s) = shared.0.try_lock() else {
             return false;
         };
+        self.active_in(&s, now) && display() == Some(self.output)
+    }
+
+    pub(super) fn still_owned(&self, s: &super::State, now: Instant) -> bool {
+        s.adaptive.fence == self.fence
+            && s.adaptive.session.as_ref().is_some_and(|v| v.serial == self.session)
+            && s.adaptive.owner_live(self.owner, now)
+    }
+
+    // Sorting a receipt is not permission to write. The worker still checks
+    // the live display broker, pinned panel, exact old sample and its deadline.
+    pub(super) fn can_order_receipt(&self, s: &super::State, r: &super::AmbientReceipt) -> bool {
+        self.active_in(s, r.received)
+            && r.at > self.sampled
+            && r.received.checked_duration_since(r.at)
+                .is_some_and(|age| age < ambient_light::PROBE_BUDGET)
+            && r.sample.is_ok_and(|v| v.source == self.source && v.lux.is_finite() && v.lux >= 0.0)
+            && r.panel.as_ref().is_some_and(|p| p.identity == self.panel.identity
+                && p.key == self.panel.key && (p.raw == self.panel.raw || p.raw == self.desired))
+    }
+
+    fn active_in(&self, s: &super::State, now: Instant) -> bool {
         let Some(session) = s.adaptive.session.as_ref() else {
             return false;
         };
@@ -144,7 +166,6 @@ impl WriteTicket {
                         && sample.sampled_at == self.sampled
                         && sample.source_generation == self.source_generation
                 })
-            && display() == Some(self.output)
     }
 }
 
@@ -182,6 +203,10 @@ impl Adaptive {
     }
     pub(super) fn has_session(&self) -> bool {
         self.session.is_some()
+    }
+    pub(super) fn accepts_probe(&self, source: ambient_light::Source, generation: u64, panel: &Panel) -> bool {
+        self.session.as_ref().is_none_or(|s| s.source == source && s.panel == panel.identity
+            && s.pinned.key == panel.key && s.source_generation.is_none_or(|g| g == generation))
     }
     pub(super) fn mode_token(&self) -> (u64, bool) {
         (self.serial, self.has_session())
@@ -523,8 +548,10 @@ mod tests {
         }
     }
     fn fixture() -> (Shared, Instant, Panel) {
+        fixture_at(Instant::now())
+    }
+    fn fixture_at(now: Instant) -> (Shared, Instant, Panel) {
         let shared = Shared::default();
-        let now = Instant::now();
         let panel = fake_panel();
         let mut s = shared.0.lock().unwrap();
         s.report.light = Some(light(&panel));
@@ -1038,5 +1065,235 @@ mod tests {
         renew(&mut s, b2, b3);
         sample(&mut s, b3, SOURCE, 100_000.0, &odin_panel);
         assert!(ticket(&mut s, &shared, b3 + Duration::from_millis(2), Some(OUTPUT)).is_none());
+    }
+
+    // Offline shared bus. A hook in the actual pinned writer chooses the completion
+    // order without sleeps: slow before write, between write and readback, or last.
+    struct SplitHost<'a> {
+        panel: Panel,
+        raw: std::rc::Rc<std::cell::Cell<u32>>,
+        audio: Audio,
+        lux: Result<ambient_light::Sample, AmbientIssue>,
+        auto: usize,
+        manual: usize,
+        volume_writes: usize,
+        before_write: Option<Box<dyn FnOnce() + 'a>>,
+        after_write: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl<'a> SplitHost<'a> {
+        fn new(panel: Panel, raw: std::rc::Rc<std::cell::Cell<u32>>) -> Self {
+            let output = Output { target: Target::Pulse { name: "synthetic-speaker".into(), index: 1 },
+                label: "Synthetic".into() };
+            Self { panel, raw, audio: Audio { current: output.clone(), outputs: vec![output],
+                volume: 50, muted: false }, lux: Ok(ambient_light::Sample { source: SOURCE, lux: 0.0 }),
+                auto: 0, manual: 0, volume_writes: 0, before_write: None, after_write: None }
+        }
+    }
+    impl Backend for SplitHost<'_> {
+        fn audio(&mut self) -> Option<Audio> { Some(self.audio.clone()) }
+        fn set_volume(&mut self, t: &Target, value: u8) -> bool {
+            assert_eq!(t, &self.audio.current.target);
+            self.audio.volume = value.into();
+            self.volume_writes += 1;
+            true
+        }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool { panic!("unrequested mute") }
+        fn select(&mut self, _: &Target) -> bool { panic!("unrequested route change") }
+        fn light(&mut self) -> Option<Light> {
+            Some(Light { raw: self.raw.get(), ..light(&self.panel) })
+        }
+        fn ambient_lux(&mut self, valid: &dyn Fn() -> bool) -> Result<ambient_light::Sample, AmbientIssue> {
+            assert!(valid(), "real read permit");
+            self.lux
+        }
+        fn adaptive_panel(&mut self) -> Option<Panel> {
+            Some(Panel { raw: self.raw.get(), ..self.panel.clone() })
+        }
+        fn set_light(&mut self, key: &Backlight, raw: u32) -> bool {
+            assert_eq!(key, &self.panel.key);
+            self.manual += 1;
+            self.raw.set(raw);
+            true
+        }
+        fn set_adaptive_light(&mut self, t: &WriteTicket, valid: &dyn Fn() -> bool) -> bool {
+            if let Some(f) = self.before_write.take() { f(); }
+            if !valid() { return false; }
+            self.auto += 1;
+            self.raw.set(t.desired);
+            if let Some(f) = self.after_write.take() { f(); }
+            true
+        }
+        fn telemetry(&mut self) -> Health { Health::default() }
+    }
+
+    fn split_queued() -> (Shared, WriteTicket, Panel) {
+        // Backdate only the two fixture observations. Both actual workers and
+        // their freshness windows use the real monotonic clock.
+        let (shared, t0, p) = fixture_at(Instant::now() - Duration::from_millis(4600));
+        let (t, stable) = stable_ticket(&shared, t0, &p);
+        let mut s = shared.0.lock().unwrap();
+        let now = Instant::now();
+        renew(&mut s, stable, now);
+        queue(&mut s, &t, now);
+        s.queued.audio = Some(Request::Levels {
+            target: Target::Pulse { name: "synthetic-speaker".into(), index: 1 },
+            volume: Some(30), mute: false,
+        });
+        let id = s.ambient.request(now).expect("next observation is due");
+        s.queued.read_ambient = Some(id);
+        s.queued.ambient_permit = Some(ReadPermit { owner: OWNER, ticket: id, shared: Arc::downgrade(&shared) });
+        drop(s);
+        (shared, t, p)
+    }
+
+    fn split_jobs() -> (Shared, WriteTicket, Panel, Job, (Job, u64, u64)) {
+        let (shared, t, p) = split_queued();
+        let mut s = shared.0.lock().unwrap();
+        let fast = s.next_fast();
+        let slow = s.next_slow();
+        assert!(fast.light.is_some() && fast.audio.is_some() && slow.0.read_ambient.is_some());
+        drop(s);
+        (shared, t, p, fast, slow)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Edge { BeforeWrite, BeforeReadback, FastFirst }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Evidence { Healthy, NoSensor, Late, OtherSource, OtherPanel }
+
+    fn split_case(edge: Edge, evidence: Evidence) {
+        let (shared, t, p, fast, (slow, ag, lg)) = split_jobs();
+        let raw = std::rc::Rc::new(std::cell::Cell::new(p.raw));
+        let mut sensor = SplitHost::new(p.clone(), raw.clone());
+        let mut host = SplitHost::new(p.clone(), raw.clone());
+        if evidence == Evidence::NoSensor { sensor.lux = Err(AmbientIssue::NoSensor); }
+        if evidence == Evidence::OtherSource {
+            sensor.lux = Ok(ambient_light::Sample { source: ambient_light::Source {
+                attribute: (9, 4), ..SOURCE }, lux: 0.0 });
+        }
+        if evidence == Evidence::OtherPanel { sensor.panel.identity.0[1] = (8, 9); }
+        // In the fast-first order even the panel sample may have been captured
+        // before the write: its late delivery must not replace the new raw level.
+        let captured = (edge == Edge::FastFirst).then(|| execute(&mut sensor, &slow, || true));
+        let mut deliver = Some(Box::new(|| {
+            let mut report = captured.unwrap_or_else(|| execute(&mut sensor, &slow, || true));
+            if evidence == Evidence::Late {
+                report.ambient.as_mut().unwrap().1 -= ambient_light::PROBE_BUDGET;
+            }
+            let mut s = shared.0.lock().unwrap();
+            s.complete_slow(report, ag, lg);
+            if evidence == Evidence::Healthy && edge != Edge::FastFirst {
+                assert!(s.held_ambient.is_some());
+                assert_eq!(s.ambient.adaptive_sample(Instant::now()).unwrap().1.sampled_at, t.sampled);
+            } else {
+                assert!(s.held_ambient.is_none());
+            }
+        }) as Box<dyn FnOnce() + '_>);
+        match edge {
+            Edge::BeforeWrite => host.before_write = deliver.take(),
+            Edge::BeforeReadback => host.after_write = deliver.take(),
+            Edge::FastFirst => {}
+        }
+        let report = execute_with_proofs(&mut host, &fast, || true, adjust_audio,
+            |ticket| ticket.live_with(Instant::now(), || Some(OUTPUT)));
+        let expected_writes = usize::from(evidence == Evidence::Healthy || edge != Edge::BeforeWrite);
+        assert_eq!((host.auto, host.manual, host.volume_writes), (expected_writes, 0, 1));
+        assert_eq!(report.light.as_ref().unwrap().raw, raw.get());
+        assert_eq!(report.light_error, evidence != Evidence::Healthy && edge != Edge::FastFirst);
+        shared.0.lock().unwrap().complete_fast(report);
+        if let Some(f) = deliver { f(); }
+        let mut s = shared.0.lock().unwrap();
+        let now = Instant::now();
+        let view = s.adaptive.view(&s, OWNER, Some(OUTPUT), now);
+        assert_eq!(view.on, evidence == Evidence::Healthy, "{edge:?} {evidence:?}");
+        assert!(!view.pending && !s.report.audio_error);
+        assert_eq!(s.report.audio.as_ref().unwrap().volume, 30);
+        assert_eq!(s.report.light.as_ref().unwrap().raw, if expected_writes == 1 { t.desired } else { p.raw });
+        if evidence == Evidence::Healthy {
+            assert!(!view.unconfirmed && !s.report.light_error);
+            assert!(s.held_ambient.is_none());
+            assert!(s.ambient.adaptive_sample(now).unwrap().1.sampled_at > t.sampled);
+            assert!(ticket(&mut s, &shared, now, Some(OUTPUT)).is_none(), "no duplicate write");
+        }
+    }
+
+    #[test]
+    fn m30m_lux_active_write_orders_healthy_slow_and_fast_receipts() {
+        for edge in [Edge::BeforeWrite, Edge::BeforeReadback, Edge::FastFirst] {
+            split_case(edge, Evidence::Healthy);
+        }
+    }
+
+    #[test]
+    fn m30m_lux_active_write_loss_stale_or_replacement_revokes_but_keeps_audio() {
+        for edge in [Edge::BeforeWrite, Edge::BeforeReadback, Edge::FastFirst] {
+            for evidence in [Evidence::NoSensor, Evidence::Late, Evidence::OtherSource, Evidence::OtherPanel] {
+                split_case(edge, evidence);
+            }
+        }
+    }
+
+    #[test]
+    fn m30m_lux_accepted_manual_rejects_late_ambient_and_preserves_raw_readback() {
+        use crate::bigpicture::system::display_ergonomics::BacklightReadback;
+        let (shared, old, p) = split_queued();
+        let (slow, ag, lg) = shared.0.lock().unwrap().next_slow();
+        let raw = std::rc::Rc::new(std::cell::Cell::new(p.raw));
+        let mut host = SplitHost::new(p.clone(), raw.clone());
+        let stale = execute(&mut host, &slow, || true); // real capture before accepted manual input
+        let mut s = shared.0.lock().unwrap();
+        let seen = BacklightReadback { key: &p.key, raw: p.raw, percent: 50,
+            revision: s.light_observation_revision };
+        assert!(s.admit_manual_light_readback(seen, 80));
+        s.complete_slow(stale, ag, lg);
+        assert!(!s.adaptive.has_session() && s.adaptive.probe.is_none());
+        assert!(s.queued.adaptive_light.is_none() && s.queued.audio.is_some());
+        let fast = s.next_fast();
+        drop(s);
+        assert!(!old.live_with(Instant::now(), || Some(OUTPUT)));
+        let report = execute(&mut host, &fast, || true);
+        assert!(!report.light_error && !report.audio_error);
+        shared.0.lock().unwrap().complete_fast(report);
+        assert_eq!((host.auto, host.manual, host.volume_writes, raw.get()), (0, 1, 1, 80));
+        assert_eq!(shared.0.lock().unwrap().report.light.as_ref().unwrap().raw, 80);
+    }
+
+    #[test]
+    fn m30m_lux_held_sample_cannot_renew_expiry_or_survive_off_and_manual() {
+        use crate::bigpicture::system::display_ergonomics::BacklightReadback;
+        let (shared, t, p, fast, (slow, ag, lg)) = split_jobs();
+        let raw = std::rc::Rc::new(std::cell::Cell::new(p.raw));
+        let mut sensor = SplitHost::new(p.clone(), raw.clone());
+        let report = execute(&mut sensor, &slow, || true);
+        let mut s = shared.0.lock().unwrap();
+        s.complete_slow(report, ag, lg);
+        assert!(s.held_ambient.is_some());
+        let now = Instant::now();
+        let expired = t.sampled + Duration::from_secs(6);
+        renew(&mut s, now, expired);
+        assert!(s.adaptive.owner_live(OWNER, expired));
+        drop(s);
+        assert!(t.live_with(now, || Some(OUTPUT)));
+        assert!(!t.live_with(expired, || Some(OUTPUT)), "a fresh, held receipt cannot extend the old timestamp");
+        shared.0.lock().unwrap().revoke_adaptive(); // explicit Off at the I/O boundary
+        let mut host = SplitHost::new(p.clone(), raw.clone());
+        let report = execute_with_proofs(&mut host, &fast, || true, adjust_audio,
+            |ticket| ticket.live_with(Instant::now(), || Some(OUTPUT)));
+        assert!(report.light_error);
+        assert_eq!((host.auto, host.volume_writes, raw.get()), (0, 1, p.raw));
+        let mut s = shared.0.lock().unwrap();
+        s.complete_fast(report);
+        assert!(s.held_ambient.is_none() && s.adaptive.probe.is_none());
+        assert!(!s.adaptive.has_session());
+        let seen = BacklightReadback { key: &p.key, raw: p.raw, percent: 50,
+            revision: s.light_observation_revision };
+        assert!(s.admit_manual_light_readback(seen, 80));
+        let manual = s.next_fast();
+        drop(s);
+        assert!(!t.live_with(Instant::now(), || Some(OUTPUT)));
+        let report = execute(&mut host, &manual, || true);
+        shared.0.lock().unwrap().complete_fast(report);
+        assert_eq!((host.auto, host.manual, raw.get()), (0, 1, 80));
+        assert_eq!(shared.0.lock().unwrap().report.light.as_ref().unwrap().raw, 80);
     }
 }
