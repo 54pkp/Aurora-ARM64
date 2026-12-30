@@ -2368,7 +2368,57 @@ fn compatibility_catalog(bp:&BigPicture,ctx:&egui::Context,owner:CompatCatalogOw
 #[cfg(target_os = "linux")]
 fn compatibility_catalog_label(tool: &client::runtime_config::DiscoveredTool) -> String {
     let label: String = tool.display.chars().filter(|ch| !ch.is_control()).take(88).collect();
-    if label.trim().is_empty() { t!("Unavailable").to_owned() } else { label }
+    if label.trim().is_empty() { t!("Unavailable").to_owned() } else { label.trim().to_owned() }
+}
+
+#[cfg(target_os = "linux")]
+fn global_default_tool_label() -> String {
+    // The official token belongs to Settings -> Steam Play, not per-title
+    // Properties. Older offline Steam catalogs may not contain this token.
+    let fallback = match i18n::language() {
+        i18n::Lang::English => "Default compatibility tool:",
+        i18n::Lang::SimplifiedChinese => "默认兼容性工具：",
+        i18n::Lang::Russian => "Инструмент совместимости по умолчанию:",
+        i18n::Lang::French => "Outil de compatibilité par défaut :",
+        i18n::Lang::Spanish => "Herramienta de compatibilidad predeterminada:",
+    };
+    i18n::steam_loc_or("#Settings_SteamPlay_DefaultTool", fallback).trim().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn compatibility_catalog_labels(tools: &[client::runtime_config::DiscoveredTool], automatic: &str) -> Vec<String> {
+    let base: Vec<_> = tools.iter().map(compatibility_catalog_label).collect();
+    // Assign an ordinal over exact public registration keys rather than menu
+    // order. Use the whole admitted catalogue even when Show all is off so a
+    // closed value and the same row in the picker keep the same identity.
+    let mut order: Vec<_> = (0..tools.len()).collect();
+    order.sort_by(|&a, &b| tools[a].name.cmp(&tools[b].name));
+    let mut ranks = vec![0; tools.len()];
+    for (rank, index) in order.into_iter().enumerate() { ranks[index] = rank + 1; }
+    base.iter().enumerate().map(|(index, label)| {
+        // Reserve the prefix for our own disambiguation. A friendly name
+        // that imitates it or Automatic must not collide with a generated label.
+        if !label.starts_with('#') && label != automatic
+            && base.iter().filter(|other| *other == label).count() == 1 {
+            return label.clone();
+        }
+        let tool = &tools[index];
+        // A registration key is public metadata, not its installation or
+        // command. Only a bounded, plain identifier is eligible for display;
+        // arbitrary names use the stable catalogue ordinal instead.
+        let key = tool.name.as_str();
+        let hint = if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            let key = if key.len() <= 22 { key.to_owned() }
+                else { format!("{}…{}", &key[..8], &key[key.len()-12..]) };
+            format!(" {key}")
+        } else { String::new() };
+        let arch = if tool.arm64 { " ARM64" } else { "" };
+        // Put the distinguishing portion *before* a long common display
+        // prefix. Keep the original 88-character presentation bound.
+        let prefix = format!("#{}{arch}{hint} · ", ranks[index]);
+        let rest: String = label.chars().take(88usize.saturating_sub(prefix.chars().count())).collect();
+        prefix + &rest
+    }).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -2404,9 +2454,6 @@ fn confirm_global_tool(fresh:&client::runtime_config::GlobalCompatCatalog,
 
 #[cfg(target_os = "linux")]
 pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
-    use client::runtime_config::{CompatToolEligibilityError, named_compat_tool_eligibility};
-    let label = i18n::steam_loc_or("#Settings_SteamPlay_SelectTool", t!("Select compatibility tool"));
-    let show_all_label = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
     let scope = compatibility_settings_scope(bp, frame);
     let show_all = frame.app.compatibility_show_all();
     let enabled = scope.is_some() && show_all.is_some();
@@ -2414,20 +2461,40 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
     let saved = if enabled { client::proton_override() } else { None };
     let catalog=scope.zip(show_all).and_then(|(scope,show_all)|compatibility_catalog(bp,ctx,
         CompatCatalogOwner{scope,show_all,saved:saved.clone()}));
+    compatibility_rows_from_catalog(scope, show_all, saved, catalog, arm64)
+}
+
+// The actual Settings row constructor shares its immutable catalogue input
+// with offline regression fixtures. Its effect retains the real owner,
+// registration re-observation and compare-and-set checks below.
+#[cfg(target_os = "linux")]
+fn compatibility_rows_from_catalog(scope: Option<CompatCatalogScope>, show_all: Option<bool>,
+    saved: Option<String>, catalog: Option<CompatCatalog>, arm64: bool) -> Vec<Row> {
+    use client::runtime_config::{CompatToolEligibilityError, named_compat_tool_eligibility};
+    let label = global_default_tool_label();
+    let show_all_label = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
+    let enabled = scope.is_some() && show_all.is_some();
     let empty=client::runtime_config::GlobalCompatCatalog::default();
     let registry=catalog.as_ref().map(|snapshot|&snapshot.registry).unwrap_or(&empty);
     let tools=&registry.tools;
     let live=saved.as_deref().and_then(|name|registry.eligible_registration(name,arm64).ok().map(|(tool,_)|tool));
     let registered=|tool:&client::runtime_config::DiscoveredTool|
         registry.eligible_registration(&tool.name,arm64).is_ok_and(|(row,_)|row==tool);
-    let projected=global_tool_choices(tools,saved.as_deref(),show_all.unwrap_or(false),arm64,registered);
+    let projected=global_tool_choices(tools,saved.as_deref(),show_all.unwrap_or(false),arm64,&registered);
+    let all = global_tool_choices(tools, saved.as_deref(), true, arm64, &registered);
+    let automatic = t!("Automatic");
+    let labels = compatibility_catalog_labels(&all, automatic);
+    let label_for = |tool: &client::runtime_config::DiscoveredTool| {
+        all.iter().position(|item| item == tool).map(|i| labels[i].clone())
+            .unwrap_or_else(|| compatibility_catalog_label(tool))
+    };
     let selected = if saved.is_none() { Some(0) } else {
         live.and_then(|tool| projected.iter().position(|item| item == tool)).map(|i| i + 1)
     };
     let value = if !enabled {
         t!("Unavailable").to_owned()
     } else if saved.is_none() { t!("Automatic").to_owned() } else {
-        live.map(compatibility_catalog_label).unwrap_or_else(|| t!("Unavailable").to_owned())
+        live.map(&label_for).unwrap_or_else(|| t!("Unavailable").to_owned())
     };
     let note = if !enabled {
         t!("Compatibility preferences are unavailable.").to_owned()
@@ -2464,8 +2531,8 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
     let step = if let Some(catalog)=catalog.filter(|_|enabled && (!projected.is_empty() || saved.is_some())){
         // Opaque catalog sequence binds this actual presentation, not a path,
         // command, argument list or other private installation information.
-        let keys=std::iter::once((format!("automatic:{}",catalog.sequence),t!("Automatic").to_owned()))
-            .chain(projected.iter().map(|tool|(format!("tool:{}:{}",catalog.sequence,tool.name),compatibility_catalog_label(tool))))
+        let keys=std::iter::once((format!("automatic:{}",catalog.sequence),automatic.to_owned()))
+            .chain(projected.iter().map(|tool|(format!("tool:{}:{}",catalog.sequence,tool.name),label_for(tool))))
             .collect::<Vec<_>>();
         keyed_menu_step(keys, selected, move |bp, frame, ctx, change| {
             let ChoiceChange::Pick(index) = change else { return; };
@@ -2579,6 +2646,171 @@ fn w52_global_compat_catalog_keeps_opening_identity_and_retires_changed_owner(){
     assert_ne!(reopened.sequence,original.sequence);
     assert_eq!(reopened.at,late);
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
+    use crate::bigpicture::{Press, steam_skin_switch::ActiveSkin};
+    use crate::bigpicture::focus::Dir;
+    use client::runtime_config::{CompatToolEligibilityError, global_compat_catalog_from_root};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Real VDF discovery in an explicit temporary root. No discovery of a
+    // user's installations, environment mutation, executable launch or writes
+    // to the actual compatibility setting.
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let dirs = root.join("compatibilitytools.d");
+    std::fs::create_dir_all(root.join("steamapps")).unwrap();
+    let common = "Synthetic Proton common version title ".repeat(4);
+    let make = |folder: &str, name: &str, title: &str| {
+        let dir = dirs.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("compatibilitytool.vdf"), format!(
+            r#""compatibilitytools" {{ "compat_tools" {{ "{name}" {{ "display_name" "{title}" }} }} }}"#
+        )).unwrap();
+        let mut elf = vec![0u8; 120];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let command = dir.join("proton");
+        std::fs::write(&command, &elf).unwrap();
+        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let first = "fixture-arm64-v1";
+    let second = "fixture-arm64-v2";
+    make("private-path-a", first, &format!("{common} v1"));
+    make("private-path-b", second, &format!("{common} v2"));
+    // Documented aliases with different physical registrations must stay
+    // ambiguous and never gain an interactive row through label handling.
+    make("alias-one", "proton_11-arm64", "Alias one");
+    make("alias-two", "4628740", "Alias two");
+    let registry = global_compat_catalog_from_root(root, [dirs.clone()]);
+    let (one, _) = registry.eligible_registration(first, true).unwrap();
+    let (two, _) = registry.eligible_registration(second, true).unwrap();
+    assert_eq!(compatibility_catalog_label(one), compatibility_catalog_label(two));
+    assert_eq!(confirm_global_tool(&registry, &registry, one, true).as_deref(), Some(first));
+    assert_eq!(confirm_global_tool(&registry, &registry, two, true).as_deref(), Some(second));
+    assert_eq!(registry.eligible_registration("4628740", true).unwrap_err(), CompatToolEligibilityError::Ambiguous);
+    assert!(registry.eligible_registration("proton_11-arm64", true).is_err());
+
+    for (lang, fallback) in [
+        (i18n::Lang::English, "Default compatibility tool:"),
+        (i18n::Lang::SimplifiedChinese, "默认兼容性工具："),
+        (i18n::Lang::Russian, "Инструмент совместимости по умолчанию:"),
+    ] {
+        crate::builtin::with_language(lang, || {
+            for scale in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(COMPATIBILITY, 0.0);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+                let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(960.0, 500.0));
+                let source = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+                let scope = (17, 11, 2, 3);
+                let make_rows = |sequence, all, saved: &str| {
+                    let owner = CompatCatalogOwner { scope, show_all: all, saved: Some(saved.to_owned()) };
+                    let snapshot = CompatCatalog { owner, at: Instant::now(), sequence, registry: registry.clone() };
+                    compatibility_rows_from_catalog(Some(scope), Some(all), Some(saved.to_owned()), Some(snapshot), true)
+                };
+                let extract = |rows: Vec<Row>| -> (String, String, StepAct) {
+                    assert!(rows.iter().any(|row| matches!(row, Row::Toggle { key, .. } if key == "compat-show-all")));
+                    let Some(Row::Choice { label, value, step, .. }) = rows.into_iter()
+                        .find(|row| matches!(row, Row::Choice { key, .. } if key == "compat-tool"))
+                        else { panic!("global default tool row missing") };
+                    (label, value, step)
+                };
+                let (title, closed, step) = extract(make_rows(7, true, first));
+                assert_eq!(title, i18n::steam_loc_for_lang(lang, "#Settings_SteamPlay_DefaultTool", fallback).trim());
+                assert_ne!(title, i18n::steam_loc_or("#Settings_SteamPlay_SelectTool", t!("Select compatibility tool")));
+                let options = step.menu.as_ref().unwrap();
+                assert_eq!(options.entries.len(), 3);
+                let first_index = options.entries.iter().position(|(key, _)| key == &format!("tool:7:{first}")).unwrap();
+                let second_index = options.entries.iter().position(|(key, _)| key == &format!("tool:7:{second}")).unwrap();
+                // Original production order and exact IDs, no alias proxy.
+                assert_eq!(options.selected, Some(first_index));
+                assert_eq!(closed, options.entries[first_index].1);
+                let names = [options.entries[first_index].1.clone(), options.entries[second_index].1.clone()];
+                assert_ne!(names[0], names[1]);
+                for (name, identity) in names.iter().zip([first, second]) {
+                    assert!(name.starts_with('#') && name.contains("ARM64") && name.contains(identity));
+                    assert!(name.chars().count() <= 88 && !name.contains("private-path"));
+                }
+                let (_, second_closed, _) = extract(make_rows(8, true, second));
+                assert_eq!(second_closed, names[1]);
+                let (_, hidden_closed, _) = extract(make_rows(9, false, first));
+                assert_eq!(hidden_closed, names[0]);
+
+                let mut clock = 0.0;
+                let mut drive = |bp: &mut BigPicture, sequence, activated, saved: &str, mut presses: Vec<(Press, bool)>| {
+                    clock += 0.25;
+                    let mut result = None;
+                    let mut input = egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(clock), ..Default::default() };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(if scale == 1.0 { 1.0 } else { 1.42 });
+                    let mut out = ctx.run_ui(input, |ui| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, if scale == 1.5 { 150 } else { 100 });
+                        let captured = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, true);
+                        let (label, value, step) = extract(make_rows(sequence, true, saved));
+                        route_listed_setting_row(bp, ui.ctx(), source, &label, &value, true, activated, step);
+                        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, body, scale, &captured, None) {
+                            assert_eq!((section, row), (COMPATIBILITY, source));
+                            restore_listed_choice(bp, section, row);
+                            // Inspect the actual returned option key rather than
+                            // invoking the production preference-writing effect.
+                            result = Some(pick.map(|(step, index)| step.menu.unwrap().entries[index].0.clone()));
+                        }
+                    });
+                    textures.finish(&mut out);
+                    (result, out)
+                };
+                assert_eq!(drive(&mut bp, 7, true, first, vec![]).0, None);
+                let (_, drawn) = drive(&mut bp, 7, false, first, vec![]);
+                for name in &names {
+                    let shape = drawn.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == *name => Some(t),
+                        _ => None,
+                    }).expect("actual duplicate-build dropdown row painted");
+                    assert!(!shape.galley.elided, "distinct build must remain readable");
+                    assert!(body.intersects(shape.galley.mesh_bounds.translate(shape.pos.to_vec2())));
+                }
+                let dir = if second_index > first_index { Dir::Down } else { Dir::Up };
+                assert_eq!(drive(&mut bp, 7, false, first, vec![(Press::Move(dir), false)]).0, None);
+                assert_eq!(drive(&mut bp, 7, false, first, vec![(Press::A, false)]).0,
+                    Some(Some(format!("tool:7:{second}"))));
+                assert_eq!(bp.focus.current, Some(source));
+                assert_eq!(drive(&mut bp, 8, true, second, vec![]).0, None);
+                assert_eq!(drive(&mut bp, 8, false, second, vec![]).0, None);
+                // A changed presentation sequence retires the old opening.
+                assert_eq!(drive(&mut bp, 9, false, second, vec![(Press::A, false)]).0, Some(None));
+                assert!(!bp.settings.listed_dropdown.is_open());
+            }
+        });
+    }
+
+    // The collision policy also handles control-stripped names and a public
+    // display that imitates a reserved prefix, without ever printing a path
+    // or command as a disambiguator.
+    let mut copies = [one.clone(), two.clone(), one.clone()];
+    copies[0].display = "Same\u{0007} Name".into();
+    copies[1].display = "Same Name".into();
+    copies[2].name = "private/path with spaces".into();
+    copies[2].display = "Same Name".into();
+    let labels = compatibility_catalog_labels(&copies, "Automatic");
+    assert_ne!(labels[0], labels[1]);
+    assert_ne!(labels[1], labels[2]);
+    assert!(!labels[2].contains("private/path"));
+}
+
 
 /// Keyboard trigger setting is a single-field transaction. A failed write
 /// must not change either the live OSK or its visible saved preference.

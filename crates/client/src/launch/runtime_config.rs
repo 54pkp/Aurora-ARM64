@@ -2830,6 +2830,18 @@ pub fn discovered_global_compat_catalog() -> GlobalCompatCatalog {
     catalog_with_object_identity(tools, registrations)
 }
 
+/// Read-only catalogue from a caller's explicit discovery roots. This is not
+/// write authority: Settings re-observes the live root and registration in
+/// its original confirmation path. The isolated UI fixture uses this same
+/// builder without reading any installed user or system tool directories.
+#[cfg(target_os = "linux")]
+pub fn global_compat_catalog_from_root(root: &Path, dirs: impl IntoIterator<Item = PathBuf>)
+    -> GlobalCompatCatalog
+{
+    let (tools, registrations) = registry_from_candidates(local::compat::compat_tools_in(root, dirs));
+    catalog_with_object_identity(tools, registrations)
+}
+
 #[cfg(target_os = "linux")]
 fn catalog_with_object_identity(tools: Vec<DiscoveredTool>, registrations: Vec<CompatToolRegistration>)
     -> GlobalCompatCatalog
