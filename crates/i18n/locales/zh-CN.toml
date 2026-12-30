@@ -7695,3 +7695,14 @@
 "Sale ended" = "销售已结束"
 "Not yet available" = "尚未开始"
 "Check result before retrying: capture cancelled after dispatch." = "先核对结果再重试：截图请求发出后取消。"
+
+# Compact OSK labels for combined emoji when no exact glyph is available.
+"Heart" = "爱心"
+"China flag" = "中国旗"
+"Pride flag" = "彩虹旗"
+"Dev" = "开发者"
+"Wave" = "挥手"
+"Thumb up" = "点赞"
+"Thumb down" = "拇指向下"
+"Clap" = "鼓掌"
+"Thanks" = "合十"
