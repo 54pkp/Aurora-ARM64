@@ -935,6 +935,9 @@ pub(crate) fn paint_performance_slider(
     let rail_clip = Rect::from_min_max(pos2(rect.left(), rail_clip_top), rect.right_bottom())
         .intersect(visible);
     let rail_painter = p.with_clip_rect(rail_clip);
+    // Invalid projections must look disabled and issue no input target.
+    // Only a normalized finite fraction from the typed host admits a thumb.
+    let fraction = fraction.filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
     let travel = if let Some(fraction) = fraction {
         primitives::paint_sp_slider_control(&rail_painter, rail, fraction,
             None, focused, false, s, true, motion)
@@ -1478,17 +1481,18 @@ mod tests {
                 ui::install_fonts(&ctx);
                 let value = "120 FPS (119.88 Hz)";
                 let title = "FPS limit";
-                for fraction in [Some(0.0), Some(0.625), Some(1.0), None] {
+                for fraction in [Some(0.0), Some(0.625), Some(1.0), None, Some(f32::NAN), Some(-0.01), Some(1.01)] {
+                     let admitted = fraction.filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
                     let mut bar = Rect::NOTHING;
                     let mut row = Rect::NOTHING;
                     let mut overlay = Rect::NOTHING;
-                    let caption = if fraction.is_some() { value } else { "Off (119.88 Hz)" };
+                    let caption = if admitted.is_some() { value } else { "Off (119.88 Hz)" };
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), ..Default::default()
                     }, |ui| {
                         let height = paired_performance_row_height(ui.painter(), width * s, s, title, caption);
                         row = Rect::from_min_size(pos2(36.0, 28.0), vec2(width * s, height * s));
-                        if width < 150.0 && fraction.is_some() { assert!(height > 76.0); }
+                        if width < 150.0 && admitted.is_some() { assert!(height > 76.0); }
                         bar = paint_performance_slider(ui.painter(), row, title, caption, fraction,
                             &["24", "120"], false, s, None);
                         if width >= 299.0 {
@@ -1519,7 +1523,7 @@ mod tests {
                         Shape::Circle(c) if rail.expand(12.0 * s).contains(c.center) => Some(c.center),
                         _ => None,
                     }).collect();
-                    if let Some(fraction) = fraction {
+                    if let Some(fraction) = admitted {
                         assert!((bar.left() - rail.left() - 12.0 * s).abs() < 0.001);
                         assert!((rail.right() - bar.right() - 12.0 * s).abs() < 0.001);
                         assert!(circles.iter().any(|c| (c.x - (bar.left() + bar.width() * fraction)).abs() < 0.001));
