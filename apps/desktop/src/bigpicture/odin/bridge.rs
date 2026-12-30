@@ -75,11 +75,18 @@ enum Event {
 /// via `plumber::INVALIDATED` in response to pre-sleep `PAUSE` before releasing the
 /// `logind` sleep delay inhibitor fd.
 const PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(400);
+const COMMAND_WRITE_TIMEOUT: Duration = Duration::from_millis(8);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PauseWait {
+    Ended,
+    TimedOut,
+}
 
 #[derive(Default)]
 struct PauseState {
     active: bool,
-    invalidated_seq: u64,
+    control_seq: u64,
 }
 
 struct PauseSync {
@@ -92,19 +99,19 @@ impl PauseSync {
         Arc::new(Self {
             state: Mutex::new(PauseState {
                 active: true,
-                invalidated_seq: 0,
+                control_seq: 0,
             }),
             cv: Condvar::new(),
         })
     }
 
     fn snapshot_seq(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).invalidated_seq
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).control_seq
     }
 
-    fn notify_invalidated(&self) {
+    fn notify_control(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.invalidated_seq = guard.invalidated_seq.wrapping_add(1);
+        guard.control_seq = guard.control_seq.wrapping_add(1);
         self.cv.notify_all();
     }
 
@@ -114,13 +121,12 @@ impl PauseSync {
         self.cv.notify_all();
     }
 
-    fn wait_confirmed(&self, before_seq: u64, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
+    fn wait_for_control(&self, before_seq: u64, deadline: Instant) -> std::result::Result<(), PauseWait> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.active && guard.invalidated_seq == before_seq {
+        while guard.active && guard.control_seq == before_seq {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                return Err(PauseWait::TimedOut);
             }
             let (next, res) = self
                 .cv
@@ -131,7 +137,13 @@ impl PauseSync {
                 break;
             }
         }
-        !guard.active || guard.invalidated_seq != before_seq
+        if !guard.active {
+            Err(PauseWait::Ended)
+        } else if guard.control_seq == before_seq {
+            Err(PauseWait::TimedOut)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -313,7 +325,7 @@ impl Bridge {
             return Err("menu control is not enabled".into());
         }
         let (socket, child) = UnixStream::pair()?;
-        socket.set_write_timeout(Some(Duration::from_millis(8)))?;
+        socket.set_write_timeout(Some(COMMAND_WRITE_TIMEOUT))?;
         let mut receiver = socket.try_clone()?;
         let (tx, events) = mpsc::sync_channel(64);
         let lost = Arc::new(AtomicBool::new(false));
@@ -340,8 +352,11 @@ impl Bridge {
                     let mut buf = [0];
                     let mut sending = receipt.is_some() && tx.try_send(Event::Ready).is_ok();
                     if sending {
+                        reader_pause_sync.notify_control();
                         wake.request();
                     } else {
+                        reader_lost.store(true, Ordering::Release);
+                        reader_pause_sync.notify_ended();
                         let _ = receiver.shutdown(std::net::Shutdown::Write);
                     }
                     let mut capture = None;
@@ -369,7 +384,6 @@ impl Bridge {
                             Event::Captured(epoch.clone())
                         } else if code == plumber::INVALIDATED {
                             observe_capture(&mut capture, code);
-                            reader_pause_sync.notify_invalidated();
                             Event::Invalidated
                         } else if code == Key::Keyboard as u8
                             && !capture.as_ref().is_some_and(CaptureEpoch::is_live)
@@ -390,19 +404,27 @@ impl Bridge {
                         } else {
                             continue;
                         };
+                        let is_reset_receipt = matches!(&event, Event::Invalidated);
                         if tx.try_send(event).is_err() {
                             // Keep draining ownership notifications, even if
                             // the UI has gone away during an in-flight write.
                             observe_capture(&mut capture, plumber::RELEASED);
                             reader_lost.store(true, Ordering::Release);
+                            reader_pause_sync.notify_ended();
                             sending = false;
                             let _ = receiver.shutdown(std::net::Shutdown::Write);
+                            wake.request();
                             continue;
+                        }
+                        if is_reset_receipt {
+                            // A woken PAUSE waiter must be able to drain the receipt.
+                            reader_pause_sync.notify_control();
                         }
                         wake.request();
                     }
                     observe_capture(&mut capture, plumber::RELEASED);
                     reader_lost.store(true, Ordering::Release);
+                    reader_pause_sync.notify_ended();
                     wake.request(); // close any live route before waiting for recovery
                     let needs_rescue = match process.wait() {
                         Ok(status) => !status.success() || receipt.as_ref().is_some_and(plumber::Receipt::owns_mode),
@@ -429,26 +451,67 @@ impl Bridge {
     }
 
     pub(super) fn invalidate(&mut self, paused: bool) {
-        let before_seq = if paused {
-            self.pause_sync.as_ref().map(|sync| sync.snapshot_seq())
-        } else {
-            None
-        };
-        let was_sent = self.reset.sent;
         self.reset.invalidate(paused);
-        self.flush_reset();
-        if paused
-            && !was_sent
-            && self.reset.sent
-            && !self.lost.load(Ordering::Acquire)
-            && let (Some(sync), Some(seq)) = (self.pause_sync.as_ref(), before_seq)
-        {
-            if !sync.wait_confirmed(seq, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT) {
-                eprintln!(
-                    "aurora-menu-input: pre-sleep PAUSE confirmation timed out after {} ms",
-                    PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT.as_millis()
-                );
+        let Some(sync) = self.pause_sync.clone().filter(|_| paused) else {
+            self.flush_reset();
+            return;
+        };
+        let deadline = Instant::now() + PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT;
+        if self.confirm_pause_until(&sync, deadline) == Err(PauseWait::TimedOut) {
+            eprintln!(
+                "aurora-menu-input: pre-sleep PAUSE confirmation timed out after {} ms",
+                PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT.as_millis()
+            );
+        }
+    }
+
+    fn confirm_pause_until(
+        &mut self,
+        sync: &PauseSync,
+        deadline: Instant,
+    ) -> std::result::Result<(), PauseWait> {
+        loop {
+            // Take the wake sequence before dequeuing, so publication between
+            // an empty queue and waiting cannot be missed. A wake is not a
+            // receipt: only the ordered Invalidated event can retire a reset.
+            let before = sync.snapshot_seq();
+            loop {
+                if self.lost.load(Ordering::Acquire) {
+                    return Err(PauseWait::Ended);
+                }
+                if Instant::now() >= deadline {
+                    return Err(PauseWait::TimedOut);
+                }
+                match self.events.try_recv() {
+                    Ok(Event::Ready) if !self.reset.ready => self.reset.ready = true,
+                    Ok(Event::Invalidated) if self.reset.sent => self.reset.sent = false,
+                    // PAUSE revoked the capture; never dispatch queued input here.
+                    Ok(Event::Captured(_) | Event::Press(..) | Event::Replay(..) | Event::Screenshot(..)) => {}
+                    Ok(Event::Ended) | Err(mpsc::TryRecvError::Disconnected) => return Err(PauseWait::Ended),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    // Malformed controls fail closed, without overtaking a reset.
+                    Ok(Event::Ready | Event::Invalidated) => {
+                        self.lost.store(true, Ordering::Release);
+                        let _ = self.socket.shutdown(std::net::Shutdown::Write);
+                        return Err(PauseWait::Ended);
+                    }
+                }
             }
+            if !self.reset.pending && !self.reset.sent {
+                return Ok(());
+            }
+            // Flush only after draining the previous receipt. Reserve the
+            // socket's bounded write time out of the same total PAUSE budget.
+            if self.reset.ready && !self.reset.sent {
+                if deadline.saturating_duration_since(Instant::now()) <= COMMAND_WRITE_TIMEOUT {
+                    return Err(PauseWait::TimedOut);
+                }
+                self.flush_reset();
+                if self.lost.load(Ordering::Acquire) {
+                    return Err(PauseWait::Ended);
+                }
+            }
+            sync.wait_for_control(before, deadline)?;
         }
     }
 
@@ -965,30 +1028,135 @@ mod tests {
 
     #[test]
     fn pre_sleep_pause_confirms_invalidated_within_timeout_and_bounds_stall() {
+        let (socket, mut guard) = UnixStream::pair().unwrap();
+        guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (tx, events) = mpsc::channel();
         let sync = PauseSync::new_active();
-        let before = sync.snapshot_seq();
-        let worker_sync = Arc::clone(&sync);
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
-            worker_sync.notify_invalidated();
+        let mut bridge = Bridge {
+            socket,
+            events,
+            reset: Reset::default(),
+            lost: Arc::default(),
+            pause_sync: Some(sync.clone()),
+        };
+        tx.send(Event::Ready).unwrap();
+        let reply = tx.clone();
+        let worker_sync = sync.clone();
+        let worker = std::thread::spawn(move || {
+            let mut cmd = [0];
+            guard.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd, [plumber::PAUSE]);
+            reply.send(Event::Invalidated).unwrap();
+            worker_sync.notify_control();
+            guard
         });
-        assert!(sync.wait_confirmed(before, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT));
-        handle.join().unwrap();
+        bridge.invalidate(true);
+        let _guard = worker.join().unwrap();
+        assert!(bridge.reset.ready && bridge.reset.paused);
+        assert!(!bridge.reset.pending && !bridge.reset.sent);
 
-        // When the guard never replies, wait_confirmed returns false within the bound.
-        let stalled_seq = sync.snapshot_seq();
-        let started = Instant::now();
-        assert!(!sync.wait_confirmed(stalled_seq, Duration::from_millis(25)));
-        assert!(started.elapsed() >= Duration::from_millis(20));
+        // A fresh PAUSE with no receipt spends only its remaining deadline.
+        bridge.reset.invalidate(true);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        assert_eq!(bridge.confirm_pause_until(&sync, deadline), Err(PauseWait::TimedOut));
+        assert!(Instant::now() >= deadline);
+        assert!(bridge.reset.sent, "a timeout does not fabricate a receipt");
 
-        // Guard exit unblocks waiting immediately.
-        let exit_sync = Arc::clone(&sync);
-        let exit_handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            exit_sync.notify_ended();
-        });
-        assert!(sync.wait_confirmed(stalled_seq, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT));
-        exit_handle.join().unwrap();
+        // EOF/overflow releases a waiter before guard recovery has finished.
+        // Keep the event sender alive, as the real reader does during rollback.
+        let exit_sync = sync.clone();
+        let worker = std::thread::spawn(move || exit_sync.notify_ended());
+        assert_eq!(
+            bridge.confirm_pause_until(&sync, Instant::now() + PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT),
+            Err(PauseWait::Ended),
+        );
+        worker.join().unwrap();
+        assert!(bridge.reset.sent);
+        drop(tx);
+    }
+
+    #[test]
+    fn m29h_pre_sleep_pause_flushes_and_confirms_after_inflight_resync() {
+        for queued in [true, false] {
+            let (socket, mut guard) = UnixStream::pair().unwrap();
+            guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let (tx, events) = mpsc::channel();
+            let sync = PauseSync::new_active();
+            let mut bridge = Bridge {
+                socket,
+                events,
+                reset: Reset::default(),
+                lost: Arc::default(),
+                pause_sync: Some(sync.clone()),
+            };
+            tx.send(Event::Ready).unwrap();
+            bridge.next_press(false).unwrap();
+            bridge.invalidate(false);
+            let mut cmd = [0];
+            guard.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd, [plumber::RESYNC]);
+            bridge.acquire();
+            assert!(bridge.reset.acquire_pending);
+
+            if queued {
+                tx.send(Event::Invalidated).unwrap();
+                sync.notify_control();
+            }
+            let reply = tx.clone();
+            let worker = std::thread::spawn(move || {
+                if !queued {
+                    guard.set_read_timeout(Some(Duration::from_millis(15))).unwrap();
+                    assert!(matches!(
+                        guard.read_exact(&mut cmd).unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ), "PAUSE overtook RESYNC");
+                    guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    reply.send(Event::Invalidated).unwrap();
+                    sync.notify_control();
+                }
+                guard.read_exact(&mut cmd).unwrap();
+                assert_eq!(cmd, [plumber::PAUSE]);
+                reply.send(test_press(Key::Guide as u8)).unwrap();
+                reply.send(Event::Invalidated).unwrap();
+                sync.notify_control();
+                guard
+            });
+            bridge.invalidate(true);
+            let mut guard = worker.join().unwrap();
+            assert!(bridge.reset.paused && !bridge.reset.pending && !bridge.reset.sent);
+            assert!(!bridge.reset.acquire_pending);
+            assert_eq!(bridge.next_press(false), Ok(None));
+            guard.set_nonblocking(true).unwrap();
+            assert_eq!(guard.read(&mut cmd).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+
+        // If the previous receipt stalls, do not put PAUSE on the wire
+        // in parallel or discard its pending intent.
+        let (socket, mut guard) = UnixStream::pair().unwrap();
+        guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (tx, events) = mpsc::channel();
+        let sync = PauseSync::new_active();
+        let mut bridge = Bridge {
+            socket,
+            events,
+            reset: Reset::default(),
+            lost: Arc::default(),
+            pause_sync: Some(sync.clone()),
+        };
+        tx.send(Event::Ready).unwrap();
+        bridge.next_press(false).unwrap();
+        bridge.invalidate(false);
+        let mut cmd = [0];
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::RESYNC]);
+        bridge.reset.invalidate(true);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        assert_eq!(bridge.confirm_pause_until(&sync, deadline), Err(PauseWait::TimedOut));
+        assert!(Instant::now() >= deadline);
+        assert!(bridge.reset.pending && bridge.reset.sent);
+        guard.set_nonblocking(true).unwrap();
+        assert_eq!(guard.read(&mut cmd).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(tx);
     }
 
     #[test]
@@ -1032,11 +1200,21 @@ mod tests {
         assert_eq!(cmd, [plumber::ACQUIRE]);
 
         // Paused bridge ignores acquire requests; RETIRE cancels any queued acquire.
+        let sync = PauseSync::new_active();
+        bridge.pause_sync = Some(sync.clone());
+        let reply = tx.clone();
+        let pause = std::thread::spawn(move || {
+            let mut cmd = [0];
+            guard.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd, [plumber::PAUSE]);
+            reply.send(Event::Invalidated).unwrap();
+            sync.notify_control();
+            guard
+        });
         bridge.invalidate(true);
-        guard.read_exact(&mut cmd).unwrap();
-        assert_eq!(cmd, [plumber::PAUSE]);
+        let mut guard = pause.join().unwrap();
+        assert!(!bridge.reset.sent);
         bridge.acquire();
-        tx.send(Event::Invalidated).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         assert!(guard.read_exact(&mut cmd).is_err());
 
