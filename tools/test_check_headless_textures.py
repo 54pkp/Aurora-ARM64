@@ -28,6 +28,81 @@ def codes(body: str):
 
 
 class TextureLintTests(unittest.TestCase):
+    def test_loop_local_cache_consumes_outer_context(self):
+        alloc = "let mut tex = crate::test_textures::FrameTextures::default();"
+        frame = "let mut img = surface.run_ui(input, |_| {});"
+        for head in ["for item in cases", "while again()", "loop"]:
+            for statements in [alloc + frame, frame + alloc]:
+                with self.subTest(head=head, statements=statements):
+                    body = ("fn draw() { let surface = egui::Context::default(); "
+                            + head + " {" + statements + "tex.with_frame(&mut img, |_| {}); } }")
+                    self.assertEqual(codes(body), ["loop-cache-reset"])
+
+    def test_loop_context_cache_scope_and_consumer_controls(self):
+        alloc = "let mut tex = FrameTextures::default();"
+        ctx = "let surface = egui::Context::default();"
+        frame = "let mut img = surface.end_pass();"
+        finish = "tex.finish(&mut img);"
+        cases = [
+            "for x in xs {" + ctx + alloc + frame + finish + "}",
+            ctx + alloc + "for x in xs {" + frame + finish + "}",
+            ctx + "for x in xs {" + alloc + frame + "finish_frame(&surface, &mut img);}",
+            ctx + "for x in xs {" + alloc + frame +
+            "sampler.apply(img.textures_delta); tex.finish(&mut unrelated);}",
+            ctx + "for surface in other_contexts {" + alloc + frame + finish + "}",
+            "{" + ctx + "} for x in xs {" + alloc + frame + finish + "}",
+            ctx + "for x in xs { let surface = next_context(); " + alloc + frame + finish + "}",
+            ctx + "for x in xs {" + alloc + " let mut tex = persistent(); " + frame + finish + "}",
+            ctx + "for x in xs {" + alloc + frame + "let mut img = next_frame(); " + finish + "}",
+            ctx + "for x in xs {" + alloc + frame + "{ let mut tex = persistent();" + finish + "}}",
+            ctx.replace("let surface", "let mut surface") + "for x in xs {" + alloc + frame + finish
+            + "surface = egui::Context::default();}",
+            ctx + "for x in xs {" + alloc + "std::mem::swap(&mut tex, &mut resident);" + frame + finish + "}",
+            ctx + "for x in xs {let (surface, _) = another_pair(); " + alloc + frame + finish + "}",
+            ctx + "for x in xs {contexts.iter().for_each(|surface| {" + alloc + frame + finish + "});}",
+            ctx.replace("egui::Context", "unrelated::Context") + "for x in xs {" + alloc + frame + finish + "}",
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                self.assertNotIn("loop-cache-reset", codes("fn draw() {" + body + "}"))
+
+    def test_loop_helper_resets_only_its_own_consumed_frame_cache(self):
+        body = """struct Harness<'a> { source: &'a egui::Context, cache: FrameTextures }
+        impl Harness<'_> {
+            fn step(&mut self) {
+                let mut paint = self.source.run_ui(input, |ui| render(ui));
+                self.cache.finish(&mut paint);
+            }
+        }
+        fn render_cases() {
+            let native = egui::Context::default();
+            for row in inputs {
+                let mut harness = Harness {
+                    source: &native,
+                    cache: crate::test_textures::FrameTextures::default(),
+                };
+                harness.step();
+            }
+        }"""
+        self.assertEqual([(f.code, f.line) for f in findings(body)], [("loop-cache-reset", 13)])
+        for modified in [
+            body.replace("let mut harness", "let native = egui::Context::default(); let mut harness"),
+            body.replace("self.cache.finish(&mut paint)", "finish_frame(self.source, &mut paint)"),
+            body.replace("self.cache.finish(&mut paint)", "actual_sampler.apply(paint.textures_delta)"),
+            body.replace("Harness {\n", "Unrelated {\n"),
+            body.replace("self.cache.finish", "self.other.finish"),
+            body.replace("self.source.run_ui", "self.other.run_ui"),
+            body.replace("let mut paint = self.source", "let mut paint = other.source"),
+            body.replace("for row in inputs", "for (native, row) in inputs"),
+            body.replace("harness.step();", "drop(harness);"),
+            body.replace("harness.step();", "harness.cache = retain(&mut saved); harness.step();"),
+            body.replace("let native = egui::Context::default();",
+                         "struct Harness<'a> { source: &'a egui::Context, cache: FrameTextures } "
+                         "impl Harness<'_> { fn step(&mut self) {} } let native = egui::Context::default();"),
+        ]:
+            with self.subTest(body=modified):
+                self.assertNotIn("loop-cache-reset", codes(modified))
+
     def test_m28lh_saver_native_touch_wildcard_frame(self):
         # M28LH real drop panic: screen_saver fixture discarded the output.
         body = """fn touch() {
