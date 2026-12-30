@@ -2437,7 +2437,8 @@ impl Menu {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let target = target.filter(|choice| {
-            !moved || !matches!(choice, steam_ui::main_menu::MainMenuTarget::Guides(_))
+            use steam_ui::main_menu::MainMenuTarget::{Guides, GuidesUnavailable};
+            !moved || !matches!(choice, Guides(..) | GuidesUnavailable(..))
         });
         target
     }
@@ -2566,24 +2567,42 @@ struct RunningGuidesIdentity {
 impl RunningGuidesIdentity {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn current(state: &client::State, app: AppId) -> Option<Self> {
-        Self::observed(state, app, crate::builtin::hub::native_reader_owner(state)?)
+        Self::classify(state, app, crate::builtin::hub::native_reader_owner(state)).ok()
     }
 
     fn card(self) -> RunningCardScope {
         RunningCardScope { owner: self.owner, login: self.login, app: self.app, revision: self.playing_revision }
     }
 
-    fn observed(state: &client::State, app: AppId, (owner, generation): (SteamId, u64)) -> Option<Self> {
-        if app == 0
-            || owner == 0 || owner != state.steam_id || generation == 0
-            || state.launch_epoch == 0 || !state.online()
-            || state.playing != Some(app)
-            || state.playing_revision == 0
-            || state.launching.is_some()
+    fn return_card_current(self, state: &client::State) -> bool {
+        state.phase == client::state::Phase::LoggedIn && state.launching.is_none()
+            && RunningCardScope::current(state, self.app) == Some(self.card())
+    }
+
+    #[cfg(test)]
+    fn observed(state: &client::State, app: AppId, receipt: (SteamId, u64)) -> Option<Self> {
+        Self::classify(state, app, Some(receipt)).ok()
+    }
+
+    fn classify(
+        state: &client::State, app: AppId, receipt: Option<(SteamId, u64)>,
+    ) -> Result<Self, steam_ui::main_menu::RunningGuidesBlock> {
+        use steam_ui::main_menu::RunningGuidesBlock as Block;
+        if app == 0 || state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+            || state.launch_epoch == 0 || state.playing != Some(app)
+            || state.playing_revision == 0 || state.launching.is_some()
         {
-            return None;
+            return Err(Block::Session);
         }
-        Some(Self {
+        match state.link {
+            client::Link::Offline => return Err(Block::Offline),
+            client::Link::Reconnecting { .. } => return Err(Block::Reconnecting),
+            client::Link::Online => {}
+        }
+        let (owner, generation) = receipt
+            .filter(|&(owner, generation)| owner == state.steam_id && generation != 0)
+            .ok_or(Block::Session)?;
+        Ok(Self {
             owner, login: state.launch_epoch, generation, app, playing_revision: state.playing_revision,
         })
     }
@@ -2632,14 +2651,21 @@ impl RunningGuidesOrigin {
             && RunningGuidesIdentity::current(&f.app.state, self.app()) == Some(self.session)
     }
 
-    pub(super) fn reader_current(self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    /// Return-only scope deliberately excludes reader receipt/generation but
+    /// still requires the exact signed running card. It cannot authorize data.
+    pub(super) fn return_current(self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        let state = &f.app.state;
+        if !self.session.return_card_current(state) || ui.ctx().viewport_id() != self.viewport { return false; }
         let surface = match self.surface {
             super::PictureSurface::Drawer => super::PictureSurface::Pages,
             other => other,
         };
-        self.session_current(ui, f) && bp.surface == surface
-            && bp.page_focus_epoch == self.page_epoch.wrapping_add(1)
+        bp.surface == surface && bp.page_focus_epoch == self.page_epoch.wrapping_add(1)
             && bp.stack.len() == self.stack_depth + 1
+    }
+
+    pub(super) fn reader_current(self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        self.session_current(ui, f) && self.return_current(bp, ui, f)
     }
 
     fn restored_menu(self, now: f64) -> Menu {
@@ -2647,7 +2673,7 @@ impl RunningGuidesOrigin {
     }
 
     pub(super) fn restore(self, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
-        if !self.reader_current(bp, ui, f) || !Self::input_visible(bp, ui, f) || bp.menu.is_some() {
+        if !self.return_current(bp, ui, f) || !Self::input_visible(bp, ui, f) || bp.menu.is_some() {
             return;
         }
         bp.back(f.now);
@@ -2672,7 +2698,8 @@ impl Menu {
             return None;
         }
         let current = match self.view {
-            View::RunningGame(app) if active && RunningGuidesOrigin::input_visible(bp, ui, f) => {
+            View::RunningGame(app) if active && self.running_card_current(&f.app.state, app)
+                && RunningGuidesOrigin::input_visible(bp, ui, f) => {
                 RunningGuidesIdentity::current(&f.app.state, app).map(|session| RunningGuidesOrigin {
                     session, viewport: ui.ctx().viewport_id(), surface: bp.surface,
                     page_epoch: bp.page_focus_epoch, stack_depth: bp.stack.len(),
@@ -2700,6 +2727,34 @@ impl Menu {
 #[cfg(test)]
 mod running_guides_identity_tests {
     use super::*;
+
+    #[test]
+    fn w52_running_entry_offline_revokes_reader_but_not_same_card_return() {
+        use steam_ui::main_menu::RunningGuidesBlock as Block;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn; state.link = client::Link::Online;
+        state.steam_id = 101; state.launch_epoch = 2; state.playing = Some(42);
+        state.playing_revision = 17;
+        let source = RunningGuidesIdentity::classify(&state, 42, Some((101, 9))).unwrap();
+        assert_eq!(running_achievement_notice(&state, 42, false), None);
+        for (link, reason) in [(client::Link::Offline, Block::Offline),
+            (client::Link::Reconnecting { attempt: 1, retry_in: 3 }, Block::Reconnecting)] {
+            state.link = link;
+            assert_eq!(RunningGuidesIdentity::classify(&state, 42, Some((101, 9))), Err(reason));
+            assert_eq!(running_achievement_notice(&state, 42, false), Some(reason));
+            assert!(source.return_card_current(&state));
+        }
+        state.link = client::Link::Online;
+        assert_eq!(RunningGuidesIdentity::classify(&state, 42, None), Err(Block::Session));
+        assert!(source.return_card_current(&state));
+        assert_eq!(running_achievement_notice(&state, 42, true), Some(Block::Session));
+        state.playing_revision += 1;
+        assert!(!source.return_card_current(&state));
+        state.playing_revision -= 1; state.steam_id = 202;
+        assert!(!source.return_card_current(&state));
+        state.steam_id = 101; state.launch_epoch += 1;
+        assert!(!source.return_card_current(&state));
+    }
 
     #[test]
     fn w20_running_guides_retires_signed_scope_when_login_or_same_game_revision_changes() {
@@ -3492,7 +3547,7 @@ fn w52_guide_recording_covered_settings_route_keeps_seal_and_review_unspent() {
             let parent = bp.page();
             let mut game = MainMenuRunningGame {
                 app_id: scope.app, name: "Fixture game".into(), icon_uri: None,
-                in_game: true, can_resume: true, notes_available: false,
+                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false,
                 recording_available: true, recording: None, can_switch_windows: false,
             };
             game.recording_available = running_recording_destination(surface, false, identity, Some(identity)).is_some();
@@ -3640,7 +3695,7 @@ fn w29_running_achievement_ticket_rejects_login_owner_revision_and_wrong_game(){
     state.playing=Some(43);assert!(!origin.identity_current(&state,&ctx));state.playing=Some(42);
     state.launching=Some(42);assert!(!origin.identity_current(&state,&ctx));
     let action=map_main_menu_target(steam_ui::main_menu::MainMenuTarget::Achievements(42),&state);
-    assert!(matches!(action,MenuAction::RunningAchievements(42)));
+    assert!(matches!(action,MenuAction::RunningAchievements(42, None)));
 }
 fn menu_id(key: &str) -> Id {
     Id::unique(("bp-menu", key))
@@ -4243,8 +4298,10 @@ pub(super) fn show_with_picture_scale(
         let cue = match &action {
             Some(MenuAction::Cancel) => Some(Cue::Back),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Some(MenuAction::RunningGuides(_)) => None,
-            Some(MenuAction::RunningAchievements(_)) => None,
+            Some(MenuAction::RunningGuides(..) | MenuAction::RunningGuidesUnavailable(..)) => None,
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            Some(MenuAction::RunningGuidesNoticeUnavailable) => None,
+            Some(MenuAction::RunningAchievements(..)) => None,
             Some(_) => Some(Cue::Confirm),
             None if cue_direction && menu.focus.moved && menu.focus.current != cue_before => Some(Cue::FocusMove),
             None => None,
@@ -4255,17 +4312,39 @@ pub(super) fn show_with_picture_scale(
     }
     match action {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Some(MenuAction::RunningGuides(id)) => {
-            if let Some(origin) = guide_origin.filter(|origin| origin.app() == id)
-                && super::screens::hub_reader::open_from_running(bp, ui, f, id, origin)
-            {
-                super::nav_sound::play_input_cue(
-                    ui.ctx(), super::nav_sound::Cue::Confirm, menu.nav_sounds,
-                );
-                // Do not put the taken menu back over the new Pages surface.
-                return;
+        Some(MenuAction::RunningGuides(id, generation)) => {
+            if let Some(origin) = guide_origin.filter(|origin| {
+                origin.app() == id && Some(origin.generation()) == generation
+            }) {
+                if super::screens::hub_reader::open_from_running(bp, ui, f, id, origin) {
+                    super::nav_sound::play_input_cue(
+                        ui.ctx(), super::nav_sound::Cue::Confirm, menu.nav_sounds,
+                    );
+                    // Do not put the taken menu back over the new Pages surface.
+                    return;
+                }
+                if menu.running_card_current(&f.app.state, id)
+                    && RunningGuidesOrigin::input_visible(bp, ui, f)
+                {
+                    let reason = native_running_guides(&f.app.state, id)
+                        .err().unwrap_or(steam_ui::main_menu::RunningGuidesBlock::Session);
+                    f.actions.push(Action::Toast(reason.label(t!("Guides"))));
+                }
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(MenuAction::RunningGuidesUnavailable(id, reason)) => {
+            // A and the primary contact close through the same painted row
+            // gate. This row can explain, but can never open a reader.
+            if menu.view == View::RunningGame(id) && menu.running_card_current(&f.app.state, id)
+                && RunningGuidesOrigin::input_visible(bp, ui, f)
+                && native_running_guides(&f.app.state, id) == Err(reason)
+            {
+                f.actions.push(Action::Toast(reason.label(t!("Guides"))));
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Some(MenuAction::RunningGuidesNoticeUnavailable) => {}
         #[cfg(target_os = "linux")]
         Some(MenuAction::CurrentGameMedia(id)) => {
             if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::CurrentGameMedia) {
@@ -4296,8 +4375,12 @@ pub(super) fn show_with_picture_scale(
                 }
             }
         }
-        Some(MenuAction::RunningAchievements(id)) => {
-            if let Some(origin)=RunningAchievementOrigin::from_row(&menu,bp,ui,f,id,active)
+        Some(MenuAction::RunningAchievements(id, notice)) => {
+            // Offline/reconnecting still permits the existing owner-scoped cached page.
+            // A stale paint or invalid session must not open it.
+            if notice != Some(steam_ui::main_menu::RunningGuidesBlock::Session)
+                && running_achievement_notice(&f.app.state, id, f.app.demo || f.app.exiting) == notice
+                && let Some(origin)=RunningAchievementOrigin::from_row(&menu,bp,ui,f,id,active)
                 && origin.open(bp,ui,f){
                 super::nav_sound::play_input_cue(ui.ctx(),super::nav_sound::Cue::Confirm,menu.nav_sounds);
                 return; // exact running page now owns the input, not the old menu
@@ -4675,12 +4758,16 @@ enum MenuAction {
     Tab(Tab),
     Page(Page),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    RunningGuides(AppId),
+    RunningGuides(AppId, Option<u64>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    RunningGuidesUnavailable(AppId, steam_ui::main_menu::RunningGuidesBlock),
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    RunningGuidesNoticeUnavailable,
     RunningDetails(AppId),
     #[cfg(target_os = "linux")]
     CurrentGameMedia(AppId),
     RunningController(AppId),
-    RunningAchievements(AppId),
+    RunningAchievements(AppId, Option<steam_ui::main_menu::RunningGuidesBlock>),
     RunningNotes(AppId),
     RunningRecording(AppId),
     SaveRunningRecording(crate::app::client_lifecycle::RecordingIdentity, std::time::Instant),
@@ -5554,6 +5641,26 @@ pub(super) fn cached_settings_update_available(ctx: &egui::Context) -> bool {
     true
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_running_guides(
+    state: &client::State, app: AppId,
+) -> Result<Option<u64>, steam_ui::main_menu::RunningGuidesBlock> {
+    RunningGuidesIdentity::classify(state, app, crate::builtin::hub::native_reader_owner(state))
+        .map(|scope| Some(scope.generation))
+}
+
+fn running_achievement_notice(state: &client::State, app: AppId, unavailable: bool) -> Option<steam_ui::main_menu::RunningGuidesBlock> {
+    use steam_ui::main_menu::RunningGuidesBlock as Block;
+    if unavailable || app == 0 || state.phase != client::state::Phase::LoggedIn ||
+        state.steam_id == 0 || state.launch_epoch == 0 || state.playing_revision == 0 ||
+        state.playing != Some(app) || state.launching.is_some() { return Some(Block::Session); }
+    match state.link {
+        client::Link::Offline => Some(Block::Offline),
+        client::Link::Reconnecting { .. } => Some(Block::Reconnecting),
+        client::Link::Online => None,
+    }
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
     app: &super::SteamApp,
@@ -5586,6 +5693,13 @@ fn build_main_menu_model(
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
         can_resume: running_resume_scope(state, bp.playback, bp.in_game(), app_id).is_some(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        guides: if app.demo || app.exiting {
+            Err(steam_ui::main_menu::RunningGuidesBlock::Session)
+        } else { native_running_guides(state, app_id) },
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        guides: Ok(None),
+        achievement_notice: running_achievement_notice(state, app_id, app.demo || app.exiting),
         notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
         // Both destinations navigate without granting capture. The native
         // covered Settings review remains reachable without a Vulkan hook.
@@ -5666,11 +5780,16 @@ fn map_main_menu_target(
         MainMenuTarget::ShortcutDetails(id) => MenuAction::ShortcutDetails(id),
         MainMenuTarget::ResumeGame(id) => MenuAction::ResumeRunningGame(id),
         MainMenuTarget::ControllerSettings(id) => MenuAction::RunningController(id),
-        MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id),
+        MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id, None),
+        MainMenuTarget::AchievementsNotice(id, reason) => MenuAction::RunningAchievements(id, Some(reason)),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        MainMenuTarget::Guides(id) => MenuAction::RunningGuides(id),
+        MainMenuTarget::Guides(id, generation) => MenuAction::RunningGuides(id, generation),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        MainMenuTarget::GuidesUnavailable(id, reason) => MenuAction::RunningGuidesUnavailable(id, reason),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        MainMenuTarget::Guides(id) => MenuAction::Page(Page::Embedded("guides".into(), Some(id.to_string()))),
+        MainMenuTarget::Guides(id, _) => MenuAction::Page(Page::Embedded("guides".into(), Some(id.to_string()))),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        MainMenuTarget::GuidesUnavailable(_, _) => MenuAction::RunningGuidesNoticeUnavailable,
         MainMenuTarget::Notes(id) => MenuAction::RunningNotes(id),
         MainMenuTarget::GameRecording(id) => MenuAction::RunningRecording(id),
         MainMenuTarget::SaveRecentRecording(launch, ticket) => MenuAction::SaveRunningRecording(launch, ticket),
@@ -8701,7 +8820,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: running.map(|app_id| MainMenuRunningGame {
                 app_id, name: "Game".into(), icon_uri: None,
-                in_game: true, can_resume: true, notes_available: false, recording_available: false, recording: None,
+                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
@@ -9008,7 +9127,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, can_resume: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+                in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };
