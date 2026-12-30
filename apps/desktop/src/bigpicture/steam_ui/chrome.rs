@@ -7136,6 +7136,140 @@ mod tests {
     }
 
     #[test]
+    fn w52_m27e_launcher_chrome_scale_switch_and_focus_hits_stay_aligned_across_ppp() {
+        use crate::bigpicture::{
+            steam_skin_switch::ActiveSkin,
+            system::display_ergonomics::ViewScalePreference::{Auto, Manual},
+        };
+
+        let root = egui::ViewportId::ROOT;
+        let flags = Re5Indicators {
+            settings: true, bell: true, battery: true, avatar: true, ..Default::default()
+        };
+        let hints: [(Press, String); 3] = [
+            (Press::Guide, t!("Menu").into()),
+            (Press::A, t!("Select").into()),
+            (Press::B, t!("Back").into()),
+        ];
+
+        for ppp in [1.0_f32, 1.25, 1.42, 2.0] {
+            let ctx = egui::Context::default();
+            install_chrome_footer_test_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+
+            let modes = [
+                (Auto { restore: 1.25 }, 1.38 / ppp, 1.42 / ppp),
+                (Manual(1.25), 1.38 * 1.25 / ppp, 1.38 * 1.25 / ppp),
+                (Manual(1.0), 1.38 / ppp, 1.38 / ppp),
+                (Auto { restore: 1.0 }, 1.38 / ppp, 1.42 / ppp),
+            ];
+            for (mode, picture, expected_chrome) in modes {
+                for (page, page_scale) in [
+                    (Page::Settings, picture),
+                    (Page::Tab(Tab::Home), picture * (5.0 / 6.0)),
+                ] {
+                    bp.stack = vec![page];
+                    let mut raw = egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                    ctx.run_ui(raw, |ui| {
+                        publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, 1.0);
+                        let chrome = standard_launcher_chrome_scale(&mut bp, ui, screen, page_scale, true, false)
+                            .expect("standard root launcher chrome scale");
+                        assert!((chrome - expected_chrome).abs() < 1e-4);
+                        assert_eq!(launcher_footer_view_scale(&bp, ui, screen, page_scale, true, false), Some(chrome));
+                        let top_h = reserved_header_height(&mut bp, ui, screen, page_scale, false);
+                        let bot_h = reserved_footer_height(&mut bp, ui, screen, page_scale);
+                        assert!((top_h * ppp - 40.0 * expected_chrome * ppp).abs() < 1e-2);
+                        assert!((bot_h * ppp - 41.5 * expected_chrome * ppp).abs() < 1e-2);
+
+                        // Header focus/hit rects must match the reserved bar without overlap.
+                        let layout = re5_header_layout_with_text(
+                            screen, chrome, Re5Left::Icon, flags, false, None,
+                            Re5Activity::default(), Re5TextSizing { factor: 1.0, ..Default::default() },
+                        );
+                        let cells = layout.live.expect("live header cells");
+                        assert!((layout.bar_rect.height() - top_h).abs() < 1e-3);
+                        let targets = [
+                            layout.search_rect,
+                            cells.settings.expect("settings cell"),
+                            layout.bell_rect,
+                            cells.avatar_hit.expect("avatar hit cell"),
+                        ];
+                        for (i, rect) in targets.iter().enumerate() {
+                            assert!(rect.is_positive() && layout.bar_rect.contains_rect(*rect));
+                            assert!(targets[..i].iter().all(|other| !rect.intersect(*other).is_positive()));
+                        }
+                    }).textures_delta.clear();
+                }
+            }
+
+            // Real pointer focus/hit test on the live footer across Auto (1.42x) and Manual (1.25x).
+            bp.stack = vec![Page::Settings];
+            let run_footer = |bp: &mut BigPicture, mode, picture, events| {
+                let mut raw = egui::RawInput {
+                    focused: true, screen_rect: Some(screen), events, ..Default::default()
+                };
+                raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                let mut bar_h = 0.0;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, 1.0);
+                    bar_h = reserved_footer_height(bp, ui, screen, picture);
+                    draw_footer_items(bp, ui, picture, screen, true, 1.0, &hints);
+                });
+                out.textures_delta.clear();
+                bar_h
+            };
+            let click_at = |pos, pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let (idx, (_, label)) = hints.iter().enumerate().find(|(_, (p, _))| *p == Press::B).unwrap();
+            let auto_mode = Auto { restore: 1.25 };
+            let manual_mode = Manual(1.25);
+            let mut auto_hit = Rect::NOTHING;
+            for (mode, picture, expected_chrome) in [
+                (auto_mode, 1.38 / ppp, 1.42 / ppp),
+                (manual_mode, 1.38 * 1.25 / ppp, 1.38 * 1.25 / ppp),
+            ] {
+                bp.pointer_hint = None;
+                let scope = footer_action_scope(&bp, &ctx);
+                let bar_h = run_footer(&mut bp, mode, picture, vec![]);
+                assert!((bar_h * ppp - 41.5 * expected_chrome * ppp).abs() < 1e-2);
+                let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
+                let id = Id::unique(("bp-steam-footer", &scope, idx, label));
+                let hit_rect = ctx.read_response(id).expect("painted footer Back target").rect;
+                assert!(bar.contains_rect(hit_rect));
+                if mode == auto_mode {
+                    auto_hit = hit_rect;
+                }
+
+                // Click above the reserved footer band must never trigger a footer press.
+                let above = pos2(hit_rect.center().x, bar.top() - 8.0 / ppp);
+                let _ = run_footer(&mut bp, mode, picture, click_at(above, true));
+                let _ = run_footer(&mut bp, mode, picture, click_at(above, false));
+                assert_eq!(bp.pointer_hint.take(), None);
+
+                // Click on the painted scaled Back target must queue Press::B.
+                let pos = hit_rect.center();
+                let _ = run_footer(&mut bp, mode, picture, click_at(pos, true));
+                let _ = run_footer(&mut bp, mode, picture, click_at(pos, false));
+                assert_eq!(bp.pointer_hint.take(), Some(Press::B));
+            }
+
+            // A press started at Auto (1.42x) must retire if scale switches to Manual (1.25x) before release.
+            bp.pointer_hint = None;
+            let _ = run_footer(&mut bp, auto_mode, 1.38 / ppp, vec![]);
+            let _ = run_footer(&mut bp, auto_mode, 1.38 / ppp, click_at(auto_hit.center(), true));
+            let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(auto_hit.center(), false));
+            assert_eq!(bp.pointer_hint.take(), None);
+        }
+    }
+
+    #[test]
     fn w52_root_chrome_text_keeps_auto_and_manual_same_pass_geometry() {
         use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference::{Auto, Manual}};
         let mut bp = BigPicture::default();
