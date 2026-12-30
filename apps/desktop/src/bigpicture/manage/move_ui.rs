@@ -5051,3 +5051,151 @@ fn w52_m16l_compacted_or_cropped_unverified_source_cannot_open_review() {
     });
     out.textures_delta.clear();
 }
+
+#[cfg(test)]
+#[test]
+fn w53_m28w_move_same_mount_insufficient_removal_and_cancel_report_change() {
+    fn volume(root: &str, mount: u64, mount_point: &str, inode: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root,
+            "canonical": root,
+            "boot": "fixture-boot",
+            "mount": mount,
+            "unique_mount": mount,
+            "mount_point": mount_point,
+            "device": mount,
+            "root_inode": inode,
+            "apps_inode": inode + 1,
+            "apps_device": mount
+        }))
+        .unwrap()
+    }
+
+    // 1. Same-volume multiple libraries share rename domain but are distinct roots.
+    let lib_a = volume("/fixture/shared/LibA", 42, "/fixture/shared", 10);
+    let lib_b = volume("/fixture/shared/LibB", 42, "/fixture/shared", 20);
+    let sd = volume("/fixture/sd/SteamLibrary", 99, "/fixture/sd", 30);
+    assert!(!same_drive(
+        Path::new("/fixture/shared/LibA"),
+        Path::new("/fixture/shared/LibB"),
+        Some(lib_a.canonical_root()),
+        Some(lib_b.canonical_root()),
+    ));
+    assert!(targets_same_mount(Some(&lib_a), Some(&lib_b)));
+    assert!(!targets_same_mount(Some(&lib_a), Some(&sd)));
+    assert_eq!(
+        validate_move_space(SAME_MOUNT_MARGIN - 1, 10 << 30, true),
+        Err(StorageError::Insufficient {
+            required: SAME_MOUNT_MARGIN,
+            available: SAME_MOUNT_MARGIN - 1,
+        })
+    );
+    assert_eq!(validate_move_space(SAME_MOUNT_MARGIN, 10 << 30, true), Ok(SAME_MOUNT_MARGIN));
+
+    // 2. Insufficient space keeps capacity readout visible and Cancel/Recheck reachable at 100% & 150%.
+    let insuf = Err(StorageError::Insufficient {
+        required: SAME_MOUNT_MARGIN,
+        available: SAME_MOUNT_MARGIN - 1,
+    });
+    let status = move_space_status(Some(&insuf), false);
+    assert!(status.contains(&super::install::capacity_bound(SAME_MOUNT_MARGIN, true)));
+    assert!(status.contains(&super::install::capacity_bound(SAME_MOUNT_MARGIN - 1, false)));
+    assert!(move_space_action_readable(Some(&insuf), false));
+    assert_eq!(review_step(false, Some(SAME_MOUNT_MARGIN), Some(&insuf)), ReviewStep::Wait);
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for scale in [1.0_f32, 1.5] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 520.0 * scale));
+            let wanted = [
+                move_footer_label_width(ui, icons::X, t!("Cancel"), scale),
+                move_footer_label_width(ui, icons::DRIVES, t!("Recheck storage"), scale),
+            ];
+            let (_, measure, _) = move_confirm_modal_layout(view, scale, wanted, 300.0 * scale);
+            let space_rows = [
+                move_review_row(
+                    ui,
+                    measure.width(),
+                    move_review_required_line(4 << 30, true).unwrap(),
+                    w::font(17.0 * scale),
+                    egui::Color32::WHITE,
+                ),
+                move_review_row(
+                    ui,
+                    measure.width(),
+                    status.clone(),
+                    w::font_semibold(17.5 * scale),
+                    egui::Color32::WHITE,
+                ),
+            ];
+            let gap = 8.0 * scale;
+            let space_h = move_review_rows_height(&space_rows, gap);
+            let (card, body, [cancel_rect, recheck_rect]) =
+                move_confirm_modal_layout_prioritized(view, scale, wanted, 240.0 * scale, 0.0);
+            assert!(body.height() >= space_h);
+            assert!(paint_move_review_priority(ui, body, &space_rows, gap));
+            assert!(move_footer_label_visible(ui, cancel_rect, card, icons::X, t!("Cancel"), scale));
+            assert!(move_footer_label_visible(
+                ui,
+                recheck_rect,
+                card,
+                icons::DRIVES,
+                t!("Recheck storage"),
+                scale,
+            ));
+        }
+    });
+    out.textures_delta.clear();
+
+    // 3. Device removal refuses dispatch and retires prior selection/return.
+    assert_eq!(
+        review_step(false, Some(SAME_MOUNT_MARGIN), Some(&Err(StorageError::Unavailable))),
+        ReviewStep::Refuse(StorageError::Unavailable)
+    );
+    assert_eq!(
+        review_step(false, Some(SAME_MOUNT_MARGIN), Some(&Err(StorageError::LibraryChanged))),
+        ReviewStep::Refuse(StorageError::LibraryChanged)
+    );
+
+    // 4. Post-cancel file/size/inventory report change invalidates prior review & stop phase.
+    let visit = w39_example_visit();
+    let game = model::InstalledGame {
+        app_id: 91,
+        name: "Fixture".into(),
+        library: "/fixture/shared/LibA".into(),
+        install_dir: "/fixture/shared/LibA/steamapps/common/Fixture".into(),
+        size_on_disk: 4096,
+        last_updated: Some(10),
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let selection = Selection::selected(lib_a, lib_b).unwrap();
+    let now = std::time::Instant::now();
+    let cap = ReviewedSpace { bytes: SAME_MOUNT_MARGIN, valid_until: now + SPACE_REVIEW_TTL };
+    let review = StartMoveReview {
+        visit,
+        inventory: 12,
+        opened_frame: visit.frame,
+        copy: ReviewedCopy::new(&game),
+        destination: PathBuf::from("/fixture/shared/LibB"),
+        selection,
+        same_mount: true,
+        space: SpaceProbe::Ready(Ok(cap)),
+        shader_cache: ShaderProbe::default(),
+        confirming: Some(cap),
+        presented_space_action: None,
+        presented_layout: None,
+    };
+    let next_visit = Visit { frame: visit.frame + 1, ..visit };
+    assert!(review.follows_inventory(next_visit, &game, 12));
+    // File count / size report changed after cancel:
+    let resized = model::InstalledGame { size_on_disk: 8192, ..game.clone() };
+    assert!(!review.follows_inventory(next_visit, &resized, 12));
+    // Inventory revision bumped after cancel rescan:
+    assert!(!review.follows_inventory(next_visit, &game, 13));
+    // Phase advanced during stop confirmation:
+    assert!(!stop_confirmed(true, false, 11, 10, MovePhase::Copying, MovePhase::CopiedSourceRetained));
+    assert!(!stop_confirmed(true, false, 11, 10, MovePhase::CopiedSourceRetained, MovePhase::CancelledSourceRetained));
+}
