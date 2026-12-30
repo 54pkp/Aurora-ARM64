@@ -206,6 +206,15 @@ pub(crate) fn is_permanent_root_item(id:Id)->bool {
         .into_iter().any(|key|main_menu_item_id(key)==id)
 }
 
+// Four public home.steam-menu.* layout captures agree on the unfocused
+// 240 x 48 CSS rows: Library starts at 237.5 CSS, hence Home at 189.5,
+// Settings at 477.5 (269.09 / 678.05 px at DPR 1.42). Centering the eight
+// rows in the real 40/41.5 CSS chrome aperture of a 1920x1080 frame
+// needs about 1.97 CSS px of optical offset. Use the nearest CSS pixel
+// rather than the former symmetric-grid 2.2 / 1.9 conversion, which
+// underpositions the grid after the actual footer clip is accounted for.
+const IDLE_MENU_CENTER_BIAS_CSS: f32 = 2.0;
+
 fn root_center_offset(view_h:f32,logical_h:f32,content_h:f32,bias:f32)->f32 {
     // The actual host aperture can clip an otherwise centered idle grid.
     // Center in the usable height; a short view must scroll from the top.
@@ -1102,7 +1111,7 @@ pub(crate) fn draw_with_shortcut(
         + if has_running { row_h + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
     let top_offset = root_center_offset(viewport.height(),center_h,content_h,
-        idle_grid.map_or(0.0,|g|2.2*g.unit));
+        idle_grid.map_or(0.0, |_| IDLE_MENU_CENTER_BIAS_CSS * s));
     let left_content_h=content_h+top_offset;
     // Clamp before painting as well as after input. On a pane/scale change,
     // the previous extent can otherwise paint an empty last row for one frame.
@@ -2049,7 +2058,7 @@ mod tests {
             let content=8.0*48.0*s+24.0*s;
             let full=content+160.0*s;
             let clipped=content+48.0*s;
-            let bias=2.2*s/1.9;
+            let bias=IDLE_MENU_CENTER_BIAS_CSS*s;
             let offset=root_center_offset(clipped,full,content,bias);
             assert!((offset-(24.0*s+bias)).abs()<0.001);
             assert_eq!(root_center_offset(content-8.0*s,full,content,bias),0.0);
@@ -2903,6 +2912,55 @@ mod tests {
         assert!((home_rect.height() - 68.16).abs() < 0.1, "expected 68.16px pitch, got {}", home_rect.height());
         let settings_top = home_rect.top() + 6.0 * home_rect.height();
         assert!((settings_top - 678.0).abs() < 0.5, "expected row 6 top ≈ 678px, got {settings_top}");
+    }
+
+    #[test]
+    fn m25t_real_root_menu_matches_public_unfocused_rows_without_shrinking_720p() {
+        // home.steam-menu.{default,home,settings,library}.layout.json:
+        // the selected Home has a transformed visual box; derive its
+        // untransformed 48 CSS row from the next untransformed row.
+        let home_css = 237.5 - 48.0;
+        let settings_css = 477.5;
+        for (width, height, picture, expected_scale) in [
+            (1920.0, 1080.0, 1.7665, 1.42),
+            (1280.0, 720.0, 1.0, 1.0),
+        ] {
+            let ctx = egui::Context::default();
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let s = launcher_reference_scale(full, picture, 1.0);
+            assert!((s - expected_scale).abs() < 1e-4);
+            let body = Rect::from_min_max(
+                pos2(full.left(), full.top() + chrome::header_height(full, s)),
+                pos2(full.right(), full.bottom() - chrome::standard_launcher_footer_height(full, s)),
+            );
+            let drawer = Rect::from_min_max(full.min, body.max);
+            let grid = IdleLauncherGrid::from_chrome_body(body, s).unwrap();
+            let model = sample_idle_model(MainMenuRoute::Home);
+            let mut focus = Focus::default();
+            focus.current = Some(main_menu_item_id("home"));
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                assert_eq!(draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                    MainMenuScope::default(), ui, drawer, s, 1.0, 0.0, false, true,
+                    false, false, &model, None, Some(grid), Some(body), false), (None, false));
+                let (home, _) = focus.focused().expect("actually painted Home");
+                assert!(body.contains_rect(home));
+                assert!((home.width() - 240.0 * s).abs() < 0.1);
+                assert!((home.height() - 48.0 * s).abs() < 0.1);
+                let settings_y = home.top() + 6.0 * home.height();
+                if width == 1920.0 {
+                    assert!((home.top() - home_css * 1.42).abs() < 0.5);
+                    assert!((settings_y - settings_css * 1.42).abs() < 0.5);
+                } else {
+                    // No optical calibration may compress the actual
+                    // 720p width/pitch or escape the smaller body.
+                    assert!(home.top() >= body.top());
+                    assert!(settings_y + home.height() <= body.bottom());
+                }
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
