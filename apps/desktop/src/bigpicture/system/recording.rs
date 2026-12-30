@@ -5035,7 +5035,6 @@ impl RecordingManager {
     }
 
     /// Returns `true` while a background clip finalize/remux job is running.
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_saving(&self) -> bool {
         let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight > 0 || !guard.cancel_exits.is_empty()
@@ -5048,7 +5047,6 @@ impl RecordingManager {
         self.take_completed_save_receipt().map(|r| r.result)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn take_completed_save_receipt(&mut self) -> Option<RecordingSaveReceipt> {
         self.sync_async_state();
         let mut status = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
