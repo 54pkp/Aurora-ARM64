@@ -2,10 +2,11 @@
 //! Big Picture / Steam Game Mode (Settings -> Keyboard parity).
 //!
 //! Keeps theme presets, docking / auto-avoid-focus positioning, scale &
-//! opacity, trackpad sensitivity, hover haptics, and enabled input languages
+//! opacity, trackpad sensitivity, keyboard haptics, and enabled input languages
 //! in a self-contained, serializable structure with strict bounds clamping
 //! and backward-compatible fallback deserialization.
 
+use client::pads::haptics::HapticUiStrength;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -281,7 +282,10 @@ pub struct OskPreferences {
     pub scale_pct: u8,
     pub opacity_pct: u8,
     pub trackpad_sensitivity_pct: u8,
+    /// Legacy projection; the explicit keyboard level takes priority.
     pub key_hover_haptics: bool,
+    #[serde(default, deserialize_with = "optional_supported", skip_serializing_if = "Option::is_none")]
+    pub key_haptic_strength: Option<HapticUiStrength>,
     /// LT/RT click the active left/right trackpad key only when enabled.
     /// Older preferences omit this field and retain the prior enabled behavior.
     pub trigger_clicks: bool,
@@ -300,6 +304,7 @@ impl Default for OskPreferences {
             opacity_pct: DEFAULT_OPACITY_PCT,
             trackpad_sensitivity_pct: DEFAULT_TRACKPAD_SENSITIVITY_PCT,
             key_hover_haptics: true,
+            key_haptic_strength: None,
             trigger_clicks: true,
             enabled_languages: Self::default_enabled_languages(),
         }
@@ -307,6 +312,26 @@ impl Default for OskPreferences {
 }
 
 impl OskPreferences {
+    /// Old enabled maps to Medium; old disabled maps to Off. A future unknown
+    /// level is ignored without resetting the rest of the keyboard settings.
+    pub(super) fn haptic_strength(&self) -> HapticUiStrength {
+        self.key_haptic_strength.unwrap_or(if self.key_hover_haptics {
+            HapticUiStrength::Medium
+        } else {
+            HapticUiStrength::Off
+        })
+    }
+
+    pub(super) fn set_haptic_strength(&mut self, strength: HapticUiStrength) -> bool {
+        if self.key_haptic_strength == Some(strength) {
+            return false;
+        }
+        self.key_haptic_strength = Some(strength);
+        // Keep older binaries' hover switch meaningful after an explicit save.
+        self.key_hover_haptics = strength != HapticUiStrength::Off;
+        true
+    }
+
     /// Default enabled input languages (`[ZhCnPinyin, EnUsQwerty]`).
     pub fn default_enabled_languages() -> Vec<OskInputLanguage> {
         vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
@@ -1074,6 +1099,7 @@ mod tests {
             opacity_pct: 85,
             trackpad_sensitivity_pct: 140,
             key_hover_haptics: false,
+            key_haptic_strength: Some(HapticUiStrength::Off),
             trigger_clicks: false,
             enabled_languages: vec![
                 OskInputLanguage::ZhCnPinyin,
@@ -1146,6 +1172,33 @@ mod tests {
         assert_eq!(selected.current_layout, Some(En));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(missing).unwrap()).unwrap(),
             serde_json::json!({"current_layout":"EnUsQwerty"}));
+    }
+
+    #[test]
+    fn keyboard_haptic_level_migrates_and_requires_explicit_readback() {
+        use HapticUiStrength::{High, Medium, Off};
+        let mut legacy = OskPreferences::from_json(r#"{"key_hover_haptics":false,"scale_pct":115}"#);
+        assert_eq!(legacy.haptic_strength(), Off);
+        assert_eq!(legacy.scale_pct, 115);
+        assert_eq!(OskPreferences::from_json(r#"{"key_hover_haptics":true}"#).haptic_strength(), Medium);
+        let future = OskPreferences::from_json(
+            r#"{"key_hover_haptics":false,"key_haptic_strength":"future","scale_pct":115}"#,
+        );
+        assert_eq!(future, legacy);
+        assert_eq!(OskPreferences::from_json(
+            r#"{"key_hover_haptics":false,"key_haptic_strength":"high"}"#,
+        ).haptic_strength(), High);
+        for strength in HapticUiStrength::ALL {
+            assert!(legacy.set_haptic_strength(strength));
+            assert!(!legacy.set_haptic_strength(strength));
+            assert_eq!(legacy.key_hover_haptics, strength != Off);
+            let json = legacy.to_json().unwrap();
+            assert_eq!(OskPreferences::try_from_json(&json).unwrap(), legacy);
+            assert!(legacy.confirms_exact_readback(&json));
+            let mut repaired: serde_json::Value = serde_json::from_str(&json).unwrap();
+            repaired.as_object_mut().unwrap().remove("key_haptic_strength");
+            assert!(!legacy.confirms_exact_readback(&repaired.to_string()));
+        }
     }
 
     #[test]

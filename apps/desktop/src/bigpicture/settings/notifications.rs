@@ -2,6 +2,7 @@
 
 use super::*;
 use super::super::osk;
+use client::pads::haptics::HapticUiStrength;
 use osk_prefs::OskPositionSurface;
 
 #[path = "notification_provider.rs"]
@@ -2594,6 +2595,7 @@ fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeKeyboardChoice {
+    HapticStrength(HapticUiStrength),
     OverlayPosition(OskPositionMode),
     Current(OskInputLanguage),
 }
@@ -2601,6 +2603,7 @@ enum NativeKeyboardChoice {
 impl NativeKeyboardChoice {
     fn apply(self, prefs: &mut OskPreferences) -> bool {
         match self {
+            Self::HapticStrength(strength) => prefs.set_haptic_strength(strength),
             Self::OverlayPosition(mode) => prefs.set_position_for(OskPositionSurface::GameOverlay, mode),
             Self::Current(lang) => prefs.select_layout(lang),
         }
@@ -2679,10 +2682,48 @@ fn apply_native_keyboard_choice(
         || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx) != visit
     { return; }
     match commit_native_keyboard_choice(&mut bp.settings.osk_prefs, before, choice, OskPreferences::save_confirmed) {
-        Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
+        Ok(true) => {
+            // Do not replay a queued pulse after confirming a new level.
+            #[cfg(not(test))]
+            if matches!(choice, NativeKeyboardChoice::HapticStrength(_)) {
+                client::pads::retire_osk_haptics();
+            }
+            publish_osk_prefs(ctx, &bp.settings.osk_prefs);
+        }
         Ok(false) => {}
         Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
     }
+}
+
+fn osk_haptic_strength_row(
+    prefs: &OskPreferences, visit: osk_position_dropdown::KeyboardPrefsVisit,
+) -> Row {
+    let strengths = HapticUiStrength::ALL;
+    let label = |strength| match strength {
+        HapticUiStrength::Off => t!("Off"),
+        HapticUiStrength::Low => t!("Low"),
+        HapticUiStrength::Medium => t!("Medium"),
+        HapticUiStrength::High => t!("High"),
+    };
+    let strength = prefs.haptic_strength();
+    let selected = strengths.iter().position(|&candidate| candidate == strength);
+    let keys = strengths.into_iter().map(|candidate| {
+        (visit.option_key(candidate.label_en()), label(candidate).to_owned())
+    });
+    let before = prefs.clone();
+    choice(
+        "osk-haptic-strength",
+        &i18n::steam_loc_or("#Settings_Keyboard_Haptics", t!("Haptics")),
+        "",
+        label(strength).into(),
+        false, false,
+        keyed_menu_step(keys, selected, move |bp, f, ctx, change| {
+            let ChoiceChange::Pick(index) = change else { return; };
+            if let Some(&chosen) = strengths.get(index) {
+                apply_native_keyboard_choice(bp, f, ctx, visit, &before, NativeKeyboardChoice::HapticStrength(chosen));
+            }
+        }),
+    )
 }
 
 fn osk_overlay_location_row(
@@ -3164,24 +3205,13 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         append_theme_points_rows(&mut out, ThemePointsKind::Keyboard, bp, f, ctx);
     }
     out.extend([
+        osk_haptic_strength_row(&prefs, visit),
         osk_position_row(&prefs, lang),
         osk_overlay_location_row(&prefs, lang, visit),
         keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Scale,
             t!("Keyboard scale"),t!("Resize the on-screen keyboard (75%–125%).")),
         keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Opacity,
             t!("Keyboard opacity"),t!("Adjust on-screen keyboard translucency (60%–100%).")),
-        toggle(
-            "osk-hover-haptics",
-            t!("Key hover haptics"),
-            t!("Play a subtle rumble pulse when moving focus across virtual keys."),
-            prefs.key_hover_haptics,
-            act(|bp, f, ctx| {
-                bp.settings.osk_prefs.key_hover_haptics =
-                    !bp.settings.osk_prefs.key_hover_haptics;
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-            }),
-        ),
     ]);
     let recent = bp.osk.recent_settings_layout(&prefs, lang);
     out.extend(osk_layout_rows(&prefs, lang, visit, bp.is_steam_skin() && !bp.in_game(), recent));
@@ -3251,6 +3281,28 @@ fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layo
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn keyboard_haptic_choice_publishes_only_the_confirmed_level() {
+        let mut prefs = OskPreferences::default();
+        let before = prefs.clone();
+        let high = NativeKeyboardChoice::HapticStrength(HapticUiStrength::High);
+        let off = NativeKeyboardChoice::HapticStrength(HapticUiStrength::Off);
+        assert!(commit_native_keyboard_choice(&mut prefs, &before, high, |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }).is_err());
+        assert_eq!(prefs, before);
+        assert!(commit_native_keyboard_choice(&mut prefs, &before, high, |next| {
+            assert_eq!(next.haptic_strength(), HapticUiStrength::High);
+            assert_eq!(next.scale_pct, before.scale_pct);
+            assert_eq!(next.enabled_languages, before.enabled_languages);
+            Ok(())
+        }).unwrap());
+        assert!(!commit_native_keyboard_choice(&mut prefs, &before, off, |_| {
+            panic!("stale keyboard row must not write")
+        }).unwrap());
+        assert_eq!(prefs.haptic_strength(), HapticUiStrength::High);
+    }
 
     #[test]
     fn trigger_clicks_readback_requires_explicit_field_and_same_other_preferences() {
