@@ -37,6 +37,8 @@ INPUT_TOUCHED = {OWNER, HEADER, "sway/input/cursor.c", "sway/input/seat.c",
 TOUCHED = OWNER_TOUCHED | INPUT_TOUCHED
 OWNER_PREFIX_BYTES = 31584
 OWNER_PREFIX_SHA = "913a35c8787485184960e9a6d178cf6d64575b5e439f42cc0ffda017035a4ff9"
+INPUT_PREFIX_BYTES = 65996
+INPUT_PREFIX_SHA = "301bffbe4cdcb070e900833370580ff8ec7afa7f5fba1420aed494f0280e0cc7"
 
 
 def archive_files():
@@ -135,6 +137,11 @@ class OwnerSourceTests(unittest.TestCase):
         if hashlib.sha256(prefix).hexdigest()!=OWNER_PREFIX_SHA:
             raise ValueError("signed OWNER prefix changed")
         cls.owner_only,cls.owner_touched=patch_units(cls.original,prefix)
+        signed_input=raw[:INPUT_PREFIX_BYTES]
+        if hashlib.sha256(signed_input).hexdigest()!=INPUT_PREFIX_SHA:
+            raise ValueError("signed INPUT prefix changed")
+        cls.input_only,cls.input_touched=patch_units(cls.original,signed_input)
+        cls.release,cls.release_touched=patch_units(cls.input_only,raw[INPUT_PREFIX_BYTES:])
         cls.final,cls.touched=patch_units(cls.original,raw)
         cls.code=cls.final[OWNER].decode()
         cls.output=cls.final[OUTPUT].decode()
@@ -157,6 +164,58 @@ class OwnerSourceTests(unittest.TestCase):
         self.assertIn(SHA,workflow)
         from test_odin3_underscan_scene import require_underscan_workflow_isolated
         require_underscan_workflow_isolated(workflow)
+
+    def test_release_exact_distinct_layer(self):
+        self.assertEqual(self.input_touched,TOUCHED)
+        self.assertEqual(self.release_touched,INPUT_TOUCHED)
+        self.assertEqual(self.release,self.final)
+        self.assertEqual({k for k in self.final if self.input_only.get(k)!=self.final[k]},INPUT_TOUCHED)
+
+    def test_release_pinned_touch_client_and_surface_lifetimes(self):
+        wlr,_=chain(vendor_files())
+        code=wlr["types/seat/wlr_seat_touch.c"].decode()
+        surface=only_body(code,"static void touch_point_handle_surface_destroy(",
+                          "static void touch_point_handle_client_destroy(")
+        ordered(surface,"point->surface = NULL","wl_list_remove","wl_list_init")
+        self.assertNotIn("touch_point_destroy(point)",surface)
+        client=only_body(code,"static void touch_point_handle_client_destroy(",
+                         "static struct wlr_touch_point *touch_point_create(")
+        self.assertIn("touch_point_destroy(point)",client)
+        ordered(only_body(code,"uint32_t wlr_seat_touch_notify_down(","uint32_t wlr_seat_touch_notify_up("),
+                "grab->interface->down","if (!serial)","touch_point_destroy(point)","return 0")
+        ordered(only_body(code,"void wlr_seat_touch_notify_cancel(","void wlr_seat_touch_notify_clear_focus("),
+                "wl_cancel(grab, seat_client)","wl_list_for_each_safe","point->client == seat_client",
+                "touch_point_destroy(point)")
+        ordered(only_body(self.code,"static void detach_point(","static void detach_focus("),
+                "wl_list_remove(&e->point_destroy.link)","e->point=NULL;e->delivered=false",
+                "static void point_destroyed","detach_point(e)")
+        # Point destruction does not discard the physical record. The exact
+        # terminal edge is consumed by the filter, never routed to a new owner.
+        self.assertNotIn("e->used=false",only_body(self.code,"static void point_destroyed(",
+                                                  "static void detach_focus("))
+        ordered(only_body(self.code,"bool odin_viewport_filter_edge(","void odin_viewport_finish_edge("),
+                "!e->delivered","contacts.retired","phase==ODIN_VIEWPORT_UP","detach_point(e)",
+                "*e=(struct viewport_edge){0}","return true")
+
+    def test_release_before_owner_and_seat_lifetime(self):
+        for a,b in (("static void clear_owner(", "static void retry_restore("),
+                    ("static void revoke_owner(", "static void owner_lost(")):
+            x=only_body(self.code,a,b)
+            ordered(x,"active.retiring=true","active.seat && !active.dying",
+                    "odin_viewport_retire_inputs(active.seat)",
+                    "odin_viewport_down_retire(active.seat,false)","detach_owner()")
+        late=only_body(self.code,"static void owner_lost(","void odin_viewport_seat_destroying(")
+        ordered(late,"listener==&active.seat_destroy","active.dying=true","revoke_owner(SCOPE_LOST)")
+        destroy=only_body(self.code,"void odin_viewport_seat_destroying(","static int tick(")
+        ordered(destroy,"active.dying=true","before_wlr_destroy","odin_viewport_retire_inputs(seat)",
+                "revoke_owner(SCOPE_LOST)","detach_owner()","!before_wlr_destroy",
+                "forget_pointer()","detach_point","contacts=(struct viewport_inputs){0}",
+                "odin_viewport_down_retire(seat,true)")
+        seat=self.final["sway/input/seat.c"].decode()
+        ordered(only_body(seat,"void seat_destroy(","static void handle_seat_destroy("),
+                "odin_viewport_seat_destroying(seat,true)","wlr_seat_destroy")
+        ordered(only_body(seat,"static void handle_seat_destroy(","void seat_idle_notify_activity("),
+                "odin_viewport_seat_destroying(seat,false)","sway_cursor_destroy","free(seat)")
 
     def test_exact_patch_reapply_and_offset_rejected(self):
         with self.assertRaises(ValueError): patch_units(self.final,PATCH.read_bytes())

@@ -10,7 +10,7 @@ import unittest
 
 from test_odin3_underscan_owner import (
     OWNER, HEADER, OUTPUT, PATCH, OWNER_PREFIX_BYTES, OWNER_PREFIX_SHA,
-    OWNER_TOUCHED, INPUT_TOUCHED, TOUCHED, post_chain, patch_units,
+    OWNER_TOUCHED, INPUT_TOUCHED, TOUCHED, INPUT_PREFIX_BYTES, INPUT_PREFIX_SHA, post_chain, patch_units,
     only_body, ordered, owner_source_contract, centered, forward, inverse,
 )
 
@@ -165,6 +165,60 @@ def seat_contract(default,down,drag):
     if "wlr_cursor_warp" in icon:raise ValueError("drag icon must not move physical cursor")
 
 
+def release_contract(owner,cursor,down,seat):
+    touch=only_body(down,"static void handle_touch_down(","static void handle_touch_cancel(")
+    ordered(touch,"wlr_seat_client_for_wl_client","odin_viewport_touch_prepare",
+            "uint32_t serial=wlr_seat_touch_notify_down",
+            "serial ? wlr_seat_touch_get_point","point->surface!=surface",
+            "mapped && point->client!=expected","odin_viewport_touch_record",
+            "wl_signal_add(&point->events.destroy","wl_list_insert(&e->point_events")
+    grouped=only_body(owner,"static bool touch_group_exact(","static bool cancel_owned_touch_group(")
+    ordered(grouped,"!client","w->touch_state.grab!=w->touch_state.default_grab",
+            "wl_list_for_each(point,&w->touch_state.touch_points,link)",
+            "point->client!=client","e->point==point","if (!found) return false",
+            "e->point->client!=client","actual==expected")
+    cancel=only_body(owner,"static bool cancel_owned_touch_group(","void odin_viewport_retire_inputs(")
+    ordered(cancel,"touch_group_exact","detach_point(e)","wlr_seat_touch_notify_cancel")
+    ordered(only_body(down,"static void handle_touch_cancel(","static void handle_pointer_axis("),
+            "odin_viewport_touch_cancel_group","return;","wlr_seat_touch_notify_cancel")
+    ordered(only_body(down,"static void forget_touch_event(","static void handle_touch_motion("),
+            "wl_list_remove(&point_event->point_destroy.link)","wl_list_remove(&point_event->link)",
+            "free(point_event)","touch_event_destroyed","forget_touch_event")
+    ordered(only_body(down,"static void handle_end(","static const struct sway_seatop_impl"),
+            "forget_touch_event(point_event)","odin_viewport_retire_inputs(seat)")
+    focus=only_body(owner,"static bool pointer_focus_exact(","static size_t pointer_count(")
+    ordered(focus,"!contacts.poisoned","p->focused_surface==contacts.pointer_surface",
+            "p->focused_client==contacts.pointer_client","p->grab==p->default_grab","!w->drag")
+    counts=only_body(owner,"static bool pointer_counts_exact(","static bool touch_group_exact(")
+    ordered(counts,"pointer_count(p->buttons[i].button)!=p->buttons[i].n_pressed",
+            "pointer_count(e->code)!=wlr_count(p,e->code)")
+    button=only_body(owner,"bool odin_viewport_notify_button(","bool odin_viewport_touch_prepare(")
+    ordered(button,"device->type!=WLR_INPUT_DEVICE_POINTER","odin_viewport_down_focus_matches",
+            "p->grab!=p->default_grab","pointer_focus_exact","pointer_counts_exact",
+            "size_t before=wlr_count","wlr_seat_pointer_notify_button","size_t after=wlr_count",
+            "after==before+1 && (before || *serial)","after==before-1","e->delivered=pressed")
+    retire=only_body(owner,"void odin_viewport_retire_inputs(","bool odin_viewport_filter_edge(")
+    ordered(retire,"contacts.retiring=true;contacts.retired=true","detach_focus()",
+            "pointer_focus_exact(seat) && pointer_counts_exact(seat)","e->delivered=false",
+            "wlr_seat_pointer_notify_button","wlr_seat_pointer_notify_frame",
+            "forget_pointer()","cancel_owned_touch_group")
+    if "wlr_seat_pointer_send_button" in retire or "end_grab" in retire:
+        raise ValueError("release may not bypass current grab")
+    ordered(only_body(seat,"void seat_pointer_notify_button(","void seat_consider_warp_to_focus("),
+            "viewport_dispatch_seat==seat ? viewport_dispatch_device : NULL",
+            "time_msec,button,state==WL_POINTER_BUTTON_STATE_PRESSED","return;",
+            "wlr_seat_pointer_notify_button")
+    ordered(only_body(seat,"void seatop_button(","void seatop_pointer_motion("),
+            "previous_device=viewport_dispatch_device","viewport_dispatch_device=device",
+            "seat->seatop_impl->button","viewport_dispatch_device=previous_device")
+    for a,b,delivery in (("static void handle_pointer_button(","void dispatch_cursor_axis(","dispatch_cursor_button"),
+                         ("static void handle_touch_up(","static void handle_touch_cancel(","seatop_touch_up"),
+                         ("static void handle_touch_cancel(","static void handle_touch_motion(","seatop_touch_cancel")):
+        ordered(only_body(cursor,a,b),"odin_viewport_filter_edge",delivery,"odin_viewport_finish_edge")
+    ordered(only_body(owner,"void odin_viewport_surface_lost(","void odin_viewport_device_gone("),
+            "contacts.pointer_surface==surface","contacts.poisoned=true","forget_pointer()")
+
+
 class ActualInputPatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -213,6 +267,26 @@ class ActualInputPatch(unittest.TestCase):
         bad=self.code[CURSOR].replace("wlr_scene_node_at(&layer->node, lx, ly, sx, sy)",
             "odin_scaling_layout_to_surface(NULL,lx,ly,&lx,&ly); wlr_scene_node_at(&layer->node, lx, ly, sx, sy)",1)
         with self.assertRaises(ValueError):cursor_contract(bad)
+
+    def test_actual_release_lifetime_and_negative_controls(self):
+        release_contract(self.code[OWNER],self.code[CURSOR],self.code[DOWN],self.code[DRAG])
+        for path,needle in ((OWNER,"point->client!=client"),(OWNER,"p->grab==p->default_grab"),
+                            (OWNER,"pointer_count(p->buttons[i].button)!=p->buttons[i].n_pressed"),(OWNER,"after==before+1 && (before || *serial)"),
+                            (DOWN,"mapped && point->client!=expected"),(DOWN,"serial ? wlr_seat_touch_get_point"),
+                            (DOWN,"odin_viewport_touch_cancel_group"),(DRAG,"viewport_dispatch_device=previous_device")):
+            bad=dict(self.code);bad[path]=bad[path].replace(needle,"INVALID",1)
+            self.assertNotEqual(bad[path],self.code[path])
+            with self.assertRaises(ValueError):release_contract(bad[OWNER],bad[CURSOR],bad[DOWN],bad[DRAG])
+
+    def test_exact_release_prefix(self):
+        raw=PATCH.read_bytes()
+        signed=raw[:INPUT_PREFIX_BYTES]
+        self.assertEqual(hashlib.sha256(signed).hexdigest(),INPUT_PREFIX_SHA)
+        signed_input,paths=patch_units(self.base,signed)
+        self.assertEqual(paths,TOUCHED)
+        release,touched=patch_units(signed_input,raw[INPUT_PREFIX_BYTES:])
+        self.assertEqual(touched,INPUT_TOUCHED)
+        self.assertEqual(release,self.final)
 
     def test_actual_seatop_and_drag_no_raw_fallback(self):
         seat_contract(self.code[DEFAULT],self.code[DOWN],self.code[DRAG])
@@ -282,5 +356,111 @@ class IndependentInputOracle(unittest.TestCase):
             self.assertFalse(accept_stamp(lease,replace(lease,**{key:getattr(lease,key)+1})))
         # No actual gate is enabled; this hypothetical stamp oracle cannot
         # prove old physical releases are fully drained by Sway.
+
+class ReleaseOracle:
+    """Independent exact-ownership policy model only; no C runtime."""
+    def __init__(self):
+        self.physical=set()
+        self.points={}
+        self.surfaces={}
+        self.buttons={}
+        self.focus=("client-a","surface-a")
+        self.original=self.focus
+        self.default_grab=True
+        self.poisoned=False
+        self.sent=[]
+    def down_touch(self,key,serial,client="client-a"):
+        self.physical.add(key)
+        if serial:
+            self.points[key]=client
+            self.surfaces[key]="surface"
+    def surface_lost(self,key):
+        if key in self.points:self.surfaces[key]=None
+    def client_lost(self,client):
+        for key in list(self.points):
+            if self.points[key]==client:
+                del self.points[key]
+                del self.surfaces[key]
+    def cancel_touch(self,client,actual):
+        if not self.default_grab or not actual or actual!=self.points or set(actual.values())!={client}:
+            return False
+        self.sent.append(("cancel",client))
+        self.points.clear()
+        self.surfaces.clear()
+        return True
+    def down_button(self,key,serial,after):
+        self.physical.add(key)
+        n=sum(k[1]==key[1] for k in self.buttons)
+        if after!=n+1 or (not n and not serial):
+            self.poisoned=True
+            return False
+        self.buttons[key]=True
+        if not n:self.sent.append(("down",key[1],self.original))
+        return True
+    def change_focus(self,focus):
+        if focus!=self.focus:self.poisoned=True
+        self.focus=focus
+    def retire_buttons(self,actual):
+        counts={b:sum(k[1]==b for k in self.buttons) for _,b in self.buttons}
+        if self.poisoned or not self.default_grab or self.focus!=self.original or counts!=actual:
+            return False
+        self.sent.extend(("up",b,self.original) for b in counts)
+        self.buttons.clear()
+        return True
+    def late_tail(self,key):
+        was_held=key in self.physical
+        self.physical.discard(key)
+        return was_held
+
+
+class IndependentReleaseOracle(unittest.TestCase):
+    def test_touch_serial_group_and_stale_tails(self):
+        o=ReleaseOracle();a=("device1",7);b=("device2",8);c=("device2",9)
+        o.down_touch(a,21);o.down_touch(b,22);o.down_touch(c,0)
+        self.assertNotIn(c,o.points)
+        self.assertFalse(o.cancel_touch("client-a",{a:"client-a",b:"client-b"}))
+        self.assertFalse(o.cancel_touch("client-a",{a:"client-a"}))
+        self.assertTrue(o.cancel_touch("client-a",{a:"client-a",b:"client-a"}))
+        self.assertFalse(o.cancel_touch("client-a",{}))
+        for k in (b,c,a):self.assertTrue(o.late_tail(k))
+        self.assertEqual(o.sent,[("cancel","client-a")])
+    def test_touch_surface_loss_then_client_loss_and_tails(self):
+        o=ReleaseOracle();a=("panel",1);b=("panel",2)
+        o.down_touch(a,21);o.down_touch(b,22)
+        # Per pinned wlroots: surface loss leaves point/client alive. Client
+        # loss destroys its point, but physical edges remain until terminal.
+        o.surface_lost(a)
+        self.assertIsNone(o.surfaces[a])
+        self.assertEqual(o.surfaces[b],"surface")
+        self.assertEqual(o.points,{a:"client-a",b:"client-a"})
+        self.assertTrue(o.cancel_touch("client-a",{a:"client-a",b:"client-a"}))
+        self.assertTrue(o.late_tail(a));self.assertTrue(o.late_tail(b))
+        o=ReleaseOracle();o.down_touch(a,33)
+        o.client_lost("client-a")  # no synthetic up
+        self.assertNotIn(a,o.surfaces)
+        self.assertFalse(o.cancel_touch("client-a",{}))
+        self.assertTrue(o.late_tail(a))
+        self.assertEqual(o.sent,[])
+
+    def test_pointer_duplicate_count_and_original_focus(self):
+        a=("mouse1",272);b=("mouse2",272)
+        o=ReleaseOracle()
+        self.assertTrue(o.down_button(a,1,1))
+        self.assertTrue(o.down_button(b,0,2))
+        self.assertFalse(o.retire_buttons({272:1}))
+        self.assertTrue(o.retire_buttons({272:2}))
+        self.assertTrue(o.late_tail(b));self.assertTrue(o.late_tail(a))
+        self.assertEqual(o.sent,[("down",272,o.original),("up",272,o.original)])
+        for edge in ("focus_aba","grab"):
+            o=ReleaseOracle();self.assertTrue(o.down_button(a,2,1))
+            if edge=="focus_aba":
+                o.change_focus(("client-b","surface-b"));o.change_focus(o.original)
+            else:o.default_grab=False
+            self.assertFalse(o.retire_buttons({272:1}))
+            self.assertEqual(o.sent,[("down",272,o.original)])
+        o=ReleaseOracle();self.assertFalse(o.down_button(a,0,1))
+        self.assertFalse(o.retire_buttons({272:1}))
+        self.assertEqual(o.sent,[])
+
 
 if __name__=="__main__": unittest.main()

@@ -1442,3 +1442,895 @@ diff --git a/sway/server.c b/sway/server.c
      struct wlr_box inner={x,y,width,height};
      if (!wlr_scene_underscan_validate(&inner,active.geo.width,active.geo.height) ||
          (width==active.geo.width && height==active.geo.height)) {why=GEOMETRY;goto reject;}
+--- a/include/sway/odin_output_viewport.h
++++ b/include/sway/odin_output_viewport.h
+@@ -58,4 +58,28 @@
+ /* No other seatop may use the down-grab release exception. */
+ bool odin_viewport_down_current(struct sway_seat *seat);
+ bool odin_viewport_default_neutral(struct sway_seat *seat);
++/* Experimental mapped contacts only. These are lifetime witnesses, not an
++ * input admission grant. Unproved streams remain closed by the owner gate. */
++struct wlr_input_device;
++struct wlr_surface;
++struct wlr_touch_point;
++enum odin_viewport_edge_kind { ODIN_VIEWPORT_BUTTON, ODIN_VIEWPORT_TOUCH };
++enum odin_viewport_edge_phase { ODIN_VIEWPORT_DOWN, ODIN_VIEWPORT_UPDATE, ODIN_VIEWPORT_UP };
++bool odin_viewport_filter_edge(struct sway_seat *seat, struct wlr_input_device *device,
++    enum odin_viewport_edge_kind kind, uint32_t code, enum odin_viewport_edge_phase phase, bool discarded);
++void odin_viewport_finish_edge(struct sway_seat *seat, struct wlr_input_device *device,
++    enum odin_viewport_edge_kind kind, uint32_t code);
++bool odin_viewport_notify_button(struct sway_seat *seat, struct wlr_input_device *device,
++    uint32_t time, uint32_t button, bool pressed, uint32_t *serial);
++bool odin_viewport_touch_prepare(struct sway_seat *seat, struct wlr_input_device *device, int32_t id);
++bool odin_viewport_touch_record(struct sway_seat *seat, struct wlr_input_device *device,
++    int32_t id, struct wlr_touch_point *point);
++bool odin_viewport_touch_owned(struct sway_seat *seat, struct wlr_input_device *device, int32_t id);
++bool odin_viewport_touch_cancel_group(struct sway_seat *seat, struct wlr_input_device *device, int32_t id);
++bool odin_viewport_down_focus_matches(struct sway_seat *seat, struct wlr_surface *surface);
++void odin_viewport_down_retire(struct sway_seat *seat, bool destroy);
++void odin_viewport_retire_inputs(struct sway_seat *seat);
++void odin_viewport_surface_lost(struct sway_seat *seat, struct wlr_surface *surface);
++void odin_viewport_device_gone(struct sway_seat *seat, struct wlr_input_device *device);
++void odin_viewport_seat_destroying(struct sway_seat *seat, bool before_wlr_destroy);
+ #endif
+--- a/sway/odin_output_viewport.c
++++ b/sway/odin_output_viewport.c
+@@ -61,7 +61,7 @@
+     struct wl_event_source *watch;
+     pid_t pid;
+     int pidfd;
+-    bool listening, render_lock, cursor_lock;
++    bool listening, render_lock, cursor_lock, retiring, dying;
+     uint32_t epoch, generation, request, commit;
+     uint64_t restore_activation, deadline;
+     struct geometry geo;
+@@ -163,7 +163,7 @@
+         view->container && !view->container->node.destroying;
+ }
+ static bool eligible(void) {
+-    if (active.phase==EMPTY || restoring() || !active.resource || !input_routes_integrated() ||
++    if (active.phase==EMPTY || restoring() || active.retiring || !active.resource || !input_routes_integrated() ||
+         !server.session || server.session!=active.session || !server.session->active ||
+         server.session_lock.lock || !server.input ||
+         wl_list_length(&server.input->seats)!=1 || !active.seat) return false;
+@@ -176,6 +176,325 @@
+     if (!out || !out->scene_output || !out->wlr_output || !out->enabled || !out->wlr_output->enabled) return;
+     wlr_damage_ring_add_whole(&out->scene_output->damage_ring);
+     wlr_output_schedule_frame(out->wlr_output);
++}
++/* Bounded single-seat experimental physical-edge ledger. A released logical
++ * contact stays a physical tombstone until its own device/key terminal edge.
++ * No reference is dereferenced after an observed destruction. The feature
++ * remains disabled until every other input route and real C tests are proven. */
++#define VIEWPORT_EDGE_CAP 128
++struct viewport_edge {
++    bool used, delivered, point_listening;
++    enum odin_viewport_edge_kind kind;
++    struct wlr_input_device *device;
++    uint32_t code;
++    struct wlr_touch_point *point;
++    struct wl_listener point_destroy;
++};
++struct viewport_inputs {
++    struct sway_seat *seat;
++    struct odin_viewport_input_stamp stamp;
++    bool retired, retiring, poisoned, focus_listening;
++    struct wlr_surface *pointer_surface;
++    struct wlr_seat_client *pointer_client;
++    struct wl_listener focus_change;
++    struct viewport_edge edges[VIEWPORT_EDGE_CAP];
++};
++static struct viewport_inputs contacts;
++static bool contact_stamp(void) {
++    return contacts.seat && contacts.seat==active.seat &&
++        contacts.stamp.epoch==active.epoch && contacts.stamp.generation==active.generation &&
++        contacts.stamp.request==active.request && contacts.stamp.activation==active.geo.activation;
++}
++static struct viewport_edge *find_edge(struct sway_seat *seat, struct wlr_input_device *device,
++    enum odin_viewport_edge_kind kind, uint32_t code) {
++    if (contacts.seat!=seat) return NULL;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->device==device && e->kind==kind && e->code==code) return e;
++    }
++    return NULL;
++}
++static void detach_point(struct viewport_edge *e) {
++    if (e->point_listening) {
++        wl_list_remove(&e->point_destroy.link);
++        e->point_listening=false;
++    }
++    e->point=NULL;e->delivered=false;
++}
++static void point_destroyed(struct wl_listener *listener,void *data) {
++    (void)data;
++    struct viewport_edge *e=wl_container_of(listener,e,point_destroy);
++    /* Client or explicit cancellation destroys points; surface destruction
++     * alone does not. Keep the physical terminal tombstone. */
++    detach_point(e);
++}
++static void detach_focus(void) {
++    if (contacts.focus_listening) {
++        wl_list_remove(&contacts.focus_change.link);
++        contacts.focus_listening=false;
++    }
++}
++static void forget_pointer(void) {
++    detach_focus();
++    contacts.pointer_surface=NULL;contacts.pointer_client=NULL;
++}
++static bool contacts_neutral(void) {
++    if (contacts.poisoned) return false;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++)
++        if (contacts.edges[i].used) return false;
++    return true;
++}
++static void reset_if_neutral(void) {
++    if (!contacts.retiring && contacts_neutral()) {
++        forget_pointer();
++        contacts=(struct viewport_inputs){0};
++    }
++}
++static void pointer_focus_changed(struct wl_listener *listener,void *data) {
++    (void)listener;(void)data;
++    /* A->B->A is not continuity. Never dereference old focus/client. */
++    contacts.poisoned=true;
++    forget_pointer();
++}
++static bool pointer_focus_exact(struct sway_seat *seat) {
++    struct wlr_seat *w=seat->wlr_seat;
++    struct wlr_seat_pointer_state *p=&w->pointer_state;
++    return contact_stamp() && !contacts.poisoned && contacts.pointer_surface &&
++        contacts.pointer_client && p->focused_surface==contacts.pointer_surface &&
++        p->focused_client==contacts.pointer_client && p->grab==p->default_grab && !w->drag;
++}
++static size_t pointer_count(uint32_t button) {
++    size_t n=0;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->delivered && e->kind==ODIN_VIEWPORT_BUTTON && e->code==button) n++;
++    }
++    return n;
++}
++static size_t wlr_count(struct wlr_seat_pointer_state *p,uint32_t button) {
++    for (size_t i=0;i<p->button_count;i++)
++        if (p->buttons[i].button==button) return p->buttons[i].n_pressed;
++    return 0;
++}
++static bool pointer_counts_exact(struct sway_seat *seat) {
++    struct wlr_seat_pointer_state *p=&seat->wlr_seat->pointer_state;
++    for (size_t i=0;i<p->button_count;i++)
++        if (pointer_count(p->buttons[i].button)!=p->buttons[i].n_pressed) return false;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->delivered && e->kind==ODIN_VIEWPORT_BUTTON &&
++            pointer_count(e->code)!=wlr_count(p,e->code)) return false;
++    }
++    return true;
++}
++static bool touch_group_exact(struct sway_seat *seat,struct wlr_seat_client *client) {
++    struct wlr_seat *w=seat->wlr_seat;
++    if (!contact_stamp() || !client || w->drag || w->touch_state.grab!=w->touch_state.default_grab)
++        return false;
++    size_t actual=0,expected=0;
++    struct wlr_touch_point *point;
++    wl_list_for_each(point,&w->touch_state.touch_points,link) {
++        if (point->client!=client) return false; /* no mixed lease/client */
++        bool found=false;
++        for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++            struct viewport_edge *e=&contacts.edges[i];
++            if (e->used && e->delivered && e->kind==ODIN_VIEWPORT_TOUCH && e->point==point) {
++                found=true;break;
++            }
++        }
++        if (!found) return false;
++        actual++;
++    }
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->delivered && e->kind==ODIN_VIEWPORT_TOUCH) {
++            if (!e->point || e->point->client!=client) return false;
++            expected++;
++        }
++    }
++    return actual && actual==expected;
++}
++static bool cancel_owned_touch_group(struct sway_seat *seat,struct wlr_seat_client *client) {
++    if (!touch_group_exact(seat,client)) return false;
++    /* notify_cancel may synchronously destroy every point. Detach this
++     * ledger's listeners first, but never forget the physical tombstones. */
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->delivered && e->kind==ODIN_VIEWPORT_TOUCH) detach_point(e);
++    }
++    wlr_seat_touch_notify_cancel(seat->wlr_seat,client);
++    return true;
++}
++void odin_viewport_retire_inputs(struct sway_seat *seat) {
++    if (!seat || contacts.seat!=seat || contacts.retiring) return;
++    contacts.retiring=true;contacts.retired=true;
++    struct wlr_seat *w=seat->wlr_seat;
++    bool have_pointer=false,have_touch=false,frame=false;
++    struct wlr_seat_client *touch_client=NULL;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (!e->used || !e->delivered) continue;
++        if (e->kind==ODIN_VIEWPORT_BUTTON) have_pointer=true;
++        else {
++            have_touch=true;
++            if (e->point) touch_client=e->point->client;
++        }
++    }
++    uint64_t when=now_ms();
++    /* Default notify preserves wlroots n_pressed for each physical device
++     * holding the same key. Never send to a replacement focus/grab. */
++    detach_focus();
++    if (have_pointer && when && pointer_focus_exact(seat) && pointer_counts_exact(seat)) {
++        for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++            struct viewport_edge *e=&contacts.edges[i];
++            if (!e->used || !e->delivered || e->kind!=ODIN_VIEWPORT_BUTTON) continue;
++            if (!pointer_focus_exact(seat) || !pointer_counts_exact(seat)) {contacts.poisoned=true;break;}
++            e->delivered=false;
++            wlr_seat_pointer_notify_button(w,(uint32_t)when,e->code,WL_POINTER_BUTTON_STATE_RELEASED);
++            frame=true;
++        }
++        if (frame && pointer_focus_exact(seat) && pointer_counts_exact(seat))
++            wlr_seat_pointer_notify_frame(w);
++        else if (frame) contacts.poisoned=true;
++    } else if (have_pointer) contacts.poisoned=true;
++    forget_pointer();
++    if (have_touch && !cancel_owned_touch_group(seat,touch_client)) contacts.poisoned=true;
++    /* Any ambiguity remains fail-closed, never synthesize a release to
++     * another grab/client or mutate wlroots' bookkeeping directly. */
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->delivered) contacts.poisoned=true;
++        if (e->kind==ODIN_VIEWPORT_TOUCH) detach_point(e);
++        else e->delivered=false;
++    }
++    contacts.retiring=false;
++    reset_if_neutral();
++}
++bool odin_viewport_filter_edge(struct sway_seat *seat,struct wlr_input_device *device,
++    enum odin_viewport_edge_kind kind,uint32_t code,enum odin_viewport_edge_phase phase,bool discarded) {
++    struct viewport_edge *e=find_edge(seat,device,kind,code);
++    if (e) {
++        if (phase==ODIN_VIEWPORT_DOWN) return true; /* same physical edge twice */
++        if (discarded || !e->delivered || contacts.retired || contacts.poisoned ||
++            !odin_viewport_input_current(seat,&contacts.stamp)) {
++            if (e->delivered) odin_viewport_retire_inputs(seat);
++            if (phase==ODIN_VIEWPORT_UP) {detach_point(e);*e=(struct viewport_edge){0};reset_if_neutral();}
++            return true;
++        }
++        return false;
++    }
++    struct odin_viewport_input_stamp stamp;
++    enum odin_viewport_map route=odin_viewport_input_stamp(seat,&stamp);
++    if (route==ODIN_VIEWPORT_NATIVE) return contacts.seat==seat && contacts.poisoned;
++    if (discarded || phase!=ODIN_VIEWPORT_DOWN || !device || seat!=active.seat) return true;
++    if (!contacts.seat) {
++        contacts.seat=seat;
++        contacts.stamp=(struct odin_viewport_input_stamp){.kind=ODIN_VIEWPORT_MAPPED,
++            .epoch=active.epoch,.generation=active.generation,.request=active.request,.activation=active.geo.activation};
++    }
++    if (contacts.seat!=seat) return true;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        e=&contacts.edges[i];
++        if (!e->used) {
++            *e=(struct viewport_edge){.used=true,.kind=kind,.device=device,.code=code};
++            return contacts.retired || contacts.poisoned || route!=ODIN_VIEWPORT_MAPPED;
++        }
++    }
++    /* Overflow has no bounded exact identity: fail closed, never evict a
++     * live contact or accept an untracked terminal. Gate remains disabled. */
++    contacts.poisoned=true;
++    return true;
++}
++void odin_viewport_finish_edge(struct sway_seat *seat,struct wlr_input_device *device,
++    enum odin_viewport_edge_kind kind,uint32_t code) {
++    struct viewport_edge *e=find_edge(seat,device,kind,code);
++    if (!e) return;
++    if (e->delivered) odin_viewport_retire_inputs(seat);
++    detach_point(e);*e=(struct viewport_edge){0};
++    reset_if_neutral();
++}
++bool odin_viewport_notify_button(struct sway_seat *seat,struct wlr_input_device *device,
++    uint32_t time,uint32_t button,bool pressed,uint32_t *serial) {
++    struct odin_viewport_input_stamp stamp;
++    enum odin_viewport_map route=odin_viewport_input_stamp(seat,&stamp);
++    if (route==ODIN_VIEWPORT_NATIVE) return false;
++    *serial=0;
++    struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_BUTTON,button);
++    struct wlr_seat_pointer_state *p=&seat->wlr_seat->pointer_state;
++    if (route!=ODIN_VIEWPORT_MAPPED || !device || device->type!=WLR_INPUT_DEVICE_POINTER ||
++        !e || contacts.retired || contacts.poisoned || !contact_stamp() ||
++        !odin_viewport_down_focus_matches(seat,p->focused_surface) ||
++        p->grab!=p->default_grab || seat->wlr_seat->drag) return true;
++    if (pressed && !contacts.pointer_surface) {
++        if (!p->focused_surface || !p->focused_client || wl_list_empty(&p->focused_client->pointers) ||
++            p->button_count) return true;
++        contacts.pointer_surface=p->focused_surface;contacts.pointer_client=p->focused_client;
++        contacts.focus_change.notify=pointer_focus_changed;
++        wl_signal_add(&p->events.focus_change,&contacts.focus_change);contacts.focus_listening=true;
++    }
++    if (!pointer_focus_exact(seat) || !pointer_counts_exact(seat) || e->delivered==pressed)
++        return true;
++    size_t before=wlr_count(p,button);
++    if (pressed && !before && p->button_count==WLR_POINTER_BUTTONS_CAP) return true;
++    /* The second physical device on an already held button legitimately
++     * receives serial zero but increases n_pressed. A first press must
++     * have a serial and the exact count increase. */
++    *serial=wlr_seat_pointer_notify_button(seat->wlr_seat,time,button,
++        pressed?WL_POINTER_BUTTON_STATE_PRESSED:WL_POINTER_BUTTON_STATE_RELEASED);
++    size_t after=wlr_count(p,button);
++    if ((pressed && after==before+1 && (before || *serial)) ||
++        (!pressed && before && after==before-1)) {
++        e->delivered=pressed;
++    } else {
++        contacts.poisoned=true;
++    }
++    if (!p->button_count) forget_pointer();
++    return true;
++}
++bool odin_viewport_touch_prepare(struct sway_seat *seat,struct wlr_input_device *device,int32_t id) {
++    struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_TOUCH,(uint32_t)id);
++    struct wlr_seat *w=seat->wlr_seat;
++    return e && !e->delivered && contact_stamp() && !contacts.retired && !contacts.poisoned &&
++        w->touch_state.grab==w->touch_state.default_grab && !w->drag && !wlr_seat_touch_get_point(w,id);
++}
++bool odin_viewport_touch_record(struct sway_seat *seat,struct wlr_input_device *device,
++    int32_t id,struct wlr_touch_point *point) {
++    struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_TOUCH,(uint32_t)id);
++    if (!e || !point || !point->client || point->touch_id!=id || !contact_stamp() ||
++        contacts.retired || e->delivered) {contacts.poisoned=true;return false;}
++    e->point=point;e->delivered=true;e->point_destroy.notify=point_destroyed;
++    wl_signal_add(&point->events.destroy,&e->point_destroy);e->point_listening=true;
++    return true;
++}
++bool odin_viewport_touch_owned(struct sway_seat *seat,struct wlr_input_device *device,int32_t id) {
++    struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_TOUCH,(uint32_t)id);
++    return e && e->delivered && e->point && e->point->client && contact_stamp() &&
++        !contacts.retired && !contacts.poisoned &&
++        seat->wlr_seat->touch_state.grab==seat->wlr_seat->touch_state.default_grab && !seat->wlr_seat->drag &&
++        wlr_seat_touch_get_point(seat->wlr_seat,id)==e->point;
++}
++bool odin_viewport_touch_cancel_group(struct sway_seat *seat,struct wlr_input_device *device,int32_t id) {
++    struct viewport_edge *e=find_edge(seat,device,ODIN_VIEWPORT_TOUCH,(uint32_t)id);
++    if (!odin_viewport_touch_owned(seat,device,id)) return false;
++    return cancel_owned_touch_group(seat,e->point->client);
++}
++void odin_viewport_surface_lost(struct sway_seat *seat,struct wlr_surface *surface) {
++    if (seat && surface && contacts.seat==seat && contacts.pointer_surface==surface) {
++        contacts.poisoned=true;forget_pointer();
++    }
++}
++void odin_viewport_device_gone(struct sway_seat *seat,struct wlr_input_device *device) {
++    if (contacts.seat!=seat) return;
++    bool found=false;
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++)
++        if (contacts.edges[i].used && contacts.edges[i].device==device) found=true;
++    if (!found) return;
++    odin_viewport_retire_inputs(seat);
++    for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) {
++        struct viewport_edge *e=&contacts.edges[i];
++        if (e->used && e->device==device) {detach_point(e);*e=(struct viewport_edge){0};}
++    }
++    reset_if_neutral();
+ }
+ static void detach_owner(void) {
+     if (active.listening) {
+@@ -189,6 +508,11 @@
+     active.surface=NULL; active.seat=NULL; active.session=NULL;
+ }
+ static void clear_owner(void) {
++    active.retiring=true;
++    if (active.seat && !active.dying) {
++        odin_viewport_retire_inputs(active.seat);
++        odin_viewport_down_retire(active.seat,false);
++    }
+     detach_owner();
+     if (active.pidfd>=0) {close(active.pidfd);active.pidfd=-1;}
+     if (active.watch) wl_event_source_remove(active.watch);
+@@ -205,9 +529,16 @@
+     if(now && active.deadline && now<active.deadline) schedule_full(active.geo.output);
+ }
+ static void revoke_owner(enum reason why) {
+-    if (active.phase==EMPTY || restoring()) return;
++    if (active.phase==EMPTY || restoring() || active.retiring) return;
++    active.retiring=true;
+     if (active.resource) aurora_output_viewport_v1_send_revoked(active.resource,
+         active.epoch,active.generation,active.request,why);
++    /* While the original seat/lease is still valid, retire its proven
++     * contacts; rebase only after listeners and contacts have retired. */
++    if (active.seat && !active.dying) {
++        odin_viewport_retire_inputs(active.seat);
++        odin_viewport_down_retire(active.seat,false);
++    }
+     detach_owner();
+     if (!active.cursor_lock && !active.render_lock) {clear_owner();return;}
+     active.phase=WANT_RESTORE;active.commit=0;active.restore_activation=0;
+@@ -220,7 +551,34 @@
+     schedule_full(active.geo.output);
+ }
+ static void owner_lost(struct wl_listener *listener,void *data) {
+-    (void)listener;(void)data;revoke_owner(SCOPE_LOST);
++    (void)data;
++    if (listener==&active.surface_destroy)
++        odin_viewport_surface_lost(active.seat,active.surface);
++    revoke_owner(SCOPE_LOST);
++}
++void odin_viewport_seat_destroying(struct sway_seat *seat,bool before_wlr_destroy) {
++    /* Sway's own destroy listener runs before the owner's later listener.
++     * Never keep a seat pointer after this hook, even when wlroots already
++     * cleared focus. Normal explicit destroy can release while still alive. */
++    if (active.seat==seat) {
++        active.dying=true;
++        if (before_wlr_destroy) {
++            active.retiring=true;
++            odin_viewport_retire_inputs(seat);
++            active.retiring=false;
++        }
++        revoke_owner(SCOPE_LOST);
++        if (active.seat==seat) detach_owner();
++    }
++    if (!before_wlr_destroy) {
++        if (contacts.seat==seat) {
++            contacts.retired=true;
++            forget_pointer();
++            for (size_t i=0;i<VIEWPORT_EDGE_CAP;i++) detach_point(&contacts.edges[i]);
++            contacts=(struct viewport_inputs){0};
++        }
++        odin_viewport_down_retire(seat,true);
++    }
+ }
+ static int tick(void *data) {
+     (void)data;
+@@ -400,7 +758,8 @@
+ bool odin_viewport_input_current(struct sway_seat *seat,
+     const struct odin_viewport_input_stamp *stamp) {
+     struct odin_viewport_input_stamp current;
+-    if (!stamp || odin_viewport_input_stamp(seat,&current)==ODIN_VIEWPORT_REJECT) return false;
++    if (!stamp || odin_viewport_input_stamp(seat,&current)==ODIN_VIEWPORT_REJECT ||
++        (stamp->kind==ODIN_VIEWPORT_MAPPED && contacts.seat==seat && contacts.poisoned)) return false;
+     return current.kind==stamp->kind && current.epoch==stamp->epoch &&
+         current.generation==stamp->generation && current.request==stamp->request &&
+         current.activation==stamp->activation;
+@@ -416,7 +775,7 @@
+ static bool seat_neutral(struct sway_seat *seat) {
+     if (!seat || !seat->cursor || !seat->wlr_seat ||
+         !odin_menu_default_op(seat) || !odin_viewport_default_neutral(seat) || odin_menu_shields(seat) ||
+-        seat->odin_check_drain || !streams_neutral(&seat->odin_synthetic)) return false;
++        seat->odin_check_drain || !streams_neutral(&seat->odin_synthetic) || !contacts_neutral()) return false;
+     struct sway_cursor *c=seat->cursor;
+     struct wlr_seat *w=seat->wlr_seat;
+     if (c->pressed_button_count || c->active_constraint || c->simulating_pointer_from_touch ||
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -449,8 +449,11 @@
+ static void handle_pointer_button(struct wl_listener *listener, void *data) {
+ 	struct sway_cursor *cursor = wl_container_of(listener, cursor, button);
+ 	struct wlr_pointer_button_event *event = data;
++	enum odin_viewport_edge_phase phase=event->state==WL_POINTER_BUTTON_STATE_PRESSED ?
++		ODIN_VIEWPORT_DOWN : ODIN_VIEWPORT_UP;
+ 	if (odin_menu_input(cursor->seat, &event->pointer->base, ODIN_BUTTON, event->button,
+ 			event->state == WL_POINTER_BUTTON_STATE_PRESSED ? ODIN_BEGIN : ODIN_END)) {
++		odin_viewport_filter_edge(cursor->seat,&event->pointer->base,ODIN_VIEWPORT_BUTTON,event->button,phase,true);
+ 		odin_menu_mouse_button(cursor->seat, event);
+ 		return; // guarded menu-local delivery or original physical-edge drain
+ 	}
+@@ -466,8 +469,11 @@
+ 	}
+ 
+ 	cursor_handle_activity_from_device(cursor, &event->pointer->base);
++	if (odin_viewport_filter_edge(cursor->seat,&event->pointer->base,ODIN_VIEWPORT_BUTTON,event->button,phase,false)) return;
+ 	dispatch_cursor_button(cursor, &event->pointer->base,
+ 			event->time_msec, event->button, event->state);
++	if (phase==ODIN_VIEWPORT_UP)
++		odin_viewport_finish_edge(cursor->seat,&event->pointer->base,ODIN_VIEWPORT_BUTTON,event->button);
+ }
+ 
+ void dispatch_cursor_axis(struct sway_cursor *cursor,
+@@ -499,8 +505,10 @@
+ 	struct wlr_touch_down_event *event = data;
+ 	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
+ 			ODIN_BEGIN, false, event->time_msec, event->x, event->y)) {
+-		return;
+-	}
++		odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_DOWN,true);
++		return;
++	}
++	if (odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_DOWN,false)) return;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 	cursor_hide(cursor);
+ 
+@@ -525,8 +533,10 @@
+ 	struct wlr_touch_up_event *event = data;
+ 	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
+ 			ODIN_END, false, event->time_msec, 0, 0)) {
+-		return;
+-	}
++		odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UP,true);
++		return;
++	}
++	if (odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UP,false)) return;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -544,6 +554,7 @@
+ 	} else {
+ 		seatop_touch_up(seat, event);
+ 	}
++	odin_viewport_finish_edge(seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id);
+ }
+ 
+ static void handle_touch_cancel(struct wl_listener *listener, void *data) {
+@@ -551,8 +562,10 @@
+ 	struct wlr_touch_cancel_event *event = data;
+ 	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
+ 			ODIN_END, true, event->time_msec, 0, 0)) {
+-		return;
+-	}
++		odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UP,true);
++		return;
++	}
++	if (odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UP,false)) return;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+@@ -570,6 +583,7 @@
+ 	} else {
+ 		seatop_touch_cancel(seat, event);
+ 	}
++	odin_viewport_finish_edge(seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id);
+ }
+ 
+ static void handle_touch_motion(struct wl_listener *listener, void *data) {
+@@ -578,8 +592,10 @@
+ 	struct wlr_touch_motion_event *event = data;
+ 	if (odin_menu_touch(cursor->seat, &event->touch->base, event->touch_id,
+ 			ODIN_UPDATE, false, event->time_msec, event->x, event->y)) {
+-		return;
+-	}
++		odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UPDATE,true);
++		return;
++	}
++	if (odin_viewport_filter_edge(cursor->seat,&event->touch->base,ODIN_VIEWPORT_TOUCH,(uint32_t)event->touch_id,ODIN_VIEWPORT_UPDATE,false)) return;
+ 	cursor_handle_activity_from_device(cursor, &event->touch->base);
+ 
+ 	struct sway_seat *seat = cursor->seat;
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -42,6 +42,7 @@
+ 		return;
+ 	}
+ 
++	odin_viewport_device_gone(seat_device->sway_seat,seat_device->input_device->wlr_device);
+ 	odin_menu_forget_device(seat_device);
+ 	sway_keyboard_destroy(seat_device->keyboard);
+ 	sway_tablet_destroy(seat_device->tablet);
+@@ -70,12 +71,14 @@
+ }
+ 
+ void seat_destroy(struct sway_seat *seat) {
++	odin_viewport_seat_destroying(seat,true);
+ 	wlr_seat_destroy(seat->wlr_seat);
+ }
+ 
+ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
+ 	struct sway_seat *seat = wl_container_of(listener, seat, destroy);
+ 
++	odin_viewport_seat_destroying(seat,false);
+ 	odin_menu_forget_seat(seat);
+ 	if (seat == config->handler_context.seat) {
+ 		config->handler_context.seat = input_manager_get_default_seat();
+@@ -1536,8 +1539,15 @@
+ 	return NULL;
+ }
+ 
++/* Synchronous physical dispatch witness, not a new global input source.
++ * Restore on nesting; direct/virtual/unwitnessed mapped sends are rejected. */
++static struct sway_seat *viewport_dispatch_seat;
++static struct wlr_input_device *viewport_dispatch_device;
+ void seat_pointer_notify_button(struct sway_seat *seat, uint32_t time_msec,
+ 		uint32_t button, enum wl_pointer_button_state state) {
++	if (odin_viewport_notify_button(seat,
++			viewport_dispatch_seat==seat ? viewport_dispatch_device : NULL,
++			time_msec,button,state==WL_POINTER_BUTTON_STATE_PRESSED,&seat->last_button_serial)) return;
+ 	seat->last_button_serial = wlr_seat_pointer_notify_button(seat->wlr_seat,
+ 			time_msec, button, state);
+ }
+@@ -1575,9 +1585,13 @@
+ void seatop_button(struct sway_seat *seat, uint32_t time_msec,
+ 		struct wlr_input_device *device, uint32_t button,
+ 		enum wl_pointer_button_state state) {
++	struct sway_seat *previous_seat=viewport_dispatch_seat;
++	struct wlr_input_device *previous_device=viewport_dispatch_device;
++	viewport_dispatch_seat=seat;viewport_dispatch_device=device;
+ 	if (seat->seatop_impl->button) {
+ 		seat->seatop_impl->button(seat, time_msec, device, button, state);
+ 	}
++	viewport_dispatch_seat=previous_seat;viewport_dispatch_device=previous_device;
+ }
+ 
+ void seatop_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
+--- a/sway/input/seatop_default.c
++++ b/sway/input/seatop_default.c
+@@ -692,6 +692,8 @@
+ 		}
+ 	} else if (!cursor->simulating_pointer_from_touch &&
+ 			(!surface || seat_is_input_allowed(seat, surface))) {
++		struct odin_viewport_input_stamp viewport;
++		if (odin_viewport_input_stamp(seat,&viewport)!=ODIN_VIEWPORT_NATIVE) return;
+ 		// Fallback to cursor simulation.
+ 		// The pointer_touch_id state is needed, so drags are not aborted when over
+ 		// a surface supporting touch and multi touch events don't interfere.
+--- a/sway/input/seatop_down.c
++++ b/sway/input/seatop_down.c
+@@ -14,6 +14,8 @@
+ 	double ref_lx, ref_ly;         // touch's x/y at start of op
+ 	double ref_con_lx, ref_con_ly; // container's x/y at start of op
+ 	int32_t touch_id;
++	struct wlr_input_device *device;
++	struct wl_listener point_destroy;
+ 	struct wl_list link;
+ };
+ 
+@@ -28,6 +30,16 @@
+ 	struct wl_list point_events;   // seatop_touch_point_event::link
+ };
+ 
++static void forget_touch_event(struct seatop_touch_point_event *point_event) {
++	wl_list_remove(&point_event->point_destroy.link);
++	wl_list_remove(&point_event->link);
++	free(point_event);
++}
++static void touch_event_destroyed(struct wl_listener *listener,void *data) {
++	(void)data;
++	struct seatop_touch_point_event *point_event=wl_container_of(listener,point_event,point_destroy);
++	forget_touch_event(point_event);
++}
+ static void handle_touch_motion(struct sway_seat *seat,
+ 		struct wlr_touch_motion_event *event, double lx, double ly) {
+ 	struct seatop_down_event *e = seat->seatop_data;
+@@ -38,12 +50,14 @@
+ 	struct seatop_touch_point_event *point_event;
+ 	bool found = false;
+ 	wl_list_for_each(point_event, &e->point_events, link) {
+-		if (point_event->touch_id == event->touch_id) {
++		if (point_event->touch_id == event->touch_id &&
++				(e->viewport.kind != ODIN_VIEWPORT_MAPPED || point_event->device==&event->touch->base)) {
+ 			found = true;
+ 			break;
+ 		}
+ 	}
+-	if (!found) {
++	if (!found || (e->viewport.kind == ODIN_VIEWPORT_MAPPED &&
++			!odin_viewport_touch_owned(seat,&event->touch->base,event->touch_id))) {
+ 		return; // Probably not a point_event from this seatop_down
+ 	}
+ 
+@@ -65,18 +79,19 @@
+ 	struct seatop_touch_point_event *point_event, *tmp;
+ 
+ 	wl_list_for_each_safe(point_event, tmp, &e->point_events, link) {
+-		if (point_event->touch_id == event->touch_id) {
+-			wl_list_remove(&point_event->link);
+-			free(point_event);
++		if (point_event->touch_id == event->touch_id &&
++				(e->viewport.kind != ODIN_VIEWPORT_MAPPED || point_event->device==&event->touch->base)) {
+ 			found = true;
+ 			break;
+ 		}
+ 	}
+ 	if (e->viewport.kind == ODIN_VIEWPORT_MAPPED && !found) return;
+-
++	if (e->viewport.kind == ODIN_VIEWPORT_MAPPED &&
++			!odin_viewport_touch_owned(seat,&event->touch->base,event->touch_id)) return;
++	if (found) forget_touch_event(point_event);
+ 	wlr_seat_touch_notify_up(seat->wlr_seat, event->time_msec, event->touch_id);
+ 
+-	if (wl_list_empty(&e->point_events)) {
++	if (seat->seatop_data==e && wl_list_empty(&e->point_events)) {
+ 		seatop_begin_default(seat);
+ 	}
+ }
+@@ -95,6 +110,9 @@
+ 	if (!surface || surface != e->surface) { // Must start from the initial surface
+ 		return;
+ 	}
++	bool mapped=e->viewport.kind==ODIN_VIEWPORT_MAPPED;
++	if (mapped && (!seat_is_input_allowed(seat,surface) ||
++			!odin_viewport_touch_prepare(seat,&event->touch->base,event->touch_id))) return;
+ 
+ 	struct seatop_touch_point_event *point_event =
+ 		calloc(1, sizeof(struct seatop_touch_point_event));
+@@ -102,15 +120,25 @@
+ 		return;
+ 	}
+ 	point_event->touch_id = event->touch_id;
++	point_event->device = &event->touch->base;
+ 	point_event->ref_lx = lx;
+ 	point_event->ref_ly = ly;
+ 	point_event->ref_con_lx = sx;
+ 	point_event->ref_con_ly = sy;
+ 
++	uint32_t serial=wlr_seat_touch_notify_down(seat->wlr_seat, surface, event->time_msec,
++			event->touch_id, sx, sy);
++	struct wlr_touch_point *point=serial ? wlr_seat_touch_get_point(seat->wlr_seat,event->touch_id) : NULL;
++	if (!point || !point->client || point->surface!=surface || seat->seatop_data!=e) {
++		if (mapped && serial) odin_viewport_touch_record(seat,&event->touch->base,event->touch_id,NULL);
++		free(point_event);return;
++	}
++	if (mapped && !odin_viewport_touch_record(seat,&event->touch->base,event->touch_id,point)) {
++		free(point_event);return;
++	}
++	point_event->point_destroy.notify=touch_event_destroyed;
++	wl_signal_add(&point->events.destroy,&point_event->point_destroy);
+ 	wl_list_insert(&e->point_events, &point_event->link);
+-
+-	wlr_seat_touch_notify_down(seat->wlr_seat, surface, event->time_msec,
+-			event->touch_id, sx, sy);
+ 
+ 	if (focused_node) {
+ 	    seat_set_focus(seat, focused_node);
+@@ -126,15 +154,19 @@
+ 	struct seatop_touch_point_event *point_event, *tmp;
+ 
+ 	wl_list_for_each_safe(point_event, tmp, &e->point_events, link) {
+-		if (point_event->touch_id == event->touch_id) {
+-			wl_list_remove(&point_event->link);
+-			free(point_event);
++		if (point_event->touch_id == event->touch_id &&
++				(e->viewport.kind != ODIN_VIEWPORT_MAPPED || point_event->device==&event->touch->base)) {
+ 			found = true;
+ 			break;
+ 		}
+ 	}
+ 	if (e->viewport.kind == ODIN_VIEWPORT_MAPPED && !found) return;
+-
++	if (e->viewport.kind == ODIN_VIEWPORT_MAPPED) {
++		if (!odin_viewport_touch_cancel_group(seat,&event->touch->base,event->touch_id)) return;
++		if (seat->seatop_data==e && wl_list_empty(&e->point_events)) seatop_begin_default(seat);
++		return;
++	}
++	if (found) forget_touch_event(point_event);
+ 	if (e->surface) {
+ 		struct wl_client *client = wl_resource_get_client(e->surface->resource);
+ 		struct wlr_seat_client *seat_client = wlr_seat_client_for_wl_client(seat->wlr_seat, client);
+@@ -143,7 +175,7 @@
+ 		}
+ 	}
+ 
+-	if (wl_list_empty(&e->point_events)) {
++	if (seat->seatop_data==e && wl_list_empty(&e->point_events)) {
+ 		seatop_begin_default(seat);
+ 	}
+ }
+@@ -231,7 +263,12 @@
+ 	struct seatop_down_event *e =
+ 		wl_container_of(listener, e, surface_destroy);
+ 	if (e) {
+-		seatop_begin_default(e->seat);
++		struct sway_seat *seat=e->seat;
++		if (e->viewport.kind==ODIN_VIEWPORT_MAPPED)
++			odin_viewport_surface_lost(seat,e->surface);
++		wl_list_remove(&e->surface_destroy.link);
++		e->surface=NULL;
++		seatop_begin_default(seat);
+ 	}
+ }
+ 
+@@ -244,7 +281,14 @@
+ 
+ static void handle_end(struct sway_seat *seat) {
+ 	struct seatop_down_event *e = seat->seatop_data;
+-	wl_list_remove(&e->surface_destroy.link);
++	if (e->surface) {
++		wl_list_remove(&e->surface_destroy.link);
++		e->surface=NULL;
++	}
++	if (e->viewport.kind==ODIN_VIEWPORT_MAPPED) odin_viewport_retire_inputs(seat);
++	struct seatop_touch_point_event *point_event,*tmp;
++	wl_list_for_each_safe(point_event,tmp,&e->point_events,link)
++		forget_touch_event(point_event);
+ }
+ 
+ static const struct sway_seatop_impl seatop_impl = {
+@@ -269,6 +313,18 @@
+ 		odin_viewport_input_current(seat,&e->viewport);
+ }
+ 
++bool odin_viewport_down_focus_matches(struct sway_seat *seat,struct wlr_surface *surface) {
++	if (!odin_viewport_down_current(seat) || !surface) return false;
++	const struct seatop_down_event *e=seat->seatop_data;
++	return e->surface==surface && seat_is_input_allowed(seat,surface);
++}
++void odin_viewport_down_retire(struct sway_seat *seat,bool destroy) {
++	if (!seat || seat->seatop_impl!=&seatop_impl || !seat->seatop_data) return;
++	struct seatop_down_event *e=seat->seatop_data;
++	if (e->viewport.kind!=ODIN_VIEWPORT_MAPPED) return;
++	if (destroy) seatop_end(seat);
++	else seatop_begin_default(seat);
++}
+ void seatop_begin_down(struct sway_seat *seat, struct sway_container *con,
+ 		double sx, double sy) {
+ 	seatop_begin_down_on_surface(seat, con->view->surface, sx, sy);
+--- a/sway/input/seatop_down.c
++++ b/sway/input/seatop_down.c
+@@ -111,12 +111,21 @@
+ 		return;
+ 	}
+ 	bool mapped=e->viewport.kind==ODIN_VIEWPORT_MAPPED;
+-	if (mapped && (!seat_is_input_allowed(seat,surface) ||
+-			!odin_viewport_touch_prepare(seat,&event->touch->base,event->touch_id))) return;
++	struct wlr_seat_client *expected=NULL;
++	if (mapped) {
++		if (surface->resource) expected=wlr_seat_client_for_wl_client(seat->wlr_seat,
++			wl_resource_get_client(surface->resource));
++		if (!expected || !seat_is_input_allowed(seat,surface) ||
++				!odin_viewport_touch_prepare(seat,&event->touch->base,event->touch_id)) {
++			if (wl_list_empty(&e->point_events)) seatop_begin_default(seat);
++			return;
++		}
++	}
+ 
+ 	struct seatop_touch_point_event *point_event =
+ 		calloc(1, sizeof(struct seatop_touch_point_event));
+ 	if (!sway_assert(point_event, "Unable to allocate point_event")) {
++		if (mapped && wl_list_empty(&e->point_events)) seatop_begin_default(seat);
+ 		return;
+ 	}
+ 	point_event->touch_id = event->touch_id;
+@@ -129,12 +138,17 @@
+ 	uint32_t serial=wlr_seat_touch_notify_down(seat->wlr_seat, surface, event->time_msec,
+ 			event->touch_id, sx, sy);
+ 	struct wlr_touch_point *point=serial ? wlr_seat_touch_get_point(seat->wlr_seat,event->touch_id) : NULL;
+-	if (!point || !point->client || point->surface!=surface || seat->seatop_data!=e) {
++	if (!point || !point->client || point->surface!=surface || seat->seatop_data!=e ||
++			(mapped && point->client!=expected)) {
+ 		if (mapped && serial) odin_viewport_touch_record(seat,&event->touch->base,event->touch_id,NULL);
+-		free(point_event);return;
++		free(point_event);
++		if (mapped && seat->seatop_data==e && wl_list_empty(&e->point_events)) seatop_begin_default(seat);
++		return;
+ 	}
+ 	if (mapped && !odin_viewport_touch_record(seat,&event->touch->base,event->touch_id,point)) {
+-		free(point_event);return;
++		free(point_event);
++		if (seat->seatop_data==e && wl_list_empty(&e->point_events)) seatop_begin_default(seat);
++		return;
+ 	}
+ 	point_event->point_destroy.notify=touch_event_destroyed;
+ 	wl_signal_add(&point->events.destroy,&point_event->point_destroy);
+@@ -285,10 +299,13 @@
+ 		wl_list_remove(&e->surface_destroy.link);
+ 		e->surface=NULL;
+ 	}
+-	if (e->viewport.kind==ODIN_VIEWPORT_MAPPED) odin_viewport_retire_inputs(seat);
++	bool mapped=e->viewport.kind==ODIN_VIEWPORT_MAPPED;
+ 	struct seatop_touch_point_event *point_event,*tmp;
+ 	wl_list_for_each_safe(point_event,tmp,&e->point_events,link)
+ 		forget_touch_event(point_event);
++	// The global ledger retains only verified original points. All local
++	// listeners are detached before its synchronous client cancellation.
++	if (mapped) odin_viewport_retire_inputs(seat);
+ }
+ 
+ static const struct sway_seatop_impl seatop_impl = {
+--- a/sway/odin_output_viewport.c
++++ b/sway/odin_output_viewport.c
+@@ -552,8 +552,13 @@
+ }
+ static void owner_lost(struct wl_listener *listener,void *data) {
+     (void)data;
+-    if (listener==&active.surface_destroy)
++    if (listener==&active.seat_destroy) {
++        // Defensive late listener: the Sway destroy hook should already
++        // remove this link. Never dereference a potentially freed sway_seat.
++        active.dying=true;
++    } else if (listener==&active.surface_destroy) {
+         odin_viewport_surface_lost(active.seat,active.surface);
++    }
+     revoke_owner(SCOPE_LOST);
+ }
+ void odin_viewport_seat_destroying(struct sway_seat *seat,bool before_wlr_destroy) {
