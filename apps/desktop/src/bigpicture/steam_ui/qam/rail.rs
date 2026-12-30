@@ -664,6 +664,7 @@ mod tests {
     #[test]
     fn w52_qam_removed_actual_bar_focus_cannot_step_or_activate_old_body() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,500.0));
         let mut focus=Focus::default();
         let current=Id::new("current tab");
@@ -688,7 +689,7 @@ mod tests {
                 focus.mark_steppable(body);
                 focus.end(&[current],current);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (hit,step,focus.current)
         };
         focus.current=Some(old);
@@ -701,6 +702,7 @@ mod tests {
     #[test]
     fn w52_qam_partial_slot_is_neither_touch_nor_confirm_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0));
         let rect = Rect::from_min_size(pos2(70.0, 350.0), vec2(60.0, 60.0));
         let short = Rect::from_min_max(screen.min, pos2(screen.right(), 400.0));
@@ -721,7 +723,7 @@ mod tests {
                 hit = (actual.activated, complete);
                 focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             hit
         };
         let pointer = |pressed| egui::Event::PointerButton {
@@ -791,6 +793,7 @@ mod tests {
 
     struct Harness {
         ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
         focus: Focus,
         value: i32,
         time: f64,
@@ -800,6 +803,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 ctx: egui::Context::default(),
+                textures: crate::test_textures::FrameTextures::default(),
                 focus: Focus::default(),
                 value: 5,
                 time: 1.0,
@@ -823,51 +827,49 @@ mod tests {
             );
             let content_id = Id::unique("test-qam-content");
             self.time += 0.1;
-            self.ctx
-                .run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        time: Some(self.time),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        let frame = begin_focus(
-                            ui,
-                            &mut self.focus,
-                            RailInput {
-                                preferred_entry: &[],
-                                visible_tabs: tabs,
-                                active_tab,
-                                decky_subpage: mode == Content::DeckySubpage,
-                                dir,
-                                pressed: false,
-                                active: true,
-                            },
-                        );
-                        for slot in compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, false) {
-                            let _ = self.focus.item(ui, slot.tab, slot.rect, screen, Place::Bar);
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(self.time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let frame = begin_focus(
+                        ui,
+                        &mut self.focus,
+                        RailInput {
+                            preferred_entry: &[],
+                            visible_tabs: tabs,
+                            active_tab,
+                            decky_subpage: mode == Content::DeckySubpage,
+                            dir,
+                            pressed: false,
+                            active: true,
+                        },
+                    );
+                    for slot in compute_qam_rail_slots(layout.rail_rect, tabs, 1.0, false) {
+                        let _ = self.focus.item(ui, slot.tab, slot.rect, screen, Place::Bar);
+                    }
+                    if mode != Content::Empty {
+                        let _ = self.focus.item(ui, content_id, rect, screen, Place::Page);
+                    }
+                    if mode == Content::Slider {
+                        self.focus.mark_steppable(content_id);
+                        if frame.step.0 == Some(content_id) {
+                            self.value = (self.value + frame.step.1).clamp(0, 10);
                         }
-                        if mode != Content::Empty {
-                            let _ = self.focus.item(ui, content_id, rect, screen, Place::Page);
-                        }
-                        if mode == Content::Slider {
-                            self.focus.mark_steppable(content_id);
-                            if frame.step.0 == Some(content_id) {
-                                self.value = (self.value + frame.step.1).clamp(0, 10);
-                            }
-                            ui.put(rect, egui::Slider::new(&mut self.value, 0..=10));
-                        }
-                        let preferred = if mode == Content::DeckySubpage {
-                            content_id
-                        } else {
-                            active_tab
-                        };
-                        self.focus.end(&[preferred], preferred);
-                        observed = Some((self.focus.current, frame.step.1, frame.previous_focus));
-                    },
-                )
-                .textures_delta
-                .clear();
+                        ui.put(rect, egui::Slider::new(&mut self.value, 0..=10));
+                    }
+                    let preferred = if mode == Content::DeckySubpage {
+                        content_id
+                    } else {
+                        active_tab
+                    };
+                    self.focus.end(&[preferred], preferred);
+                    observed = Some((self.focus.current, frame.step.1, frame.previous_focus));
+                },
+            );
+            self.textures.finish(&mut out);
             observed.expect("headless QAM rendered")
         }
     }
@@ -906,9 +908,10 @@ mod tests {
             assert!(layout.viewport.contains_rect(row_rect));
 
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(settings);
-            let render = |focus: &mut Focus, time: f64, dir: Option<Dir>, events: Vec<egui::Event>| {
+            let mut render = |focus: &mut Focus, time: f64, dir: Option<Dir>, events: Vec<egui::Event>| {
                 let mut state = None;
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(full), time: Some(time), events, focused: true, ..Default::default() },
@@ -934,7 +937,7 @@ mod tests {
                         state = Some((focus.current, focus.by_pointer, activated_tab, body_hit.activated));
                     },
                 );
-                out.textures_delta.clear(); // This fixture does not consume renderer uploads.
+                textures.finish(&mut out);
                 state.expect("calibrated rail rendered")
             };
 
@@ -964,6 +967,7 @@ mod tests {
     #[test]
     fn w41a_rail_right_prefers_registered_page_not_the_fixed_banner_or_first_battery() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let tab = keys()[1];
         let view = Id::unique(("bp-qa-view", 553420_u32));
         let battery = Id::unique(("bp-qa", "perf-battery"));
@@ -986,7 +990,7 @@ mod tests {
                 assert_eq!(focus.current, Some(game));
                 assert!(focus.moved);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
