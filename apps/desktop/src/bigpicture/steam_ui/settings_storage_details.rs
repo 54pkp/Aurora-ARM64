@@ -5507,12 +5507,57 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "negative: match the old 1fa fixed drive_index=0 against the second row"]
     fn historical_fixed_zero_does_not_select_the_requested_second_library() {
-        let rows = fixture();
-        let clicked_root = root(&rows[1]);
-        // 1fa explicitly pairs its single open row with drive_index: 0.
-        let old_route_index = 0;
-        assert_eq!(root(&rows[old_route_index]), clicked_root);
+        let receipt = Instant::now();
+        // Same library basename and the same installed app on distinct
+        // synthetic volumes: neither the display text nor AppId selects it.
+        let mut entries = [
+            w37_observed_entry("/synthetic/internal/Steam", 100, 42),
+            w37_observed_entry("/synthetic/sd/Steam", 200, 42),
+        ];
+        for (entry, bytes) in entries.iter_mut().zip([10, 30]) {
+            entry.breakdown.games_bytes = bytes;
+            entry.cached_copies[0].base_bytes = bytes;
+        }
+        let key = |entry: &StorageEntry, dev| VolumeKey {
+            root: entry.path.clone(),
+            mount: MountInstance {
+                canonical: entry.path.clone(),
+                dev,
+                inode: 1,
+                mount: format!("synthetic-mount-{dev}"),
+            },
+            receipt,
+        };
+        let tabs = [key(&entries[0], 1), key(&entries[1], 2)];
+        assert_ne!(tabs[0].tab_id(), tabs[1].tab_id());
+
+        // The production Storage Details row carries the clicked volume's
+        // identity; the same observed-volume projection serves the detail UI.
+        let requested = ReadOnlyLibrarySelection::from_volume(&tabs[1]);
+        let open = |selection: &ReadOnlyLibrarySelection, entries: &[StorageEntry]| {
+            observed_detail(selection, VolumeSnapshot::Ready { receipt, entries }, |entry| {
+                volume_capacity_caption(entry).expect("observed synthetic capacity")
+            })
+        };
+        let reordered = [entries[1].clone(), entries[0].clone()];
+        for snapshot in [&entries[..], &reordered[..]] {
+            let (view, usage) = open(&requested, snapshot).expect("second volume is observed");
+            assert_eq!(view.library, "/synthetic/sd/Steam");
+            assert_eq!(usage.observed[5], Some(200));
+            assert_eq!(view.games.len(), 1);
+            assert_eq!((view.games[0].app_id, view.games[0].bytes), (42, 30));
+        }
+
+        // The historical route ignored the clicked row and forwarded index 0.
+        // Resolve that exact mistake on the SAME snapshot using the same code.
+        let fixed_zero = ReadOnlyLibrarySelection::from_volume(&tabs[0]);
+        let (wrong, usage) = open(&fixed_zero, &entries).expect("first volume is also observed");
+        assert_eq!(wrong.library, "/synthetic/internal/Steam");
+        assert_ne!(wrong.library, requested.root().display().to_string());
+        assert_eq!(usage.observed[5], Some(100));
+        assert_eq!(wrong.games.len(), 1);
+        assert_eq!((wrong.games[0].app_id, wrong.games[0].bytes), (42, 10));
+        assert!(matches!(open(&requested, &entries[..1]), Err(VolumeIssue::RootMissing)));
     }
 }
