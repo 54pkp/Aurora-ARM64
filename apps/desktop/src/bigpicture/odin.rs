@@ -8430,7 +8430,7 @@ mod tests {
         let mut textures = crate::test_textures::FrameTextures::default();
         let mut raw = egui::RawInput::default();
         set_drawer_seat_focus(&mut raw, Some(true));
-        raw.modifiers = egui::Modifiers::SHIFT;
+        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
         for key in [egui::Key::Escape, egui::Key::Enter, egui::Key::ArrowDown] {
             raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true,
                 repeat: false, modifiers: egui::Modifiers::SHIFT });
@@ -8439,7 +8439,7 @@ mod tests {
             button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::SHIFT });
         raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 4.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
-            source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+            modifiers: egui::Modifiers::NONE });
         let mut out = ctx.run_ui(raw, |_| {});
         textures.finish(&mut out);
         ctx.input(|i| {

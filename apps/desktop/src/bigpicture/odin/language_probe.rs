@@ -411,6 +411,7 @@ mod tests {
     #[test]
     fn m28u_language_probe_review_cancel_and_apply_preserve_explicit_preference() {
         let ctx = &Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::game_drawer();
         bp.open(Page::GameLanguage(APP), 1.);
         let mut trial = Trial::default();
@@ -423,12 +424,12 @@ mod tests {
         ];
 
         // Navigate to Simplified Chinese and open the two-row review.
-        open_visible(ctx, &mut bp, &list_rows, size);
+        open_visible(ctx, &mut textures, &mut bp, &list_rows, size);
         for name in ["lang-default", "lang-en", "lang-ja", "lang-zh"] {
             let id = bp.focus.current.unwrap();
             assert_eq!(stage(bp.page(), id, Some("")), name);
             let key = button(&bp, Some(name), false, &mut trial);
-            let activated = frame(ctx, &mut bp, &list_rows, key, size);
+            let activated = frame(ctx, &mut textures, &mut bp, &list_rows, key, size);
             if name == "lang-zh" {
                 assert_eq!(activated, Some(row("schinese")));
             } else {
@@ -438,35 +439,35 @@ mod tests {
 
         // First review: Cancel focused by default; pressing A on Cancel must
         // not mutate the saved preference, and Up on review rows never triggers A.
-        open_visible(ctx, &mut bp, &review_rows, size);
+        open_visible(ctx, &mut textures, &mut bp, &review_rows, size);
         assert_eq!(stage(bp.page(), review_rows[0], Some("")), "lang-review-cancel");
         assert_eq!(button(&bp, Some("lang-review-cancel"), true, &mut trial), None);
-        assert_eq!(frame(ctx, &mut bp, &review_rows, Some(Press::A), size), Some(review_rows[0]));
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, Some(Press::A), size), Some(review_rows[0]));
         assert_eq!(lib.game_manage_snapshot(APP).language, "");
 
         // Second review: move Down from Cancel to Apply and confirm.
         let move_apply = button(&bp, Some("lang-review-cancel"), false, &mut trial);
         assert_eq!(move_apply, Some(Press::Move(Dir::Down)));
-        assert_eq!(frame(ctx, &mut bp, &review_rows, move_apply, size), None);
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, move_apply, size), None);
         assert_eq!(bp.focus.current, Some(review_rows[1]));
         assert_eq!(stage(bp.page(), review_rows[1], Some("")), "lang-review-apply");
         assert_eq!(button(&bp, Some("lang-review-apply"), true, &mut trial), None);
         let confirm = button(&bp, Some("lang-review-apply"), false, &mut trial);
         assert_eq!(confirm, Some(Press::A));
-        assert_eq!(frame(ctx, &mut bp, &review_rows, confirm, size), Some(review_rows[1]));
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, confirm, size), Some(review_rows[1]));
         lib.set_game_language(APP, "schinese");
         assert_eq!(lib.game_manage_snapshot(APP).language, "schinese");
 
         // Cancelling a clear review keeps the explicit preference intact;
         // applying clears back to "".
-        open_visible(ctx, &mut bp, &review_rows, size);
+        open_visible(ctx, &mut textures, &mut bp, &review_rows, size);
         assert_eq!(stage(bp.page(), review_rows[0], Some("schinese")), "lang-review-cancel");
-        assert_eq!(frame(ctx, &mut bp, &review_rows, Some(Press::A), size), Some(review_rows[0]));
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, Some(Press::A), size), Some(review_rows[0]));
         assert_eq!(lib.game_manage_snapshot(APP).language, "schinese");
         let move_apply = button(&bp, Some("lang-review-cancel"), false, &mut trial);
-        assert_eq!(frame(ctx, &mut bp, &review_rows, move_apply, size), None);
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, move_apply, size), None);
         let confirm = button(&bp, Some("lang-review-apply"), false, &mut trial);
-        assert_eq!(frame(ctx, &mut bp, &review_rows, confirm, size), Some(review_rows[1]));
+        assert_eq!(frame(ctx, &mut textures, &mut bp, &review_rows, confirm, size), Some(review_rows[1]));
         lib.set_game_language(APP, "");
         assert_eq!(stage(bp.page(), row(""), Some(&lib.game_manage_snapshot(APP).language)), "lang-default");
     }
