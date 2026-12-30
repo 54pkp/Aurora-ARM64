@@ -5985,29 +5985,120 @@ mod tests {
 
     #[test]
     fn w52_friend_projection_exact_live_owner_and_unknown_empty() {
-        use client::session::desktop_chat_restore_fixture::replay_search_roster;
+        // Reserved non-public synthetic identities (no live accounts or fixture exposure).
+        let owner = 0x7f10_0001_0000_000b;
+        let peer = 0x7f10_0001_0000_0063;
 
-        let mut seen = Vec::new();
-        replay_search_roster(|stage, state| {
-            let (_, who) = w19_friend_visit(state.steam_id);
-            let current = current_friend_selection(state, &who, "", true);
-            match stage {
-                "empty-typed" | "removed-typed" => {
-                    assert!(current.unwrap().ids.is_empty(), "{stage}");
-                    seen.push(stage);
+        // Non-debug test builds intentionally hide desktop_chat_restore_fixture;
+        // exercise the real production roster gate against synthetic reducer states
+        // on both debug and non-debug builds without depending on the debug-only fixture.
+        let mut state = client::State::default();
+        let (_, who) = w19_friend_visit(owner);
+        let login_session = |state: &mut client::State, steam_id: u64, account: &str, epoch: u64| {
+            state.apply(&client::Event::LoggedIn { steam_id, account: account.into() });
+            state.apply(&client::Event::LaunchEpoch { owner: steam_id, epoch });
+            state.apply(&client::Event::Link(client::Link::Online));
+        };
+
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        assert!(current_friend_selection(&state, &Owner { account: 0, ..who.clone() }, "", true).is_none());
+
+        login_session(&mut state, owner, "synthetic", 7);
+        assert!(!state.friend_request_roster_ready());
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        assert!(current_friend_selection(&state, &who, "Synthetic", false).is_none());
+
+        // Raw Event::Friends updates the underlying projection inputs, but never
+        // supplies the typed FriendRequestRoster witness required for admission.
+        state.personas.insert(
+            peer,
+            model::Persona {
+                steam_id: peer,
+                name: "Synthetic Peer".into(),
+                state: model::PersonaState::Online,
+                ..Default::default()
+            },
+        );
+        state.apply(&client::Event::Friends(vec![(peer, model::Relationship::Friend)]));
+        assert_eq!(search_friend_selection(&state, "", true).ids, [peer]);
+        assert_eq!(search_friend_selection(&state, "Synthetic", false).ids, [peer]);
+        assert!(!state.friend_request_roster_ready());
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        assert!(current_friend_selection(&state, &who, "Synthetic", false).is_none());
+
+        for raw in [
+            vec![],
+            vec![(peer, model::Relationship::Blocked)],
+            vec![(peer, model::Relationship::Ignored)],
+            vec![(peer, model::Relationship::RequestRecipient)],
+            vec![(peer, model::Relationship::RequestInitiator)],
+            vec![(peer, model::Relationship::Friend)],
+        ] {
+            state.apply(&client::Event::Friends(raw));
+            assert!(!state.friend_request_roster_ready());
+            assert!(current_friend_selection(&state, &who, "", true).is_none());
+            assert!(current_friend_selection(&state, &who, "Synthetic", false).is_none());
+            assert!(current_friend_selection(&state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
+            assert!(current_friend_selection(&state, &Owner { account: owner + 1, ..who.clone() }, "", true).is_none());
+        }
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+
+        login_session(&mut state, owner, "synthetic", 8);
+        state.apply(&client::Event::Friends(vec![(peer, model::Relationship::Friend)]));
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+
+        login_session(&mut state, owner, "demo", 9);
+        state.apply(&client::Event::Friends(vec![(peer, model::Relationship::Friend)]));
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+
+        let (_, other) = w19_friend_visit(owner + 1);
+        login_session(&mut state, owner + 1, "synthetic-other", 10);
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        assert!(current_friend_selection(&state, &other, "", true).is_none());
+
+        state.apply(&client::Event::LoggedOut { reason: "synthetic".into() });
+        assert!(!friends_source_ready(&state));
+        assert!(current_friend_selection(&state, &other, "", true).is_none());
+
+        #[cfg(debug_assertions)]
+        {
+            // Debug builds additionally replay the closed actor trace to verify
+            // positive projection once Event::FriendRequestRoster attests the roster.
+            use client::session::desktop_chat_restore_fixture::replay_search_roster;
+
+            let mut seen = Vec::new();
+            replay_search_roster(|stage, state| {
+                let (_, who) = w19_friend_visit(state.steam_id);
+                let current = current_friend_selection(state, &who, "", true);
+                match stage {
+                    "empty-typed" | "removed-typed" => {
+                        assert!(current.unwrap().ids.is_empty(), "{stage}");
+                        seen.push(stage);
+                    }
+                    "added-typed" | "reconnect-typed" => {
+                        let actual = current.unwrap();
+                        let peer = *state.friends.keys().next().expect("one synthetic peer");
+                        assert_eq!(actual.ids, [peer], "{stage}");
+                        seen.push(stage);
+                    }
+                    _ => assert!(current.is_none(), "{stage}"),
                 }
-                "added-typed" | "reconnect-typed" => {
-                    let actual = current.unwrap();
-                    let peer = *state.friends.keys().next().expect("one synthetic peer");
-                    assert_eq!(actual.ids, [peer], "{stage}");
-                    seen.push(stage);
-                }
-                _ => assert!(current.is_none(), "{stage}"),
-            }
-            assert!(current_friend_selection(state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
-            assert!(current_friend_selection(state, &Owner { account: 43, ..who }, "", true).is_none());
-        });
-        assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
+                assert!(current_friend_selection(state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
+                assert!(current_friend_selection(state, &Owner { account: 43, ..who }, "", true).is_none());
+            });
+            assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
+        }
     }
 
     #[test]
@@ -6097,28 +6188,74 @@ mod search_idle_count_tests {
 
     #[test]
     fn idle_friends_count_only_loaded_accepted_current_account_relationships() {
-        use client::session::desktop_chat_restore_fixture::replay_search_roster;
-
+        // Non-debug test builds intentionally hide desktop_chat_restore_fixture;
+        // exercise the real production idle count gate against synthetic reducer
+        // states on both debug and non-debug builds without depending on the debug-only fixture.
         let mut state = client::State::default();
+        assert_eq!(count_idle_friends(&state), None);
         state.apply(&client::Event::Link(client::Link::Online));
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert_eq!(count_idle_friends(&state), None);
         state.apply(&client::Event::Friends(vec![(22, model::Relationship::Blocked)]));
         assert_eq!(count_idle_friends(&state), None, "raw nonempty is not a receipt");
 
-        let mut seen = Vec::new();
-        replay_search_roster(|stage, state| {
-            let count = match stage {
-                "empty-typed" | "removed-typed" => Some(0),
-                "added-typed" | "reconnect-typed" => Some(1),
-                _ => None,
-            };
-            assert_eq!(count_idle_friends(state), count, "{stage}");
-            if count.is_some() {
-                seen.push(stage);
-            }
-        });
-        assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
+        for (raw, accepted) in [
+            (vec![(11, model::Relationship::Friend), (22, model::Relationship::Blocked)], 1),
+            (vec![(22, model::Relationship::Ignored), (23, model::Relationship::RequestRecipient)], 0),
+            (vec![], 0),
+            (vec![(11, model::Relationship::Friend)], 1),
+        ] {
+            state.apply(&client::Event::Friends(raw));
+            assert_eq!(state.friend_count(), accepted);
+            assert!(!state.friend_request_roster_ready());
+            assert_eq!(count_idle_friends(&state), None);
+        }
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(count_idle_friends(&state), None);
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        assert_eq!(count_idle_friends(&state), None);
+
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::Friends(vec![(11, model::Relationship::Friend)]));
+        assert_eq!(state.friend_count(), 1);
+        assert_eq!(count_idle_friends(&state), None);
+
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture2".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 13 });
+        assert_eq!(state.friend_count(), 0);
+        assert_eq!(count_idle_friends(&state), None);
+
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "demo".into() });
+        state.apply(&client::Event::Friends(vec![(11, model::Relationship::Friend)]));
+        assert_eq!(count_idle_friends(&state), None);
+
+        state.apply(&client::Event::LoggedOut { reason: "synthetic".into() });
+        assert_eq!(count_idle_friends(&state), None);
+
+        #[cfg(debug_assertions)]
+        {
+            // Debug builds additionally replay the closed actor trace to verify
+            // positive idle counts once Event::FriendRequestRoster attests the roster.
+            use client::session::desktop_chat_restore_fixture::replay_search_roster;
+
+            let mut seen = Vec::new();
+            replay_search_roster(|stage, state| {
+                let count = match stage {
+                    "empty-typed" | "removed-typed" => Some(0),
+                    "added-typed" | "reconnect-typed" => Some(1),
+                    _ => None,
+                };
+                assert_eq!(count_idle_friends(state), count, "{stage}");
+                if count.is_some() {
+                    seen.push(stage);
+                }
+            });
+            assert_eq!(seen, ["empty-typed", "added-typed", "reconnect-typed", "removed-typed"]);
+        }
     }
 
     #[test]
