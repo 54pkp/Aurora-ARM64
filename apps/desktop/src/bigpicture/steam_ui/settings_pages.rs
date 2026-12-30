@@ -3360,8 +3360,8 @@ mod row_renderer {
 
     struct KeyboardLayoutHeading {
         band: Rect,
-        title: (Pos2, std::sync::Arc<egui::Galley>),
-        note: Option<(Pos2, std::sync::Arc<egui::Galley>)>,
+        title: (egui::Pos2, std::sync::Arc<egui::Galley>),
+        note: Option<(egui::Pos2, std::sync::Arc<egui::Galley>)>,
     }
     impl KeyboardLayoutHeading {
         fn measure(p: &Painter, band: Rect, scale: f32, text: f32, label: &str, value: &str) -> Self {
