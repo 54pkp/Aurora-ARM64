@@ -3211,7 +3211,10 @@ pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
     if let Some(scope)=cfg.action_set_scope.as_ref().filter(|scope|!identities.contains(scope)){
         identities.push(scope.clone());
     }
-    let exact=client::pads::selected_gyro_scope(&base,&source.document,&source.sets,&identities)?;
+    let exact=client::pads::selected_gyro_scope_for_review(&base,&source.document,&source.sets,&identities,&cfg.native_axes)?;
+    // A reconstructed selection before the explicit current-source review
+    // is useful only for opening that review, never a saved positive readout.
+    if client::pads::gyro_source_review_pending(&cfg.native_axes,&exact){return None;}
     let result=saved_gyro_projection(id,cfg,exact)?;
     if !config.still_current(id) || stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,
         client::preferences_revision(),client::ActionSetSummary::selection_revision(id))
@@ -9368,7 +9371,8 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
             let cfg=controller_config(id);
             let Some(identity)=gyro_scope::scope_for_document(identity,&ctx.document,&cfg)else{return (label,None);};
             let Some(mode)=scoped_gyro_saved(&cfg,id,Some(&identity))else{return (label,None);};
-            (mode.label(),serde_json::to_string(&identity).ok())
+            (if client::pads::gyro_source_review_pending(&cfg.native_axes,&identity){t!("Unavailable")}else{mode.label()},
+                serde_json::to_string(&identity).ok())
         }
         G::SelectDevice | G::Stale=>{
             // Qualify only navigation to the real chooser. A stale selection
