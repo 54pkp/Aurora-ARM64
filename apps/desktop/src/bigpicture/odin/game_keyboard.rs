@@ -5278,4 +5278,180 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m28j_en_startup_to_pinyin_b_back_layer_long_last_page_pick_and_return_en() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let key_globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+        let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
+        let prev_cap = Id::unique(("bp-osk-pinyin", 1usize));
+        let next_cap = Id::unique(("bp-osk-pinyin", 7usize));
+        let zhongguorenmin: [(usize, usize); 14] = [
+            (3, 1), (2, 6), (1, 9), (3, 6), (2, 5), // zhong
+            (2, 5), (1, 7), (1, 9),                 // guo
+            (1, 4), (1, 3), (3, 6),                 // ren
+            (3, 7), (1, 8), (3, 6),                 // min
+        ];
+
+        let draw_scaled = |ctx: &egui::Context, ed: &mut Editor, scale: f32, now: f64, mut keys: Vec<Press>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            };
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            let _ = ctx.run_unrendered(raw, |ui| {
+                ed.frame(ui, screen, scale, &Theme::default(), now, &mut keys);
+            });
+        };
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let make_en_ctx = || {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                    d.insert_temp(
+                        Id::unique(OSK_PREFS_CTX_KEY),
+                        OskPreferences {
+                            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                            current_layout: Some(OskInputLanguage::EnUsQwerty),
+                            theme: OskThemePreset::SteamDeckDefault,
+                            key_hover_haptics: false,
+                            ..Default::default()
+                        },
+                    );
+                });
+                ctx
+            };
+
+            // 1. Unbound editor: EN startup -> Globe to ZH -> preedit -> B backs out one layer
+            //    (clears preedit without closing/committing) -> second B closes.
+            {
+                let ctx = make_en_ctx();
+                let mut ed = Editor::new();
+                ed.change(Status::Active);
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                let mut t = 1.0;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![]);
+                assert_eq!(ed.qa_language(), "EnUsQwerty");
+
+                t += 0.1;
+                ed.osk.focus.current = Some(key_globe);
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                assert_eq!(ed.qa_language(), "ZhCnPinyin");
+                assert!(ed.draft.is_empty() && !ed.closed);
+
+                for &(row, col) in &zhongguorenmin[..5] {
+                    t += 0.05;
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                    draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                }
+                assert_eq!(ed.osk.demo_composition(), Some(("zhong", 1)));
+
+                // First B cancels only preedit; OSK stays open in ZH with empty draft.
+                t += 0.05;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::B]);
+                assert!(!ed.closed && !ed.osk.composing() && ed.draft.is_empty());
+                assert_eq!(ed.qa_language(), "ZhCnPinyin");
+
+                // Second B hides the idle OSK without submitting.
+                t += 0.05;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::B]);
+                assert!(ed.closed && ed.take_submission().is_none());
+            }
+
+            // 2. Game-layer editor: EN startup -> Globe to ZH -> long pinyin -> page to last page ->
+            //    select last candidate on last page -> switch back to EN mid-preedit -> type EN.
+            {
+                let ctx = make_en_ctx();
+                let mut ed = Editor::for_game_layer();
+                ed.change(Status::Active);
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                let mut t = 1.0;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![]);
+                assert_eq!(ed.qa_language(), "EnUsQwerty");
+
+                // Switch EN -> ZH via Globe.
+                t += 0.1;
+                ed.osk.focus.current = Some(key_globe);
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                assert_eq!(ed.qa_language(), "ZhCnPinyin");
+                assert!(!ed.closed && ed.draft.is_empty());
+
+                // Type long multi-syllable pinyin "zhongguorenmin".
+                for &(row, col) in &zhongguorenmin {
+                    t += 0.05;
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                    draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                }
+                t += 0.05;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![]);
+                assert_eq!(ed.osk.demo_composition(), Some(("zhongguorenmin", 1)));
+                assert!(ed.osk.focus.exists(next_cap), "long pinyin must expose next-page button");
+
+                // Page all the way to the last page via RB without committing or closing.
+                // Each RB is followed by a settle frame so focus caps reflect the new page.
+                let mut page = 1usize;
+                while ed.osk.focus.exists(next_cap) {
+                    t += 0.05;
+                    draw_scaled(&ctx, &mut ed, scale, t, vec![Press::Rb]);
+                    page += 1;
+                    assert_eq!(ed.osk.demo_composition(), Some(("zhongguorenmin", page)));
+                    assert!(ed.draft.is_empty() && !ed.closed);
+                    assert!(page <= 64, "paging must terminate at last page");
+                    t += 0.05;
+                    draw_scaled(&ctx, &mut ed, scale, t, vec![]);
+                }
+                assert!(page >= 2 && ed.osk.focus.exists(prev_cap) && !ed.osk.focus.exists(next_cap));
+
+                // Extra RB on last page clamps safely without wrapping or committing.
+                t += 0.05;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::Rb]);
+                assert_eq!(ed.osk.demo_composition(), Some(("zhongguorenmin", page)));
+                assert!(ed.draft.is_empty() && !ed.closed);
+
+                // Select the last visible candidate on the last page.
+                let last_slot = (0usize..5)
+                    .rev()
+                    .find(|&slot| ed.osk.focus.exists(Id::unique(("bp-osk-pinyin", slot + 2))))
+                    .expect("last page must have at least one visible candidate");
+                t += 0.05;
+                ed.osk.focus.current = Some(Id::unique(("bp-osk-pinyin", last_slot + 2)));
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                assert!(!ed.draft.is_empty(), "last-page candidate must commit into draft");
+                assert!(!ed.closed && ed.take_submission().is_none(), "candidate pick must not submit");
+                let committed = ed.draft.clone();
+                if ed.osk.composing() {
+                    let (tail, tail_page) = ed.osk.demo_composition().unwrap();
+                    assert_eq!(tail_page, 1, "remaining tail must reset to page 1");
+                    assert!(tail.len() < "zhongguorenmin".len());
+                }
+                t += 0.05;
+                draw_scaled(&ctx, &mut ed, scale, t, vec![]);
+
+                // Switch back ZH -> EN via Globe (even while tail is composing); uncommitted tail
+                // is discarded without accidental commit, and English typing appends cleanly.
+                t += 0.05;
+                ed.osk.focus.current = Some(key_globe);
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                assert_eq!(ed.qa_language(), "EnUsQwerty");
+                assert!(!ed.osk.composing() && ed.qa_preedit_len() == 0);
+                assert_eq!(ed.draft, committed);
+                assert!(!ed.closed && ed.take_submission().is_none());
+
+                t += 0.05;
+                ed.osk.focus.current = Some(key_a);
+                draw_scaled(&ctx, &mut ed, scale, t, vec![Press::A]);
+                assert_eq!(ed.draft, format!("{committed}a"));
+                assert!(!ed.osk.composing() && !ed.closed);
+            }
+        }
+    }
 }

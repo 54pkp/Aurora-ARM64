@@ -1243,4 +1243,55 @@ mod tests {
         assert_eq!(ime.consumed.capacity(), consumed_cap);
         assert_eq!(ime.seen.capacity(), seen_cap);
     }
+
+    #[test]
+    fn m28j_long_pinyin_last_page_selection_preserves_tail_and_word_completeness() {
+        for raw in [
+            "zhongguorenmin",
+            "chuansongmen",
+            "nihaoyouxi",
+            "zhongguorenminnihaoyouxizhongguorenm",
+        ] {
+            let mut ime = compose(raw);
+            let total = ime.page_count();
+            assert!(total >= 2, "{raw} should span multiple pages");
+
+            let mut paged_words = Vec::new();
+            let mut page_idx = 1usize;
+            loop {
+                assert_eq!(ime.page(), page_idx, "{raw}");
+                let page_words = ime.candidates();
+                assert!(!page_words.is_empty() && page_words.len() <= PAGE_SIZE, "{raw}");
+                paged_words.extend_from_slice(page_words);
+                if !ime.next_page() {
+                    break;
+                }
+                page_idx += 1;
+            }
+            assert_eq!(page_idx, total, "{raw}");
+            assert_eq!(paged_words, ime.words, "{raw} must not drop or duplicate candidates across pages");
+            assert!(!ime.next_page(), "{raw}");
+
+            // Out-of-bounds slot on the partial last page must not commit or mutate preedit/page.
+            let last_len = ime.candidates().len();
+            let before_rev = ime.revision();
+            assert_eq!(ime.commit(last_len), None, "{raw}");
+            assert_eq!((ime.preedit(), ime.page(), ime.revision()), (raw, total, before_rev), "{raw}");
+
+            // Select the final candidate on the last page and verify exact consumed prefix + repaged tail.
+            let last_slot = last_len - 1;
+            let expected_word = ime.candidates()[last_slot];
+            let expected_consumed = ime.consumed[ime.words.len() - 1] as usize;
+            let expected_tail = &raw[expected_consumed..];
+            assert_eq!(ime.commit(last_slot), Some(expected_word), "{raw}");
+            assert_eq!(ime.preedit(), expected_tail, "{raw}");
+            if expected_tail.is_empty() {
+                assert!(ime.is_empty(), "{raw}");
+                assert_eq!((ime.page(), ime.page_count()), (0, 0), "{raw}");
+            } else {
+                assert_eq!(ime.page(), 1, "{raw} tail must reset cleanly to page 1");
+                assert_eq!(ime.words, compose(expected_tail).words, "{raw} tail candidates");
+            }
+        }
+    }
 }
