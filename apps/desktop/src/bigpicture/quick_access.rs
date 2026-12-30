@@ -2636,6 +2636,15 @@ struct QamPresetFrameScope {
     viewport: egui::ViewportId,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QamPresetParent {
+    scope: QamPresetFrameScope,
+    visit: u64,
+    generation: u64,
+    row: Id,
+    scroll: [u32;2],
+}
+
 type QamBatteryVisit = (QamPresetFrameScope, u64, (u64, u64));
 
 struct QamBatteryDetails {
@@ -3300,6 +3309,7 @@ pub(super) struct QamFooterScope {
     closing: bool,
     pub(super) row: Option<Id>,
     target: Option<[u32; 4]>,
+    preset_generation: Option<u64>,
 }
 
 impl QamFooterScope {
@@ -3413,6 +3423,8 @@ pub struct QuickAccess {
     controls: host_controls::Panel,
     perf_profile: perf_profile::Panel,
     preset_frame_scope: Option<QamPresetFrameScope>,
+    preset_parent: Option<QamPresetParent>,
+    preset_generation: u64,
     // A terminal legacy dropdown can finish before painting the release pass.
     // Retain ownership of that entire viewport/frame, including extra egui passes.
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
@@ -3550,6 +3562,8 @@ impl QuickAccess {
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
             preset_frame_scope: None,
+            preset_parent: None,
+            preset_generation: 0,
             preset_retired_frame: None,
             battery_details: None,
             battery_retired_frame: None,
@@ -3857,6 +3871,12 @@ impl QuickAccess {
         #[cfg(target_os="linux")]
         if !self.help_active && self.section==Section::Decky && self.decky.editing(){return (tab,None,None,None);}
         if self.report.owns_input() { return (tab,None,None,None); }
+        if self.preset_owns_input() {
+            // QA observes the same actual child witness as the footer and
+            // Reader, never the obscured parent or a speculative row id.
+            return self.preset_presented().map_or((tab,None,None,None),|proof|
+                (tab,Some(proof.id),Some(proof.rect),None));
+        }
         let f=self.active_focus();
         if self.steam_mode && self.body_input_gate.blocked() {
             // Do not report a focus witness from the invisible/shifted body.
@@ -3898,6 +3918,7 @@ impl QuickAccess {
             closing: self.closing.is_some(),
             row: self.active_focus().current,
             target: None,
+            preset_generation: None,
         }
     }
 
@@ -3950,6 +3971,15 @@ impl QuickAccess {
 
     pub(super) fn footer_scope(&self, ctx: &egui::Context) -> QamFooterScope {
         let mut current = self.footer_identity();
+        if self.preset_owns_input() {
+            current.row=None;
+            current.preset_generation=self.preset_parent.map(|parent|parent.generation);
+            if let Some(proof)=self.preset_presented().filter(|proof|proof.for_context(ctx)) {
+                current.row=Some(proof.id);
+                current.target=Some([proof.rect.left(),proof.rect.top(),proof.rect.right(),proof.rect.bottom()].map(f32::to_bits));
+            }
+            return current;
+        }
         if self.footer_can_select() && super::handoff::focused(ctx)
             && let Some(witness) = self.footer_witness
             && witness.viewport == ctx.viewport_id()
@@ -3984,6 +4014,11 @@ impl QuickAccess {
     }
 
     pub(super) fn active_focus(&self) -> &Focus {
+        if self.perf_profile.preset_preview.is_open() {
+            // ROOT's final reader consumes this immutable effective focus.
+            // Keep the separate mutable parent focus for the return route.
+            return self.perf_profile.preset_preview.presented_focus(self.preset_presented().is_some());
+        }
         if self.voice_active {
             &self.voice_state.focus
         } else if self.help_active {
@@ -4383,24 +4418,77 @@ impl QuickAccess {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back || self.preset_retired_frame.is_some()
     }
 
-    fn paint_preset_frame(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3]) -> bool {
+    fn preset_parent_current(&self)->bool {
+        let Some(parent)=self.preset_parent else {return false;};
+        let section=&self.sections[Section::Performance.index()];
+        self.perf_profile.preset_preview.is_open() && self.steam_mode
+            && self.closing.is_none() && !self.voice_active && !self.help_active
+            && !self.protect_decky && !self.body_input_gate.blocked()
+            && !self.pending.preset_back && !self.pending.block_activate
+            && self.section==Section::Performance && self.visit==parent.visit
+            && self.preset_frame_scope==Some(parent.scope)
+            && parent.scope.wake_epoch==current_wake_epoch()
+            && parent.row==qa_id("perf-armada-profile")
+            && section.focus.current==Some(parent.row)
+            && [section.scroll.pos.to_bits(),section.scroll.target.to_bits()]==parent.scroll
+    }
+
+    fn preset_presented(&self)->Option<&perf_profile::PresetPresented> {
+        let parent=self.preset_parent?;
+        self.preset_parent_current().then(||self.perf_profile.preset_preview.presented()).flatten()
+            .filter(|proof|proof.matches_parent(parent.scope.owner,parent.scope.playing,parent.scope.revision))
+    }
+
+    fn remember_preset_parent(&mut self,scope:QamPresetFrameScope) {
+        if !self.perf_profile.preset_preview.is_open() {
+            self.preset_parent=None;
+            return;
+        }
+        if self.preset_parent.is_some() {return;}
+        let section=&self.sections[Section::Performance.index()];
+        if section.focus.current!=Some(qa_id("perf-armada-profile"))
+            || !section.scroll.pos.is_finite() || !section.scroll.target.is_finite() {return;}
+        self.preset_generation=self.preset_generation.wrapping_add(1).max(1);
+        self.preset_parent=Some(QamPresetParent{scope,visit:self.visit,generation:self.preset_generation,
+            row:qa_id("perf-armada-profile"),scroll:[section.scroll.pos.to_bits(),section.scroll.target.to_bits()]});
+    }
+
+    #[cfg(test)]
+    fn paint_preset_frame(&mut self,ui:&Ui,screen:Rect,s:f32,labels:[&str;3])->bool {
+        self.paint_preset_frame_scoped(ui,screen,s,labels,true)
+    }
+
+    fn paint_preset_frame_scoped(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3],
+        presentation_allowed:bool) -> bool {
         let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
         if self.preset_retired_frame == Some(frame) {
+            self.footer_witness=None;
+            self.perf_profile.preset_preview.clear_presentation();
             self.block_navigation_activation();
             ui.ctx().request_repaint();
             return true;
         }
         self.preset_retired_frame = None;
         if !self.perf_profile.preset_preview.is_open() {
+            self.preset_parent=None;
             return false;
         }
+        self.footer_witness=None;
         self.pending = PendingInput::default();
         self.tab_motion = QamTabMotion::default();
         self.stop.0 = None;
         if self.perf_profile.preset_preview.draw(ui, screen, s, labels) {
             self.preset_retired_frame = Some(frame);
+            self.preset_parent=None;
             self.block_navigation_activation();
             ui.ctx().request_repaint();
+        } else if !presentation_allowed || !self.preset_parent_current() {
+            // An old child cannot reacquire presentation by returning its
+            // covered parent to the same ID after authority or scope loss.
+            self.preset_parent=None;
+            self.perf_profile.preset_preview.clear_presentation();
+        } else if let Some(proof)=self.preset_presented().filter(|proof|proof.for_context(ui.ctx())) {
+            super::menu::offer_presented_reader(ui,self.active_focus(),true,screen,proof.id,&proof.reader_label());
         }
         true
     }
@@ -5427,6 +5515,187 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
 }
 
+#[cfg(test)]
+fn w52_preset_presentation_fixture(deadline:std::time::Instant)->QuickAccess {
+    let mut drawer=QuickAccess::new(0.0,Section::Performance);
+    drawer.steam_mode=true;
+    let parent=&mut drawer.sections[Section::Performance.index()];
+    parent.focus.current=Some(qa_id("perf-armada-profile"));
+    parent.scroll.pos=115.0;
+    parent.scroll.target=115.0;
+    drawer.body_input_gate=QamBodyInputGate::default();
+    let scope=QamPresetFrameScope{owner:7,launch_epoch:1,playing:None,
+        revision:1,page_epoch:1,wake_epoch:current_wake_epoch(),viewport:egui::ViewportId::ROOT};
+    drawer.perf_profile.preset_preview.open_presentation_fixture(1,deadline,scope.wake_epoch);
+    drawer.preset_frame_scope=Some(scope);
+    drawer.remember_preset_parent(scope);
+    drawer
+}
+
+#[cfg(test)]
+fn w52_preset_paint(
+    drawer:&mut QuickAccess,ctx:&egui::Context,time:f64,screen:Rect,
+    focused:bool,allowed:bool,
+)->(Option<(Id,Rect,String)>,Vec<super::focus::reader::Effect>) {
+    use super::focus::reader::{self,Layer,Scope};
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    let scope=Scope{owner:7,login:1,visit:1,layer:Layer::Qam};
+    let mut final_focus=None;
+    let mut effects=Vec::new();
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused,
+        ..Default::default()},|ui|{
+        reader::begin(ui.ctx(),true);
+        reader::begin_layer(ui.ctx(),Some(scope));
+        // A parent offer from below must never be selected through this modal.
+        reader::offer_reader_label(ui.ctx(),qa_id("perf-armada-profile"),true,"Covered parent");
+        assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,allowed));
+        final_focus=drawer.preset_presented().map(|p|(p.id,p.rect,p.reader_label()));
+        let effective=drawer.active_focus();
+        if let Some((id,rect,_))=&final_focus {
+            assert_eq!(effective.current,Some(*id));
+            assert_eq!(effective.reader_visible_focus(ui.ctx()),Some(*id));
+            let (_,qa_id,qa_rect,_)=drawer.qa_snapshot();
+            assert_eq!((qa_id,qa_rect),(Some(*id),Some(*rect)));
+            let footer=drawer.footer_scope(ui.ctx());
+            assert_eq!((footer.row,footer.target_rect()),(Some(*id),Some(*rect)));
+        } else {
+            let (_,qa_id,qa_rect,_)=drawer.qa_snapshot();
+            assert_eq!((qa_id,qa_rect),(None,None));
+            assert_eq!(drawer.footer_scope(ui.ctx()).target_rect(),None);
+            if drawer.perf_profile.preset_preview.is_open() {assert_eq!(effective.current,None);}
+        }
+        let logical=effective.current;
+        let visible=effective.reader_visible_focus(ui.ctx());
+        effects.push(reader::select_public(ui.ctx(),allowed.then_some(scope),logical,visible));
+        effects.push(reader::end(ui.ctx(),focused));
+    });
+    out.textures_delta.clear();
+    (final_focus,effects)
+}
+
+#[test]
+fn w52_preset_presented_focus_reader_footer_qa_and_back_share_actual_rows() {
+    use super::focus::reader::Effect;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    assert!(drawer.preset_presented().is_none());
+    let mut spoke=Vec::new();
+    let mut result=None;
+    for frame in 0..6 {
+        let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,1.0+frame as f64*0.25,screen,true,true);
+        if frame==0 {assert!(proof.is_none(),"first unsettled paint is not a witness");}
+        result=proof;
+        spoke.extend(effects.into_iter().filter_map(|e|match e {Effect::Speak(s)=>Some(s),_=>None}));
+    }
+    let selected=format!("{}, {}",labels[1],t!("Selected"));
+    let (id,rect,label)=result.expect("actual fully painted selected option");
+    assert_eq!(id,Id::unique(("sp-dropdown-opt","",1usize)));
+    assert!(screen.contains_rect(rect));
+    assert_eq!(label,selected);
+    assert_eq!(spoke,vec![selected],"actual Reader deduplicates stable paints and never reads parent");
+    let old_footer=drawer.footer_scope(&ctx);
+    for (index,label) in [(2usize,labels[2]),(3usize,t!("Cancel"))] {
+        drawer.input(&[(Press::Move(Dir::Down),false)],3.0+index as f64);
+        assert!(drawer.qa_snapshot().1.is_none(),"input retires the previous witness before paint");
+        let mut result=None;
+        let mut spoke=Vec::new();
+        for frame in 0..4 {
+            let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,4.0+index as f64+frame as f64*0.2,screen,true,true);
+            result=proof;
+            spoke.extend(effects.into_iter().filter_map(|e|match e {Effect::Speak(s)=>Some(s),_=>None}));
+        }
+        let (id,_,actual)=result.expect("real child option remains visible");
+        assert_eq!((id,actual),(Id::unique(("sp-dropdown-opt","",index)),label.to_owned()));
+        assert_eq!(spoke,vec![label.to_owned()]);
+        assert_ne!(drawer.footer_scope(&ctx),old_footer,"old held footer cannot target a different option");
+    }
+    let parent=qa_id("perf-armada-profile");
+    drawer.input(&[(Press::B,false),(Press::A,false)],9.0);
+    assert!(!drawer.perf_profile.preset_preview.is_open());
+    assert!(drawer.preset_owns_input());
+    assert!(drawer.qa_snapshot().1.is_none());
+    assert!(drawer.footer_scope(&ctx).target_rect().is_none());
+    assert_eq!(drawer.active_focus().current,Some(parent));
+    assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos,115.0);
+    assert!(drawer.closing.is_none() && !drawer.pending.press);
+}
+
+#[test]
+fn w52_preset_presented_retires_cover_parent_scope_focus_and_expiry() {
+    use super::focus::reader::Effect;
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    for loss in 0..5 {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+        for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+        assert!(drawer.preset_presented().is_some());
+        match loss {
+            0=>drawer.sections[Section::Performance.index()].focus.current=Some(qa_id("perf-battery")),
+            1=>drawer.preset_frame_scope.as_mut().unwrap().launch_epoch+=1,
+            2=>drawer.sections[Section::Performance.index()].scroll.target+=1.0,
+            4=>{
+                let future=current_wake_epoch().wrapping_add(1);
+                drawer.preset_parent.as_mut().unwrap().scope.wake_epoch=future;
+                drawer.preset_frame_scope.as_mut().unwrap().wake_epoch=future;
+            }
+            _=>{}
+        }
+        let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,3.0,screen,true,loss!=3);
+        assert!(proof.is_none());
+        assert!(!effects.iter().any(|effect|matches!(effect,Effect::Speak(_))));
+        assert!(drawer.preset_parent.is_none(),"old presentation cannot be regained by an ABA parent");
+    }
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+    assert!(drawer.preset_presented().is_some());
+    let (lost,effects)=w52_preset_paint(&mut drawer,&ctx,3.0,screen,false,true);
+    assert!(lost.is_none() && !effects.iter().any(|effect|matches!(effect,Effect::Speak(_))));
+    let mut expired=w52_preset_presentation_fixture(std::time::Instant::now()-std::time::Duration::from_secs(1));
+    let expired_ctx=egui::Context::default();
+    ui::install_fonts(&expired_ctx);
+    assert!(w52_preset_paint(&mut expired,&expired_ctx,1.0,screen,true,true).0.is_none());
+    assert!(!expired.perf_profile.preset_preview.is_open());
+}
+
+#[test]
+fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+    let rect=drawer.preset_presented().expect("prior actual full row").rect;
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(3.0),events:vec![
+        egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:vec2(0.0,-20.0),
+            phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:egui::Modifiers::NONE}
+    ],..Default::default()},|ui|{
+        assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,true));
+        assert!(drawer.preset_presented().is_none());
+        assert!(drawer.footer_scope(ui.ctx()).target_rect().is_none());
+    });
+    out.textures_delta.clear();
+    for i in 0..4 {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(4.0+i as f64*0.25),
+            ..Default::default()},|ui|{
+            ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(rect.center().x,screen.bottom())));
+            assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,true));
+            assert!(drawer.preset_presented().is_none(),"partial option paint is not a full effective focus");
+            assert!(drawer.qa_snapshot().1.is_none());
+        });
+        out.textures_delta.clear();
+    }
+}
+
 #[test]
 fn preset_preview_return_keeps_the_dedicated_quick_access_close() {
     let edges = [(Press::B, false), (Press::QuickAccess, false)];
@@ -6228,6 +6497,7 @@ fn show_with_geometry(
         }
         drawer.perf_profile.preset_preview.dismiss();
         drawer.preset_frame_scope = None;
+        drawer.preset_parent = None;
     }
     // The modal owns this frame, not merely its input. Do not paint or
     // register any of the drawer behind the dropdown's own glass. The
@@ -6238,7 +6508,8 @@ fn show_with_geometry(
     {
         let labels = super::system::armada_power::ArmadaPowerProfile::ALL
             .map(|preset| preset.label(i18n::language()));
-        if drawer.paint_preset_frame(ui, screen, s, labels) {
+        let presentation_allowed=allow_preset_preview && !bp.reader_private_owner(ui.ctx(),f.app);
+        if drawer.paint_preset_frame_scoped(ui, screen, s, labels,presentation_allowed) {
             drawer.scoped_input = QamPresentedGate::default();
             bp.quick_access = Some(drawer);
             return None;
@@ -7585,6 +7856,7 @@ fn show_with_geometry(
         drawer.perf_profile.preset_preview.dismiss();
     }
     drawer.preset_frame_scope = drawer.perf_profile.preset_preview.is_open().then_some(preset_scope);
+    drawer.remember_preset_parent(preset_scope);
     if let Some(source) = battery_open
         && allow_preset_preview && !drawer.preset_owns_input()
         && drawer.closing.is_none() && !drawer.help_active && drawer.section == Section::Performance
