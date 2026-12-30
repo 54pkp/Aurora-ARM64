@@ -192,9 +192,10 @@ impl FilterDrawerInput {
         if self.selection.as_ref() != Some(selection) {
             self.outside_tap.armed = false;
             for (_, tap, _) in self.prior.values_mut() { tap.armed = false; }
-            // Apply and Save are exact draft intents, not context-free
+            // Apply, Clear and Save are exact draft intents, not context-free
             // buttons. A new draft must first own a real paint of its action.
             self.prior.remove(&centered_apply_id());
+            self.prior.remove(&drawer_clear_filters_id());
             self.prior.remove(&Id::unique("bp-filter-save-dynamic"));
             self.selection = Some(selection.clone());
         }
@@ -3518,7 +3519,80 @@ mod w40_library_filter_tests {
     }
 
     #[test]
-    fn w47_filter_apply_and_same_rect_option_reject_old_draft_or_changed_meaning() {
+    fn w52_m26c_compat_language_install_combination_counts_and_back() {
+        use crate::bigpicture::screens::library_search::LibraryFacetEntry;
+
+        let mut m = model(LibraryTab::AllGames, "");
+        m.sort_mode = LibrarySortMode::Recent;
+        m.steamos_filter = SteamOsFilter::Compatible;
+        m.gap16_facets.language = Some("schinese".into());
+        let begin = |m: &LibraryModel| {
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            drawer.draft_for_live(m, None).unwrap();
+            drawer
+        };
+        // Deck Verified is deliberately constant: the native SteamOS signal,
+        // known catalogue language, and installation fact must all agree.
+        let facts = [
+            (1, Some(2), Some("  SCHINESE "), true, false),
+            (2, Some(2), Some("schinese"), false, true),
+            (3, Some(2), Some("schinese"), false, false),
+            (4, None, Some("schinese"), true, false),
+            (5, Some(2), None, true, false),
+            (6, Some(2), Some("english"), true, false),
+        ];
+        let project = |draft: &FilterDraft| {
+            let filter = filter_for_draft(draft, m.sort_mode);
+            facts
+                .iter()
+                .filter_map(|&(id, steamos_compat, lang, installed_local, installed_remote)| {
+                    let languages = lang.map(str::to_owned).into_iter().collect::<Vec<_>>();
+                    (filter.extra.catalog_matches(&[], &languages)
+                        && filter.matches(&LibraryFacetEntry {
+                            deck_compat: Some(3),
+                            steamos_compat,
+                            installed_local,
+                            installed_remote,
+                            ..Default::default()
+                        }))
+                    .then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        let committed = FilterDraft::from_model(&m);
+        assert_eq!(pending_facet_count(&committed, m.sort_mode), 2);
+        assert_eq!(project(&committed), [1, 2, 3]);
+
+        let mut drawer = begin(&m);
+        for (scope, id) in [
+            (InstallScope::InstalledLocal, 1),
+            (InstallScope::InstalledRemote, 2),
+            (InstallScope::NotInstalled, 3),
+        ] {
+            drawer.stage_filter(LibraryAction::SetInstallScope(scope));
+            let draft = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(pending_facet_count(&draft, m.sort_mode), 3);
+            assert_eq!(project(&draft), [id]);
+        }
+        drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("english".into())));
+        let empty = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(pending_facet_count(&empty, m.sort_mode), 3);
+        assert!(project(&empty).is_empty(), "selection count is not result count");
+
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        let cleared = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(pending_facet_count(&cleared, m.sort_mode), 0);
+        assert_eq!(project(&cleared), [1, 2, 3, 4, 5, 6]);
+        assert!(drawer.handle_press(Press::B, 2.0));
+        assert!(!drawer.draft_dirty());
+        assert_eq!(drawer.finish_filter(false), (None, true));
+        assert_eq!(FilterDraft::from_model(&m), committed);
+        assert_eq!(m.sort_mode, LibrarySortMode::Recent);
+    }
+
+    #[test]
+    fn w47_filter_draft_actions_and_same_rect_option_reject_old_draft_or_changed_meaning() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
         let clip = Rect::from_min_max(pos2(80., 80.), pos2(540., 390.));
@@ -3530,7 +3604,9 @@ mod w40_library_filter_tests {
         guard.begin(1, true, &selection);
         guard.painted.insert(centered_apply_id(), (FilterControlPaint::visible(rect, clip).unwrap(), SteamosRadioTap::default(), None));
         guard.painted.insert(Id::unique("bp-filter-save-dynamic"), (FilterControlPaint::visible(rect, clip).unwrap(), SteamosRadioTap::default(), None));
+        guard.painted.insert(drawer_clear_filters_id(), (FilterControlPaint::visible(rect, clip).unwrap(), SteamosRadioTap::default(), None));
         guard.begin(2, true, &changed);
+        assert!(!guard.prior.contains_key(&drawer_clear_filters_id()));
         assert!(!guard.prior.contains_key(&centered_apply_id()));
         assert!(!guard.prior.contains_key(&Id::unique("bp-filter-save-dynamic")));
 
