@@ -3000,8 +3000,8 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     publish_storage_first_cards(bp, f, ctx, cards, &played);
 }
 
-fn accounted_volume_title(label: &str, row: Option<&AccountedVolume>) -> String {
-    let capacity = row.and_then(|row| storage_details::accounted_capacity_caption(row.usage))
+fn accounted_volume_title(label: &str, usage: Option<VolumeStorageUsage>) -> String {
+    let capacity = usage.and_then(storage_details::accounted_capacity_caption)
         .unwrap_or_else(|| t!("Unknown").to_owned());
     format!("{label} · {capacity}")
 }
@@ -3022,9 +3022,12 @@ fn append_storage_volume(
     let view_key = Id::unique(STORAGE_VIEW);
     let def = bp.settings.storage_prefs.default_library_path.as_deref();
     let default = exact_storage_preference(entries, def);
+    let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
+        |retained| paint_volume_keys(receipt, entries, &retained.identities, Some(&readouts)));
+    // The non-tab presentation uses the same receipt and exact mount binding
+    // for every caption and the selected breakdown, not a path lookup.
+    let legacy_usage = |index| indexed_usage(&indexed, &readouts, receipt, index);
     let (index, key) = if bp.is_steam_skin() {
-        let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
-            |retained| paint_volume_keys(receipt, entries, &retained.identities, Some(&readouts)));
         let Some(chosen) = presented_storage_volume(bp, f, ctx, &indexed, default) else {
             out.push(Row::Info { label: t!("Storage volume").into(), value:
                 if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
@@ -3055,12 +3058,12 @@ fn append_storage_volume(
     let title = options[index].1.clone();
     if !bp.is_steam_skin() && entries.len() > 1 && retained.is_none() {
         let ids = paths.clone();
-        let previews = options.iter().zip(entries).map(|((_, label), volume)| (
+        let previews = options.iter().zip(entries).enumerate().map(|(i, ((_, label), volume))| (
             storage_details::entry_key(&volume.path),
-            accounted_volume_title(label, readouts.get(&volume.path)),
+            accounted_volume_title(label, legacy_usage(i)),
         )).collect::<Vec<_>>();
         out.push(choice("storage-volume", t!("Storage volume"), "",
-            accounted_volume_title(&title, readouts.get(&entry.path)), index == 0, index + 1 == paths.len(),
+            accounted_volume_title(&title, legacy_usage(index)), index == 0, index + 1 == paths.len(),
             keyed_menu_step(previews, Some(index), move |bp, f, ctx, change| {
                 let next = change.index(ids.len(), index);
                 // Selection is presentation only. Revalidate the actual publish
@@ -3074,7 +3077,7 @@ fn append_storage_volume(
             })));
     } else if !bp.is_steam_skin() {
         out.push(Row::Info { label: t!("Storage volume").into(),
-            value: accounted_volume_title(&title, readouts.get(&entry.path)) });
+            value: accounted_volume_title(&title, legacy_usage(index)) });
     }
     let selected = key.as_ref().map_or_else(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
@@ -3082,7 +3085,7 @@ fn append_storage_volume(
     );
     let usage = if let Some(key) = key.as_ref() {
         sampled_volume(&readouts, receipt, key)
-    } else { readouts.get(&entry.path).map(|row| row.usage) };
+    } else { legacy_usage(index) };
     let snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
         storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
     // Media navigation keeps its independent owner and legacy action proof.
@@ -3491,15 +3494,28 @@ fn volume_keys_from_identities(receipt: Instant, entries: &[StorageEntry], ident
     paint_volume_keys(receipt, entries, identities, None)
 }
 
+fn indexed_usage(
+    keys: &[(usize, storage_details::VolumeKey)], readouts: &VolumeReadouts, receipt: Instant, index: usize,
+) -> Option<VolumeStorageUsage> {
+    let (_, key) = keys.iter().find(|(candidate, _)| *candidate == index)?;
+    sampled_volume(readouts, receipt, key)
+}
+
 // This includes paint-only roots. Action handlers must still require the
 // legacy per-root proof and must never use membership in this list alone.
 fn paint_volume_keys(
     receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities,
     readouts: Option<&VolumeReadouts>,
 ) -> Vec<(usize, storage_details::VolumeKey)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for entry in entries {
+        *counts.entry(entry.path.as_path()).or_insert(0usize) += 1;
+    }
     let mut keys: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+        let root = entry.path.as_path();
+        if counts.get(root) != Some(&1) { return None; }
         let key = storage_details::VolumeKey {
-            root: entry.path.clone(), mount: identities.get(&entry.path)?.clone(), receipt,
+            root: entry.path.clone(), mount: identities.get(root)?.clone(), receipt,
         };
         let visible = match readouts {
             Some(readouts) => sampled_volume(readouts, receipt, &key).is_some(),
@@ -6592,6 +6608,48 @@ mod volume_snapshot_tests {
         assert_eq!(sampled_volume(&old, receipt + Duration::from_nanos(1), &old_b), None);
         let remounted = storage_details::VolumeKey { mount: after[&b].clone(), ..old_b };
         assert_eq!(sampled_volume(&old, receipt, &remounted), None);
+    }
+
+    #[test]
+    fn m24s_storage_summary_tracks_current_receipt_mount_and_library_once() {
+        let a = PathBuf::from("/fixture/drive/shared-1");
+        let b = PathBuf::from("/fixture/drive/shared-2");
+        let other = PathBuf::from("/fixture/another-drive");
+        let mut identities = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 1, "shared-mount")),
+            (b.clone(), sample_mount_fixture(&b, 2, "shared-mount")),
+            (other.clone(), sample_mount_fixture(&other, 1, "other-mount")),
+        ]);
+        let at = Instant::now();
+        let initial = bind_volume_readouts(vec![
+            VolumeAccountSnapshot { roots: vec![a.clone(), b.clone()],
+                usage: sample_volume_fixture(200, 80), app_usage_complete: false },
+            VolumeAccountSnapshot { roots: vec![other.clone()],
+                usage: VolumeStorageUsage::default(), app_usage_complete: false },
+        ], &identities, &identities);
+        let entries = [entry(&b), entry(&other), entry(&a)];
+        let first = paint_volume_keys(at, &entries, &identities, Some(&initial));
+        for index in [0, 2] {
+            assert_eq!(indexed_usage(&first, &initial, at, index), Some(sample_volume_fixture(200, 80)));
+        }
+        assert_eq!(indexed_usage(&first, &initial, at, 1), Some(VolumeStorageUsage::default()));
+        let next = at + Duration::from_nanos(1);
+        assert!(indexed_usage(&first, &initial, next, 0).is_none());
+
+        // Same spelling, new mount, an old response and a duplicate row
+        // cannot combine with the fresh selected-volume model.
+        identities.get_mut(&b).unwrap().inode += 1;
+        let replaced = paint_volume_keys(next, &entries, &identities, Some(&initial));
+        assert!(indexed_usage(&replaced, &initial, next, 0).is_none());
+        let latest = bind_volume_readouts(vec![
+            VolumeAccountSnapshot { roots: vec![b.clone()], usage: sample_volume_fixture(64, 9),
+                app_usage_complete: false },
+        ], &identities, &identities);
+        let updated = paint_volume_keys(next, &entries, &identities, Some(&latest));
+        assert_eq!(indexed_usage(&updated, &latest, next, 0), Some(sample_volume_fixture(64, 9)));
+        assert!(indexed_usage(&updated, &latest, next, 2).is_none());
+        let duplicate = [entry(&b), entry(&b)];
+        assert!(paint_volume_keys(next, &duplicate, &identities, Some(&latest)).is_empty());
     }
 
     #[test]
