@@ -132,6 +132,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let previous_projection = detail_page.then(|| (
         hv.ach_page.global, hv.ach_page.query.clone(), hv.ach_filter, hv.ach_sort,
     ));
+    // Retire an unavailable order before painting any controls. A later
+    // fresh read can offer rarity again, but must not reapply an old choice.
+    hv.ach_sort = available_achievement_sort(hv.ach_sort, presentation.show_rarity);
     // Tabs belong to the ordinary page, not to the result of the private
     // read. A failed or unfinished My tab must still offer the Global tab.
     if detail_page {
@@ -392,20 +395,35 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         if let Some(input)=running{
             ui.add_enabled_ui(!input.compare_open,|ui|{
                 running_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],AchControl::Filter);
-                ui.add_space(6.0);
-                running_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],AchControl::Sort);
             });
         }else if let Some(input)=launcher{
             ui.add_enabled_ui(!input.compare_open,|ui|{
                 launcher_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],PadControl::Filter);
-                ui.add_space(6.0);
-                launcher_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],PadControl::Sort);
             });
         }else{
             w::segmented(ui,t,&mut hv.ach_filter,&[(0,&t!("All")),(1,&t!("Unlocked")),(2,&t!("Locked"))]);
-            ui.add_space(6.0);
-            w::segmented(ui,t,&mut hv.ach_sort,&[(0,&t!("Default order")),(1,&t!("Recently unlocked")),(2,&t!("Rarest first"))]);
         }
+        ui.add_space(6.0);
+        // An unavailable option must not register a pointer or controller
+        // target. Scope these changing controls away from the content below.
+        ui.push_id("achievement-sort-controls", |ui| {
+            let sort_options = [(0, t!("Default order")), (1, t!("Recently unlocked")), (2, t!("Rarest first"))];
+            let sorts = &sort_options[..achievement_sort_count(presentation.show_rarity)];
+            if let Some(input) = running {
+                ui.add_enabled_ui(!input.compare_open, |ui| {
+                    running_segments(ui, t, &mut hv.ach_sort, sorts, AchControl::Sort);
+                });
+            } else if let Some(input) = launcher {
+                ui.add_enabled_ui(!input.compare_open, |ui| {
+                    launcher_segments(ui, t, &mut hv.ach_sort, sorts, PadControl::Sort);
+                });
+            } else {
+                w::segmented(ui, t, &mut hv.ach_sort, sorts);
+            }
+            if !presentation.show_rarity {
+                ui.label(w::text(t!("Rarity sorting is unavailable."), 12.0, t.text_dim));
+            }
+        });
     });
     });
     if subject_changed {
@@ -858,12 +876,8 @@ fn global_achievement_rows<'a>(rows: &'a [GlobalAchievement], query: &str) -> Ve
     let mut rows: Vec<_> = rows.iter().filter(|row| query.is_empty()
         || row.name.to_lowercase().contains(&query) || row.description.to_lowercase().contains(&query))
         .collect();
-    rows.sort_by(|a, b| match (a.percent, b.percent) {
-        (Some(a), Some(b)) => b.total_cmp(&a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    });
+    // Public rows have no private name to mask. Equal names keep wire order.
+    rows.sort_by(|a, b| commonness_order(a.percent, b.percent).then_with(|| a.name.cmp(&b.name)));
     rows
 }
 
@@ -1027,12 +1041,8 @@ fn apply_detail_projection(rows: &mut Vec<(usize, &Achievement)>, matched: &[Opt
         rows.sort_by(|(ai,a),(bi,b)| {
             let left = visible_rarity(a, matched.get(*ai).copied().flatten(), show_rarity);
             let right = visible_rarity(b, matched.get(*bi).copied().flatten(), show_rarity);
-            match (left,right) {
-                (Some(a),Some(b)) => b.total_cmp(&a),
-                (Some(_),None) => std::cmp::Ordering::Less,
-                (None,Some(_)) => std::cmp::Ordering::Greater,
-                (None,None) => std::cmp::Ordering::Equal,
-            }
+            commonness_order(left, right)
+                .then_with(|| personal_rarity_tie(left, right, (*ai, a), (*bi, b)))
         });
     }
 }
@@ -1274,19 +1284,27 @@ fn filtered_achievements<'a>(
         2 => !a.unlocked,
         _ => true,
     }).collect();
-    match sort {
+    match available_achievement_sort(sort, show_rarity) {
         1 => rows.sort_by(|(_, a), (_, b)| {
             b.unlocked.cmp(&a.unlocked).then(unlock_date(b).cmp(&unlock_date(a)))
         }),
-        2 if show_rarity => rows.sort_by(|(ai, a), (bi, b)| {
-            rarity_order(
-                visible_rarity(a, matched.get(*ai).copied().flatten(), show_rarity),
-                visible_rarity(b, matched.get(*bi).copied().flatten(), show_rarity),
-            )
+        2 => rows.sort_by(|(ai, a), (bi, b)| {
+            let left = visible_rarity(a, matched.get(*ai).copied().flatten(), show_rarity);
+            let right = visible_rarity(b, matched.get(*bi).copied().flatten(), show_rarity);
+            rarity_order(left, right)
+                .then_with(|| personal_rarity_tie(left, right, (*ai, a), (*bi, b)))
         }),
         _ => {}
     }
     rows
+}
+
+fn achievement_sort_count(show_rarity: bool) -> usize {
+    if show_rarity { 3 } else { 2 }
+}
+
+fn available_achievement_sort(sort: u8, show_rarity: bool) -> u8 {
+    if usize::from(sort) < achievement_sort_count(show_rarity) { sort } else { 0 }
 }
 
 fn rarity_is_current(online: bool, refresh_failed: bool) -> bool {
@@ -1317,6 +1335,24 @@ fn rarity_order(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+    }
+}
+
+fn commonness_order(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => right.total_cmp(&left),
+        _ => rarity_order(left, right), // Unknown remains last in either direction.
+    }
+}
+
+fn personal_rarity_tie(
+    left: Option<f32>, right: Option<f32>, (ai, a): (usize, &Achievement), (bi, b): (usize, &Achievement),
+) -> std::cmp::Ordering {
+    if left.is_some() && right.is_some() {
+        a.name.cmp(&b.name).then_with(|| ai.cmp(&bi))
+    } else {
+        // Do not let a hidden achievement's name act as an ordering signal.
+        ai.cmp(&bi)
     }
 }
 
@@ -1636,6 +1672,64 @@ mod tests {
         assert_eq!(labels, ["High rate", "Middle rate", "Confirmed zero", "Read public"]);
         assert_eq!(global_achievement_rows(&supplied, "PUBLIC ACHIEVEMENT").len(), 2);
         assert!(global_achievement_rows(&supplied, "private unlock").is_empty());
+    }
+
+    #[test]
+    fn m29c_rarity_sort_retires_on_offline_or_failed_refresh_and_stays_retired() {
+        let active = available_achievement_sort(2, rarity_is_current(true, false));
+        assert_eq!(active, 2);
+        assert_eq!(achievement_sort_count(true), 3);
+
+        for (online, failed) in [(false, false), (true, true), (false, true)] {
+            let current = rarity_is_current(online, failed);
+            assert_eq!(achievement_sort_count(current), 2);
+            let fallback = available_achievement_sort(active, current);
+            assert_eq!(fallback, 0);
+            assert_eq!(available_achievement_sort(fallback, true), 0);
+            assert_eq!(available_achievement_sort(1, current), 1);
+        }
+    }
+
+    #[test]
+    fn m29c_equal_global_rates_sort_by_public_name_then_wire_order() {
+        let row = |name: &str, detail: &str, percent| GlobalAchievement {
+            name: name.into(), description: detail.into(), icon: None, percent,
+        };
+        let rows = [
+            row("Zulu", "unknown-z", None),
+            row("Zeta", "known-z", Some(7.0)),
+            row("Alpha", "first-alpha", Some(7.0)),
+            row("Alpha", "second-alpha", Some(7.0)),
+            row("Beta", "unknown-b", None),
+            row("Zero", "known-zero", Some(0.0)),
+        ];
+        let order: Vec<_> = global_achievement_rows(&rows, "").into_iter()
+            .map(|row| row.description.as_str()).collect();
+        assert_eq!(order, ["first-alpha", "second-alpha", "known-z", "known-zero", "unknown-b", "unknown-z"]);
+    }
+
+    #[test]
+    fn m29c_equal_personal_rates_order_visible_names_without_sorting_hidden_names() {
+        let mut rows = [
+            ach("Zulu", "a", "", false, false),
+            ach("Alpha", "b", "", false, false),
+            ach("Hidden Z", "c", "", false, true),
+            ach("Hidden A", "d", "", false, false),
+            ach("Alpha", "e", "", false, false),
+            ach("Common", "f", "", false, false),
+        ];
+        for a in &mut rows { a.global_percent = 7.0; }
+        rows[5].global_percent = 42.0;
+        let other = Achievement { hidden: true, ..rows[3].clone() };
+        let matched = [None, None, None, Some(&other), None, None];
+        let order = |rows: &[(usize, &Achievement)]| rows.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        assert_eq!(order(&filtered_achievements(&rows, &matched, 0, 2, true)), [1, 4, 0, 5, 2, 3]);
+        assert_eq!(order(&filtered_achievements(&rows, &matched, 0, 2, false)), [0, 1, 2, 3, 4, 5]);
+
+        let mut projection = filtered_achievements(&rows, &matched, 0, 0, true);
+        let page = AchievementPage { global: true, ..Default::default() };
+        apply_detail_projection(&mut projection, &matched, &page, 0, true);
+        assert_eq!(order(&projection), [5, 1, 4, 0, 2, 3]);
     }
 
     #[test]
