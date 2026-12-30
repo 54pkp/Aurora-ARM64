@@ -1,0 +1,232 @@
+//! Read-only local support projection. Never put a worker's diagnostic body,
+//! path, link, account identifier or arguments on this page.
+use super::*;
+use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallIssue {
+    Incomplete,
+    Update,
+    FolderUnavailable,
+    FolderUnconfirmed,
+    Unconfirmed,
+}
+
+impl InstallIssue {
+    pub(super) fn project(install: Option<InstallState>, found: Option<bool>) -> Option<Self> {
+        match install {
+            Some(InstallState::Downloading) => Some(Self::Incomplete),
+            Some(InstallState::UpdateRequired) if found != Some(false) => Some(Self::Update),
+            Some(InstallState::Installed | InstallState::UpdateRequired) => match found {
+                Some(true) => None,
+                Some(false) => Some(Self::FolderUnavailable),
+                None => Some(Self::FolderUnconfirmed),
+            },
+            None | Some(InstallState::Unknown) => Some(Self::Unconfirmed),
+        }
+    }
+
+    pub(super) fn advice(self) -> &'static str {
+        match self {
+            Self::Incomplete => super::advice(Some(InstallState::Downloading), None),
+            Self::Update => super::advice(Some(InstallState::UpdateRequired), None),
+            Self::FolderUnavailable => super::advice(Some(InstallState::Installed), Some(false)),
+            Self::FolderUnconfirmed | Self::Unconfirmed => super::advice(None, None),
+        }
+    }
+}
+
+/// The state reducer accepts only the current worker-issued turn. The Support
+/// page additionally gates that readback to its own exact owner, epoch and app.
+pub(super) fn launch_failure<'a>(
+    state: &'a client::State,
+    owner: SteamId,
+    app: AppId,
+) -> Option<(LaunchScope, &'a str)> {
+    let scope = state.launch_scope?;
+    if state.phase != client::state::Phase::LoggedIn
+        || !state.online()
+        || owner == 0
+        || owner != state.steam_id
+        || scope.owner != owner
+        || state.launch_epoch == 0
+        || scope.login_epoch != state.launch_epoch
+        || app == 0
+        || scope.app_id != app
+        || scope.turn == 0
+        || scope.phase == LaunchPhase::Cloud
+    {
+        return None;
+    }
+    let LaunchOutcome::Failed(message) = state.launch_outcome.as_ref()? else {
+        return None;
+    };
+    Some((scope, message.as_str()))
+}
+
+/// Recognize only fixed producer prefixes. Do not scan arbitrary arguments,
+/// paths or later lines for diagnostic keywords, and never forward raw text.
+pub(super) fn launch_advice(raw: &str) -> Option<&'static str> {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| raw.starts_with(*prefix));
+    let copy = if raw.starts_with("The selected Proton version requires a missing Steam Linux Runtime.") {
+        t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.")
+    } else if raw.starts_with("The Steam Linux Runtime entry point is not executable.") {
+        t!("The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version.")
+    } else if starts(&[
+        "The selected Proton version '",
+        "The selected Proton version is unavailable.",
+        "The Proton version '",
+        "Selected compatibility tool '",
+        "Saved compatibility tool ",
+        "No compatible Proton installation was found.",
+    ]) {
+        t!("The selected Proton version is unavailable. Check Compatibility or choose Automatic.")
+    } else if starts(&[
+        "The game folder is unavailable.",
+        "The selected removable library is unavailable.",
+        "Storage changed. Select the library again.",
+    ]) {
+        InstallIssue::FolderUnavailable.advice()
+    } else if starts(&[
+        "The game executable is missing.",
+        "No installed game executable matches the available launch options.",
+    ]) {
+        t!("The game executable is missing. Verify the game files.")
+    } else if starts(&[
+        "The Proton prefix is unavailable.",
+        "Cannot inspect the Proton prefix.",
+        "The Proton prefix contains an invalid registry file",
+    ]) {
+        t!("The Proton prefix is unavailable. Check free space and write access to the game library.")
+    } else {
+        return None;
+    };
+    Some(copy)
+}
+
+/// Identity for an inline panel, not a credential or capability. A different
+/// visit/account/app/readback must never inherit an open panel or its buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Panel {
+    pub(super) scope: (SteamId, Option<AppId>),
+    pub(super) epoch: u64,
+    pub(super) visit: u64,
+    pub(super) install: Option<InstallIssue>,
+    pub(super) failure: Option<LaunchScope>,
+}
+
+pub(super) fn expanded(saved: Option<Panel>, live: Panel, active: bool) -> bool {
+    active && saved == Some(live)
+}
+
+pub(super) fn control(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    y: &mut f32,
+    icon: &str,
+    label: &str,
+) -> bool {
+    let top = *y;
+    let hit = super::support_row(bp, ui, f, id, y, icon, label, "");
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let gap = (12.0 * f.s).max(8.0);
+    let row = Rect::from_min_max(pos2(left, top), pos2(left + width, *y - gap));
+    hit.activated && row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(),
+        ui.ctx().will_discard())
+}
+
+fn row_reachable(row: Rect, clip: Rect, visible: bool, sizing: bool, discard: bool) -> bool {
+    row.is_finite() && row.is_positive() && clip.contains_rect(row) && visible && !sizing && !discard
+}
+
+pub(super) fn restore_local_focus(bp: &mut BigPicture, target: Id) {
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.redirect_direction(target);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_support_scopes_readback_and_never_projects_raw_diagnostic() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 9;
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn: 3, phase: LaunchPhase::Prepare };
+        let raw = concat!("Selected compatibility tool 'unavailable'\n",
+            "account=LOCAL_SENTINEL\nhttps://example.invalid/secret\n",
+            "D:\\fake\\synthetic\\very-long-sentinel-data --secret-value\n多行合成故障");
+        state.launch_scope = Some(scope);
+        state.launch_outcome = Some(LaunchOutcome::Failed(raw.into()));
+        assert_eq!(launch_failure(&state, 7, 42).map(|(s, _)| s), Some(scope));
+        let safe = launch_advice(raw).expect("known producer prefix");
+        assert_eq!(launch_advice("generic failure: D:\\Proton\\selected\nSelected compatibility tool 'fake'"), None);
+        assert!(launch_advice("The selected Proton version requires a missing Steam Linux Runtime.").is_some());
+        for secret in ["LOCAL_SENTINEL", "example.invalid", "synthetic\\very", "--secret-value", "合成故障"] {
+            assert!(!safe.contains(secret));
+        }
+        assert!(launch_failure(&state, 8, 42).is_none());
+        assert!(launch_failure(&state, 7, 43).is_none());
+        state.launch_epoch = 10;
+        assert!(launch_failure(&state, 7, 42).is_none());
+        state.launch_epoch = 9;
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert!(launch_failure(&state, 7, 42).is_none());
+        state.link = client::Link::Online;
+        state.launch_scope = Some(LaunchScope { phase: LaunchPhase::Cloud, ..scope });
+        assert!(launch_failure(&state, 7, 42).is_none());
+        state.launch_scope = Some(scope);
+        state.launch_outcome = Some(LaunchOutcome::Started);
+        assert!(launch_failure(&state, 7, 42).is_none());
+        assert_eq!(InstallIssue::project(Some(InstallState::Downloading), None), Some(InstallIssue::Incomplete));
+        assert_eq!(InstallIssue::project(Some(InstallState::Installed), None), Some(InstallIssue::FolderUnconfirmed));
+        assert_eq!(InstallIssue::project(Some(InstallState::Installed), Some(true)), None);
+    }
+
+    #[test]
+    fn local_support_reflow_keeps_tail_and_return_target_reachable() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let ctx = egui::Context::default();
+        for scale in [1.0_f32, 1.22, 1.5] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let (x, y, width) = (16.0, 30.0, 250.0);
+                let text = "未完整安装，先检查所选兼容工具。\nCheck Dependencies and Installed Files before launching again.";
+                let content = super::super::local_text(ui.painter(), pos2(x, y), width, scale, Color32::WHITE, text);
+                let target = Rect::from_min_size(pos2(x, content.bottom() + 14.0 * scale), vec2(width, 62.0 * scale));
+                assert!(content.bottom() > content.top() + 21.0 * scale);
+                assert!(target.top() > content.bottom());
+                assert!(!row_reachable(target, screen, true, false, true));
+                let reveal = (target.bottom() - screen.bottom()).max(0.0);
+                assert!(row_reachable(target.translate(vec2(0.0, -reveal)), screen, true, false, false));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn local_support_return_does_not_inherit_old_input_or_scope() {
+        let panel = Panel { scope: (7, Some(42)), epoch: 9, visit: 12, install: Some(InstallIssue::Incomplete), failure: None };
+        assert!(expanded(Some(panel), panel, true));
+        assert!(!expanded(Some(panel), panel, false));
+        assert!(!expanded(Some(panel), Panel { visit: 13, ..panel }, true));
+        assert!(!expanded(Some(panel), Panel { epoch: 10, ..panel }, true));
+        assert!(!expanded(Some(panel), Panel { install: None, ..panel }, true));
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(42), 1.0);
+        bp.open(Page::Support(7, Some(42)), 2.0);
+        let opener = super::super::support_key(panel.scope, "local-details");
+        let tail = super::super::support_key(panel.scope, "local-details-back");
+        bp.focus.current = Some(tail);
+        restore_local_focus(&mut bp, opener);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert!(bp.support_pending.is_none());
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(42));
+    }
+}
