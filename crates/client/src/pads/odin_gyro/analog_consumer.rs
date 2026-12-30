@@ -62,29 +62,33 @@ fn native_sample_rejects_revoked_settings_before_ttl() {
     assert!(!native_settings_match((3, 7), Some((4, 7))));
 }
 
-/// Enforce manual priority at the actual native pad's calibrated boundary.
-/// A held vector always wins as a unit, including the release sample.
-/// Only a report after the release may contribute again. The caller still
-/// owns source identity, calibration, foreground and explicit enablement.
+/// Preserve the player's actual stick vector through manual release. An
+/// interrupted pose also retires any cached motion, even within its TTL.
+/// Only a report newer than the boundary can contribute again. The caller
+/// still owns source identity, calibration, foreground and explicit enablement.
 pub(in crate::pads) fn allow_native_right(
-    manual_until: &mut Option<Instant>, released: &mut bool,
+    blocked_through: &mut Option<Instant>, released: &mut bool,
     unmapped: [i16; 2], mapped: [i16; 2], reported_at: Option<Instant>, now: Instant,
 ) -> bool {
+    let mark_boundary = |floor: &mut Option<Instant>| {
+        *floor = Some(floor.map_or(now, |previous| previous.max(now)));
+    };
     if unmapped != [0, 0] || mapped != [0, 0] {
-        *manual_until = Some(now);
+        mark_boundary(blocked_through);
         *released = false;
         return false;
     }
-    if manual_until.is_some() && !*released {
-        *manual_until = Some(now);
+    if !*released {
+        mark_boundary(blocked_through);
         *released = true;
         return false;
     }
     let Some(at) = reported_at.filter(|at| now.checked_duration_since(*at)
-        .is_some_and(|age| age < Duration::from_millis(20))) else { return false; };
-    if manual_until.is_some_and(|floor| at <= floor) { return false; }
-    *manual_until = None;
-    true
+        .is_some_and(|age| age < Duration::from_millis(20))) else {
+        mark_boundary(blocked_through);
+        return false;
+    };
+    blocked_through.is_none_or(|floor| at > floor)
 }
 
 #[cfg(test)]
@@ -131,6 +135,88 @@ mod tests {
             assert!(!ok([0;2], [0;2], Some(t(5)), t(25)), "original 20ms age is exclusive");
         }
     }
+    #[test]
+    fn an_unexpired_pose_does_not_reappear_after_a_gap_or_reactivation() {
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let mut floor = None;
+        let mut released = true;
+        let mut read = |at, report: Option<u64>| allow_native_right(
+            &mut floor, &mut released, [0; 2], [0; 2], report.map(t), t(at),
+        );
+        assert!(read(1, Some(1)));
+        assert!(read(2, Some(1)), "the live absolute vector may be held");
+        assert!(!read(3, None));
+        assert!(!read(4, Some(1)), "expiry alone does not fence an interrupted pose");
+        assert!(!read(5, Some(3)), "the boundary timestamp itself is not a later report");
+        assert!(read(6, Some(6)));
+        assert!(!read(7, Some(1)), "recovery must not erase the interruption fence");
+        assert!(read(8, Some(6)));
+    }
+
+    #[test]
+    fn scoped_gyro_resume_uses_current_saved_gate_response_and_connection_bias() {
+        use crate::pads::{gyro_with_scoped_gate, gyro_with_scoped_response, GyroOutputCapability,
+            LiveInput, ScopedAxisTuning, ScopedGyroGate, ScopedGyroMode, ScopedGyroResponse};
+        use crate::pads::gyro::{AimStream, GyroActivation, GyroBehavior, GyroBias, GyroConfig,
+            GyroOrientation, GyroOutput, GyroTriggerState};
+
+        let saved = |mask, sensitivity, deadzone| ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsRightStick,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::ButtonHold, button_mask: mask }),
+            gyro_stick_response: ScopedGyroResponse {
+                sensitivity_pct: Some(sensitivity), deadzone_deg_s: Some(deadzone),
+            },
+            ..Default::default()
+        };
+        let base = GyroConfig { behavior: GyroBehavior::AsRightStick,
+            orientation: GyroOrientation::HandheldPortrait, ..Default::default() };
+        let configure = |tuning: ScopedAxisTuning| gyro_with_scoped_response(
+            gyro_with_scoped_gate(Some(base), tuning.gyro_gate,
+                Default::default(), GyroOutputCapability::NativePad), Some(tuning),
+        ).unwrap();
+        let previous = configure(saved(0x0200, 100, 1));
+        let current = configure(saved(0x0100, 200, 5));
+
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut stream = AimStream::default();
+        let mut floor = None;
+        let mut released = true;
+        let raw = [18.0, 0.0, 0.0];
+        let mut poll = |stream: &mut AimStream, cfg: GyroConfig, ms, sample: Option<u64>,
+                        owned, same_scope, fresh, raw_buttons| {
+            let input = LiveInput { raw_buttons, ..Default::default() };
+            let trigger = GyroTriggerState::from_live_input(&input, false, cfg.activation_button_mask);
+            let live = stream.admit_scoped_live(owned && sample.is_some(), same_scope, fresh, trigger);
+            let take = allow_native_right(&mut floor, &mut released, [0; 2], [0; 2],
+                sample.map(at), at(ms));
+            (live && take).then(|| stream.gamepad(Some(raw), trigger)).flatten()
+        };
+        let old_bias = GyroBias { calibrated: true, offset_deg_s: [12.0, 0.0, 0.0] };
+        let current_bias = GyroBias { calibrated: true, offset_deg_s: [4.0, 0.0, 0.0] };
+        assert!(stream.configure(42, Some(previous), old_bias));
+        assert_eq!(poll(&mut stream, previous, 1, Some(1), true, false, true, 0x0200), None);
+        let Some(GyroOutput::RightStick { x: before, y }) =
+            poll(&mut stream, previous, 2, Some(2), true, true, true, 0x0200)
+        else { panic!("the old live scope should project its calibrated input"); };
+        assert_eq!(y, 0.0);
+        assert!((before - 5.0 / previous.stick_full_scale_deg_s).abs() < 1e-6);
+        assert_eq!(poll(&mut stream, previous, 3, None, false, false, false, 0x0200), None);
+        assert_eq!(poll(&mut stream, previous, 4, Some(2), true, true, false, 0x0200), None);
+
+        assert!(stream.configure(42, Some(current), current_bias));
+        assert_eq!(poll(&mut stream, current, 5, Some(5), true, false, true, 0x0200), None);
+        assert_eq!(poll(&mut stream, current, 6, Some(6), true, false, true, 0x0100), None);
+        assert_eq!(poll(&mut stream, current, 7, Some(6), true, true, false, 0x0100), None);
+        let Some(GyroOutput::RightStick { x: resumed, y }) =
+            poll(&mut stream, current, 8, Some(8), true, true, true, 0x0100)
+        else { panic!("a new stamped sample should use the active saved set"); };
+        assert_eq!(y, 0.0);
+        assert!((resumed - 18.0 / current.stick_full_scale_deg_s).abs() < 1e-6);
+        assert!(!native_settings_match((3, 7), Some((4, 8))));
+    }
+
     #[test]
     fn same_packet_axes_are_not_the_calibrated_read() {
         let mut packet = [0u8;64];
