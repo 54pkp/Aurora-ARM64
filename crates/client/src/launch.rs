@@ -11796,16 +11796,16 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
     #[test]
     fn invite_connect_args_cannot_inject_wrapper_or_flags() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("sir-aur01-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let library = tempfile::tempdir_in(crate::store::test_profile_root()).unwrap();
+        let dir = library.path().join("steamapps/common/Invite Fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let game = dir.join("game.sh");
         let out = dir.join("out");
         let pwned = dir.join("pwned");
         let evil = dir.join("evil.sh");
         let good_wrap = dir.join("good_wrap.sh");
-        std::fs::write(&game, format!("#!/bin/sh\necho \"$SAFE_VAR|$WRAPPED|$*\" > '{}'\n", out.display())).unwrap();
-        std::fs::write(&evil, format!("#!/bin/sh\necho pwned > '{}'\n", pwned.display())).unwrap();
+        std::fs::write(&game, "#!/bin/sh\nprintf '%s\\n' \"$SAFE_VAR|$WRAPPED|$*\" > \"${0%/*}/out\"\n").unwrap();
+        std::fs::write(&evil, "#!/bin/sh\necho pwned > \"${0%/*}/pwned\"\n").unwrap();
         std::fs::write(&good_wrap, "#!/bin/sh\nWRAPPED=1 exec \"$@\"\n").unwrap();
         std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -11845,13 +11845,20 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             assert!(!out.exists(), "game started despite unsafe connect!");
         }
 
-        // Arbitrary local scripts remain supported outside standalone ARM.
-        // On ARM use equivalent plain variables for this remote-args check.
-        let user = format!("SAFE_VAR=ok '{}' %command% -novid", good_wrap.display());
-        let user = if STANDALONE_ARM {
+        // The user's local wrapper policy is independent of untrusted invite arguments.
+        // Test both policies explicitly; do not change HOME or process-global consent.
+        let user = odin_wrapper::ComposedLaunch {
+            env: vec![("SAFE_VAR".into(), "ok".into())],
+            wrapper: vec![good_wrap.to_str().unwrap().into()],
+            args: vec!["-novid".into()],
+        }.to_launch_options();
+        assert!(runtime_config::validate_per_game_launch_options_with_strict(&user, true).is_err());
+        assert!(runtime_config::validate_per_game_launch_options_with_strict(&user, false).is_ok());
+        let user = if STANDALONE_ARM && runtime_config::strict_consent() {
             assert!(UserOptions::for_game(&user).is_err());
             "SAFE_VAR=ok WRAPPED=1 %command% -novid".into()
         } else {
+            assert!(UserOptions::for_game(&user).is_ok());
             user
         };
         let ok_args = LaunchArgs {
@@ -11866,7 +11873,6 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         ).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "ok|1|-novid +connect 127.0.0.1:27015 +password pass123");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
