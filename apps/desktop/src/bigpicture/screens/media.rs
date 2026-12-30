@@ -9907,10 +9907,46 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
             rows:vec![MediaD01Row { label:t!("Recording is busy").into(),
                 divider_after:false,enabled:false,action:MediaD01Action::RecordingStatus }] });
     };
-    if control.mode == RecordingMode::Off { return None; }
+    if control.mode == RecordingMode::Off {
+        if app.demo || app.exiting || app.recording_private_surface() {
+            return None;
+        }
+        return media_recording_off_projection(ui, view_game, launch, login_epoch, &scope, now);
+    }
     let reviewing = control.reviewing;
     let rows = media_recording_rows(&control, &scope, target, live_replay);
     Some(MediaRecordingProjection { scope, login_epoch, reviewing, rows })
+}
+
+// Mode changes retire the ordinary notice and all actions, but ROOT keeps the
+// exact previously admitted job for passive readback. Never fall back to a
+// generic manager Saving phase, a former output, or the All Games bucket.
+fn media_recording_off_projection(
+    ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    view_game: AppId,
+    launch: crate::app::client_lifecycle::RecordingIdentity,
+    login_epoch: u64,
+    scope: &recording::RecordingScope,
+    now: Instant,
+) -> Option<MediaRecordingProjection> {
+    if view_game != launch.1 || !scope.valid() || ui.target(Some(launch)) != Some(scope) {
+        return None;
+    }
+    let (admitted, job, recent) = ui.settings_save_reentry(launch, login_epoch, now)?;
+    if admitted != scope || job == 0 {
+        return None;
+    }
+    Some(MediaRecordingProjection {
+        scope: scope.clone(),
+        login_epoch,
+        reviewing: false,
+        rows: vec![MediaD01Row {
+            label: media_recording_receipt_label(recent),
+            divider_after: false,
+            enabled: false,
+            action: MediaD01Action::RecordingStatus,
+        }],
+    })
 }
 
 fn media_current_recording_target(control: &super::super::RecordingControlSnapshot,
@@ -9959,14 +9995,10 @@ fn media_recording_rows(control: &super::super::RecordingControlSnapshot,
     } else if matches!(recent, Some(RecentRecordingState::Saving)) {
         // The scoped recent job is authoritative; do not also emit the
         // manager's Saving phase or a stale stop/save/record instruction.
-        add(t!("Saving").into(), None);
+        add(media_recording_receipt_label(RecentRecordingState::Saving), None);
     } else {
-        match recent {
-            Some(RecentRecordingState::Saved { duration_ms }) =>
-                add(format!("{} ({})", t!("Clip saved"), media_recording_duration(duration_ms)), None),
-            Some(RecentRecordingState::Failed { reason }) =>
-                add(format!("{}: {}", t!("Recording save not confirmed"), reason.message()), None),
-            _ => {}
+        if let Some(recent) = recent {
+            add(media_recording_receipt_label(recent), None);
         }
         if manual && let Some(ticket) = control.manual_ticket {
             // Already closed. Preserve the existing ticket-bound Save and
@@ -10003,6 +10035,17 @@ fn media_recording_rows(control: &super::super::RecordingControlSnapshot,
         }
     }
     rows
+}
+
+fn media_recording_receipt_label(recent: crate::app::client_lifecycle::RecentRecordingState) -> String {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    match recent {
+        RecentRecordingState::Saving => t!("Saving").into(),
+        RecentRecordingState::Saved { duration_ms } =>
+            format!("{} ({})", t!("Clip saved"), media_recording_duration(duration_ms)),
+        RecentRecordingState::Failed { reason } =>
+            format!("{}: {}", t!("Recording save not confirmed"), reason.message()),
+    }
 }
 
 fn media_recording_duration(ms:u64)->String {
@@ -12360,6 +12403,96 @@ mod tests {
             assert!(!media_recording_rows(&control, &scope, ui.target(Some(identity(&other))), false).iter()
                 .any(|r| r.label == saved || r.label == format!("{} (00:01.100)", t!("Clip saved"))));
         }
+
+        // Off is the real lifecycle transition: the ordinary notice is
+        // retired while the already admitted job remains available read-only.
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(scope.account), 1, launch);
+        ui.observe(&scope);
+        let exact = identity(&scope);
+        let off = |ui: &RecordingUiLifecycle, game, login, expected: &RecordingScope, at| {
+            media_recording_off_projection(ui, game, exact, login, expected, at)
+        };
+        assert!(off(&ui, scope.app_id, 1, &scope, now).is_none());
+        let assert_status = |projected: Option<MediaRecordingProjection>, label: &str| {
+            let projected = projected.expect("a same-game admitted receipt");
+            assert_eq!(projected.scope, scope);
+            assert_eq!(projected.login_epoch, 1);
+            assert!(!projected.reviewing);
+            assert_eq!(projected.rows.len(), 1);
+            assert_eq!(projected.rows[0].label, label);
+            assert!(!projected.rows[0].enabled);
+            assert_eq!(projected.rows[0].action, MediaD01Action::RecordingStatus);
+        };
+
+        let mut control = recording_status_fixture(
+            RecordingMode::Background, Some(RecordingState::Saving), scope.app_id,
+        );
+        ui.record_recent_admission(scope.clone(), 51, false);
+        control.recent = ui.recent_state_at(launch, now);
+        assert_eq!(media_recording_rows(&control, &scope, ui.target(launch), false).len(), 1);
+        ui.retire_pending_notice();
+        ui.cancel();
+        ui.clear_seal();
+        assert!(ui.recent_state_at(launch, now).is_none());
+        control.mode = RecordingMode::Off;
+        // A stale status and injected legacy controls cannot authorize an Off row.
+        control.reviewing = true;
+        control.can_review = true;
+        control.can_save = true;
+        control.manual_ticket = Some(52);
+        assert!(media_recording_rows(&control, &scope, ui.target(launch), true).is_empty());
+
+        assert_status(off(&ui, scope.app_id, 1, &scope, now), t!("Saving"));
+        assert!(off(&ui, other.app_id, 1, &scope, now).is_none());
+        assert!(off(&ui, 0, 1, &scope, now).is_none());
+        assert!(off(&ui, scope.app_id, 2, &scope, now).is_none());
+        let foreign_owner = RecordingScope { account: 12, ..scope.clone() };
+        let foreign_session = RecordingScope { session: 6, ..scope.clone() };
+        let other_output = RecordingScope { output: "different-output".into(), ..scope.clone() };
+        for wrong in [&foreign_owner, &foreign_session, &other_output] {
+            assert!(off(&ui, scope.app_id, 1, wrong, now).is_none());
+        }
+        assert!(!ui.record_recent_terminal(&scope, 50, Ok(30_000), now));
+        assert_status(off(&ui, scope.app_id, 1, &scope, now), t!("Saving"));
+
+        let terminal = now + Duration::from_secs(1);
+        // Retiring the ordinary notice makes this false, but the exact
+        // readback still records the verified same-job completion.
+        assert!(!ui.record_recent_terminal(&scope, 51, Ok(1100), terminal));
+        let saved = format!("{} (00:01.100)", t!("Clip saved"));
+        assert!(off(&ui, scope.app_id, 1, &scope, now).is_none());
+        assert_status(off(&ui, scope.app_id, 1, &scope, terminal), &saved);
+        assert_status(off(&ui, scope.app_id, 1, &scope, terminal + Duration::from_millis(29_999)), &saved);
+        assert!(off(&ui, scope.app_id, 1, &scope, terminal + Duration::from_secs(30)).is_none());
+
+        ui.record_recent_admission(scope.clone(), 52, false);
+        ui.retire_pending_notice();
+        assert!(!ui.record_recent_terminal(&scope, 52, Err(Failure::Cancelled), terminal));
+        let cancelled = format!("{}: {}", t!("Recording save not confirmed"), Failure::Cancelled.message());
+        assert_status(off(&ui, scope.app_id, 1, &scope, terminal), &cancelled);
+
+        ui.record_recent_admission(scope.clone(), 55, false);
+        ui.retire_pending_notice();
+        assert!(!ui.record_recent_terminal(&scope, 55, Ok(0), terminal));
+        let unconfirmed = format!("{}: {}", t!("Recording save not confirmed"), Failure::PublicationUnconfirmed.message());
+        assert_status(off(&ui, scope.app_id, 1, &scope, terminal), &unconfirmed);
+        ui.observe(&other_output);
+        ui.observe(&scope);
+        assert!(off(&ui, scope.app_id, 1, &scope, terminal).is_none());
+
+        ui.record_recent_admission(scope.clone(), 53, false);
+        ui.bind_session(Some(scope.account), 1, Some(identity(&other)));
+        ui.observe(&other);
+        assert!(!ui.record_recent_terminal(&scope, 53, Ok(500), terminal));
+        assert!(off(&ui, scope.app_id, 1, &scope, terminal).is_none());
+
+        ui.bind_session(Some(scope.account), 1, launch);
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(), 54, false);
+        ui.bind_session(Some(scope.account), 2, launch);
+        ui.observe(&scope);
+        assert!(off(&ui, scope.app_id, 2, &scope, terminal).is_none());
     }
 
     #[test]
