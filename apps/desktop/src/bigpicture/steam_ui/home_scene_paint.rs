@@ -765,6 +765,7 @@ mod tests {
     #[test]
     fn store_underlay_entirely_below_body_is_eligible_only_when_painted_in_footer() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let page = Rect::from_min_max(pos2(0.0, 40.0), pos2(220.0, 120.0));
         let bar = Rect::from_min_max(page.left_bottom(), pos2(220.0, 160.0));
         let store = Rect::from_min_max(pos2(10.0, 130.0), pos2(210.0, 220.0));
@@ -780,7 +781,7 @@ mod tests {
             let distant = bar.translate(vec2(0.0, 100.0));
             assert_eq!(footer_material_painter(&body, Some(distant), store).clip_rect(), page);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -829,6 +830,7 @@ mod tests {
     #[test]
     fn hidden_or_fading_painters_do_not_record_footer_underlays() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 160.0));
         let bar = screen.with_min_y(120.0);
         let img = screen.with_min_y(100.0);
@@ -845,13 +847,14 @@ mod tests {
             paint_store_underlay(&p, img);
             assert!(footer_underlay_present(&p, bar));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
     }
 
 
     #[test]
     fn footer_qualification_is_bound_to_this_paint_pass_and_visible_art() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_max(pos2(0.0,0.0),pos2(200.0,160.0));
         let bar=Rect::from_min_max(pos2(0.0,120.0),pos2(200.0,160.0));
         let img=Rect::from_min_max(pos2(8.0,110.0),pos2(192.0,150.0));
@@ -865,7 +868,7 @@ mod tests {
                     assert!(!footer_underlay_present(&p,bar.translate(vec2(0.0,80.0))));
                 }
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
         }
     }
 
@@ -958,6 +961,7 @@ mod tests {
     #[test]
     fn home_compat_and_count_badges_match_steamos_bounds_and_skip_absent_flags() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let featured = Rect::from_min_size(pos2(26.5, 406.0), vec2(480.5, 224.5));
         let portrait = Rect::from_min_size(pos2(981.0, 408.5), vec2(146.0, 219.5));
@@ -994,7 +998,7 @@ mod tests {
             assert!((bar.width() - 2.5).abs() < 0.01);
             assert!((bar.height() - 31.0).abs() < 0.01);
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.vertices.iter().any(|v| v.color == STEAMOS_COMPAT_BLUE))));
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
@@ -1027,6 +1031,7 @@ mod tests {
     #[test]
     fn home_compact_portrait_keeps_the_two_live_corner_badges_apart() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
         let mut frame = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -1051,8 +1056,7 @@ mod tests {
                 }
             },
         );
-        // This pure painter fixture has no backend to apply the font atlas update.
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         for label in ["1", "99"] {
             assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
                 if t.galley.job.text == label)));
@@ -1097,10 +1101,11 @@ mod tests {
             assert_eq!(new[3],255);
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             enqueue_software_footer(ui.painter(), clip);
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         assert!(frame.shapes.iter().any(|s| matches!(
             &s.shape,
             Shape::Callback(cb) if cb.rect == clip && cb.callback.is::<HomeFooterBackdrop>()

@@ -1195,14 +1195,18 @@ mod tests {
         }
     }
 
-    fn w28_still_fixture() -> (Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3]) {
+    fn w28_still_fixture() -> (
+        Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3],
+        crate::test_textures::FrameTextures,
+    ) {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        initial.clear();
-        (ctx, fixture, cards, urls)
+        let mut textures = crate::test_textures::FrameTextures::default();
+        textures.finish(&mut initial);
+        (ctx, fixture, cards, urls, textures)
     }
 
     fn w28_still_fixture_with_textures() -> (
-        Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3], egui::TexturesDelta,
+        Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3], egui::FullOutput,
     ) {
         let ctx = Context::default();
         let fixture = std::sync::Arc::new(StillFixture::default());
@@ -1215,33 +1219,36 @@ mod tests {
             running: false, soundtrack: false, options_available: false, friends_playing: 0,
         });
         let mut urls = std::array::from_fn(|_| String::new());
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (url, card) in urls.iter_mut().zip(&cards) {
                 *url = gap15::hero_urls(ui, None, card.app_id).remove(0);
             }
         });
-        (ctx, fixture, cards, urls, std::mem::take(&mut output.textures_delta))
+        (ctx, fixture, cards, urls, output)
     }
 
     fn w28_paint_stills(
-        ctx: &Context, cards: &[HomeCarouselCard], size: egui::Vec2, focus: Option<usize>, at: f64,
+        ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
+        cards: &[HomeCarouselCard], size: egui::Vec2, focus: Option<usize>, at: f64,
     ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
-        paint_stills_with_motion(ctx, cards, size, focus, at, true)
+        paint_stills_with_motion(ctx, textures, cards, size, focus, at, true)
     }
 
     fn paint_stills_with_motion(
         ctx: &Context,
+        textures: &mut crate::test_textures::FrameTextures,
         cards: &[HomeCarouselCard],
         size: egui::Vec2,
         focus: Option<usize>,
         at: f64,
         animate: bool,
     ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
-        paint_stills_with_visibility(ctx, cards, size, focus, at, animate, true)
+        paint_stills_with_visibility(ctx, textures, cards, size, focus, at, animate, true)
     }
 
     fn paint_stills_with_visibility(
         ctx: &Context,
+        textures: &mut crate::test_textures::FrameTextures,
         cards: &[HomeCarouselCard],
         size: egui::Vec2,
         focus: Option<usize>,
@@ -1263,15 +1270,15 @@ mod tests {
                 _ => None,
             }).collect();
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         result
     }
 
     #[test]
     fn m26w_home_hidden_releases_warm_marker_without_losing_first_or_return_frame() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let mut gpu = std::collections::HashMap::new();
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        textures.finish(&mut initial);
         let size = vec2(640.0, 320.0) / ctx.pixels_per_point();
         let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
         for uri in [&a, &b, &c] {
@@ -1294,7 +1301,7 @@ mod tests {
             });
             let drawn = meshes.iter().map(|mesh| (mesh.texture_id,
                 mesh.vertices.iter().map(|v| v.color.a()).max().unwrap())).collect::<Vec<_>>();
-            apply_hero_texture_frame(&mut output.textures_delta, &mut gpu, &drawn);
+            apply_hero_texture_frame(&mut output, &mut textures, &drawn);
             meshes
         };
         assert!(draw(0.0, Some(0), true).is_empty(), "cold pending stays on Home's background");
@@ -1343,22 +1350,22 @@ mod tests {
 
     #[test]
     fn w28_still_lease_rapid_focus_keeps_valid_a_and_skips_evicted_exit() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let size = vec2(640.0, 320.0);
         let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
         fixture.set(&a, true);
         fixture.set(&b, false);
         fixture.set(&c, false);
-        let first = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1;
+        let first = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(0), 1.0).1;
         assert_eq!(first.len(), 1);
         let aid = first[0].0;
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 1.1).1, first);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 1.1).1, first);
         fixture.set(&b, true); // Finishes just as C takes focus; must not become visible.
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.2).1, first);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(2), 1.2).1, first);
         fixture.set(&c, true);
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.3).1, first);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(2), 1.3).1, first);
 
-        let cross = w28_paint_stills(&ctx, &cards, size, Some(2), 1.45).1;
+        let cross = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(2), 1.45).1;
         assert_eq!(cross.len(), 2);
         assert_eq!(cross[0].0, aid);
         assert!(cross.iter().all(|&(_, alpha)| alpha > 0 && alpha < 255));
@@ -1368,12 +1375,12 @@ mod tests {
             .try_load_texture(&a, egui::TextureOptions::LINEAR, Default::default()).unwrap()
         else { panic!("expected real synthetic cache replacement") };
         assert_ne!(replacement.id, aid);
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.46).1, vec![(cid, 255)]);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(2), 1.46).1, vec![(cid, 255)]);
     }
 
     #[test]
     fn w41_home_resume_holds_valid_exit_when_incoming_texture_lease_is_lost() {
-        let (ctx, fixture, mut cards, urls) = w28_still_fixture();
+        let (ctx, fixture, mut cards, urls, mut textures) = w28_still_fixture();
         for card in &mut cards {
             card.title = "Same title".to_owned();
         }
@@ -1382,7 +1389,7 @@ mod tests {
         fixture.set(&a, true);
         fixture.set(&b, true);
         fixture.set(&c, false);
-        let draw = |focus, at| w28_paint_stills(&ctx, &cards, size, focus, at);
+        let mut draw = |focus, at| w28_paint_stills(&ctx, &mut textures, &cards, size, focus, at);
         let aid = draw(Some(0), 1.0).1[0].0;
         assert_eq!(draw(Some(1), 26.0).1, vec![(aid, 255)]);
         let in_flight = draw(Some(1), 26.1).1;
@@ -1421,7 +1428,7 @@ mod tests {
 
     #[test]
     fn w28_still_lease_frozen_resize_skips_superseded_bucket_and_recovers_after_clear() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let density = ctx.pixels_per_point();
         let base = vec2(640.0, 320.0);
         let middle = vec2(1000.0, 500.0);
@@ -1432,13 +1439,13 @@ mod tests {
         fixture.set(&a, true);
         fixture.set(&b, false);
         fixture.set(&c, false);
-        let id = w28_paint_stills(&ctx, &cards, base, Some(0), 1.0).1[0].0;
-        assert_eq!(w28_paint_stills(&ctx, &cards, middle, None, 8.0).1[0].0, id);
+        let id = w28_paint_stills(&ctx, &mut textures, &cards, base, Some(0), 1.0).1[0].0;
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, middle, None, 8.0).1[0].0, id);
 
         fixture.set(&b, true);
-        assert_eq!(w28_paint_stills(&ctx, &cards, large, None, 9.0).1[0].0, id);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, large, None, 9.0).1[0].0, id);
         fixture.set(&c, true);
-        let (uri, grown) = w28_paint_stills(&ctx, &cards, large, None, 10.0);
+        let (uri, grown) = w28_paint_stills(&ctx, &mut textures, &cards, large, None, 10.0);
         assert_eq!(uri.as_deref(), Some(c.as_str()));
         let grown = grown[0].0;
         assert_ne!(grown, id);
@@ -1448,20 +1455,20 @@ mod tests {
         assert!(ctx.tex_manager().read().meta(grown).is_none());
         let current = home_hero_uri(&urls[0], large, density);
         fixture.set(&current, false);
-        assert!(w28_paint_stills(&ctx, &cards, large, None, 11.0).1.is_empty());
+        assert!(w28_paint_stills(&ctx, &mut textures, &cards, large, None, 11.0).1.is_empty());
         fixture.set(&current, true);
-        let (uri, restored) = w28_paint_stills(&ctx, &cards, large, None, 12.0);
+        let (uri, restored) = w28_paint_stills(&ctx, &mut textures, &cards, large, None, 12.0);
         assert_eq!(uri.as_deref(), Some(current.as_str()));
         assert_ne!(restored[0].0, grown);
 
         let mut output = ctx.run_ui(egui::RawInput { time: Some(13.0), ..Default::default() }, |_| {});
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none(), "unmount releases the Home scene");
     }
 
     #[test]
     fn w51_home_live_resize_retains_exact_same_source_through_terminal_miss_and_blend() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let density = ctx.pixels_per_point();
         let small = vec2(640.0, 320.0);
         let large = vec2(1500.0, 750.0);
@@ -1471,51 +1478,51 @@ mod tests {
         let grown_c = home_hero_uri(&urls[2], large, density);
         fixture.set(&a, true);
         fixture.set(&b, true);
-        let aid = w28_paint_stills(&ctx, &cards, small, Some(0), 1.0).1[0].0;
-        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.05).1, vec![(aid, 255)]);
-        let blended = w28_paint_stills(&ctx, &cards, small, Some(1), 1.15).1;
+        let aid = w28_paint_stills(&ctx, &mut textures, &cards, small, Some(0), 1.0).1[0].0;
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, small, Some(1), 1.05).1, vec![(aid, 255)]);
+        let blended = w28_paint_stills(&ctx, &mut textures, &cards, small, Some(1), 1.15).1;
         assert_eq!(blended.len(), 2);
         let bid = blended[1].0;
 
         // The new bucket initially has no decodable image. Both live IDs
         // survive the resize; no blank frame or new transition is admitted.
-        let (uri, resized) = w28_paint_stills(&ctx, &cards, large, Some(1), 1.18);
+        let (uri, resized) = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(1), 1.18);
         assert_eq!(uri.as_deref(), Some(b.as_str()));
         assert_eq!(resized.iter().map(|p| p.0).collect::<Vec<_>>(), vec![aid, bid]);
         // Fast C -> B reversal while the earlier A -> B fade is live.
         // A missing deferred C can neither erase the blend nor resurrect A.
         for (focus, at) in [(2, 1.22), (1, 1.25)] {
-            let (uri, frame) = w28_paint_stills(&ctx, &cards, large, Some(focus), at);
+            let (uri, frame) = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(focus), at);
             assert_eq!(uri.as_deref(), Some(b.as_str()));
             assert_eq!(frame.iter().map(|p| p.0).collect::<Vec<_>>(), vec![aid, bid]);
         }
-        let settled = w28_paint_stills(&ctx, &cards, large, Some(1), 1.40);
+        let settled = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(1), 1.40);
         assert_eq!(settled, (Some(b.clone()), vec![(bid, 255)]));
-        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.41).1, vec![(bid, 255)]);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, small, Some(1), 1.41).1, vec![(bid, 255)]);
 
         // A real cache retry may clear a failed bucket; the leased old
         // bucket is independent and must remain resident.
         ctx.forget_image(&grown_b);
         fixture.set(&grown_b, true);
-        let (uri, upgraded) = w28_paint_stills(&ctx, &cards, large, Some(1), 1.45);
+        let (uri, upgraded) = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(1), 1.45);
         assert_eq!(uri.as_deref(), Some(grown_b.as_str()));
         let grown_id = upgraded[0].0;
         assert_ne!(grown_id, bid);
         assert_eq!(upgraded, vec![(grown_id, 255)]);
-        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.46).1, vec![(grown_id, 255)]);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, small, Some(1), 1.46).1, vec![(grown_id, 255)]);
 
         // C is a real miss, not the same source. Never show B as C or
         // resurrect outgoing A, even while the former buckets are cached.
-        let (uri, missing) = w28_paint_stills(&ctx, &cards, large, Some(2), 1.50);
+        let (uri, missing) = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(2), 1.50);
         assert!(uri.is_none() && missing.is_empty());
         let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
         assert!(scene.active.is_none() && scene.inactive.is_none());
         for at in [1.51, 1.52, 1.53] {
-            assert!(w28_paint_stills(&ctx, &cards, large, Some(2), at).1.is_empty());
+            assert!(w28_paint_stills(&ctx, &mut textures, &cards, large, Some(2), at).1.is_empty());
         }
         ctx.forget_image(&grown_c);
         fixture.set(&grown_c, true);
-        let (uri, ready) = w28_paint_stills(&ctx, &cards, large, Some(2), 1.60);
+        let (uri, ready) = w28_paint_stills(&ctx, &mut textures, &cards, large, Some(2), 1.60);
         assert_eq!(uri.as_deref(), Some(grown_c.as_str()));
         assert_eq!(ready.len(), 1);
         assert_ne!(ready[0].0, aid);
@@ -1576,7 +1583,8 @@ mod tests {
     }
 
     fn m23_cadence_still_frame(
-        ctx: &Context, cards: &[HomeCarouselCard], focus: usize, time: f64,
+        ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
+        cards: &[HomeCarouselCard], focus: usize, time: f64,
         visible: bool, foreground: bool, animate: bool,
     ) -> (Vec<M23CadenceMesh>, Duration) {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, M23_CADENCE_HERO_SIZE);
@@ -1596,28 +1604,30 @@ mod tests {
                 _ => None,
             }).collect();
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         (meshes, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
     }
 
     #[test]
     fn m23_hero_real_paint_fade_at_60_120_and_jitter_keeps_held_pose() {
         for (hz, steps) in [(60., &[1][..]), (120., &[1][..]), (120., &[1, 2, 1, 3][..])] {
-            let (ctx, stills, cards, urls) = w28_still_fixture();
+            let (ctx, stills, cards, urls, mut textures) = w28_still_fixture();
             // The real loader looks up the render-size/density bucket, not
             // the raw artwork URL returned by hero_urls.
             let density = ctx.pixels_per_point();
             for url in &urls[..2] {
                 stills.set(&home_hero_uri(url, M23_CADENCE_HERO_SIZE, density), true);
             }
-            let sample = |focus, time| m23_cadence_still_frame(&ctx, &cards, focus, time, true, true, true);
-            let (initial, _) = sample(0, 8.0);
+            let sample = |textures: &mut crate::test_textures::FrameTextures, focus, time| {
+                m23_cadence_still_frame(&ctx, textures, &cards, focus, time, true, true, true)
+            };
+            let (initial, _) = sample(&mut textures, 0, 8.0);
             assert_eq!(initial.len(), 1, "the first real hero must paint");
             assert_eq!(initial[0].alpha, 255);
             let a = initial[0].texture;
-            sample(0, 8.25);
-            sample(0, 8.5);
-            let (start, delay) = sample(1, 9.0);
+            sample(&mut textures, 0, 8.25);
+            sample(&mut textures, 0, 8.5);
+            let (start, delay) = sample(&mut textures, 1, 9.0);
             assert_eq!(start.len(), 1);
             assert_eq!((start[0].texture, start[0].alpha), (a, 255));
             assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
@@ -1628,7 +1638,7 @@ mod tests {
                 frame += steps[step % steps.len()];
                 step += 1;
                 let at = frame as f64 / hz;
-                let (drawn, delay) = sample(1, 9.0 + at);
+                let (drawn, delay) = sample(&mut textures, 1, 9.0 + at);
                 assert_eq!(drawn.len(), 2);
                 assert_eq!(drawn[0].texture, a);
                 let expected = (255. * switch_layers(at, 1).0.alpha).round() as u8;
@@ -1637,20 +1647,20 @@ mod tests {
                 assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
                 last = drawn[1].alpha;
             }
-            let held = sample(1, 9.22).0;
+            let held = sample(&mut textures, 1, 9.22).0;
             assert_eq!(held.len(), 2, "occlusion must hold an in-flight fade");
             assert_eq!(held[0].texture, a);
             let b = held[1].texture;
             assert_ne!(a, b);
-            let (hidden, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 30., false, false, true);
+            let (hidden, delay) = m23_cadence_still_frame(&ctx, &mut textures, &cards, 1, 30., false, false, true);
             assert!(hidden.is_empty());
             assert_eq!(delay, Duration::MAX);
-            assert_eq!(sample(1, 90.).0, held, "wake retains both mesh poses");
-            let (settled, delay) = sample(1, 90.10);
+            assert_eq!(sample(&mut textures, 1, 90.).0, held, "wake retains both mesh poses");
+            let (settled, delay) = sample(&mut textures, 1, 90.10);
             assert_eq!(settled.len(), 1);
             assert_eq!((settled[0].texture, settled[0].alpha), (b, 255));
             assert_eq!(delay, Duration::from_millis(33));
-            let (_, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 91., true, true, false);
+            let (_, delay) = m23_cadence_still_frame(&ctx, &mut textures, &cards, 1, 91., true, true, false);
             assert_eq!(delay, Duration::MAX);
         }
     }
@@ -1967,13 +1977,13 @@ mod tests {
     // screenshot or a caller that swaps fake reference textures on focus.
     #[test]
     fn w36_home_hero_ready_retarget_waits_for_current_blend_and_uses_latest_focus() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let size = vec2(640.0, 320.0);
         let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
         fixture.set(&a, true);
         fixture.set(&b, true);
         fixture.set(&c, true);
-        let draw = |focus, at| w28_paint_stills(&ctx, &cards, size, Some(focus), at).1;
+        let mut draw = |focus, at| w28_paint_stills(&ctx, &mut textures, &cards, size, Some(focus), at).1;
         let aid = draw(0, 1.0)[0].0;
         assert_eq!(draw(1, 1.05), vec![(aid, 255)]);
         let ab = draw(1, 1.15);
@@ -1994,7 +2004,7 @@ mod tests {
     #[test]
     fn w52_home_hero_reverse_reuses_exact_still_when_its_transition_retires() {
         for animate in [true, false] {
-            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
             let old_size = vec2(640.0, 320.0);
             let wide = vec2(1152.0, 300.0);
             let density = ctx.pixels_per_point();
@@ -2006,30 +2016,30 @@ mod tests {
             fixture.set(&home_hero_uri(&urls[0], wide, density), false);
             fixture.set(&grown, false);
 
-            let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
+            let aid = w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(0), 1.0).1[0].0;
             assert_eq!(
-                w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05).1,
+                w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.05).1,
                 vec![(aid, 255)]
             );
-            let blended = w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1;
+            let blended = w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.15).1;
             assert_eq!(blended.len(), 2);
             let bid = blended[1].0;
             // Reversal and new screen geometry must not cut off the
             // existing blend while B is still translucent.
-            let reverse = w28_paint_stills(&ctx, &cards, wide, Some(0), 1.20).1;
+            let reverse = w28_paint_stills(&ctx, &mut textures, &cards, wide, Some(0), 1.20).1;
             assert_eq!(reverse.iter().map(|pair| pair.0).collect::<Vec<_>>(), [aid, bid]);
 
             let at = if animate { 1.40 } else { 1.21 };
-            let (uri, shown) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), at, animate);
+            let (uri, shown) = paint_stills_with_motion(&ctx, &mut textures, &cards, wide, Some(0), at, animate);
             assert_eq!(uri.as_deref(), Some(a.as_str()), "no wait for a bigger bucket of A");
             assert_eq!(shown, vec![(if animate { bid } else { aid }, 255)]);
-            let (uri, settled) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.80, animate);
+            let (uri, settled) = paint_stills_with_motion(&ctx, &mut textures, &cards, wide, Some(0), 1.80, animate);
             assert_eq!(uri.as_deref(), Some(a.as_str()));
             assert_eq!(settled, vec![(aid, 255)]);
 
             // A ready enlargement swaps only A's resolution, leaving no B.
             fixture.set(&grown, true);
-            let (uri, enlarged) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.90, animate);
+            let (uri, enlarged) = paint_stills_with_motion(&ctx, &mut textures, &cards, wide, Some(0), 1.90, animate);
             assert_eq!(uri.as_deref(), Some(grown.as_str()));
             assert_eq!(enlarged.len(), 1);
             assert_eq!(enlarged[0].1, 255);
@@ -2040,14 +2050,14 @@ mod tests {
     #[test]
     fn m26j_hero_direct_reverse_resumes_only_the_live_retiring_source_pose() {
         for valid_lease in [true, false] {
-            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
             let size = vec2(640.0, 320.0);
             let density = ctx.pixels_per_point();
             let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, density));
             fixture.set(&a, true);
             fixture.set(&b, false);
             fixture.set(&c, false);
-            let draw = |app, at| w28_paint_stills(&ctx, &cards, size, Some(app), at);
+            let mut draw = |app, at| w28_paint_stills(&ctx, &mut textures, &cards, size, Some(app), at);
             let aid = draw(0, 1.0).1[0].0;
             // B's slow decode does not alter A's 25s pose or show neutral.
             assert_eq!(draw(1, 26.0).1, vec![(aid, 255)]);
@@ -2133,7 +2143,7 @@ mod tests {
     #[test]
     fn w52_hero_reduced_motion_neutral_reverse_revalidates_selected_exit() {
         for valid_lease in [true, false] {
-            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
             let old_size = vec2(640.0, 320.0);
             let wide = vec2(1152.0, 300.0);
             let density = ctx.pixels_per_point();
@@ -2146,12 +2156,12 @@ mod tests {
             fixture.set(&pending_a, false);
             fixture.set(&grown, false);
 
-            let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
-            w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05);
-            let blend = w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1;
+            let aid = w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(0), 1.0).1[0].0;
+            w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.05);
+            let blend = w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.15).1;
             assert_eq!(blend.len(), 2);
             let bid = blend[1].0;
-            let reverse = w28_paint_stills(&ctx, &cards, wide, Some(0), 1.20).1;
+            let reverse = w28_paint_stills(&ctx, &mut textures, &cards, wide, Some(0), 1.20).1;
             assert_eq!(reverse.iter().map(|pair| pair.0).collect::<Vec<_>>(), [aid, bid]);
             if !valid_lease {
                 ctx.forget_image(&a);
@@ -2163,7 +2173,7 @@ mod tests {
 
             // Neutral focus retains A as the latest selection, not B as the
             // partly painted incoming card. A new sized decode is pending.
-            let (uri, result) = paint_stills_with_motion(&ctx, &cards, wide, None, 1.21, false);
+            let (uri, result) = paint_stills_with_motion(&ctx, &mut textures, &cards, wide, None, 1.21, false);
             if valid_lease {
                 assert_eq!(uri.as_deref(), Some(a.as_str()));
                 assert_eq!(result, vec![(aid, 255)]);
@@ -2176,29 +2186,29 @@ mod tests {
 
     #[test]
     fn w52_hero_pending_neighbor_after_static_mode_starts_from_unit_zoom() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let size = vec2(640.0, 320.0);
         let density = ctx.pixels_per_point();
         let a = home_hero_uri(&urls[0], size, density);
         let b = home_hero_uri(&urls[1], size, density);
         fixture.set(&a, true);
         fixture.set(&b, false);
-        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
-        w28_paint_stills(&ctx, &cards, size, Some(0), 26.0);
+        let aid = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &mut textures, &cards, size, Some(0), 26.0);
         let read_scene = || ctx.data(|d| d.get_temp::<Scene>(key()).unwrap());
         let before = read_scene();
         assert!((before.active_zoom(before.sample_time.unwrap()) - 1.1).abs() < 0.00001);
 
-        let still = paint_stills_with_motion(&ctx, &cards, size, Some(1), 26.1, false);
+        let still = paint_stills_with_motion(&ctx, &mut textures, &cards, size, Some(1), 26.1, false);
         assert!(still.1.is_empty(), "a static pending B must not paint wrong-app A");
-        let resume = paint_stills_with_motion(&ctx, &cards, size, Some(1), 26.2, true);
+        let resume = paint_stills_with_motion(&ctx, &mut textures, &cards, size, Some(1), 26.2, true);
         assert_eq!(resume.1, vec![(aid, 255)]);
         let resumed = read_scene();
         assert_eq!(resumed.active_elapsed(resumed.sample_time.unwrap()), 0.0);
         assert_eq!(resumed.active_zoom(resumed.sample_time.unwrap()), 1.0);
 
         fixture.set(&b, true);
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 26.3).1, vec![(aid, 255)]);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 26.3).1, vec![(aid, 255)]);
         let cross = read_scene();
         assert_eq!(cross.inactive.as_ref().unwrap().texture.id, aid);
         assert_eq!(cross.outgoing_zoom(), 1.0);
@@ -2206,57 +2216,57 @@ mod tests {
 
     #[test]
     fn w52_hero_hidden_reduced_motion_retires_old_fade_before_normal_return() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let size = vec2(640.0, 320.0);
         let density = ctx.pixels_per_point();
         fixture.set(&home_hero_uri(&urls[0], size, density), true);
         fixture.set(&home_hero_uri(&urls[1], size, density), true);
-        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
-        w28_paint_stills(&ctx, &cards, size, Some(1), 1.05);
-        let blend = w28_paint_stills(&ctx, &cards, size, Some(1), 1.15).1;
+        let aid = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 1.05);
+        let blend = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 1.15).1;
         assert_eq!(blend.len(), 2);
         assert_eq!(blend[0].0, aid);
         let bid = blend[1].0;
         // The hidden stage observes both preference edges, but paints neither.
         for (at, animate) in [(1.20, false), (8.0, true)] {
-            assert!(paint_stills_with_visibility(&ctx, &cards, size, None, at, animate, false).1.is_empty());
+            assert!(paint_stills_with_visibility(&ctx, &mut textures, &cards, size, None, at, animate, false).1.is_empty());
             let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
             assert!(scene.preference.snap_due && scene.warm_probe.is_none());
         }
-        let shown = w28_paint_stills(&ctx, &cards, size, Some(1), 9.0).1;
+        let shown = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 9.0).1;
         assert_eq!(shown, vec![(bid,255)], "never revive the pre-preference outgoing blend");
         let snapped = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
         assert!(!snapped.sampled_motion && !snapped.preference.snap_due && snapped.inactive.is_none());
         assert_eq!(snapped.active_zoom(snapped.sample_time.unwrap()), 1.0);
-        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 9.1).1, shown);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 9.1).1, shown);
         let resumed = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
         assert!(resumed.sampled_motion);
         assert_eq!(resumed.active_elapsed(resumed.sample_time.unwrap()), 0.0);
         assert_eq!(resumed.active_zoom(resumed.sample_time.unwrap()), 1.0);
-        w28_paint_stills(&ctx, &cards, size, Some(1), 10.1);
+        w28_paint_stills(&ctx, &mut textures, &cards, size, Some(1), 10.1);
         let advancing = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
         assert!(advancing.active_zoom(advancing.sample_time.unwrap()) > 1.0);
     }
 
     #[test]
     fn w52_hero_static_neutral_pending_retires_old_completion_target() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let size = vec2(640.0, 320.0);
         let density = ctx.pixels_per_point();
         let a = home_hero_uri(&urls[0], size, density);
         let b = home_hero_uri(&urls[1], size, density);
         fixture.set(&a, true);
         fixture.set(&b, false);
-        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
-        assert!(paint_stills_with_motion(&ctx, &cards, size, Some(1), 1.1, false).1.is_empty());
-        assert!(paint_stills_with_motion(&ctx, &cards, size, None, 1.2, false).1.is_empty());
+        let aid = w28_paint_stills(&ctx, &mut textures, &cards, size, Some(0), 1.0).1[0].0;
+        assert!(paint_stills_with_motion(&ctx, &mut textures, &cards, size, Some(1), 1.1, false).1.is_empty());
+        assert!(paint_stills_with_motion(&ctx, &mut textures, &cards, size, None, 1.2, false).1.is_empty());
         let pending = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
         assert_eq!(pending.active.as_ref().unwrap().texture.id, aid);
         assert!(pending.permits_custom_completion_wake(cards[1].app_id, false, true));
         assert!(!pending.permits_custom_completion_wake(cards[1].app_id, true, true),
             "ordinary neutral motion still holds the resident composition");
         fixture.set(&b, true);
-        let shown = paint_stills_with_motion(&ctx, &cards, size, None, 1.3, false).1;
+        let shown = paint_stills_with_motion(&ctx, &mut textures, &cards, size, None, 1.3, false).1;
         assert_eq!(shown.len(), 1);
         assert_ne!(shown[0].0, aid);
         assert_eq!(shown[0].1, 255);
@@ -2268,7 +2278,7 @@ mod tests {
 
     #[test]
     fn w52_home_hero_static_reverse_rejects_replaced_outgoing_texture_id() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let old_size = vec2(640.0, 320.0);
         let wide = vec2(1152.0, 300.0);
         let density = ctx.pixels_per_point();
@@ -2276,9 +2286,9 @@ mod tests {
         let b = home_hero_uri(&urls[1], old_size, density);
         fixture.set(&a, true);
         fixture.set(&b, true);
-        let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
-        w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05);
-        assert_eq!(w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1.len(), 2);
+        let aid = w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.05);
+        assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, old_size, Some(1), 1.15).1.len(), 2);
 
         // The old URI can have a new cache ID; missing art must not revive A's
         // stale handle or display B under the A selection in reduced motion.
@@ -2289,46 +2299,28 @@ mod tests {
         assert_ne!(texture.id, aid);
         let pending_a = home_hero_uri(&urls[0], wide, density);
         fixture.set(&pending_a, false);
-        let (uri, shown) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.20, false);
+        let (uri, shown) = paint_stills_with_motion(&ctx, &mut textures, &cards, wide, Some(0), 1.20, false);
         assert_eq!(uri.as_deref(), Some(pending_a.as_str()));
         assert!(shown.is_empty());
     }
 
     // Minimal in-memory renderer ledger: consume every ordered delta for one
-    // texture, require patches to update an allocated image inside its bounds,
-    // verify the draw's IDs, then retire the frees after painting.
+    // Verify the real mesh uploads are resident before this frame retires frees.
     fn apply_hero_texture_frame(
-        delta: &mut egui::TexturesDelta,
-        gpu: &mut std::collections::HashMap<egui::TextureId, [usize; 2]>,
+        output: &mut egui::FullOutput,
+        textures: &mut crate::test_textures::FrameTextures,
         drawn: &[(egui::TextureId, u8)],
     ) {
-        let sets = std::mem::take(&mut delta.set);
-        let frees = std::mem::take(&mut delta.free);
-        for (id, deltas) in sets {
-            for update in deltas {
-                let size = update.image.size();
-                if let Some(pos) = update.pos {
-                    let bounds = gpu.get(&id).expect("partial update needs an allocated texture");
-                    for axis in 0..2 {
-                        assert!(pos[axis].checked_add(size[axis]).is_some_and(|end| end <= bounds[axis]),
-                            "partial update outside the allocated texture");
-                    }
-                } else {
-                    gpu.insert(id, size);
-                }
-            }
-        }
-        assert!(drawn.iter().all(|(id, _)| gpu.contains_key(id)));
-        for id in frees {
-            gpu.remove(&id);
-        }
+        textures.with_frame(output, |frame, _| {
+            assert!(drawn.iter().all(|(id, _)| frame.image(*id).is_some()));
+        });
     }
 
     #[test]
     fn w52_hero_covered_cold_home_never_requests_art_or_held_resize() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let mut gpu = std::collections::HashMap::new();
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        textures.finish(&mut initial);
         let small = egui::vec2(640., 320.);
         let large = egui::vec2(1280., 640.);
         fixture.set(&home_hero_uri(&urls[0], small, ctx.pixels_per_point()), true);
@@ -2348,7 +2340,7 @@ mod tests {
                 }).collect();
                 evidence = (uri, drawn);
             });
-            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &evidence.1);
+            apply_hero_texture_frame(&mut out, &mut textures, &evidence.1);
             evidence
         };
         let cold = draw(small, false, 0.0);
@@ -2368,43 +2360,45 @@ mod tests {
         let id = egui::TextureId::Managed(71);
         let options = egui::TextureOptions::LINEAR;
         let image = |size| egui::ColorImage::filled(size, Color32::WHITE);
-        let mut gpu = std::collections::HashMap::new();
-        let mut delta = egui::TexturesDelta::default();
-        delta.push(id, ImageDelta::full(image([4, 4]), options));
-        delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
-        delta.push(id, ImageDelta::partial([3, 3], image([1, 1]), options));
-        apply_hero_texture_frame(&mut delta, &mut gpu, &[(id, 255)]);
-        assert_eq!(gpu.get(&id), Some(&[4, 4]));
-        assert!(delta.is_empty());
-        delta.push(id, ImageDelta::partial([0, 0], image([1, 1]), options));
-        delta.free(id);
-        apply_hero_texture_frame(&mut delta, &mut gpu, &[(id, 255)]);
-        assert!(!gpu.contains_key(&id), "draw happens before retirement");
-        assert!(delta.is_empty());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut output = egui::FullOutput::default();
+        output.textures_delta.push(id, ImageDelta::full(image([4, 4]), options));
+        output.textures_delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
+        output.textures_delta.push(id, ImageDelta::partial([3, 3], image([1, 1]), options));
+        textures.with_frame(&mut output, |frame, _| {
+            assert_eq!(frame.image(id).map(|image| image.size), Some([4, 4]));
+        });
+        assert!(output.textures_delta.is_empty());
+        output.textures_delta.push(id, ImageDelta::partial([0, 0], image([1, 1]), options));
+        output.textures_delta.free(id);
+        apply_hero_texture_frame(&mut output, &mut textures, &[(id, 255)]);
+        assert!(textures.image(id).is_none(), "draw happens before retirement");
+        assert!(output.textures_delta.is_empty());
     }
 
     #[test]
-    #[should_panic(expected = "partial update outside the allocated texture")]
+    #[should_panic(expected = "partial update outside resident image")]
     fn w52_hero_texture_frame_checks_later_patch_not_just_first_delta() {
         use egui::epaint::ImageDelta;
         let id = egui::TextureId::Managed(72);
         let options = egui::TextureOptions::LINEAR;
         let image = |size| egui::ColorImage::filled(size, Color32::WHITE);
-        let mut delta = egui::TexturesDelta::default();
-        delta.push(id, ImageDelta::full(image([4, 4]), options));
-        delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
-        delta.push(id, ImageDelta::partial([3, 3], image([2, 1]), options));
-        apply_hero_texture_frame(&mut delta, &mut std::collections::HashMap::new(), &[(id, 255)]);
+        let mut output = egui::FullOutput::default();
+        output.textures_delta.push(id, ImageDelta::full(image([4, 4]), options));
+        output.textures_delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
+        output.textures_delta.push(id, ImageDelta::partial([3, 3], image([2, 1]), options));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        apply_hero_texture_frame(&mut output, &mut textures, &[(id, 255)]);
     }
 
     #[test]
     fn w52_hero_terminal_miss_reverse_recovers_only_leased_a_after_resume_and_resize() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let mut gpu = std::collections::HashMap::new();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Consume the actual initialization frame before any fallible fixture
         // setup. A failed assertion must not panic again when dropping it.
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
-        assert!(initial.is_empty());
+        textures.finish(&mut initial);
+        assert!(initial.textures_delta.is_empty());
 
         let density = ctx.pixels_per_point();
         // Specify physical sizes through the real density: 640x320 and
@@ -2447,7 +2441,7 @@ mod tests {
             });
             // Follow renderer order: apply all ordered sets, verify drawn
             // mesh IDs, then free. The delta is fully consumed before drop.
-            apply_hero_texture_frame(&mut output.textures_delta, &mut gpu, &drawn);
+            apply_hero_texture_frame(&mut output, &mut textures, &drawn);
             (backdrop.clone(), drawn)
         };
 

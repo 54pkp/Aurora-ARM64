@@ -223,6 +223,7 @@ fn w52_m27y_status_thread_controls_respect_min_hit_target_and_inactive_guard() {
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
     for scale in [0.85_f32, 1.0, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut bp = BigPicture::default();
         bp.focus.current = Some(id);
@@ -243,7 +244,7 @@ fn w52_m27y_status_thread_controls_respect_min_hit_target_and_inactive_guard() {
                 assert_eq!(accepted, expected, "active={active} at scale {scale}");
                 bp.focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 }
