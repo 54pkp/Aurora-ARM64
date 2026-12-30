@@ -200,6 +200,12 @@ impl Snapshot {
         &self.plugins
     }
 
+    fn unique_plugin_index(&self, name: &str) -> Option<usize> {
+        let mut matches = self.plugins.iter().enumerate().filter(|(_, p)| p.name == name);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
     /// Classify a plugin's read-only Loader state against its raw
     /// `get_plugins` bit, persisted `disabled_plugins` list, and optional
     /// expected local version. Never certifies backend process readiness.
@@ -211,9 +217,10 @@ impl Snapshot {
         let Some(&memory_disabled) = self.memory_disabled.get(name) else {
             return PluginLoaderState::NotListed;
         };
-        let Some(entry) = self.plugins.iter().find(|p| p.name == name) else {
+        let Some(index) = self.unique_plugin_index(name) else {
             return PluginLoaderState::NotListed;
         };
+        let entry = &self.plugins[index];
         let saved_disabled = self.settings.disabled.iter().any(|saved| saved == name);
         if memory_disabled != saved_disabled || entry.disabled != memory_disabled {
             return PluginLoaderState::StateInconsistent {
@@ -273,8 +280,9 @@ impl Snapshot {
         is_supported_loader_version(self.loader_version())
             && self.memory_disabled.get(name).is_some_and(|&disabled| {
                 disabled == self.settings.disabled.iter().any(|saved| saved == name)
-                    && self.plugins().iter().any(|p| {
-                        p.name == name && p.disabled == disabled && p.version.as_deref() == Some(version)
+                    && self.unique_plugin_index(name).is_some_and(|index| {
+                        let p = &self.plugins[index];
+                        p.disabled == disabled && p.version.as_deref() == Some(version)
                     })
             })
     }
@@ -310,9 +318,7 @@ impl Snapshot {
 
     pub(in super::super) fn prepare(&self, plugin: &Plugin, action: Action) -> Result<Plan, Failure> {
         let index = self
-            .plugins
-            .iter()
-            .position(|p| p.name == plugin.name)
+            .unique_plugin_index(&plugin.name)
             .ok_or(Failure::Unavailable)?;
         let entry = &self.plugins[index];
         let version = entry.version.as_deref().ok_or(Failure::Version)?;
@@ -331,6 +337,9 @@ impl Snapshot {
                 }
                 .and_then(|i| self.plugins.get(i))
                 .ok_or(Failure::Unavailable)?;
+                if other.name == entry.name || self.unique_plugin_index(&other.name).is_none() {
+                    return Err(Failure::Unavailable);
+                }
                 // Decky sorts unlisted plugins first (indexOf returns -1).
                 // Preserve settings for temporarily absent plugins.
                 let mut order: Vec<_> = self
@@ -1897,10 +1906,15 @@ impl Wire<'_> {
             .collect();
         if settings.alphabetical {
             // Approximate the JS localeCompare ordering without modifying
-            // the persisted manual order. The host can apply locale collation.
-            plugins.sort_by_cached_key(|p| p.name.to_lowercase());
+            // the persisted manual order. Tie-break by exact name so case-variant
+            // plugins keep a total deterministic order across refreshes.
+            plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.name.clone()));
         } else {
-            plugins.sort_by_cached_key(|p| settings.order.iter().position(|n| *n == p.name));
+            plugins.sort_by_cached_key(|p| (
+                settings.order.iter().position(|n| *n == p.name),
+                p.name.to_lowercase(),
+                p.name.clone(),
+            ));
         }
         Ok(Snapshot {
             version,
