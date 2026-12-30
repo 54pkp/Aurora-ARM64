@@ -2170,8 +2170,7 @@ mod tests {
 
         cached.cache_active_ssid = Some("OldWifi");
         let fields = project(&cached);
-        assert_eq!(fields[1].value, "ExampleWiFi");
-        assert!(fields[2..5].iter().all(|f| f.value == t!("Unknown")));
+        assert!(fields[1..5].iter().all(|f| f.value == t!("Unknown")));
 
         cached.cache_active_ssid = Some("ExampleWiFi");
         cached.address_receipt_current = false;
@@ -2558,5 +2557,135 @@ mod tests {
         assert!(nav.enter(true, None, f32::NAN, f32::INFINITY));
         assert_eq!(nav.back().unwrap().scroll, 0.0);
         nav.clear();
+    }
+
+    #[test]
+    fn w52_m28e_network_details_offline_return_wired_handoff_incomplete_dhcp_and_short_screen() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let old_dns = vec![
+                "2001:db8:ffff:abcf:1234:5678:9abc:0001".to_owned(),
+                "fe80::53".to_owned(),
+            ];
+            let empty_dns: Vec<String> = Vec::new();
+            let old_status = format!(
+                "{} · ExampleWiFi (82%) · {} · {}: {}",
+                t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Connected"),
+            );
+            let old_v6 = CachedIpv6 {
+                device: Some("wlan-old"),
+                address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 64)),
+                gateway: Some("fe80::1".parse().unwrap()),
+            };
+            let mut wifi = fixture(&old_dns);
+            wifi.status_label = Some(&old_status);
+
+            let wired_no_net = EthernetReadback {
+                status: EthernetStatus::NoInternet,
+                routes: Some(EthernetRoutes {
+                    device: Some("eth-fixture".into()),
+                    ipv4: "198.51.100.20/24".into(),
+                    gateway4: String::new(),
+                    ipv6: None,
+                    gateway6: None,
+                    dns: vec!["198.51.100.53".into()],
+                    link_rate_kbps: Some(1_000_000),
+                }),
+            };
+
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+            let pane = Rect::from_min_size(pos2(180.0, 16.0), vec2(176.0, 128.0));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let mut focus = Focus::default();
+
+            // Frame 1: Wi-Fi connected on short narrow scaled pane with long IPv6/DNS.
+            focus.current = Some(info_id("ipv6"));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let res = draw_with_default_route_interfaces(
+                    ui, &mut focus, pane, pane.x_range(), pane.top(), 1.42, true, Place::Page,
+                    &wifi, Some(old_v6), Some(&wired_no_net), Some(866_700), None,
+                    Some([Some("wlan-old"), Some("wlan-old")]),
+                );
+                assert_eq!(res.action, None);
+                let (rect, _) = focus.focused().expect("ipv6 row focused");
+                assert_eq!(rect.x_range(), pane.x_range());
+                assert!(res.next_y > pane.bottom(), "tall details body scrolls within short pane");
+            });
+            out.textures_delta.clear();
+            for entry in &out.shapes {
+                if let Shape::Text(text) = &entry.shape {
+                    assert!(!text.galley.elided, "long address/label must wrap without eliding");
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(bounds.left() >= pane.left() - 1.0 && bounds.right() <= pane.right() + 1.0,
+                        "wrapped text must not overflow short narrow pane: {:?}", bounds);
+                }
+            }
+
+            // Frame 2: Switch to Wired without default route while Wi-Fi drops offline
+            // with a stale old-device status label still attached.
+            wifi.link = Link::Unknown;
+            wifi.address_receipt_current = false;
+            let [status, ssid, ip4, gw4, dns, _] = project_with_family(&wifi, old_v6.device, Some(old_v6));
+            assert_eq!(status.value, t!("Unknown"));
+            assert!(!status.value.contains("ExampleWiFi") && !status.value.contains("82%"));
+            assert!([ssid, ip4, gw4, dns].iter().all(|row| row.value == t!("Unknown")));
+            assert!(project_ipv6(&wifi, old_v6).iter().all(|row| row.value == t!("Unknown")));
+            let wired_rows = ethernet_readouts(&wired_no_net);
+            assert_eq!(wired_rows[0].value, t!("Connected without Internet"));
+            assert_eq!(wired_rows[1].value, "198.51.100.20/24");
+            assert_eq!(wired_rows[2].value, t!("Unknown"));
+
+            // Frame 3: Reconnect to same-SSID network with incomplete DHCP (link-local only,
+            // no gateway/DNS) and stale Full reachability -> must not show Internet Connected.
+            wifi.link = Link::Connected;
+            wifi.address_receipt_current = true;
+            wifi.addresses = Some(CachedAddresses {
+                ipv4: "169.254.12.34/16",
+                gateway: "",
+                dns: &empty_dns,
+            });
+            let [status, ssid, ip4, gw4, dns, _] = project_with_family(&wifi, Some("wlan-new"), None);
+            assert_eq!(
+                status.value,
+                format!(
+                    "{} · ExampleWiFi (82%) · {} · {}: {}",
+                    t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"),
+                ),
+            );
+            assert_eq!(ssid.value, "ExampleWiFi");
+            assert_eq!(ip4.value, "169.254.12.34/16");
+            assert_eq!(gw4.value, t!("Unknown"));
+            assert_eq!(dns.value, t!("Unknown"));
+
+            // Frame 4: Leave after going offline and return to Details -> clean visit, no leak.
+            let mut nav = Navigation::default();
+            assert!(nav.enter(true, Some(2), 40.0, 40.0));
+            nav.bind_visit((1, 1));
+            assert!(nav.current_visit((1, 1)));
+            let ret = nav.back().expect("return pose");
+            assert_eq!(ret.row, entry_id());
+            assert!(nav.enter(true, Some(2), ret.scroll, ret.scroll_target));
+            nav.bind_visit((1, 2));
+            assert!(!nav.current_visit((1, 1)));
+            assert!(nav.current_visit((1, 2)));
+            wifi.link = Link::Disconnected;
+            wifi.address_receipt_current = false;
+            focus.current = Some(back_id());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let res = draw_with_default_route_interfaces(
+                    ui, &mut focus, pane, pane.x_range(), pane.top(), 1.42, true, Place::Page,
+                    &wifi, None, Some(&wired_no_net), None, None, Some([None, None]),
+                );
+                assert_eq!(res.action, None);
+                assert_eq!(focus.current, Some(back_id()));
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.iter().any(|s| has_value(&s.shape, "ExampleWiFi")
+                || has_value(&s.shape, "169.254.12.34/16")));
+        });
     }
 }
