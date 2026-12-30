@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from typing import NamedTuple
 
 PADDLE = "bigpicture::steam_ui::controller::tests::ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro"
 PADDLE_TEST = PADDLE
@@ -199,6 +200,133 @@ def _inventory(available):
             raise ImpactError("provide exact case names, not raw --list lines")
         out[suite] = list(dict.fromkeys(names))
     return out
+
+
+# Subset observed in ARM job 52847565375, NOT a list of all #[ignore]s.
+# Both Git revisions must attribute the marker and test declaration to the
+# same original lines. Neither a source grep nor an aggregate count is an
+# observed outcome. Keep this entirely separate from select() and audit().
+_ISOLATION_ANCHORS = (
+    "25c8f601920ab3dd19d51fcfbbe99e0d39d27e0f",
+    "323ccab4895d9a7561db2554b60cf069bc8072e4",
+)
+
+
+class IsolatedTest(NamedTuple):
+    source: str
+    prerequisite: str
+    dedicated_run: str
+
+
+# The full suite is part of the key; an identically named case in another
+# executable is not covered. These strings describe opt-in routes for QA:
+# the classifier never starts a process other than local Git.
+def _dedicated(suite, name, source, prerequisite, runner=None):
+    if runner is None:
+        target = "--bin aurora" if suite == "aurora" else "-p " + suite + " --lib"
+        runner = "cargo test --offline --locked " + target + " -- " + name + " --exact --ignored"
+    return (suite, name), IsolatedTest(source, prerequisite, runner)
+
+
+_ISOLATED = dict((
+    _dedicated("client", "cloud::tests::s4_3_mock_cloud_list_failure_and_recovery_preserve_fixture_save",
+               "crates/client/src/cloud.rs", "Linux ARM64; approved hash-pinned test binaries and "
+               "S4-3 private tmpfs/bwrap runner (no home, real saves or network)",
+               "tools/odin3-qa-suite/fixtures/s4_3_product_fixtures.py run (G01c.06; see S4-3-NETWORK-QA.md)"),
+    _dedicated("client", "hub::real_pages", "crates/client/src/hub.rs",
+               "HUB_HTML containing authorized local forums.html, thread.html and guide.html snapshots"),
+    _dedicated("client", "launch::colon::mono_game_starts_from_a_colon_path",
+               "crates/client/src/launch_colon.rs", "Unix display and isolated colon-path native Cities "
+               "installation (AURORA_TEST_MONO_GAME); launches and may terminate its fixture process group"),
+    _dedicated("client", "launch::dry_run::dry_run", "crates/client/src/launch.rs",
+               "Non-Windows; controlled HOME, Steam/tool layout and STEAMINRUST_DRY_APP/_EXE/_DIR; "
+               "prints the launch command, does not launch the game"),
+    _dedicated("client", "launch::tests::waits_through_a_launcher_hand_off", "crates/client/src/launch.rs",
+               "Non-Windows display and isolated Cities/dowser installation (AURORA_TEST_DOWSER); "
+               "starts and terminates its launcher process group"),
+    _dedicated("client", "session::pics_refresh_tests::large_preview_survives_sixty_seconds_without_a_catalog_receipt",
+               "crates/client/src/session.rs", "Explicit 60-second offline catalog soak; allow its full deadline"),
+    _dedicated("video", "live::tests::ffmpeg_broadcast_handles_audio_and_silent_feeds", "crates/video/src/live.rs",
+               "Unix, local FFmpeg and two offline HLS fixtures (AURORA_TEST_HLS_AV / AURORA_TEST_HLS_SILENT)"),
+    _dedicated("aurora", "bigpicture::quick_access::decky::renderer::tests::pipes::packaged_isolated_webkit_with_synthetic_module",
+               "apps/desktop/src/bigpicture/quick_access/decky/renderer.rs",
+               "Packaged isolated WebKit environment; libexec/decky/start-host adjacent to the test "
+               "binary; synthetic module only",
+               "Packaged aurora libtest binary --exact --ignored "
+               "bigpicture::quick_access::decky::renderer::tests::pipes::packaged_isolated_webkit_with_synthetic_module"),
+))
+
+
+class IgnoredReview(NamedTuple):
+    known_unexecuted: dict[str, IsolatedTest]
+    unexpected_ignored: list[str]
+    missing: list[str]
+    failed: list[str]
+
+
+def _ignore_origin(root, rev, path, leaf):
+    """Prove the actual ignore + declaration pair, not a nearby attribute."""
+    if not _git(root, "ls-tree", "-z", rev, "--", path):
+        return None
+    lines = _git(root, "cat-file", "blob", rev + ":" + path).decode("utf-8").splitlines()
+    declaration = re.compile(r"^\s*(?:async\s+)?fn\s+" + re.escape(leaf) + r"\s*\(")
+    matches = [i for i, line in enumerate(lines) if declaration.match(line)]
+    if len(matches) != 1:
+        return None
+    i = matches[0]
+    if (i < 2 or lines[i - 2].strip() not in ("#[test]", "#[tokio::test]") or
+            not re.fullmatch(r'#\[ignore(?:\s*=\s*"[^"]*")?\]', lines[i - 1].strip())):
+        return None
+    # i is the zero-based declaration index and one-based marker line.
+    raw = _git(root, "blame", "--line-porcelain", "-L", f"{i},{i + 1}", rev, "--", path)
+    # Bounded blame includes the original commit + original line + original
+    # filename per line. Reject ambiguity, including file or function moves.
+    origins = re.findall(rb"^([0-9a-f]{40}) ([0-9]+) [0-9]+(?: [0-9]+)?$", raw, re.M)
+    filenames = re.findall(rb"^filename (.+)$", raw, re.M)
+    if len(origins) != 2 or filenames != [path.encode(), path.encode()]:
+        return None
+    return origins
+
+
+def classify_ignored(root, head: str, suite: str, selected: list[str],
+                     outcomes: dict[str, str]) -> IgnoredReview:
+    """Annotate reconciled exact per-name libtest outcomes at the tested commit.
+
+    Pass the complete selected group unchanged and its actual observations
+    ('ok', 'FAILED', 'ignored'; absent means missing). Never infer an ignored
+    name from totals, remove names before execution, or add unrun cases to
+    passed. The caller retains audit errors, return codes, timeouts and
+    counts; this annotation is not a success verdict. A missing Git object
+    is an ImpactError, not permission to ignore the test.
+    """
+    names = _inventory({suite: selected})[suite]
+    expected = set(names)
+    if (len(names) != len(selected) or not isinstance(outcomes, dict) or
+            any(n not in expected or s not in ("ok", "FAILED", "ignored")
+                for n, s in outcomes.items())):
+        raise ImpactError("expected distinct selected names and exact observed libtest outcomes")
+    known, unexpected, missing, failed = {}, [], [], []
+    checked = None
+    for n in names:
+        status = outcomes.get(n)
+        if status is None:
+            missing.append(n)
+        elif status == "FAILED":
+            failed.append(n)
+        elif status == "ignored":
+            row = _ISOLATED.get((suite, n))
+            if row is not None:
+                if checked is None:
+                    checked, _, head = _pair(root, _ISOLATION_ANCHORS[0], head)
+                leaf = n.rsplit("::", 1)[-1]
+                proofs = {rev: _ignore_origin(checked, rev, row.source, leaf)
+                          for rev in dict.fromkeys((*_ISOLATION_ANCHORS, head))}
+                first = proofs[_ISOLATION_ANCHORS[0]]
+                if first is not None and all(p == first for p in proofs.values()):
+                    known[n] = row
+                    continue
+            unexpected.append(n)
+    return IgnoredReview(known, unexpected, missing, failed)
 
 
 def _module(path, available):

@@ -2,12 +2,14 @@
 from __future__ import annotations
 import contextlib
 import io
+import json
 import os
 import pathlib
 import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import odin3_impact as impact
 
@@ -150,6 +152,122 @@ class ImpactTests(unittest.TestCase):
         got, _ = self.select(head, {"aurora": [impact.RESUME_HISTORY[0], "ordinary::test"],
                                     "resume": ["probe::test"]})
         self.assertEqual(got, {"aurora": ["ordinary::test"]})
+
+
+    VIDEO = "live::tests::ffmpeg_broadcast_handles_audio_and_silent_feeds"
+    VPATH = "crates/video/src/live.rs"
+
+    def isolation_source(self, *, ignored=True, leaf=None, prefix=""):
+        body = "#[test]\n" + ('#[ignore = "offline HLS"]\n' if ignored else "")
+        return prefix + "mod tests {\n" + body + "fn " + (leaf or self.VIDEO.split("::")[-1]) + "() {}\n}\n"
+
+    def anchors(self):
+        self.put(self.VPATH, self.isolation_source())
+        one = self.commit()
+        self.put(self.VPATH, self.isolation_source(prefix="// unrelated shift\n"))
+        two = self.commit()
+        self.enter_patch((one, two))
+        return one, two
+
+    def enter_patch(self, revisions):
+        patch = mock.patch.object(impact, "_ISOLATION_ANCHORS", revisions)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def review(self, head, selected, observed, suite="video"):
+        return impact.classify_ignored(self.root, head, suite, selected, observed)
+
+    def test_isolation_selected_unchanged_and_only_observed_known_is_not_run(self):
+        _, head = self.anchors()
+        unknown = self.VIDEO + "_new"
+        failed, absent, ok = "live::ordinary_failure", "live::absent", "live::ordinary_ok"
+        available = {"video": [self.VIDEO, unknown, failed, absent, ok]}
+        selected, _ = self.select(head, available)
+        self.assertEqual(selected, available)
+        review = self.review(head, selected["video"],
+                             {self.VIDEO: "ignored", unknown: "ignored", failed: "FAILED", ok: "ok"})
+        self.assertEqual(list(review.known_unexecuted), [self.VIDEO])
+        self.assertIn("--exact --ignored", review.known_unexecuted[self.VIDEO].dedicated_run)
+        self.assertEqual((review.unexpected_ignored, review.failed, review.missing), ([unknown], [failed], [absent]))
+        self.assertEqual(selected, available)
+        for status, attr in [({}, "missing"), ({self.VIDEO: "FAILED"}, "failed")]:
+            review = self.review(head, [self.VIDEO], status)
+            self.assertFalse(review.known_unexecuted)
+            self.assertEqual(getattr(review, attr), [self.VIDEO])
+        self.assertFalse(self.review(head, [self.VIDEO], {self.VIDEO: "ok"}).known_unexecuted)
+
+    def test_isolation_rejects_wrong_suite_rename_missing_or_ambiguous_source(self):
+        _, head = self.anchors()
+        self.assertEqual(self.review(head, [self.VIDEO], {self.VIDEO: "ignored"}, "client").unexpected_ignored,
+                         [self.VIDEO])
+        for source in [self.isolation_source(leaf="renamed"), self.isolation_source() + self.isolation_source()]:
+            self.put(self.VPATH, source)
+            rev = self.commit()
+            self.assertEqual(self.review(rev, [self.VIDEO], {self.VIDEO: "ignored"}).unexpected_ignored,
+                             [self.VIDEO])
+        self.git("mv", self.VPATH, "crates/video/src/moved.rs")
+        head = self.commit()
+        self.assertEqual(self.review(head, [self.VIDEO], {self.VIDEO: "ignored"}).unexpected_ignored, [self.VIDEO])
+
+    def test_isolation_does_not_grandfather_a_later_disable_or_a_reintroduced_ignore(self):
+        _, old = self.anchors()
+        self.put(self.VPATH, self.isolation_source(ignored=False))
+        active = self.commit()
+        self.assertEqual(self.review(active, [self.VIDEO], {self.VIDEO: "ignored"}).unexpected_ignored, [self.VIDEO])
+        self.put(self.VPATH, self.isolation_source())
+        again = self.commit()
+        self.assertEqual(self.review(again, [self.VIDEO], {self.VIDEO: "ignored"}).unexpected_ignored, [self.VIDEO])
+        for anchors in [(active, again), (old, active)]:
+            with mock.patch.object(impact, "_ISOLATION_ANCHORS", anchors):
+                self.assertEqual(self.review(again, [self.VIDEO], {self.VIDEO: "ignored"}).unexpected_ignored,
+                                 [self.VIDEO])
+
+    def test_isolation_does_not_accept_malformed_or_unselected_outcomes(self):
+        _, head = self.anchors()
+        for selected, outcomes in [([self.VIDEO] * 2, {}), ([self.VIDEO], {"other": "ignored"}),
+                                   ([self.VIDEO], {self.VIDEO: "not_run"})]:
+            with self.assertRaises(impact.ImpactError):
+                self.review(head, selected, outcomes)
+        with self.assertRaises(impact.ImpactError):
+            self.review("0" * 40, [self.VIDEO], {self.VIDEO: "ignored"})
+
+
+@unittest.skipUnless(os.environ.get("ODIN_IMPACT_SOURCE_ROOT") and os.environ.get("ODIN_IMPACT_ISOLATION_LOG"),
+                     "requires local Git anchors and original ARM job 52847565375 group results")
+class ActualIgnoredReview(unittest.TestCase):
+    def test_original_arm_eight_names_are_retained_and_have_common_marker_ownership(self):
+        root = pathlib.Path(os.environ["ODIN_IMPACT_SOURCE_ROOT"])
+        log = pathlib.Path(os.environ["ODIN_IMPACT_ISOLATION_LOG"]).read_text(encoding="utf-8", errors="strict")
+        # Use named group observations, never guess names from ignored totals.
+        groups, results = {}, {}
+        for line in log.splitlines():
+            pos = line.find('{"event": "group_result"')
+            if pos < 0:
+                continue
+            row = json.loads(line[pos:])
+            suite = row["suite"]
+            if suite not in ("video", "client", "aurora") or row["group"] != "tests-" + suite:
+                continue
+            notes = [message[len("ignored: "):] for message in row["issues"] if message.startswith("ignored: ")]
+            self.assertEqual(len(notes), 1)
+            names = notes[0].split(", ")
+            self.assertEqual(len(set(names)), row["ignored"])
+            self.assertNotIn(suite, groups)
+            results[suite], groups[suite] = row, names
+        self.assertEqual({s: len(ns) for s, ns in groups.items()}, {"client": 6, "aurora": 1, "video": 1})
+        self.assertEqual(set(impact._ISOLATED), {(s, n) for s, names in groups.items() for n in names})
+        self.assertEqual(tuple(results["video"][k] for k in ("selected", "passed", "failed", "ignored", "returncode")),
+                         (77, 76, 0, 1, 0))
+        a, b = impact._ISOLATION_ANCHORS
+        with contextlib.redirect_stderr(io.StringIO()):
+            selected = impact.select(root, a, b, groups)
+        for suite, names in groups.items():
+            self.assertEqual(set(selected[suite]), set(names))
+            review = impact.classify_ignored(root, b, suite, names, dict.fromkeys(names, "ignored"))
+            self.assertEqual(set(review.known_unexecuted), set(names))
+            self.assertFalse(review.unexpected_ignored or review.missing or review.failed)
+            for info in review.known_unexecuted.values():
+                self.assertTrue(info.prerequisite and info.dedicated_run)
 
 
 @unittest.skipUnless(os.environ.get("ODIN_IMPACT_SOURCE_ROOT") and os.environ.get("ODIN_IMPACT_HISTORY_LOG"),
