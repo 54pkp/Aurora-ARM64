@@ -41,6 +41,8 @@ impl ReadOnlyVisit {
         self.key(10_000 + usize::from(surface == ViewSurface::Desktop))
     }
 
+    pub(super) fn browse_id(self) -> Id { self.key(10_004) }
+
     pub(super) fn group_button(self, next: bool) -> Id {
         self.key(10_002 + usize::from(next))
     }
@@ -78,6 +80,7 @@ pub(super) struct ViewLayoutSnapshot {
     rear_device: Option<String>,
     rear_retired: bool,
     pad_input: bool,
+    browse_available: bool,
     // Actual parsed saved explicit source only. Never a resolved/runtime
     // receipt, and never a Desktop or Auto/Workshop substitution.
     preview_document: Option<DocumentView>,
@@ -392,7 +395,7 @@ impl ViewLayoutSnapshot {
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
             resolved_digest, saved_gyro:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
-            rear_device:None, rear_retired:false, pad_input:false,
+            rear_device:None, rear_retired:false, pad_input:false, browse_available:false,
             preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
@@ -509,6 +512,7 @@ impl ViewLayoutSnapshot {
             out.row(t!("Unavailable"));
         }
         if stored_template.is_some_and(|tpl| tpl.app_id == id) {
+            out.details.push(Row { section:false,text:t!("Saved layout. Runtime bindings not verified.").into() });
             out.details.extend(out.rows[template_start..].iter().cloned());
         }
         let radial_start = out.rows.len();
@@ -615,6 +619,18 @@ impl ViewLayoutSnapshot {
     }
 
     pub(super) fn set_pad_input(&mut self, pad: bool) { self.pad_input = pad; }
+    pub(super) fn set_browse_available(&mut self, available:bool) {self.browse_available=available;}
+
+    // Only a genuine parsed source and its selected group can own the
+    // diagram. An explicitly empty group still belongs to that source;
+    // a partial rear bank or a missing/failed source does not.
+    fn has_source_mapping(&self,selection:ViewSelection)->bool {
+        self.displayed_document(selection).and_then(|doc|doc.group(selection)).is_some()
+    }
+    pub(super) fn can_browse(&self,selection:ViewSelection)->bool {
+        self.browse_available && self.source_read!=Some(super::ReadState::Checking)
+            && !self.has_source_mapping(selection)
+    }
 
     // Never overwrite an actual parsed VDF command with Aurora's stored
     // mapping. A saved bank is independently identified and labeled.
@@ -745,6 +761,7 @@ fn mode_label(mode: BindingMode) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ViewLayoutIntent {
     Back,
+    Browse,
     SelectSurface(ViewSurface),
     SelectGroup(usize, bool),
 }
@@ -1202,7 +1219,7 @@ pub(super) fn draw(
         ViewSelection::default(), back_requested, armed)
 }
 
-/// Only page-local surface/group selection and Back can leave the renderer.
+/// Only page-local surface/group selection, read-only Browse navigation and Back can leave the renderer.
 pub(super) fn draw_selected(
     ui: &Ui,
     focus: &mut Focus,
@@ -1313,26 +1330,58 @@ pub(super) fn draw_selected(
     } else {
         format!("{} · {}",t!("Read-only"),snapshot.unresolved_caption(selection.surface))
     };
+    let show_diagram=snapshot.has_source_mapping(selection);
     if preview_identity.is_none() && let Some(caption)=snapshot.rear_status_caption(selection.surface)
-        && !status.contains(caption) {
+        && !status.contains(caption) && (show_diagram || rear.is_some() || caption!=t!("Not saved")) {
         status.push('\n');
         status.push_str(caption);
     }
-    let back_w = (108.0*s).min(width*0.30).max(1.0);
-    let status_w = (width-back_w-gap).max(1.0);
-    let info = cfg_paint::summary_text(p,&status,status_w,14.0*s,SpPalette::GREYNEUTRAL_12);
-    let row_h = (36.0*s).max(44.0).max(info.size().y+4.0*s);
-    let back = Rect::from_min_size(pos2(left,y),vec2(back_w,row_h));
-    let hit = focus.item(ui,scope.back_id(),back,clip,Place::Page);
-    let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
-    if hit.focused { p.rect_filled(back,paint::radius(4.0*s),SpPalette::FOCUS_BG); focus.hide_ring(); }
-    paint::line(p,back.center(),egui::Align2::CENTER_CENTER,t!("Back"),w::font(15.0*s),color,(back_w-8.0*s).max(1.0));
-    if armed && clip.contains_rect(back) && !focus.moved && hit.activated {
-        return (back.bottom()-top,Some(ViewLayoutIntent::Back));
+    if !show_diagram {
+        // One honest source caption and compact, actually actionable
+        // navigation. A screenful of invented Unknown controls is not a
+        // layout; actual saved details, if any, remain ordered below.
+        let info=cfg_paint::summary_text(p,&status,(width-2.0*gap).max(1.0),16.0*s,SpPalette::GREYNEUTRAL_12);
+        paint::line_galley(p,pos2(left+width*0.5,y+info.size().y*0.5+gap),
+            egui::Align2::CENTER_CENTER,&status,info.clone(),SpPalette::GREYNEUTRAL_12);
+        y+=info.size().y+2.0*gap;
+        let browse=snapshot.can_browse(selection);
+        let back_w=(96.0*s).min(width*0.38).max(1.0);
+        let browse_w=(220.0*s).min((width-back_w-gap).max(1.0));
+        let back_h=cfg_paint::summary_text(p,t!("Back"),(back_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s;
+        let browse_h=if browse {cfg_paint::summary_text(p,t!("Browse Layouts"),(browse_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s}else{0.0};
+        let h=(38.0*s).max(44.0).max(back_h).max(browse_h);
+        let occupied=back_w+if browse{gap+browse_w}else{0.0};
+        let x=left+(width-occupied)*0.5;
+        let back=Rect::from_min_size(pos2(x,y),vec2(back_w,h));
+        p.rect_filled(back,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_6);
+        if pill(ui,focus,scope.back_id(),back,t!("Back"),false,armed,s) {
+            return (back.bottom()-top,Some(ViewLayoutIntent::Back));
+        }
+        if browse {
+            let button=Rect::from_min_size(pos2(back.right()+gap,y),vec2(browse_w,h));
+            p.rect_filled(button,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_6);
+            if pill(ui,focus,scope.browse_id(),button,t!("Browse Layouts"),false,armed,s) {
+                return (button.bottom()-top,Some(ViewLayoutIntent::Browse));
+            }
+        }
+        y+=h+gap;
+    } else {
+        let back_w = (108.0*s).min(width*0.30).max(1.0);
+        let status_w = (width-back_w-gap).max(1.0);
+        let info = cfg_paint::summary_text(p,&status,status_w,14.0*s,SpPalette::GREYNEUTRAL_12);
+        let row_h = (36.0*s).max(44.0).max(info.size().y+4.0*s);
+        let back = Rect::from_min_size(pos2(left,y),vec2(back_w,row_h));
+        let hit = focus.item(ui,scope.back_id(),back,clip,Place::Page);
+        let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
+        if hit.focused { p.rect_filled(back,paint::radius(4.0*s),SpPalette::FOCUS_BG); focus.hide_ring(); }
+        paint::line(p,back.center(),egui::Align2::CENTER_CENTER,t!("Back"),w::font(15.0*s),color,(back_w-8.0*s).max(1.0));
+        if armed && clip.contains_rect(back) && !focus.moved && hit.activated {
+            return (back.bottom()-top,Some(ViewLayoutIntent::Back));
+        }
+        paint::line_galley(p,pos2(left+back_w+gap+status_w*0.5,y+row_h*0.5),
+            egui::Align2::CENTER_CENTER,&status,info,SpPalette::GREYNEUTRAL_12);
+        y += row_h+gap;
     }
-    paint::line_galley(p,pos2(left+back_w+gap+status_w*0.5,y+row_h*0.5),
-        egui::Align2::CENTER_CENTER,&status,info,SpPalette::GREYNEUTRAL_12);
-    y += row_h+gap;
     if let Some(group) = group.filter(|_| group_count>1) {
         let progress=format!("{} / {} · {}",selection.group+1,group_count,group.caption());
         let side=(76.0*s).min(width*0.20).max(1.0);
@@ -1353,33 +1402,20 @@ pub(super) fn draw_selected(
         y += h+gap;
     }
     let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
-    y = match doc.and_then(|doc| doc.kind) {
-        Some(kind) if group.is_some() => paint_document_diagram_focused(
-            ui, diagram, s, kind, group.unwrap(), Some(DiagramFocus { focus, scope, selection }),
-        ),
-        Some(SummaryDeviceKind::Xbox) => {
-            // A known other device retains its real silhouette even when its
-            // Desktop surface is unresolved, without borrowing any bindings.
-            let unknown = DocumentGroup { title: t!("Unknown").into(), is_layer: None, mapping_uncertain: false, bindings: Vec::new() };
-            paint_document_diagram(ui,diagram,s,SummaryDeviceKind::Xbox,&unknown)
-        }
-        // Valid bindings but no recognized device family: show the actual
-        // ordered command rows below, not an invented hardware silhouette
-        // whose Unknown callouts would contradict those real commands.
-        None if source_group.is_some() => {
-            let text = format!("{} · {}", t!("Controller"), t!("Unknown"));
-            paint::wrapped(p,pos2(left,y),&text,w::font(16.0*s),
-                SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom()
-        }
-        // No verified mapping/device: retain the reference handheld Unknown
-        // outline, never borrow Gamepad bindings for Desktop.
-        _ => paint_handheld_diagram_focused(ui,diagram,s,group,
-            group.map(|_| DiagramFocus { focus, scope, selection })),
-    } + gap;
+    if show_diagram {
+        y = match (doc.and_then(|doc|doc.kind),group) {
+            (Some(kind),Some(group)) => paint_document_diagram_focused(
+                ui,diagram,s,kind,group,Some(DiagramFocus{focus,scope,selection})),
+            // Valid source commands, but no recognized physical family:
+            // list the actual commands, never guess a device silhouette.
+            _ => paint::wrapped(p,pos2(left,y),t!("Controller"),w::font(16.0*s),
+                SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom(),
+        } + gap;
+    }
     let mut selected_rows: Vec<Row> = Vec::new();
     if let Some(group) = group {
         selected_rows.push(Row { text: group.caption(), section:true });
-        if group.mapping_uncertain || group.bindings.is_empty() {
+        if show_diagram && (group.mapping_uncertain || group.bindings.is_empty()) {
             selected_rows.push(Row { text: empty_callout(Some(group)).into(), section:false });
         }
         for binding in &group.bindings {
@@ -1991,6 +2027,20 @@ mod tests {
         let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t)=>Some(t), _=>None
         }).collect::<Vec<_>>();
+        assert!(text_shapes.iter().any(|t|t.galley.text().contains(super::super::layout_unresolved())));
+        assert!(!text_shapes.iter().any(|t|t.galley.text()==i18n::t!("Unknown")));
+        assert!(!text_shapes.iter().any(|t|t.galley.text()==i18n::t!("Face Buttons")));
+        assert!(!text_shapes.iter().any(|t|t.galley.text().contains("Diagnostic identity")));
+        // Retain the original lower-level diagnostic geometry assertions:
+        // they now explicitly exercise the diagram painter, not an absent
+        // source pretending to be an actual controller layout.
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            paint_handheld_diagram(ui,Rect::from_min_size(pos2(66.0,90.0),vec2(1788.0,536.4)),1.42,None);
+        });
+        out.textures_delta.clear();
+        let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t)=>Some(t), _=>None
+        }).collect::<Vec<_>>();
         let heading_pos = |heading:&str| text_shapes.iter().find(|shape|shape.galley.text()==heading).map(|shape|shape.pos);
         let positions=[t!("D-Pad"),t!("Left Stick"),t!("Gyro"),t!("Right Stick"),t!("Face Buttons")]
             .map(|h| heading_pos(h).expect("actual five headings"));
@@ -2022,6 +2072,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_view_empty_browse_is_current_visible_and_source_scoped() {
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let selection=ViewSelection::default();
+        let mut snapshot=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        snapshot.set_source_read(Some(super::super::ReadState::Checking));
+        snapshot.set_browse_available(true);
+        assert!(!snapshot.can_browse(selection));
+        snapshot.set_source_read(Some(super::super::ReadState::Missing));
+        assert!(snapshot.can_browse(selection));
+        for scale in [1.0,1.25,1.5] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,600.0));
+            let mut focus=Focus::default();
+            focus.current=Some(scope.browse_id());
+            let input=||egui::RawInput{screen_rect:Some(screen),..Default::default()};
+            let mut neutral=ctx.run_ui(input(),|ui|{
+                focus.begin(ui,None,false);
+                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                    &snapshot,&choice,selection,false,true).1,None);
+                assert!(focus.exists(scope.browse_id()));
+                assert!(focus.focused().is_some_and(|(rect,_)|ui.clip_rect().contains_rect(rect)));
+            });
+            assert!(neutral.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(i18n::t!("No source layout")))));
+            assert!(!neutral.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==i18n::t!("Unknown"))));
+            neutral.textures_delta.clear();
+            for (armed,expected) in [(false,None),(true,Some(ViewLayoutIntent::Browse))] {
+                let mut out=ctx.run_ui(input(),|ui|{
+                    focus.begin(ui,None,true);
+                    assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                        &snapshot,&choice,selection,false,armed).1,expected);
+                });
+                out.textures_delta.clear();
+            }
+            let mut clipped=ctx.run_ui(input(),|ui|{
+                ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),50.0)));
+                focus.begin(ui,None,true);
+                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
+                    &snapshot,&choice,selection,false,true).1,None);
+                let old=ReadOnlyVisit{generation:scope.generation+1,..scope};
+                assert_eq!(draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,old,
+                    &snapshot,&choice,selection,false,true).1,None);
+            });
+            clipped.textures_delta.clear();
+        }
+        snapshot.set_browse_available(false);
+        assert!(!snapshot.can_browse(selection));
+        let doc=LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let mut parsed=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,
+            Some(&doc),None,None,None,"en").unwrap();
+        parsed.set_browse_available(true);
+        parsed.set_source_read(Some(super::super::ReadState::Ready));
+        assert!(parsed.has_source_mapping(selection));
+        assert!(!parsed.can_browse(selection));
     }
 
     #[test]

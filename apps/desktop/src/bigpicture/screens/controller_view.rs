@@ -219,8 +219,22 @@ struct ReadFlight {
     result: mpsc::Receiver<ReadPayload>,
 }
 
+// This fingerprint is only a retirement witness for an already-open view.
+// The IDs/epochs are local producer identities, NOT Steam controller serials.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ViewDevices(Vec<(String,&'static str,u16,u16,Option<u32>)>);
+impl ViewDevices {
+    fn from_snapshot(snapshot:&client::DetectionSnapshot)->Self {
+        let mut devices:Vec<_>=snapshot.controllers.iter().map(|pad|
+            (pad.id.clone(),pad.backend,pad.vendor_id,pad.product_id,
+             client::ActionSetSummary::input_action_device_generation(&pad.id))).collect();
+        devices.sort();Self(devices)
+    }
+}
 struct ActiveView {
     origin: ViewOrigin,
+    devices: Option<ViewDevices>,
+    browse_available: bool,
     scope: ReadOnlyVisit,
     choice: BindingChoice,
     title: String,
@@ -255,6 +269,8 @@ pub(in crate::bigpicture) struct ViewState {
     closed_context: Option<Context>,
     // Only the exact parent visit can consume a deferred focus return.
     return_to: Option<ViewOrigin>,
+    // A single real Browse hit can only be consumed by this exact parent pass.
+    browse_pending: Option<(ReadKey,ViewSelection,u64)>,
 }
 
 impl ViewState {
@@ -406,7 +422,7 @@ fn begin(
         i18n::language().code(),
     ) else { return false };
     state.active = Some(ActiveView {
-        origin, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
+        origin, devices:None, browse_available:false, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
         gyro_document: None, gyro_cfg: Err(()),
         selection: ViewSelection::default(), read: None, opened_at: Instant::now(),
         phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
@@ -416,9 +432,10 @@ fn begin(
     let scroll = bp.scroller("page");
     scroll.pos = 0.0;
     scroll.target = 0.0;
-    bp.focus.current = Some(scope.back_id());
+    // The selected surface is the first native control, not a large Back button.
+    bp.focus.current = Some(scope.surface_id(ViewSurface::Gamepad));
     bp.focus.by_pointer = false;
-    bp.preferred = Some(scope.back_id());
+    bp.preferred = bp.focus.current;
     ctx.request_repaint();
     true
 }
@@ -435,6 +452,7 @@ fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     state.closed_in_frame = Some(view.context.cumulative_frame_nr());
     state.closed_context = Some(view.context.clone());
     state.return_to = None;
+    state.browse_pending = None;
     if restore_parent && bp.page() == Page::Controller(view.origin.visit.game) {
         let game = view.origin.visit.game;
         bp.settings.layout_view.return_to = Some(view.origin.clone());
@@ -646,6 +664,9 @@ pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: 
         Some((choice, f.app.state.app_name(game).unwrap_or("").to_owned(), None))
     }) {
         if let Some(view) = bp.settings.layout_view.active.as_mut() {
+            // Existing passive UI reader's published inventory only; never
+            // send its local connection ID as a Steam configuration serial.
+            view.devices=Some(ViewDevices::from_snapshot(&client::poll_controllers()));
             view.read = Some(ReadState::Checking);
         }
         update_read(bp, ui.ctx());
@@ -889,13 +910,16 @@ fn draw_active(
     let active=bp.settings.layout_view.active.as_mut()?;
     active.snapshot.set_pad_input(pad_input);
     active.snapshot.set_source_read(active.read);
+    active.snapshot.set_browse_available(active.browse_available);
     let view = bp.settings.layout_view.active.as_ref()?;
     let scope = view.scope;
-    let id = scope.back_id();
-    if bp.focus.current == Some(opener_id(view.origin.visit.game)) {
-        bp.focus.current = Some(id);
+    let id=scope.surface_id(view.selection.surface);
+    if bp.focus.current==Some(opener_id(view.origin.visit.game))
+        || (bp.focus.current==Some(scope.browse_id())&&!view.snapshot.can_browse(view.selection)) {
+        bp.focus.take_press();
+        bp.focus.current=Some(id);
     }
-    bp.preferred = Some(id);
+    bp.preferred=Some(id);
     let armed = ui.ctx().cumulative_frame_nr() > view.phase_frame
         && ui.ctx().current_pass_index() == 0 && ui.is_enabled()
         && owner_is_foreground(bp) && handoff::focused(ui.ctx());
@@ -920,20 +944,18 @@ fn draw_active(
         let _ = visit;
         0.0_f32
     };
-    let read_height = view.read.and_then(ReadState::caption).map_or(0.0, |caption| {
-        let s = crate::bigpicture::steam_ui::primitives::sanitize_scale(scale);
-        let painter = ui.painter().with_clip_rect(ui.clip_rect());
-        let notice = paint::wrapped(&painter, egui::pos2(left, top + notice_height), caption,
-            w::font(16.0 * s), ui.visuals().text_color(), width, usize::MAX);
-        notice.height() + 4.0 * s
-    });
-    let selection = view.selection;
-    let (height, intent) = view_only::draw_selected(
-        ui, &mut bp.focus, left, top + notice_height + read_height, width, scale, scope, &view.snapshot, choice,
-        selection, false, armed,
-    );
+    // The actual renderer owns the one source caption; never paint a
+    // second identical "No source layout" above the same sheet.
+    let selection=view.selection;
+    let read_key=view.read_key();
+    let (height,intent)=view_only::draw_selected(
+        ui,&mut bp.focus,left,top+notice_height,width,scale,scope,&view.snapshot,choice,
+        selection,false,armed);
     match intent {
-        Some(ViewLayoutIntent::Back) => { close(bp); }
+        Some(ViewLayoutIntent::Back)=>{close(bp);}
+        Some(ViewLayoutIntent::Browse)=>{
+            bp.settings.layout_view.browse_pending=Some((read_key,selection,ui.ctx().cumulative_frame_nr()));
+        }
         Some(ViewLayoutIntent::SelectSurface(surface)) => {
             select_view(bp, ViewSelection { surface, group: 0 }, scope.surface_id(surface));
         }
@@ -942,7 +964,7 @@ fn draw_active(
         }
         None => {}
     }
-    Some(notice_height + read_height + height + 24.0 * scale)
+    Some(notice_height + height + 24.0 * scale)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -963,6 +985,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     }
     let origin = live_origin(bp, ui, f, game);
     let saved = client::app_binding(game);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(expected)=bp.settings.layout_view.active.as_ref().and_then(|view|view.devices.as_ref()) {
+        // Use the same already-running passive UI reader, not an independent
+        // device probe/request. Changed generation or membership retires all
+        // source/focus receipts before another worker result can be published.
+        let current=ViewDevices::from_snapshot(&client::poll_controllers());
+        if expected!=&current {
+            invalidate_for_origin(bp,origin.as_ref());
+            return Some(0.0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let browse_available=super::controller_layout::view_browse_available(bp,ui,f,game);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let browse_available=false;
     // Refresh only from same READY origin. Dropping a proof always revokes
     // the projection, including a stale endpoint, change of set or login.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1004,6 +1041,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let rear_status=RearViewReadback::Unknown;
     if let Some(view)=bp.settings.layout_view.active.as_mut(){
+        view.browse_available=browse_available;
         if cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && matches!(view.read,Some(ReadState::Ready | ReadState::Missing)) {
             // Fresh producer witnesses expire within 250 ms, even when
@@ -1016,7 +1054,32 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
         view.snapshot.set_rear_readback(if rear_status==RearViewReadback::SavedUnverified {rear}else{None});
         view.snapshot.set_rear_status(view.read,rear_status);
     }
-    draw_active(bp, ui, origin.as_ref(), &saved, f.view.left() + f.pad, top, f.view.width() - 2.0 * f.pad, f.s)
+    let height=draw_active(bp,ui,origin.as_ref(),&saved,f.view.left()+f.pad,top,f.view.width()-2.0*f.pad,f.s);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some((key,selection,frame))=bp.settings.layout_view.browse_pending.take() {
+        let current=live_origin(bp,ui,f,game);
+        let eligible=frame==ui.ctx().cumulative_frame_nr()
+            && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
+            && owner_is_foreground(bp)&&handoff::focused(ui.ctx())&&!bp.focus.moved
+            && current.as_ref()==Some(&key.origin)&&read_revision_current(&key.origin,&key.choice)
+            && bp.settings.layout_view.active.as_ref().is_some_and(|view|view.read_key()==key
+                && view.selection==selection&&view.snapshot.can_browse(selection))
+            && super::controller_layout::view_browse_available(bp,ui,f,game);
+        if eligible {
+            // Discard this read flight and old pointer scope before entering
+            // the real catalog. Ordinary B returns to the exact parent opener;
+            // do not automatically reopen stale view data.
+            finish_view(bp,true);
+            // The catalog owns the exact same parent return from now on.
+            bp.settings.layout_view.return_to=None;
+            super::controller_layout::open_from_overview(bp,ui,f,game,opener_id(game),None,true);
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {bp.settings.layout_view.browse_pending=None;}
+    height
 }
 
 #[cfg(test)]
@@ -1062,6 +1125,31 @@ mod tests {
         (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
             wake: None, preference_revision: 11, binding_revision: 2, actor_login: 9, ui_login: 3,
             online: true, root: PathBuf::from("synthetic-no-files"), install: None })
+    }
+
+    #[test]
+    fn w52_view_device_generation_retirement_clears_pending_browse_and_restores_parent() {
+        let ctx=Context::default();
+        let (mut bp,origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+        let choice=BindingChoice::Auto;
+        virtual_open(&ctx,&mut bp,&origin,&choice);
+        let view=bp.settings.layout_view.active.as_mut().unwrap();
+        let scope=view.scope;
+        assert_eq!(bp.focus.current,Some(scope.surface_id(ViewSurface::Gamepad)));
+        let first=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(3))]);
+        let replacement=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(4))]);
+        let unknown=ViewDevices(vec![("fixture".into(),"synthetic",1,2,None)]);
+        assert_ne!(first,replacement);
+        assert_ne!(first,unknown);
+        assert_ne!(first,ViewDevices(Vec::new()));
+        view.devices=Some(first);
+        let key=view.read_key();
+        bp.settings.layout_view.browse_pending=Some((key,ViewSelection::default(),ctx.cumulative_frame_nr()));
+        invalidate_for_origin(&mut bp,Some(&origin));
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.browse_pending.is_none());
+        assert_eq!(bp.focus.current,Some(opener_id(42)));
+        assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(28.0,40.0));
     }
 
     #[test]
