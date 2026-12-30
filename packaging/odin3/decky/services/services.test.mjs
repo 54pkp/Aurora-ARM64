@@ -1139,6 +1139,42 @@ test("installServices wires optional emuShortcuts RemoveShortcut fence and dispo
     await assert.rejects(v.clear());
     v.services.dispose();
   }
+
+  // Pending get_status with recycled same ID, hide/reopen, and delayed clear failure stay fail-closed.
+  const guarded = mount({accountScope: "scope-guarded"});
+  await guarded.observe({[app]: shortcut.appid});
+  let resolvePendingStatus;
+  const pendingStatus = guarded.fence.call(
+    "get_status",
+    [],
+    () => new Promise(resolve => { resolvePendingStatus = resolve; }),
+  );
+  assert.throws(() => guarded.Apps.RemoveShortcut(shortcut.appid));
+  assert.equal(guarded.calls.filter(([m]) => m === "remove_shortcut").length, 0);
+  // Hide/reopen while status is in flight suppresses stale status publication.
+  guarded.fence.setVisible(false);
+  guarded.fence.setVisible(true);
+  resolvePendingStatus({shortcuts: {"recycled-other": shortcut.appid}});
+  await assert.rejects(pendingStatus);
+  assert.throws(() => guarded.Apps.RemoveShortcut(shortcut.appid));
+  assert.equal(guarded.calls.filter(([m]) => m === "remove_shortcut").length, 0);
+
+  // Fresh status enables local removal receipt; backend clear failure does not auto-retry
+  // and requires a fresh get_status readback before any further RemoveShortcut.
+  await guarded.observe({[app]: shortcut.appid});
+  const rem = guarded.Apps.RemoveShortcut(shortcut.appid);
+  let clearCalls = 0;
+  const failedClear = guarded.fence.call("clear_shortcut", [app, false, null], () => {
+    clearCalls++;
+    return Promise.reject(new Error("clear backend unavailable"));
+  });
+  guarded.finishRemove(true);
+  assert.equal(await rem, true);
+  await assert.rejects(failedClear, /clear backend unavailable/);
+  assert.equal(clearCalls, 1);
+  assert.throws(() => guarded.Apps.RemoveShortcut(shortcut.appid));
+  assert.equal(guarded.calls.filter(([m]) => m === "remove_shortcut").length, 1);
+  guarded.services.dispose();
 });
 
 test("P02b.05 Display/Perf state snapshots sanitize malformed refresh rates and calibrate discrete modes", async t => {
