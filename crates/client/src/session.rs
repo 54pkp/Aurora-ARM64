@@ -17354,7 +17354,7 @@ impl Online {
                 let started = swapped.and_then(|_| {
                     if let Some(reason) = self.family_play_block(app_id) { return Err(reason.into()); }
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                    launch::spawn_with_steamclient(
+                    launch::spawn_with_steamclient_route(
                         app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         self.vela_launch_env(app_id),
@@ -17369,7 +17369,11 @@ impl Online {
                     }
                 }
                 match started {
-                    Ok(child) => {
+                    Ok((child, native_readable)) => {
+                        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                        if input_decision.enabled && native_readable {self.ipc.note_native_read_launch(&token,app_id);}
+                        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+                        let _=native_readable;
                         if pads.is_some() {
                             self.pad_users.insert(app_id);
                         }
@@ -18032,6 +18036,28 @@ impl Online {
                     let _ = reply.send(response);
                 });
             }
+            Request::NativeRightOpen { revision, instance, digest } => {
+                let denied = || Reply::Err { message: "Native right-stick channel unavailable.".into() };
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                let response = (|| {
+                    if qa_active || digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+                    let (id,cache)=self.action_ipc_layout(app_id,&token,pid)?;
+                    if id!=instance || cache.action_observation_context(me,self.launch_epoch,app_id,&token,id,revision)?
+                        .1!=digest {return None;}
+                    drop(cache);
+                    let live=self.layout_authority.get(&app_id)?.1.clone();
+                    let layout=std::sync::Arc::downgrade(self.launch_layouts.get(&app_id)?);
+                    let subject=token.clone();let login=self.launch_epoch;
+                    let current=move||live.load(std::sync::atomic::Ordering::Acquire)
+                        && layout.upgrade().is_some_and(|cache|cache.try_lock().is_ok_and(|c|
+                            c.action_observation_context(me,login,app_id,&subject,id,revision)
+                                .is_some_and(|(_,confirmed)|confirmed==digest)));
+                    self.ipc.open_native_right(&token,me,login,app_id,pid,current)
+                })().unwrap_or_else(denied);
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+                let response={let _=(revision,instance,digest);denied()};
+                let _=reply.send(response);
+            }
             Request::InputActionContext { revision } => {
                 let result = self.action_ipc_layout(app_id, &token, pid).and_then(|(instance, cache)| {
                     cache.action_observation_context(me, self.launch_epoch, app_id, &token, instance, revision)
@@ -18539,7 +18565,7 @@ fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) ->
         | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
         | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
         | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
-        | InputActionContext { .. } | InputActionObserved(_)
+        | InputActionContext { .. } | InputActionObserved(_) | NativeRightOpen { .. }
         | GameInvite { .. } | Rendezvous { .. } => Err(DENIED),
     }
 }
