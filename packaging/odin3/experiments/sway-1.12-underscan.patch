@@ -1,0 +1,638 @@
+diff --git a/include/sway/odin_output_viewport.h b/include/sway/odin_output_viewport.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/odin_output_viewport.h
+@@ -0,0 +1,41 @@
++#ifndef SWAY_ODIN_OUTPUT_VIEWPORT_H
++#define SWAY_ODIN_OUTPUT_VIEWPORT_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <wlr/util/box.h>
++struct sway_output;
++struct wl_display;
++struct wl_global;
++struct wlr_output_state;
++struct wlr_buffer;
++struct wlr_output_event_present;
++struct wlr_scene_output_state_options;
++enum odin_viewport_kind { ODIN_VIEWPORT_NONE, ODIN_VIEWPORT_INSET, ODIN_VIEWPORT_RESTORE };
++/* Stack witness; inner is borrowed during build only. No buffer refs. */
++struct odin_viewport_frame {
++    enum odin_viewport_kind kind;
++    uint32_t epoch, generation, request, before_commit;
++    uint64_t activation;
++    struct wlr_box inner;
++    const struct wlr_buffer *built_buffer; /* borrowed until pending.finish */
++};
++enum odin_viewport_map { ODIN_VIEWPORT_NATIVE, ODIN_VIEWPORT_MAPPED, ODIN_VIEWPORT_REJECT };
++bool odin_viewport_global(const struct wl_global *global);
++void odin_viewport_init(struct wl_display *display);
++void odin_viewport_revalidate(void);
++void odin_viewport_revoke(void);
++void odin_viewport_output_changed(struct sway_output *output);
++void odin_viewport_output_gone(struct sway_output *output);
++void odin_viewport_prepare(struct sway_output *output,
++    struct wlr_scene_output_state_options *options, struct odin_viewport_frame *frame);
++bool odin_viewport_before_commit(struct sway_output *output,
++    struct odin_viewport_frame *frame, const struct wlr_output_state *pending, bool built);
++void odin_viewport_commit(struct sway_output *output, const struct odin_viewport_frame *frame, bool committed);
++void odin_viewport_present(struct sway_output *output, const struct wlr_output_event_present *event, bool physical);
++/* REJECT never means raw fallback. Inverse before root/game hit; forward after
++ * native game-to-layout warp. Same lease must gate grab/touch/relative delta,
++ * constraints and cancel/release. Layout coordinates have already undergone
++ * output rotation: do not apply a second rotation here. */
++enum odin_viewport_map odin_viewport_input_map(struct sway_output *output,
++    bool inverse, double lx, double ly, double *out_x, double *out_y);
++#endif
+diff --git a/protocols/meson.build b/protocols/meson.build
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -11,6 +11,7 @@
+ 	'aurora-game-capture-v1.xml',
+ 	'aurora-game-input-v1.xml',
+ 	'aurora-game-scaling-v1.xml',
++	'aurora-output-viewport-v1.xml',
+ 	wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -24,6 +24,7 @@
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
+ #include "sway/game_scaling.h"
++#include "sway/odin_output_viewport.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+@@ -290,6 +291,7 @@
+ 	static uint64_t last_activation;
+ 	last_activation = odin_live_next_activation(last_activation, live_output_now());
+ 	odin_live_reset(&output->odin_live, last_activation);
++	odin_viewport_output_changed(output);
+ 	odin_series_reset(output);
+ }
+
+@@ -348,9 +350,11 @@
+ 	if (!odin_scaling_prepare_filter(output)) return 0;
+ 	struct wlr_output_state pending;
+ 	wlr_output_state_init(&pending);
++	struct odin_viewport_frame viewport_frame;
++	odin_viewport_prepare(output, &opts, &viewport_frame);
+ 	bool built = wlr_scene_output_build_state(output->scene_output, &pending, &opts);
+ 	bool filter_current = odin_scaling_finish_filter(output);
+-	if (!built || !filter_current) {
++	if (!odin_viewport_before_commit(output, &viewport_frame, &pending, built && filter_current)) {
+ 		odin_scaling_commit(output, false);
+ 		wlr_output_state_finish(&pending);
+ 		return 0;
+@@ -380,7 +384,16 @@
+ 			pending.tearing_page_flip = false;
+ 		}
+ 	}
+-	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
++	if (!odin_viewport_before_commit(output, &viewport_frame, &pending, true)) {
++		output->live_submit_ns = 0;
++		output->live_submit_buffer = NULL;
++		odin_scaling_commit(output, false);
++		wlr_output_state_finish(&pending);
++		return 0;
++	}
++	bool committed = wlr_output_commit_state(output->wlr_output, &pending);
++	odin_viewport_commit(output, &viewport_frame, committed);
++	if (!committed) {
+ 		odin_scaling_commit(output, false);
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+ 	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
+@@ -399,6 +412,7 @@
+
+ static void handle_frame(struct wl_listener *listener, void *user_data) {
+ 	odin_game_input_revalidate();
++	odin_viewport_revalidate();
+ 	odin_scaling_revalidate();
+ 	odin_capture_revalidate();
+ 	struct sway_output *output =
+@@ -519,6 +533,7 @@
+ }
+
+ static void begin_destroy(struct sway_output *output) {
++	odin_viewport_output_gone(output);
+ 	ipc_odin_tear_invalidate();
+
+ 	wl_list_remove(&output->layout_destroy.link);
+@@ -575,6 +590,7 @@
+ 			physical && (output_event->flags & flags) == flags,
+ 			(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
+ 	}
++	odin_viewport_present(output, output_event, physical);
+ 	ipc_odin_tear_present(output, output_event, physical);
+ 	odin_complete(&output->odin, output_event->commit_seq,
+ 		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
+diff --git a/sway/lock.c b/sway/lock.c
+--- a/sway/lock.c
++++ b/sway/lock.c
+@@ -6,6 +6,7 @@
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
+ #include "sway/game_scaling.h"
++#include "sway/odin_output_viewport.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
+ #include "sway/layers.h"
+@@ -260,6 +261,7 @@
+
+ static void handle_session_lock(struct wl_listener *listener, void *data) {
+ 	odin_game_input_revoke();
++	odin_viewport_revoke();
+ 	odin_scaling_revoke();
+ 	odin_capture_revoke_locked();
+ 	struct wlr_session_lock_v1 *lock = data;
+diff --git a/sway/meson.build b/sway/meson.build
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -11,6 +11,7 @@
+ 	'game_capture.c',
+ 	'game_input.c',
+ 	'game_scaling.c',
++	'odin_output_viewport.c',
+ 	'realtime.c',
+ 	'scene_descriptor.c',
+ 	'server.c',
+diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
+new file mode 100644
+--- /dev/null
++++ b/sway/odin_output_viewport.c
+@@ -0,0 +1,444 @@
++// Isolated Sway 1.12 + matching wlroots underscan experiment.
++// Server-side input proof is closed until all seat paths participate.
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <limits.h>
++#include <math.h>
++#include <poll.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/backend/session.h>
++#include <wlr/config.h>
++#if WLR_HAS_DRM_BACKEND
++#include <wlr/backend/drm.h>
++#endif
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_damage_ring.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_security_context_v1.h>
++#include "aurora-output-viewport-v1-protocol.h"
++#include "sway/odin_output_viewport.h"
++#include "sway/odin_menu.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/container.h"
++#include "sway/tree/view.h"
++
++enum phase { EMPTY, OBSERVED, WANT_INSET, WAIT_INSET_PRESENT, INSET, WANT_RESTORE, WAIT_RESTORE_PRESENT };
++enum reason { UNAVAILABLE=1, STALE=2, GEOMETRY=3, BUSY=4, SCOPE_LOST=5, INPUT_NOT_INTEGRATED=6, NOT_PRESENTED=7 };
++struct geometry {
++    struct sway_output *output; /* cleared before begin_destroy */
++    struct wlr_output *wlr;
++    struct wlr_output_mode *mode;
++    struct wlr_box layout;
++    int native_w, native_h, refresh, width, height;
++    float scale;
++    enum wl_output_transform transform;
++    uint32_t format;
++    enum wlr_output_adaptive_sync_status adaptive_sync;
++    const struct wlr_output_image_description *image_description;
++    struct wlr_color_transform *color_transform;
++    uint64_t activation;
++};
++struct owner {
++    enum phase phase;
++    struct wl_resource *resource; /* weak: unbind clears before revoke */
++    struct wlr_surface *surface;
++    struct sway_seat *seat;
++    struct wlr_session *session;
++    struct wl_listener surface_destroy, surface_unmap, seat_destroy, session_active, session_destroy;
++    struct wl_event_source *watch;
++    pid_t pid;
++    int pidfd;
++    bool listening, render_lock, cursor_lock;
++    uint32_t epoch, generation, request, commit;
++    uint64_t restore_activation, deadline;
++    struct geometry geo;
++    struct wlr_box inner;
++};
++static struct owner active={.pidfd=-1};
++static uint32_t epoch_counter,generation_counter;
++static bool input_routes_integrated(void) {
++    /* Controller-approved staged fail-closed boundary. OPEN: node_at_coords
++     * and bar fallback, constraint/return warp/relative delta, touch-to-pointer,
++     * drag and tablet/grab revocation. No environment, client bit or enable
++     * option may bypass this incomplete server routing contract. */
++    return false;
++}
++static pid_t peer(const struct wl_client *client) {
++    pid_t pid; uid_t uid;
++    wl_client_get_credentials(client,&pid,&uid,NULL);
++    return uid==geteuid() && pid>1 ? pid : 0;
++}
++static bool trusted(struct wl_client *client) {
++    return client && server.security_context_manager_v1 && odin_menu_trusted(client) &&
++        !wlr_security_context_manager_v1_lookup_client(server.security_context_manager_v1,client);
++}
++static int pin_pid(pid_t pid) {
++#ifdef SYS_pidfd_open
++    return syscall(SYS_pidfd_open,pid,0);
++#else
++    (void)pid;
++    return -1;
++#endif
++}
++static bool live(int fd) {
++    struct pollfd p={.fd=fd,.events=POLLIN};
++    return fd>=0 && poll(&p,1,0)==0;
++}
++static uint64_t now_ms(void) {
++    struct timespec t;
++    if (clock_gettime(CLOCK_MONOTONIC,&t) || t.tv_sec<0 ||
++        (uint64_t)t.tv_sec>UINT64_MAX/1000-1) return 0;
++    return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
++}
++static bool deadline(uint64_t *out) {
++    uint64_t now=now_ms();
++    if (!now || now>UINT64_MAX-2000) return false;
++    *out=now+2000; return true;
++}
++static uint32_t hi(uint64_t v) { return (uint32_t)(v>>32); }
++static uint32_t lo(uint64_t v) { return (uint32_t)v; }
++static bool restoring(void) { return active.phase==WANT_RESTORE || active.phase==WAIT_RESTORE_PRESENT; }
++static bool same_box(struct wlr_box a,struct wlr_box b) {
++    return a.x==b.x && a.y==b.y && a.width==b.width && a.height==b.height;
++}
++static bool geometry(struct sway_output *out,struct geometry *g) {
++    if (!out || !root || !root->output_layout || !root->outputs ||
++        root->outputs->length!=1 || root->outputs->items[0]!=out ||
++        wl_list_length(&root->all_outputs)!=1 || out->node.destroying ||
++        !out->enabled || !out->wlr_output || !out->scene_output ||
++        !out->wlr_output->enabled || out->wlr_output->non_desktop ||
++        !out->odin_live.activation || out->hdr) return false;
++    struct wlr_output *w=out->wlr_output;
++#if WLR_HAS_DRM_BACKEND
++    if (!wlr_output_is_drm(w)) return false;
++#else
++    return false;
++#endif
++    if (!w->current_mode || w->width<=0 || w->height<=0 || w->refresh<=0 ||
++        !isfinite(w->scale) || w->scale<=0 || w->scale>16 ||
++        (unsigned)w->transform>WL_OUTPUT_TRANSFORM_FLIPPED_270) return false;
++    struct wlr_box box;
++    wlr_output_layout_get_box(root->output_layout,w,&box);
++    int width,height;
++    wlr_output_transformed_resolution(w,&width,&height);
++    if (box.width<=0 || box.height<=0 || width<=0 || height<=0 ||
++        width>INT_MAX/4 || height>INT_MAX/4) return false;
++    *g=(struct geometry){out,w,w->current_mode,box,w->width,w->height,w->refresh,
++        width,height,w->scale,w->transform,w->render_format,w->adaptive_sync_status,
++        w->image_description,out->color_transform,out->odin_live.activation};
++    return true;
++}
++static bool same_geometry(void) {
++    struct geometry g;
++    return geometry(active.geo.output,&g) && g.wlr==active.geo.wlr &&
++        g.mode==active.geo.mode && same_box(g.layout,active.geo.layout) &&
++        g.native_w==active.geo.native_w && g.native_h==active.geo.native_h &&
++        g.refresh==active.geo.refresh && g.width==active.geo.width && g.height==active.geo.height &&
++        g.scale==active.geo.scale && g.transform==active.geo.transform &&
++        g.format==active.geo.format && g.adaptive_sync==active.geo.adaptive_sync &&
++        g.image_description==active.geo.image_description && g.color_transform==active.geo.color_transform &&
++        g.activation==active.geo.activation;
++}
++static bool owner_surface(struct wl_client *client,struct wlr_surface *surface,pid_t pid) {
++    if (!surface || !surface->mapped || !surface->resource ||
++        wl_resource_get_client(surface->resource)!=client) return false;
++    struct sway_view *view=view_from_wlr_surface(surface);
++    const char *app=view ? view_get_app_id(view) : NULL;
++    return view && view->type==SWAY_VIEW_XDG_SHELL && view->surface==surface &&
++        view->pid==pid && app && !strcmp(app,"SteamInRust") &&
++        view->container && !view->container->node.destroying;
++}
++static bool eligible(void) {
++    if (active.phase==EMPTY || restoring() || !active.resource || !input_routes_integrated() ||
++        !server.session || server.session!=active.session || !server.session->active ||
++        server.session_lock.lock || !server.input ||
++        wl_list_length(&server.input->seats)!=1 || !active.seat) return false;
++    struct sway_seat *seat=wl_container_of(server.input->seats.next,seat,link);
++    struct wl_client *client=wl_resource_get_client(active.resource);
++    return seat==active.seat && trusted(client) && peer(client)==active.pid && live(active.pidfd) &&
++        owner_surface(client,active.surface,active.pid) && same_geometry();
++}
++static void schedule_full(struct sway_output *out) {
++    if (!out || !out->scene_output || !out->wlr_output || !out->enabled || !out->wlr_output->enabled) return;
++    wlr_damage_ring_add_whole(&out->scene_output->damage_ring);
++    wlr_output_schedule_frame(out->wlr_output);
++}
++static void detach_owner(void) {
++    if (active.listening) {
++        wl_list_remove(&active.surface_destroy.link);
++        wl_list_remove(&active.surface_unmap.link);
++        wl_list_remove(&active.seat_destroy.link);
++        wl_list_remove(&active.session_active.link);
++        wl_list_remove(&active.session_destroy.link);
++        active.listening=false;
++    }
++    active.surface=NULL; active.seat=NULL; active.session=NULL;
++}
++static void clear_owner(void) {
++    detach_owner();
++    if (active.pidfd>=0) {close(active.pidfd);active.pidfd=-1;}
++    if (active.watch) wl_event_source_remove(active.watch);
++    /* Release only our two acquired refs, never aggregate/foreign locks. */
++    if (active.geo.output && active.geo.output->wlr_output==active.geo.wlr) {
++        if (active.cursor_lock) wlr_output_lock_software_cursors(active.geo.wlr,false);
++        if (active.render_lock) wlr_output_lock_attach_render(active.geo.wlr,false);
++    }
++    active=(struct owner){.pidfd=-1};
++}
++static void retry_restore(void) {
++    active.phase=WANT_RESTORE;active.commit=0;
++    uint64_t now=now_ms();
++    if(now && active.deadline && now<active.deadline) schedule_full(active.geo.output);
++}
++static void revoke_owner(enum reason why) {
++    if (active.phase==EMPTY || restoring()) return;
++    if (active.resource) aurora_output_viewport_v1_send_revoked(active.resource,
++        active.epoch,active.generation,active.request,why);
++    detach_owner();
++    if (!active.cursor_lock && !active.render_lock) {clear_owner();return;}
++    active.phase=WANT_RESTORE;active.commit=0;active.restore_activation=0;
++    if (!active.geo.output || active.geo.output->wlr_output!=active.geo.wlr ||
++        !active.geo.output->enabled || !active.geo.wlr->enabled) {
++        /* Disabled/destroying output has no positive restore receipt. */
++        clear_owner();return;
++    }
++    if (!deadline(&active.deadline)) active.deadline=0;
++    schedule_full(active.geo.output);
++}
++static void owner_lost(struct wl_listener *listener,void *data) {
++    (void)listener;(void)data;revoke_owner(SCOPE_LOST);
++}
++static int tick(void *data) {
++    (void)data;
++    if (active.phase==EMPTY) return 0;
++    uint64_t now=now_ms();
++    if (!restoring()) {
++        if (!eligible()) revoke_owner(SCOPE_LOST);
++        else if ((active.phase==WANT_INSET || active.phase==WAIT_INSET_PRESENT) &&
++            (!now || !active.deadline || now>=active.deadline)) revoke_owner(NOT_PRESENTED);
++    }
++    if (restoring() && (!now || !active.deadline || now>=active.deadline)) {
++        /* No false restored event, no forced retry spin, and no early unlock
++         * on a surviving visible output. Natural later frames can restore. */
++        active.deadline=0;return 0;
++    }
++    if (active.watch) wl_event_source_timer_update(active.watch,250);
++    return 0;
++}
++bool odin_viewport_global(const struct wl_global *global) {
++    return wl_global_get_interface(global)==&aurora_output_viewport_v1_interface;
++}
++void odin_viewport_revalidate(void) {
++    if (active.phase!=EMPTY && !restoring() && !eligible()) revoke_owner(SCOPE_LOST);
++}
++void odin_viewport_revoke(void) { revoke_owner(SCOPE_LOST); }
++void odin_viewport_output_changed(struct sway_output *out) {
++    if (active.phase==EMPTY) return;
++    if (!restoring()) revoke_owner(SCOPE_LOST); /* including topology ABA */
++    else if (out==active.geo.output) {
++        active.commit=0;active.restore_activation=0;active.phase=WANT_RESTORE;
++        if (!out->enabled || out->wlr_output!=active.geo.wlr || !out->wlr_output->enabled) clear_owner();
++        else schedule_full(out);
++    }
++}
++void odin_viewport_output_gone(struct sway_output *out) {
++    if (active.geo.output!=out) {odin_viewport_revoke();return;}
++    if (!restoring() && active.resource) aurora_output_viewport_v1_send_revoked(
++        active.resource,active.epoch,active.generation,active.request,SCOPE_LOST);
++    clear_owner(); /* release before scene/output destruction; no restore receipt */
++}
++void odin_viewport_prepare(struct sway_output *out,
++    struct wlr_scene_output_state_options *opts,struct odin_viewport_frame *frame) {
++    *frame=(struct odin_viewport_frame){0};
++    odin_viewport_revalidate();
++    if (active.geo.output!=out || active.phase==EMPTY || active.phase==OBSERVED) return;
++    bool restore=restoring();
++    *frame=(struct odin_viewport_frame){.kind=restore?ODIN_VIEWPORT_RESTORE:ODIN_VIEWPORT_INSET,
++        .epoch=active.epoch,.generation=active.generation,.request=active.request,
++        .before_commit=out->wlr_output->commit_seq,.activation=out->odin_live.activation,.inner=active.inner};
++    /* NULL is the real ordinary scene. Existing game scaling.prepare still
++     * runs exactly once; wlroots applies output viewport before its existing
++     * inverse buffer transform. No guessed scene-node coordinates. */
++    opts->underscan=restore?NULL:&frame->inner;
++}
++static bool same_ticket(struct sway_output *out,const struct odin_viewport_frame *f) {
++    return active.geo.output==out && active.geo.wlr==out->wlr_output &&
++        active.epoch==f->epoch && active.generation==f->generation && active.request==f->request;
++}
++static bool frame_current(struct sway_output *out,const struct odin_viewport_frame *f) {
++    return same_ticket(out,f) && f->activation && f->activation==out->odin_live.activation &&
++        active.cursor_lock && active.render_lock &&
++        (f->kind==ODIN_VIEWPORT_RESTORE ? restoring() :
++        !restoring() && eligible() && same_box(f->inner,active.inner));
++}
++bool odin_viewport_before_commit(struct sway_output *out,struct odin_viewport_frame *f,
++    const struct wlr_output_state *pending,bool built) {
++    if (f->kind==ODIN_VIEWPORT_NONE) return built;
++    if (!same_ticket(out,f)) return false; /* never revoke a replacement owner */
++    const uint32_t mutation=WLR_OUTPUT_STATE_ENABLED|WLR_OUTPUT_STATE_MODE|
++        WLR_OUTPUT_STATE_SCALE|WLR_OUTPUT_STATE_TRANSFORM|WLR_OUTPUT_STATE_RENDER_FORMAT|
++        WLR_OUTPUT_STATE_COLOR_TRANSFORM|WLR_OUTPUT_STATE_IMAGE_DESCRIPTION|WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED|
++        WLR_OUTPUT_STATE_SUBPIXEL|WLR_OUTPUT_STATE_LAYERS;
++    if (!built || !frame_current(out,f) || f->before_commit==UINT32_MAX ||
++        out->wlr_output->commit_seq!=f->before_commit || (pending->committed&mutation) ||
++        !(pending->committed&WLR_OUTPUT_STATE_BUFFER) || !pending->buffer ||
++        (f->built_buffer && f->built_buffer!=pending->buffer) ||
++        out->scene_output->WLR_PRIVATE.prev_scanout) {
++        if (!restoring()) revoke_owner(NOT_PRESENTED); else retry_restore();
++        return false;
++    }
++    f->built_buffer=pending->buffer;
++    return true;
++}
++void odin_viewport_commit(struct sway_output *out,const struct odin_viewport_frame *f,bool committed) {
++    if (f->kind==ODIN_VIEWPORT_NONE || !same_ticket(out,f)) return;
++    if (!committed || !frame_current(out,f) || !f->built_buffer || !out->live_submit_ns ||
++        out->live_submit_buffer!=f->built_buffer || out->live_submit_seq!=f->before_commit+1 ||
++        out->wlr_output->commit_seq!=f->before_commit+1 ||
++        out->scene_output->WLR_PRIVATE.prev_scanout) {
++        if (!restoring()) revoke_owner(NOT_PRESENTED);else retry_restore();
++        return;
++    }
++    if (f->kind==ODIN_VIEWPORT_RESTORE) {
++        active.phase=WAIT_RESTORE_PRESENT;active.restore_activation=f->activation;
++        active.commit=out->wlr_output->commit_seq;
++    } else if (active.phase!=INSET) {
++        active.phase=WAIT_INSET_PRESENT;active.commit=out->wlr_output->commit_seq;
++    }
++}
++void odin_viewport_present(struct sway_output *out,const struct wlr_output_event_present *event,bool physical) {
++    if (active.geo.output!=out || (active.phase!=WAIT_INSET_PRESENT && active.phase!=WAIT_RESTORE_PRESENT) ||
++        event->output!=active.geo.wlr || !active.commit || event->commit_seq!=active.commit) return;
++    const uint32_t flags=WLR_OUTPUT_PRESENT_HW_CLOCK|WLR_OUTPUT_PRESENT_HW_COMPLETION;
++    bool positive=physical && event->presented && out->wlr_output->enabled && out->enabled &&
++        out->wlr_output->commit_seq==active.commit && (event->flags&flags)==flags &&
++        !(event->flags&WLR_OUTPUT_PRESENT_ZERO_COPY) &&
++        event->when.tv_sec>=0 && event->when.tv_nsec>=0 && event->when.tv_nsec<1000000000L &&
++        (event->when.tv_sec || event->when.tv_nsec);
++    if (restoring()) {
++        if (!positive || active.restore_activation!=out->odin_live.activation) {retry_restore();return;}
++        if (active.resource && trusted(wl_resource_get_client(active.resource)) &&
++            peer(wl_resource_get_client(active.resource))==active.pid && live(active.pidfd))
++            aurora_output_viewport_v1_send_restored(active.resource,active.epoch,active.generation,
++                active.request,hi(active.restore_activation),lo(active.restore_activation),active.commit);
++        clear_owner();return;
++    }
++    if (!positive || !eligible()) {revoke_owner(NOT_PRESENTED);return;}
++    active.phase=INSET;active.deadline=0;
++    aurora_output_viewport_v1_send_applied(active.resource,active.epoch,active.generation,
++        active.request,hi(active.geo.activation),lo(active.geo.activation),active.inner.x,active.inner.y,
++        active.inner.width,active.inner.height,active.commit);
++}
++enum odin_viewport_map odin_viewport_input_map(struct sway_output *out,bool inverse,
++    double lx,double ly,double *x,double *y) {
++    if (active.phase==EMPTY || active.phase==OBSERVED) return ODIN_VIEWPORT_NATIVE;
++    if (!out || active.geo.output!=out) return ODIN_VIEWPORT_REJECT;
++    if (active.phase!=INSET || !eligible() || !x || !y || !isfinite(lx) || !isfinite(ly))
++        return ODIN_VIEWPORT_REJECT;
++    double px=(lx-active.geo.layout.x)*active.geo.scale,py=(ly-active.geo.layout.y)*active.geo.scale;
++    double ox,oy;
++    bool ok=inverse ? wlr_scene_underscan_inverse(&active.inner,active.geo.width,active.geo.height,px,py,&ox,&oy) :
++        wlr_scene_underscan_forward(&active.inner,active.geo.width,active.geo.height,px,py,&ox,&oy);
++    if (!ok) return ODIN_VIEWPORT_REJECT;
++    *x=active.geo.layout.x+ox/active.geo.scale;
++    *y=active.geo.layout.y+oy/active.geo.scale;
++    return ODIN_VIEWPORT_MAPPED;
++}
++static void observe(struct wl_client *client,struct wl_resource *resource,
++    struct wl_resource *output,struct wl_resource *surface) {
++    if (!trusted(client)) {aurora_output_viewport_v1_send_unavailable(resource,UNAVAILABLE);return;}
++    if (!input_routes_integrated()) {aurora_output_viewport_v1_send_unavailable(resource,INPUT_NOT_INTEGRATED);return;}
++    if (active.phase!=EMPTY) {aurora_output_viewport_v1_send_unavailable(resource,BUSY);return;}
++    if (!server.session || !server.session->active || server.session_lock.lock || !server.input ||
++        wl_list_length(&server.input->seats)!=1 || !output || !surface ||
++        wl_resource_get_client(output)!=client || wl_resource_get_client(surface)!=client ||
++        epoch_counter==UINT32_MAX || generation_counter==UINT32_MAX) goto unavailable;
++    struct wlr_output *w=wlr_output_from_resource(output);
++    struct wlr_surface *s=wlr_surface_from_resource(surface);
++    pid_t pid=peer(client);
++    struct geometry g;
++    if (!w || !pid || !owner_surface(client,s,pid) || !geometry(output_from_wlr_output(w),&g) || g.wlr!=w)
++        goto unavailable;
++    int fd=pin_pid(pid);
++    if (!live(fd)) {if(fd>=0)close(fd);goto unavailable;}
++    struct wl_event_source *watch=wl_event_loop_add_timer(server.wl_event_loop,tick,NULL);
++    if (!watch) {close(fd);goto unavailable;}
++    active=(struct owner){.phase=OBSERVED,.resource=resource,.surface=s,
++        .session=server.session,.pid=pid,.pidfd=fd,.epoch=++epoch_counter,.generation=++generation_counter,
++        .geo=g,.watch=watch};
++    struct sway_seat *seat=wl_container_of(server.input->seats.next,seat,link);
++    active.seat=seat;
++    active.surface_destroy.notify=owner_lost;active.surface_unmap.notify=owner_lost;
++    active.seat_destroy.notify=owner_lost;active.session_active.notify=owner_lost;
++    active.session_destroy.notify=owner_lost;
++    wl_signal_add(&s->events.destroy,&active.surface_destroy);
++    wl_signal_add(&s->events.unmap,&active.surface_unmap);
++    wl_signal_add(&seat->wlr_seat->events.destroy,&active.seat_destroy);
++    wl_signal_add(&active.session->events.active,&active.session_active);
++    wl_signal_add(&active.session->events.destroy,&active.session_destroy);
++    active.listening=true;
++    if (!eligible() || wl_event_source_timer_update(watch,250)<0) {clear_owner();goto unavailable;}
++    aurora_output_viewport_v1_send_ready(resource,active.epoch,active.generation,hi(g.activation),lo(g.activation),
++        g.width,g.height,g.native_w,g.native_h,g.refresh,wl_fixed_from_double(g.scale),g.transform);
++    return;
++unavailable:
++    aurora_output_viewport_v1_send_unavailable(resource,UNAVAILABLE);
++}
++static void apply(struct wl_client *client,struct wl_resource *resource,uint32_t epoch,uint32_t generation,
++    uint32_t activation_hi,uint32_t activation_lo,uint32_t seq,int32_t x,int32_t y,int32_t width,int32_t height) {
++    enum reason why=STALE;
++    if (!trusted(client)) {why=UNAVAILABLE;goto reject;}
++    if (!input_routes_integrated()) {why=INPUT_NOT_INTEGRATED;goto reject;}
++    if (active.resource!=resource || !epoch || epoch!=active.epoch || generation!=active.generation ||
++        (((uint64_t)activation_hi<<32)|activation_lo)!=active.geo.activation || !seq ||
++        active.request==UINT32_MAX || seq!=active.request+1) goto reject;
++    if (!eligible()) {revoke_owner(SCOPE_LOST);goto reject;}
++    if (active.phase!=OBSERVED && active.phase!=INSET) {why=BUSY;goto reject;}
++    struct wlr_box inner={x,y,width,height};
++    if (!wlr_scene_underscan_validate(&inner,active.geo.width,active.geo.height) ||
++        (width==active.geo.width && height==active.geo.height)) {why=GEOMETRY;goto reject;}
++    if (!deadline(&active.deadline)) {why=UNAVAILABLE;goto reject;}
++    if (!active.render_lock) {wlr_output_lock_attach_render(active.geo.wlr,true);active.render_lock=true;}
++    if (!active.cursor_lock) {wlr_output_lock_software_cursors(active.geo.wlr,true);active.cursor_lock=true;}
++    active.inner=inner;active.request=seq;active.commit=0;active.phase=WANT_INSET;
++    schedule_full(active.geo.output);
++    return;
++reject:
++    aurora_output_viewport_v1_send_rejected(resource,epoch,generation,seq,why);
++}
++static void release(struct wl_client *client,struct wl_resource *resource,
++    uint32_t epoch,uint32_t generation,uint32_t seq) {
++    if (trusted(client) && active.resource==resource && epoch && epoch==active.epoch &&
++        generation==active.generation && seq==active.request) {revoke_owner(SCOPE_LOST);return;}
++    aurora_output_viewport_v1_send_rejected(resource,epoch,generation,seq,STALE);
++}
++static void destroy(struct wl_client *client,struct wl_resource *resource) {
++    (void)client;wl_resource_destroy(resource);
++}
++static const struct aurora_output_viewport_v1_interface impl={.destroy=destroy,.observe=observe,.apply=apply,.release=release};
++static void unbind(struct wl_resource *resource) {
++    if (active.resource==resource) {active.resource=NULL;revoke_owner(SCOPE_LOST);}
++}
++static void bind_viewport(struct wl_client *client,void *data,uint32_t version,uint32_t id) {
++    (void)data;
++    if (!trusted(client)) {wl_client_post_implementation_error(client,"unauthorized output viewport");return;}
++    struct wl_resource *r=wl_resource_create(client,&aurora_output_viewport_v1_interface,version,id);
++    if(!r){wl_client_post_no_memory(client);return;}
++    wl_resource_set_implementation(r,&impl,NULL,unbind);
++}
++void odin_viewport_init(struct wl_display *display) {
++    /* Existing managed-executable and security context filter only. */
++    wl_global_create(display,&aurora_output_viewport_v1_interface,1,NULL,bind_viewport);
++}
+diff --git a/sway/server.c b/sway/server.c
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -65,6 +65,7 @@
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
+ #include "sway/game_scaling.h"
++#include "sway/odin_output_viewport.h"
+ #include "sway/input/cursor.h"
+ #include "sway/tree/root.h"
+ #include "sway/tree/workspace.h"
+@@ -149,7 +150,7 @@
+ 		wlr_security_context_manager_v1_lookup_client(
+ 		server.security_context_manager_v1, (struct wl_client *)client);
+ 	if (odin_menu_global(global) || odin_capture_global(global) || odin_game_input_global(global) ||
+-			odin_scaling_global(global)) {
++			odin_scaling_global(global) || odin_viewport_global(global)) {
+ 		return !security_context && odin_menu_trusted(client);
+ 	}
+ 	if (is_privileged(global)) {
+@@ -545,6 +546,7 @@
+ 	odin_capture_init(server->wl_display);
+ 	odin_game_input_init(server->wl_display);
+ 	odin_scaling_init(server->wl_display);
++	odin_viewport_init(server->wl_display);
+ 	if (!wlr_viewporter_create(server->wl_display)) {
+ 		sway_log(SWAY_ERROR, "Failed to create viewporter");
+ 		return false;

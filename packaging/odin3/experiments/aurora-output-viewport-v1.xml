@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="aurora_output_viewport_v1">
+  <copyright>Copyright (c) 2026 Aurora contributors; SPDX-License-Identifier: MIT</copyright>
+  <interface name="aurora_output_viewport_v1" version="1">
+    <description summary="experimental independent managed output viewport lease">
+      Authenticated managed launcher, current native session, sole output and
+      its owner surface only. No input, scaling, capture, mode or color grant is
+      inherited. Readiness and apply are denied until complete compositor
+      pointer/touch/grab/warp/bar and software cursor routing is integrated.
+      No client enable override. Epoch/generation are nonzero compositor
+      tokens; output activation is split high/low. Echo all tokens and use
+      the next nonzero sequence with centered aspect-preserving inner box in
+      transformed output-local physical pixels. Release restores native full
+      scene, never hardware properties. Applied requires exact composite
+      buffer commit plus matching positive hardware present. Revoked retires
+      the lease immediately. Restored requires real positively presented
+      ordinary full scene on the same surviving output. Owner, seat, session,
+      topology, mode and rotation loss revoke; no stale token can grant a
+      new lease. This is not a default production capability.
+    </description>
+    <enum name="reason">
+      <entry name="unavailable" value="1"/><entry name="stale" value="2"/>
+      <entry name="geometry" value="3"/><entry name="busy" value="4"/>
+      <entry name="scope_lost" value="5"/><entry name="input_not_integrated" value="6"/>
+      <entry name="not_presented" value="7"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="observe"><arg name="output" type="object" interface="wl_output"/><arg name="owner_surface" type="object" interface="wl_surface"/></request>
+    <request name="apply">
+      <arg name="epoch" type="uint"/><arg name="generation" type="uint"/>
+      <arg name="activation_hi" type="uint"/><arg name="activation_lo" type="uint"/><arg name="seq" type="uint"/>
+      <arg name="x" type="int"/><arg name="y" type="int"/><arg name="width" type="int"/><arg name="height" type="int"/>
+    </request>
+    <request name="release"><arg name="epoch" type="uint"/><arg name="generation" type="uint"/><arg name="seq" type="uint"/></request>
+    <event name="ready">
+      <arg name="epoch" type="uint"/><arg name="generation" type="uint"/>
+      <arg name="activation_hi" type="uint"/><arg name="activation_lo" type="uint"/>
+      <arg name="physical_width" type="int"/><arg name="physical_height" type="int"/>
+      <arg name="native_width" type="int"/><arg name="native_height" type="int"/><arg name="refresh_mhz" type="int"/>
+      <arg name="scale" type="fixed"/><arg name="transform" type="uint"/>
+    </event>
+    <event name="applied">
+      <arg name="epoch" type="uint"/><arg name="generation" type="uint"/><arg name="seq" type="uint"/>
+      <arg name="activation_hi" type="uint"/><arg name="activation_lo" type="uint"/>
+      <arg name="x" type="int"/><arg name="y" type="int"/><arg name="width" type="int"/><arg name="height" type="int"/><arg name="commit" type="uint"/>
+    </event>
+    <event name="unavailable"><arg name="reason" type="uint"/></event>
+    <event name="rejected"><arg name="epoch" type="uint"/><arg name="generation" type="uint"/><arg name="seq" type="uint"/><arg name="reason" type="uint"/></event>
+    <event name="revoked"><arg name="epoch" type="uint"/><arg name="generation" type="uint"/><arg name="seq" type="uint"/><arg name="reason" type="uint"/></event>
+    <event name="restored">
+      <arg name="epoch" type="uint"/><arg name="generation" type="uint"/><arg name="seq" type="uint"/>
+      <arg name="activation_hi" type="uint"/><arg name="activation_lo" type="uint"/><arg name="commit" type="uint"/>
+    </event>
+  </interface>
+</protocol>
