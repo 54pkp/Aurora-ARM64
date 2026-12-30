@@ -36,16 +36,24 @@ impl Selection {
             .then_some(Self { size, rect })
     }
 
-    fn axis_points(a: f32, b: f32, min: f32, extent: f32, count: u32) -> (u32, u32) {
-        let to_pixel = |p: f32| {
-            let p = ((f64::from(p) - f64::from(min)) / f64::from(extent)).clamp(0.0, 1.0)
+    // The drawn edge and hit-test use the same conversion. Equality with
+    // the projected f32 edge (not a fixed source-pixel epsilon) recognizes
+    // an exact boundary even at fractional scale and large screen offsets.
+    fn screen_point(pixel: u32, min: f32, max: f32, count: u32) -> f32 {
+        let min = f64::from(min);
+        (min + (f64::from(max) - min) * f64::from(pixel) / f64::from(count)) as f32
+    }
+
+    fn axis_points(a: f32, b: f32, min: f32, max: f32, count: u32) -> (u32, u32) {
+        let to_pixel = |point: f32| {
+            let min64 = f64::from(min);
+            let p = ((f64::from(point) - min64) / (f64::from(max) - min64)).clamp(0.0, 1.0)
                 * f64::from(count);
-            let exact = p.round();
-            if (p - exact).abs() < 1e-9 { exact } else { p }
+            let nearest = p.round();
+            if point == Self::screen_point(nearest as u32, min, max, count) { nearest } else { p }
         };
-        let first = to_pixel(a.min(b)).floor() as u32;
+        let first = (to_pixel(a.min(b)).floor() as u32).min(count - 1);
         let last = to_pixel(a.max(b)).ceil() as u32;
-        let first = first.min(count - 1);
         (first, last.clamp(first + 1, count))
     }
 
@@ -56,8 +64,8 @@ impl Selection {
         {
             return None;
         }
-        let (x, right) = Self::axis_points(start.x, end.x, canvas.left(), canvas.width(), self.size.0);
-        let (y, bottom) = Self::axis_points(start.y, end.y, canvas.top(), canvas.height(), self.size.1);
+        let (x, right) = Self::axis_points(start.x, end.x, canvas.left(), canvas.right(), self.size.0);
+        let (y, bottom) = Self::axis_points(start.y, end.y, canvas.top(), canvas.bottom(), self.size.1);
         Some(CropRect { x, y, width: right - x, height: bottom - y })
     }
 
@@ -74,8 +82,8 @@ impl Selection {
     }
 
     fn screen_rect(self, canvas: Rect) -> Rect {
-        let x = |p: u32| canvas.left() + canvas.width() * p as f32 / self.size.0 as f32;
-        let y = |p: u32| canvas.top() + canvas.height() * p as f32 / self.size.1 as f32;
+        let x = |p| Self::screen_point(p, canvas.left(), canvas.right(), self.size.0);
+        let y = |p| Self::screen_point(p, canvas.top(), canvas.bottom(), self.size.1);
         let r = self.rect;
         Rect::from_min_max(pos2(x(r.x), y(r.y)), pos2(x(r.x + r.width), y(r.y + r.height)))
     }
@@ -87,12 +95,27 @@ fn fit_pixels(area: Rect, (w, h): (u32, u32)) -> Option<Rect> {
     }
     let size = vec2(w as f32, h as f32);
     let scale = (area.width() / size.x).min(area.height() / size.y);
-    Some(Rect::from_center_size(area.center(), size * scale))
+    let canvas = Rect::from_center_size(area.center(), size * scale).intersect(area);
+    (canvas.is_finite() && canvas.is_positive()).then_some(canvas)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EditSurface {
+    canvas: Rect,
+    pixels_per_point: f32,
+}
+
+impl EditSurface {
+    fn new(canvas: Rect, pixels_per_point: f32) -> Option<Self> {
+        (canvas.is_finite() && canvas.is_positive()
+            && pixels_per_point.is_finite() && pixels_per_point > 0.0)
+            .then_some(Self { canvas, pixels_per_point })
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
-    canvas: Rect,
+    surface: EditSurface,
     start: Pos2,
     before: CropRect,
 }
@@ -106,19 +129,19 @@ struct EditPointer {
 }
 
 impl EditPointer {
-    fn start(&mut self, selection: Selection, canvas: Rect, at: Pos2) -> bool {
-        if self.drained || self.drag.is_some() || selection.from_drag(canvas, at, at).is_none() {
+    fn start(&mut self, selection: Selection, surface: EditSurface, at: Pos2) -> bool {
+        if self.drained || self.drag.is_some() || selection.from_drag(surface.canvas, at, at).is_none() {
             return false;
         }
-        self.drag = Some(Drag { canvas, start: at, before: selection.rect });
+        self.drag = Some(Drag { surface, start: at, before: selection.rect });
         true
     }
 
-    fn update(&mut self, selection: &mut Selection, canvas: Rect, at: Pos2) {
+    fn update(&mut self, selection: &mut Selection, surface: EditSurface, at: Pos2) {
         if let Some(drag) = self.drag {
-            if drag.canvas != canvas {
+            if drag.surface != surface {
                 self.cancel(selection);
-            } else if let Some(rect) = selection.from_drag(canvas, drag.start, at) {
+            } else if let Some(rect) = selection.from_drag(surface.canvas, drag.start, at) {
                 selection.rect = rect;
             } else {
                 self.cancel(selection);
@@ -141,6 +164,49 @@ impl EditPointer {
 
     fn blocked(&self) -> bool {
         self.drag.is_some() || self.drained
+    }
+
+    fn frame(&mut self, selection: &mut Selection, surface: Option<EditSurface>,
+        events: &[egui::Event], primary_down: bool) -> bool {
+        // The adapter can deliver a cancellation or pinch after the old
+        // pointer-up in the same frame. Retire before interpreting that up.
+        let invalidated = events.iter().any(|event| {
+            matches!(event, egui::Event::Zoom(factor) if *factor != 1.0)
+                || matches!(event, egui::Event::WindowFocused(false)
+                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })
+        });
+        let surface = surface.filter(|_| !invalidated);
+        if self.drag.is_some_and(|drag| Some(drag.surface) != surface) {
+            self.cancel(selection);
+        }
+        let mut owned = invalidated || self.blocked();
+        for event in events {
+            match *event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    if let Some(surface) = surface { owned |= self.start(*selection, surface, pos); }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(surface) = surface { self.update(selection, surface, pos); }
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    if let Some(surface) = surface { self.update(selection, surface, pos); }
+                    owned |= self.release();
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    owned |= self.blocked();
+                    self.cancel(selection);
+                }
+                _ => {}
+            }
+        }
+        // Also run this while the canvas is clipped/unavailable: some
+        // platforms report cancellation without a matching PointerButton up.
+        if !primary_down && self.blocked() {
+            self.cancel(selection);
+            owned |= self.release();
+        }
+        owned
     }
 }
 
@@ -190,20 +256,93 @@ mod geometry_tests {
     fn w52_gallery_crop_touch_resize_or_cancel_retires_the_old_release() {
         let canvas = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
         let mut s = Selection::whole((200, 100)).unwrap();
+        let surface = EditSurface::new(canvas, 1.0).unwrap();
         let mut p = EditPointer::default();
-        assert!(p.start(s, canvas, pos2(11.0, 12.0)));
-        p.update(&mut s, canvas, pos2(50.0, 30.0));
+        assert!(p.start(s, surface, pos2(11.0, 12.0)));
+        p.update(&mut s, surface, pos2(50.0, 30.0));
         assert_ne!(s, Selection::whole((200, 100)).unwrap());
-        p.update(&mut s, canvas.translate(vec2(1.0, 0.0)), pos2(80.0, 70.0));
+        p.update(&mut s, EditSurface::new(canvas.translate(vec2(1.0, 0.0)), 1.0).unwrap(),
+            pos2(80.0, 70.0));
         assert_eq!(s, Selection::whole((200, 100)).unwrap());
         assert!(p.blocked());
-        assert!(!p.start(s, canvas, pos2(11.0, 12.0)));
+        assert!(!p.start(s, surface, pos2(11.0, 12.0)));
         assert!(p.release());
         assert!(!p.blocked());
-        assert!(p.start(s, canvas, pos2(11.0, 12.0)));
-        p.update(&mut s, canvas, pos2(90.0, 75.0));
+        assert!(p.start(s, surface, pos2(11.0, 12.0)));
+        p.update(&mut s, surface, pos2(90.0, 75.0));
         assert!(p.release());
         assert_eq!(s.rect, CropRect { x: 11, y: 12, width: 79, height: 63 });
+    }
+
+    fn pointer(pressed: bool, pos: Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_drawn_edges_round_trip_exact_pixels_at_fractional_scale() {
+        for size in [(3841, 1921), (1919, 3839)] {
+            for scale in [1.0, 1.25, 1.42, 1.50] {
+                let stage = Rect::from_min_size(pos2(417.73, 215.91), vec2(347.4, 261.3) * scale);
+                let canvas = fit_pixels(stage, size).unwrap();
+                let source = Selection::whole(size).unwrap();
+                let rect = CropRect { x: 1, y: 319, width: size.0 - 3, height: size.1 - 320 };
+                let shown = Selection::restore(size, rect).unwrap().screen_rect(canvas);
+                assert_eq!(source.from_drag(canvas, shown.min, shown.max), Some(rect));
+                assert_eq!(source.from_drag(canvas, shown.max, shown.min), Some(rect));
+                let bottom_right = pos2(canvas.right() + 900.0, canvas.bottom() + 900.0);
+                let at_edge = source.from_drag(canvas, shown.min, bottom_right).unwrap();
+                assert_eq!((at_edge.x + at_edge.width, at_edge.y + at_edge.height), size);
+                assert_eq!(source.from_drag(canvas, canvas.max, canvas.max),
+                    Some(CropRect { x: size.0 - 1, y: size.1 - 1, width: 1, height: 1 }));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_drains_old_release_through_clipping_scale_and_pinch() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+        let visible = EditSurface::new(canvas, 1.0);
+        let scaled = EditSurface::new(canvas, 1.42);
+        let before = Selection::restore((200, 100), CropRect { x: 3, y: 4, width: 5, height: 6 }).unwrap();
+        for (surface, events) in [
+            (None, vec![pointer(false, pos2(250.0, 160.0))]),
+            (None, vec![egui::Event::PointerGone]),
+            (scaled, vec![pointer(false, pos2(250.0, 160.0))]),
+            (visible, vec![pointer(false, pos2(250.0, 160.0)), egui::Event::Zoom(1.2)]),
+            (visible, vec![pointer(false, pos2(250.0, 160.0)), egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel, pos: pos2(250.0, 160.0), force: None,
+            }]),
+        ] {
+            let mut edit = EditPointer::default();
+            let mut selection = before;
+            assert!(edit.frame(&mut selection, visible, &[pointer(true, pos2(11.0, 12.0)),
+                egui::Event::PointerMoved(pos2(20.0, 30.0))], true));
+            assert_ne!(selection, before);
+            assert!(edit.frame(&mut selection, surface, &events, false));
+            assert_eq!(selection, before);
+            assert!(!edit.blocked()); // lost and cancelled releases are drained that frame
+            assert!(edit.frame(&mut selection, visible, &[
+                pointer(true, pos2(100.0, 50.0)), pointer(false, canvas.max)], false));
+            assert_eq!(selection.rect, CropRect { x: 100, y: 50, width: 100, height: 50 });
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_a_new_same_size_source_never_inherits_the_old_box() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+        let surface = EditSurface::new(canvas, 1.0);
+        let mut previous = Selection::whole((200, 100)).unwrap();
+        let mut old_input = EditPointer::default();
+        assert!(old_input.frame(&mut previous, surface, &[
+            pointer(true, pos2(20.0, 30.0)), egui::Event::PointerMoved(pos2(80.0, 80.0))], true));
+        let mut next = Selection::whole((200, 100)).unwrap();
+        let mut next_input = EditPointer::default();
+        assert!(!next_input.frame(&mut next, surface, &[pointer(false, pos2(120.0, 90.0))], false));
+        assert_ne!(next, previous);
+        assert_eq!(next, Selection::whole((200, 100)).unwrap());
     }
 }
 
@@ -590,39 +729,6 @@ fn visible_image(p: &egui::Painter, clip: Rect, texture: &egui::TextureHandle, c
     true
 }
 
-fn pulse_input(ui: &Ui, edit: &mut EditPointer, s: &mut Selection, canvas: Rect, ready: bool) -> bool {
-    if !ready || edit.drag.is_some_and(|d| d.canvas != canvas) {
-        edit.cancel(s);
-    }
-    let mut consumed = edit.blocked();
-    ui.input(|i| {
-        for event in &i.events {
-            match *event {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
-                    if ready => { consumed |= edit.start(*s, canvas, pos); }
-                egui::Event::PointerMoved(pos) if ready => edit.update(s, canvas, pos),
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
-                    if ready { edit.update(s, canvas, pos); }
-                    consumed |= edit.release();
-                }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false)
-                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
-                    consumed |= edit.blocked();
-                    edit.cancel(s);
-                }
-                _ => {}
-            }
-        }
-        // A platform cancellation need not carry a corresponding pointer-up.
-        // Still drain this frame; the next genuinely fresh gesture may start.
-        if !i.pointer.primary_down() && edit.blocked() {
-            edit.cancel(s);
-            consumed |= edit.release();
-        }
-    });
-    consumed
-}
-
 fn window_live(ui: &Ui) -> bool {
     ui.is_enabled() && ui.is_visible() && ui.input(|i| i.raw.focused
         && i.viewport().focused != Some(false) && i.viewport().minimized != Some(true)
@@ -739,6 +845,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     let mut g = geometry(card, area.intersect(ui.clip_rect()), scale, edit);
     let adjust_rect = matches!(&modal.stage, Stage::Review { .. }).then(|| g.review_adjust(scale));
     let ready = modal.fence.ready(ui, shown_as, entrance.confirmation_allowed());
+    let pass = ui.ctx().current_pass_index() as usize;
+    let discard = ui.ctx().will_discard();
+    let input_pass = pass == 0 && !discard;
     let p = ui.painter().with_clip_rect(g.clip);
     paint::line(&p, pos2(card.center().x, card.top() + 27.0 * scale), Align2::CENTER_CENTER,
         t!("Crop screenshot"), w::font_bold(23.0 * scale), SpPalette::HIGH_EMPHASIS, card.width() - 32.0 * scale);
@@ -768,26 +877,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         }),
         Stage::Error(error) => more = Some(copy_error(*error)),
         Stage::Edit { image, selection, pointer, .. } => {
-            let canvas = fit_pixels(g.image, selection.size);
-            if let Some(canvas) = canvas.filter(|at| visible_image(&p, g.clip, image, *at)) {
-                full_editor = true;
-                consumed_pointer = pulse_input(ui, pointer, selection, canvas, ready);
-                let inside = selection.screen_rect(canvas);
-                let shade = Color32::from_black_alpha(154);
-                for outside in [
-                    Rect::from_min_max(canvas.min, pos2(canvas.right(), inside.top())),
-                    Rect::from_min_max(pos2(canvas.left(), inside.bottom()), canvas.max),
-                    Rect::from_min_max(pos2(canvas.left(), inside.top()), pos2(inside.left(), inside.bottom())),
-                    Rect::from_min_max(pos2(inside.right(), inside.top()), pos2(canvas.right(), inside.bottom())),
-                ] {
-                    if outside.is_positive() { p.rect_filled(outside, egui::CornerRadius::ZERO, shade); }
-                }
-                p.rect_stroke(inside, egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0 * scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
-            } else {
-                pointer.cancel(selection);
+            let canvas = fit_pixels(g.image, selection.size)
+                .filter(|at| visible_image(&p, g.clip, image, *at));
+            full_editor = canvas.is_some();
+            if input_pass {
+                let surface = canvas.filter(|_| ready)
+                    .and_then(|at| EditSurface::new(at, ui.ctx().pixels_per_point()));
+                consumed_pointer = ui.input(|i| {
+                    let zoomed = i.zoom_delta() != 1.0;
+                    pointer.frame(selection, surface.filter(|_| !zoomed),
+                        &i.events, i.pointer.primary_down()) || zoomed
+                });
             }
-            selected_dims = Some((selection.rect.width, selection.rect.height));
             let gap = 7.0 * scale;
             let width = (g.controls.width() - gap * 3.0) / 4.0;
             let coarse = f.lt || f.rt;
@@ -814,7 +915,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
                     let hit = sp_button(ui, &mut bp.focus, button_id(modal.instance, phase, name),
                         rect, g.clip, None, help, SpButtonKind::Neutral, None, scale);
                     if full_editor && !consumed_pointer && !pointer.blocked()
-                        && media_d01_affirmative(ui, ready, rect, g.clip, hit.activated, bp.focus.moved) {
+                        && media_d01_affirmative(ui, ready && input_pass, rect, g.clip, hit.activated, bp.focus.moved) {
                         selection.nudge(edge, if j == 0 { -magnitude } else { magnitude });
                         // Geometry changes from this input batch need a new
                         // explicit Preview action, not a carried A/release.
@@ -822,6 +923,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
                         ui.ctx().request_repaint();
                     }
                 }
+            }
+            // Paint and label the post-nudge source rectangle in the same
+            // accepted frame, using the exact same bounds as the hit-test.
+            selected_dims = Some((selection.rect.width, selection.rect.height));
+            if let Some(canvas) = canvas {
+                let inside = selection.screen_rect(canvas);
+                let shade = Color32::from_black_alpha(154);
+                for outside in [
+                    Rect::from_min_max(canvas.min, pos2(canvas.right(), inside.top())),
+                    Rect::from_min_max(pos2(canvas.left(), inside.bottom()), canvas.max),
+                    Rect::from_min_max(pos2(canvas.left(), inside.top()), pos2(inside.left(), inside.bottom())),
+                    Rect::from_min_max(pos2(inside.right(), inside.top()), pos2(canvas.right(), inside.bottom())),
+                ] {
+                    if outside.is_positive() { p.rect_filled(outside, egui::CornerRadius::ZERO, shade); }
+                }
+                p.rect_stroke(inside, egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0 * scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
             }
         }
         Stage::Review { review, image } => {
@@ -867,9 +985,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         sp_button(ui, &mut bp.focus, cancel_id, g.cancel, g.clip, None,
             cancel_text, SpButtonKind::Neutral, None, scale).activated
     };
-    let pass = ui.ctx().current_pass_index() as usize;
     let frame = ui.ctx().cumulative_frame_nr();
-    let discard = ui.ctx().will_discard();
     let reviewed = ready && full_preview && media_d01_visible(ui, g.yes, g.clip);
     let can_save = fresh_preview(modal.seen_review, frame, pass, discard, reviewed);
     if reviewed && pass == 0 && !discard {
@@ -907,7 +1023,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         escape
     });
-    if back || chrome.dismissed_outside || (!consumed_pointer && cancelled_button && !bp.focus.moved) {
+    if back || ((!edit || input_pass) && !consumed_pointer
+        && (chrome.dismissed_outside || (cancelled_button && !bp.focus.moved))) {
         if let Stage::Saving(save) = &mut modal.stage {
             // Local explicit cancel/back requests stop-before-publication
             // rather than discarding the only receipt. The outer global Back,
@@ -965,7 +1082,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         modal.seen_review = None;
         restore_focus(&mut bp.focus, modal.action("cancel"));
         ui.ctx().request_repaint();
-    } else if !ready {
+    } else if !ready || consumed_pointer {
         bp.focus.take_press();
     }
     bp.media.crop = Some(modal);
