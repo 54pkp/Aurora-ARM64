@@ -993,6 +993,7 @@ fn draw_active_with(
         invalidate_for_origin(bp, origin);
         return Some(0.0); // Never expose or activate the editor on a retiring frame.
     }
+    let previous_empty=view.snapshot.desktop_empty_presentation(view.selection);
     if !refresh(bp, ui.ctx()) {
         invalidate_for_origin(bp, origin);
         return Some(0.0);
@@ -1004,6 +1005,19 @@ fn draw_active_with(
     active.snapshot.set_pad_input(pad_input);
     active.snapshot.set_source_read(active.read);
     active.snapshot.set_browse_available(active.browse_available);
+    let current_empty=active.snapshot.desktop_empty_presentation(active.selection);
+    if previous_empty.zip(current_empty).is_some_and(|(before,after)|before!=after) {
+        // Checking may become Missing without changing the selected group.
+        // The text can wrap differently and Back can acquire a Browse
+        // neighbor; do not activate the new geometry with the old contact.
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        if matches!(bp.focus.current,Some(id) if id==active.scope.back_id()||id==active.scope.browse_id()) {
+            bp.focus.current=Some(active.scope.surface_id(active.selection.surface));
+            bp.focus.by_pointer=false;
+        }
+        active.phase_frame=ui.ctx().cumulative_frame_nr();
+    }
     let view = bp.settings.layout_view.active.as_ref()?;
     let scope = view.scope;
     let id=scope.surface_id(view.selection.surface);
