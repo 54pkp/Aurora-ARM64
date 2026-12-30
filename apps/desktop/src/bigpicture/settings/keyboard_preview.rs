@@ -356,15 +356,22 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let frame = ctx.cumulative_frame_nr();
     let current = super::keyboard_layout_picker::published_prefs(bp, &ctx);
     let first_pass = !ctx.will_discard() && ctx.current_pass_index() == 0;
+    let back = std::mem::take(&mut visit.back);
+    let contact = picker_pointer_active(ui);
+    // B/Escape dismisses the witnessed, still-owned visit, not a painted
+    // target. A preference or scale reflow invalidates hits but cannot turn
+    // this explicit Back into a dropped edge. Touch Back still needs a
+    // fresh release on its exact geometry below.
+    if first_pass && visit.fresh(frame) && !contact && back {
+        finish(bp, &ctx, visit, true);
+        return;
+    }
     if first_pass { visit.refresh_snapshot(current); }
     let fresh = visit.fresh(frame) && first_pass && current.is_some();
-    let back = std::mem::take(&mut visit.back);
     let s = primitives::sanitize_scale(f.s);
     let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
-    let contact = picker_pointer_active(ui);
     let (reflow, retired) = visit.geometry.observe_surface(&ctx, screen, s, None, contact);
     let stable = fresh && !reflow && !retired;
-    if stable && !contact && back { finish(bp,&ctx,visit,true); return; }
     if !screen.is_finite() || !screen.is_positive() {
         visit.touch = None; visit.painted = None;
         visit.keys.retire_hits();
@@ -768,22 +775,22 @@ mod tests {
             opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default(),keys:Default::default()};
         let screen = Rect::from_min_size(pos2(0.,0.),vec2(640.,360.));
         let board = screen.shrink2(vec2(20.,75.));
-        let paint_layout = |visit: &mut Visit| {
+        let paint_layout = |visit: &mut Visit, scale: f32, density: f32| {
             let mut layout = None;
             let mut raw = egui::RawInput {screen_rect:Some(screen), ..Default::default()};
-            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(density);
             let mut out = ctx.run_ui(raw, |ui| {
                 let keys = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
-                layout = Some(keys.paint(ui, &ui::Theme::default(), board, 1.5).unwrap().layout);
+                layout = Some(keys.paint(ui, &ui::Theme::default(), board, scale).unwrap().layout);
             });
             out.textures_delta.clear();
             layout.unwrap()
         };
-        assert_eq!(paint_layout(&mut visit), EnUsQwerty);
+        assert_eq!(paint_layout(&mut visit, 1.0, 1.0), EnUsQwerty);
         let box_rect=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
         assert!(!visit.touch_close(2,box_rect,Some(box_rect.center()),true,true,false,true));
 
-        bp.settings.osk_prefs.enabled_languages=vec![FrFrAzerty,RuRu,EnUsColemak];
+        bp.settings.osk_prefs.enabled_languages=vec![EnUsColemak,RuRu,FrFrAzerty];
         bp.settings.osk_prefs.current_layout=Some(EnUsColemak);
         visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp,&ctx));
         assert!(!visit.back && !visit.fresh(3));
@@ -791,7 +798,20 @@ mod tests {
         notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
         visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp,&ctx));
         assert_eq!(visit.prefs,bp.settings.osk_prefs);
-        assert_eq!(paint_layout(&mut visit), EnUsColemak);
+        for (scale, density, text_scale) in [(1.0, 1.0, 100), (1.42, 1.42, 100),
+            (1.5, 1.0, 100), (1.0, 1.0, 150)]
+        {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_scale);
+            assert_eq!(paint_layout(&mut visit, scale, density), EnUsColemak);
+        }
+        // Only the active row changes this time. The last enabled layout
+        // must replace a previously painted board even if membership and
+        // geometry are otherwise unchanged.
+        assert!(bp.settings.osk_prefs.select_layout(FrFrAzerty));
+        notifications::publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
+        assert_eq!(paint_layout(&mut visit, 1.5, 1.0), EnUsColemak);
+        visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp, &ctx));
+        assert_eq!(paint_layout(&mut visit, 1.5, 1.0), FrFrAzerty);
         assert!(!visit.touch_close(3,box_rect,Some(box_rect.center()),false,false,true,false));
         assert_eq!(visit.scope,scope);
         visit.painted=Some(3);

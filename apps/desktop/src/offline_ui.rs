@@ -901,7 +901,7 @@ fn sign_in_notice_after(state: &client::State, login: &LoginForm, event: &Event)
         Event::LoggedOut { reason } if reason == "Logged out" || reason.trim().is_empty() => None,
         Event::LoggedOut { reason } => Some(terminal_sign_in_notice(reason)),
         Event::Connecting if selected || login.submitted => None,
-        Event::ConnectionError { .. } if !signed_in => Some(Interrupted),
+        Event::ConnectionError { .. } if !signed_in && !login.cancelling => Some(Interrupted),
         Event::LoginFailed(message) if !signed_in && !login.cancelling && selected =>
             Some(terminal_sign_in_notice(message)),
         // Only the admitted authenticated session can retire stale sign-in
@@ -1154,12 +1154,18 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             }
         }
         Event::CloudSkipped { app_id } => {
-            if session_owner(&app.state).is_none() { return; }
-            if *app_id == 0 || app.state.launching != Some(*app_id) { return; }
+            if !should_toast_cloud_skipped(&app.state, *app_id) { return; }
             app.toast(now, t!("Steam Cloud"), t!("Offline. Cloud check skipped."));
         }
         _ => {}
     }
+}
+
+fn should_toast_cloud_skipped(state: &client::State, app_id: model::AppId) -> bool {
+    session_owner(state).is_some()
+        && !state.online()
+        && app_id != 0
+        && state.launching == Some(app_id)
 }
 
 /// Non-destructive default choice when dismissing the connection-error dialog
@@ -1379,11 +1385,21 @@ fn link_ui_scope(state: &client::State, login_generation: u64) -> Option<LinkUiS
     Some((owner, login_generation, state.launch_epoch, kind))
 }
 
-fn live_link_ui_scope(app: &SteamApp) -> Option<LinkUiScope> {
-    if app.demo || app.login.cancelling || app.login.signing_in.is_some() {
+fn link_ui_scope_for(
+    state: &client::State,
+    login: &LoginForm,
+    login_generation: u64,
+    demo: bool,
+    exiting: bool,
+) -> Option<LinkUiScope> {
+    if demo || exiting || login.cancelling || login.loading_offline || login.signing_in.is_some() {
         return None;
     }
-    link_ui_scope(&app.state, app.qam_identity_epochs().0)
+    link_ui_scope(state, login_generation)
+}
+
+fn live_link_ui_scope(app: &SteamApp) -> Option<LinkUiScope> {
+    link_ui_scope_for(&app.state, &app.login, app.qam_identity_epochs().0, app.demo, app.exiting)
 }
 
 /// "Offline" / "Reconnecting…" in the top bar (nothing while online).
@@ -2361,5 +2377,117 @@ mod offline_hygiene_tests {
         assert_eq!(clamp_finite_space(f32::NEG_INFINITY), 0.0);
         assert_eq!(clamp_finite_space(-12.0), 0.0);
         assert_eq!(clamp_finite_space(24.5), 24.5);
+    }
+
+    #[test]
+    fn w52_m27v_network_resume_before_steam_login_keeps_topbar_offline_and_play_status_accurate() {
+        use SteamSurfaceStatus::*;
+        let mut state = client::State::default();
+        let mut form = LoginForm::default();
+
+        // Network recovered (Link::Online), but Steam is not yet logged in.
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(SteamSurfaceStatus::from_state(&state, &form, false), NotConnected);
+        assert!(!SteamSurfaceStatus::from_state(&state, &form, false).offline_controls());
+        assert_eq!(link_ui_scope_for(&state, &form, 1, false, false), None);
+        assert_eq!(link_feedback(Link::Reconnecting { attempt: 1, retry_in: 3 }, Link::Online, false), None);
+        assert_eq!(link_feedback(Link::Offline, Link::Online, false), None);
+        assert_eq!(offline_preference_for_event(&state, &form, &Event::Link(Link::Online)), None);
+        assert_eq!(blocked_play_access(&state, 440), BlockedPlayAccess::Unconfirmed);
+        assert_eq!(blocked_play_access_label(&state, 440), t!("Access unconfirmed"));
+
+        // Connection error without offline cache: network recovery updates the
+        // recovery label to "Back online", while offline start still stays blocked.
+        let card = ConnectionError { account: "alice".into(), message: "io: timeout".into(), offline_ready: false };
+        form.saved_focus = Some(7);
+        form.sign_in_notice = sign_in_notice_after(&state, &form, &Event::ConnectionError {
+            account: card.account.clone(), message: card.message.clone(), offline_ready: false,
+        });
+        form.finish_failed_recovery(card.clone());
+        let visit = form.connection_visit().unwrap();
+        assert_eq!(connection_recovery_label(&form, true), SignInNotice::Interrupted.label());
+        form.sign_in_notice = sign_in_notice_after(&state, &form, &Event::Link(Link::Online));
+        assert_eq!(connection_recovery_label(&form, true), SignInNotice::Restored.label());
+        assert!(!resolve_connection(&mut form, &card, visit, ConnectionChoice::Offline, Some(7),
+            |_, _| true, |_| panic!("offline start without cache must not send")));
+        assert_eq!(SteamSurfaceStatus::from_state(&state, &form, false), NotConnected);
+
+        // Explicit offline-unavailable failure is not erased by a bare Link::Online.
+        form.sign_in_notice = Some(SignInNotice::OfflineUnavailable);
+        assert_eq!(sign_in_notice_after(&state, &form, &Event::Link(Link::Online)),
+            Some(SignInNotice::OfflineUnavailable));
+
+        // While connecting, top bar still shows no offline badge and no GoOnline scope.
+        state.apply(&Event::Connecting);
+        assert_eq!(SteamSurfaceStatus::from_state(&state, &form, false), Connecting);
+        assert!(!SteamSurfaceStatus::from_state(&state, &form, false).offline_controls());
+        assert_eq!(link_ui_scope_for(&state, &form, 1, false, false), None);
+        assert_eq!(blocked_play_access(&state, 440), BlockedPlayAccess::Unconfirmed);
+    }
+
+    #[test]
+    fn w52_m27v_relogin_retires_delayed_offline_errors_and_account_switch_retires_buttons() {
+        let mut state = client::State::default();
+        let mut form = LoginForm::default();
+        form.sign_in_notice = Some(SignInNotice::OfflineUnavailable);
+
+        // Re-login online clears prior offline notice; delayed ConnectionError,
+        // LoginFailed, or CloudSkipped receipts must not re-show old offline errors.
+        let login_alice = Event::LoggedIn { steam_id: 7, account: "alice".into() };
+        form.sign_in_notice = sign_in_notice_after(&state, &form, &login_alice);
+        assert_eq!(form.sign_in_notice, None);
+        state.apply(&login_alice);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
+        state.apply(&Event::Link(Link::Online));
+        state.launching = Some(440);
+
+        let delayed_conn_err = Event::ConnectionError {
+            account: "alice".into(), message: "old offline error".into(), offline_ready: true,
+        };
+        let delayed_offline_fail = Event::LoginFailed(
+            client::offline::OfflineUnavailable::NoCachedAccount.reason().into(),
+        );
+        assert_eq!(sign_in_notice_after(&state, &form, &delayed_conn_err), None);
+        assert_eq!(sign_in_notice_after(&state, &form, &delayed_offline_fail), None);
+        assert!(!should_toast_cloud_skipped(&state, 440));
+
+        // When genuinely offline, CloudSkipped matches only the launching app.
+        state.apply(&Event::Link(Link::Offline));
+        assert!(should_toast_cloud_skipped(&state, 440));
+        assert!(!should_toast_cloud_skipped(&state, 570));
+        assert!(!should_toast_cloud_skipped(&state, 0));
+
+        // Cancelling a sign-in also ignores delayed ConnectionError.
+        let logged_out = client::State::default();
+        let mut cancelling = LoginForm::default();
+        cancelling.cancelling = true;
+        assert_eq!(sign_in_notice_after(&logged_out, &cancelling, &delayed_conn_err), None);
+
+        // Switching accounts or entering a transition must not inherit old link buttons.
+        let alice_scope = link_ui_scope_for(&state, &form, 1, false, false).expect("alice offline scope");
+        form.loading_offline = true;
+        assert_eq!(link_ui_scope_for(&state, &form, 1, false, false), None);
+        form.loading_offline = false;
+        form.signing_in = Some("bob".into());
+        assert_eq!(link_ui_scope_for(&state, &form, 1, false, false), None);
+        form.signing_in = None;
+        assert_eq!(link_ui_scope_for(&state, &form, 1, false, true), None);
+
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "bob".into() });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 3 });
+        state.apply(&Event::Link(Link::Offline));
+        let bob_scope = link_ui_scope_for(&state, &form, 2, false, false).expect("bob offline scope");
+        assert_ne!(bob_scope, alice_scope);
+
+        // Recovery card buttons cannot be inherited when the saved account changes.
+        let mut recovery = LoginForm::default();
+        recovery.saved_focus = Some(7);
+        let card = ConnectionError { account: "alice".into(), message: "io: offline".into(), offline_ready: true };
+        recovery.finish_failed_recovery(card.clone());
+        let visit = recovery.connection_visit().unwrap();
+        assert_eq!(connection_recovery_label(&recovery, false), RecoveryNotice::AccountChanged.label());
+        assert!(!resolve_connection(&mut recovery, &card, visit, ConnectionChoice::Retry, None,
+            |_, _| true, |_| panic!("switched account must not inherit retry button")));
+        assert_eq!(recovery.recovery_notice, Some(RecoveryNotice::AccountChanged));
     }
 }

@@ -2825,4 +2825,77 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn w52_m27v_multicopy_borrow_release_own_copy_and_temp_invisible_boundaries() {
+        let borrowed_app = 910;
+        let owned_app = 911;
+        let status = make_family(
+            42,
+            &[7, 8, 9, 10, 11],
+            vec![
+                SharedApp { app_id: borrowed_app, owners: vec![8, 9, 10], ..Default::default() },
+                SharedApp { app_id: owned_app, owners: vec![7, 8, 9], ..Default::default() },
+            ],
+            vec![(borrowed_app, 8)],
+        );
+        let mut s = logged_in_state(7, status);
+        let report = |family_id, app_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id, apps: vec![FamilyRunningApp { app_id, playing_members }],
+        };
+
+        // Borrowed 3-copy pool: preferred 8 busy -> all 3 busy -> persona offline/other family ignored -> 9 released -> all released.
+        let b8 = FamilyPlayingMember { member: 11, owner: 8 };
+        let b9 = FamilyPlayingMember { member: 9, owner: 9 };
+        let b10 = FamilyPlayingMember { member: 10, owner: 10 };
+        s.apply(&report(42, borrowed_app, vec![b8]));
+        assert!(matches!(inspect(&s, borrowed_app).conflict(),
+            Some(LenderConflict::PreferredLenderBusy { lender: 8, free_copies: 2, total_copies: 3, .. })));
+        assert_eq!(copy_occupancy(&s, borrowed_app).unwrap().copy_use(9), CopyUse::NotInUseByOther);
+
+        s.apply(&report(42, borrowed_app, vec![b8, b9, b10]));
+        assert!(matches!(inspect(&s, borrowed_app).conflict(),
+            Some(LenderConflict::AllCopiesInUse { total_copies: 3, .. })));
+        assert_eq!(known_family_play_block(&s, borrowed_app), Some("All family copies in use"));
+
+        s.apply(&Event::Personas(vec![Persona {
+            steam_id: 9, state: PersonaState::Invisible, ..Default::default()
+        }]));
+        s.apply(&report(99, borrowed_app, vec![]));
+        assert_eq!(known_family_play_block(&s, borrowed_app), Some("All family copies in use"));
+
+        s.apply(&report(42, borrowed_app, vec![b8, b10]));
+        assert!(matches!(inspect(&s, borrowed_app).conflict(),
+            Some(LenderConflict::PreferredLenderBusy { lender: 8, free_copies: 1, total_copies: 3, .. })));
+        assert_eq!(copy_occupancy(&s, borrowed_app).unwrap().copy_use(9), CopyUse::NotInUseByOther);
+
+        s.apply(&report(42, borrowed_app, vec![]));
+        assert_eq!(inspect(&s, borrowed_app).availability, Availability::Available { free_copies: 3, total_copies: 3 });
+        assert_eq!(known_family_play_block(&s, borrowed_app), None);
+
+        // Contradictory/temp-invisible report retires occupancy to Unknown (never idle).
+        s.apply(&report(42, borrowed_app, vec![b8, b8]));
+        assert_eq!(inspect(&s, borrowed_app).availability, Availability::Unknown);
+        assert!(copy_occupancy(&s, borrowed_app).is_none());
+        assert_eq!(known_family_play_block(&s, borrowed_app), Some("Game is unavailable"));
+
+        // Owned multi-copy pool: own copy 7 free while 8 & 9 busy -> available; own copy 7 busy -> conflict;
+        // ambiguous owner=0 -> Unknown (never idle); released -> available.
+        s.apply(&report(42, owned_app, vec![b8, b9]));
+        assert_eq!(inspect(&s, owned_app).availability, Availability::Available { free_copies: 1, total_copies: 3 });
+        assert_eq!(known_family_play_block(&s, owned_app), None);
+
+        s.apply(&report(42, owned_app, vec![FamilyPlayingMember { member: 11, owner: 7 }]));
+        assert!(matches!(inspect(&s, owned_app).conflict(),
+            Some(LenderConflict::PreferredLenderBusy { lender: 7, active_player: 11, free_copies: 2, total_copies: 3 })));
+        assert_eq!(known_family_play_block(&s, owned_app), Some("Preferred copy in use"));
+
+        s.apply(&report(42, owned_app, vec![FamilyPlayingMember { member: 11, owner: 0 }]));
+        assert_eq!(inspect(&s, owned_app).availability, Availability::Unknown);
+        assert_eq!(known_family_play_block(&s, owned_app), Some("Game is unavailable"));
+
+        s.apply(&report(42, owned_app, vec![b8]));
+        assert_eq!(inspect(&s, owned_app).availability, Availability::Available { free_copies: 2, total_copies: 3 });
+        assert_eq!(known_family_play_block(&s, owned_app), None);
+    }
 }

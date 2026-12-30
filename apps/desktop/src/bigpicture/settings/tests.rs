@@ -5837,7 +5837,13 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             client::Event::LaunchEpoch { owner: 17, epoch: 3 },
             client::Event::Link(client::Link::Online)] { app.state.apply(&event); }
         assert_eq!(crate::builtin::store::Store::native_theme_points_session(&app.state), Some((17,3,9)));
-        for (scale, density) in [(1.0_f32, 1.0_f32), (1.42, 1.5)] {
+        for (scale, density, text_scale) in [
+            (1.0_f32, 1.0_f32, 100),
+            (1.42, 1.42, 100),
+            (1.42, 1.5, 100),
+            (1.5, 1.0, 100),
+            (1.0, 1.0, 150),
+        ] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             let mut bp = BigPicture::default();
@@ -5846,6 +5852,7 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             bp.sync_skin_with_ctx(&ctx);
             bp.open_settings_at(KEYBOARD, 1.0);
             bp.settings.accessibility_loaded = true;
+            bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale;
             bp.settings.osk_prefs_loaded = true;
             let before = bp.settings.osk_prefs.clone();
             notifications::publish_osk_prefs(&ctx, &before);
@@ -5906,7 +5913,10 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             neutral(&mut bp, &mut paint);
             assert!(paint(&mut bp, None, true, false, vec![], density).1, "fresh A must open the preview");
             neutral(&mut bp, &mut paint);
-            assert_eq!(paint(&mut bp, None, false, true, vec![], density), (Some(preview), false));
+            // B is owned by the open read-only preview even when density
+            // invalidates its old hit rectangles on this very frame.
+            assert_eq!(paint(&mut bp, None, true, true, vec![], density + 0.125),
+                (Some(preview), false));
             neutral(&mut bp, &mut paint);
             assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], density), (Some(shop), false));
 
@@ -5931,6 +5941,13 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             let pos = ctx.read_response(preview).expect("new density button").rect.center();
             assert!(!paint(&mut bp, None, false, false, touch(pos, true), new_dpr).1);
             assert!(paint(&mut bp, None, false, false, touch(pos, false), new_dpr).1);
+            let shop_rect = ctx.read_response(shop).expect("painted backing shop row").rect;
+            paint(&mut bp, None, false, false, vec![], new_dpr);
+            let pos = shop_rect.center();
+            // Coordinates that were owned by the settings body before
+            // opening the modal cannot dispatch the backing shop action.
+            paint(&mut bp, None, false, false, touch(pos, true), new_dpr);
+            paint(&mut bp, None, false, false, touch(pos, false), new_dpr);
             assert!(!crate::builtin::store::Store::native_points_present(&ctx));
         }
     });

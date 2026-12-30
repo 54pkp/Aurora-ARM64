@@ -1845,7 +1845,8 @@ fn reconcile_wizard_test_rows(
     // A pointer started against the previous layout cannot activate the
     // re-painted row. Pad focus, however, is independent of list order.
     bp.focus.retire_drawer_pointer_for_repaint();
-    let focused = bp.focus.current.and_then(|id| old.rows.iter().find(|row| row.id == id));
+    let focused = bp.focus.current.or(bp.settings.last_focus)
+        .and_then(|id| old.rows.iter().find(|row| row.id == id));
     if focused.is_some_and(|row| !rows.contains(row)) {
         let refresh = controller_calibration_row_id("ctrl-refresh");
         bp.focus.take_press();
@@ -2457,6 +2458,45 @@ mod ui_w06_settings_controller {
         assert_eq!(bp.focus.current, Some(refresh));
         reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(key, 10), row(other, 8)]);
         assert_eq!(bp.focus.current, Some(refresh));
+    }
+
+    #[test]
+    fn m27u_gyro_wizard_back_returns_to_deadzone_and_replacement_retires_last_focus() {
+        let ctx = Context::default();
+        let mut bp = fixture_page();
+        let gyro_panel = ControllerPanel::Calibration(controller_wizard::Step::Gyro);
+        assert!(open_controller_panel(&mut bp, gyro_panel));
+        apply_controller_calibration_transition(&mut bp);
+        let gyro_visit = controller_wizard::WizardVisit::capture(
+            current_controller_panel(&bp), bp.page_focus_epoch, current_wake_epoch(), ctx.viewport_id(),
+        ).unwrap();
+        assert!(gyro_visit.admits(controller_wizard::TestOrigin::WizardGyro, Some(gyro_visit)));
+
+        // When focus was cleared on return from an input test and the focused
+        // gyro controller is replaced with a new generation, last_focus must
+        // redirect to Refresh instead of inheriting the replacement card.
+        let pad_key = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("gyro-a")));
+        let row = |generation| WizardTestRow {
+            id: pad_key, generation: Some(generation), name: "Gyro Pad".into(), has_gyro: true,
+        };
+        bp.focus.current = None;
+        bp.settings.last_focus = Some(pad_key);
+        reconcile_wizard_test_rows(&mut bp, &ctx, gyro_visit, vec![row(7)]);
+        reconcile_wizard_test_rows(&mut bp, &ctx, gyro_visit, vec![row(8)]);
+        let refresh = controller_calibration_row_id("ctrl-refresh");
+        assert_eq!(bp.focus.current, Some(refresh));
+        assert_eq!(bp.settings.last_focus, Some(refresh));
+
+        // B/Back from Gyro step returns to Right Stick deadzone and retires
+        // the old Gyro WizardVisit admission.
+        assert!(navigate_controller_panel(&mut bp, false));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(current_controller_panel(&bp), Some(ControllerPanel::Calibration(controller_wizard::Step::RightStick)));
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-rdz")));
+        let after_back = controller_wizard::WizardVisit::capture(
+            current_controller_panel(&bp), bp.page_focus_epoch, current_wake_epoch(), ctx.viewport_id(),
+        );
+        assert!(!gyro_visit.admits(controller_wizard::TestOrigin::WizardGyro, after_back));
     }
 
     #[test]

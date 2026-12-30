@@ -728,6 +728,7 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
+    catalog_fallback_neighbor: Option<(SteamId, AppId, u64, u64)>,
     catalog_focus: Option<CatalogFocus>,
     browse_revision: u64,
     sub_revision: u64,
@@ -1227,6 +1228,11 @@ fn adjacent_neighbor(ids: &[u64], id: u64) -> Option<u64> {
     ids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied()))
 }
 
+fn secondary_neighbor(ids: &[u64], id: u64) -> Option<u64> {
+    let pos = ids.iter().position(|&x| x == id)?;
+    (pos + 1 < ids.len()).then(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied())).flatten()
+}
+
 fn resolve_list_target(owner: SteamId, app: AppId, ids: &[u64], anchor: Option<ListAnchor>, back_id: Id) -> Id {
     if let Some(a) = anchor.filter(|a| a.owner == owner && a.app == app) {
         if ids.contains(&a.item) {
@@ -1342,6 +1348,7 @@ impl History {
 
     fn forget_list_restore(&mut self) {
         self.catalog_return = None;
+        self.catalog_fallback_neighbor = None;
         self.catalog_focus = None;
         self.list_anchor = None;
         self.restore_on_list = false;
@@ -2086,10 +2093,11 @@ impl History {
                 if self.catalog_app == ticket.app_id {
                     // A mutation may finish after Back. Retain the actual
                     // currently focused identity through the subscribed requery.
-                    let displayed=self.sub_receipt.shown_page().unwrap_or(self.sub_page);
-                    self.defer_catalog_focus(WorkshopTab::Subscribed,displayed);
-                    if self.catalog_return.is_some_and(|(tab,page,_)|tab==WorkshopTab::Subscribed&&page==displayed){
-                        self.sub_page=displayed;
+                    if let Some(displayed) = self.sub_receipt.shown_page() {
+                        self.defer_catalog_focus(WorkshopTab::Subscribed, displayed);
+                        self.sub_page = displayed;
+                    } else {
+                        self.defer_catalog_focus(WorkshopTab::Subscribed, self.sub_page);
                     }
                     self.sub_revision = 0;
                     self.sub_receipt = CatalogReceipt::default();
@@ -2103,30 +2111,35 @@ impl History {
             }
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
-                    self.browse_revision = *request_id;
-                    self.browse_total = *total;
                     let pages = catalog_page_count(*total);
                     if self.browse_receipt.shown_page().is_some_and(|page| page > pages) {
                         self.defer_catalog_focus(WorkshopTab::Browse, pages);
                         self.browse_page = pages;
+                        self.browse_revision = 0;
+                        self.browse_total = 0;
                         self.browse_receipt = CatalogReceipt::default();
                         self.browse_items.clear();
                         if let Some((WorkshopTab::Browse, _, anchor)) = self.catalog_return {
                             self.catalog_return = Some((WorkshopTab::Browse, pages, anchor));
                         }
                     } else {
+                        if let Some(page) = self.browse_receipt.shown_page() {
+                            self.browse_page = page;
+                        }
+                        self.browse_revision = *request_id;
+                        self.browse_total = *total;
                         let mut seen = BTreeSet::new();
                         self.browse_items = items.iter()
                             .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
                             .cloned().collect();
                     }
                 } else if self.sub_receipt.finish(*request_id, true) {
-                    self.sub_revision = *request_id;
-                    self.sub_total = *total;
                     let pages = catalog_page_count(*total);
                     if self.sub_receipt.shown_page().is_some_and(|page| page > pages) {
                         self.defer_catalog_focus(WorkshopTab::Subscribed, pages);
                         self.sub_page = pages;
+                        self.sub_revision = 0;
+                        self.sub_total = 0;
                         self.sub_receipt = CatalogReceipt::default();
                         self.sub_items.clear();
                         // Return to the surviving page rather than stranding
@@ -2135,6 +2148,11 @@ impl History {
                             self.catalog_return = Some((WorkshopTab::Subscribed, pages, anchor));
                         }
                     } else {
+                        if let Some(page) = self.sub_receipt.shown_page() {
+                            self.sub_page = page;
+                        }
+                        self.sub_revision = *request_id;
+                        self.sub_total = *total;
                         let mut seen = BTreeSet::new();
                         self.sub_items = items.iter()
                             .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
@@ -2760,8 +2778,24 @@ fn take_catalog_return(
 }
 
 fn catalog_return_target(anchor: ListAnchor, ids: &[u64]) -> Option<u64> {
-    if ids.contains(&anchor.item) { Some(anchor.item) }
-    else { anchor.neighbor.filter(|id| ids.contains(id)).or_else(|| ids.first().copied()) }
+    catalog_return_target_with_fallback(anchor, None, ids)
+}
+
+fn catalog_return_target_with_fallback(
+    anchor: ListAnchor,
+    fallback: Option<(SteamId, AppId, u64, u64)>,
+    ids: &[u64],
+) -> Option<u64> {
+    if ids.contains(&anchor.item) {
+        Some(anchor.item)
+    } else {
+        anchor.neighbor.filter(|id| ids.contains(id))
+            .or_else(|| fallback
+                .filter(|&(owner, app, item, _)| (owner, app, item) == (anchor.owner, anchor.app, anchor.item))
+                .map(|(_, _, _, prev)| prev)
+                .filter(|id| ids.contains(id)))
+            .or_else(|| ids.first().copied())
+    }
 }
 
 fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
@@ -3748,6 +3782,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     bp.workshop.restore_on_list = true;
                 }
                 bp.back(f.now);
+                if selected.is_some() && bp.page() == Page::Workshop(owner, app, None) {
+                    bp.focus.by_pointer = false;
+                }
                 ui.ctx().request_repaint();
                 return 0.0;
             }
@@ -4387,7 +4424,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let mut reveal=None;
             let mut recovered=false;
             if let Some(anchor)=returned.or_else(||refreshed.map(|a|a.anchor)) {
-                reveal=catalog_return_target(anchor,&ids);
+                reveal=catalog_return_target_with_fallback(anchor,bp.workshop.catalog_fallback_neighbor,&ids);
                 recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
                 recovered=true;
             }
@@ -4465,6 +4502,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         if list_active && !bp.focus.by_pointer {
                             focused_geometry = Some(geometry);
                         }
+                        bp.workshop.catalog_fallback_neighbor = secondary_neighbor(&ids, entry.id)
+                            .map(|prev| (owner, app, entry.id, prev));
                         focused_anchor=Some(CatalogFocus{tab,page:page_num,revision,index,
                             anchor:ListAnchor{owner,app,item:entry.id,neighbor:adjacent_neighbor(&ids,entry.id)}});
                     }
@@ -4530,6 +4569,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 if let Some(id) = activated_id.filter(|id|!ui.ctx().will_discard()&&bp.page()==Page::Workshop(owner,app,None)
                     && entries.iter().any(|entry|entry.id==*id)&&!bp.workshop.blocked.contains_key(&(app,*id))) {
                     let ids: Vec<_> = entries.iter().map(|row| row.id).collect();
+                    bp.workshop.catalog_fallback_neighbor = secondary_neighbor(&ids, id)
+                        .map(|prev| (owner, app, id, prev));
                     open_catalog_detail(bp, tab, page_num, ListAnchor {
                         owner, app, item: id, neighbor: adjacent_neighbor(&ids, id),
                     }, f.now);
@@ -7948,6 +7989,124 @@ mod tests {
         assert!(h.browse_items.is_empty());
         assert!(h.sub_items.is_empty());
         assert!(h.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn m27u_workshop_subscribed_return_recovers_item_or_adjacent_across_filter_and_late_unsubscribe() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        h.active_tab = WorkshopTab::Subscribed;
+        h.search_text = "portal".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+
+        let entry = |id| WorkshopEntry { id, title: format!("Portal {id}"), ..Default::default() };
+        let req1 = search_test_request(&mut h, WorkshopTab::Subscribed, true, false, 1, "portal");
+        // Duplicate workshop IDs and zero IDs in a result page are stripped.
+        h.event(&Event::WorkshopResults {
+            request_id: req1,
+            total: 34,
+            items: vec![entry(10), entry(20), entry(20), entry(30), entry(0), entry(40)],
+        });
+        let ids: Vec<_> = h.sub_items.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![10, 20, 30, 40]);
+        assert_eq!(adjacent_neighbor(&ids, 30), Some(40));
+        assert_eq!(secondary_neighbor(&ids, 30), Some(20));
+        assert_eq!(secondary_neighbor(&ids, 10), None);
+        assert_eq!(secondary_neighbor(&ids, 40), None);
+
+        // Two-sided adjacent fallback: item -> next -> prev -> first -> None.
+        let anchor = ListAnchor { owner: 41, app: 620, item: 30, neighbor: adjacent_neighbor(&ids, 30) };
+        let fallback = secondary_neighbor(&ids, 30).map(|prev| (41, 620, 30, prev));
+        assert_eq!(catalog_return_target_with_fallback(anchor, fallback, &[10, 20, 30, 40]), Some(30));
+        assert_eq!(catalog_return_target_with_fallback(anchor, fallback, &[10, 20, 40]), Some(40));
+        assert_eq!(catalog_return_target_with_fallback(anchor, fallback, &[10, 20]), Some(20));
+        assert_eq!(catalog_return_target_with_fallback(anchor, fallback, &[10]), Some(10));
+        assert_eq!(catalog_return_target_with_fallback(anchor, fallback, &[]), None);
+
+        // Failed page turn leaves sub_page=2 while displayed page is still 1.
+        // A late unsubscribe mutation syncs sub_page back to displayed page 1
+        // even when no catalog_return bookmark is active.
+        h.sub_page = 2;
+        let failed_p2 = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.event(&Event::WorkshopQueryFailed { request_id: failed_p2, error: "timeout".into() });
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(h.sub_page, 2);
+        let unsub = h.fixture_attempt(620, 30, false);
+        h.event(&Event::WorkshopMutationResult { ticket: unsub, result: Ok(()) });
+        assert_eq!(h.sub_page, 1);
+        assert!(h.sub_receipt.needs_initial_load());
+        assert_eq!((h.sub_revision, h.sub_total), (0, 0));
+
+        // Shrinking last page (page 2 -> page 1) clears stale revision/total
+        // and retargets catalog_return to surviving page 1.
+        h.sub_page = 2;
+        h.catalog_return = Some((WorkshopTab::Subscribed, 2, anchor));
+        h.catalog_fallback_neighbor = fallback;
+        let p2 = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.event(&Event::WorkshopResults { request_id: p2, total: 2, items: vec![] });
+        assert_eq!(h.sub_page, 1);
+        assert_eq!((h.sub_revision, h.sub_total), (0, 0));
+        assert!(h.sub_receipt.needs_initial_load());
+        assert_eq!(h.catalog_return, Some((WorkshopTab::Subscribed, 1, anchor)));
+        assert_eq!(h.catalog_fallback_neighbor, fallback);
+
+        // Filter switch retires stale restore bookmarks cleanly.
+        h.dependency_filter = DependencyFilter::Missing;
+        h.forget_list_restore();
+        assert!(h.catalog_return.is_none());
+        assert!(h.catalog_fallback_neighbor.is_none());
+    }
+
+    #[test]
+    fn m27u_workshop_touch_and_b_return_restore_focus_without_drift_after_late_refresh() {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.set_language("english");
+        bp.workshop.reset_catalog_for_app(620);
+        bp.workshop.active_tab = WorkshopTab::Subscribed;
+        bp.workshop.submitted_search = "portal".into();
+        let list = Page::Workshop(41, 620, None);
+        bp.open(list.clone(), 1.0);
+
+        let ids = [10u64, 20, 30, 40];
+        let anchor = ListAnchor { owner: 41, app: 620, item: 30, neighbor: adjacent_neighbor(&ids, 30) };
+        bp.workshop.catalog_fallback_neighbor = secondary_neighbor(&ids, 30).map(|prev| (41, 620, 30, prev));
+        open_catalog_detail(&mut bp, WorkshopTab::Subscribed, 1, anchor, 2.0);
+        assert_eq!(bp.page(), Page::Workshop(41, 620, Some(30)));
+
+        // Controller B return restores saved row focus and keeps bookmark until settled.
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, WorkshopTab::Subscribed, 30)));
+        let back_id = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        let returned = take_catalog_return(
+            &mut bp.workshop.catalog_return,
+            (WorkshopTab::Subscribed, 41, 620),
+            Some(1),
+            bp.focus.current,
+            back_id,
+            true,
+        ).unwrap();
+        // Both item 30 and next 40 vanished on late refresh -> falls back to prev 20.
+        let target = catalog_return_target_with_fallback(returned, bp.workshop.catalog_fallback_neighbor, &[10, 20]);
+        assert_eq!(target, Some(20));
+        recover_list_focus(&mut bp, catalog_row_id(41, 620, WorkshopTab::Subscribed, target.unwrap()));
+        assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, WorkshopTab::Subscribed, 20)));
+        assert!(!bp.focus.by_pointer);
+
+        // Touch open + touch Back clears by_pointer and restores exact row focus.
+        let anchor2 = ListAnchor { owner: 41, app: 620, item: 20, neighbor: Some(10) };
+        open_catalog_detail(&mut bp, WorkshopTab::Subscribed, 1, anchor2, 4.0);
+        bp.focus.by_pointer = true;
+        bp.back(5.0);
+        if bp.page() == list {
+            bp.focus.by_pointer = false;
+        }
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, WorkshopTab::Subscribed, 20)));
+        assert!(!bp.focus.by_pointer);
     }
 }
 
