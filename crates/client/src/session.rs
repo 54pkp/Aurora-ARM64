@@ -10295,7 +10295,7 @@ async fn online(
         steam_root: None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         steam_root_owner: None,
-        auto_cloud: cmds.cloud.login(me),
+        auto_cloud: cmds.cloud.login_for_link(me, offline_start),
         cloud_tx,
         cloud_active: HashMap::new(),
         cloud_review_sources: HashMap::new(),
