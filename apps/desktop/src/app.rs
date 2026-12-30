@@ -8217,6 +8217,14 @@ impl SteamApp {
             && !self.resume.as_ref().is_some_and(|m|m.has_pending())
     }
 
+    /// An explicit presented launcher action may consume only the actual
+    /// current State offer; the session actor revalidates again before work.
+    pub(crate) fn request_store_os_resume(&mut self,offer:client::StoreOsResumeOffer)->bool{
+        if self.demo||self.exiting||!self.state.consume_store_os_resume_offer(offer){return false;}
+        self.client.send(client::Command::ResumeStoreOsCoverage(offer));
+        true
+    }
+
     pub(crate) fn qam_identity_epochs(&self) -> (u64, u64) {
         (self.qam_login_generation, self.qam_game_instance)
     }
@@ -12594,7 +12602,7 @@ mod tests {
         super::bump_state_revs(&Event::Apps(Vec::new()), 42, &mut apps_rev, &mut pg_rev);
         assert_eq!((apps_rev, pg_rev), (1, 0));
         let coverage=Event::StoreOsCoverage(client::StoreOsCoveragePublication{
-            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete});
+            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete,resume:None});
         super::bump_state_revs(&coverage,42,&mut apps_rev,&mut pg_rev);
         assert_eq!((apps_rev,pg_rev),(1,0)); // only the Library coverage fingerprint changes
 

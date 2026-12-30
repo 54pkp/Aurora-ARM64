@@ -10741,6 +10741,22 @@ async fn online(
                         retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                     }
                 }
+                Some(Command::ResumeStoreOsCoverage(offer)) => {
+                    // The only continuation is the original admitted PICS
+                    // scope and the exact still-authenticated connection.
+                    if st.cache_refresh.can_publish(st.link==Link::Online)
+                        && st.conn.is_logged_on() && !st.conn.is_closed() && st.conn.steam_id()==st.me
+                    {
+                        let live=library::StoreOsScope{owner:st.me,generation:st.generation,
+                            epoch:st.launch_epoch,turn:st.catalog_retry.personal_turn};
+                        let proven=st.language_licenses.as_ref().is_some_and(|(generation,license)|
+                            *generation==live.generation&&license.owner==live.owner&&license.epoch==live.epoch
+                            &&license.turn==live.turn&&license.apps.is_some());
+                        if proven&&let Some(coverage)=st.store_os.resume(live,offer,st.conn.clone(),&st.apps,store_os_tx.clone()){
+                            sink(Event::StoreOsCoverage(live.publication(coverage)));
+                        }
+                    }
+                }
                 Some(Command::GoOffline) => {
                     if cfg!(all(target_os = "linux", target_arch = "aarch64"))
                         && !admits_legacy_link(legacy_link, st.me, st.launch_epoch, st.link, st.legacy_link_floor) {
@@ -13122,7 +13138,11 @@ async fn online(
                         // Actual accepted rows display immediately; a no-row terminal still
                         // publishes its distinct coverage and never replaces the catalogue.
                         if let Some(view)=update.view{sink(Event::Apps(view));}
-                        sink(Event::StoreOsCoverage(live.publication(update.coverage)));
+                        let mut publication=live.publication(update.coverage);
+                        publication.resume=update.resume.filter(|_|st.language_licenses.as_ref().is_some_and(|(generation,license)|
+                            *generation==live.generation&&license.owner==live.owner&&license.epoch==live.epoch
+                            &&license.turn==live.turn&&license.apps.is_some()));
+                        sink(Event::StoreOsCoverage(publication));
                     }
                 }
             }

@@ -7581,6 +7581,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     // Coverage can change even with an identical catalogue length and Apps
     // revision. Only this Library presentation cache depends on the status.
     f.app.state.store_os_coverage().hash(&mut h);
+    f.app.state.store_os_resume_offer().hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     // The owning Prefs supplies one monotonic owner-local revision. No map or
@@ -8022,6 +8023,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
         steamos_coverage:f.app.state.store_os_coverage(),
+        steamos_resume:if !f.app.demo&&!f.app.exiting {f.app.state.store_os_resume_offer()} else {None},
         collections: collections.len(),
         non_steam: non_steam_count,
         ..Default::default()
@@ -8882,6 +8884,16 @@ pub(crate) fn apply_library_action(
     let nonsteam=bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam;
     let scoped = matches!(&action, LibraryAction::ScopedFilter{..});
     let action=match action {
+        LibraryAction::ResumeStoreOs{scope,offer}=>{
+            if !super::steam_ui::library::take_store_os_resume_press(ui,scope,offer)
+                ||library_filter_scope(bp,f)!=Some(scope)||!ui.is_enabled()
+                || !super::handoff::focused(ui.ctx())||bp.library_filter_drawer.is_some()
+                ||f.app.demo||f.app.exiting{return;}
+            let model=cached_library_model(bp,ui,f,false);
+            if super::steam_ui::library::store_os_resume_action(&model)==Some((scope,offer))
+                &&f.app.request_store_os_resume(offer){ui.ctx().request_repaint();}
+            return;
+        }
         LibraryAction::ScopedFilter{scope,change}=>{
             if library_filter_scope(bp,f)!=Some(scope){return;}
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9151,7 +9163,7 @@ pub(crate) fn apply_library_action(
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         LibraryAction::SaveDynamic { .. } => return, // An unscoped request cannot write.
-        LibraryAction::ScopedFilter{..}=>return,
+        LibraryAction::ScopedFilter{..}|LibraryAction::ResumeStoreOs{..}=>return,
     }
 
     if dirty_view {
