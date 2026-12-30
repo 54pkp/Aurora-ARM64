@@ -8898,8 +8898,8 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
 }
 
 // egui's nearby-widget click radius may select a button outside its face.
-// This mode switch requires the real primary-button origin and release in
-// the clipped face, still owned by the same mode/geometry and current QAM
+// The entire primary gesture must stay in the clipped face, still owned
+// by the same mode/geometry and current QAM
 // account/game/visit/profile scope. Keep controller activation independent,
 // and never replay the same input in a second pass.
 #[derive(Clone, Copy, PartialEq)]
@@ -8955,6 +8955,13 @@ impl ViewModeActivation {
                             self.pointer == Some(b) && b.visible.contains(*pos));
                         self.pointer = None;
                     }
+                }
+                // egui may report a click after a sub-threshold excursion. A
+                // move back inside is not a new press, including in one batch.
+                egui::Event::PointerMoved(pos)
+                    if self.pointer.is_some_and(|b| !b.visible.contains(*pos)) =>
+                {
+                    self.pointer = None;
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                     self.pointer = None;
@@ -9990,6 +9997,26 @@ fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport()
     assert!(!frame(2, local, alternate, true, vec![]));
     assert!(!frame(2, None, alternate, true, click(true)));
     assert!(frame(2, None, alternate, true, click(false)));
+
+    // The 2pt round trip can still be an egui click. The presentation may
+    // change only on an uninterrupted press in the real mode-button face.
+    let inside = pos2(face.right() - 1., face.center().y);
+    let outside = pos2(face.right() + 1., inside.y);
+    let at_edge = |pressed| egui::Event::PointerButton {
+        pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let down = || vec![egui::Event::PointerMoved(inside), at_edge(true)];
+    let up = || vec![egui::Event::PointerMoved(inside), at_edge(false)];
+    for profile in [None, local] {
+        assert!(!frame(2, profile, alternate, true, down()));
+        assert!(!frame(2, profile, alternate, true, vec![egui::Event::PointerMoved(outside)]));
+        assert!(!frame(2, profile, alternate, true, up()), "an earlier exit disowns the press");
+        assert!(!frame(2, profile, alternate, true, down()));
+        assert!(!frame(2, profile, alternate, true, vec![egui::Event::PointerMoved(outside),
+            egui::Event::PointerMoved(inside), at_edge(false)]), "batched exit and re-entry");
+        assert!(!frame(2, profile, alternate, true, down()));
+        assert!(frame(2, profile, alternate, true, up()), "a fresh in-face press still works");
+    }
 }
 
 #[cfg(test)]
