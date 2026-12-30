@@ -581,6 +581,232 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
 }
 
 
+// The native G22 mapper is pure math on every target. This module deliberately
+// does not import the Linux exporter, SDR broker or device control surface.
+#[allow(dead_code)]
+#[path="../../../odin_sway/color/tuning.rs"]
+mod hdr_math;
+
+const HDR_DISCLOSURE: &str = "disp-hdr-tuning-preview";
+const HDR_STD: [usize; 4] = [8, 2, 4, 0];
+const HDR_SOFT: [usize; 4] = [6, 2, 4, 7];
+const HDR_COUNTS: [usize; 4] = [17, 7, 7, 21];
+const HDR_KNOTS: [[u8; 3]; 8] = [
+    [0,0,0], [4,4,4], [8,8,8], [12,12,12], [16,16,16], [16,3,1], [2,14,5], [7,4,16],
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HdrDraft {
+    visit: Visit, wake: u64, revision: u64, open: bool, steps: [usize; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HdrAction { Toggle, Preset(usize), Parameter(usize, usize), Reset }
+
+impl HdrDraft {
+    fn initial(visit: Visit, wake: u64) -> Self {
+        Self {visit, wake, revision: 0, open: false, steps: HDR_STD}
+    }
+    fn next(self, action: HdrAction) -> Option<Self> {
+        let mut n = self;
+        match action {
+            HdrAction::Toggle => {
+                n.open = !self.open;
+                // Closing or leaving discards this visit's complete draft.
+                n.steps = HDR_STD;
+            }
+            HdrAction::Preset(i) if self.open => n.steps = *[HDR_STD, HDR_SOFT].get(i)?,
+            HdrAction::Parameter(i, value) if self.open && value < *HDR_COUNTS.get(i)? => {
+                n.steps[i] = value;
+            }
+            HdrAction::Reset if self.open => n.steps = HDR_STD,
+            _ => return None,
+        }
+        if n == self { return None; }
+        n.revision = self.revision.checked_add(1)?;
+        Some(n)
+    }
+}
+
+fn hdr_draft_id(ctx: &egui::Context) -> Id {
+    Id::unique(("native-g22-preview-only", ctx.viewport_id()))
+}
+fn hdr_draft(ctx: &egui::Context, visit: Visit, wake: u64) -> HdrDraft {
+    let id = hdr_draft_id(ctx);
+    ctx.data_mut(|d| {
+        match d.get_temp::<HdrDraft>(id) {
+            Some(s) if s.visit == visit && s.wake == wake => s,
+            Some(_) => {
+                d.remove::<HdrDraft>(id);
+                HdrDraft::initial(visit, wake)
+            }
+            None => HdrDraft::initial(visit, wake),
+        }
+    })
+}
+fn hdr_change(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, painted: HdrDraft, action: HdrAction) {
+    if Some(painted.visit) != scope(bp, f, ctx) || current_wake_epoch() != painted.wake
+        || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
+        || settings_dropdown_closed_this_frame(bp, ctx) || ctx.current_pass_index() != 0
+        || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
+        || hdr_draft(ctx, painted.visit, painted.wake) != painted { return; }
+    let Some(next) = painted.next(action) else { return; };
+    let id = hdr_draft_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    if matches!(action, HdrAction::Toggle) { focus_night_action(bp, HDR_DISCLOSURE); }
+    ctx.request_repaint();
+}
+
+fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
+    // This existing read-only segmented card draws the supplied colours. No
+    // storage lookup or interaction runs in the Display section.
+    let segments = HDR_KNOTS.into_iter().map(|k| {
+        let [r, g, b] = tuning.swatch(k);
+        (1.0 / HDR_KNOTS.len() as f32, Color32::from_rgb(r, g, b))
+    }).collect();
+    Row::StorageBar { label: label.into(), detail: note.into(), segments }
+}
+
+pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context) {
+    let Some(visit) = scope(bp, f, ctx) else { return; };
+    let shown = hdr_draft(ctx, visit, current_wake_epoch());
+    hdr_rows(rows, shown, !f.app.demo && !f.app.exiting);
+}
+
+fn hdr_rows(rows: &mut Vec<Row>, shown: HdrDraft, controls_enabled: bool) {
+    rows.push(toggle_enabled(HDR_DISCLOSURE, t!("Advanced HDR tuning preview"),
+        t!("Preview only. Display settings and the original color table are unchanged."),
+        shown.open, controls_enabled,
+        act(move |bp, f, ctx| hdr_change(bp,f,ctx,shown,HdrAction::Toggle))));
+    if !shown.open { return; }
+    let is_standard = shown.steps == HDR_STD;
+    let is_soft = shown.steps == HDR_SOFT;
+    let value = if is_standard { t!("Standard") } else if is_soft { t!("Soft highlights") } else { t!("Custom") };
+    rows.push(choice("disp-hdr-preview-preset", t!("HDR preview preset"), "", value.into(),
+        !controls_enabled || is_standard, !controls_enabled || is_soft,
+        StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+            let i = match change {
+                ChoiceChange::Step(n) if n < 0 => 0,
+                ChoiceChange::Step(n) if n > 0 => if is_soft && n > 1 {0} else {1},
+                ChoiceChange::Pick(i @ 0..=1) => i,
+                _ => return,
+            };
+            hdr_change(bp,f,ctx,shown,HdrAction::Preset(i));
+        }) }));
+    for (index,(key,title)) in [
+        ("disp-hdr-preview-ev", t!("Exposure (EV)")),
+        ("disp-hdr-preview-mid", t!("Midtones")),
+        ("disp-hdr-preview-sat", t!("Saturation")),
+        ("disp-hdr-preview-shoulder", t!("Highlight shoulder")),
+    ].into_iter().enumerate() {
+        let v = shown.steps[index];
+        let count = HDR_COUNTS[index];
+        let label = match index {
+            0 => format!("{:+.2} EV", v as f64/4. - 2.),
+            1 => format!("{:.2}×", 0.5 + v as f64/4.),
+            2 => format!("{}%", v*25),
+            _ => format!("{}%", v*5),
+        };
+        let note = if index == 3 { t!("Compresses near-gamut highlights; neutral white is unchanged.") } else { "" };
+        rows.push(choice(key, title, note, label, !controls_enabled || v == 0,
+            !controls_enabled || v + 1 == count, StepAct { menu: None, run: Box::new(move |bp,f,ctx,change| {
+                if change == ChoiceChange::Step(0) { return; }
+                let next = change.index(count, v);
+                hdr_change(bp, f, ctx, shown, HdrAction::Parameter(index,next));
+            }) }));
+    }
+
+    let Some(model) = hdr_math::Tuning::from_steps(shown.steps) else { return; };
+    rows.push(hdr_bar(t!("Reference mapping"), t!("Standard native G22 model"), hdr_math::Tuning::NEUTRAL));
+    rows.push(hdr_bar(t!("Adjusted mapping"), t!("Modeled RGB swatches, not a display measurement"), model));
+    rows.push(Row::Info { label: t!("Output status").into(),
+        value: t!("Preview only: managed HDR tuning and readback are unavailable.").into() });
+    rows.push(action_row("disp-hdr-preview-reset", icons::RESTORE, t!("Reset HDR preview to standard"),
+        act(move |bp,f,ctx| hdr_change(bp,f,ctx,shown,HdrAction::Reset))));
+}
+
+#[cfg(test)]
+mod hdr_preview_tests {
+    use super::*;
+    fn visit() -> Visit {
+        Visit { owner: Default::default(), launch: 3, connection: None, epochs: (1,2),
+            page: 4, page_since: 5, viewport: egui::ViewportId::ROOT }
+    }
+    #[test]
+    fn display_hdr_rows_render_real_mapped_swatches_without_an_apply_action() {
+        let closed = HdrDraft::initial(visit(), 8);
+        let draw = |d| { let mut r = Vec::new(); hdr_rows(&mut r, d, true); r };
+        let closed_rows = draw(closed);
+        assert!(matches!(&closed_rows[..], [Row::Toggle {key, on:false, ..}] if key == HDR_DISCLOSURE));
+        let opened = closed.next(HdrAction::Toggle).unwrap();
+        let manual = opened.next(HdrAction::Parameter(2,0)).unwrap();
+        for d in [opened, manual, manual.next(HdrAction::Reset).unwrap()] {
+            let rows = draw(d);
+            assert_eq!(rows.iter().filter(|r| matches!(r, Row::Choice {..})).count(), 5);
+            let actions: Vec<_> = rows.iter().filter_map(|r| match r {
+                Row::Button {key,..} => Some(key.as_str()), _ => None,
+            }).collect();
+            assert_eq!(actions, vec!["disp-hdr-preview-reset"]);
+            let bands: Vec<_> = rows.iter().filter_map(|r| match r {
+                Row::StorageBar {segments,..} => Some(segments), _ => None,
+            }).collect();
+            assert_eq!(bands.len(), 2);
+            assert_eq!(bands[0].len(), HDR_KNOTS.len());
+            assert_eq!(bands[1].len(), HDR_KNOTS.len());
+            assert_eq!(bands[0] == bands[1], d.steps == HDR_STD);
+            let t = hdr_math::Tuning::from_steps(d.steps).unwrap();
+            for ((fraction,actual),knot) in bands[1].iter().zip(HDR_KNOTS) {
+                let [r,g,b] = t.swatch(knot);
+                assert_eq!(*fraction, 1.0 / HDR_KNOTS.len() as f32);
+                assert_eq!(*actual, Color32::from_rgb(r,g,b));
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_preview_edits_reset_and_discard_match_the_original_swatches() {
+        let closed = HdrDraft::initial(visit(), 8);
+        assert!(closed.next(HdrAction::Preset(1)).is_none());
+        let standard = closed.next(HdrAction::Toggle).unwrap();
+        let soft = standard.next(HdrAction::Preset(1)).unwrap();
+        assert_eq!(hdr_math::Tuning::from_steps(soft.steps), Some(hdr_math::Tuning::SOFT));
+        for (i, v) in [(0,12), (1,5), (2,0), (3,19)] {
+            let n = standard.next(HdrAction::Parameter(i,v)).unwrap();
+            let changed = hdr_math::Tuning::from_steps(n.steps).unwrap();
+            assert!(HDR_KNOTS.iter().any(|&k| changed.swatch(k) != hdr_math::Tuning::NEUTRAL.swatch(k)));
+            let reset = n.next(HdrAction::Reset).unwrap();
+            assert_eq!(reset.steps, HDR_STD);
+            assert_ne!(reset.revision, standard.revision);
+            assert_eq!(reset.next(HdrAction::Toggle).unwrap().open, false);
+        }
+        assert_eq!(soft.next(HdrAction::Toggle).unwrap().steps, HDR_STD);
+        assert!(soft.next(HdrAction::Parameter(4, 0)).is_none());
+        assert!(soft.next(HdrAction::Parameter(3, 21)).is_none());
+        assert!(soft.next(HdrAction::Preset(2)).is_none());
+        assert!(HdrDraft {revision:u64::MAX, ..soft}.next(HdrAction::Reset).is_none());
+    }
+
+    #[test]
+    fn hdr_preview_drafts_do_not_cross_visits_or_wakes() {
+        let ctx = egui::Context::default();
+        let a = HdrDraft::initial(visit(), 22).next(HdrAction::Toggle).unwrap()
+            .next(HdrAction::Preset(1)).unwrap();
+        let id = hdr_draft_id(&ctx);
+        ctx.data_mut(|d| d.insert_temp(id, a));
+        assert_eq!(hdr_draft(&ctx, a.visit, a.wake), a);
+        for next in [Visit {page:99,..a.visit}, Visit {launch:99,..a.visit},
+                     Visit {epochs:(99,99),..a.visit}, Visit {connection:Some(99),..a.visit}] {
+            ctx.data_mut(|d| d.insert_temp(id, a));
+            assert!(!hdr_draft(&ctx, next, 22).open);
+            assert!(!hdr_draft(&ctx, a.visit, 22).open);
+        }
+        ctx.data_mut(|d| d.insert_temp(id, a));
+        assert!(!hdr_draft(&ctx, a.visit, 23).open);
+        assert!(!hdr_draft(&ctx, a.visit, 22).open);
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

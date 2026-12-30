@@ -353,8 +353,9 @@ impl GameAudioReadback {
         let ctx=ctx.clone();
         let wake=current_wake_epoch();
         let deadline=now+AUDIO_EXPIRES;
+        let drawn_at=choice.ticket.started_at;
         f.app._rt.spawn(async move {
-            let sample=settings_audio_execute(&request,&expected,&visit,output_guard.as_ref(),Some((invocation.as_ref(),wake,deadline)),input_idle.as_deref()).await
+            let sample=settings_audio_execute(&request,&expected,&visit,output_guard.as_ref(),Some((invocation.as_ref(),wake,deadline)),input_idle.as_deref(),drawn_at).await
                 .map_err(|_|AudioSampleError::Unavailable);
             let edit=if sample.is_ok(){AudioEditOutcome::Confirmed{preferred_sink:None,dock:None}}else{AudioEditOutcome::Unconfirmed};
             let mut packet=AudioProbeSnapshot::new(ticket,sample,Some(edit));
@@ -8108,10 +8109,16 @@ async fn settings_audio_execute(
     output_guard:Option<&SettingsOutputWriteGuard>,
     game_invocation: Option<(&std::sync::atomic::AtomicBool,u64,Instant)>,
     input_idle: Option<&std::sync::atomic::AtomicBool>,
+    drawn_at: Instant,
 ) -> Result<SampledAudio, ()> {
     use std::sync::atomic::Ordering;
     let game_input = game_invocation.is_some() && request.target.kind == SettingsAudioKind::Input;
+    let output_gain = request.target.kind == SettingsAudioKind::Output
+        && matches!(&request.edit, SettingsAudioEdit::Gain { .. });
+    // Mono changes the graph independently of the Settings writer. Do not
+    // carry an old gain intent over even a completed A->B->A cutover.
     let live = || visit_live.load(Ordering::Acquire)
+        && (!output_gain || audio_mixer::mono::mixer_read_current(drawn_at))
         && (!game_input || input_idle.is_some_and(|ticket| ticket.load(Ordering::Acquire))
             && recording::RecordingManager::qam_input_route_idle())
         && game_invocation.is_none_or(|(lease,wake,deadline)|lease.load(Ordering::Acquire)
@@ -8120,6 +8127,8 @@ async fn settings_audio_execute(
     if !live() { return Err(()); }
     let before = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
     if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
+    let mut output_receipt = audio_mixer::SettingsOutputReceiptFence::default();
+    if !output_receipt.observe(request, &before.graph.verified, &before.graph.verified) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
     let clear_args = if clear { Some(request.clear_default_if_fresh(&before.graph.verified).ok_or(())?) } else { None };
     let args = if clear { None } else { Some(request.command_if_fresh(&before.graph.verified).ok_or(())?) };
@@ -8196,7 +8205,9 @@ async fn settings_audio_execute(
     for attempt in 0..5 {
         if !live() { return Err(()); }
         let after = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
-        if after.graph.routes.server != expected.server || !live() { return Err(()); }
+        if after.graph.routes.server != expected.server || !live()
+            || !output_receipt.observe(request, &before.graph.verified, &after.graph.verified)
+            || output_gain && !expected.confirms(&after.graph.routes, request) { return Err(()); }
         if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
             && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
             return Ok(after);
@@ -8227,6 +8238,7 @@ fn submit_settings_audio(
         let Some(current) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == drawn) else { return; };
         let Some(graph)=current.graph.as_ref() else{return;};
         let expected=graph.routes.clone();
+        let drawn_at=current.ticket.started_at;
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         let output_guard=if request.target.kind==SettingsAudioKind::Output {
             let Some(default)=graph.verified.current(SettingsAudioKind::Output) else{return;};
@@ -8257,7 +8269,7 @@ fn submit_settings_audio(
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref(),None,None).await.map_err(|_| AudioSampleError::Unavailable);
+            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref(),None,None,drawn_at).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);

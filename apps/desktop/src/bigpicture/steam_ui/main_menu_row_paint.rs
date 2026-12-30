@@ -56,6 +56,20 @@ pub(super) enum MenuPane {
     RunningControls,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuTitle {
+    Ordinary,
+    SteamGame,
+    Shortcut,
+}
+
+// Preserve the existing standalone headless caller's Steam/ordinary contract.
+impl From<bool> for MenuTitle {
+    fn from(running_title: bool) -> Self {
+        if running_title { Self::SteamGame } else { Self::Ordinary }
+    }
+}
+
 impl MenuPane {
     fn row_insets(self, width: f32, scale: f32) -> (f32, f32) {
         match self {
@@ -87,6 +101,68 @@ pub(super) fn menu_trailing_inset(room: f32, measured: f32, preferred: f32, mini
 #[allow(clippy::too_many_arguments)]
 pub(super) fn menu_label_top(top: f32, height: f32, measured_h: f32) -> f32 {
     top + ((height - measured_h) * 0.5).max(0.0)
+}
+
+fn menu_label_gap(pane: MenuPane, geometry_s: f32, focus_t: f32) -> f32 {
+    if matches!(pane, MenuPane::Root) {
+        36.0 * geometry_s + 3.4 * geometry_s * focus_t
+    } else {
+        30.0 * geometry_s
+    }
+}
+
+fn disclosure_width(p: &Painter, row_width: f32, geometry_s: f32, mark: &str) -> f32 {
+    paint::text_width(p, mark, w::font_medium(SpTypography::ACTIVITY_META * geometry_s))
+        .min(row_width * 0.28)
+}
+
+fn menu_label_fit(
+    room: f32, measured: f32, size: f32, right_pad: f32, geometry_s: f32,
+    compressed_title: bool,
+) -> (f32, f32) {
+    let pad = menu_trailing_inset(room, measured, right_pad, 6.0 * geometry_s);
+    let width = (room - pad).max(1.0);
+    let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
+    // A very narrow title column still needs a glyph plus the ellipsis.
+    let fitted = if compressed_title { fitted.min((width / 1.5).max(1.0)) } else { fitted };
+    (width, fitted)
+}
+
+fn shortcut_title_galley(
+    p: &Painter, label: &str, width: f32, size: f32, rows: usize, color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), w::font(size), color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    p.layout_job(job)
+}
+
+/// The owning shortcut can occupy two title lines. Reserve the height before
+/// registering hit targets, at the largest focus transform, never from an
+/// animated font size or from the length in bytes. Keep the ordinary slot if
+/// a very short viewport cannot show the two lines together.
+pub(super) fn shortcut_title_row_height(
+    p: &Painter, width: f32, s: f32, label: &str, mark: &str, base: f32, view: f32,
+) -> f32 {
+    let g = menu_content_geometry_scale(width, s);
+    let (left, right) = MenuPane::Root.row_insets(width, g);
+    let mark_w = disclosure_width(p, width, g, mark);
+    let mark_gap = if mark_w > 0.0 { 8.0 * g } else { 0.0 };
+    let room = width - mark_w - mark_gap - (left + menu_label_gap(MenuPane::Root, g, 1.0));
+    let size = SpTypography::MENU_ITEM * s * 1.1;
+    let measured = paint::text_width(p, label, w::font(size));
+    let (width, fitted) = menu_label_fit(room, measured, size, right, g, g < s);
+    if measured * fitted / size <= width + 0.01 {
+        return base;
+    }
+    let text = shortcut_title_galley(p, label, width, fitted, 2, Color32::PLACEHOLDER);
+    let needed = text.size().y + 8.0 * s;
+    if text.rows.len() == 2 && needed <= view.max(base) {
+        base.max(needed)
+    } else {
+        base
+    }
 }
 
 // Measure the actual medium-weight controls text at the largest focused
@@ -187,7 +263,7 @@ pub(super) fn paint_main_menu_row_face(
     icon: &str,
     danger: bool,
     active_route: bool,
-    running_title: bool,
+    title: impl Into<MenuTitle>,
     focused: bool,
     glow: f32,
     high_contrast: bool,
@@ -288,6 +364,8 @@ pub(super) fn paint_main_menu_row_face(
 
     // Only a running-game disclosure caret or the verified Settings update
     // indicator is accepted at the shared desktop/headless paint boundary.
+    let title = title.into();
+    let running_title = title != MenuTitle::Ordinary;
     let settings_mark = matches!(pane, MenuPane::Root)
         && !running_title && icon == icons::GEAR && end_mark == "!";
     let disclosure = matches!(pane, MenuPane::Root)
@@ -321,20 +399,14 @@ pub(super) fn paint_main_menu_row_face(
 
     let mark_font = w::font_medium(SpTypography::ACTIVITY_META * geometry_s);
     let mark_w = if disclosure {
-        paint::text_width(p, end_mark, mark_font.clone()).min(rect.width() * 0.28)
+        disclosure_width(p, rect.width(), geometry_s, end_mark)
     } else {
         0.0
     };
     let mark_gap = if mark_w > 0.0 { 8.0 * geometry_s } else { 0.0 };
 
     // Keep a single icon/label column through the focus animation (x=60 idle, x=63.4 at 1.1x).
-    let label_x = rect.left()
-        + pad_left
-        + if matches!(pane, MenuPane::Root) {
-            36.0 * geometry_s + 3.4 * geometry_s * focus_t
-        } else {
-            30.0 * geometry_s
-        };
+    let label_x = rect.left() + pad_left + menu_label_gap(pane, geometry_s, focus_t);
     // Official SteamOS Left Main Menu (`Heading-small`) uses Regular 400 weight (`18px/22px`),
     // while RunningControls keeps medium emphasis.
     let label_font = |sz: f32| match pane {
@@ -344,15 +416,9 @@ pub(super) fn paint_main_menu_row_face(
     let size = SpTypography::MENU_ITEM * s * content_scale;
     let measured = paint::text_width(p, label, label_font(size));
     let room = rect.right() - mark_w - mark_gap - label_x;
-    let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * geometry_s);
-    let width = (room - pad_right).max(1.0);
-    let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
-    // A physically squeezed text column must fit at least an ordinary glyph
-    // plus the elision mark. Do not reduce typography in the normal case or
-    // merely because the full title is long.
-    let fitted = if compressed && running_title {
-        fitted.min((width / 1.5).max(1.0))
-    } else { fitted };
+    let (width, fitted) = menu_label_fit(
+        room, measured, size, pad_right, geometry_s, compressed && running_title,
+    );
     let label_bounds = Rect::from_min_max(
         pos2(label_x, rect.top()),
         pos2(label_x + width, rect.bottom()),
@@ -365,7 +431,17 @@ pub(super) fn paint_main_menu_row_face(
     } else {
         cy
     };
-    if running_title || measured * fitted / size <= width + 0.01 {
+    let shortcut_wrap = if title == MenuTitle::Shortcut && measured * fitted / size > width + 0.01 {
+        let g = shortcut_title_galley(p, label, width, fitted, 2, fg);
+        (g.rows.len() == 2 && g.size().y <= (rect.height() - 8.0 * s).max(0.0) + 0.01)
+            .then_some(g)
+    } else {
+        None
+    };
+    if let Some(galley) = shortcut_wrap {
+        let y = menu_label_top(rect.top(), rect.height(), galley.size().y);
+        label_painter.galley(pos2(label_x, y), galley, fg);
+    } else if running_title || measured * fitted / size <= width + 0.01 {
         paint::line(
             &label_painter,
             pos2(label_x, label_cy),

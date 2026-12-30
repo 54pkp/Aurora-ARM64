@@ -624,8 +624,10 @@ fn charge_recovery_mode(
 ) -> Option<ChargeEditMode> {
     let policy = configured?;
     let actual = writable_pct?;
-    retry_ticket.map(ChargeEditMode::Retry).or_else(||
-        (policy.expected_readback_pct() != actual).then_some(ChargeEditMode::ApplyConfigured))
+    // Keep an unconfirmed receipt visible, but do not offer another request
+    // if a fresh device reading already equals the saved effective setting.
+    if policy.expected_readback_pct() == actual { return None; }
+    Some(retry_ticket.map_or(ChargeEditMode::ApplyConfigured, ChargeEditMode::Retry))
 }
 
 fn charge_enabled_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, change: Act) -> Row {
@@ -1741,6 +1743,7 @@ fn retryable_charge(
     current: &armada_power::ChargeCapability,
 ) -> bool {
     !j.evidence.expired && prefs.same_charge(j.saved)
+        && current.threshold_pct != j.request.policy.expected_readback_pct()
         && retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, prefs.charge, ticket,
             current.generation == j.request.before.generation)
 }
@@ -1794,6 +1797,24 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         && p.wake == scope.wake && p.charge == Some(next)) else { return };
     spawn_hardware_charge_limit(f,ctx,gate,saved,armada_power::ChargeRequest{ticket,before:cap,policy:next});
 }
+// The worker's last authority check precedes publication. A wake, AC
+// revision, or saved-preference revision may change before the UI lock is
+// acquired, without allocating a newer ticket. Retire that receipt while
+// still releasing the pending guard for the request that actually returned.
+#[cfg(any(test, target_os = "linux"))]
+fn scoped_charge_completion(
+    result: armada_power::ChargeResult,
+    saved: PowerPreferenceReadback,
+    observed: Option<PowerPreferenceReadback>,
+    scope_live: bool,
+) -> armada_power::ChargeResult {
+    if scope_live && observed.is_some_and(|p| p.same_charge(saved)) {
+        result
+    } else {
+        armada_power::ChargeResult::Stale
+    }
+}
+
 fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
     saved: PowerPreferenceReadback, request: armada_power::ChargeRequest) {
     #[cfg(target_os = "linux")]
@@ -1822,8 +1843,14 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
             ctx.data_mut(|d| {
                 if CHARGE_REQUEST.load(Ordering::Acquire) != request.ticket
                     || d.get_temp::<ChargeJournal>(journal_key())
-                        .is_none_or(|j| j.scope != scope || j.request != request || j.result.is_some())
+                        .is_none_or(|j| j.scope != scope || j.request != request
+                            || !j.saved.same_charge(saved) || j.result.is_some())
                 { return; }
+                let scope_live = gate.source_ready() && gate.current()
+                    && gate.power_current(|key| d.get_temp(key));
+                let result = scoped_charge_completion(
+                    result, saved, d.get_temp::<PowerPreferenceReadback>(preference_key()), scope_live,
+                );
                 d.insert_temp(journal_key(), ChargeJournal {
                     scope, saved, request, result: Some(result),
                     evidence: ChargeReceiptEvidence::default(),
@@ -2355,6 +2382,29 @@ mod w16_charge_pref_tests{
     }
 
     #[test]
+    fn w52_m26s_charge_completion_rechecks_scope_and_saved_revision() {
+        use armada_power::ChargeResult::{AlreadyObserved, Applied, Stale, Unconfirmed};
+        let saved = PowerPreferenceReadback {
+            visit: 3, wake: 4, sampled: Instant::now(), charge_revision: 5, sleep_revision: 6,
+            charge: Some(armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 }),
+            sleep: None,
+        };
+        let changed_then_restored = PowerPreferenceReadback { charge_revision: 7, ..saved };
+        let new_visit = PowerPreferenceReadback { visit: 8, ..saved };
+        let new_wake = PowerPreferenceReadback { wake: 9, ..saved };
+        let missing_policy = PowerPreferenceReadback { charge: None, ..saved };
+        let unrelated_sleep_revision = PowerPreferenceReadback { sleep_revision: 8, ..saved };
+        for result in [Applied(80), AlreadyObserved(80), Unconfirmed(Some(70)), Stale] {
+            assert_eq!(scoped_charge_completion(result, saved, Some(saved), true), result);
+            assert_eq!(scoped_charge_completion(result, saved, Some(unrelated_sleep_revision), true), result);
+            for observed in [None, Some(changed_then_restored), Some(new_visit), Some(new_wake), Some(missing_policy)] {
+                assert_eq!(scoped_charge_completion(result, saved, observed, true), Stale);
+            }
+            assert_eq!(scoped_charge_completion(result, saved, Some(saved), false), Stale);
+        }
+    }
+
+    #[test]
     fn w42_charge_receipt_strips_stale_values_and_expires_replaced_device() {
         use armada_power::ChargeResult::*;
         use ChargeReceiptView::*;
@@ -2425,6 +2475,7 @@ mod w16_charge_pref_tests{
         assert_eq!(charge_recovery_mode(Some(configured), Some(70), None), Some(ApplyConfigured));
         assert_eq!(charge_recovery_mode(Some(configured), Some(85), None), None);
         assert_eq!(charge_recovery_mode(Some(configured), Some(70), Some(7)), Some(Retry(7)));
+        assert_eq!(charge_recovery_mode(Some(configured), Some(85), Some(7)), None);
         assert_eq!(charge_recovery_mode(Some(configured), None, Some(7)), None);
         assert_eq!(charge_recovery_mode(None, Some(70), None), None);
 
@@ -2432,6 +2483,7 @@ mod w16_charge_pref_tests{
         let full = armada_power::ChargeLimitPolicy { threshold_pct: 100, ..configured };
         for no_limit in [off, full] {
             assert_eq!(charge_recovery_mode(Some(no_limit), Some(100), None), None);
+            assert_eq!(charge_recovery_mode(Some(no_limit), Some(100), Some(7)), None);
             assert_eq!(charge_recovery_mode(Some(no_limit), Some(85), None), Some(ApplyConfigured));
         }
         assert_eq!(off.threshold_pct, 85);

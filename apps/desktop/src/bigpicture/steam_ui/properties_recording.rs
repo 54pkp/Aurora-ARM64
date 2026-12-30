@@ -7,7 +7,7 @@
                 recording_replay_instruction, recording_property_input_pass, recording_live_label, recording_save_status,
                 recording_storage_issue,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
-                recording_property_replay_retention, RecordingPropertyPickerWitness,
+                recording_property_replay_retention, RecordingPropertyPickerParent, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
@@ -45,7 +45,7 @@
                 .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), Default::default()));
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
             let observed_policy = manager_available.then(|| try_recording_property_policy(owner,id)).flatten();
-            let policy_known=observed_policy.is_some();
+            let policy_known = observed_policy.is_some_and(|result| result.is_ok());
             let policy = observed_policy.unwrap_or(Err("Capture settings unavailable"));
             let property_available=manager_available && policy_known;
             let presentation = recording_property_presentation(master_mode, manager_available, observed_policy);
@@ -65,6 +65,8 @@
             let key = super::super::recording_policy_dropdown_key();
             let input_key = key.with("input");
             let witness_key = key.with("preference-picker-witness");
+            let body_layout_key = key.with("complete-parent-layout");
+            let picker_parent_key = key.with("open-parent-layout");
             let availability_key = key.with("manager-availability");
             let availability_scope=Id::new((id,owner,f.app.state.launch_epoch,bp.page_since.to_bits(),
                 bp.page_focus_epoch,ui.ctx().viewport_id()));
@@ -126,32 +128,51 @@
                 focus.moved = true;
                 focus.set_first_page_entry(false);
             };
-            let (current, witness) = ui.ctx().data(|d| (d.get_temp::<RecordingPolicyDropdown>(key),
-                d.get_temp::<RecordingPropertyPickerWitness>(witness_key)));
+            let parent_geometry = preference_opener.map(|scope| scope.with((
+                orig_view.min.x.to_bits(), orig_view.min.y.to_bits(),
+                orig_view.max.x.to_bits(), orig_view.max.y.to_bits(),
+                clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits(),
+                s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+            )));
+            let (current, witness, picker_parent) = ui.ctx().data(|d| (
+                d.get_temp::<RecordingPolicyDropdown>(key),
+                d.get_temp::<RecordingPropertyPickerWitness>(witness_key),
+                d.get_temp::<RecordingPropertyPickerParent>(picker_parent_key)
+                    .and_then(|parent| parent.reobserve(parent_geometry, frame)),
+            ));
             let input_unfenced = !focus_rebased && !retired_dropdown && !controller_handoff
                 && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
             let mut dropdown = current.filter(|sheet| !controller_handoff
                 && live_scope.is_some_and(|scope|
                     scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
-                && policy_ready
+                && policy_ready && picker_parent.is_some()
                 && witness.is_some_and(|shown| shown.is_current(preference_opener, identity)));
-            let picker_retired = current.is_some() && dropdown.is_none();
+            // Physical Back removes the sheet before this body paints. The
+            // surviving witness retires the old touch and preserves scroll
+            // only for that exact still-visible opener.
+            let picker_retired = (current.is_some() || witness.is_some()) && dropdown.is_none();
             if picker_retired {
                 ui.ctx().data_mut(|d| {
                     d.remove::<RecordingPolicyDropdown>(key);
                     d.remove::<PropertiesDropdownInput>(input_key);
                     d.remove::<RecordingPropertyPickerWitness>(witness_key);
+                    d.remove::<RecordingPropertyPickerParent>(picker_parent_key);
                 });
                 // The shared temp key can still hold another game's picker.
                 // Retiring it must not steal this page's current rail/row focus.
                 if witness.is_some_and(|shown| shown.owns_opener(preference_opener)) {
+                    if let Some(parent) = picker_parent {
+                        restore_properties_scroll(bp, parent.offset);
+                    }
+                    retire_recording_input(ui.ctx());
                     let next = recording_property_exit_focus(property_view_clear(bp, ui, id, has_inline_confirm),
                         policy_ready, policy_id, settings_id);
                     reset_recording_focus(&mut bp.focus, next);
                 }
             }
-            if let Some(mut sheet) = dropdown.take() {
+            if let (Some(mut sheet), Some(parent)) = (dropdown.take(), picker_parent) {
+                restore_properties_scroll(bp, parent.offset);
                 // Same focused owner/app/visit and unchanged original choice.
                 // Exclusive modal body; no other recording action can run.
                 let mut input = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownInput>(input_key)).unwrap_or_default();
@@ -182,6 +203,7 @@
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(key, sheet);
                         d.insert_temp(input_key, input);
+                        d.insert_temp(picker_parent_key, parent);
                     });
                 } else {
                     if let SpDropdownOutcome::Selected(i) = outcome
@@ -197,7 +219,7 @@
                         let hold_now=refreshed.as_ref().and_then(|(_,_,live,_)|
                             recording_property_policy_hold(id,launch_now.map(|(_,game,_)|game),live));
                         let live_policy=try_recording_property_policy(owner_now,id);
-                        let available_now=global_now.is_some() && live_policy.is_some();
+                        let available_now = global_now.is_some() && live_policy.is_some_and(|result| result.is_ok());
                         let scope_now = property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
                         let current = (global_now == Some(global_mode) && global_mode != RecordingMode::Off
                             && recording_property_presentation_is_current(preference_scope, scope_now,
@@ -227,7 +249,9 @@
                         d.remove::<RecordingPolicyDropdown>(key);
                         d.remove::<PropertiesDropdownInput>(input_key);
                         d.remove::<RecordingPropertyPickerWitness>(witness_key);
+                        d.remove::<RecordingPropertyPickerParent>(picker_parent_key);
                     });
+                    retire_recording_input(ui.ctx());
                     // Restore only a real opener after the terminal reread.
                     // The master can turn Off or the signed page can retire
                     // during this picker; never leave stale policy focus.
@@ -246,10 +270,14 @@
                         });
                     let next=recording_property_exit_focus(property_view_clear(bp,ui,id,has_inline_confirm),
                         ready_now,policy_id,settings_id);
-                    reset_recording_focus(&mut bp.focus, next);
+                    if let (Some(next), Some(scope)) = (next, live_scope) {
+                        queue_properties_picker_return(bp, ui.ctx(), scope, f.app.state.launch_epoch, next);
+                    } else {
+                        reset_recording_focus(&mut bp.focus, None);
+                    }
                     ui.ctx().request_repaint();
                 }
-                return (y - top + 36.0 * s).max(orig_view.height());
+                return parent.extent;
             }
             // Preferences describe intent, not a live grant. Only a matched,
             // current game launch may describe a recording or supply runtime rows.
@@ -683,9 +711,13 @@
                             Some(policy_cue),Some(policy_value),false,s).activated)
                 }
             };
+            let prior_parent = ui.ctx().data(|d| d.get_temp::<RecordingPropertyPickerParent>(body_layout_key))
+                .and_then(|parent| parent.reobserve(parent_geometry, frame));
             if policy_act && recording_property_input_pass(ui.ctx())
-                && let (Some(scope), Ok(initial), Some(identity), Some(opener)) =
-                    (live_scope, policy, identity, preference_opener)
+                && let (Some(scope), Ok(initial), Some(identity), Some(opener), Some(geometry), Some(prior_parent)) =
+                    (live_scope, policy, identity, preference_opener, parent_geometry, prior_parent)
+                && let Some(parent) = RecordingPropertyPickerParent::new(
+                    geometry, frame, prior_parent.extent, orig_view.height(), bp.scroller("page").pos)
             {
                 // This activation opens a chooser only; no mode or capture write.
                 bp.focus.take_press();
@@ -693,10 +725,11 @@
                     d.insert_temp(key, RecordingPolicyDropdown { owner: scope.owner, app_id: id,
                         visit: scope.visit, initial, frame });
                     d.insert_temp(witness_key, RecordingPropertyPickerWitness::new(opener, identity));
+                    d.insert_temp(picker_parent_key, parent);
                     d.remove::<PropertiesDropdownInput>(input_key);
                 });
                 ui.ctx().request_repaint();
-                return (y - top + 36.0 * s).max(orig_view.height());
+                return parent.extent;
             }
 
             // Narrow native windows and large text can leave OdinWide.
@@ -1087,6 +1120,15 @@
                     bp.open(Page::Media(id), f.now);
                 }
             }
+            // Publish only from the ordinary fully arranged body. The
+            // open/closed picker never supplies a replacement extent.
+            let body_parent = parent_geometry.filter(|_| clean_input && recording_property_input_pass(ui.ctx()))
+                .and_then(|geometry| RecordingPropertyPickerParent::new(geometry, frame,
+                    (y - top + 36.0 * s).max(orig_view.height()), orig_view.height(), bp.scroller("page").pos));
+            ui.ctx().data_mut(|d| match body_parent {
+                Some(parent) => d.insert_temp(body_layout_key, parent),
+                None => { d.remove::<RecordingPropertyPickerParent>(body_layout_key); }
+            });
             if let Some((binding, origin_scroll)) = discard_opening {
                 // Capture the body's real final extent (the ordinary
                 // Properties return expression below the include). The

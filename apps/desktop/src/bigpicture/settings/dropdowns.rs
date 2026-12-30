@@ -957,8 +957,12 @@ pub(super) fn try_open_osk_position_row(
         return false;
     }
     let eligible = osk_position_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx);
+    if !eligible || ctx.viewport_id() != egui::ViewportId::ROOT {
+        return false;
+    }
+    osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx).publish(ctx);
     let live = bp.settings.osk_prefs.position;
-    if !bp.settings.osk_position_dropdown.open(ctx, eligible, live) {
+    if !bp.settings.osk_position_dropdown.open(ctx, true, live) {
         return false;
     }
     restore_osk_position_row_focus(bp);
@@ -3581,12 +3585,16 @@ pub(super) fn resolve_osk_position_dropdown(
     if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open() {
         return;
     }
+    osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ui.ctx()).publish(ui.ctx());
     let live = bp.settings.osk_prefs.position;
     match bp.settings.osk_position_dropdown.draw_with_batch(ui, screen, scale, live, i18n::language(), input.dir, input.confirm, input.raw_move) {
         osk_position_dropdown::Outcome::Selected(choice) => {
             restore_osk_position_row_focus(bp);
             let current = bp.settings.osk_prefs.position;
-            if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(current) {
+            if osk_position_dropdown_root(bp) && !ui.ctx().will_discard()
+                && ui.ctx().current_pass_index() == 0 && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+                && let Some(target) = choice.target_for(current)
+            {
                 set_osk_position(&mut bp.settings, ui.ctx(), target, save);
             }
         }
