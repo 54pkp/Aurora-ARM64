@@ -42,6 +42,63 @@ pub(crate) struct MonoSnapshot {
 
 const RECEIPT_AGE: Duration = Duration::from_millis(1800);
 
+// The independent mono worker changes the playback graph without changing the
+// QAM drawer or the master-volume owner. Admit per-app samples only after the
+// exact graph transition settles. This fence provides no device authority.
+#[derive(Default)]
+struct MixerRouteFence {
+    cutover: Option<Instant>,
+    pending: std::collections::BTreeSet<usize>,
+}
+impl MixerRouteFence {
+    fn begin(&mut self, owner: usize, now: Instant) {
+        self.cutover = Some(now);
+        self.pending.insert(owner);
+    }
+    fn settle(&mut self, owner: usize, now: Instant) {
+        if self.pending.remove(&owner) {
+            self.cutover = Some(now);
+        }
+    }
+    fn stable(&self) -> bool { self.pending.is_empty() }
+    fn current(&self, sample: Instant) -> bool {
+        self.stable() && self.cutover.is_none_or(|at| sample >= at)
+    }
+}
+
+// Native production has one session-owned MonoController. Test State fixtures
+// remain independent; the pure fence is tested without starting any worker.
+#[cfg(all(target_os = "linux", not(test)))]
+static MIXER_ROUTE: Mutex<MixerRouteFence> = Mutex::new(MixerRouteFence { cutover: None, pending: std::collections::BTreeSet::new() });
+
+#[cfg(target_os = "linux")]
+fn mixer_route_begin(shared: &Arc<Shared>) {
+    #[cfg(not(test))]
+    if let Ok(mut route) = MIXER_ROUTE.lock() { route.begin(Arc::as_ptr(shared) as usize, Instant::now()); }
+    #[cfg(test)] let _ = shared;
+}
+
+#[cfg(target_os = "linux")]
+fn mixer_route_settle(shared: &Arc<Shared>) {
+    #[cfg(not(test))]
+    if let Ok(mut route) = MIXER_ROUTE.lock() { route.settle(Arc::as_ptr(shared) as usize, Instant::now()); }
+    #[cfg(test)] let _ = shared;
+}
+
+pub(in crate::bigpicture) fn mixer_read_current(sample: Instant) -> bool {
+    #[cfg(all(target_os = "linux", not(test)))]
+    { MIXER_ROUTE.lock().is_ok_and(|route| route.current(sample)) }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    { let _ = sample; true }
+}
+
+pub(in crate::bigpicture) fn mixer_stable() -> bool {
+    #[cfg(all(target_os = "linux", not(test)))]
+    { MIXER_ROUTE.lock().is_ok_and(|route| route.stable()) }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    { true }
+}
+
 #[derive(Debug, Default)]
 struct State {
     desired: bool,
@@ -177,6 +234,7 @@ impl MonoController {
         if !accepted { return; }
         #[cfg(target_os = "linux")]
         {
+            mixer_route_begin(&self.shared);
             // No thread even for an initial explicit Off. After a failure a
             // completed worker can be replaced only by an explicit request.
             if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -186,13 +244,14 @@ impl MonoController {
                 if !enabled {
                     let revision = state.revision;
                     state.finish(revision, None);
+                    mixer_route_settle(&self.shared);
                     return;
                 }
                 let shared = self.shared.clone();
                 match std::thread::Builder::new().name("aurora-mono-route".into())
                     .spawn(move || worker(shared)) {
                     Ok(handle) => self.worker = Some(handle),
-                    Err(_) => { let revision = state.revision; state.finish(revision, Some(MonoFailure::Activation)); }
+                    Err(_) => { let revision = state.revision; state.finish(revision, Some(MonoFailure::Activation)); mixer_route_settle(&self.shared); }
                 }
             }
         }
@@ -208,6 +267,8 @@ impl MonoController {
 impl Drop for MonoController {
     fn drop(&mut self) {
         if let Ok(mut state) = self.shared.state.lock() {
+            #[cfg(target_os = "linux")]
+            if state.desired || state.pending || state.receipt.is_some() { mixer_route_begin(&self.shared); }
             state.closed = true;
             state.desired = false;
             state.revision = state.revision.wrapping_add(1);
@@ -227,10 +288,11 @@ fn worker(shared: Arc<Shared>) {
                 if s.pending {
                     let rev = s.revision;
                     s.finish(rev, None);
+                    mixer_route_settle(&shared);
                 }
                 s = match shared.change.wait(s) { Ok(s) => s, Err(_) => return };
             }
-            if s.closed { return; }
+            if s.closed { mixer_route_settle(&shared); return; }
             s.revision
         };
         let current = || shared.state.lock().is_ok_and(|s| s.current(revision));
@@ -251,10 +313,12 @@ fn worker(shared: Arc<Shared>) {
                     if Instant::now() >= deadline {
                         active.retire_restore();
                         s.suspend_receipt(revision);
+                        mixer_route_begin(&shared);
                         failure = Some(MonoFailure::Readback);
                         break;
                     }
                     if !s.confirm(revision, confirmed_at) { break; }
+                    mixer_route_settle(&shared);
                     let Ok((s, _)) = shared.change.wait_timeout(s, Duration::from_millis(400)) else { break };
                     if !s.current(revision) { break; }
                 }
@@ -265,6 +329,7 @@ fn worker(shared: Arc<Shared>) {
                     {
                         let Ok(mut s) = shared.state.lock() else { break };
                         if !s.suspend_receipt(revision) { break; }
+                        mixer_route_begin(&shared);
                     }
                     // A torn/unavailable sample warrants at most one read-only
                     // resample inside the original receipt's lifetime. Never
@@ -289,11 +354,12 @@ fn worker(shared: Arc<Shared>) {
             }
             // Don't continue painting an enabled receipt while its owner's
             // teardown is underway, including an explicit Off generation.
-            if let Ok(mut s) = shared.state.lock() { s.retire_receipt(revision); }
+            if let Ok(mut s) = shared.state.lock() { s.retire_receipt(revision); mixer_route_begin(&shared); }
             if !active.release() { failure = Some(MonoFailure::Cleanup); }
         }
         let Ok(mut s) = shared.state.lock() else { return };
         s.finish_release(revision, failure);
+        if s.closed || !s.pending { mixer_route_settle(&shared); }
         if s.closed { return; }
     }
 }
@@ -301,6 +367,36 @@ fn worker(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_m24f_mono_route_sample_fence_requires_post_settlement_evidence() {
+        let start = Instant::now();
+        let mut fence = MixerRouteFence::default();
+        assert!(fence.current(start));
+        let on = start + Duration::from_millis(1);
+        fence.begin(1, on);
+        assert!(!fence.current(start));
+        assert!(!fence.current(on));
+        let settled = on + Duration::from_millis(1);
+        fence.settle(1, settled);
+        assert!(!fence.current(on));
+        assert!(fence.current(settled));
+        // Routine same-route confirmations must not retire admitted evidence.
+        fence.settle(1, settled + Duration::from_millis(1));
+        assert!(fence.current(settled));
+        // Torn readback/recovery with numerically identical nodes is a new
+        // trustworthy sample boundary, never old receipt/gesture recovery.
+        let gap = settled + Duration::from_millis(2);
+        fence.begin(1, gap);
+        fence.begin(2, gap);
+        assert!(!fence.current(settled));
+        let off = gap + Duration::from_millis(1);
+        fence.settle(1, off);
+        assert!(!fence.current(off), "old cleanup cannot settle newer owner");
+        fence.settle(2, off);
+        assert!(!fence.current(gap));
+        assert!(fence.current(off));
+    }
+
     #[test]
     fn w50_mono_controller_is_off_by_default_and_generation_scoped() {
         fn traits<T: Default + std::fmt::Debug + Send + Sync>() {}
