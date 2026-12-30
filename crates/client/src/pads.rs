@@ -1328,6 +1328,237 @@ pub struct LauncherPadFrame {
     pub pads: Vec<LauncherPadSample>,
 }
 
+/// Published by the Linux reader, not inferred from the number or order of pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakePadTransport { BuiltIn, Usb, Bluetooth, Unknown }
+
+#[cfg(any(not(windows), test))]
+impl WakePadTransport {
+    // Generic SDL "wireless" is not Bluetooth proof. Only classify an already
+    // associated physical sysfs input; a virtual endpoint may claim BUS_USB.
+    fn from_kernel(kernel: Option<&std::path::Path>, bus: impl FnOnce() -> u16) -> Self {
+        if !kernel.is_some_and(|k| k.starts_with("/sys/devices") && !k.starts_with("/sys/devices/virtual")) {
+            return Self::Unknown;
+        }
+        match bus() { 0x0003 => Self::Usb, 0x0005 => Self::Bluetooth, _ => Self::Unknown }
+    }
+    fn with_builtin(self, bound_primary: bool) -> Self {
+        if bound_primary { Self::BuiltIn } else { self }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedPadIdentity {
+    pub device_id: String,
+    pub transport: WakePadTransport,
+}
+
+static WAKE_IDENTITIES: std::sync::RwLock<Vec<ConnectedPadIdentity>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Last observed inventory. Does not start a reader, open devices or grant control.
+pub fn connected_pad_identities() -> Vec<ConnectedPadIdentity> {
+    WAKE_IDENTITIES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(not(windows))]
+fn publish_wake_identities(rows: Vec<ConnectedPadIdentity>) {
+    *WAKE_IDENTITIES.write().unwrap_or_else(|e| e.into_inner()) = rows;
+}
+
+// Prefer proved physical keys across reconnects. If a model lacks a unique
+// hardware token, its real connection ID is safer than rebinding a twin.
+#[cfg(any(not(windows), test))]
+fn wake_inventory<'a>(pads: impl Iterator<Item = (&'a str, u16, u16, WakePadTransport)>)
+    -> Vec<ConnectedPadIdentity>
+{
+    let rows: Vec<_> = pads.map(|(connection, vid, pid, transport)| {
+        let stable = if transport == WakePadTransport::BuiltIn {
+            Some("inputplumber:odin-0".to_owned())
+        } else {
+            connection.split_once("#hw=").and_then(|(_, hw)| {
+                let key = hw.split('#').next()?;
+                (!key.is_empty()).then(|| format!("{vid:04x}:{pid:04x}:hw:{key}"))
+            })
+        };
+        (connection, stable, transport)
+    }).collect();
+    rows.iter().map(|(connection, stable, transport)| {
+        let unique = stable.as_ref().filter(|s|
+            rows.iter().filter(|(_, other, _)| other.as_ref() == Some(*s)).count() == 1);
+        ConnectedPadIdentity {
+            device_id: unique.map_or_else(|| (*connection).to_owned(), Clone::clone),
+            transport: *transport,
+        }
+    }).collect()
+}
+
+/// A bit per control (each stick is one two-axis control). Capture on a
+/// discontinuity; only an actual neutral observation releases its own bit.
+#[cfg(any(not(windows), test))]
+#[derive(Default)]
+struct WakeHeld(u32);
+
+#[cfg(any(not(windows), test))]
+impl WakeHeld {
+    fn mask(&mut self, active: u32, boundary: bool) -> u32 {
+        self.0 = if boundary { active } else { self.0 & active };
+        self.0
+    }
+
+    // Capture physical inputs before game curves, remaps and synthetic input.
+    // Exact raw rest is not required: use the controller's calibrated neutral.
+    fn physical(&mut self, buttons: u16, mut rear: PaddleSample, mut sticks: [i16; 4],
+        mut triggers: [i16; 2], stick_dz: [f32; 2], trigger_dz: f32, boundary: bool)
+        -> (u16, PaddleSample, [i16; 4], [i16; 2])
+    {
+        let mut active = u32::from(buttons);
+        for side in 0..2 {
+            let [x,y] = [sticks[2*side], sticks[2*side+1]].map(|v| f32::from(v) / 32767.);
+            if x.hypot(y) > stick_dz[side] { active |= 1 << (16+side); }
+            if f32::from(triggers[side].max(0)) / 32767. > trigger_dz { active |= 1 << (18+side); }
+        }
+        for (i, held) in rear.physical.iter().enumerate() {
+            if *held { active |= 1 << (20+i); }
+        }
+        let old = self.0;
+        let mask = self.mask(active, boundary);
+        // The boundary/release sample itself remains neutral even when inside
+        // the calibration tolerance but nonzero under a different action curve.
+        let analog = if boundary { 0xf << 16 } else { old };
+        for side in 0..2 {
+            if analog & (1 << (16+side)) != 0 { sticks[2*side..2*side+2].fill(0); }
+            if analog & (1 << (18+side)) != 0 { triggers[side] = 0; }
+        }
+        for i in 0..4 {
+            if mask & (1 << (20+i)) != 0 { rear.physical[i] = false; rear.effective[i] = false; }
+        }
+        (buttons & !(mask as u16), rear, sticks, triggers)
+    }
+
+    fn launcher(&mut self, p: &mut LauncherPadSample, flush: bool) {
+        // Already deadzoned by build_launcher_sample. Keep provenance, glyphs and IDs.
+        let mut active = u32::from(p.buttons);
+        for (bit, held) in [
+            p.lx != 0. || p.ly != 0., p.rx != 0. || p.ry != 0., p.lt > 0., p.rt > 0.,
+            p.misc, p.touchpads[0].down || p.touchpads[0].click, p.touchpads[1].down || p.touchpads[1].click,
+        ].into_iter().enumerate() {
+            if held { active |= 1 << (16+bit); }
+        }
+        let mask = self.mask(active, flush);
+        if flush {
+            *p = LauncherPadSample { id: p.id, glyph_family: p.glyph_family, ..Default::default() };
+            return;
+        }
+        p.buttons &= !(mask as u16);
+        if mask & (1<<16) != 0 { (p.lx,p.ly) = (0.,0.); }
+        if mask & (1<<17) != 0 { (p.rx,p.ry) = (0.,0.); }
+        if mask & (1<<18) != 0 { p.lt = 0.; }
+        if mask & (1<<19) != 0 { p.rt = 0.; }
+        if mask & (1<<20) != 0 { p.misc = false; }
+        for i in 0..2 {
+            if mask & (1 << (21+i)) != 0 { p.touchpads[i] = Default::default(); }
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+#[derive(Default)]
+struct WakeLauncherFence(std::collections::HashMap<u32, WakeHeld>);
+
+#[cfg(any(not(windows), test))]
+impl WakeLauncherFence {
+    fn frame(&mut self, mut pads: Vec<LauncherPadSample>, flush: bool) -> LauncherPadFrame {
+        if flush { self.0.clear(); }
+        for p in &mut pads {
+            if flush { self.0.entry(p.id).or_default().launcher(p, true); }
+            else if let Some(held) = self.0.get_mut(&p.id) { held.launcher(p, false); }
+        }
+        self.0.retain(|id, held| held.0 != 0 && pads.iter().any(|p| p.id == *id));
+        LauncherPadFrame { connected: pads.len(), pads }
+    }
+}
+
+#[cfg(test)]
+mod wake_guard_tests {
+    use super::*;
+
+    #[test]
+    fn m29h_flush_neutral_emits_neutral_without_zero_drop_or_same_tick_clobber() {
+        let mut fence = WakeLauncherFence::default();
+        let mut held = LauncherPadSample { id: 17, buttons: 0x1000, lx: 1., rt: 1.,
+            glyph_family: Some(LauncherGlyphFamily::Xbox), ..Default::default() };
+        let mut other = LauncherPadSample { id: 44, ..Default::default() };
+        let before = fence.frame(vec![held, other], false);
+        assert_eq!(before.pads[0].buttons, 0x1000);
+        for _ in 0..2 {
+            let flushed = fence.frame(vec![held, other], true);
+            assert_eq!(flushed.connected, 2);
+            assert_eq!(flushed.pads, vec![
+                LauncherPadSample { id: 17, glyph_family: held.glyph_family, ..Default::default() },
+                LauncherPadSample { id: 44, ..Default::default() }]);
+        }
+        held.buttons |= 0x0020; // a fresh Back on the still-held A device
+        other.buttons = 0x1000; // a different pad's A remains immediately useful
+        let after = fence.frame(vec![other, held], false);
+        assert_eq!(after.connected, 2);
+        assert_eq!(after.pads[0], other);
+        assert_eq!((after.pads[1].buttons, after.pads[1].lx, after.pads[1].rt), (0x0020,0.,0.));
+        held.buttons = 0; held.lx = 0.; held.rt = 0.;
+        fence.frame(vec![held, other], false);
+        held.buttons = 0x1000; held.lx = 1.; held.rt = 1.;
+        assert_eq!(fence.frame(vec![held, other], false).pads[0], held);
+        // A real removal, unlike sleep, still publishes a zero-device inventory.
+        assert_eq!(fence.frame(Vec::new(), false), LauncherPadFrame::default());
+    }
+
+    #[test]
+    fn m29h_vpad_hotplug_and_post_flush_fence_held_controls_independently() {
+        let mut fence = WakeHeld::default();
+        let mut tick = |keys, left, right, lt, rt, rear: [bool;4], boundary| {
+            let (keys,paddles,sticks,triggers) = fence.physical(keys, rear.into(),
+                [left,0,right,0], [lt,rt], [0.08;2], 0.05, boundary);
+            (keys,paddles.effective,sticks,triggers)
+        };
+        let rear = [true,false,false,false];
+        for _ in 0..3 { // fresh vpad, parked vpad reattach, suspend boundary
+            assert_eq!(tick(0x1000,24000,0,21000,0,rear,true),
+                       (0,[false;4],[0;4],[0;2]));
+            let unrelated = tick(0x1020,25000,17000,22000,19000,[true,true,false,false],false);
+            assert_eq!(unrelated,(0x0020,[false,true,false,false],[0,0,17000,0],[0,19000]));
+            let lift = tick(0,5,0,3,0,[false;4],false);
+            assert_eq!(lift,(0,[false;4],[0;4],[0;2]));
+            assert_eq!(tick(0x1000,23000,0,22000,0,rear,false),
+                       (0x1000,rear,[23000,0,0,0],[22000,0]));
+        }
+    }
+
+    #[test]
+    fn m29h_connected_pad_identities_publish_stable_id_and_transport() {
+        use WakePadTransport::*;
+        let inventory = |rows: &[(&str,u16,u16,WakePadTransport)]| wake_inventory(rows.iter().copied());
+        let kernel = std::path::Path::new("/sys/devices/platform/usb/input/input7");
+        assert_eq!(WakePadTransport::from_kernel(Some(kernel), || 3), Usb);
+        assert_eq!(WakePadTransport::from_kernel(Some(kernel), || 5), Bluetooth);
+        assert_eq!(WakePadTransport::from_kernel(Some(kernel), || 6), Unknown);
+        let virtual_input = std::path::Path::new("/sys/devices/virtual/input/input7");
+        let v = WakePadTransport::from_kernel(Some(virtual_input), || panic!("not a physical bus"));
+        assert_eq!(v.with_builtin(false), Unknown);
+        assert_eq!(v.with_builtin(true), BuiltIn);
+        let first = inventory(&[("sdl-2-11#hw=4142",1,2,Usb),("linux-event8-3",3,4,BuiltIn),
+            ("linux-event9-4#hw=4344",5,6,Bluetooth)]);
+        let reordered = inventory(&[("sdl-19-90#hw=4344",5,6,Bluetooth),("sdl-21-91#hw=4142",1,2,Usb),
+            ("sdl-22-92",3,4,BuiltIn)]);
+        assert_eq!([&first[2],&first[0],&first[1]], [&reordered[0],&reordered[1],&reordered[2]]);
+        assert_ne!(first[0].device_id,first[2].device_id);
+        let ambiguous = inventory(&[("sdl-1-1#hw=aa",1,2,Usb),("sdl-2-2#hw=aa",1,2,Usb),
+            ("linux-event3-7",1,2,Unknown)]);
+        assert_eq!(ambiguous[0].device_id,"sdl-1-1#hw=aa");
+        assert_eq!(ambiguous[1].device_id,"sdl-2-2#hw=aa");
+        assert_eq!(ambiguous[2],ConnectedPadIdentity{device_id:"linux-event3-7".into(),transport:Unknown});
+    }
+}
+
 /// Live inventory of connected controllers used by launch routing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectedPadSummary {
@@ -3331,6 +3562,7 @@ struct NativeSourceGate {
     previous:Option<crate::vpad::VirtualPadState>,
     reset_receipts:bool,
     last_sample: Option<ActionDeviceInstant>,
+    programs: NativeCommandBank,
     clocks: [native_commands::SourceClock; NativeSource::COUNT],
     contributions: [native_commands::Targets; NativeSource::COUNT],
 }
@@ -3445,14 +3677,31 @@ impl NativeSourceGate {
             self.lease=Some(lease);
             self.scopes=scopes.map(|(current,legacy)|(current.clone(),legacy.cloned()));
             self.clocks=Default::default();
+            self.programs.clear();
             self.held_at_change=held;
         }
         self.last_sample=Some(now);
+        // Same-scope/same-lease program edits (reordering commands or changing
+        // activator parameters within <=250ms) reset only that source's clock
+        // and require physical release before re-arming if currently held.
+        let mut changed_programs=0;
+        for source in NativeSource::all() {
+            let next=commands.get(&source);
+            if self.programs.get(&source)!=next {
+                changed_programs|=source.bit();
+                self.clocks[source as usize]=Default::default();
+                match next {
+                    Some(program)=>{self.programs.insert(source,program.clone());}
+                    None=>{self.programs.remove(&source);}
+                }
+            }
+        }
         // Per-source admission can disappear even while the same endpoint's
         // other mappings survive. A re-admitted held source is not a new
         // edge. Preserve the old simple masked-menu behavior, but program
         // clocks require real physical release across a reservation.
         self.held_at_change |= (mapped & !self.admitted_sources) & held;
+        self.held_at_change |= changed_programs & held;
         self.held_at_change |= physical & reserved & command_bits;
         self.held_at_change &= held;
         self.admitted_sources=mapped;
@@ -6866,7 +7115,7 @@ mod platform {
         deck_target_with, deck_uhid_parent_name, keep_deck_binding, numbered};
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
-        FORCE_RESCAN, FamilyToggles, LauncherPadFrame, LiveInput, SOFT_REPROBE, SettingsCache,
+        FORCE_RESCAN, FamilyToggles, LiveInput, SOFT_REPROBE, SettingsCache,
         adaptive_sdl_interval_ms, build_launcher_sample, build_live_input_runtime_with_deadzone, build_virtual_pad_state_with_deadzone,
         device_calibration_key, emit_launcher_frame, has_active_launcher_input, has_launcher_subscriber,
         haptics_pending, publish_summary_if_changed,
@@ -7617,6 +7866,8 @@ mod platform {
         deck_button_gate: super::action_layers::ExtendedButtonsGate,
         vpad: Option<crate::vpad::VirtualXboxPad>,
         vpad_link: crate::vpad::LinkRecovery,
+        wake_fence: super::WakeHeld,
+        wake_transport: super::WakePadTransport,
         aim: super::gyro::AimStream,
         gyro_endpoint: super::inspection::GyroEndpoint,
         idle: super::idle::Activity,
@@ -8114,6 +8365,13 @@ mod platform {
         }
     }
 
+    // SDL's "wired/wireless" doesn't tell USB from proprietary RF. Use
+    // only the already associated physical kernel input, never its slot.
+    fn wake_bus_transport(kernel: Option<&Path>) -> super::WakePadTransport {
+        super::WakePadTransport::from_kernel(kernel, ||
+            kernel.map_or(0, |p| read_hex_u16(&p.join("id/bustype"))))
+    }
+
     fn run_sdl_linux(sdl: &'static Sdl) {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
@@ -8130,6 +8388,7 @@ mod platform {
         let uevent = UeventMonitor::open();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher = super::inspection::LauncherOutput::default();
+        let mut wake_launcher = super::WakeLauncherFence::default();
         let mut settings_cache = SettingsCache::new();
         let mut last_summary: Option<ConnectedPadSummary> = None;
         let mut last_families: Option<FamilyToggles> = None;
@@ -8145,6 +8404,7 @@ mod platform {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
+                    super::publish_wake_identities(Vec::new());
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     gyro_monitor.reset();
@@ -8180,6 +8440,7 @@ mod platform {
             let soft_reprobe = SOFT_REPROBE.swap(false, Ordering::AcqRel);
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
+                last_launcher.last = None; // emit this boundary once even when already neutral
                 super::revoke_gyro_foreground();
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
                 for o in &mut pads {
@@ -8205,7 +8466,6 @@ mod platform {
                 }
                 parked_vpads.retain_mut(|parked| parked.vpad.flush_neutral()
                     .and_then(|_| parked.vpad.reset_feedback()).is_ok());
-                emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if force || soft_reprobe || flush_neutral { odin_source.clear(); }
@@ -8215,6 +8475,7 @@ mod platform {
                 super::revoke_gyro_foreground();
                 // Retire the old launch inventory before SDL teardown. A
                 // concurrent launch must not inherit the previous device.
+                super::publish_wake_identities(Vec::new());
                 publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                 summary_dirty = true;
                 parked_vpads.clear();
@@ -8367,6 +8628,7 @@ mod platform {
                             source_before.as_ref(), binding.sdl_platform_event(path, now).as_ref());
                         (binding, fenced)
                     };
+                    let wake_transport = wake_bus_transport(kernel_input.as_deref());
                     pads.push(SdlPad {
                         r5: Default::default(),
                         r5_scope: None,
@@ -8407,6 +8669,8 @@ mod platform {
                         deck_button_gate: Default::default(),
                         vpad: None,
                         vpad_link: Default::default(),
+                        wake_fence: Default::default(),
+                        wake_transport,
                         aim: Default::default(),
                         gyro_endpoint: Default::default(),
                         idle: Default::default(),
@@ -8427,7 +8691,7 @@ mod platform {
                 pair.refresh(pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
                     .map(|p| (p.kernel_input.as_deref(), p.vendor, p.product)));
                 let pair_changed = old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
-                summary_dirty |= pair_changed;
+                summary_dirty |= pair_changed || motor_route.0 != pair.source_bound;
                 if pair_changed || motor_route != (pair.source_bound, pair.aux.motor.clone()) {
                     for pad in pads.iter().filter(|p| p.kernel_input.as_ref().is_some_and(|kernel|
                         old.2.as_ref() == Some(kernel) || old.3.as_ref() == Some(kernel)
@@ -8918,7 +9182,8 @@ mod platform {
                 }
                 // Do not duplicate the verified InputPlumber-owned game device.
                 if want_vpad {
-                    if o.vpad.is_none() && !flush_neutral && o.vpad_link.may_create(Instant::now()) {
+                    let opening_link = o.vpad.is_none();
+                    if opening_link && !flush_neutral && o.vpad_link.may_create(Instant::now()) {
                         o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         let reused = (!ambiguous_hardware.contains(&o.launcher_id))
                             .then(|| o.conn_id.split_once("#hw=")).flatten().and_then(|(_, key)| {
@@ -8955,6 +9220,11 @@ mod platform {
                     }
                     let mut link_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
+                        let c = pad_cal.clamped();
+                        let (buttons, paddles, sticks, triggers) = o.wake_fence.physical(
+                            buttons, paddles, sticks, triggers,
+                            [game_deadzone.unwrap_or(c.left_deadzone), game_deadzone.unwrap_or(c.right_deadzone)],
+                            c.trigger_threshold, opening_link || flush_neutral);
                         let allowed=!flush_neutral && !super::inspection::active() && (!o.deck_proof_required || deck_ready);
                         // Independently produced V2 connection identity does not
                         // depend on position or count. Only old SDL uses the sole slot.
@@ -9539,6 +9809,11 @@ mod platform {
             release_linux_motors(&pads, &pair, sdl);
             if summary_dirty {
                 summary_dirty = false;
+                let ids = super::wake_inventory(pads.iter()
+                    .filter(|o| !pair.defer_input(o.kernel_input.as_deref()))
+                    .map(|o| (o.conn_id.as_str(), o.vendor, o.product,
+                        o.wake_transport.with_builtin(pair.bound_primary(o.kernel_input.as_deref())))));
+                super::publish_wake_identities(ids);
                 let summary = build_sdl_linux_summary(&pads, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
             }
@@ -9547,7 +9822,7 @@ mod platform {
                 Duration::from_millis(super::SDL_ACTIVE_HOLD_MS))).filter_map(|pad| pad.idle.last_input()).max();
             let frame_changed = emit_launcher_frame(
                 &mut last_launcher,
-                LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads },
+                wake_launcher.frame(launcher_pads, flush_neutral),
             );
             if frame_changed || dispatched_haptic || rumble_dispatched {
                 last_activity = Some(now);
@@ -10274,6 +10549,7 @@ mod platform {
         let uevent = UeventMonitor::open();
         let mut scanned: Option<Instant> = None;
         let mut last_launcher = super::inspection::LauncherOutput::default();
+        let mut wake_launcher = super::WakeLauncherFence::default();
         let mut settings_cache = SettingsCache::new();
         let mut last_summary: Option<ConnectedPadSummary> = None;
         let mut last_families: Option<FamilyToggles> = None;
@@ -10286,6 +10562,7 @@ mod platform {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
+                    super::publish_wake_identities(Vec::new());
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     gyro_monitor.reset();
@@ -10301,6 +10578,7 @@ mod platform {
                 | SOFT_REPROBE.swap(false, Ordering::AcqRel);
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
+                last_launcher.last = None; // emit this boundary once even when already neutral
                 super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
                 fallback_blocked.extend(nodes.iter().map(|(pad,_)|pad.launcher_id));
                 for (aim, endpoint) in native_aim.values_mut() {
@@ -10308,12 +10586,9 @@ mod platform {
                     endpoint.revoke();
                 }
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
-                for (_, node) in &mut nodes {
-                    if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
-                        *raw = RawLinuxState::default();
-                    }
-                }
-                emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
+                // evdev/js reports deltas: a synthetic zero here would look like a
+                // real release and admit held controls. Preserve physical samples;
+                // wake_launcher emits neutral and masks each hold to its real lift.
             }
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
                 if force {
@@ -10573,6 +10848,16 @@ mod platform {
             });
             if summary_dirty {
                 summary_dirty = false;
+                let ids = super::wake_inventory(nodes.iter().filter_map(|(p, _)| {
+                    let (_, id) = pad_keys.get(&p.launcher_id)?;
+                    // Native discovery sets ConnectionKind only from this node's
+                    // sysfs bustype (USB/BT), not SDL's generic wired/wireless.
+                    let transport = super::WakePadTransport::from_kernel(p.kernel_path.as_deref(), ||
+                        match p.connection { ConnectionKind::Wired => 3, ConnectionKind::Wireless => 5, _ => 0 })
+                        .with_builtin(pair.bound_primary(p.kernel_path.as_deref()));
+                    Some((id.as_str(), p.vendor_id, p.product_id, transport))
+                }));
+                super::publish_wake_identities(ids);
                 let summary = build_native_linux_summary(&nodes, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
             }
@@ -10587,7 +10872,7 @@ mod platform {
                 if let Some(row)=row {list[row].live.fallback_quicktest=tag;}
                 if let Some(i)=launcher {launcher_pads[i].fallback_quicktest=tag;}
             }
-            emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
+            emit_launcher_frame(&mut last_launcher, wake_launcher.frame(launcher_pads, flush_neutral));
             if ui_on {
                 let note = Some(if any_readonly {
                     "libSDL3.so.0 not found and device permissions restrict evdev reading; check udev / input group permissions.".to_string()
@@ -12942,6 +13227,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn m29r_native_source_gate_resets_clock_and_rearms_on_same_scope_program_reorder_and_double_window_edit() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        let start = ActionDeviceInstant::now();
+        let at = |ms| start + ActionDeviceDuration::from_millis(ms);
+        let cmd = |id, target, activator| NativeCommand { id, target, activator, subcommands: vec![] };
+        let entries = std::collections::BTreeMap::new();
+        let scope = serde_json::json!({"device": "one", "set": "Default"});
+        let lease = (1, 2, 3, 4);
+
+        let c1 = cmd(1, T::A, NativeActivator::DoublePress { window_ms: 300 });
+        let c2 = cmd(2, T::B, NativeActivator::DoublePress { window_ms: 100 });
+        let right_hold = NativeCommandProgram {
+            commands: vec![cmd(10, T::X, NativeActivator::LongPress { hold_ms: 200 })],
+        };
+        let bank_12 = NativeCommandBank::from([
+            (S::LtSoft, NativeCommandProgram { commands: vec![c1.clone(), c2.clone()] }),
+            (S::RtSoft, right_hold.clone()),
+        ]);
+        let bank_21 = NativeCommandBank::from([
+            (S::LtSoft, NativeCommandProgram { commands: vec![c2, c1] }),
+            (S::RtSoft, right_hold),
+        ]);
+        let bank_wide = NativeCommandBank::from([(
+            S::LtSoft,
+            NativeCommandProgram { commands: vec![cmd(1, T::A, NativeActivator::DoublePress { window_ms: 500 })] },
+        )]);
+        let bank_narrow = NativeCommandBank::from([(
+            S::LtSoft,
+            NativeCommandProgram { commands: vec![cmd(1, T::A, NativeActivator::DoublePress { window_ms: 100 })] },
+        )]);
+        let r_12 = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_12));
+        let r_21 = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_21));
+        let r_wide = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_wide));
+        let r_narrow = Some((lease, Some(7), Some((&scope, None)), &entries, &bank_narrow));
+
+        let left = S::LtSoft.bit();
+        let right = S::RtSoft.bit();
+        let mut gate = NativeSourceGate::default();
+
+        // 1. Same lease/scope command reorder [1,2] -> [2,1] within <=250ms:
+        //    LtSoft resets and requires physical release to re-arm; untouched RtSoft continues uninterrupted.
+        assert_eq!(gate.project_programs(r_12, 0, 0, at(0)).buttons, 0);
+        assert_eq!(gate.project_programs(r_12, left | right, 0, at(10)).buttons, 0);
+        assert_eq!(gate.project_programs(r_12, right, 0, at(160)).buttons, 0);
+        assert_eq!(gate.project_programs(r_21, left | right, 0, at(210)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, right, 0, at(230)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, left | right, 0, at(240)).buttons, T::X.mask());
+        assert_eq!(gate.project_programs(r_21, right, 0, at(270)).buttons, T::X.mask());
+        assert_eq!(
+            gate.project_programs(r_21, left | right, 0, at(320)).buttons,
+            T::A.mask() | T::B.mask() | T::X.mask(),
+        );
+
+        // 2. Same lease/scope DoublePress window edit (500ms -> 100ms) within <=250ms while released:
+        //    prior 200ms click cannot false-trigger under the new 100ms window.
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(330)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(340)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(540)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, 0, 0, at(560)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, left, 0, at(590)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, 0, 0, at(620)).buttons, 0);
+        assert_eq!(gate.project_programs(r_narrow, left, 0, at(680)).buttons, T::A.mask());
+
+        // 3. Same lease/scope DoublePress window edit while still physically held (<=250ms):
+        //    immediately drops neutral, requires physical release, and release does not seed tap 1.
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(700)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(750)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(770)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(800)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, 0, 0, at(830)).buttons, 0);
+        assert_eq!(gate.project_programs(r_wide, left, 0, at(900)).buttons, T::A.mask());
     }
 }
 

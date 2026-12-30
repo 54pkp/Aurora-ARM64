@@ -106,7 +106,7 @@ pub(super) fn deserialize_bank<'de, D: serde::Deserializer<'de>>(d: D) -> Result
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut bank = BTreeMap::new();
             while let Some((source, program)) = map.next_entry::<NativeSource, NativeCommandProgram>()? {
-                if bank.len() >= NativeSource::ROWS.len() || !program.valid() || bank.insert(source, program).is_some() {
+                if bank.len() >= NativeSource::COUNT || !program.valid() || bank.insert(source, program).is_some() {
                     return Err(de::Error::custom("invalid native command bank"));
                 }
             }
@@ -178,5 +178,94 @@ mod tests {
         let mut raw = serde_json::to_value(&program).unwrap();
         raw["commands"][0]["script"] = "not a command".into();
         assert!(serde_json::from_value::<NativeCommandProgram>(raw).is_err());
+    }
+
+    #[test]
+    fn m29r_native_command_bank_deserialize_accepts_21_to_28_and_rejects_29_duplicates_and_invalid() {
+        #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+        struct BankHolder {
+            #[serde(deserialize_with = "super::deserialize_bank")]
+            commands: NativeCommandBank,
+        }
+        let make_program = |id: u32, activator: NativeActivator, subcommands: Vec<NativeTarget>| NativeCommandProgram {
+            commands: vec![NativeCommand { id, target: NativeTarget::A, activator, subcommands }],
+        };
+        let all_sources: Vec<NativeSource> = NativeSource::all().collect();
+        assert_eq!(all_sources.len(), NativeSource::COUNT);
+        assert_eq!(NativeSource::COUNT, 28);
+
+        // 21..=28 entries (including SinglePad* and LeftStickRing/RightStickRing) round-trip cleanly.
+        for count in 21..=NativeSource::COUNT {
+            let mut bank = NativeCommandBank::new();
+            for (idx, &source) in all_sources.iter().take(count).enumerate() {
+                let activator = match idx % 4 {
+                    0 => NativeActivator::Press,
+                    1 => NativeActivator::LongPress { hold_ms: 300 },
+                    2 => NativeActivator::DoublePress { window_ms: 250 },
+                    _ => NativeActivator::HoldRepeat { period_ms: 120 },
+                };
+                let subs = if source.is_stick_ring() || source.is_single_pad() {
+                    vec![NativeTarget::B, NativeTarget::Lt]
+                } else {
+                    vec![]
+                };
+                bank.insert(source, make_program((idx + 1) as u32, activator, subs));
+            }
+            assert_eq!(bank.len(), count);
+            let holder = BankHolder { commands: bank };
+            let raw = serde_json::to_string(&holder).unwrap();
+            let decoded: BankHolder = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded, holder);
+        }
+
+        // Dual-pad 20 ROWS + 2 stick rings (22 entries) round-trips cleanly.
+        let mut rows_and_rings = NativeCommandBank::new();
+        for (idx, source) in NativeSource::ROWS.into_iter().chain(NativeSource::RINGS).enumerate() {
+            rows_and_rings.insert(
+                source,
+                make_program((idx + 1) as u32, NativeActivator::LongPress { hold_ms: 300 }, vec![NativeTarget::Y]),
+            );
+        }
+        assert_eq!(rows_and_rings.len(), 22);
+        let holder = BankHolder { commands: rows_and_rings };
+        let raw = serde_json::to_string(&holder).unwrap();
+        assert_eq!(serde_json::from_str::<BankHolder>(&raw).unwrap(), holder);
+
+        let sample_prog = serde_json::to_string(&make_program(1, NativeActivator::Press, vec![])).unwrap();
+        let all_entries: Vec<String> = all_sources
+            .iter()
+            .map(|&s| format!("{}:{}", serde_json::to_string(&s).unwrap(), sample_prog))
+            .collect();
+
+        // 29 items (all 28 + 29th valid key) must fail-closed at NativeSource::COUNT.
+        let mut over_cap_dup = all_entries.clone();
+        over_cap_dup.push(format!("{}:{}", serde_json::to_string(&NativeSource::LtFull).unwrap(), sample_prog));
+        assert_eq!(over_cap_dup.len(), NativeSource::COUNT + 1);
+        let raw_29_dup = format!(r#"{{"commands":{{{}}}}}"#, over_cap_dup.join(","));
+        assert!(serde_json::from_str::<BankHolder>(&raw_29_dup).is_err());
+
+        // 29 items (all 28 + 29th unknown key) must also fail-closed.
+        let mut over_cap_unknown = all_entries;
+        over_cap_unknown.push(format!(r#""extra_source":{sample_prog}"#));
+        assert_eq!(over_cap_unknown.len(), NativeSource::COUNT + 1);
+        let raw_29_unknown = format!(r#"{{"commands":{{{}}}}}"#, over_cap_unknown.join(","));
+        assert!(serde_json::from_str::<BankHolder>(&raw_29_unknown).is_err());
+
+        // Duplicate source key below cap must still fail-closed.
+        let dup_small = format!(
+            r#"{{"commands":{{{0}:{1},{0}:{1}}}}}"#,
+            serde_json::to_string(&NativeSource::LeftStickRing).unwrap(),
+            sample_prog,
+        );
+        assert!(serde_json::from_str::<BankHolder>(&dup_small).is_err());
+
+        // Invalid program (!program.valid()) must still fail-closed.
+        let invalid_prog = serde_json::to_string(&NativeCommandProgram { commands: vec![] }).unwrap();
+        let invalid_raw = format!(
+            r#"{{"commands":{{{}:{}}}}}"#,
+            serde_json::to_string(&NativeSource::RightStickRing).unwrap(),
+            invalid_prog,
+        );
+        assert!(serde_json::from_str::<BankHolder>(&invalid_raw).is_err());
     }
 }

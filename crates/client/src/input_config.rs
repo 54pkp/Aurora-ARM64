@@ -2286,8 +2286,7 @@ impl NativeBindingGroup {
         app != 0 && groups.len()<=128 && groups.iter().enumerate().all(|(i,g)| {
             let s=&g.scope;
             !g.is_empty() && g.entries.len() + g.commands.len() <= NativeSource::COUNT
-                // The existing program bank serialization still has a 20-program cap.
-                && g.commands.len() <= NativeSource::ROWS.len()
+                && g.commands.len() <= NativeSource::COUNT
                 && (!g.entries.keys().chain(g.commands.keys()).any(|s|s.is_single_pad() || s.is_stick_ring()) ||
                     (scoped_native_v2(app,s) && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
                 && (g.commands.is_empty() || (scoped_native_v2(app,s)
@@ -4655,6 +4654,99 @@ mod tests {
         assert!(groups[0].commands.is_empty());
         assert!(NativeBindingGroup::set_commands(42,&mut groups,&v2.scope,S::RightPadUp,NativeCommandEdit::Inherit));
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn m29r_native_command_bank_cap_allows_21_to_28_sources_and_rejects_29_or_invalid() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        let scope = serde_json::json!({
+            "scope_version": 2, "owner": 7, "login_epoch": 2, "account": 7,
+            "game": 42, "choice": BindingChoice::Auto,
+            "layout_sha256": "b".repeat(64), "copy_sha256": "c".repeat(64),
+            "device": {"backend": "SDL3", "id": "fixture", "generation": 3, "epoch": "fixture", "vendor": 1, "product": 2}
+        });
+        let make_program = |id: u32, activator: NativeActivator, subcommands: Vec<NativeTarget>| NativeCommandProgram {
+            commands: vec![NativeCommand { id, target: T::A, activator, subcommands }],
+        };
+
+        // Dual-pad configures all 20 ROWS commands, then adds LongPress/HoldRepeat + subcommands
+        // on LeftStickRing/RightStickRing (21..=22), then fills SinglePad* up to all 28 sources.
+        let mut groups = Vec::new();
+        for (idx, source) in S::ROWS.into_iter().enumerate() {
+            assert!(NativeBindingGroup::set_commands(
+                42, &mut groups, &scope, source,
+                NativeCommandEdit::Program(make_program((idx + 1) as u32, NativeActivator::Press, vec![])),
+            ));
+        }
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].commands.len(), S::ROWS.len());
+
+        let extra_sources = [
+            (S::LeftStickRing, NativeActivator::LongPress { hold_ms: 300 }, vec![T::B]),
+            (S::RightStickRing, NativeActivator::HoldRepeat { period_ms: 100 }, vec![T::X, T::Lt]),
+            (S::SinglePadClick, NativeActivator::DoublePress { window_ms: 250 }, vec![T::Y]),
+            (S::SinglePadTouch, NativeActivator::Press, vec![]),
+            (S::SinglePadUp, NativeActivator::LongPress { hold_ms: 250 }, vec![T::Up]),
+            (S::SinglePadDown, NativeActivator::DoublePress { window_ms: 200 }, vec![T::Down]),
+            (S::SinglePadLeft, NativeActivator::HoldRepeat { period_ms: 120 }, vec![T::Left]),
+            (S::SinglePadRight, NativeActivator::Press, vec![T::Right]),
+        ];
+        for (offset, (source, activator, subs)) in extra_sources.into_iter().enumerate() {
+            let expected_len = S::ROWS.len() + offset + 1;
+            let program = make_program(expected_len as u32, activator, subs);
+            assert!(NativeBindingGroup::set_commands(
+                42, &mut groups, &scope, source, NativeCommandEdit::Program(program.clone()),
+            ));
+            assert_eq!(groups[0].commands.len(), expected_len);
+            assert_eq!(groups[0].commands.get(&source), Some(&program));
+            assert!(NativeBindingGroup::validate(42, &groups));
+
+            let raw = serde_json::to_string(&groups).unwrap();
+            let decoded: Vec<NativeBindingGroup> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded, groups);
+            let entry = serde_json::json!({"native_bindings": serde_json::to_value(&groups).unwrap()});
+            assert_eq!(NativeBindingGroup::from_entry(42, &entry), Some(groups.clone()));
+        }
+        assert_eq!(groups[0].commands.len(), S::COUNT);
+
+        // Invalid program (!program.valid()) must be rejected without mutating saved groups.
+        let saved = groups.clone();
+        assert!(!NativeBindingGroup::set_commands(
+            42, &mut groups, &scope, S::RightStickRing,
+            NativeCommandEdit::Program(NativeCommandProgram { commands: vec![] }),
+        ));
+        assert_eq!(groups, saved);
+
+        // Raw JSON with 29 command entries (28 distinct + 1 duplicate or unknown 29th key) must fail-closed.
+        let scope_json = serde_json::to_string(&scope).unwrap();
+        let sample_prog = serde_json::to_string(&make_program(99, NativeActivator::Press, vec![])).unwrap();
+        let all_entries: Vec<String> = S::all()
+            .map(|s| format!("{}:{}", serde_json::to_string(&s).unwrap(), sample_prog))
+            .collect();
+        let mut entries_29_dup = all_entries.clone();
+        entries_29_dup.push(format!("{}:{}", serde_json::to_string(&S::LtFull).unwrap(), sample_prog));
+        let raw_29_dup = format!(
+            r#"{{"scope":{},"entries":{{}},"commands":{{{}}}}}"#,
+            scope_json,
+            entries_29_dup.join(","),
+        );
+        assert!(serde_json::from_str::<NativeBindingGroup>(&raw_29_dup).is_err());
+
+        let mut entries_29_unknown = all_entries;
+        entries_29_unknown.push(format!(r#""extra_ring":{sample_prog}"#));
+        let raw_29_unknown = format!(
+            r#"{{"scope":{},"entries":{{}},"commands":{{{}}}}}"#,
+            scope_json,
+            entries_29_unknown.join(","),
+        );
+        assert!(serde_json::from_str::<NativeBindingGroup>(&raw_29_unknown).is_err());
+
+        // Duplicate key below cap must also fail-closed.
+        let dup_raw = format!(
+            r#"{{"scope":{scope_json},"entries":{{}},"commands":{{"left_stick_ring":{sample_prog},"left_stick_ring":{sample_prog}}}}}"#,
+        );
+        assert!(serde_json::from_str::<NativeBindingGroup>(&dup_raw).is_err());
     }
 
     #[test]

@@ -6,10 +6,17 @@ use super::{
     BigPicture, DrawerRows, Frame, Step, icons, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
-use super::{app_volume_target::{AudioScope, Intent, ShortcutAuthority, ShortcutIdentity}, paint, w};
+use super::{
+    app_volume_target::{
+        AudioScope, Intent, MixerOpenerGate, MixerTerminalKind, MixerTerminalNote,
+        ShortcutAuthority, ShortcutIdentity, draw_mixer_opener,
+    },
+    paint, w,
+};
 use super::super::Playback;
 use egui::{Align2, pos2};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
 
 // A malformed snapshot must never drive a slider or a write past 100%.
 fn host_snapshot_needs_settle(output: bool, light: bool, mute: bool, bluetooth: bool) -> bool {
@@ -1032,23 +1039,25 @@ impl GameVolumeView {
 struct TrackReceipt {
     request: u64,
     target: Intent,
-    handled_failure: bool,
 }
 
 impl TrackReceipt {
     fn new(request: u64, target: Intent) -> Self {
-        Self { request, target, handled_failure: false }
+        Self { request, target }
     }
+}
 
-    fn take_failure(&mut self, sys: &SystemStatus) -> bool {
-        if self.handled_failure {
-            return false;
-        }
-        self.handled_failure = sys.controls.qam_mixer_receipt().is_some_and(|receipt| {
-            receipt.request_id() == self.request && (receipt.is_timed_out()
-                || receipt.is_rejected_stale() || receipt.is_unconfirmed())
-        });
-        self.handled_failure
+fn receipt_terminal_kind(sys: &SystemStatus, request: u64) -> Option<MixerTerminalKind> {
+    let receipt = sys.controls.qam_mixer_receipt()
+        .filter(|receipt| receipt.request_id() == request)?;
+    if receipt.is_timed_out() {
+        Some(MixerTerminalKind::TimedOut)
+    } else if receipt.is_unconfirmed() {
+        Some(MixerTerminalKind::Unconfirmed)
+    } else if receipt.is_rejected_stale() {
+        Some(MixerTerminalKind::SourceChanged)
+    } else {
+        None
     }
 }
 
@@ -1130,9 +1139,10 @@ pub(super) struct Panel {
     app_volume: super::app_volume_target::Gate,
     mixer: super::app_volume_target::Mixer,
     mixer_open: bool,
-    mixer_button_frame: Option<u64>,
+    mixer_opener: MixerOpenerGate,
     audio_owner: Option<AudioScope>,
     track_route_revision: Option<u64>,
+    global_track_route_revision: Option<u64>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
@@ -1143,6 +1153,8 @@ pub(super) struct Panel {
     game_volume_view: Option<GameVolumeView>,
     game_mixer_request: Option<TrackReceipt>,
     per_app_mixer_request: Option<TrackReceipt>,
+    game_terminal_note: Option<MixerTerminalNote>,
+    per_app_terminal_note: Option<MixerTerminalNote>,
     mic_mute_request: Option<u64>,
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_airplane: Option<bool>,
@@ -1202,26 +1214,53 @@ impl Panel {
                 playing: s.playing.filter(|id| *id != 0),
                 playing_revision: s.playing_revision,
             });
+        let global_revision = bp.sys_status.controls.global_track_route_revision();
         let revision = bp.sys_status.controls.track_route_revision();
-        if self.track_route_revision.replace(revision).is_some_and(|old| old != revision) {
-            // An intermediate hardware/track cutover may not have been painted.
-            // Keep logical focus, but do not retain the previous row's receipt,
-            // geometry or held/queued gesture, even if its numeric ID returns.
-            self.app_volume.retire_route_gestures();
-            self.mixer.retire_route_gestures();
-            self.game_mixer_request = None;
-            self.per_app_mixer_request = None;
-        }
+        let now = Instant::now();
         if self.audio_owner != owner {
             self.app_volume.retire_steam_launch();
             self.mixer.reset();
+            self.mixer_opener.retire();
             self.mic_mute = MicMuteGate::default();
             self.game_volume_view = None;
             self.game_mixer_request = None;
             self.per_app_mixer_request = None;
+            self.game_terminal_note = None;
+            self.per_app_terminal_note = None;
             self.mic_mute_request = None;
             self.revoke_audio_visit();
             self.audio_owner = owner;
+            self.global_track_route_revision = Some(global_revision);
+            self.track_route_revision = Some(revision);
+        } else if self.global_track_route_revision.replace(global_revision)
+            .is_some_and(|old| old != global_revision)
+        {
+            // Real global Mono / system Sink / card route cutover retires every
+            // track row, gesture, live request, and scoped terminal note.
+            self.app_volume.retire_route_gestures();
+            self.mixer.retire_route_gestures();
+            self.game_mixer_request = None;
+            self.per_app_mixer_request = None;
+            self.game_terminal_note = None;
+            self.per_app_terminal_note = None;
+            self.track_route_revision = Some(revision);
+        } else if let Some(old_revision) = self.track_route_revision.replace(revision)
+            .filter(|&old| old != revision)
+        {
+            // Per-track continuity loss (or TimedOut/Unconfirmed sample clear):
+            // latch any scoped terminal failure notice before retiring only the
+            // affected stream IDs so untouched peers keep their exact row/receipt.
+            self.latch_terminal_notes(&bp.sys_status, owner, global_revision, now);
+            for lost_id in bp.sys_status.controls.lost_tracks_since(old_revision) {
+                self.app_volume.retire_track_route(lost_id);
+                self.mixer.retire_track_route(lost_id);
+                if self.game_mixer_request.as_ref().is_some_and(|r| r.target.numeric_id() == lost_id) {
+                    self.game_mixer_request = None;
+                }
+                if self.per_app_mixer_request.as_ref().is_some_and(|r| r.target.numeric_id() == lost_id) {
+                    self.per_app_mixer_request = None;
+                }
+            }
         }
         if let Some(scope) = owner {
             let visit = self.audio_visit.get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
@@ -1230,6 +1269,45 @@ impl Panel {
             bp.system.publish_qam_audio_scope(None);
         }
         owner
+    }
+
+    fn latch_terminal_notes(
+        &mut self,
+        sys: &SystemStatus,
+        owner: Option<AudioScope>,
+        global_revision: u64,
+        now: Instant,
+    ) {
+        if let Some(kind) = self.game_mixer_request.as_ref()
+            .and_then(|req| receipt_terminal_kind(sys, req.request))
+            && let Some(req) = self.game_mixer_request.take()
+        {
+            self.app_volume.cancel_receipt_gesture(&req.target);
+            if let (Some(scope), Some(lease)) = (
+                owner,
+                self.audio_visit.as_ref().filter(|v| v.load(Ordering::Acquire)),
+            ) {
+                self.game_terminal_note = MixerTerminalNote::new(
+                    scope, Arc::clone(lease), global_revision,
+                    req.request, req.target.note_identity(), kind, now,
+                );
+            }
+        }
+        if let Some(kind) = self.per_app_mixer_request.as_ref()
+            .and_then(|req| receipt_terminal_kind(sys, req.request))
+            && let Some(req) = self.per_app_mixer_request.take()
+        {
+            self.mixer.cancel_receipt_gesture(&req.target);
+            if let (Some(scope), Some(lease)) = (
+                owner,
+                self.audio_visit.as_ref().filter(|v| v.load(Ordering::Acquire)),
+            ) {
+                self.per_app_terminal_note = MixerTerminalNote::new(
+                    scope, Arc::clone(lease), global_revision,
+                    req.request, req.target.note_identity(), kind, now,
+                );
+            }
+        }
     }
 
     fn note_mixer_receipt(rows: &mut DrawerRows<'_>, sys: &SystemStatus, id: Option<u64>) {
@@ -1254,6 +1332,7 @@ impl Panel {
             // independent general mixer keeps its invocation and row leases.
             self.app_volume.retire_steam_launch();
             self.game_mixer_request = None;
+            self.game_terminal_note = None;
             self.game_volume_view = view;
         }
     }
@@ -1310,14 +1389,27 @@ impl Panel {
                 && !matches!(&f.app.state.link, client::Link::Reconnecting { .. })));
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
-        // Invalidate a held gesture before this frame can consume it, but
-        // only with the same published track and an explicit request receipt.
-        // An absent sample retires visibility through draw, not as failure.
-        if let (Some(latest), Some(failed)) = (publication, self.game_mixer_request.as_mut())
-            && self.app_volume.owns_receipt(&failed.target)
-            && failed.target.matches_current_track(latest)
-            && failed.take_failure(&bp.sys_status) {
-            self.app_volume.cancel_receipt_gesture(&failed.target);
+        let now = Instant::now();
+        let global_rev = control.global_track_route_revision();
+        let latest_receipt_id = control.qam_mixer_receipt().map(|r| r.request_id());
+        // Latch any explicit terminal failure before draw clears old Gates on
+        // a temporary `publication == None` sample clear, and revoke held input.
+        if let Some(kind) = self.game_mixer_request.as_ref()
+            .and_then(|req| receipt_terminal_kind(&bp.sys_status, req.request))
+            && let Some(req) = self.game_mixer_request.take()
+        {
+            let can_cancel = publication.is_some_and(|latest| {
+                self.app_volume.owns_receipt(&req.target) && req.target.matches_current_track(latest)
+            });
+            if can_cancel {
+                self.app_volume.cancel_receipt_gesture(&req.target);
+            }
+            if let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref().filter(|v| v.load(Ordering::Acquire))) {
+                self.game_terminal_note = MixerTerminalNote::new(
+                    scope, Arc::clone(visit), global_rev,
+                    req.request, req.target.note_identity(), kind, now,
+                );
+            }
         }
         let intent = match view {
             GameVolumeView::Steam(game) =>
@@ -1335,7 +1427,13 @@ impl Panel {
         // stream was replaced, unproven, obscured or changed its identity.
         self.game_mixer_request = self.game_mixer_request.take()
             .filter(|r| self.app_volume.owns_receipt(&r.target));
+        if self.game_terminal_note.as_ref().is_some_and(|note| {
+            !note.valid(owner, self.audio_visit.as_ref(), global_rev, latest_receipt_id, publication, now)
+        }) {
+            self.game_terminal_note = None;
+        }
         if let Some(intent) = intent {
+            self.game_terminal_note = None;
             let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
@@ -1348,8 +1446,10 @@ impl Panel {
                 self.app_volume.cancel_receipt_gesture(&target);
             }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
-        } else {
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.game_mixer_request.as_ref().map(|r| r.request));
+        } else if let Some(req) = self.game_mixer_request.as_ref() {
+            Self::note_mixer_receipt(rows, &bp.sys_status, Some(req.request));
+        } else if let Some(note) = self.game_terminal_note.as_ref() {
+            rows.note(note.kind().label());
         }
         false
     }
@@ -1368,16 +1468,20 @@ impl Panel {
         if !eligible {
             self.dismiss_mixer();
         }
-        let activated = qa_button(
-            rows, Self::mixer_button_id(), icons::SPEAKER_HIGH, t!("Per-app volume"),
-            if self.mixer_open { "-" } else { icons::CARET_RIGHT }, false,
+        let toggled = draw_mixer_opener(
+            &mut self.mixer_opener, rows, Self::mixer_button_id(),
+            self.mixer_open, eligible, action_free,
         );
-        let frame = ctx.cumulative_frame_nr();
-        let toggled = eligible && action_free && activated && self.mixer_button_frame != Some(frame);
         if toggled {
-            self.mixer_button_frame = Some(frame);
             self.mixer.reset();
+            self.per_app_mixer_request = None;
+            self.per_app_terminal_note = None;
             self.mixer_open = !self.mixer_open;
+            if !self.mixer_open
+                && let (Some(owner), Some(visit)) = (self.audio_owner, self.audio_visit.as_ref())
+            {
+                bp.system.publish_qam_mixer_probe_targets(owner, Arc::clone(visit), Vec::new(), &ctx);
+            }
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             ctx.request_repaint();
         }
@@ -1405,16 +1509,41 @@ impl Panel {
                 backend, owner, streams: &control.app_streams,
             }))
             .flatten();
-        if let Some(failed) = self.per_app_mixer_request.as_mut()
-            && failed.take_failure(&bp.sys_status) {
-            self.mixer.cancel_receipt_gesture(&failed.target);
+        let now = Instant::now();
+        let global_rev = control.global_track_route_revision();
+        let latest_receipt_id = control.qam_mixer_receipt().map(|r| r.request_id());
+        // Preserve a scoped display-only terminal failure notice before
+        // `mixer.draw` drops live Gates when TimedOut/Unconfirmed clears the
+        // mixer sample, while revoking all live write authority immediately.
+        if let Some(kind) = self.per_app_mixer_request.as_ref()
+            .and_then(|req| receipt_terminal_kind(&bp.sys_status, req.request))
+            && let Some(req) = self.per_app_mixer_request.take()
+        {
+            self.mixer.cancel_receipt_gesture(&req.target);
+            if let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref().filter(|v| v.load(Ordering::Acquire))) {
+                self.per_app_terminal_note = MixerTerminalNote::new(
+                    scope, Arc::clone(visit), global_rev,
+                    req.request, req.target.note_identity(), kind, now,
+                );
+            }
         }
         let intent = self.mixer.draw(
             rows, step, publication, owner.is_some() && action_free, control.pending_mixer,
         );
+        if let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref()) {
+            bp.system.publish_qam_mixer_probe_targets(
+                scope, Arc::clone(visit), self.mixer.probe_targets().to_vec(), &ctx,
+            );
+        }
         self.per_app_mixer_request = self.per_app_mixer_request.take()
             .filter(|r| self.mixer.owns_receipt(&r.target));
+        if self.per_app_terminal_note.as_ref().is_some_and(|note| {
+            !note.valid(owner, self.audio_visit.as_ref(), global_rev, latest_receipt_id, publication, now)
+        }) {
+            self.per_app_terminal_note = None;
+        }
         if let Some(intent) = intent {
+            self.per_app_terminal_note = None;
             let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
@@ -1427,8 +1556,10 @@ impl Panel {
                 self.mixer.cancel_receipt_gesture(&target);
             }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
-        } else {
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.per_app_mixer_request.as_ref().map(|r| r.request));
+        } else if let Some(req) = self.per_app_mixer_request.as_ref() {
+            Self::note_mixer_receipt(rows, &bp.sys_status, Some(req.request));
+        } else if let Some(note) = self.per_app_terminal_note.as_ref() {
+            rows.note(note.kind().label());
         }
         false
     }
@@ -1438,9 +1569,11 @@ impl Panel {
     }
 
     pub(super) fn dismiss_mixer(&mut self) -> bool {
-        // Drop row leases synchronously before returning to the parent row.
+        // Drop row leases, terminal note, and opener witness synchronously before returning.
         self.mixer.reset();
+        self.mixer_opener.retire();
         self.per_app_mixer_request = None;
+        self.per_app_terminal_note = None;
         std::mem::take(&mut self.mixer_open)
     }
 
@@ -1582,6 +1715,7 @@ impl Panel {
         self.mic_mute = MicMuteGate::default();
         self.game_volume_view = None;
         self.game_mixer_request = None;
+        self.game_terminal_note = None;
         self.mic_mute_request = None;
     }
 
@@ -2141,9 +2275,20 @@ impl Panel {
                 .then(|| controls.app_stream_backend.map(|backend| super::app_volume_target::Publication {
                     backend, owner, streams: &controls.app_streams,
                 })).flatten();
-            if let Some(failed) = self.game_mixer_request.as_mut()
-                && failed.take_failure(sys) {
-                self.app_volume.cancel_receipt_gesture(&failed.target);
+            let now = Instant::now();
+            let global_rev = controls.global_track_route_revision();
+            let latest_receipt_id = controls.qam_mixer_receipt().map(|r| r.request_id());
+            if let Some(kind) = self.game_mixer_request.as_ref()
+                .and_then(|req| receipt_terminal_kind(sys, req.request))
+                && let Some(req) = self.game_mixer_request.take()
+            {
+                self.app_volume.cancel_receipt_gesture(&req.target);
+                if let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref().filter(|v| v.load(Ordering::Acquire))) {
+                    self.game_terminal_note = MixerTerminalNote::new(
+                        scope, Arc::clone(visit), global_rev,
+                        req.request, req.target.note_identity(), kind, now,
+                    );
+                }
             }
             let publication = publication.filter(|_| f.app.state.playing.is_none()
                 || !matches!(&f.app.state.link, client::Link::Reconnecting { .. }));
@@ -2152,8 +2297,14 @@ impl Panel {
             );
             self.game_mixer_request = self.game_mixer_request.take()
                 .filter(|r| self.app_volume.owns_receipt(&r.target));
+            if self.game_terminal_note.as_ref().is_some_and(|note| {
+                !note.valid(owner, self.audio_visit.as_ref(), global_rev, latest_receipt_id, publication, now)
+            }) {
+                self.game_terminal_note = None;
+            }
             let mut action_claimed = false;
             if let Some(intent) = intent {
+                self.game_terminal_note = None;
                 let target = intent.clone();
                 let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
                 if let Some(request) = result.accepted_request_id() {
@@ -2167,8 +2318,10 @@ impl Panel {
                     }
                     rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
                 }
-            } else {
-                Self::note_mixer_receipt(rows, sys, self.game_mixer_request.as_ref().map(|r| r.request));
+            } else if let Some(req) = self.game_mixer_request.as_ref() {
+                Self::note_mixer_receipt(rows, sys, Some(req.request));
+            } else if let Some(note) = self.game_terminal_note.as_ref() {
+                rows.note(note.kind().label());
             }
             if self.show_mic_mute_in_scope(rows, sys, &mut bp.system, step, !action_claimed, owner) {
                 play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);

@@ -1638,6 +1638,8 @@ struct BatteryReadback {
 }
 
 pub(crate) struct QamBatteryReadback {
+    /// Identity of the accepted worker observation; reading never renews it.
+    pub(crate) ticket: (Instant, u64),
     pub(crate) percent: Option<u8>,
     pub(crate) direction: Option<bool>,
     pub(crate) full: bool,
@@ -1680,6 +1682,7 @@ impl BatteryReadback {
         let ac_input_mw = details.ac_input_mw.and_then(watts_mw)
             .filter(|&mw| mw >= 50 && details.vpower_ac != Some(false) && !details.fault);
         Some(QamBatteryReadback {
+            ticket: (self.stamp.started, self.stamp.wake_epoch),
             percent,
             direction,
             full: charge == Charge::Full,
@@ -2774,6 +2777,10 @@ mod pack_power_tests {
         assert!(charging.qam_at(now - Duration::from_nanos(1), 2).is_none());
         assert!(charging.qam_at(now, 3).is_none(), "other wake generation");
         let readback = charging.qam_at(before, 2).expect("current ticket");
+        assert_eq!(readback.ticket, (now,2));
+        assert_eq!(charging.qam_at(now,2).unwrap().ticket, readback.ticket, "reading does not refresh identity");
+        let replacement=BatteryReadback{ stamp:HostReadStamp{started:before,wake_epoch:2}, ..charging };
+        assert_ne!(replacement.qam_at(before,2).unwrap().ticket,readback.ticket);
         assert_eq!(readback.direction, Some(true));
         assert_eq!(readback.seconds, Some(2420));
         assert!(charging.qam_at(expired, 2).is_none(), "reading does not renew a ticket");

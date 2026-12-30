@@ -2,6 +2,11 @@
 use super::*;
 use serde::{Deserialize,Serialize};
 use std::io::{self,Read};
+use std::sync::{
+    Arc, Mutex, TryLockError,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 
 const BASENAME:&str="internal_resolution.json";
 const LIMIT:u64=4096;
@@ -25,6 +30,72 @@ pub(super) fn confirmed(r:&ReviewUi,s:&Readback)->Option<Receipt> {
         || s.current!=Some(r.target) || s.choice!=Some(r.choice)
         || s.target_for(r.choice)!=Some(r.target) {return None;}
     Some(Receipt{version:1,output:r.identity,choice:r.choice,confirmed:r.target,rotation:r.rotation.into()})
+}
+
+// A short paint lease matches the review's existing one-frame continuity
+// fence. Leaving the view revokes it; an unpainted view cannot renew it.
+#[derive(Clone)]
+pub(super) struct PaintLease(Arc<AtomicU64>);
+impl PaintLease {
+    pub(super) fn covers(&self, frame: u64) -> bool {
+        let painted = self.0.load(Ordering::Acquire);
+        painted != 0 && frame.saturating_sub(painted - 1) <= 1
+    }
+    fn painted(&self, frame: u64) {
+        self.0.store(frame.saturating_add(1), Ordering::Release);
+    }
+    fn revoke(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PendingWrite {
+    lease: PaintLease,
+    completed: Arc<Mutex<Option<mpsc::Receiver<io::Result<()>>>>>,
+}
+impl PendingWrite {
+    pub(super) fn spawn(
+        frame: u64,
+        write: impl FnOnce(PaintLease) -> io::Result<()> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        let lease = PaintLease(Arc::new(AtomicU64::new(frame.saturating_add(1))));
+        let worker_lease = lease.clone();
+        let (send, recv) = mpsc::channel();
+        std::thread::Builder::new().name("internal-resolution-receipt".into()).spawn(move || {
+            let _ = send.send(write(worker_lease));
+            wake();
+        })?;
+        Ok(Self { lease, completed: Arc::new(Mutex::new(Some(recv))) })
+    }
+
+    pub(super) fn painted(&self, frame: u64) -> bool {
+        let covered = self.lease.covers(frame);
+        if covered {
+            self.lease.painted(frame);
+        }
+        covered
+    }
+
+    pub(super) fn revoke(&self) {
+        self.lease.revoke();
+    }
+
+    pub(super) fn take_result(&self) -> Option<bool> {
+        let mut inbox = match self.completed.try_lock() {
+            Ok(inbox) => inbox,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(_)) => return Some(false),
+        };
+        let saved = match inbox.as_ref()?.try_recv() {
+            Ok(result) => result.is_ok(),
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        };
+        *inbox = None;
+        Some(saved)
+    }
 }
 
 fn read(path:&std::path::Path)->io::Result<Option<Receipt>> {
@@ -56,6 +127,7 @@ pub(super) fn persist(record:&Receipt,current:impl Fn()->bool)->io::Result<()> {
     if !current(){return Err(io::ErrorKind::WouldBlock.into());}
     static SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
     let _serial=SERIAL.lock().map_err(|_|io::Error::other("internal preference lock unavailable"))?;
+    if !current(){return Err(io::ErrorKind::WouldBlock.into());}
     let path=client::store::config_dir().join(BASENAME);
     persist_with(record,||read(&path),|new|{
         if !current(){return Err(io::ErrorKind::WouldBlock.into());}
@@ -73,6 +145,7 @@ mod tests {
     fn review()->ReviewUi {
         ReviewUi{scope:Scope{visit:1,wake:2,owner:4,login:5,viewport:egui::ViewportId::ROOT},
             generation:7,ticket:11,choice:ModeChoice::Auto,identity:[3;32],
+            original:Mode{width:720,height:1280,mhz:120000},
             target:Mode{width:1080,height:1920,mhz:120000},rotation:"90",last_frame:12,
             preview_frame:Some(10),keep_at:std::time::Instant::now(),decision:Some(true)}
     }
@@ -102,6 +175,23 @@ mod tests {
         assert!(persist_with(&record,||Ok(disk.borrow().clone()),|new|{
             *disk.borrow_mut()=Some(new.clone());Ok(())
         }).is_ok());
+        let writes = std::cell::Cell::new(0);
+        // An identical verified receipt is reused without repeating the write.
+        assert!(persist_with(&record, || Ok(disk.borrow().clone()), |_| {
+            writes.set(writes.get() + 1);
+            Ok(())
+        }).is_ok());
+        assert_eq!(writes.get(), 0);
+        let reads = std::cell::Cell::new(0);
+        // The old disk value changes between verification reads.
+        assert_eq!(persist_with(&record, || {
+            reads.set(reads.get() + 1);
+            Ok((reads.get() != 1).then(|| record.clone()))
+        }, |_| {
+            writes.set(writes.get() + 1);
+            Ok(())
+        }).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(writes.get(), 0);
         assert_eq!(disk.into_inner(),Some(record));
     }
 }

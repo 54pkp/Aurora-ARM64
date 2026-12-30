@@ -1,31 +1,77 @@
 //! Pure continuity checks for the QAM per-app route publication.
 //! A logical focus may return after a hotplug, but a gesture may not.
 
+use std::collections::BTreeSet;
+
 use super::AppAudioStream;
+
+/// Per-track continuity loss report for a Pulse publication transition.
+/// `lost_ids` records each previously proved numeric sink-input ID that
+/// disappeared, was replaced, duplicated, changed sink/identity, or lost
+/// an observed gain/mute control. `unparseable` forces a fail-closed
+/// global cutover if any lost proven row lacked a valid numeric ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::bigpicture) struct LostProvenTracks {
+    pub(in crate::bigpicture) lost_ids: BTreeSet<u32>,
+    pub(in crate::bigpicture) unparseable: bool,
+}
+
+impl LostProvenTracks {
+    pub(in crate::bigpicture) fn any(&self) -> bool {
+        self.unparseable || !self.lost_ids.is_empty()
+    }
+}
+
+fn proven_track_lost(old: &AppAudioStream, current: &[AppAudioStream]) -> bool {
+    let Some(receipt) = old.pulse_receipt.filter(|r| r.focus_identity().is_some()) else {
+        return false;
+    };
+    let mut rows = current.iter().filter(|row| row.stream_id == old.stream_id);
+    let Some(row) = rows.next() else { return true; };
+    rows.next().is_some()
+        || current.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
+        || row.app_identity != old.app_identity
+        || row.app_id != old.app_id || row.app_name != old.app_name || row.binary_name != old.binary_name
+        || !row.pulse_receipt.is_some_and(|now| {
+            // Loss of a previously readable control is a gap, even if
+            // the same track recovers before the next paint. Mere value
+            // changes or the arrival of new observations are not gaps.
+            receipt.same_track(now)
+                && (!receipt.observed_gain || now.observed_gain)
+                && (receipt.observed_mute.is_none() || now.observed_mute.is_some())
+        })
+}
+
+/// Which previously proved tracks were lost/replaced in this publication?
+/// Changes of volume, mute, order, or new unrelated tracks are not cutovers,
+/// and the loss of an unrelated track does not mark untouched peers as lost.
+pub(in crate::bigpicture) fn lost_proven_tracks(
+    prior: &[AppAudioStream],
+    current: &[AppAudioStream],
+) -> LostProvenTracks {
+    let mut report = LostProvenTracks::default();
+    for old in prior {
+        if proven_track_lost(old, current) {
+            let numeric = (!old.stream_id.is_empty()
+                && old.stream_id.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| old.stream_id.parse::<u32>().ok())
+                .flatten();
+            if let Some(id) = numeric {
+                report.lost_ids.insert(id);
+            } else {
+                report.unparseable = true;
+            }
+        }
+    }
+    report
+}
 
 /// Was any previously proved track lost/replaced in this publication?
 /// Changes of volume, mute, order, or new unrelated tracks are not cutovers.
 /// Keep the newly read inventory; this only retires old gesture authority.
+#[cfg(test)]
 pub(in crate::bigpicture) fn lost_proven_track(prior: &[AppAudioStream], current: &[AppAudioStream]) -> bool {
-    prior.iter().any(|old| {
-        let Some(receipt) = old.pulse_receipt.filter(|r| r.focus_identity().is_some()) else {
-            return false;
-        };
-        let mut rows = current.iter().filter(|row| row.stream_id == old.stream_id);
-        let Some(row) = rows.next() else { return true; };
-        rows.next().is_some()
-            || current.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
-            || row.app_identity != old.app_identity
-            || row.app_id != old.app_id || row.app_name != old.app_name || row.binary_name != old.binary_name
-            || !row.pulse_receipt.is_some_and(|now| {
-                // Loss of a previously readable control is a gap, even if
-                // the same track recovers before the next paint. Mere value
-                // changes or the arrival of new observations are not gaps.
-                receipt.same_track(now)
-                    && (!receipt.observed_gain || now.observed_gain)
-                    && (receipt.observed_mute.is_none() || now.observed_mute.is_some())
-            })
-    })
+    lost_proven_tracks(prior, current).any()
 }
 
 #[cfg(test)]
@@ -102,7 +148,16 @@ mod tests {
 
         // Second device track replaced on its sink while first track is untouched.
         let replaced_peer = track("42", 74, 11, 602);
-        assert!(lost_proven_track(&old, &[a.clone(), replaced_peer]));
+        assert!(lost_proven_track(&old, &[a.clone(), replaced_peer.clone()]));
+        let scoped_peer = lost_proven_tracks(&old, &[a.clone(), replaced_peer]);
+        assert_eq!(scoped_peer.lost_ids, BTreeSet::from([42]));
+        assert!(!scoped_peer.unparseable);
+
+        // Unrelated tail track exiting reports only the missing track, never untouched A.
+        let tail_exit = lost_proven_tracks(&old, &[a.clone()]);
+        assert_eq!(tail_exit.lost_ids, BTreeSet::from([42]));
+        assert!(!tail_exit.unparseable);
+        assert!(lost_proven_track(&old, &[a.clone()]));
 
         assert!(!lost_proven_track(&old, &[b, a]));
     }

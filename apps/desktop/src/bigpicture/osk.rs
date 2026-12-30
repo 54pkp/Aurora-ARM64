@@ -2155,17 +2155,18 @@ impl OskState {
         out
     }
 
-    fn next_layout_short_label(&self) -> Option<&'static str> {
+    fn next_layout(&self) -> Option<OskInputLanguage> {
         let cycle = self.allowed_layout_cycle();
-        if cycle.len() <= 1 {
-            return None;
-        }
         let current = self.current_language();
         let next = match cycle.iter().position(|&lang| lang == current) {
             Some(idx) => cycle[(idx + 1) % cycle.len()],
-            None => cycle[0],
+            None => *cycle.first()?,
         };
-        Some(next.short_label())
+        (next != current).then_some(next)
+    }
+
+    fn next_layout_short_label(&self) -> Option<&'static str> {
+        self.next_layout().map(OskInputLanguage::short_label)
     }
 
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
@@ -2225,7 +2226,10 @@ impl OskState {
         }
     }
 
-    fn switch_layout(&mut self) {
+    fn switch_layout(&mut self) -> bool {
+        let Some(next) = self.next_layout() else {
+            return false;
+        };
         self.candidate_undo = None;
         self.extra_spelling = None;
         self.physical_backspace = None;
@@ -2243,12 +2247,6 @@ impl OskState {
         // wraps focus onto a vanished candidate/123 cap on the next frame.
         self.cancel_confirm();
         self.preedit_edit_frame = None;
-        let cycle = self.allowed_layout_cycle();
-        let current = self.current_language();
-        let next = match cycle.iter().position(|&lang| lang == current) {
-            Some(idx) => cycle[(idx + 1) % cycle.len()],
-            None => cycle[0],
-        };
         self.set_active_layout(next);
         // If focus sat on a Pinyin candidate slot or the EN-only `123` cap
         // that disappears across the layout boundary, anchor cleanly on Lang.
@@ -2263,6 +2261,7 @@ impl OskState {
         };
         // Focus also owns a previous-pass directional map, separate from last_caps.
         self.reanchor_layout_navigation(anchor);
+        true
     }
 
     // A preference/route refresh may change what the visible Globe means.
@@ -2275,7 +2274,10 @@ impl OskState {
     // Only actual accepted KeyOp::ToggleLang invokes this. Automatic layout
     // fallback, direct switch_layout callers, filtered composition and
     // stale input cannot create a durable receipt.
-    fn switch_layout_from_globe(&mut self, ctx: &egui::Context) {
+    fn switch_layout_from_globe(&mut self, ctx: &egui::Context) -> bool {
+        if self.next_layout().is_none() {
+            return false;
+        }
         let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
         let pass = (frame.0, frame.1, ctx.cumulative_pass_nr());
         let from = self.current_language();
@@ -2289,14 +2291,17 @@ impl OskState {
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
             && super::handoff::focused(ctx);
         let before = candidate.then(|| self.prefs.clone());
+        if !self.switch_layout() {
+            return false;
+        }
         self.globe_last_frame = Some(frame);
-        self.switch_layout();
         self.globe_switch = before.and_then(|before| {
             let to = self.current_language();
             (to != from && before.enabled_languages.contains(&to)).then(|| GlobeLayoutSwitch {
                 before, from, to, pass, target: target.unwrap(), revision: self.native_layout_revision,
             })
         });
+        true
     }
 
     pub(super) fn take_globe_switch(&mut self, ctx: &egui::Context) -> Option<GlobeLayoutSwitch> {
@@ -6081,7 +6086,7 @@ impl ThemePreviewState {
             Pick(index) => self.choose(index),
             Previous => { self.state.pinyin.prev_page(); }
             Next => { self.state.pinyin.next_page(); }
-            Layout => self.state.switch_layout(),
+            Layout => { self.state.switch_layout(); }
             Done => return true,
         }
         false
@@ -6668,7 +6673,7 @@ fn draw_panel(
         Some(t!("Pick 1st"))
     };
     let next_lang_hint = state.next_layout_short_label();
-    let multi_ime = state.allowed_layout_cycle().len() > 1;
+    let multi_ime = next_lang_hint.is_some();
     let direct_steam_extra = state.steam_extra_layout(ui.ctx());
     let steam_backspace = i18n::steam_loc_or("#Key_Backspace", "Backspace");
     let steam_caps = i18n::steam_loc_or("#Key_Caps", "Caps");
@@ -7130,8 +7135,19 @@ fn draw_panel(
             CapStyle::UtilityIcon(Icon::DismissKeyboard),
             if back_to_keyboard { KeyOp::SteamPage(SteamExtraPage::Keyboard) } else { KeyOp::Action(OverlayAction::Hide) }, None, None);
     } else if !painted_steam_emoji_panel {
-    let w4 = [1.2, 1.2, 1.3, 4.9, 1.1, 1.1, 2.1, 2.3];
-    let x4 = row(y, key_h, &w4, &[(0, 0.082), (1, 0.082), (2, 0.07), (4, 0.07), (5, 0.07), (6, 0.094), (7, 0.117)]);
+    let w4: &[f32] = if multi_ime {
+        &[1.2, 1.2, 1.3, 4.9, 1.1, 1.1, 2.1, 2.3]
+    } else {
+        &[1.2, 1.3, 6.1, 1.1, 1.1, 2.1, 2.3]
+    };
+    let fixed4: &[(usize, f32)] = if multi_ime {
+        &[(0, 0.082), (1, 0.082), (2, 0.07), (4, 0.07), (5, 0.07), (6, 0.094), (7, 0.117)]
+    } else {
+        &[(0, 0.082), (1, 0.07), (3, 0.07), (4, 0.07), (5, 0.094), (6, 0.117)]
+    };
+    let x4 = row(y, key_h, w4, fixed4);
+    let emoji_idx = if multi_ime { 2 } else { 1 };
+    let space_idx = emoji_idx + 1;
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
@@ -7143,20 +7159,22 @@ fn draw_panel(
         None,
         None,
     );
-    push_cap(
-        Id::unique(("bp-osk-k", 4usize, 1usize)),
-        x4[1],
-        if pinyin_enabled { t!("Pinyin") } else { language.short_label() },
-        next_lang_hint,
-        None,
-        if (cyrillic || pinyin_enabled || native_matrix.is_some()) && !emoji_mode && !in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-        KeyOp::ToggleLang,
-        None,
-        None,
-    );
+    if multi_ime {
+        push_cap(
+            Id::unique(("bp-osk-k", 4usize, 1usize)),
+            x4[1],
+            if pinyin_enabled { t!("Pinyin") } else { language.short_label() },
+            next_lang_hint,
+            None,
+            if (cyrillic || pinyin_enabled || native_matrix.is_some()) && !emoji_mode && !in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+            KeyOp::ToggleLang,
+            None,
+            None,
+        );
+    }
     push_cap(
         SteamExtraPage::Emoji.entry_id(),
-        x4[2],
+        x4[emoji_idx],
         if in_steam_extra { "ABC" } else { t!("Emoji") },
         None,
         None,
@@ -7167,7 +7185,7 @@ fn draw_panel(
         None,
         None,
     );
-    let space = x4[3];
+    let space = x4[space_idx];
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 2usize)),
         space,
@@ -7181,7 +7199,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 3usize)),
-        x4[4],
+        x4[space_idx + 1],
         if composing { t!("Previous") } else { "◀" },
         None,
         Some("LB"),
@@ -7192,7 +7210,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 4usize)),
-        x4[5],
+        x4[space_idx + 2],
         if composing { t!("Next") } else { "▶" },
         None,
         Some("RB"),
@@ -7203,7 +7221,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 5usize)),
-        x4[6],
+        x4[space_idx + 3],
         if draft { t!("Select all") } else { t!("Paste") },
         None,
         None,
@@ -7214,7 +7232,7 @@ fn draw_panel(
     );
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
-        x4[7],
+        x4[space_idx + 4],
         if back_to_keyboard { t!("Back") } else if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
@@ -8193,6 +8211,12 @@ fn draw_panel(
             )
         };
         let clip = p.clip_rect().intersect(screen);
+        if ui.is_visible() && !state.preview_only && !pill_rects.is_empty() {
+            let visible_popup = popup_rect.intersect(clip);
+            if visible_popup.is_positive() {
+                reserve_keyboard_rect(ui.ctx(), visible_popup);
+            }
+        }
         if steam_metrics.is_some() && pill_rects.is_empty() {
             state.extended_popup = None;
         } else if let Some(mut capture) = state.native_extended_touch.take() {
@@ -8451,9 +8475,11 @@ fn draw_panel(
         return actions;
     }
     if operations.iter().any(|(_, op)| matches!(op, KeyOp::ToggleLang)) {
-        state.switch_layout_from_globe(ui.ctx());
-        ui.ctx().request_repaint();
-        return actions;
+        if state.switch_layout_from_globe(ui.ctx()) {
+            ui.ctx().request_repaint();
+            return actions;
+        }
+        operations.retain(|(_, op)| !matches!(op, KeyOp::ToggleLang));
     }
     // The top rail owns shoulders. Page buttons change the current category's
     // contents, not the caret. Either change retires old-cell releases.
@@ -8645,7 +8671,12 @@ fn draw_panel(
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
             KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
             KeyOp::ToggleCaps => state.caps = !state.caps,
-            KeyOp::ToggleLang => state.switch_layout_from_globe(ui.ctx()),
+            KeyOp::ToggleLang => {
+                if state.switch_layout_from_globe(ui.ctx()) {
+                    state.discard_presses();
+                    break;
+                }
+            }
             KeyOp::ToggleEmoji => {
                 state.emoji_mode = !state.emoji_mode;
                 state.retire_activity_ime();
@@ -8665,7 +8696,7 @@ fn draw_panel(
         }
         // The caller may change text fields immediately after applying this
         // action. Do not replay additional releases into the next field.
-        if matches!(op, KeyOp::ToggleLang | KeyOp::Action(
+        if matches!(op, KeyOp::Action(
             OverlayAction::Tab | OverlayAction::BackTab | OverlayAction::Hide | OverlayAction::Escape | OverlayAction::Submit
         )) {
             state.discard_presses();
@@ -18327,6 +18358,237 @@ mod w52_osk_position_visit_tests {
                 overlay.avoid_rect = Some(Rect::from_min_size(pos2(width / 3.0, height - 50.0), vec2(width / 3.0, 24.0)));
                 assert!(SteamOskGeometry::measure(scale, &overlay).dock_top(bounds, &overlay));
                 assert_eq!(overlay.position_mode(), DockBottom);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod w53_m29s_osk_language_anchored_tests {
+    use super::*;
+    use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
+    use super::tests::{m5_steam_context, preedit, w41_cap_rect, w41_steam_fixture};
+
+    fn aurora_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        publish_active_skin(&ctx, ActiveSkin::AuroraDefault);
+        ctx
+    }
+
+    fn run_overlay_frame(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        state: &mut OskState,
+        screen: Rect,
+        scale: f32,
+        now: f64,
+        input: OskInput,
+        clip: Option<Rect>,
+    ) -> (Vec<OverlayAction>, Option<Rect>) {
+        let mut actions = Vec::new();
+        let mut reserved = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(clip_rect) = clip {
+                    ui.set_clip_rect(clip_rect);
+                }
+                actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
+                reserved = painted_keyboard_rect(ui.ctx());
+            },
+        );
+        textures.finish(&mut out);
+        (actions, reserved)
+    }
+
+    #[test]
+    fn w53_m29s_single_layout_omits_fake_toggle_and_preserves_composition_shift_and_edit() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let lang_id = Id::unique(("bp-osk-k", 4usize, 1usize));
+        let space_id = Id::unique(("bp-osk-k", 4usize, 2usize));
+        let key_h = Id::unique(("bp-osk-k", 2usize, 6usize));
+
+        for steam in [false, true] {
+            // Case 1: Single Pinyin layout -> no fake ToggleLang cap, Pinyin draft + Shift survive, same-frame edit works.
+            let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(true);
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![Zh],
+                current_layout: Some(Zh),
+                ..Default::default()
+            });
+            state.sync_target(Id::unique(("m29s-single-pinyin", steam)), "");
+            assert_eq!(state.current_language(), Zh);
+            assert_eq!(state.next_layout(), None);
+            assert_eq!(state.next_layout_short_label(), None);
+
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
+            assert!(!state.last_caps.iter().any(|&(id, _)| id == lang_id), "single Pinyin must not publish ToggleLang");
+            assert!(state.last_caps.iter().any(|&(id, _)| id == space_id));
+
+            preedit(&mut state, "ni");
+            state.shift = true;
+            assert!(!state.switch_layout());
+            assert_eq!(state.current_language(), Zh);
+            assert!(state.composing() && state.pinyin.preedit() == "ni");
+            assert!(state.shift);
+
+            state.focus.current = Some(key_h);
+            let (actions, _) = run_overlay_frame(
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.5,
+                OskInput { confirm: true, ..Default::default() }, None,
+            );
+            assert!(actions.is_empty());
+            assert_eq!(state.pinyin.preedit(), "nih");
+
+            // Case 2: Sensitive field filters [Zh, En] down to [En] -> no fake ToggleLang, Shift + edit preserved.
+            let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut sensitive = w41_steam_fixture();
+            sensitive.allow_pinyin(false);
+            sensitive.apply_preferences(OskPreferences {
+                enabled_languages: vec![Zh, En],
+                current_layout: Some(Zh),
+                ..Default::default()
+            });
+            sensitive.sync_target(Id::unique(("m29s-sensitive-single", steam)), "");
+            assert_eq!(sensitive.current_language(), En);
+            assert_eq!(sensitive.next_layout(), None);
+            assert_eq!(sensitive.next_layout_short_label(), None);
+
+            run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut sensitive, screen, 1.0, 1.3, OskInput::default(), None);
+            assert!(!sensitive.last_caps.iter().any(|&(id, _)| id == lang_id), "sensitive single layout must not publish ToggleLang");
+
+            sensitive.shift = true;
+            assert!(!sensitive.switch_layout());
+            assert!(sensitive.shift);
+
+            sensitive.focus.current = Some(key_h);
+            let (actions, _) = run_overlay_frame(
+                &ctx, &mut textures, &mut sensitive, screen, 1.0, 1.5,
+                OskInput { confirm: true, ..Default::default() }, None,
+            );
+            assert_eq!(actions, vec![OverlayAction::Char('H')]);
+        }
+    }
+
+    #[test]
+    fn w53_m29s_two_layout_switch_retires_composition_and_shift_only_on_real_change() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let lang_id = Id::unique(("bp-osk-k", 4usize, 1usize));
+
+        for steam in [false, true] {
+            let ctx = if steam { m5_steam_context() } else { aurora_context() };
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(true);
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![Zh, En],
+                current_layout: Some(Zh),
+                ..Default::default()
+            });
+            state.sync_target(Id::unique(("m29s-two-layout", steam)), "");
+            assert_eq!(state.current_language(), Zh);
+            assert_eq!(state.next_layout(), Some(En));
+
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.0, OskInput::default(), None);
+            run_overlay_frame(&ctx, &mut textures, &mut state, screen, 1.0, 1.3, OskInput::default(), None);
+            assert!(state.last_caps.iter().any(|&(id, _)| id == lang_id));
+
+            preedit(&mut state, "ni");
+            assert!(state.composing());
+            state.focus.current = Some(lang_id);
+            let (actions, _) = run_overlay_frame(
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.5,
+                OskInput { confirm: true, ..Default::default() }, None,
+            );
+            assert!(actions.is_empty());
+            assert_eq!(state.current_language(), En);
+            assert!(!state.composing() && state.pinyin.preedit().is_empty());
+
+            state.shift = true;
+            state.focus.current = Some(lang_id);
+            let (actions, _) = run_overlay_frame(
+                &ctx, &mut textures, &mut state, screen, 1.0, 1.7,
+                OskInput { confirm: true, ..Default::default() }, None,
+            );
+            assert!(actions.is_empty());
+            assert_eq!(state.current_language(), Zh);
+            assert!(!state.shift);
+        }
+    }
+
+    #[test]
+    fn w53_m29s_accent_popup_notice_avoidance_tracks_dock_scale_clip_and_dismiss() {
+        use OskPositionMode::{DockBottom, DockTop};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let top_row_key = Id::unique(("bp-osk-k", 0usize, 2usize));
+
+        for steam in [false, true] {
+            for position in [DockBottom, DockTop] {
+                for scale in [1.0_f32, 1.5_f32] {
+                    let ctx = if steam { m5_steam_context() } else { aurora_context() };
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut state = w41_steam_fixture();
+                    state.apply_preferences(OskPreferences {
+                        position,
+                        overlay_position: Some(position),
+                        scale_pct: 100,
+                        ..Default::default()
+                    });
+                    state.sync_target(Id::unique(("m29s-accent-notice", steam, position == DockTop, scale.to_bits())), "");
+
+                    run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.0, OskInput::default(), None);
+                    let (_, panel_rect) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.3, OskInput::default(), None);
+                    let panel_rect = panel_rect.expect("live panel must reserve keyboard rect");
+                    let anchor_rect = w41_cap_rect(&state, top_row_key);
+
+                    assert!(state.open_extended_popup(top_row_key, anchor_rect, 'e'));
+                    let (_, with_popup) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.5, OskInput::default(), None);
+                    let with_popup = with_popup.expect("panel with open accent popup must reserve keyboard rect");
+
+                    if !steam {
+                        let (expected_popup, pills) =
+                            steam_skin_osk::compute_extended_keys_popup_layout(screen, anchor_rect, 6, scale, true);
+                        assert!(!pills.is_empty());
+                        let visible_expected = expected_popup.intersect(screen);
+                        assert!(
+                            with_popup.contains_rect(visible_expected),
+                            "reserved rect {with_popup:?} must cover visible accent popup {visible_expected:?} (pos={position:?}, scale={scale})"
+                        );
+                        if position == DockBottom {
+                            assert!(expected_popup.top() < panel_rect.top(), "bottom-docked top-row accent popup must protrude above panel");
+                            assert!(with_popup.top() - 8.0 < expected_popup.top(), "notice bottom bound must clear accent pills");
+                        } else {
+                            assert!(with_popup.bottom() + 8.0 > visible_expected.bottom(), "notice top bound must clear accent pills");
+                        }
+                    } else {
+                        assert!(with_popup.contains_rect(panel_rect));
+                    }
+
+                    // Clipped to panel_rect: protruding portion outside clip must not be reserved.
+                    let (_, clipped) = run_overlay_frame(
+                        &ctx, &mut textures, &mut state, screen, scale, 1.7, OskInput::default(), Some(panel_rect),
+                    );
+                    let clipped = clipped.expect("clipped panel must still reserve its visible region");
+                    assert!(clipped.top() >= panel_rect.top() - 0.01 && clipped.bottom() <= panel_rect.bottom() + 0.01);
+
+                    // Dismiss popup: next pass leaves no stale popup reservation.
+                    assert!(state.extended_popup_cancel());
+                    let (_, after_dismiss) = run_overlay_frame(&ctx, &mut textures, &mut state, screen, scale, 1.9, OskInput::default(), None);
+                    assert_eq!(after_dismiss, Some(panel_rect));
+                }
             }
         }
     }
