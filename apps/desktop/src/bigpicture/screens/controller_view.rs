@@ -222,13 +222,27 @@ struct ReadFlight {
 // This fingerprint is only a retirement witness for an already-open view.
 // The IDs/epochs are local producer identities, NOT Steam controller serials.
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct ViewDevices(Vec<(String,&'static str,u16,u16,Option<u32>)>);
+struct ViewDevices(Vec<(String, &'static str, u16, u16, Option<u32>, client::pads::ConnectionKind)>);
 impl ViewDevices {
     fn from_snapshot(snapshot:&client::DetectionSnapshot)->Self {
         let mut devices:Vec<_>=snapshot.controllers.iter().map(|pad|
             (pad.id.clone(),pad.backend,pad.vendor_id,pad.product_id,
-             client::ActionSetSummary::input_action_device_generation(&pad.id))).collect();
-        devices.sort();Self(devices)
+             client::ActionSetSummary::input_action_device_generation(&pad.id).filter(|g| *g != 0),
+             pad.connection)).collect();
+        devices.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Self(devices)
+    }
+
+    fn generation(&self, id: &str) -> Option<u32> {
+        let mut matches = self.0.iter().filter(|pad| pad.0 == id);
+        let generation = matches.next()?.4?;
+        (generation != 0 && matches.next().is_none()).then_some(generation)
+    }
+
+    // Exact continuity is for preserving the old scroll, not authorization for
+    // any device operation. Even two identical unknown generations prove nothing.
+    fn can_restore(&self, observed: &Self) -> bool {
+        self == observed && self.0.iter().all(|pad| self.generation(&pad.0).is_some())
     }
 }
 // Distinguish the passive inventory from a generation receipt which can age
@@ -243,7 +257,7 @@ impl ViewDevices {
             || self.0.windows(2).any(|p| p[0].0 == p[1].0)
             || !self.0.iter().zip(&observed.0).all(|(old, new)|
                 old.0 == new.0 && old.1 == new.1 && old.2 == new.2 && old.3 == new.3
-                    && old.4.zip(new.4).is_none_or(|(a, b)| a == b))
+                    && old.5 == new.5 && old.4.zip(new.4).is_none_or(|(a, b)| a == b))
         { return false; }
         for (old, new) in self.0.iter_mut().zip(&observed.0) {
             old.4 = old.4.or(new.4);
@@ -265,13 +279,15 @@ fn choose_local_pad<'a, T>(pads: &'a [T], wanted: Option<&str>, id: impl Fn(&T) 
     }
 }
 
-fn native_local_layout(snap: &client::DetectionSnapshot, selected: Option<&client::pads::NativeEndpoint>)
-    -> Option<view_only::LocalView> {
+fn native_local_layout(
+    snap: &client::DetectionSnapshot, devices: &ViewDevices, selected: Option<&client::pads::NativeEndpoint>,
+) -> Option<view_only::LocalView> {
     let pad = choose_local_pad(&snap.controllers, selected.map(|e| e.id()), |p| p.id.as_str())?;
     let buttons = pad.live.local_buttons.as_ref()?;
-    if pad.backend != "SDL3" || !buttons.belongs_to(&pad.id) { return None; }
-    if let Some(e) = selected && (client::pads::native_edit_endpoint(pad).as_ref() != Some(e)
-        || !buttons.matches(e.id(), e.generation())) { return None; }
+    let generation = devices.generation(&pad.id)?;
+    if pad.backend != "SDL3" || !buttons.matches(&pad.id, generation) { return None; }
+    if let Some(e) = selected && (e.generation() != generation
+        || client::pads::native_edit_endpoint(pad).as_ref() != Some(e)) { return None; }
     Some(view_only::LocalView { buttons: buttons.clone(), handheld: pad.live.sdl_odin_source.clone(),
         transport: pad.live.transport_origin })
 }
@@ -314,6 +330,12 @@ impl ActiveView {
     }
 }
 
+struct DeviceViewReturn {
+    devices: ViewDevices,
+    requested: Option<client::pads::NativeEndpoint>,
+    scroll: (f32, f32),
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct ViewState {
     generation: u64,
@@ -326,6 +348,7 @@ pub(in crate::bigpicture) struct ViewState {
     closed_context: Option<Context>,
     // Only the exact parent visit can consume a deferred focus return.
     return_to: Option<ViewOrigin>,
+    return_device: Option<DeviceViewReturn>,
     // A single real Browse hit can only be consumed by this exact parent pass.
     browse_pending: Option<(ReadKey,ViewSelection,u64)>,
 }
@@ -486,6 +509,7 @@ fn begin(
     });
     state.generation = generation;
     state.return_to = None;
+    state.return_device = None;
     let scroll = bp.scroller("page");
     scroll.pos = 0.0;
     scroll.target = 0.0;
@@ -501,6 +525,16 @@ fn close(bp: &mut BigPicture) -> bool {
     finish_view(bp, true)
 }
 
+// The overview is also painted behind an overlay. A matching game/visit is
+// not authority to take focus from an OSK, drawer, or its retiring frame.
+fn may_restore_view_parent(bp: &BigPicture, ctx: &Context) -> bool {
+    owner_is_foreground(bp)
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet
+        && !bp.chat_input_blocked && !bp.is_lock_screen_active()
+        && bp.root_return_frame != Some(ctx.cumulative_frame_nr())
+}
+
 fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     let state = &mut bp.settings.layout_view;
     let Some(view) = state.active.take() else { return false };
@@ -509,16 +543,24 @@ fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     state.closed_in_frame = Some(view.context.cumulative_frame_nr());
     state.closed_context = Some(view.context.clone());
     state.return_to = None;
+    state.return_device = None;
     state.browse_pending = None;
-    if restore_parent && bp.page() == Page::Controller(view.origin.visit.game) {
+    if restore_parent && bp.page() == Page::Controller(view.origin.visit.game)
+        && may_restore_view_parent(bp, &view.context)
+    {
         let game = view.origin.visit.game;
         bp.settings.layout_view.return_to = Some(view.origin.clone());
-        let scroll = bp.scroller("page");
-        scroll.pos = view.old_scroll.0;
-        scroll.target = view.old_scroll.1;
-        bp.focus.current = Some(opener_id(game));
-        bp.focus.by_pointer = false;
-        bp.preferred = Some(opener_id(game));
+        if let Some(devices) = view.devices {
+            // B is routed before the overview can read this frame's device
+            // state. Do not eagerly install the old geometry (or replay A).
+            bp.settings.layout_view.return_device = Some(DeviceViewReturn {
+                devices, requested: view.requested_endpoint, scroll: view.old_scroll,
+            });
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        } else {
+            restore_view_parent(bp, game, view.old_scroll);
+        }
     }
     view.context.request_repaint();
     true
@@ -529,6 +571,7 @@ pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) {
     // being current. Retire without installing its focus or scroll.
     finish_view(bp, false);
     bp.settings.layout_view.return_to = None;
+    bp.settings.layout_view.return_device = None;
     bp.settings.layout_view.retire_read();
     bp.settings.layout_view.assets = None;
 }
@@ -692,17 +735,56 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
+fn restore_view_parent(bp: &mut BigPicture, game: AppId, position: (f32, f32)) {
+    let scroll = bp.scroller("page");
+    (scroll.pos, scroll.target) = position;
+    bp.focus.current = Some(opener_id(game));
+    bp.focus.by_pointer = false;
+    bp.preferred = Some(opener_id(game));
+}
+
 // Always consume the ticket, even when this visit cannot open the preview.
-pub(super) fn apply_return_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
+fn apply_return_with(
+    bp: &mut BigPicture, origin: Option<&ViewOrigin>,
+    continuity: impl FnOnce(&BigPicture, &DeviceViewReturn) -> bool,
+) {
     let returned = bp.settings.layout_view.return_to.take();
+    let device = bp.settings.layout_view.return_device.take();
     if let Some(current) = origin.filter(|current| returned.as_ref() == Some(*current)) {
         let game = current.visit.game;
-        if bp.page() == Page::Controller(game) {
-            bp.focus.current = Some(opener_id(game));
-            bp.focus.by_pointer = false;
-            bp.preferred = Some(opener_id(game));
+        // Consume before checking the foreground: a covered or retired
+        // ticket cannot replay when its competing overlay later closes.
+        if bp.page() == Page::Controller(game)
+            && bp.settings.layout_view.closed_context.as_ref()
+                .is_some_and(|ctx| may_restore_view_parent(bp, ctx))
+        {
+            let position = if let Some(device) = device {
+                if continuity(bp, &device) { device.scroll } else { (0.0, 0.0) }
+            } else {
+                let scroll = bp.scroller("page");
+                (scroll.pos, scroll.target)
+            };
+            // Always return to the game's neutral View Layout opener, never
+            // to an editable row belonging to a replaced device.
+            restore_view_parent(bp, game, position);
         }
     }
+}
+
+pub(super) fn apply_return_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
+    apply_return_with(bp, origin, |bp, ticket| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let selected = super::controller_layout::overview_requested_endpoint(bp);
+            if selected != ticket.requested.as_ref() { return false; }
+            let observed = client::poll_controllers();
+            ticket.devices.can_restore(&ViewDevices::from_snapshot(&observed))
+                && (selected.is_none()
+                    || super::controller_layout::overview_selected_endpoint(bp, &observed).as_ref() == selected)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = (bp, ticket); false }
+    });
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -993,7 +1075,7 @@ fn draw_active_with(
         invalidate_for_origin(bp, origin);
         return Some(0.0); // Never expose or activate the editor on a retiring frame.
     }
-    let previous_empty=view.snapshot.desktop_empty_presentation(view.selection);
+    let previous_empty=view.snapshot.empty_presentation(view.selection);
     if !refresh(bp, ui.ctx()) {
         invalidate_for_origin(bp, origin);
         return Some(0.0);
@@ -1005,7 +1087,7 @@ fn draw_active_with(
     active.snapshot.set_pad_input(pad_input);
     active.snapshot.set_source_read(active.read);
     active.snapshot.set_browse_available(active.browse_available);
-    let current_empty=active.snapshot.desktop_empty_presentation(active.selection);
+    let current_empty=active.snapshot.empty_presentation(active.selection);
     if previous_empty.zip(current_empty).is_some_and(|(before,after)|before!=after) {
         // Checking may become Missing without changing the selected group.
         // The text can wrap differently and Back can acquire a Browse
@@ -1116,7 +1198,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
             && saved == view.choice && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto
             && owner_is_foreground(bp) && handoff::focused(ui.ctx()) && ui.is_enabled()
             && read_revision_current(&view.origin, &view.choice))
-            .then(|| native_local_layout(&observed, selected)).flatten();
+            .then(|| native_local_layout(&observed, &current, selected)).flatten();
         bp.settings.layout_view.active.as_mut()?.snapshot.set_local_buttons(local);
         witness
     } else { DeviceWitness::Current };
@@ -1202,8 +1284,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
             // the real catalog. Ordinary B returns to the exact parent opener;
             // do not automatically reopen stale view data.
             finish_view(bp,true);
-            // The catalog owns the exact same parent return from now on.
-            bp.settings.layout_view.return_to=None;
+            // Resolve the one-shot geometry before handing that parent
+            // position to the catalog's own return contract.
+            apply_return_for_origin(bp, current.as_ref());
             super::controller_layout::open_from_overview(bp,ui,f,game,opener_id(game),None,true);
             bp.focus.take_press();
             bp.focus.retire_drawer_pointer_for_repaint();
@@ -1268,9 +1351,9 @@ mod tests {
         let view=bp.settings.layout_view.active.as_mut().unwrap();
         let scope=view.scope;
         assert_eq!(bp.focus.current,Some(scope.surface_id(ViewSurface::Gamepad)));
-        let first=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(3))]);
-        let replacement=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(4))]);
-        let unknown=ViewDevices(vec![("fixture".into(),"synthetic",1,2,None)]);
+        let first=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(3),client::pads::ConnectionKind::Wired)]);
+        let replacement=ViewDevices(vec![("fixture".into(),"synthetic",1,2,Some(4),client::pads::ConnectionKind::Wired)]);
+        let unknown=ViewDevices(vec![("fixture".into(),"synthetic",1,2,None,client::pads::ConnectionKind::Wired)]);
         assert_ne!(first,replacement);
         assert_ne!(first,unknown);
         assert_ne!(first,ViewDevices(Vec::new()));
@@ -1280,10 +1363,59 @@ mod tests {
         invalidate_for_origin(&mut bp,Some(&origin));
         assert!(!is_open(&bp));
         assert!(bp.settings.layout_view.browse_pending.is_none());
+        // The retiring frame cannot reinstall the old device's position.
+        assert_eq!(bp.focus.current,Some(scope.surface_id(ViewSurface::Gamepad)));
+        assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(0.0,0.0));
+        apply_return_with(&mut bp,Some(&origin),|_, ticket|ticket.devices.can_restore(&replacement));
         assert_eq!(bp.focus.current,Some(opener_id(42)));
-        assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(28.0,40.0));
+        assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(0.0,0.0));
     }
 
+    #[test]
+    fn w52_view_b_waits_for_current_controller_before_restoring_scroll() {
+        use client::pads::ConnectionKind::{Wired, Wireless};
+        let ctx = Context::default();
+        let first = ViewDevices(vec![("same-reader".into(),"SDL3",1,2,Some(7),Wired)]);
+        let replacement = |generation, transport| {
+            ViewDevices(vec![("same-reader".into(),"SDL3",1,2,generation,transport)])
+        };
+        let duplicate = ViewDevices([first.0[0].clone(), first.0[0].clone()].into());
+        let absent = ViewDevices(vec![]);
+        let unknown = replacement(None, Wired);
+        assert_eq!(first.generation("same-reader"), Some(7));
+        assert_eq!(duplicate.generation("same-reader"), None);
+        assert_eq!(unknown.generation("same-reader"), None);
+        assert_eq!(first.generation("same friendly name"), None);
+        for (observed, expected) in [
+            (first.clone(), (28.0,40.0)),
+            (absent,(0.0,0.0)),
+            (unknown,(0.0,0.0)),
+            (duplicate,(0.0,0.0)),
+            (replacement(Some(8),Wired),(0.0,0.0)),
+            (replacement(Some(7),Wireless),(0.0,0.0)),
+        ] {
+            let (mut bp, origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+            virtual_open(&ctx,&mut bp,&origin,&BindingChoice::Auto);
+            bp.settings.layout_view.active.as_mut().unwrap().devices=Some(first.clone());
+            let old_focus=bp.focus.current;
+            let mut back=ctx.run_ui(fixture_input(vec![]),|ui|{
+                let mut presses=vec![(Press::B,false),(Press::A,false)];
+                assert!(capture(&mut bp,ui.ctx(),&mut presses,true));
+                assert!(presses.is_empty());
+                assert!(handle_direct_back(&mut bp)); // duplicate host dispatch
+            });
+            back.textures_delta.clear();
+            assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current,old_focus);
+            assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(0.0,0.0));
+            apply_return_with(&mut bp,Some(&origin),|_,ticket|ticket.devices.can_restore(&observed));
+            assert_eq!(bp.focus.current,Some(opener_id(42)));
+            assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),expected);
+            // A later reconnect never replays the consumed bookmark.
+            apply_return_with(&mut bp,Some(&origin),|_,_|panic!("old ticket replay"));
+            assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),expected);
+        }
+    }
 
     #[test]
     fn w52_local_layout_never_substitutes_a_neighbour_for_the_chosen_controller() {
@@ -1581,6 +1713,70 @@ mod tests {
         });
         accepted.textures_delta.clear();
         assert!(is_open(&bp));
+    }
+
+    #[test]
+    fn m25g_return_ticket_does_not_take_drawer_or_osk_focus_or_replay_after_close() {
+        let ctx = Context::default();
+        let frame = ctx.cumulative_frame_nr();
+        let fresh = Id::unique("m25g-foreground-owner");
+        for mask in 0u8..8 {
+            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            bp.settings.layout_view.closed_context = Some(ctx.clone());
+            bp.settings.layout_view.return_to = Some(origin.clone());
+            bp.settings.layout_view.return_device = Some(DeviceViewReturn {
+                devices: ViewDevices(Vec::new()), requested: None, scroll: (28.0, 40.0),
+            });
+            bp.focus.current = Some(fresh);
+            bp.preferred = Some(fresh);
+            let scroll = bp.scroller("page");
+            (scroll.pos, scroll.target) = (5.0, 7.0);
+            if mask & 1 != 0 {
+                bp.menu = Some(crate::bigpicture::menu::Menu::new(0.0));
+            }
+            if mask & 2 != 0 {
+                bp.activate_product.open(origin.visit.owner, frame);
+                bp.activate_product.open_osk();
+                assert!(bp.osk_open());
+            }
+            if mask & 4 != 0 {
+                bp.root_return_frame = Some(frame);
+            }
+            let mut checked_device = false;
+            apply_return_with(&mut bp, Some(&origin), |_, _| {
+                checked_device = true;
+                true
+            });
+            assert_eq!(checked_device, mask == 0);
+            let expected = if mask == 0 { opener_id(origin.visit.game) } else { fresh };
+            let expected_scroll = if mask == 0 { (28.0, 40.0) } else { (5.0, 7.0) };
+            assert_eq!((bp.focus.current, bp.preferred), (Some(expected), Some(expected)));
+            let scroll = bp.scroller("page");
+            assert_eq!((scroll.pos, scroll.target), expected_scroll);
+            assert!(bp.settings.layout_view.return_to.is_none());
+            assert!(bp.settings.layout_view.return_device.is_none());
+            bp.menu = None;
+            bp.activate_product.close();
+            bp.root_return_frame = None;
+            bp.focus.current = Some(fresh);
+            apply_return_with(&mut bp, Some(&origin), |_, _| panic!("retired device ticket"));
+            assert_eq!(bp.focus.current, Some(fresh));
+        }
+    }
+
+    #[test]
+    fn m25g_covered_view_retirement_does_not_install_its_eager_opener() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        assert!(begin(&mut bp, &ctx, origin, &BindingChoice::Auto, "Fixture", None));
+        bp.menu = Some(crate::bigpicture::menu::Menu::new(0.0));
+        let fresh = Id::unique("m25g-other-owner");
+        bp.focus.current = Some(fresh);
+        bp.preferred = Some(fresh);
+        assert!(close(&mut bp));
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.return_to.is_none());
+        assert_eq!((bp.focus.current, bp.preferred), (Some(fresh), Some(fresh)));
     }
 
     #[test]
@@ -2013,7 +2209,7 @@ mod tests {
         let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
         let choice = BindingChoice::Auto;
         virtual_open(&ctx, &mut bp, &origin, &choice);
-        let devices = |generation| ViewDevices(vec![("fixture".into(),"fixture",1,2,generation)]);
+        let devices = |generation| ViewDevices(vec![("fixture".into(),"fixture",1,2,generation,client::pads::ConnectionKind::Wired)]);
         let view = bp.settings.layout_view.active.as_mut().unwrap();
         let scope = view.scope;
         let key = view.read_key();
@@ -2048,6 +2244,9 @@ mod tests {
             let mut back = vec![(Press::B,false)];
             assert!(capture(&mut bp,ui.ctx(),&mut back,true) && back.is_empty());
             assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current, Some(scope.surface_id(ViewSurface::Gamepad)));
+            let observed=devices(Some(7));
+            apply_return_with(&mut bp,Some(&origin),|_,ticket|ticket.devices.can_restore(&observed));
             assert_eq!(bp.focus.current, Some(opener_id(42)));
         });
         output.textures_delta.clear();
@@ -2058,7 +2257,7 @@ mod tests {
         let ctx=Context::default();
         let (mut bp,origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
         virtual_open(&ctx,&mut bp,&origin,&BindingChoice::Auto);
-        let pad=|name:&str,generation| ViewDevices(vec![(name.to_owned(),"fixture",1,2,generation)]);
+        let pad=|name:&str,generation| ViewDevices(vec![(name.to_owned(),"fixture",1,2,generation,client::pads::ConnectionKind::Wired)]);
         let view=bp.settings.layout_view.active.as_mut().unwrap();
         view.devices=Some(pad("one",Some(7)));
         for read in [ReadState::Checking,ReadState::Failed,ReadState::Preview,ReadState::Ready] {

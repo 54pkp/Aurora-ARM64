@@ -681,9 +681,9 @@ impl ViewLayoutSnapshot {
             && !self.has_source_mapping(selection)
     }
 
-    pub(super) fn desktop_empty_presentation(&self,selection:ViewSelection)->Option<(&'static str,bool)> {
-        (selection.surface==ViewSurface::Desktop&&!self.has_source_mapping(selection))
-            .then(||(self.unresolved_caption(selection.surface),self.can_browse(selection)))
+    pub(super) fn empty_presentation(&self, selection: ViewSelection) -> Option<(&'static str, bool)> {
+        (!self.has_source_mapping(selection))
+            .then(|| (self.unresolved_caption(selection.surface), self.can_browse(selection)))
     }
 
     // Never overwrite an actual parsed VDF command with Aurora's stored
@@ -1439,6 +1439,20 @@ pub(super) fn draw(
         ViewSelection::default(), back_requested, armed)
 }
 
+fn protect_empty_view_control(
+    ui: &Ui, clip: Rect, steam_skin: bool, control: crate::shell::ControllerViewEmpty, rect: Rect,
+) {
+    // Both the Gamepad and Desktop sheets paint these controls. Register the
+    // actual visible portion, not the selected tab, so a notice cannot cover
+    // the readable status legend or hit targets after a surface switch.
+    let visible = rect.intersect(clip);
+    if steam_skin && ui.is_visible() && ui.opacity() > 0.0
+        && visible.is_finite() && visible.is_positive()
+    {
+        crate::shell::protect_visible_controller_view_empty(ui.ctx(), control, visible);
+    }
+}
+
 /// Only page-local surface/group selection, read-only Browse navigation and Back can leave the renderer.
 pub(super) fn draw_selected(
     ui: &Ui,
@@ -1582,11 +1596,7 @@ pub(super) fn draw_selected(
         // layout; actual saved details, if any, remain ordered below.
         use crate::shell::ControllerViewEmpty;
         let desktop = selection.surface == ViewSurface::Desktop;
-        let paint_witness = |control, rect: Rect| {
-            if desktop && steam_skin && ui.is_visible() && ui.opacity() > 0.0 {
-                crate::shell::protect_visible_controller_view_empty(ui.ctx(),control,rect.intersect(clip));
-            }
-        };
+        let paint_witness = |control, rect| protect_empty_view_control(ui, clip, steam_skin, control, rect);
         // The reference places Desktop Configuration over the selector and
         // only draws bindings backed by its source. Keep that identity
         // readable in a compact panel instead of fabricating its diagram.
@@ -2706,6 +2716,59 @@ mod tests {
     }
 
     #[test]
+    fn w52_gamepad_empty_protects_only_the_visible_legend_and_browse() {
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let selection = ViewSelection::default();
+        let mut snapshot = ViewLayoutSnapshot::from_snapshot(
+            scope, "Fixture", &choice, None, None, None, "en",
+        ).unwrap();
+        snapshot.set_browse_available(true);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 720.0));
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        for (read, caption, has_browse) in [
+            (super::super::ReadState::Checking, t!("Checking layout"), false),
+            (super::super::ReadState::Missing, t!("No source layout"), true),
+        ] {
+            snapshot.set_source_read(Some(read));
+            let (([status, back, browse], clip), shapes) = browse_test_frame(&ctx, input(), |ui| {
+                let mut focus = Focus::default();
+                focus.begin(ui, None, false);
+                let (_, intent) = draw_selected(ui, &mut focus, 8.0, 30.0, 304.0, 2.07, scope,
+                    &snapshot, &choice, selection, false, true);
+                assert_eq!(intent, None);
+                (crate::shell::painted_controller_view_empty(ui.ctx()), ui.clip_rect())
+            });
+            assert_eq!(browse.is_some(), has_browse);
+            assert!(clip.contains_rect(status.unwrap()) && clip.contains_rect(back.unwrap()));
+            if let Some(browse) = browse {
+                assert!(clip.contains_rect(browse) && back.unwrap().right() < browse.left());
+            }
+            let text = shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(caption) => Some(t),
+                _ => None,
+            }).expect("real Gamepad legend");
+            assert!(!text.galley.elided);
+            assert!(status.unwrap().expand(0.1)
+                .contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+        }
+        let ([status, back, browse], _) = browse_test_frame(&ctx, input(), |ui| {
+            ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.right(), 55.0)));
+            let mut focus = Focus::default();
+            focus.current = Some(scope.browse_id());
+            focus.begin(ui, None, true);
+            assert_eq!(draw_selected(ui, &mut focus, 8.0, 30.0, 304.0, 2.07, scope,
+                &snapshot, &choice, selection, false, true).1, None);
+            crate::shell::painted_controller_view_empty(ui.ctx())
+        });
+        assert_eq!([status, back, browse], [None; 3]);
+    }
+
+    #[test]
     fn w52_view_only_toast_protects_all_painted_callouts_and_retires_the_witness() {
         let group = DocumentGroup {
             title: "Synthetic".into(),
@@ -2949,7 +3012,7 @@ Details"}else{"Ready"};
                         let mut tabs=None;
                         let mut shoulders=[None;5];
                         let mut empty=[None;3];
-                        let show_empty=paint_view && selected==ViewSurface::Desktop && std::ptr::eq(snapshot,&missing);
+                        let show_empty=paint_view && std::ptr::eq(snapshot,&missing);
                         let mut selected_focus=None;
                         let mut toast_shapes:Vec<egui::epaint::ClippedShape>=Vec::new();
                         let mut last_width=None;
@@ -3011,13 +3074,18 @@ Details"}else{"Ready"};
                             assert!(left.height()>=56.0*scale-0.02&&right.height()>=56.0*scale-0.02);
                         }
                         if show_empty {
-                            for (label,bounds) in [(t!("No desktop mapping"),empty[0]),
+                            let caption = if selected == ViewSurface::Desktop {
+                                t!("No desktop mapping")
+                            } else {
+                                t!("No source layout")
+                            };
+                            for (label,bounds) in [(caption,empty[0]),
                                 (t!("Back"),empty[1]),(t!("Browse Layouts"),empty[2])] {
                                 let ink=out.shapes.iter().find_map(|shape|match &shape.shape {
                                     egui::Shape::Text(t) if t.galley.text().contains(label) =>
                                         Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
                                     _=>None,
-                                }).expect("actual desktop empty paint");
+                                }).expect("actual empty surface paint");
                                 assert!(bounds.unwrap().expand(1.0).contains_rect(ink));
                             }
                             assert!(empty[1].unwrap().right()<empty[2].unwrap().left());

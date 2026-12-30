@@ -5815,7 +5815,11 @@ impl ThemePreviewState {
             }
             Text(text) => self.append(text),
             Erase if !self.state.pinyin.is_empty() => { self.state.pinyin.backspace(); }
-            Erase => { self.sample.pop(); }
+            Erase => {
+                if let Some((start, _)) = osk_cluster(&self.sample, self.sample.chars().count(), true) {
+                    self.sample.truncate(char_to_byte(&self.sample, start));
+                }
+            }
             Pick(index) => self.choose(index),
             Previous => { self.state.pinyin.prev_page(); }
             Next => { self.state.pinyin.next_page(); }
@@ -5993,6 +5997,29 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
     });
     frame.textures_delta.clear();
     assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
+}
+
+#[cfg(test)]
+#[test]
+fn m25a_preview_backspace_erases_a_whole_sample_character_after_preedit() {
+    let mut local = ThemePreviewState::new(&OskPreferences {
+        current_layout: Some(OskInputLanguage::ZhCnPinyin),
+        enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+        ..Default::default()
+    });
+    let sample_hit = |op| ThemePreviewHit { id: Id::NULL, rect: Rect::NOTHING, op };
+    assert!(!local.activate(sample_hit(ThemePreviewOp::Text("Aen\u{0301}"))));
+    assert!(!local.activate(sample_hit(ThemePreviewOp::Text("\u{1f469}\u{200d}\u{1f4bb}"))));
+    let erase = sample_hit(ThemePreviewOp::Erase);
+    assert!(!local.activate(sample_hit(ThemePreviewOp::Char('a'))));
+    assert!(!local.state.pinyin.is_empty());
+    assert!(!local.activate(erase));
+    assert_eq!(local.sample(), "Aen\u{0301}\u{1f469}\u{200d}\u{1f4bb}");
+    assert!(local.state.pinyin.is_empty());
+    assert!(!local.activate(erase));
+    assert_eq!(local.sample(), "Aen\u{0301}");
+    assert!(!local.activate(erase));
+    assert_eq!(local.sample(), "Ae");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6473,7 +6500,14 @@ fn draw_panel(
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
-        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, s, cap_scope, id, rect, primary, secondary, badge, style, now);
+        // The glyphs in the Steam footer belong to the measured keyboard,
+        // not the enclosing page. Include the independent OSK zoom once.
+        let paint_scale = if matches!(style, CapStyle::UtilityIcon(_)) {
+            steam_metrics.map_or(s, |geometry| geometry.scale)
+        } else {
+            s
+        };
+        let (activated, ptr_down) = paint_key_cap(state, &panel_ui, t, &osk_colors, custom_palette, paint_scale, cap_scope, id, rect, primary, secondary, badge, style, now);
         if activated {
             op_triggered = Some((id, op));
         }
@@ -8837,7 +8871,10 @@ fn paint_key_cap_with_face(
     if pop.is_some() {
         ui.ctx().request_repaint();
     }
-    let shown = if reduced_motion || fixed_ime_face {
+    // Keep footer glyphs in the exact cap used by pointer and controller.
+    // The existing focus fill and press shine still provide feedback.
+    let utility_face = steam_skin && matches!(style, CapStyle::UtilityIcon(_));
+    let shown = if reduced_motion || fixed_ime_face || utility_face {
         rect
     } else {
         paint::grow(rect, 1.0 + 0.03 * hit.glow - bump)
@@ -13073,6 +13110,60 @@ mod tests {
             assert!((space.right() - 883.0 * 1.42).abs() < 3.0, "actual 1080p Space: {space:?}");
             assert!(space.width() > 4.0 * dismiss.width());
             assert!(state.focus.exists(Id::unique(("bp-osk-k", 4usize, 1usize))));
+        }
+    }
+
+    #[test]
+    fn m25a_live_footer_glyphs_stay_on_their_hit_caps_at_narrow_zoom_and_both_docks() {
+        let keys = [
+            (SteamExtraPage::Emoji.entry_id(), "Emoji"),
+            (Id::unique(("bp-osk-k", 4usize, 1usize)), "Globe"),
+            (Id::unique(("bp-osk-k", 4usize, 6usize)), "DismissKeyboard"),
+        ];
+        for (position, scale, scale_pct) in [
+            (OskPositionMode::DockBottom, 1.0, 75),
+            (OskPositionMode::DockTop, 1.5, 125),
+        ] {
+            let ctx = m5_steam_context();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(17.25, 22.5), vec2(590.0, 453.0));
+            let mut state = OskState::local_draft();
+            state.apply_preferences(OskPreferences {
+                position, scale_pct,
+                current_layout: Some(OskInputLanguage::EnUsQwerty),
+                enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                ..Default::default()
+            });
+            state.instant_menus = true;
+            state.nav_sounds = false;
+            state.allow_pinyin(true);
+            for now in [1.0, 1.3, 1.6] {
+                state.focus.current = Some(keys[0].0);
+                let geometry = SteamOskGeometry::measure(
+                    effective_steam_osk_scale(&ctx, screen, scale, &state), &state);
+                let frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), ..Default::default()
+                }, |ui| {
+                    assert!(draw_overlay(&mut state, ui, &Theme::default(), scale, screen, now,
+                        "Done", OskInput::default()).is_empty());
+                });
+                if now < 1.6 { continue; } // retained Area is live after a neutral frame
+                for (id, name) in keys {
+                    let hit = w41_cap_rect(&state, id);
+                    assert!(screen.contains_rect(hit));
+                    assert_eq!(ctx.read_response(id).unwrap().rect, hit);
+                    let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(
+                        Id::unique(("steam-osk-official-svg", name)))).unwrap();
+                    let mesh = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) if mesh.texture_id == tex.id() => Some(mesh.calc_bounds()),
+                        _ => None,
+                    }).expect("real footer vector mesh");
+                    let expected = (24.0 * geometry.scale.clamp(0.5, 3.0)).min(hit.width()).min(hit.height());
+                    assert!(hit.expand(0.001).contains_rect(mesh));
+                    assert!(mesh.center().distance(hit.center()) < 0.002);
+                    assert!((mesh.width() - expected).abs() < 0.002);
+                }
+            }
         }
     }
 

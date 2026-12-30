@@ -330,12 +330,69 @@ struct ThroughputBucket {
     break_before: bool,
 }
 
+pub(crate) const NATIVE_THROUGHPUT_SLOTS: usize = 120;
+
+/// An owned, bounded frame projection. Drawing and inspecting a download
+/// should not allocate three Vecs or retain mutable worker state per frame.
+#[derive(Clone, Debug)]
+pub(crate) struct ThroughputSlots<T> {
+    data: [T; NATIVE_THROUGHPUT_SLOTS],
+    len: usize,
+}
+
+impl<T: Copy + Default> Default for ThroughputSlots<T> {
+    fn default() -> Self {
+        Self { data: [T::default(); NATIVE_THROUGHPUT_SLOTS], len: 0 }
+    }
+}
+
+impl<T> ThroughputSlots<T> {
+    pub(crate) fn as_slice(&self) -> &[T] { &self.data[..self.len] }
+}
+
+impl<T: Copy> ThroughputSlots<T> {
+    fn filled(len: usize, value: T) -> Self {
+        debug_assert!(len <= NATIVE_THROUGHPUT_SLOTS);
+        Self { data: [value; NATIVE_THROUGHPUT_SLOTS], len }
+    }
+}
+
+impl<T> std::ops::Deref for ThroughputSlots<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target { self.as_slice() }
+}
+
+#[cfg(test)]
+impl<T> std::ops::DerefMut for ThroughputSlots<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.data[..self.len] }
+}
+
+#[cfg(test)]
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for ThroughputSlots<T> {
+    fn eq(&self, other: &[T; N]) -> bool { self.as_slice() == other.as_slice() }
+}
+
 /// Owned display samples and explicit breaks, including a subsecond Link
 /// transition between adjacent buckets. A break is not a measured zero.
 #[derive(Default)]
 pub(crate) struct NativeDiskThroughput {
-    pub(crate) values: Vec<f64>,
-    pub(crate) breaks: Vec<bool>,
+    pub(crate) values: ThroughputSlots<f64>,
+    pub(crate) breaks: ThroughputSlots<bool>,
+}
+
+#[cfg(test)]
+impl NativeDiskThroughput {
+    pub(crate) fn from_slices(values: &[f64], breaks: &[bool]) -> Self {
+        assert_eq!(values.len(), breaks.len());
+        let mut out = Self {
+            values: ThroughputSlots::filled(values.len(), f64::NAN),
+            breaks: ThroughputSlots::filled(breaks.len(), false),
+        };
+        out.values.copy_from_slice(values);
+        out.breaks.copy_from_slice(breaks);
+        out
+    }
 }
 
 impl std::ops::Deref for NativeDiskThroughput {
@@ -346,7 +403,7 @@ impl std::ops::Deref for NativeDiskThroughput {
 
 #[derive(Default)]
 pub(crate) struct NativeThroughputView {
-    pub(crate) net: Vec<f64>,
+    pub(crate) net: ThroughputSlots<f64>,
     pub(crate) disk: NativeDiskThroughput,
     pub(crate) peak: Option<u64>,
     pub(crate) rates: Option<(u64, u64)>,
@@ -354,7 +411,7 @@ pub(crate) struct NativeThroughputView {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl NativeThroughputHistory {
-    const SLOTS: u64 = 120;
+    const SLOTS: u64 = NATIVE_THROUGHPUT_SLOTS as u64;
 
     fn second(origin: std::time::Instant, now: std::time::Instant) -> Option<u64> {
         Some(now.checked_duration_since(origin)?.as_secs_f64().round() as u64)
@@ -452,15 +509,15 @@ impl NativeThroughputHistory {
             bucket.second >= oldest && bucket.second <= second)
             .map(|bucket| bucket.second) else { return view };
         let count = (second - first + 1) as usize;
-        view.net.resize(count, f64::NAN);
-        view.disk.values.resize(count, f64::NAN);
-        view.disk.breaks.resize(count, false);
+        view.net = ThroughputSlots::filled(count, f64::NAN);
+        view.disk.values = ThroughputSlots::filled(count, f64::NAN);
+        view.disk.breaks = ThroughputSlots::filled(count, false);
         for &bucket in &self.samples {
             if bucket.second >= first && bucket.second <= second {
                 let slot = (bucket.second - first) as usize;
-                view.net[slot] = bucket.net as f64;
-                view.disk.values[slot] = bucket.disk as f64;
-                view.disk.breaks[slot] = bucket.break_before;
+                view.net.data[slot] = bucket.net as f64;
+                view.disk.values.data[slot] = bucket.disk as f64;
+                view.disk.breaks.data[slot] = bucket.break_before;
             }
         }
         view
@@ -730,8 +787,8 @@ mod capsule_tests {
         history.record(at(25000), (17, 25), false);
         let resumed = history.view(at(25000), false);
         assert_eq!((resumed.rates, resumed.peak), (Some((17, 25)), Some(17)));
-        assert_eq!(resumed.net, vec![17.0]);
-        assert_eq!(resumed.disk.values, vec![25.0]);
+        assert_eq!(resumed.net, [17.0]);
+        assert_eq!(resumed.disk.values, [25.0]);
         assert_eq!(history.view(at(28000), false).rates, None);
         assert!(history.view(at(146000), false).net.is_empty());
 
@@ -757,7 +814,7 @@ mod capsule_tests {
         history.record(at(220), (1000, 850), true); // a paused tick is only zero
         let paused = history.view(at(220), true);
         assert_eq!((paused.rates, paused.peak), (Some((0, 0)), Some(900)));
-        assert_eq!(paused.net, vec![0.0]);
+        assert_eq!(paused.net, [0.0]);
         assert!(history.view(at(220), false).net.is_empty());
 
         // The next admitted source may be Download, not a Held event.
@@ -765,8 +822,8 @@ mod capsule_tests {
         history.record(at(219), (2000, 999), false);
         let resumed = history.view(at(220), false);
         assert_eq!((resumed.rates, resumed.peak), (Some((24, 100)), Some(24)));
-        assert_eq!(resumed.net, vec![24.0]);
-        assert_eq!(resumed.disk.values, vec![100.0]);
+        assert_eq!(resumed.net, [24.0]);
+        assert_eq!(resumed.disk.values, [100.0]);
 
         history.pause_boundary(at(230), true);
         history.pause_boundary(at(240), false);
@@ -777,12 +834,53 @@ mod capsule_tests {
         history.record(at(240), (0, 64), false);
         let disk_only = history.view(at(240), false);
         assert_eq!((disk_only.rates, disk_only.peak), (Some((0, 64)), Some(0)));
-        assert_eq!(disk_only.net, vec![0.0]);
-        assert_eq!(disk_only.disk.values, vec![64.0]);
+        assert_eq!(disk_only.net, [0.0]);
+        assert_eq!(disk_only.disk.values, [64.0]);
 
         let mut never_started = NativeThroughputHistory::default();
         never_started.pause_boundary(at(0), true);
         assert_eq!(never_started.view(at(0), true).peak, None);
+    }
+
+    #[test]
+    fn m25a_graph_keeps_a_bounded_window_through_burst_and_pause() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut history = NativeThroughputHistory::default();
+        for sec in 0..=300 {
+            history.record(at(sec * 1000), (sec + 1, sec + 2), false);
+        }
+        let full = history.view(at(300_000), false);
+        assert_eq!((full.net.len(), full.disk.len(), full.disk.breaks.len()), (120, 120, 120));
+        assert_eq!((full.net[0], full.net[119]), (182.0, 301.0));
+        history.record(at(300_200), (50_000, 800), false);
+        history.record(at(300_100), (90_000, 900), false);
+        let burst = history.view(at(300_200), false);
+        assert_eq!((burst.net[119], burst.peak), (50_000.0, Some(50_000)));
+
+        history.link_boundary(at(300_300));
+        let gap = history.view(at(301_000), false);
+        assert_eq!(gap.rates, None);
+        assert!(gap.net[119].is_nan() && gap.disk[119].is_nan());
+        history.record(at(302_000), (0, 80), false);
+        let resumed = history.view(at(302_000), false);
+        assert_eq!(resumed.net[119], 0.0);
+        assert_eq!(resumed.disk[119], 80.0);
+        assert!(resumed.disk.breaks[119]);
+        assert_eq!(resumed.peak, Some(50_000));
+
+        history.pause_boundary(at(302_150), true);
+        let paused = history.view(at(302_150), true);
+        assert_eq!((paused.net[119], paused.disk[119], paused.rates), (0.0, 0.0, Some((0, 0))));
+        assert_eq!(paused.peak, Some(50_000));
+        history.pause_boundary(at(302_250), false);
+        history.record(at(302_249), (90_000, 900), false);
+        assert!(history.view(at(302_250), false).net.is_empty());
+        history.record(at(302_250), (5, 6), false);
+        let next = history.view(at(302_250), false);
+        assert_eq!(next.net, [5.0]);
+        assert_eq!((next.rates, next.peak), (Some((5, 6)), Some(5)));
     }
 
     #[test]

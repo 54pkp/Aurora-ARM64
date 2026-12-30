@@ -571,7 +571,7 @@ pub(crate) fn paint_passive_layout_plate(p: &Painter, rect: Rect, s: f32) {
 
 #[allow(clippy::too_many_arguments)]
 // Preserve the shared headless paint API; only the live controller caller
-// needs the already-emitted caret footprint.
+// needs the already-emitted caret footprint and fully visible caption.
 pub(crate) fn paint_current_layout_labels(
     p:&Painter,rect:Rect,s:f32,caption:&str,layout_name:&str,caret_right:Option<&str>,
     primary:Color32,secondary:Color32,
@@ -588,7 +588,7 @@ pub(crate) fn paint_current_layout_labels_with_arrow(
     caret_right: Option<&str>,
     primary: Color32,
     secondary: Color32,
-) -> Option<Rect> {
+) -> (Option<Rect>, bool) {
     let mut arrow = None;
     let pad = (24.0 * s).min(rect.width() * 0.1);
     let mut left = rect.left() + pad;
@@ -624,9 +624,10 @@ pub(crate) fn paint_current_layout_labels_with_arrow(
         let name_rect=Rect::from_min_size(pos2(left,caption_rect.bottom()+3.0*s),vec2(width,name_g.size().y));
         paint_controller_label(p,caption_rect.intersect(rect),caption,w::font(12.0*s),secondary,Align2::LEFT_CENTER);
         paint_controller_label(p,name_rect.intersect(rect),layout_name,w::font(16.0*s),primary,Align2::LEFT_CENTER);
-        return arrow;
+        let ink = Rect::from_min_size(caption_rect.min, caption_g.size());
+        return (arrow, ink.is_positive() && rect.intersect(p.clip_rect()).contains_rect(ink));
     }
-    paint::line(
+    let ink = paint::line(
         p,
         pos2(left, rect.center().y - 10.0 * s),
         Align2::LEFT_CENTER,
@@ -644,7 +645,7 @@ pub(crate) fn paint_current_layout_labels_with_arrow(
         primary,
         width,
     );
-    arrow
+    (arrow, ink.is_positive() && rect.intersect(p.clip_rect()).contains_rect(ink))
 }
 
 #[cfg(test)]

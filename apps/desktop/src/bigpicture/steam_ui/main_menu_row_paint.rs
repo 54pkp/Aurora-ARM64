@@ -645,6 +645,29 @@ mod dark_tint_tests {
     }
 
     #[test]
+    fn m25a_home_active_marker_does_not_follow_library_keyboard_or_touch_focus() {
+        let ctx=egui::Context::default();
+        for s in [1.0,1.42,1.5] {
+            let home=Rect::from_min_size(pos2(10.0,20.0),vec2(240.0*s,48.0*s));
+            let library=home.translate(vec2(0.0,home.height()));
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(500.0,400.0));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                paint_main_menu_row_face(ui.painter(),home,MenuPane::Root,s,"Home","",icons::HOUSE,
+                    false,true,false,false,0.0,false,1.1,|_|false);
+                paint_main_menu_row_face(ui.painter(),library,MenuPane::Root,s,"Library","",icons::BOOKS,
+                    false,false,false,true,0.0,false,1.1,|_|false);
+            });out.textures_delta.clear();
+            let marks:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape {
+                Shape::Rect(r) if r.fill==SpPalette::BLUE_8=>Some(r.rect),_=>None,
+            }).collect();
+            assert_eq!(marks.len(),1);
+            assert!((marks[0].center().y-home.center().y).abs()<0.01);
+            assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Rect(r)
+                if r.rect==library&&r.fill==Color32::from_rgba_unmultiplied(255,255,255,26))));
+        }
+    }
+
+    #[test]
     fn root_rows_use_sharp_focus_distinct_active_vs_inactive_surface_and_filled_icons() {
         let ctx = egui::Context::default();
         let row = Rect::from_min_size(pos2(0.0, 200.0), vec2(240.0, 48.0));
