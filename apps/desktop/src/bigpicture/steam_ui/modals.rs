@@ -10553,9 +10553,24 @@ mod tests {
             assert!((root_row.height() - 68.16).abs() < 0.5, "1.42x height must stay 68.16, got {}", root_row.height());
         }
 
-        // 2. 150% large text with German / Japanese / Chinese: width expands within safe bounds,
-        //    zero label truncation, scaled caption clears header and top row, and scroll hits match painted rows.
-        let i18n_menus: [(&str, &str, bool, [&str; 8]); 3] = [
+        // 2. 150% large text with German / Japanese / Chinese: the required measured
+        //    width, not a locale's assumed glyph advance, decides if 280px is enough.
+        //    Keep the real short Japanese labels and add a deliberately long mixed
+        //    Japanese/Latin witness, whose bundled Latin face also guarantees overflow
+        //    when the platform CJK face has narrower advances.
+        let ja_labels = [
+            "スリープ",
+            "シャットダウン",
+            "再起動",
+            "アカウントを変更",
+            "Big Pictureモードを終了",
+            "Steamを再起動",
+            "デスクトップに切り替え",
+            "キャンセル",
+        ];
+        let mut ja_long_labels = ja_labels;
+        ja_long_labels[6] = "デスクトップに切り替え (Switch to Desktop and leave Big Picture Mode)";
+        let i18n_menus: [(&str, &str, bool, [&str; 8]); 4] = [
             (
                 "de",
                 "Energie",
@@ -10571,21 +10586,8 @@ mod tests {
                     "Abbrechen",
                 ],
             ),
-            (
-                "ja",
-                "電源",
-                true,
-                [
-                    "スリープ",
-                    "シャットダウン",
-                    "再起動",
-                    "アカウントを変更",
-                    "Big Pictureモードを終了",
-                    "Steamを再起動",
-                    "デスクトップに切り替え",
-                    "キャンセル",
-                ],
-            ),
+            ("ja", "電源", false, ja_labels),
+            ("ja-long", "電源", true, ja_long_labels),
             (
                 "zh",
                 "电源",
@@ -10630,7 +10632,7 @@ mod tests {
 
         let desktop_vp = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let header_top = super::super::chrome::header_height(desktop_vp, 1.0);
-        for (tag, title, expects_wider, labels) in &i18n_menus {
+        for (tag, title, must_overflow_base, labels) in &i18n_menus {
             let rows = build_rows(labels);
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
@@ -10638,12 +10640,23 @@ mod tests {
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut first_rect = Rect::NOTHING;
+            let mut required_width = 280.0_f32;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(desktop_vp),
                 focused: true,
                 ..Default::default()
             }, |ui| {
                 super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                // Measure unconstrained text independently of the actual card/row
+                // responses. The known 14px row insets, 4px spare width and 16px
+                // title allowance are part of this 1x flat-list contract.
+                let painter = ui.painter();
+                let caption_w = painter.layout_no_wrap((*title).to_owned(), w::font(27.0), Color32::WHITE).size().x;
+                required_width = required_width.max((caption_w + 16.0).ceil());
+                for label in labels {
+                    let label_w = painter.layout_no_wrap((*label).to_owned(), w::font(24.0), Color32::WHITE).size().x;
+                    required_width = required_width.max((label_w + 32.0).ceil());
+                }
                 focus.begin(ui, None, false);
                 assert_eq!(
                     draw_context_menu_modal(
@@ -10659,7 +10672,14 @@ mod tests {
             assert_finite(&shapes);
             let max_safe_w = desktop_vp.width() - 32.0;
             assert!(first_rect.width() <= max_safe_w + 0.01, "{tag} width exceeded safe viewport");
-            if *expects_wider {
+            assert!(required_width.is_finite() && required_width >= 280.0 && required_width <= max_safe_w,
+                "{tag} fixture must fit the safe viewport, required {required_width}");
+            assert!((first_rect.width() - required_width).abs() < 0.01,
+                "{tag} 150% width must accommodate actual unwrapped text, required {required_width}, got {}", first_rect.width());
+            if *must_overflow_base {
+                assert!(required_width > 280.0, "{tag} fixture must genuinely overflow the base width");
+            }
+            if required_width > 280.0 || *must_overflow_base {
                 assert!(
                     first_rect.width() > 280.0,
                     "{tag} 150% flat menu must expand beyond 280px, got {}",
