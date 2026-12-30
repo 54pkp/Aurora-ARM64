@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Read-only promotion proof. Nothing downloaded is executed or extracted."""
+import gzip
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 from datetime import datetime, timedelta, timezone
 from zipfile import ZipFile
 
@@ -34,6 +37,21 @@ MAX_AGE = timedelta(hours=12)
 # Fixed categories prevent forwarding arbitrary input names.
 X64_ROLE = "steamclient-linux-x64"
 ARM_TESTS_ROLE = "linux-arm64-tests"
+X64_ARTIFACT = "odin3-steamclient-linux-x64"
+GUEST_ARTIFACT = "odin3-steamclient-guest"
+PACKAGE_ARTIFACT = "Aurora-Linux-aarch64"
+PACKAGE_NAME = PACKAGE_ARTIFACT + ".tar.gz"
+GUEST_NAMES = ("steamclient32.dll", "steamclient64.dll")
+X64_NAME = "steamclient.so"
+MAX_BINARY = 64 * 1024**2
+MAX_BINARY_ZIP = 160 * 1024**2
+MAX_PACKAGE_ZIP = 512 * 1024**2
+MAX_PACKAGE_TAR = 768 * 1024**2
+PROBE_PREFIX = "promotion-probe-"
+X64_PREFLIGHT = "Admit exact x64 packages-only fresh build"
+X64_BUILD = "Build fresh promotion Linux x86_64 steamclient.so"
+X64_VERIFY = "Verify fresh promotion Linux x86_64 ELF headers and exports"
+X64_RECEIPT = "Compare fresh x64 bytes to original verified artifact"
 X64_COMPONENTS = {
     "source": ("role", "source"),
     "runner": ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH"),
@@ -313,9 +331,13 @@ class GitHub:
     def read(self, path):
         return json.loads(subprocess.check_output(self.argv(path), stderr=subprocess.DEVNULL, timeout=90))
 
-    def archive(self, record, small=False):
-        max_size = 1024 * 1024 if small else 3 * 1024**3
-        need(record["size"] <= max_size, "archive exceeds cap")
+    def archive(self, record, small=False, capture_limit=None):
+        # Normal whole/ARM reuse still streams every archive exactly as before.
+        # The new narrow input comparison may retain a bounded authenticated
+        # archive in memory only; never extract or execute downloaded bytes.
+        need(capture_limit is None or not small, "invalid capture mode")
+        max_size = 1024 * 1024 if small else (capture_limit if capture_limit is not None else 3 * 1024**3)
+        need(type(record["size"]) is int and 0 < record["size"] <= max_size, "archive exceeds cap")
         buffer = bytearray()
         total = 0
         h = hashlib.sha256()
@@ -326,7 +348,7 @@ class GitHub:
                     total += len(chunk)
                     need(total <= record["size"], "archive length differs")
                     h.update(chunk)
-                    if small:
+                    if small or capture_limit is not None:
                         buffer.extend(chunk)
             except BaseException:
                 proc.kill()
@@ -339,6 +361,8 @@ class GitHub:
                 need(len(entries) == 1 and entries[0].filename == "provenance.json" and entries[0].file_size <= 65536,
                      "invalid provenance envelope")
                 return json.loads(archive.read(entries[0]))
+        if capture_limit is not None:
+            return bytes(buffer)
 
 
 def inventory_for(api, c, r, now):
@@ -362,7 +386,8 @@ def main_boundary(api, c, wid, source, current_id):
     need(len(pushes) == 1, "previous or ambiguous mainline execution")
     m = pushes[0]
     need(m["id"] == current_id and m["run_attempt"] == 1 and m["event"] == "push" and m["head_sha"] == c["sha"] and
-         m["repository"]["id"] == m["head_repository"]["id"] == c["repo_id"] and m["workflow_id"] == wid and
+         m["repository"]["id"] == m["head_repository"]["id"] == c["repo_id"] and
+         m["repository"]["full_name"] == m["head_repository"]["full_name"] == c["repo"] and m["workflow_id"] == wid and
          m["path"] == FLOW and m["status"] == "in_progress", "mainline identity not confirmed")
     need(stamp(source["updated_at"]) <= stamp(m["created_at"]), "candidate did not finish before this push")
 
@@ -496,6 +521,214 @@ def reverify_arm_tests(api, c, p, r, artifacts, wid, current_id):
     return job
 
 
+def archive_members(data, expected):
+    # Exact flat members, no ambiguous copies, links, aliases, encryption,
+    # nested location or unbounded decompression. Input bytes already passed
+    # the original authoritative archive ID/length/SHA check.
+    with ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        need(len(entries) == len(expected) and {e.filename for e in entries} == set(expected),
+             "unexpected or duplicate input archive members")
+        result = {}
+        for entry in entries:
+            limit = expected[entry.filename]
+            file_type = stat.S_IFMT(entry.external_attr >> 16)
+            need(not entry.is_dir() and file_type in (0, stat.S_IFREG) and not entry.flag_bits & 1
+                 and 0 < entry.file_size <= limit, "invalid input archive member")
+            with archive.open(entry) as stream:
+                raw = stream.read(limit + 1)
+                need(len(raw) == entry.file_size and not stream.read(1), "input member size differs")
+            result[entry.filename] = raw
+        return result
+
+
+def exact_hash_file(members, sidecar, names):
+    expected = "".join(f"{digest(members[name])}  {name}\n" for name in names).encode("ascii")
+    need(members[sidecar] == expected, "inner digest manifest differs from actual bytes")
+
+
+def original_x64(api, archives):
+    payload = api.archive(archives[X64_ARTIFACT], capture_limit=MAX_BINARY_ZIP)
+    members = archive_members(payload, {X64_NAME: MAX_BINARY, "steamclient-x64.sha256": 256})
+    exact_hash_file(members, "steamclient-x64.sha256", (X64_NAME,))
+    return members[X64_NAME]
+
+
+def original_guest(api, archives):
+    payload = api.archive(archives[GUEST_ARTIFACT], capture_limit=MAX_BINARY_ZIP)
+    members = archive_members(payload, dict.fromkeys(GUEST_NAMES, MAX_BINARY) | {"guest-pair.sha256": 512})
+    exact_hash_file(members, "guest-pair.sha256", GUEST_NAMES)
+    need(members[GUEST_NAMES[0]] != members[GUEST_NAMES[1]], "guest pair not distinct")
+    return {name: members[name] for name in GUEST_NAMES}
+
+
+def package_input_members(api, archives):
+    # Actual signed package is a ZIP containing the generated tar.gz plus
+    # its own sha256sum. Read bounded bytes in memory only. The original
+    # candidate's existing Verify native binaries/package still must pass.
+    payload = api.archive(archives[PACKAGE_ARTIFACT], capture_limit=MAX_PACKAGE_ZIP)
+    members = archive_members(payload, {PACKAGE_NAME: MAX_PACKAGE_ZIP, PACKAGE_NAME + ".sha256": 512})
+    exact_hash_file(members, PACKAGE_NAME + ".sha256", (PACKAGE_NAME,))
+    with gzip.GzipFile(fileobj=io.BytesIO(members[PACKAGE_NAME]), mode="rb") as stream:
+        data = stream.read(MAX_PACKAGE_TAR + 1)
+        need(0 < len(data) <= MAX_PACKAGE_TAR and not stream.read(1), "expanded package exceeds cap")
+    root = PACKAGE_ARTIFACT + "/"
+    wanted = {root + name: name for name in GUEST_NAMES}
+    wanted[root + "libexec/steamclient/x86_64/steamclient.so"] = X64_NAME
+    selected = {}
+    seen = set()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        for entry in archive:
+            name = entry.name
+            need(len(seen) < 8192 and isinstance(name, str) and len(name) <= 1024
+                 and (name == PACKAGE_ARTIFACT or name.startswith(root))
+                 and not any(part in ("", ".", "..") for part in name.split("/"))
+                 and "\\" not in name and "\0" not in name and name not in seen,
+                 "ambiguous package member")
+            seen.add(name)
+            need((entry.isfile() or entry.isdir()) and not entry.issparse(),
+                 "unexpected package member type")
+            if name in wanted:
+                need(entry.isfile() and 0 < entry.size <= MAX_BINARY, "invalid packaged input")
+                stream = archive.extractfile(entry)  # file-like object; never disk extraction
+                need(stream is not None, "missing packaged input bytes")
+                with stream:
+                    raw = stream.read(MAX_BINARY + 1)
+                need(len(raw) == entry.size, "packaged input length differs")
+                selected[wanted[name]] = raw
+        # No concatenated second archive or nonzero trailer beyond the
+        # canonical tar member boundary. This is not a disk extraction.
+        need(archive.offset <= len(data) and not any(memoryview(data)[archive.offset:]),
+             "ambiguous package tail")
+    need(set(selected) == {X64_NAME, *GUEST_NAMES}, "missing exact packaged input members")
+    return selected
+
+
+def exact_package_inputs(api, artifacts, fresh):
+    original = original_x64(api, artifacts)
+    guest = original_guest(api, artifacts)
+    packaged = package_input_members(api, artifacts)
+    # Probe already compared raw fresh bytes, independently compare exact
+    # original raw inputs to real package members (not artifact filenames).
+    need(fresh["size"] == len(original) and fresh["sha256"] == digest(original),
+         "fresh x64 bytes differ")
+    need(packaged[X64_NAME] == original and all(packaged[n] == guest[n] for n in GUEST_NAMES),
+         "signed package input bytes differ")
+
+
+def effective_main():
+    need(os.environ["GITHUB_EVENT_NAME"] == "push"
+         and os.environ["GITHUB_REF"] == "refs/heads/" + MAIN
+         and os.environ.get("GITHUB_RUN_ATTEMPT") == "1",
+         "not a first-attempt mainline push")
+
+
+def source_boundary(api, c, p, now, current_id):
+    meta = api.read("actions/workflows/linux-arm64.yml")
+    wid = ids(meta["id"])
+    need(meta["path"] == FLOW and meta["state"] == "active", "changed workflow")
+    source = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"),
+                               "workflow_runs"), c, wid, now)
+    main_boundary(api, c, wid, source, current_id)
+    need(source["id"] == p["run_id"], "source changed before fresh verification")
+    actor = source["actor"]["login"]
+    need(re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[bot\])?", actor), "invalid actor")
+    perm = api.read("collaborators/" + actor + "/permission")
+    need(perm["user"]["id"] == source["actor"]["id"] and perm["permission"] in ("write", "admin", "maintain"),
+         "dispatch author no longer trusted")
+    artifacts = inventory_for(api, c, source, now)
+    need({n: {k: v[k] for k in ("id", "sha256")} for n, v in artifacts.items()} == p["artifacts"],
+         "artifact changed before fresh verification")
+    return wid, source, artifacts
+
+
+def fresh_context(c, p, current, components, current_id):
+    # All four probe roles must already be known. Only the original one
+    # packages-only split classification is eligible to build or compare.
+    need(promotion_kind(p["runtime"], current, p["runtime_x64_components"], components) == "arm-tests",
+         "not exact x64 packages-only difference")
+    return dict(c, schema=1, current_id=ids(current_id), attempt=1, source_id=ids(p["run_id"]),
+                runtime=current, x64_components=components,
+                source_x64=p["artifacts"][X64_ARTIFACT])
+
+
+def local_fresh_bytes():
+    # Fixed output of the actual verified fresh build step, never a cache
+    # path selected by source metadata or downloaded archive contents.
+    path = ROOT / "dist-linux-x64" / X64_NAME
+    need(not path.parent.is_symlink() and path.is_file() and not path.is_symlink()
+         and 0 < path.stat().st_size <= MAX_BINARY,
+         "fresh x64 output missing")
+    with path.open("rb") as stream:
+        result = stream.read(MAX_BINARY + 1)
+    need(0 < len(result) <= MAX_BINARY and len(result) == path.stat().st_size,
+         "fresh x64 output size differs")
+    sidecar = path.with_name("steamclient-x64.sha256")
+    need(sidecar.is_file() and not sidecar.is_symlink() and sidecar.stat().st_size <= 256,
+         "fresh x64 verified digest absent")
+    exact_hash_file({X64_NAME: result, "steamclient-x64.sha256": sidecar.read_bytes()},
+                    "steamclient-x64.sha256", (X64_NAME,))
+    return result
+
+
+def current_probe_jobs(api, c, current_id, workflow):
+    rows = collection(api.read(f"actions/runs/{current_id}/attempts/1/jobs?per_page=100"), "jobs")
+    result = {}
+    for role in ROLES:
+        label = PROBE_PREFIX + role
+        matches = [j for j in rows if j["name"] == label]
+        need(len(matches) == 1, "missing/duplicate current probe")
+        job = matches[0]
+        job_id = ids(job.get("id"))
+        need(sum(j.get("id") == job_id for j in rows) == 1 and job["run_id"] == current_id
+             and job["head_sha"] == c["sha"] and job["run_attempt"] == 1 and
+             job["status"] == "completed" and job["conclusion"] == "success",
+             "current probe not successful on this attempt")
+        steps = job["steps"]
+        need(all(s["status"] == "completed" and s["conclusion"] in ("success", "skipped") for s in steps),
+             "unsuccessful current probe step")
+        for name in formal(workflow, label):
+            need([s["conclusion"] for s in steps if s["name"] == name] == ["success"],
+                 "missing successful named current probe step")
+        if role == X64_ROLE:
+            for name in (X64_PREFLIGHT, X64_BUILD, X64_VERIFY, X64_RECEIPT):
+                need([s["conclusion"] for s in steps if s["name"] == name] == ["success"],
+                     "fresh build/validation/comparison not proven")
+        result[role] = job_id
+    # Production jobs must not have started: this branch reuses the entire
+    # original guest pair, not a different candidate produced on this push.
+    for job in rows:
+        if job["name"] in CHECKS:
+            need(job["status"] in ("queued", "waiting", "requested", "pending")
+                 and job.get("started_at") is None and not job.get("steps"),
+                 "production role already started")
+    return result
+
+
+def reverify_byte_reuse(api, c, p, current, components, receipt, current_id, workflow):
+    expected = fresh_context(c, p, current, components, current_id)
+    need(type(receipt) is dict and set(receipt) == set(expected) | {"sha256", "size"} and
+         all(compact(receipt[k]) == compact(v) for k, v in expected.items()),
+         "fresh receipt not bound to this run and source")
+    sha256(receipt["sha256"])
+    need(type(receipt["size"]) is int and 0 < receipt["size"] <= MAX_BINARY, "invalid fresh member length")
+    now = datetime.now(timezone.utc)
+    wid, source, artifacts = source_boundary(api, c, p, now, current_id)
+    current_jobs = current_probe_jobs(api, c, current_id, workflow)
+    # Original complete proof, not the new fresh artifact, remains the
+    # release. Repeat every original formal job/manifest and archive digest.
+    reverify_arm_tests(api, c, p, source, artifacts, wid, current_id)
+    exact_package_inputs(api, artifacts, receipt)
+    for name in ARTIFACTS:
+        if name not in (X64_ARTIFACT, GUEST_ARTIFACT, PACKAGE_ARTIFACT):
+            api.archive(artifacts[name])
+    final_wid, final_source, final_artifacts = source_boundary(api, c, p, datetime.now(timezone.utc), current_id)
+    need(final_wid == wid and final_source == source and final_artifacts == artifacts, "source changed during final byte check")
+    need(current_probe_jobs(api, c, current_id, workflow) == current_jobs, "current probe jobs changed")
+    need(local_context() == c, "checkout changed during final byte verification")
+    return source, artifacts
+
+
 def main(argv):
     mode = argv[0]
     if mode == "eligible":
@@ -518,6 +751,24 @@ def main(argv):
         data = pack(c, os.environ)
         (Path(os.environ["RUNNER_TEMP"]) / "provenance.json").write_text(compact(data), encoding="utf-8")
         output("recorded", "true")
+    elif mode in ("x64-preflight", "x64-receipt"):
+        effective_main()
+        p = json.loads(os.environ["SOURCE_PROOF"])
+        runtime_data = json.loads(os.environ["CURRENT_RUNTIME"])
+        components = json.loads(os.environ["CURRENT_X64_COMPONENTS"])
+        current_id = ids(int(os.environ["GITHUB_RUN_ID"]))
+        receipt = fresh_context(c, p, runtime_data, components, current_id)
+        if mode == "x64-preflight":
+            output("build", "true")
+            return
+        api = GitHub(c["repo"])
+        _, source, artifacts = source_boundary(api, c, p, datetime.now(timezone.utc), current_id)
+        fresh = local_fresh_bytes()
+        need(fresh == original_x64(api, artifacts), "fresh x64 raw bytes are not identical")
+        _, final_source, final_artifacts = source_boundary(api, c, p, datetime.now(timezone.utc), current_id)
+        need(final_source == source and final_artifacts == artifacts and local_context() == c, "source changed during fresh input comparison")
+        receipt.update(sha256=digest(fresh), size=len(fresh))
+        output("byte_receipt", compact(receipt))
     elif mode == "lookup":
         need(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/" + MAIN, "not a mainline push")
         proof = lookup(GitHub(c["repo"]), c, datetime.now(timezone.utc), (ROOT / FLOW).read_text("utf-8"), ids(int(os.environ["GITHUB_RUN_ID"])))
@@ -526,8 +777,8 @@ def main(argv):
         need(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/" + MAIN, "not a mainline push")
         p = json.loads(os.environ["SOURCE_PROOF"])
         now = json.loads(os.environ["CURRENT_RUNTIME"])
-        kind = promotion_kind(p["runtime"], now, p.get("runtime_x64_components"),
-                              json.loads(os.environ["CURRENT_X64_COMPONENTS"]))
+        components = json.loads(os.environ["CURRENT_X64_COMPONENTS"])
+        kind = promotion_kind(p["runtime"], now, p.get("runtime_x64_components"), components)
         # At the final gate recheck the same run/attempt and expiry, after the runner probes.
         api = GitHub(c["repo"])
         meta = api.read("actions/workflows/linux-arm64.yml")
@@ -541,6 +792,18 @@ def main(argv):
         artifacts = inventory_for(api, c, r, stamp_now)
         need({n: {k: v[k] for k in ("id", "sha256")} for n, v in artifacts.items()} == p["artifacts"], "artifact changed before promotion")
         url = f"https://github.com/{c['repo']}/actions/runs/{r['id']}"
+        if kind == "arm-tests" and os.environ.get("CURRENT_X64_BYTE_RECEIPT"):
+            try:
+                effective_main()
+                verified, verified_artifacts = reverify_byte_reuse(
+                    api, c, p, now, components, json.loads(os.environ["CURRENT_X64_BYTE_RECEIPT"]),
+                    current_id, (ROOT / FLOW).read_text("utf-8"))
+                need(verified == r and verified_artifacts == artifacts, "source changed before final decision")
+                kind = "x64-byte"
+            except Exception:
+                # Never let a new incomplete byte check weaken the old
+                # independent ARM tests gate or skip production builds.
+                print("::notice::Fresh x64 byte reuse unavailable; normal production roles remain enabled")
         if kind == "arm-tests":
             job = reverify_arm_tests(api, c, p, r, artifacts, wid, current_id)
             lines = [f"**Verified original independent ARM64 tests**: [run {r['id']}, attempt 1]({url}), "
@@ -555,6 +818,8 @@ def main(argv):
             output("reuse_arm_tests", "true")
             return
         lines = [f"**Verified original ARM64 artifacts**: [run {r['id']}, attempt 1]({url})", f"Commit: {c['sha']}; tree: {c['tree']}", ""]
+        if kind == "x64-byte":
+            lines.append("Fresh independently built and verified x64 steamclient.so is byte-identical to the original signed input and packaged member. Original guest DLL pair also matches the original signed package exactly; no rebuilt guest output is substituted.")
         for name, a in sorted(artifacts.items()):
             lines.append(f"- [{name}, artifact {a['id']}]({url}/artifacts/{a['id']}) SHA-256: {a['sha256']}")
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:

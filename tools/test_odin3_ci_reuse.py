@@ -506,7 +506,13 @@ class Promotion(unittest.TestCase):
             probe = ci.section(t, "promotion-probe-"+r)
             uses = lambda s: set(re.findall(r"^\s+(?:- )?uses: ([\w./@-]+)\s*$",s,re.M))
             self.assertEqual(uses(original),uses(probe),r)
-            self.assertNotRegex(probe, r"(?:cargo (build|test)|npm ci|node build)")
+            if r == ci.X64_ROLE:
+                self.assertEqual(probe.count("cargo build --release --locked"), 1)
+                guarded = probe.split("      - name: " + ci.X64_BUILD + "\n", 1)[1].split("      - ", 1)[0]
+                self.assertIn("if: steps.byte_preflight.outputs.build == 'true'", guarded)
+                self.assertNotRegex(probe.replace(guarded, ""), r"(?:cargo (build|test)|npm ci|node build)")
+            else:
+                self.assertNotRegex(probe, r"(?:cargo (build|test)|npm ci|node build)")
             self.assertIn("rustup toolchain install", probe)
         for r in ("steamclient-guest-cache","linux-arm64-tests"):
             self.assertIn("needs.promotion-decision.outputs.reuse != 'true'",ci.section(t,r))
@@ -727,6 +733,206 @@ class Promotion(unittest.TestCase):
         for n,a in proof["artifacts"].items():
             self.assertIn("/actions/runs/120/artifacts/%d" % a["id"],summary)
             self.assertIn(a["sha256"],summary)
+
+class FreshX64Bytes(unittest.TestCase):
+    def setUp(self):
+        self.source = LocalGitHub()
+        self.raw = {ci.X64_NAME: b"synthetic ELF x64", ci.GUEST_NAMES[0]: b"synthetic PE 32",
+                    ci.GUEST_NAMES[1]: b"synthetic PE 64"}
+        self.replace_artifact(ci.X64_ARTIFACT, self.input_zip((ci.X64_NAME,), "steamclient-x64.sha256"))
+        self.replace_artifact(ci.GUEST_ARTIFACT, self.input_zip(ci.GUEST_NAMES, "guest-pair.sha256"))
+        self.replace_artifact(ci.PACKAGE_ARTIFACT, self.package_zip())
+        src = self.source
+        src.e["SOURCE_ARTIFACTS"] = ci.compact({a["name"]: str(a["id"]) + ":" + a["digest"][7:]
+                                               for a in src.archives if a["name"] != ci.RECEIPT})
+        src.manifest = ci.pack(src.c, src.e)
+        self.replace_artifact(ci.RECEIPT, zipped("provenance.json", ci.compact(src.manifest).encode()))
+        self.current_jobs = []
+        for i, role in enumerate(ci.ROLES):
+            label = ci.PROBE_PREFIX + role
+            self.current_jobs.append(dict(name=label, id=600+i, run_id=222, head_sha=src.c["sha"], run_attempt=1,
+                 status="completed", conclusion="success",
+                 steps=[dict(name=n, status="completed", conclusion="success") for n in sorted(ci.formal(src.workflow,label))]))
+
+    def replace_artifact(self, name, raw):
+        a = next(a for a in self.source.archives if a["name"] == name)
+        self.source.files[a["id"]] = raw
+        a.update(digest="sha256:" + ci.digest(raw), size_in_bytes=len(raw))
+
+    @staticmethod
+    def zip_members(raw):
+        b = io.BytesIO()
+        with ZipFile(b, "w") as archive:
+            for name, data in raw.items():
+                archive.writestr(name, data)
+        return b.getvalue()
+
+    @staticmethod
+    def sidecar(raw, names):
+        return "".join(f"{ci.digest(raw[name])}  {name}\n" for name in names).encode("ascii")
+
+    def input_zip(self, names, manifest):
+        raw = {name:self.raw[name] for name in names}
+        raw[manifest] = self.sidecar(raw, names)
+        return self.zip_members(raw)
+
+    def package_zip(self, changed=None, extra=None):
+        import gzip
+        import tarfile
+        members = {ci.PACKAGE_ARTIFACT + "/" + n:self.raw[n] for n in ci.GUEST_NAMES}
+        members[ci.PACKAGE_ARTIFACT + "/libexec/steamclient/x86_64/steamclient.so"] = self.raw[ci.X64_NAME]
+        members[ci.PACKAGE_ARTIFACT + "/aurora"] = b"synthetic ARM output"
+        members.update(changed or {})
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w") as archive:
+            for name, raw in members.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(raw)
+                archive.addfile(entry, io.BytesIO(raw))
+            if extra:
+                archive.addfile(extra, io.BytesIO(b""))
+        raw = {ci.PACKAGE_NAME:gzip.compress(b.getvalue())}
+        raw[ci.PACKAGE_NAME + ".sha256"] = self.sidecar(raw, (ci.PACKAGE_NAME,))
+        return self.zip_members(raw)
+
+    def inventory(self):
+        src = self.source
+        return ci.inventory_for(src, src.c, src.r, src.now)
+
+    def fresh(self):
+        raw = self.raw[ci.X64_NAME]
+        return {"sha256":ci.digest(raw), "size":len(raw)}
+
+    def test_actual_original_package_contains_exact_signed_inputs(self):
+        ci.exact_package_inputs(self.source, self.inventory(), self.fresh())
+        for name in ci.GUEST_NAMES:
+            self.replace_artifact(ci.PACKAGE_ARTIFACT,
+                self.package_zip({ci.PACKAGE_ARTIFACT + "/" + name:b"rebuilt different timestamp/GUID"}))
+            with self.assertRaisesRegex(ci.Ineligible, "signed package input bytes differ"):
+                ci.exact_package_inputs(self.source, self.inventory(), self.fresh())
+        self.replace_artifact(ci.PACKAGE_ARTIFACT, self.package_zip())
+        for fresh in (dict(self.fresh(), sha256="f"*64), dict(self.fresh(), size=1)):
+            with self.assertRaisesRegex(ci.Ineligible, "fresh x64 bytes differ"):
+                ci.exact_package_inputs(self.source, self.inventory(), fresh)
+
+    def test_package_rejects_alias_links_wrong_sidecar_and_missing_members(self):
+        import tarfile
+        for path, kind in ((ci.PACKAGE_ARTIFACT + "/../x", tarfile.REGTYPE),
+                           (ci.PACKAGE_ARTIFACT + "/link", tarfile.SYMTYPE),
+                           (ci.PACKAGE_ARTIFACT + "/" + ci.GUEST_NAMES[0], tarfile.REGTYPE)):
+            entry = tarfile.TarInfo(path)
+            entry.type = kind
+            self.replace_artifact(ci.PACKAGE_ARTIFACT, self.package_zip(extra=entry))
+            with self.assertRaises(ci.Ineligible):
+                ci.exact_package_inputs(self.source, self.inventory(), self.fresh())
+        self.replace_artifact(ci.X64_ARTIFACT, self.zip_members({ci.X64_NAME:self.raw[ci.X64_NAME],
+                             "steamclient-x64.sha256":b"wrong"}))
+        with self.assertRaisesRegex(ci.Ineligible, "inner digest manifest"):
+            ci.original_x64(self.source, self.inventory())
+        with self.assertRaises(ci.Ineligible):
+            ci.archive_members(zipped("../x", b"bytes"), {"x":10})
+        with self.assertRaises(ci.Ineligible):
+            ci.archive_members(zipped("x", b"too long"), {"x":2})
+
+    def proof_env(self, receipt=None):
+        src = self.source
+        p = src.lookup()
+        now = dict(p["runtime"], **{ci.X64_ROLE:"f"*64})
+        components = dict(p["runtime_x64_components"], packages="e"*64)
+        proof = ci.fresh_context(src.c,p,now,components,222)
+        proof.update(self.fresh())
+        if receipt:
+            proof.update(receipt)
+        return dict(SOURCE_PROOF=ci.compact(p),CURRENT_RUNTIME=ci.compact(now),
+                    CURRENT_X64_COMPONENTS=ci.compact(components), CURRENT_X64_BYTE_RECEIPT=ci.compact(proof),
+                    GITHUB_EVENT_NAME="push",GITHUB_REF="refs/heads/"+ci.MAIN,GITHUB_RUN_ATTEMPT="1",
+                    GITHUB_RUN_ID="222",GITHUB_STEP_SUMMARY="unused")
+
+    def decide(self, env, expected, current_rows=None):
+        from unittest.mock import mock_open
+        src = self.source
+        normal_read = src.read
+        rows = self.current_jobs if current_rows is None else current_rows
+        def read(path):
+            if path == "actions/runs/222/attempts/1/jobs?per_page=100":
+                return dict(jobs=rows,total_count=len(rows))
+            return normal_read(path)
+        class Frozen(datetime):
+            @classmethod
+            def now(cls,tz=None):
+                return src.now
+        writer = mock_open()
+        with patch.dict(os.environ,env), patch.object(src,"read",side_effect=read), \
+             patch.object(ci,"local_context",return_value=src.c), patch.object(ci,"GitHub",return_value=src), \
+             patch.object(ci,"datetime",Frozen), patch.object(ci,"output") as out, patch("builtins.open",writer):
+            ci.main(["decide"])
+            out.assert_called_once_with(expected,"true")
+            return writer().write.call_args[0][0]
+
+    def test_new_full_decision_requires_fresh_bound_receipt_and_completed_probes(self):
+        e = self.proof_env()
+        summary = self.decide(e,"reuse")
+        self.assertIn("byte-identical",summary)
+        self.assertIn("no rebuilt guest output",summary)
+        for changed in ({"source_id":121},{"attempt":2},{"sha256":"f"*64},{"size":1},{"current_id":223}):
+            with self.subTest(changed=changed):
+                self.decide(self.proof_env(changed),"reuse_arm_tests")
+        for env_change in ({"CURRENT_X64_BYTE_RECEIPT":""},{"GITHUB_RUN_ATTEMPT":"2"}):
+            self.decide(dict(e,**env_change),"reuse_arm_tests")
+        rows = copy.deepcopy(self.current_jobs)
+        x64 = next(j for j in rows if j["name"]==ci.PROBE_PREFIX+ci.X64_ROLE)
+        x64["steps"] = [s for s in x64["steps"] if s["name"] != ci.X64_VERIFY]
+        self.decide(e,"reuse_arm_tests",rows)
+        self.decide(e,"reuse_arm_tests",self.current_jobs+[dict(name="steamclient-guest",status="in_progress")])
+        self.decide(e,"reuse_arm_tests",self.current_jobs+[self.current_jobs[0].copy()])
+        with patch.dict(self.source.perm,{"permission":"read"}):
+            self.decide(e,"reuse_arm_tests")
+
+    def test_probe_receipt_only_after_actual_raw_byte_equality(self):
+        src = self.source
+        e = self.proof_env()
+        class Frozen(datetime):
+            @classmethod
+            def now(cls,tz=None):
+                return src.now
+        with patch.dict(os.environ,e),patch.object(ci,"local_context",return_value=src.c), \
+             patch.object(ci,"GitHub",return_value=src),patch.object(ci,"datetime",Frozen), \
+             patch.object(ci,"local_fresh_bytes",return_value=self.raw[ci.X64_NAME]),patch.object(ci,"output") as out:
+            ci.main(["x64-receipt"])
+            out.assert_called_once_with("byte_receipt",e["CURRENT_X64_BYTE_RECEIPT"])
+        with patch.dict(os.environ,e),patch.object(ci,"local_context",return_value=src.c), \
+             patch.object(ci,"GitHub",return_value=src),patch.object(ci,"datetime",Frozen), \
+             patch.object(ci,"local_fresh_bytes",return_value=b"different ELF"),patch.object(ci,"output") as out:
+            with self.assertRaisesRegex(ci.Ineligible,"raw bytes are not identical"):
+                ci.main(["x64-receipt"])
+            out.assert_not_called()
+
+    def test_fresh_probe_actual_path_is_conditioned_and_production_validation_unchanged(self):
+        t = self.source.workflow
+        producer = ci.section(t,ci.X64_ROLE)
+        probe = ci.section(t,ci.PROBE_PREFIX+ci.X64_ROLE)
+        def body(job,name):
+            return job.split("      - name: "+name+"\n",1)[1].split("      - ",1)[0].split("        run:",1)[1]
+        self.assertEqual(body(producer,"Build odin-standalone Linux x86_64 steamclient.so"),
+                         body(probe,ci.X64_BUILD))
+        self.assertEqual(body(producer,"Verify Linux x86_64 ELF headers, exports, and stage steamclient.so"),
+                         body(probe,ci.X64_VERIFY))
+        for role in ci.ROLES:
+            if role != ci.X64_ROLE:
+                self.assertIn("promotion-probe-"+role,probe)
+        self.assertIn("CURRENT_X64_BYTE_RECEIPT",ci.section(t,"promotion-decision"))
+        e = self.proof_env()
+        with patch.dict(os.environ,e),patch.object(ci,"local_context",return_value=self.source.c), \
+             patch.object(ci,"output") as out,patch.object(ci,"GitHub") as remote:
+            ci.main(["x64-preflight"])
+            out.assert_called_once_with("build","true")
+            remote.assert_not_called()
+        with patch.dict(os.environ,dict(e,CURRENT_X64_COMPONENTS="{}")), \
+             patch.object(ci,"local_context",return_value=self.source.c),patch.object(ci,"output") as out:
+            with self.assertRaises(ci.Ineligible):
+                ci.main(["x64-preflight"])
+            out.assert_not_called()
+
 
 class Arm64QaIsolation(unittest.TestCase):
     package = "Verify native binaries and package"
