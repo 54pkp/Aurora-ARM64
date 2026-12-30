@@ -2404,3 +2404,89 @@ mod multi_window_promotion {
         assert!(!watch.scope_has_real_windows(&scope));
     }
 }
+
+#[test]
+fn native_menu_handoff_ignores_withdrawn_surface_packets_after_replacement() {
+    let now = Instant::now();
+    let mut watch = Watch::new(APP, process);
+    let next = View { id: MAIN.id + 1, pid: MAIN.pid };
+    let home = View { id: 7, pid: APP };
+    let node = |v: View, focused: bool, mode: u8| {
+        json!({"id":v.id,"pid":v.pid,"type":"con","shell":"xdg_shell","app_id":"steam_app_42",
+            "visible":focused,"focused":focused,"fullscreen_mode":mode,
+            "rect":{"x":0,"y":0,"width":1920,"height":1080}})
+    };
+    let packet = |change: &str, container: Value| json!({"change":change,"container":container});
+    assert_eq!(watch.event(&packet("new", node(MAIN, true, 1)), now), None);
+    assert_eq!(watch.event(&event("focus", home, 0), now), None);
+    assert_eq!(watch.event(&packet("close", node(MAIN, false, 0)), now), None);
+    // The same game process creates a *different* toplevel while Home has focus.
+    let reason = watch.event(&packet("new", node(next, false, 0)), now).unwrap();
+    let scene = json!({"type":"workspace","output":"DSI-1","nodes":[
+        {"id":home.id,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+         "visible":true,"focused":true,"fullscreen_mode":1}, node(next,false,0)]});
+    let plan = watch.presentation(&scene, reason).unwrap();
+    assert_eq!((plan.target, plan.home, plan.lower_home), (next, Some(home), true));
+    assert!(plan.lower_siblings.is_empty());
+    watch.consume(reason);
+    assert_eq!(watch.event(&packet("fullscreen_mode", node(next, true, 1)), now), None);
+
+    // Labels and process birth still match; neither can resurrect the withdrawn ID.
+    for change in ["title", "floating", "fullscreen_mode", "focus"] {
+        assert_eq!(watch.event(&packet(change, node(MAIN, true, 0)), now), None, "{change}");
+        assert!(!watch.mapped.contains_key(&MAIN.id), "{change} recreated the old mapping");
+    }
+    assert_eq!(watch.next_real_window_in_scope("app.slice/app-aurora-game42-57.scope").unwrap().1, next);
+}
+
+#[test]
+fn revoked_native_birth_cannot_be_bypassed_by_a_measured_title() {
+    let now = Instant::now();
+    let owned = std::cell::Cell::new(false);
+    let mut watch = Watch::new(APP, |pid| if owned.get() { process(pid) } else { None });
+    watch.enable_late_native(|pid, _| Some(u64::from(pid)));
+    let home = View { id: 7, pid: APP };
+    watch.event(&event("focus", home, 1), now);
+    let early = json!({"change":"new","container":{"id":MAIN.id,"pid":MAIN.pid,"type":"con",
+        "shell":"xdg_shell","focused":false,"visible":false,"fullscreen_mode":0}});
+    watch.reserve_late_native(&early, now);
+    assert_eq!(watch.late_native_target(), Some(MAIN));
+    assert_eq!(watch.event(&early, now), None);
+    // A new sibling revokes the original reservation before its cgroup and rect arrive.
+    let sibling = event("new", View { id: MAIN.id+1, pid: MAIN.pid }, 0);
+    assert!(watch.revoke_late_native_on_event(&sibling));
+    assert_eq!(watch.event(&sibling, now), None);
+    owned.set(true);
+    let mut mature = early;
+    mature["change"] = json!("title");
+    mature["container"]["app_id"] = json!("steam_app_42");
+    mature["container"]["rect"] = json!({"width":1920,"height":1080});
+    assert_eq!(watch.event(&mature, now), None);
+    assert_eq!(watch.late_native_target(), None);
+    assert!(!watch.mapped.contains_key(&MAIN.id));
+
+    // A new, independently witnessed native birth can still mature behind the same Home.
+    let mut fresh = mature;
+    fresh["change"] = json!("new");
+    fresh["container"]["id"] = json!(MAIN.id + 2);
+    fresh["container"]["app_id"] = Value::Null;
+    let view = View::from(&fresh["container"]).unwrap();
+    owned.set(false);
+    watch.reserve_late_native(&fresh, now);
+    assert_eq!(watch.event(&fresh, now), None);
+    assert_eq!(watch.late_native_target(), Some(view));
+    owned.set(true);
+    fresh["change"] = json!("title");
+    fresh["container"]["app_id"] = json!("steam_app_42");
+    assert!(!watch.revoke_late_native_on_event(&fresh));
+    assert_eq!(watch.event(&fresh, now), None, "metadata is not a second birth");
+    let scene = json!({"id":4,"type":"workspace","output":"DSI-1","nodes":[
+        {"id":home.id,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+         "fullscreen_mode":1,"focused":true,"visible":true},fresh["container"]]});
+    let late::Poll::Ready(reason) = watch.poll_late_native(&scene, now) else {
+        panic!("the original bounded reservation should mature")
+    };
+    assert_eq!(watch.late_presentation(&scene, reason, now).unwrap().target, view);
+    watch.consume(reason);
+    assert!(matches!(watch.poll_late_native(&scene, now), late::Poll::Stop));
+}
