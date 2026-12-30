@@ -2232,7 +2232,7 @@ impl View {
             // No report for a whole observation window is not a release.
             // Require a new baseline; a held-on-resume key is not a new test.
             self.forget_button_feedback();
-        } else if self.host == Some(TestOrigin::WizardObserve)
+        } else if matches!(self.host, Some(TestOrigin::WizardObserve | TestOrigin::WizardGyro))
             && self.live.is_some() && self.wizard_input_remaining(now).is_none()
         {
             // The first published report after a lapse is a new baseline,
@@ -2435,7 +2435,9 @@ impl View {
                     .as_ref()
                     .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= HOLD)
                 {
-                    if button_test && !self.exit {
+                    // Remember the proven physical source even if the gyro
+                    // paint and resume baseline discard its stale hold.
+                    if (button_test || self.host == Some(TestOrigin::WizardGyro)) && !self.exit {
                         self.button_exit_source = Some(ButtonExitSource {
                             address, back, release: BackRelease::Pending,
                         });
@@ -2455,7 +2457,7 @@ impl View {
             self.button_input_revision = self.button_input_revision.wrapping_add(1);
         }
         if self.host == Some(TestOrigin::WizardGyro) && (selected_back_changed
-            || self.exit != previous.exit || (self.exit && self.held != previous.held)) {
+            || self.exit != previous.exit || (self.exit && self.held != previous.held) || release_changed) {
             self.wizard_input_revision = self.wizard_input_revision.wrapping_add(1);
         }
         if self.back_blocks_selected() || self.exit || self.motion_back {
@@ -2618,15 +2620,22 @@ impl Test {
         }
         let lost = latest.disconnected || latest.bound.is_none() || latest.live.is_none();
         let back = if swap { 0x1000 } else { 0x2000 };
-        let back_held = latest.live.as_ref().is_some_and(|live| live.raw_buttons & back != 0)
-            || (!lost && latest.host == Some(TestOrigin::WizardGyro) && latest.held.is_some());
-        // A physical Back exit needs an observed release, not a neutral
-        // publication that has expired. A real disconnect is a separate
-        // terminal path; explicit keyboard/pointer Back stays usable.
-        let release_observed = lost || !latest.exit
-            || latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some())
-            || (latest.host.is_some_and(TestOrigin::pins_instance)
-                && latest.wizard_input_remaining(now).is_some());
+        let gyro_wizard = latest.host == Some(TestOrigin::WizardGyro);
+        let fresh_wizard_input = latest.wizard_input_remaining(now).is_some();
+        // Only explicit Back may ignore an expired ordinary-input picture.
+        // This is a quiet-window decision, not a synthesized pad release.
+        let explicit_gyro_return = gyro_wizard && !latest.exit;
+        let back_held = !(explicit_gyro_return && !fresh_wizard_input)
+            && (latest.live.as_ref().is_some_and(|live| live.raw_buttons & back != 0)
+                || (!lost && gyro_wizard && latest.held.is_some()));
+        // A pad-triggered exit keeps its exact source even when the selected
+        // controller is silent or another controller reports neutral.
+        let release_observed = lost || !latest.exit || if gyro_wizard {
+            latest.button_exit_source.as_ref().is_some_and(|source| source.release.is_current(now))
+        } else {
+            latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some())
+                || (latest.host.is_some_and(TestOrigin::pins_instance) && fresh_wizard_input)
+        };
         let ready = self.quiet(now, input_clear && !back_held && release_observed);
         if ready { latest.retire_calibration(); }
         (ready, lost, now)
@@ -3488,7 +3497,7 @@ fn input_test_at_with_clock(
         finish_input_test(bp, ui);
         return true;
     }
-    if view.host == Some(TestOrigin::WizardObserve) && !view.disconnected {
+    if matches!(view.host, Some(TestOrigin::WizardObserve | TestOrigin::WizardGyro)) && !view.disconnected {
         if let Some(remaining) = view.wizard_input_remaining(observation_now) {
             ui.ctx().request_repaint_after(remaining);
         } else {
@@ -4584,6 +4593,141 @@ mod selection_tests {
     }
 
     #[test]
+    fn w53_gyro_wizard_stale_input_hides_readings_and_allows_explicit_back() {
+        use super::super::{ActiveSkin, apply_live_skin_with_path, ControllerPanel,
+            open_controller_panel, navigate_controller_panel};
+        let start = Instant::now();
+        let tick = Duration::from_millis(1);
+        for scale in [1.0_f32, 1.5] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            assert!(open_controller_panel(&mut bp, ControllerPanel::WIZARD));
+            assert!(navigate_controller_panel(&mut bp, true));
+            assert!(navigate_controller_panel(&mut bp, true));
+
+            let mut pad = detected("w53-synthetic-gyro-silent", "Synthetic gyro controller", "SDL3", 0);
+            pad.has_gyro = true;
+            pad.live.raw_lx = 0.49;
+            let mut test = example();
+            test.pad = Device::from(&pad);
+            let mut request = TestRequest::for_pad(&pad, TestOrigin::WizardGyro, None);
+            request.bind_wizard_visit(&bp, &ctx);
+            assert!(request.wizard_visit.is_some());
+            let mut view = View {
+                host: Some(TestOrigin::WizardGyro), wizard_visit: request.wizard_visit,
+                transport: Some(pad.connection), ..View::default()
+            };
+            view.ingest_pads_with_generation(&test.pad, std::slice::from_ref(&pad), false, start, |_| None);
+            pad.live.raw_buttons = 0x2000;
+            let down = start + tick;
+            view.ingest_pads_with_generation(&test.pad, std::slice::from_ref(&pad), false, down, |_| None);
+            assert!(view.held.is_some() && !view.exit && view.seen.0 != 0);
+            let expired = down + details::MAX_SAMPLE_AGE + tick;
+            let mut resumed = view.clone();
+            let revision = resumed.wizard_input_revision;
+            resumed.ingest_pads_with_generation(&test.pad, &[pad], false, expired, |_| None);
+            assert!(resumed.live.is_some() && resumed.held.is_none() && !resumed.exit);
+            assert_eq!(resumed.seen.0, 0, "held on resume belongs only to the new baseline");
+            assert_ne!(resumed.wizard_input_revision, revision);
+            let reader = Arc::new(Mutex::new(view));
+            test.shared = reader.clone();
+            bp.settings.input_test = Some(test);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO,
+                egui::vec2(1920.0 / scale, 1080.0 / scale));
+            let mut render = |bp: &mut BigPicture, at, presses: &[(Press, bool)]| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    assert!(input_test_at_with_clock(bp, ui, &Theme::default(), scale, presses,
+                        false, at, || at));
+                });
+                textures.finish(&mut out);
+                out
+            };
+            let has_stick = |out: &egui::FullOutput| out.shapes.iter().any(
+                |shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.job.text.contains("X +0.49")));
+            assert!(has_stick(&render(&mut bp, down, &[])));
+            // A fresh physical hold still blocks even an explicitly requested return.
+            render(&mut bp, down + tick, &[(Press::B, true)]);
+            assert!(bp.settings.input_test.as_ref().unwrap().quiet_since.is_none());
+            let still_held = render(&mut bp, down + QUIET + tick, &[]);
+            assert!(has_stick(&still_held) && bp.settings.input_test.is_some());
+            let waiting = render(&mut bp, expired, &[]);
+            assert!(!has_stick(&waiting));
+            assert!(!waiting.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text == t!("Raw"))));
+            assert!(ctx.read_response(Id::unique("close-controller-test")).is_some());
+            {
+                let sampled = reader.lock().unwrap();
+                // Rendering didn't publish neutral input or a disconnect.
+                assert!(sampled.held.is_some() && !sampled.disconnected && !sampled.exit);
+                assert_eq!(sampled.live.as_ref().unwrap().raw_buttons & 0x2000, 0x2000);
+            }
+            render(&mut bp, expired + QUIET - tick, &[]);
+            assert!(bp.settings.input_test.is_some());
+            render(&mut bp, expired + QUIET, &[]);
+            assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
+            assert_eq!(current_controller_panel(&bp),
+                Some(ControllerPanel::Calibration(super::super::controller_wizard::Step::Gyro)));
+            assert!(!bp.focus.take_press());
+        }
+    }
+
+    #[test]
+    fn w53_gyro_physical_return_requires_the_accepted_sources_release() {
+        let now = Instant::now();
+        let tick = Duration::from_millis(1);
+        let selected = detected("w53-gyro-selected", "Selected gyro pad", "SDL3", 0);
+        let mut source = detected("w53-gyro-second-exit", "Other pad", "SDL3", 0);
+        let mut test = example();
+        test.pad = Device::from(&selected);
+        test.shared = Arc::new(Mutex::new(View {
+            host: Some(TestOrigin::WizardGyro), transport: Some(selected.connection),
+            generation: Some(17), ..View::default()
+        }));
+        let publish = |source: &DetectedController, at| {
+            test.shared.lock().unwrap().ingest_pads_with_generation(
+                &test.pad, &[selected.clone(), source.clone()], false, at,
+                |id| if id == selected.id.as_str() { Some(17) } else { Some(22) },
+            );
+        };
+        publish(&source, now);
+        let down = now + tick;
+        source.live.raw_buttons = 0x2000;
+        publish(&source, down);
+        publish(&source, down + HOLD / 2);
+        publish(&source, down + HOLD);
+        let reader = test.shared.clone();
+        {
+            let view = reader.lock().unwrap();
+            assert!(view.exit && !view.selected_back_held);
+            assert_eq!(view.button_exit_source.as_ref().unwrap().address.pad.id, source.id);
+        }
+        // The selected pad looked neutral throughout, and the other one
+        // has not released. Expired input is not release evidence.
+        let late = down + HOLD + details::MAX_SAMPLE_AGE + tick;
+        publish(&source, late);
+        test.leaving = true;
+        assert!(!test.calibration_exit_barrier(|| late, true, false).0);
+        assert!(!test.calibration_exit_barrier(|| late + QUIET, true, false).0);
+        // Only a new report from the exact accepted source admits the
+        // quiet interval, even though the selected controller is neutral.
+        source.live.raw_buttons = 0;
+        let release = late + QUIET + tick;
+        reader.lock().unwrap().ingest_pads_with_generation(
+            &test.pad, &[selected, source], false, release,
+            |id| if id == "w53-gyro-selected" { Some(17) } else { Some(22) },
+        );
+        assert!(!test.calibration_exit_barrier(|| release, true, false).0);
+        assert!(test.calibration_exit_barrier(|| release + QUIET, true, false).0);
+    }
+
+    #[test]
     fn w52_imu_cancel_waits_for_live_back_release_or_confirmed_loss() {
         let now = Instant::now();
         let pad = detected("synthetic-imu-quiet", "Pad", "SDL3", 0);
@@ -4601,8 +4745,10 @@ mod selection_tests {
                 &test.pad, &[observed], false, at, |_| Some(17));
         };
         publish(&test, 0, now);
-        publish(&test, 0x2000, now + Duration::from_millis(1));
-        publish(&test, 0x2000, now + HOLD + Duration::from_millis(1));
+        let down = now + Duration::from_millis(1);
+        publish(&test, 0x2000, down);
+        publish(&test, 0x2000, down + HOLD / 2);
+        publish(&test, 0x2000, down + HOLD);
         assert!(test.shared.lock().unwrap().exit);
         let release = now + HOLD + QUIET;
         assert!(!test.calibration_exit_barrier(|| release, true, false).0);
