@@ -4,6 +4,8 @@ use super::*;
 use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
 #[path = "keyboard_layout_picker.rs"]
 pub(super) mod keyboard_layout_picker;
+#[path = "../steam_ui/settings_pages/keyboard_rails.rs"]
+pub(super) mod keyboard_rails;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -147,6 +149,7 @@ pub(super) enum WideSliderKind {
     NightTint(u64, u64), // confirmed color revision and wake epoch
     Magnifier,
     Reader,
+    Keyboard(keyboard_rails::Kind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +314,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale | WideSliderKind::ViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
+        WideSliderKind::Keyboard(_) => 64.0,
         WideSliderKind::Magnifier | WideSliderKind::NightTint(..) => 52.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
@@ -344,6 +348,9 @@ pub(super) fn settings_text_scale_default_marker(card: Rect, field: Rect, scale:
 
 pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (Rect, bool) {
     let s = primitives::sanitize_scale(scale);
+    if matches!(kind, WideSliderKind::Keyboard(_)) {
+        return (keyboard_rails::geometry(rect,s).map_or(Rect::NOTHING,|g|g.field), false);
+    }
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let interior = (rect.width() - 2.0 * pad).max(0.0);
     if matches!(kind, WideSliderKind::Reader | WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
@@ -377,6 +384,10 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
 // A Reader range is never an editable optimistic zero when its readback is
 // absent. Other range kinds keep their original eligibility contract.
 pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, fraction: Option<f32>) -> bool {
+    if let WideSliderKind::Keyboard(kind)=slider.kind {
+        return slider.enabled && !overlay && slider.steps==kind.steps().len()
+            && fraction.is_some_and(|v|(0.0..=1.0).contains(&v));
+    }
     slider.enabled && !overlay && (!matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::NightWarmth)
         || fraction.is_some_and(|v| v.is_finite()))
 }
@@ -4610,23 +4621,38 @@ pub(super) fn draw_choice(
             settings_paint::paint_section_subheader(q, band, &title, field_label_font.clone(), control_scale);
             y = band.bottom();
         }
-        let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
+        let keyboard=match slider.kind {
+            WideSliderKind::Keyboard(kind) if steam_launcher && keyboard_rails::row_kind(section,&key)==Some(kind)=>Some(kind),
+            _=>None,
+        };
+        let height = if keyboard.is_some() {
+            keyboard_rails::height(q,width,control_scale,&label,&note,field_label_font,field_note_font)
+        }else{settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher)};
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
         let (id, hit, shown) = register_row(bp, &key, r);
         let motion = (!skin_overlay && child.is_enabled()).then_some(
             primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
-        let track = paint_settings_wide_slider_with_focus(
+        let track = if keyboard.is_some() {
+            keyboard_rails::draw(q,shown,slider,slider_fraction,&label,&note,&value,hit.focused,control_scale,
+                field_label_font,field_note_font,motion)
+        }else{paint_settings_wide_slider_with_focus(
             q, shown, slider, slider_fraction, &label, &value, &note, hit.focused, control_scale,
             steam_launcher, motion,
-        );
-        if settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction) {
+        )};
+        let keyboard_admitted=!matches!(slider.kind,WideSliderKind::Keyboard(_))
+            || (keyboard.is_some() && track.is_positive() && track.is_finite());
+        if keyboard_admitted && settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction) {
             bp.settings.choice_ids.insert(id);
             if !at_start {
                 bp.settings.choice_can_step_left.insert(id);
             }
             let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
-            let pick = if touch.is_positive() {
+            let pick = if let Some(kind)=keyboard {
+                let range=keyboard_rails::pointer_id(id,kind,bp.page_focus_epoch,bp.page_since.to_bits(),
+                    f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch(),slider_fraction);
+                keyboard_rails::pick_pointer(body_input,child,range,r,shown,track,row_clip,slider,slider_fraction,control_scale)
+            }else if touch.is_positive() {
                 let range = if slider.kind == WideSliderKind::NightWarmth {
                     night_warmth_pointer_id(id, bp.page_focus_epoch, bp.settings.color_edit_witness().night_warmth_scope(),
                         current_wake_epoch(), slider_fraction)
@@ -4651,7 +4677,9 @@ pub(super) fn draw_choice(
                 picked_step = Some((step, ChoiceChange::Pick(index)));
             } else {
                 let pending = bp.settings.pending_step.filter(|(target, delta)| *target == id
-                    && (*delta < 0 || !at_end)).map(|(_, delta)| delta);
+                    && (*delta < 0 || !at_end)
+                    && (keyboard.is_none() || (matches!(*delta,-1|1) && (*delta>0 || !at_start))))
+                    .map(|(_, delta)| delta);
                 if let Some(delta) = body_input.step(child, id, &hit, r, Some(track), pending) {
                     picked_step = Some((step, ChoiceChange::Step(delta)));
                 }

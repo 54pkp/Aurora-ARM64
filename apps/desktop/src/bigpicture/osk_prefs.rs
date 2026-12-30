@@ -675,6 +675,64 @@ impl OskPreferences {
     }
 
 
+    // A native keyboard rail changes exactly one reviewed numeric preference.
+    // Keep other JSON members (including future unknown members) and the same
+    // before-image/atomic-write/readback contract as the existing layout CAS.
+    fn keyboard_rail_delta(raw:Option<&str>,before:&Self,next:&Self)->io::Result<serde_json::Value> {
+        let invalid=||io::Error::from(io::ErrorKind::InvalidData);
+        let stale=||io::Error::from(io::ErrorKind::WouldBlock);
+        let mut expected=before.clone();
+        let (key,pct)=if before.scale_pct!=next.scale_pct {
+            expected.scale_pct=next.scale_pct;("scale_pct",next.scale_pct)
+        }else if before.opacity_pct!=next.opacity_pct {
+            expected.opacity_pct=next.opacity_pct;("opacity_pct",next.opacity_pct)
+        }else if before.trackpad_sensitivity_pct!=next.trackpad_sensitivity_pct {
+            expected.trackpad_sensitivity_pct=next.trackpad_sensitivity_pct;
+            ("trackpad_sensitivity_pct",next.trackpad_sensitivity_pct)
+        }else{return Err(invalid());};
+        if expected!=*next || next.clone().sanitized()!=*next {return Err(invalid());}
+        let mut value=match raw{
+            Some(raw)=>{
+                if Self::try_from_json(raw).map_err(|_|invalid())?!=*before{return Err(stale());}
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|_|invalid())?
+            }
+            None if *before==Self::default()=>serde_json::json!({}),
+            None=>return Err(stale()),
+        };
+        value.as_object_mut().ok_or_else(invalid)?.insert(key.into(),serde_json::Value::from(pct));
+        Ok(value)
+    }
+
+    pub(super) fn save_keyboard_rail_confirmed(before:&Self,next:&Self)->io::Result<()> {
+        // The real settings file is never opened by synthetic UI tests.
+        #[cfg(test)]
+        {let _=(before,next);Err(io::ErrorKind::PermissionDenied.into())}
+        #[cfg(not(test))]
+        {
+            let path=Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_keyboard_rail_confirmed_at(&path,before,next)
+        }
+    }
+
+    fn save_keyboard_rail_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
+        let _write=OSK_PREF_WRITE.lock().map_err(|_|io::ErrorKind::Other)?;
+        let raw=Self::read_layout_raw(path)?;
+        let value=Self::keyboard_rail_delta(raw.as_deref(),before,next)?;
+        let json=serde_json::to_string_pretty(&value).map_err(|_|io::ErrorKind::InvalidData)?;
+        if Self::read_layout_raw(path)?!=raw{return Err(io::ErrorKind::WouldBlock.into());}
+        match std::fs::symlink_metadata(path.with_extension("json.tmp")){
+            Ok(meta) if !meta.file_type().is_file()=>return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind()!=io::ErrorKind::NotFound=>return Err(error),
+            _=>{}
+        }
+        Self::write_json_unlocked(path,&json)?;
+        let saved=Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
+        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref()!=Some(&value)
+            || Self::try_from_json(&saved).ok().as_ref()!=Some(next)
+        {return Err(io::ErrorKind::InvalidData.into());}
+        Ok(())
+    }
+
     pub(super) fn save_confirmed(&self) -> io::Result<()> {
         let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
         self.save_confirmed_to_path(&path)
@@ -1097,6 +1155,52 @@ fn w52_layout_set_confirmed_uses_isolated_file_and_keeps_external_fields_on_conf
     assert_eq!(std::fs::read_to_string(&path).unwrap(),confirmed);
     std::fs::write(&path,"{bad").unwrap();
     assert!(OskPreferences::save_layout_set_confirmed_at(&path,&next,&before).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),"{bad");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_keyboard_rail_confirmed_single_field_preserves_unknown_and_rejects_conflict() {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join(OSK_PREFS_FILENAME);
+    let raw=r#"{"scale_pct":105,"opacity_pct":92,"trackpad_sensitivity_pct":75,"current_layout":"EnUsQwerty","unknown_future":{"keep":true}}"#;
+    std::fs::write(&path,raw).unwrap();
+    let before=OskPreferences::try_from_json(raw).unwrap();
+    let mut next=before.clone();next.set_trackpad_sensitivity_pct(50);
+    let mut invalid=next.clone();invalid.set_opacity_pct(95);
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&before,&invalid).is_err());
+    invalid=next.clone();invalid.current_layout=None;
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&before,&invalid).is_err());
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&before,&before).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),raw);
+    OskPreferences::save_keyboard_rail_confirmed_at(&path,&before,&next).unwrap();
+    let saved=std::fs::read_to_string(&path).unwrap();
+    assert_eq!(OskPreferences::try_from_json(&saved).unwrap(),next);
+    let old:serde_json::Value=serde_json::from_str(raw).unwrap();
+    let actual:serde_json::Value=serde_json::from_str(&saved).unwrap();
+    let mut expected=old;expected["trackpad_sensitivity_pct"]=serde_json::json!(50);
+    assert_eq!(actual,expected,"only one JSON member changes");
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&before,&next).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),saved);
+    let mut third=next.clone();third.set_opacity_pct(95);
+    let mut concurrent:serde_json::Value=serde_json::from_str(&saved).unwrap();
+    concurrent["scale_pct"]=serde_json::json!(110);
+    let concurrent=serde_json::to_string(&concurrent).unwrap();std::fs::write(&path,&concurrent).unwrap();
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&next,&third).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),concurrent);
+    let missing=dir.path().join("new-prefs.json");
+    let defaults=OskPreferences::default();let mut changed=defaults.clone();changed.set_scale_pct(125);
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&missing,&next,&third).is_err());
+    assert!(!missing.exists());
+    OskPreferences::save_keyboard_rail_confirmed_at(&missing,&defaults,&changed).unwrap();
+    assert_eq!(OskPreferences::try_from_json(&std::fs::read_to_string(&missing).unwrap()).unwrap(),changed);
+    std::fs::create_dir(missing.with_extension("json.tmp")).unwrap();
+    let readback=std::fs::read_to_string(&missing).unwrap();
+    let mut newer=changed.clone();newer.set_scale_pct(120);
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&missing,&changed,&newer).is_err());
+    assert_eq!(std::fs::read_to_string(&missing).unwrap(),readback);
+    std::fs::write(&path,"{bad").unwrap();
+    assert!(OskPreferences::save_keyboard_rail_confirmed_at(&path,&next,&third).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(),"{bad");
 }
 

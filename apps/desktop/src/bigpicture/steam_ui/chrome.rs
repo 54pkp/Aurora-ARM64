@@ -3588,6 +3588,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         apply_settings_storage_footer(&mut hints, storage_ticket);
         apply_settings_scale_footer(&mut hints, bp.settings_scale_footer_adjust(ui.ctx()), pad_mode);
         apply_settings_reader_footer(&mut hints,bp.settings_reader_footer_adjust(ui.ctx()),pad_mode);
+        apply_settings_scale_footer(&mut hints,bp.settings_keyboard_footer_adjust(ui.ctx()),pad_mode);
     }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
@@ -3735,6 +3736,7 @@ fn draw_footer_items_with_menu_cap(
     let storage_page = base_bindings && bp.storage_shortcut_page();
     let scale_steps = base_bindings.then(|| bp.settings_scale_footer_adjust(ui.ctx())).flatten();
     let reader_steps=base_bindings.then(||bp.settings_reader_footer_adjust(ui.ctx())).flatten();
+    let keyboard_rail_steps=base_bindings.then(||bp.settings_keyboard_footer_adjust(ui.ctx())).flatten();
     let keyboard_delete = base_bindings && ((page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some());
     let flash_press = bp
@@ -3753,7 +3755,7 @@ fn draw_footer_items_with_menu_cap(
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && matches!(press, Press::Move(Dir::Left | Dir::Right))
-                && let Some((left, right)) = scale_steps.or(reader_steps) && left != right
+                && let Some((left, right)) = scale_steps.or(reader_steps).or(keyboard_rail_steps) && left != right
             {
                 SteamGlyph::KeyCap(if left { "←" } else { "→" })
             } else if !pad_mode && *press == Press::X && keyboard_delete {
@@ -3831,7 +3833,7 @@ fn draw_footer_items_with_menu_cap(
         // The actual slider track retains its native pointer interaction.
         if base_bindings && matches!(press, Press::Move(Dir::Left | Dir::Right))
             && (bp.settings_audio_footer_adjust(ui.ctx()).is_some() || scale_steps.is_some()
-                || reader_steps.is_some()) { continue; }
+                || reader_steps.is_some() || keyboard_rail_steps.is_some()) { continue; }
         // Storage's touch footer is just another request on this same fully
         // painted row and frame. No stale/hidden button may queue an X/Y edge.
         if storage_page && matches!(press, Press::X | Press::Y)

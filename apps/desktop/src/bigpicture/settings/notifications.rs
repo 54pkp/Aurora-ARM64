@@ -2219,14 +2219,94 @@ fn osk_overlay_location_row(
         }))
 }
 
+fn osk_layout_automatic_note(prefs:&OskPreferences,native:bool)->String {
+    if native && prefs.current_layout.is_none() {
+        t!("Automatic (language and input field)").into()
+    } else { String::new() }
+}
+
+fn rail_value(prefs:&OskPreferences,kind:dropdowns::keyboard_rails::Kind)->u8 {
+    use dropdowns::keyboard_rails::Kind::*;
+    match kind {Scale=>prefs.scale_pct,Opacity=>prefs.opacity_pct,Sensitivity=>prefs.trackpad_sensitivity_pct}
+}
+
+fn set_rail_value(prefs:&mut OskPreferences,kind:dropdowns::keyboard_rails::Kind,value:u8) {
+    use dropdowns::keyboard_rails::Kind::*;
+    match kind {Scale=>prefs.set_scale_pct(value),Opacity=>prefs.set_opacity_pct(value),
+        Sensitivity=>prefs.set_trackpad_sensitivity_pct(value)}
+}
+
+fn commit_keyboard_rail(
+    prefs:&mut OskPreferences,before:&OskPreferences,kind:dropdowns::keyboard_rails::Kind,change:ChoiceChange,
+    save:impl FnOnce(&OskPreferences,&OskPreferences)->std::io::Result<()>,
+)->std::io::Result<bool> {
+    if prefs!=before {return Ok(false);}
+    let Some(value)=kind.target(rail_value(before,kind),change)else{return Ok(false);};
+    let mut next=before.clone();
+    set_rail_value(&mut next,kind,value);
+    // Only a confirmed write publishes the new preference. A failed
+    // readback neither changes the old live value nor claims success.
+    save(before,&next)?;
+    *prefs=next;
+    Ok(true)
+}
+
+ #[allow(clippy::too_many_arguments)]
+fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPreferences,
+    visit:osk_position_dropdown::KeyboardPrefsVisit,kind:dropdowns::keyboard_rails::Kind,label:&str,note:&str,
+)->Row {
+    use dropdowns::keyboard_rails::Kind::*;
+    let current=rail_value(prefs,kind);
+    let fraction=kind.fraction(current);
+    let native=bp.is_steam_skin() && !bp.in_game();
+    if !native {
+        // Preserve the old non-native setting and its established step policy.
+        return slider_choice(kind.key(),label,note,format!("{current}%"),
+            kind.target(current,ChoiceChange::Step(-1)).is_none(),kind.target(current,ChoiceChange::Step(1)).is_none(),
+            fraction.unwrap_or(0.0),step_act(move |bp,f,ctx,delta|{
+                let current=rail_value(&bp.settings.osk_prefs,kind);
+                let next=match kind {Scale=>step_osk_scale_pct(current,delta),Opacity=>step_osk_opacity_pct(current,delta),
+                    Sensitivity=>step_osk_trackpad_sensitivity_pct(current,delta)};
+                set_rail_value(&mut bp.settings.osk_prefs,kind,next);
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs,|a|f.actions.push(a));
+                publish_osk_prefs(ctx,&bp.settings.osk_prefs);
+            }));
+    }
+    let before=prefs.clone();
+    let scope=(f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch());
+    let enabled=bp.settings.osk_prefs_loaded && quick_chat::surface_live(bp,ctx)
+        && !f.app.demo && !f.app.exiting && ctx.viewport_id()==egui::ViewportId::ROOT && fraction.is_some();
+    Row::Choice{
+        key:kind.key().into(),label:label.into(),note:note.into(),
+        value:fraction.map_or_else(||t!("Unavailable").to_owned(),|_|kind.value(current)),
+        at_start:kind.target(current,ChoiceChange::Step(-1)).is_none(),
+        at_end:kind.target(current,ChoiceChange::Step(1)).is_none(),
+        slider_fraction:fraction,
+        wide_slider:Some(WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled}),
+        step:StepAct{menu:None,run:Box::new(move |bp,f,ctx,change|{
+            if !enabled || !quick_chat::surface_live(bp,ctx) || ctx.will_discard()
+                || ctx.current_pass_index()!=0 || ctx.viewport_id()!=egui::ViewportId::ROOT
+                || f.app.demo || f.app.exiting
+                || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp,ctx)!=visit
+                || (f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch())!=scope
+            {return;}
+            match commit_keyboard_rail(&mut bp.settings.osk_prefs,&before,kind,change,OskPreferences::save_keyboard_rail_confirmed) {
+                Ok(true)=>publish_osk_prefs(ctx,&bp.settings.osk_prefs),
+                Ok(false)=>{},
+                Err(_)=>f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+            }
+        })},
+    }
+}
+
 fn osk_layout_rows(
-    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
+    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,native:bool,
 ) -> Vec<Row> {
     let before = prefs.clone();
     let mut rows = vec![
         Row::Info {
             label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
-            value: String::new(),
+            value: osk_layout_automatic_note(prefs,native),
         },
         Row::Button {
             key: dropdowns::keyboard_layout_picker::EDIT_KEY.into(),
@@ -2588,18 +2668,6 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     }
     let lang = i18n::language();
     let prefs = bp.settings.osk_prefs.clone().sanitized();
-    let scale_frac = f32::from(prefs.scale_pct.saturating_sub(osk_prefs::SCALE_PCT_MIN))
-        / f32::from(osk_prefs::SCALE_PCT_MAX - osk_prefs::SCALE_PCT_MIN);
-    let opacity_frac =
-        f32::from(prefs.opacity_pct.saturating_sub(osk_prefs::OPACITY_PCT_MIN))
-            / f32::from(osk_prefs::OPACITY_PCT_MAX - osk_prefs::OPACITY_PCT_MIN);
-    let sens_frac = f32::from(
-        prefs
-            .trackpad_sensitivity_pct
-            .saturating_sub(osk_prefs::TRACKPAD_SENSITIVITY_MIN),
-    ) / f32::from(
-        osk_prefs::TRACKPAD_SENSITIVITY_MAX - osk_prefs::TRACKPAD_SENSITIVITY_MIN,
-    );
     let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
     visit.publish(ctx);
 
@@ -2610,36 +2678,10 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     out.extend([
         osk_position_row(&prefs, lang),
         osk_overlay_location_row(&prefs, lang, visit),
-        slider_choice(
-            "osk-scale",
-            t!("Keyboard scale"),
-            t!("Resize the on-screen keyboard (75%–125%)."),
-            format!("{}%", prefs.scale_pct),
-            prefs.scale_pct <= osk_prefs::SCALE_PCT_MIN,
-            prefs.scale_pct >= osk_prefs::SCALE_PCT_MAX,
-            scale_frac,
-            step_act(|bp, f, ctx, delta| {
-                let next = step_osk_scale_pct(bp.settings.osk_prefs.scale_pct, delta);
-                bp.settings.osk_prefs.set_scale_pct(next);
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-            }),
-        ),
-        slider_choice(
-            "osk-opacity",
-            t!("Keyboard opacity"),
-            t!("Adjust on-screen keyboard translucency (60%–100%)."),
-            format!("{}%", prefs.opacity_pct),
-            prefs.opacity_pct <= osk_prefs::OPACITY_PCT_MIN,
-            prefs.opacity_pct >= osk_prefs::OPACITY_PCT_MAX,
-            opacity_frac,
-            step_act(|bp, f, ctx, delta| {
-                let next = step_osk_opacity_pct(bp.settings.osk_prefs.opacity_pct, delta);
-                bp.settings.osk_prefs.set_opacity_pct(next);
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-            }),
-        ),
+        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Scale,
+            t!("Keyboard scale"),t!("Resize the on-screen keyboard (75%–125%).")),
+        keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Opacity,
+            t!("Keyboard opacity"),t!("Adjust on-screen keyboard translucency (60%–100%).")),
         toggle(
             "osk-hover-haptics",
             t!("Key hover haptics"),
@@ -2653,7 +2695,7 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }),
         ),
     ]);
-    out.extend(osk_layout_rows(&prefs, lang, visit));
+    out.extend(osk_layout_rows(&prefs, lang, visit,bp.is_steam_skin()&&!bp.in_game()));
     // Native order: active keyboards, then trackpad input, then quick chat.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
     let expected = prefs.trigger_clicks;
@@ -2673,29 +2715,48 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }
         }),
     ));
-    out.push(slider_choice(
-            "osk-trackpad-sens",
-            t!("Dual-trackpad sensitivity"),
-            t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%)."),
-            format!("{}%", prefs.trackpad_sensitivity_pct),
-            prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
-            prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
-            sens_frac,
-            step_act(|bp, f, ctx, delta| {
-                let next = step_osk_trackpad_sensitivity_pct(
-                    bp.settings.osk_prefs.trackpad_sensitivity_pct,
-                    delta,
-                );
-                bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-            }),
-        ));
+    let sensitivity_label=if bp.is_steam_skin()&&!bp.in_game() {
+        i18n::steam_loc_or("#Settings_Keyboard_TrackpadingTyping_InputScale",t!("Dual-trackpad sensitivity"))
+    }else{t!("Dual-trackpad sensitivity").to_owned()};
+    out.push(keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Sensitivity,
+        &sensitivity_label,t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%).")));
     quick_chat::append_rows(bp, ctx, &mut out);
     if let Some(message) = ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))) {
         out.insert(0, Row::Info { label: message, value: String::new() });
     }
     out
+}
+
+#[test]
+fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layout() {
+    use dropdowns::keyboard_rails::Kind::*;
+    let before=OskPreferences{scale_pct:100,opacity_pct:92,trackpad_sensitivity_pct:75,..Default::default()};
+    let mut prefs=before.clone();
+    let expected=OskPreferences{opacity_pct:95,..before.clone()};
+    assert!(commit_keyboard_rail(&mut prefs,&before,Opacity,ChoiceChange::Step(1),
+        |_,_|Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+    assert_eq!(prefs,before);
+    assert!(commit_keyboard_rail(&mut prefs,&before,Opacity,ChoiceChange::Step(1),
+        |old,next|{assert_eq!(old,&before);assert_eq!(next,&expected);Ok(())}).unwrap());
+    assert_eq!(prefs,expected);
+    assert!(!commit_keyboard_rail(&mut prefs,&before,Scale,ChoiceChange::Pick(10),
+        |_,_|panic!("stale draft may not write")).unwrap());
+    let after=prefs.clone();
+    assert!(!commit_keyboard_rail(&mut prefs,&after,Sensitivity,ChoiceChange::Pick(1),
+        |_,_|panic!("same actual value may not write")).unwrap());
+    assert!(!commit_keyboard_rail(&mut prefs,&after,Scale,ChoiceChange::Step(2),
+        |_,_|panic!("Select may not wrap a native rail")).unwrap());
+    assert!(commit_keyboard_rail(&mut prefs,&after,Sensitivity,ChoiceChange::Pick(0),
+        |_,next|{assert_eq!(next.trackpad_sensitivity_pct,50);assert_eq!(next.opacity_pct,95);Ok(())}).unwrap());
+    let mut automatic=OskPreferences::default();automatic.current_layout=None;
+    assert_eq!(osk_layout_automatic_note(&automatic,true),t!("Automatic (language and input field)"));
+    assert!(osk_layout_automatic_note(&automatic,false).is_empty());
+    let unchanged=automatic.clone();
+    assert!(automatic.current_layout.is_none());
+    assert_eq!(automatic,unchanged,"explanation never selects or saves a layout");
+    automatic.current_layout=automatic.enabled_languages.first().copied();
+    assert!(automatic.current_layout.is_some());
+    assert!(osk_layout_automatic_note(&automatic,true).is_empty());
 }
 
 #[cfg(test)]
