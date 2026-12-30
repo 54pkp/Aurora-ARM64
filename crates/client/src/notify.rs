@@ -26,6 +26,14 @@ impl PreviewHistory {
         if owner == 0 {
             return Vec::new();
         }
+        // An explicit read copy in this push wins over a stale unread
+        // duplicate for popup presentation, as in the inbox projection.
+        // This is not readback evidence or permission to mark anything read.
+        let read_ids: HashSet<_> = rows.iter()
+            .filter(|row| row.read())
+            .map(|row| row.notification_id())
+            .filter(|&id| id != 0)
+            .collect();
         let mut previews = Vec::new();
         for row in rows.iter().filter(|row| !row.read()) {
             let id = row.notification_id();
@@ -41,6 +49,9 @@ impl PreviewHistory {
                     && let Some(oldest) = self.order.pop_front()
                 {
                     self.seen.remove(&oldest);
+                }
+                if read_ids.contains(&id) {
+                    continue;
                 }
             }
             // Count the stable receipt before checking delivery so later repeats
@@ -267,6 +278,42 @@ mod preview_tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, 8);
         assert!(!inbox_rows[0].read(), "delivery does not change inbox read state");
+    }
+
+    #[test]
+    fn w52_m28o_mixed_read_push_cannot_resurrect_a_duplicate_popup() {
+        let stale = row(7, false);
+        let read = row(7, true);
+        let fresh = row(8, false);
+        let idless = row(0, false);
+        for mixed in [
+            [stale.clone(), fresh.clone(), read.clone()],
+            [read.clone(), fresh.clone(), stale.clone()],
+        ] {
+            let mut history = PreviewHistory::default();
+            let ids = |previews: Vec<model::Notification>| {
+                previews.into_iter().map(|row| row.id).collect::<Vec<_>>()
+            };
+            assert_eq!(ids(wire_previews(&mut history, 1, &mixed)), [8]);
+            assert!(
+                mixed.iter().any(|row| row.notification_id() == 7 && !row.read()),
+                "suppressing a popup cannot mark Feed read"
+            );
+            assert_eq!(
+                ids(wire_previews(&mut history, 2, std::slice::from_ref(&stale))),
+                [7],
+                "another owner may have the same service ID"
+            );
+            assert!(
+                wire_previews(&mut history, 1, std::slice::from_ref(&stale)).is_empty(),
+                "a later replay cannot turn the retired popup back on"
+            );
+            assert_eq!(
+                ids(wire_previews(&mut history, 1, &[row(0, true), idless.clone()])),
+                [0],
+                "unknown IDs do not establish identity"
+            );
+        }
     }
 
     #[test]
