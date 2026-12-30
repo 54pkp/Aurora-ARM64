@@ -474,7 +474,7 @@ mod tests {
             },
             |ui| cap.paint(ui.painter(), screen, Lang::English),
         );
-        out.textures_delta.clear();
+        crate::test_textures::FrameTextures::default().finish(&mut out);
         let labels: Vec<_> = out
             .shapes
             .iter()
