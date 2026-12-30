@@ -3969,35 +3969,60 @@ mod tests {
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
-            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 460.0));
-            for have_cloud in [true, false] {
-                let mut row = report.clone();
-                if !have_cloud {
-                    row.files.clear();
+            for (width, expect_stacked) in [(390.0_f32, true), (720.0_f32, false)] {
+                let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 460.0));
+                for have_cloud in [true, false] {
+                    let mut row = report.clone();
+                    if !have_cloud {
+                        row.files.clear();
+                    }
+                    let mut stacked = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() },
+                        |ui| {
+                            stacked = Some(stack_review_comparison(
+                                ui.available_width(), ui.spacing().item_spacing.x, s));
+                            paint_conflict_content(ui, &row, &mut ReviewReading::default(),
+                                s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
+                        });
+                    assert_eq!(stacked, Some(expect_stacked));
+                    let pos_for = |wanted: &str| {
+                        out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
+                                assert!(!t.galley.elided);
+                                Some((t.pos, t.galley.rows.len(), t.galley.size()))
+                            }
+                            _ => None,
+                        }).expect("full file path, version label or value")
+                    };
+                    let (path, rows, path_size) = pos_for(&name);
+                    let (cloud_label, _, cloud_label_size) = pos_for(t!("Cloud saves"));
+                    let (local_label, _, local_label_size) = pos_for(t!("Local saves"));
+                    let expected = if have_cloud { cloud_value.as_str() } else { t!("No cloud copy") };
+                    let (cloud, _, cloud_size) = pos_for(expected);
+                    let (local, _, local_size) = pos_for(&local_value);
+                    assert!(rows > 1 && path.y + path_size.y <= cloud_label.y + 1.0);
+                    assert!(cloud.y > cloud_label.y && local.y > local_label.y);
+                    if expect_stacked {
+                        assert!((cloud_label.x - local_label.x).abs() <= 1.0
+                            && (cloud.x - local.x).abs() <= 1.0);
+                        assert!(cloud.y + cloud_size.y <= local_label.y + 1.0);
+                    } else {
+                        assert!(path.y + path_size.y <= local_label.y + 1.0);
+                        assert!(cloud_label.x < local_label.x && cloud.x < local.x);
+                        assert!(cloud_label.x + cloud_label_size.x <= local_label.x + 1.0
+                            && cloud.x + cloud_size.x <= local.x + 1.0);
+                    }
+                    for (pos, size) in [
+                        (path, path_size),
+                        (cloud_label, cloud_label_size),
+                        (cloud, cloud_size),
+                        (local_label, local_label_size),
+                        (local, local_size),
+                    ] {
+                        assert!(area.contains_rect(Rect::from_min_size(pos, size)));
+                    }
+                    out.textures_delta.clear();
                 }
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() },
-                    |ui| paint_conflict_content(ui, &row, &mut ReviewReading::default(),
-                        s, Color32::WHITE, Color32::GRAY, Color32::BLUE));
-                let pos_for = |wanted: &str| {
-                    out.shapes.iter().find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
-                            assert!(!t.galley.elided);
-                            Some((t.pos, t.galley.rows.len(), t.galley.size()))
-                        }
-                        _ => None,
-                    }).expect("full file path, version label or value")
-                };
-                let (path, rows, path_size) = pos_for(&name);
-                let (cloud_label, ..) = pos_for(t!("Cloud saves"));
-                let (local_label, ..) = pos_for(t!("Local saves"));
-                let expected = if have_cloud { cloud_value.as_str() } else { t!("No cloud copy") };
-                let (cloud, ..) = pos_for(expected);
-                let (local, ..) = pos_for(&local_value);
-                assert!(rows > 1 && path.y + path_size.y <= cloud_label.y + 1.0);
-                assert!(cloud_label.x < local_label.x && cloud.x < local.x);
-                assert!(cloud.y > cloud_label.y && local.y > local_label.y);
-                assert!(area.contains_rect(Rect::from_min_size(path, path_size)));
-                out.textures_delta.clear();
             }
         }
     }
