@@ -4878,8 +4878,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         super::fence_recording_inactive(app);
     }
-    let requested = armed_recording_key(app);
-    let keyboard_clip = app.overlay.recording_keys.update(requested, &app._rt, main);
+    let requested_recording_key = armed_recording_key(app);
+    let keyboard_clip = app.overlay.recording_keys.update(requested_recording_key, &app._rt, main);
     // Resolve the real non-Steam launch independently from the Steam state.
     // No default AppId, input, recording, audio or stop target is inferred.
     let shortcut_lease = current_shortcut_hud_lease(app, main);
@@ -4999,9 +4999,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // native readback, even when its scaling Apply result is absent. The
     // passive native layer still uses its own compositor-entered output.
     let foreground_for_probe = foreground_live() && odin_session_active();
-    let requested=owned.filter(|_|foreground_for_probe)
+    let requested_hud_level=owned.filter(|_|foreground_for_probe)
         .and_then(|(_,_,id,_)|app.bigpicture.managed_game_hud_profile.level(&app._rt,main,id));
-    let visible = requested.is_some_and(|level| level.is_visible());
+    let visible = requested_hud_level.is_some_and(|level| level.is_visible());
     let next_output = owned.filter(|_| foreground_for_probe && visible).and_then(|scope| {
         let odin = &app.bigpicture.odin;
         let retiring = odin.toast_layer.as_ref().is_some_and(|tl| tl.steam_hud_submitted);
@@ -5029,7 +5029,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     app.overlay.set_managed_game_hud_path(main, path);
     let foreground = owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
     super::sync_managed_game_hud(app, main, foreground, observed.is_some_and(|(_,permit)|permit));
-    if !foreground_for_probe || requested.is_some_and(|level| !level.is_visible()) || hook_bound {
+    if !foreground_for_probe || requested_hud_level.is_some_and(|level| !level.is_visible()) || hook_bound {
         app.bigpicture.odin.managed_probe_failed=false;
     }
     // Only native drawing needs a bounded transparent map. The hook uses no
@@ -5391,7 +5391,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             recording_visible && odin_session && !probe && !app.bigpicture.odin.paused
                 && buttons.is_empty() && screenshot_requests.is_empty()
                 && app.bigpicture.odin.drawer.is_none() && app.bigpicture.odin.toast_layer.is_none()
-                && requested == armed_recording_key(app),
+                && requested_recording_key == armed_recording_key(app),
             shot_cover_edge, super::input::menu_chords::guide_owns_frame(main, app.bigpicture.guide_chord_sheet));
         super::trigger_scoped_replay(app, main_now, allowed, stamp);
     }
