@@ -1590,4 +1590,41 @@ mod tests {
         status.family.as_mut().unwrap().members[0].steam_id = 55;
         assert!(Snapshot::verified(7, &status).is_none());
     }
+
+    #[test]
+    fn w52_m27v_readout_keeps_invisible_member_offline_and_isolates_other_family_reports() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, now);
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(fixture("Shared fixture", 7)) }, Some(now), now);
+
+        let report = |family_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id, apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
+        };
+        let own_busy = model::FamilyPlayingMember { member: 9, owner: 7 };
+        apply(&mut page, &mut state, report(41, vec![own_busy]), None, now);
+
+        // Another member turning Invisible or Offline never releases occupancy or exposes Invisible.
+        apply(&mut page, &mut state, Event::Personas(vec![model::Persona {
+            steam_id: 9, name: "Synthetic Member".into(), state: PersonaState::Invisible, ..Default::default()
+        }]), None, now);
+        // Another family's idle report is ignored and never leaks other family state.
+        apply(&mut page, &mut state, report(99, vec![]), None, now);
+
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(rows.contains(&("Member 2".into(), "Child · Offline\nSynthetic Member".into())));
+        assert!(!rows.iter().any(|(_, v)| v.contains("Invisible")));
+        let game = rows.iter().find_map(|(l, v)| (l == "Shared fixture").then_some(v.as_str())).unwrap();
+        assert!(game.contains("1 in use by other family members") && game.contains("Your copy is in use"));
+
+        // Contradictory/temporary invisible report drops to Copy use not verified (never 0 in use).
+        apply(&mut page, &mut state, report(41, vec![own_busy, own_busy]), None, now);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        let game = rows.iter().find_map(|(l, v)| (l == "Shared fixture").then_some(v.as_str())).unwrap();
+        assert_eq!(game, "2 copies · Copy use not verified");
+    }
 }
