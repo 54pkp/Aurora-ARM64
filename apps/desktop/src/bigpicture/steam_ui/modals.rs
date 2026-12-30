@@ -1355,10 +1355,11 @@ pub(crate) fn draw_stop_confirm_modal(
     stick_delta: f32,
     active: bool,
     spec: &SpConfirmModalSpec,
+    review_scope: Option<Id>,
 ) -> (SpConfirmOutcome, bool) {
     draw_confirm_modal_frame(
         ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
-        ConfirmPresentation::Standard, None, true,
+        ConfirmPresentation::Standard, review_scope, true,
     )
 }
 
@@ -6359,6 +6360,7 @@ mod tests {
                     focus.begin(ui, None, press);
                     let result = draw_stop_confirm_modal(
                         ui, &mut focus, &mut scroll, screen, s, 1.0, delta, true, spec,
+                        Some(Id::unique("synthetic-stop-review")),
                     );
                     if result.1 {
                         let cancel = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
@@ -6384,6 +6386,57 @@ mod tests {
             let cancel = run(2.18, &spec, 0.0, true, true);
             assert!(!cancel.1 && !cancel.0.confirm_activated && cancel.0.cancel_activated);
         }
+    }
+
+    #[test]
+    fn w52_stop_long_title_fixed_actions_and_same_copy_replacement_at_150_percent() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(22.0, 14.0), vec2(720.0, 370.5));
+        let mut spec = restart_confirm_spec();
+        spec.title = "Stop game".into();
+        spec.confirm_label = "Stop game".into();
+        spec.body_lines = vec!["A long synthetic game title ".repeat(80), "Normal exit is available.".into()];
+        spec.warning_callout = None;
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut run = |time, scope, press, cancel, delta, check_actions| {
+            let mut shown = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
+            }, |ui| {
+                focus.current = Some(if cancel { spec.cancel_id } else { spec.confirm_id });
+                focus.begin(ui, None, press);
+                let result = draw_stop_confirm_modal(
+                    ui, &mut focus, &mut scroll, screen, 1.5, 1.0, delta, true, &spec, Some(scope),
+                );
+                if check_actions {
+                    let left = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
+                    let right = ui.ctx().read_response(spec.confirm_id).expect("live Stop");
+                    for button in [&left, &right] {
+                        assert!(button.rect.is_positive() && screen.contains_rect(button.rect));
+                        assert_eq!(button.rect, button.interact_rect);
+                    }
+                    assert!(left.rect.right() < right.rect.left(), "independent fixed actions");
+                }
+                shown = Some(result);
+            });
+            out.textures_delta.clear();
+            shown.unwrap()
+        };
+        let old = Id::unique("synthetic-stop-old-instance");
+        let new = Id::unique("synthetic-stop-new-instance");
+        assert!(!run(1.0, old, false, true, 0.0, false).1);
+        let (_, complete) = run(1.55, old, false, true, 0.0, true);
+        assert!(!complete, "the full long title is not magically disclosed");
+        let scrolled = run(1.6, old, true, false, 80_000.0, true);
+        assert!(!scrolled.1 && !scrolled.0.confirm_activated);
+        // Same copy with a new opening identity cannot replay a prior press.
+        let replaced = run(1.7, new, true, false, 0.0, false);
+        assert!(!replaced.0.confirm_activated);
+        assert!(!run(2.25, new, false, true, 0.0, false).1);
+        let cancel = run(2.3, new, true, true, 0.0, true);
+        assert!(cancel.0.cancel_activated && !cancel.0.confirm_activated);
     }
 
     #[test]
