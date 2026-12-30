@@ -6040,7 +6040,7 @@ fn active_route_menu_id(page: Page) -> Id {
 }
 
 fn current_running_shortcut(
-    bp: &BigPicture, f: &Frame, steam_skin: bool,
+    bp: &BigPicture, f: &mut Frame, steam_skin: bool,
 ) -> Option<steam_ui::main_menu::MainMenuRunningShortcut> {
     if !steam_skin || f.app.state.playing.is_some_and(|app| app != 0) {
         return None;
@@ -10359,12 +10359,17 @@ mod power_tests {
     fn w10_local_notes_discard_and_identity_do_not_require_capture_or_real_notes() {
         let mut menu = Menu::new(0.0);
         menu.set_view(View::RunningNotes(42));
-        let editor = RunningNotesEditor { owner: 11, app_id: 42, generation: 5,
+        let editor = RunningNotesEditor { owner: 11, app_id: 42, generation: 5, launch_epoch: 7,
             doc: Some(local::notes::GameNotes::empty(11, 42)), note_id: None,
             title: "draft".into(), body: String::new(), message: None, button: 0, discard_review: false };
         let mut state = client::State::default();
-        state.steam_id = 11; state.playing = Some(42); state.playing_revision = 5;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 11; state.playing = Some(42); state.playing_revision = 5; state.launch_epoch = 7;
         assert!(editor.matches(&state));
+        state.launch_epoch = 8; assert!(!editor.matches(&state), "same owner/app/revision cannot inherit a retired login");
+        state.launch_epoch = 0; assert!(!editor.matches(&state));
+        state.launch_epoch = 7; state.launching = Some(42); assert!(!editor.matches(&state));
+        state.launching = None; assert!(editor.matches(&state));
         state.playing_revision += 1; assert!(!editor.matches(&state));
         state.playing_revision = 5; state.steam_id = 9; assert!(!editor.matches(&state));
         menu.running_notes = Some(editor);

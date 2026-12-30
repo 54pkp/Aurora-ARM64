@@ -329,8 +329,12 @@ fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
             ([true; 2], [true; 2]), "both fresh sides can select");
         let mut edits = Vec::new();
         match boundary {
-            0 => state.switch_layout(),
-            1 => commit_candidate(&mut state, 0, &mut edits),
+            0 => {
+                state.switch_layout();
+            }
+            1 => {
+                commit_candidate(&mut state, 0, &mut edits);
+            }
             2 => {
                 state.cancel_preedit();
                 state.set_steam_extra_page(SteamExtraPage::Emoji);

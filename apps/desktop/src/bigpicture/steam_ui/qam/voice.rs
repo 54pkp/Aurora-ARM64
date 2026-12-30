@@ -1439,7 +1439,7 @@ mod tests {
         let mut cross_out = cross_ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
             ..Default::default() }, |ui| {
             ui.ctx().data_mut(|d| d.insert_temp(shared_leave_attempt_id(),
-                (scope, Some(shared_receipt), 1.0_f64)));
+                (scope, Some(shared_receipt.clone()), 1.0_f64)));
             assert!(Action::Leave(scope).dispatch(&client, &state, ui, 1.2).is_none(),
                 "QAM must not submit a duplicate Leave after cross-page submission");
             assert!(Action::OpenParty(scope).dispatch(&client, &state, ui, 1.2).is_none());
