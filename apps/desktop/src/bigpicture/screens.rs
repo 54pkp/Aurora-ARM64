@@ -23359,6 +23359,9 @@ struct Re5DownloadRow {
     steam_os_compatible: bool,
     // Storage review metadata is never painted into the queue row.
     detail: Option<String>,
+    // Read-only measurements on the exact active hero's existing Options.
+    // Unlike review details, this never admits or grants a command.
+    legend_readout: Option<String>,
 }
 
 // The QA snapshot represents the exact full rendered model, not what happens
@@ -23412,6 +23415,7 @@ impl Re5DownloadRow {
             options: Vec::new(),
             steam_os_compatible: false,
             detail: None,
+            legend_readout: None,
         }
     }
 
@@ -24646,11 +24650,31 @@ fn re5_download_menu_ui(
     let title_galley = ordinary.then(||re5_menu_galley(ui.painter(),&row.title,w::font_bold(16.0*s),
         Color32::WHITE,(width-28.0*s).max(1.0)));
     let title_needed=title_galley.as_ref().map_or(0.0,|g|g.size().y+8.0*s);
+    let mut legend = None;
+    let mut legend_h = 0.0;
     let (header_h, h, shown) = if ordinary {
         let label_width=(width-2.0*zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
         let label_min=items.iter().map(|(_,label)|re5_menu_galley(ui.painter(),label,w::font(16.0*s),
             Color32::WHITE,label_width).size().y+12.0*s).fold(paint::MIN_HIT_TARGET_PX,f32::max);
-        re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed)
+        let base = re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed);
+        if let Some(text) = row.legend_readout.as_deref() {
+            let ink = Color32::from_rgb(220, 222, 223);
+            let g = re5_menu_galley(ui.painter(), text, w::font(13.0 * s), ink, (width - 28.0 * s).max(1.0));
+            let needed = g.size().y + 8.0 * s;
+            let with_legend = re5_ordinary_menu_geometry_measured(
+                screen.height(), s, items.len(), label_min, base.0 + needed);
+            // At least one command must remain fully visible; never trade
+            // Back/Pause/Via Details for a read-only measurement.
+            if !g.elided && with_legend.0 >= base.0 + needed && with_legend.2 > 0 {
+                legend = Some((g, ink));
+                legend_h = needed;
+            }
+        }
+        if legend.is_some() {
+            re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,base.0+legend_h)
+        } else {
+            base
+        }
     } else {
         (40.0 * s, (46.0 * s).max(paint::MIN_HIT_TARGET_PX), items.len())
     };
@@ -24681,15 +24705,21 @@ fn re5_download_menu_ui(
     let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
-    let title_complete=!ordinary||title_galley.as_ref().is_some_and(|g|!g.elided&&title_needed<=header_h+0.01);
-    let title_pos=pos2(card.left()+14.0*s,card.top()+header_h*0.5);
+    let title_height = header_h - legend_h;
+    let title_complete=!ordinary||title_galley.as_ref().is_some_and(|g|!g.elided&&title_needed<=title_height+0.01);
+    let title_pos=pos2(card.left()+14.0*s,card.top()+title_height*0.5);
     if let Some(galley)=title_galley.filter(|g|g.rows.len()>1) {
-        let header=Rect::from_min_size(card.min,vec2(card.width(),header_h));
+        let header=Rect::from_min_size(card.min,vec2(card.width(),title_height));
         let origin=Align2::LEFT_CENTER.anchor_size(title_pos,galley.size()).min;
         p.with_clip_rect(header.intersect(clip)).galley(origin,galley,Color32::WHITE);
     }else{
         paint::line(&p,title_pos,Align2::LEFT_CENTER,&row.title,w::font_bold(16.0*s),
             Color32::WHITE,(card.width()-28.0*s).max(0.0));
+    }
+    if let Some((g, ink)) = legend {
+        let legend_rect = Rect::from_min_size(pos2(card.left(), card.top() + title_height), vec2(card.width(), legend_h));
+        p.with_clip_rect(legend_rect.intersect(clip))
+            .galley(legend_rect.min + vec2(14.0 * s, 4.0 * s), g, ink);
     }
 
     let frame = ui.ctx().cumulative_frame_nr();
@@ -25580,7 +25610,14 @@ fn steam_downloads(
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
                 bar.fraction, f.now, frame, disk_motion);
         }
-        ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
+        if ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d)) {
+            // Paint only within the Options shell when the inline legend cannot
+            // show every rate. The row's existing owner/job lease still gates
+            // the exact current hero; no readout entry can activate a command.
+            if menu.is_some_and(|m| m.target == row.key) {
+                row.legend_readout = Some(ssv::download_legend_readout(&data));
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
@@ -27217,6 +27254,54 @@ mod re5_download_tests {
             }
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
+    }
+
+    #[test]
+    fn w53_download_legend_pad_options_reads_exact_active_rates_without_an_action() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 540.0));
+        let key = Id::new("active download fixture");
+        let mut row = Re5DownloadRow::new(key, Some(17), "Synthetic transfer".into(), String::new());
+        row.primary = Some((Re5DownloadAction::Pause(17), "Pause".into()));
+        row.option(Re5DownloadAction::Details(17), "Game details");
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            bp.focus.current = Some(key);
+            bp.focus.begin(ui, None, false);
+            let mut menu = None;
+            let mut chosen = None;
+            let hero = Rect::from_min_size(pos2(16.0, 24.0), vec2(280.0, 220.0));
+            let pause = Rect::from_min_size(pos2(236.0, 176.0), vec2(52.0, 52.0));
+            re5_download_top_input(&mut bp, ui, hero, &row, Some(pause), true, true,
+                frame, &mut menu, &mut chosen);
+            let menu = menu.expect("controller Options opens the current hero");
+            assert!(chosen.is_none());
+
+            let identity = Id::new("owner");
+            let scope = Id::new("current job");
+            let offered = Re5LowerMenuLease::capture(identity, scope, menu, &row);
+            row.legend_readout = Some("NETWORK: 850.0 Mbps\nPEAK: 925.3 Mbps\nDISK USAGE: 34.7 MB/s".into());
+            assert!(offered.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+            assert!(!offered.permits(&Re5LowerMenuLease::capture(identity, scope.with("next"), menu, &row)));
+            assert_eq!(re5_download_menu_entries(&row, false).len(), 2, "no new action entries");
+            let actual = re5_download_menu_ui(&mut bp, ui, false, false, 1.5, &row,
+                menu, false, |_| false, |_| false);
+            assert_eq!(actual, (Re5DownloadMenuOutcome::Open, None));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let readout = out.shapes.iter().find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else { return None; };
+            let glyphs: String = text.galley.rows.iter().flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
+            if !glyphs.contains("850.0 Mbps") || !glyphs.contains("925.3 Mbps") || !glyphs.contains("34.7 MB/s") {
+                return None;
+            }
+            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            Some(!text.galley.elided && shape.clip_rect.expand(0.1).contains_rect(ink))
+        });
+        assert_eq!(readout, Some(true), "exact read-only values have native Options ink");
     }
 
     #[test]
