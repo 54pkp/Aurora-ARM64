@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 35
     env:
       CHECK_SHA: ${{ inputs.check_sha }}
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
     steps:
@@ -104,7 +106,7 @@ jobs:
       - name: Check production and test targets independently
         shell: python
         run: |
-          import collections, json, os, pathlib, platform, subprocess, time
+          import collections, json, os, platform, re, subprocess, time
           from pathlib import Path
           sha = os.environ["CHECK_SHA"]
           head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -123,9 +125,20 @@ jobs:
               args.extend(["-p", package])
           def disk():
               return sum(p.stat().st_size for p in Path("target").rglob("*") if p.is_file()) // 1048576
+          def location(m, item):
+              # A primary assert_eq! span can refer to core. Use rustc's displayed call site.
+              display = re.search(r'^\s*-->\s+(.+):(\d+):(\d+)\s*$', m.get("rendered") or "", re.M)
+              if display:
+                  return display[1].replace("\\", "/"), int(display[2]), int(display[3])
+              span = next((s for s in m["spans"] if s["is_primary"]), {})
+              while span.get("expansion") and span.get("file_name", "").startswith("/rustc/"):
+                  span = span["expansion"]["span"]
+              return span.get("file_name", item.get("src_path","")).replace("\\","/"), span.get("line_start",0), span.get("column_start",0)
+
           errors = collections.defaultdict(set)
           status = 0
           for scope, flags in (("production", ["--bin", "aurora"]), ("tests", ["--tests", "--lib"])):
+              print("CHECK_START", scope, flush=True)
               before = disk()
               start = time.monotonic()
               proc = subprocess.Popen(args + flags, stdout=subprocess.PIPE, text=True, encoding="utf-8")
@@ -142,9 +155,7 @@ jobs:
                   if kind != "compiler-message" or msg["message"]["level"] != "error":
                       continue
                   m = msg["message"]
-                  span = next((s for s in m["spans"] if s["is_primary"]), {})
-                  src = span.get("file_name", item.get("src_path","")).replace("\\","/")
-                  key = (src, span.get("line_start",0), span.get("column_start",0), (m.get("code") or {}).get("code",""), m["message"])
+                  key = (*location(m, item), (m.get("code") or {}).get("code",""), m["message"])
                   if key not in errors:
                       print(m["rendered"] or m["message"], flush=True)
                   errors[key].add(scope)
@@ -160,6 +171,11 @@ jobs:
                   stat.update(max_child_rss_mib=u.ru_maxrss//1024, cumulative_cpu_s=round(u.ru_utime+u.ru_stime,2))
               print("CHECK_METRIC " + json.dumps(stat), flush=True)
               status = status or rc
+          by_source = collections.defaultdict(set)
+          for key in errors:
+              by_source[key[:2]].add(key[3])
+          for source, codes in sorted(by_source.items()):
+              print("CHECK_SITE " + json.dumps([*source, sorted(codes)]))
           for key, scopes in sorted(errors.items()):
               print("CHECK_DIAG " + json.dumps([*key, sorted(scopes)]))
           print("CHECK_TOTAL", head, target, len(errors), status)
