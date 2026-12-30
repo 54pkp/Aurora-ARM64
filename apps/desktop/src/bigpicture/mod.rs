@@ -14821,7 +14821,11 @@ impl BigPicture {
             }
             if moved && let Some(offset) = home_news_anchor { sc.target = offset; }
             sc.clamp(height, visible_h);
-            sc.step(ui);
+            if steam_skin {
+                sc.step_root(ui, pos);
+            } else {
+                sc.step(ui);
+            }
         }
 
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
