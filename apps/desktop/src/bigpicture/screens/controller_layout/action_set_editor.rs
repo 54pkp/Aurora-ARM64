@@ -69,30 +69,8 @@ impl Operation {
     }
     pub(super) fn starts_keyboard(&self)->bool{matches!(self,Self::AddLayer{..}|Self::RenameLayer{..})}
     pub(super) fn rename_key(&self)->Option<&str>{match self{Self::RenameLayer{key,..}=>Some(key),_=>None}}
-    pub(super) fn target_label(&self,doc:&LayoutDocument)->String{
-        let (parent,layer,control)=match self{
-            Self::AddLayer{parent}=>(parent,None,None),
-            Self::RenameLayer{parent,key}|Self::DeleteLayer{parent,key}=>(parent,Some(key),None),
-            Self::Ordinary{parent,layer,control}=>(parent,layer.as_ref(),Some(control)),
-        };
-        let base=doc.editable_action_sets().ok().and_then(|rows|{
-            let (_,title)=rows.iter().find(|(id,_)|id==parent)?;
-            let caption=summary_caption(title);
-            Some(if rows.iter().filter(|(_,name)|summary_caption(name)==caption).count()>1{format!("{caption} ({parent})")}else{caption})
-        }).unwrap_or_else(||parent.clone());
-        let target=layer.map(|key|doc.editable_action_layers().ok().and_then(|rows|{
-            let (_,title,_)=rows.iter().find(|(id,_,p)|id==key&&p==parent)?;
-            let caption=summary_caption(title);
-            // Distinct internal layer keys may have the same display caption
-            // (including normalized/localized tags). Keep the exact key
-            // visible only when this same parent needs disambiguation.
-            Some(if rows.iter().filter(|(_,title,p)|p==parent&&summary_caption(title)==caption).count()>1{
-                format!("{caption} ({key})")
-            }else{caption})
-        }).unwrap_or_else(||key.clone()));
-        let mut value=target.map_or(base.clone(),|title|format!("{base} / {title}"));
-        if let Some(control)=control{value.push_str(" / ");value.push_str(control.name());}
-        value
+    pub(super) fn target_label(&self, doc: &LayoutDocument) -> String {
+        target_caption(self, ScopeCaptions::read(doc).as_ref())
     }
     pub(super) fn draft(&self,doc:&LayoutDocument)->Option<String>{
         match self {
@@ -129,6 +107,118 @@ impl Operation {
         }
     }
 }
+fn inline_caption(value: &str) -> String {
+    summary_caption(value).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct ScopeCaptions {
+    bases: Vec<(String, String)>,
+    layers: Vec<(String, String, String)>,
+}
+
+impl ScopeCaptions {
+    fn read(doc: &LayoutDocument) -> Option<Self> {
+        let bases = doc.editable_action_sets().ok()?.into_iter()
+            .map(|(key, name)| (key, inline_caption(&name))).collect();
+        let layers = doc.editable_action_layers().ok()?.into_iter()
+            .map(|(key, name, parent)| (key, inline_caption(&name), parent)).collect();
+        Some(Self { bases, layers })
+    }
+
+    fn parent(&self, key: &str) -> String {
+        let Some((_, name)) = self.bases.iter().find(|(id, _)| id == key) else {
+            return inline_caption(key);
+        };
+        named_caption(key, name, self.bases.iter().filter(|(_, n)| n == name).count() > 1)
+    }
+
+    fn layer(&self, parent: &str, key: &str) -> String {
+        let Some((_, name, _)) = self.layers.iter().find(|(id, _, p)| id == key && p == parent) else {
+            return inline_caption(key);
+        };
+        named_caption(key, name,
+            self.layers.iter().filter(|(_, n, p)| p == parent && n == name).count() > 1)
+    }
+}
+
+fn named_caption(key: &str, name: &str, duplicate: bool) -> String {
+    let key = inline_caption(key);
+    if name.is_empty() { key }
+    else if duplicate { format!("[{key}] {name}") }
+    else { name.to_owned() }
+}
+
+// User text cannot introduce another row of scope labels. The line breaks are
+// structural; one long name must not crowd the other name out of the row.
+fn target_caption(op: &Operation, scope: Option<&ScopeCaptions>) -> String {
+    let parent_key = op.parent_key();
+    let parent = scope.map_or_else(|| inline_caption(parent_key), |s| s.parent(parent_key));
+    let mut value = format!("{}: {parent}", t!("Action Set"));
+    if let Some(key) = op.layer_key() {
+        let layer = scope.map_or_else(|| inline_caption(key), |s| s.layer(parent_key, key));
+        value.push_str(&format!("\n{}: {layer}", t!("Action layer")));
+    }
+    if let Operation::Ordinary { control, .. } = op {
+        value.push('\n');
+        value.push_str(control.name());
+    }
+    value
+}
+
+fn target_galley(painter: &egui::Painter, caption: &str, width: f32, size: f32)
+    -> std::sync::Arc<egui::Galley>
+{
+    let mut job = egui::text::LayoutJob::simple(caption.to_owned(), w::font(size),
+        egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = None;
+    painter.layout_job(job)
+}
+
+pub(super) struct AuthorRow {
+    pub(super) card: Rect,
+    left: f32,
+    right: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+impl AuthorRow {
+    pub(super) fn measure(painter: &egui::Painter, base: Rect, scale: f32, caption: &str) -> Self {
+        let controls = cfg_paint::BindingRowControlLayout::compute(base, scale);
+        let pad = (cfg_paint::EDITOR_CARD_PAD_CSS * scale).min(base.width().max(0.0) * 0.15);
+        let left = base.left() + pad;
+        let right = (controls.inline_action_btn.left() - pad).max(left);
+        let galley = target_galley(painter, caption, right - left, 14.0 * scale);
+        let height = base.height().max(galley.size().y + 8.0 * scale + 1.0);
+        let card = Rect::from_min_size(base.min, vec2(base.width(), height));
+        Self { card, left, right, galley }
+    }
+
+    pub(super) fn paint(&self, painter: &egui::Painter, scale: f32, focused: bool,
+        button: &str, state: cfg_paint::ControlVisualState, ink: egui::Color32)
+    {
+        cfg_paint::paint_inline_action_row(painter, self.card, scale, focused, "", button, state);
+        let top = self.card.center().y - self.galley.size().y * 0.5;
+        let clip = Rect::from_min_max(pos2(self.left, self.card.top()), pos2(self.right, self.card.bottom()));
+        painter.with_clip_rect(clip).galley(pos2(self.left, top), self.galley.clone(), ink);
+    }
+}
+
+fn paint_scope_note(painter: &egui::Painter, pos: egui::Pos2, width: f32, scale: f32,
+    label: &str, ink: egui::Color32) -> f32
+{
+    let text = target_galley(painter, label, width, 18.0 * scale);
+    let bounds = Rect::from_min_size(pos, vec2(width, text.size().y));
+    painter.with_clip_rect(bounds).galley(pos, text, ink);
+    bounds.bottom() + 10.0 * scale
+}
+
+pub(super) fn paint_target(ui: &Ui, f: &Frame, y: &mut f32, op: &Operation, doc: &LayoutDocument) {
+    let pos = pos2(f.view.left() + f.pad, *y);
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    *y = paint_scope_note(ui.painter(), pos, width, f.s, &op.target_label(doc), f.t.text_dim);
+}
+
 fn chosen_output(value:&str)->Option<Option<client::Output>>{
     if value.is_empty(){return Some(None);}
     let output=client::Output::parse(value)?;
@@ -142,32 +232,43 @@ pub(super) fn choices()->Vec<(String,String)>{
         .chain(BUTTON_KEYS.iter().chain(DPAD_KEYS.iter()).map(|&key|(client::Output::Pad(key).encode(),key.name().to_owned())))
         .collect()
 }
-pub(super) fn rows(ctx:&ActionSetContext)->Vec<(Operation,String,bool)>{
-    if !matches!(ctx.choice,BindingChoice::Custom(_)){return vec![];}
-    let Ok(bases)=ctx.document.editable_action_sets() else {return vec![];};
-    let Ok(layers)=ctx.document.editable_action_layers() else {return vec![];};
-    let mut rows=Vec::new();
-    for (parent,_) in bases{
-        let add=Operation::AddLayer{parent:parent.clone()};
-        rows.push((add.clone(),add.target_label(&ctx.document),true));
-        for (key,_,_) in layers.iter().filter(|(_,_,p)|p==&parent){
-            let rename=Operation::RenameLayer{parent:parent.clone(),key:key.clone()};
-            rows.push((rename.clone(),rename.target_label(&ctx.document),true));
-            let delete=Operation::DeleteLayer{parent:parent.clone(),key:key.clone()};
-            rows.push((delete.clone(),delete.target_label(&ctx.document),true));
-            for control in BUTTON_KEYS{
-                let op=Operation::Ordinary{parent:parent.clone(),layer:Some(key.clone()),control};
-                let label=op.target_label(&ctx.document);
-                let value=op.draft(&ctx.document);
-                let caption=value.as_ref().map_or_else(||t!("External layout (read-only)").to_owned(),|value|
-                    choices().into_iter().find(|(v,_)|v==value).map(|(_,l)|l).unwrap_or_else(||t!("Unknown").to_owned()));
-                let enabled=value.as_ref().is_some_and(|v|chosen_output(v).is_some());
-                rows.push((op,format!("{label}: {caption}"),enabled));
+pub(super) fn rows(ctx: &ActionSetContext) -> Vec<(Operation, String, bool)> {
+    if !matches!(ctx.choice, BindingChoice::Custom(_)) { return vec![]; }
+    document_rows(&ctx.document)
+}
+
+fn document_rows(doc: &LayoutDocument) -> Vec<(Operation, String, bool)> {
+    let Some(scope) = ScopeCaptions::read(doc) else { return vec![]; };
+    let mut rows = Vec::new();
+    let choices = choices();
+    for (parent, _) in &scope.bases {
+        let mut layers = scope.layers.iter().filter(|(_, _, p)| p == parent).peekable();
+        let add = Operation::AddLayer { parent: parent.clone() };
+        let mut label = target_caption(&add, Some(&scope));
+        if layers.peek().is_none() {
+            label.push_str(&format!("\n{}: {}", t!("Action layer"), t!("None")));
+        }
+        rows.push((add, label, true));
+        for (key, _, _) in layers {
+            let rename = Operation::RenameLayer { parent: parent.clone(), key: key.clone() };
+            let label = target_caption(&rename, Some(&scope));
+            rows.push((rename, label.clone(), true));
+            rows.push((Operation::DeleteLayer { parent: parent.clone(), key: key.clone() }, label, true));
+            for control in BUTTON_KEYS {
+                let op = Operation::Ordinary { parent: parent.clone(), layer: Some(key.clone()), control };
+                let label = target_caption(&op, Some(&scope));
+                let value = op.draft(doc);
+                let caption = value.as_ref().map_or_else(|| t!("External layout (read-only)"),
+                    |value| choices.iter().find(|(v, _)| v == value).map(|(_, l)| l.as_str())
+                        .unwrap_or_else(|| t!("Unknown")));
+                let enabled = value.as_ref().is_some_and(|v| chosen_output(v).is_some());
+                rows.push((op, format!("{label}: {caption}"), enabled));
             }
         }
     }
     rows
 }
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -204,4 +305,89 @@ mod tests{
         assert!(op.edit(&mut doc.clone(),"key_press A").is_err());
         assert_ne!(op.stable_id(),Operation::Ordinary{parent:"Walk".into(),layer:Some(key),control:client::Control::B}.stable_id());
     }
+    fn duplicate_title_document() -> LayoutDocument {
+        let title = "\u{64cd}\u{4f5c}\u{96c6} Ansicht tr\u{e8}s longue \u{434}\u{43b}\u{438}\u{43d}\u{43d}\u{430}\u{44f} ".repeat(4);
+        let title = title.trim();
+        // Existing checked documents may already have repeated titles. This
+        // fixture does not relax the authoring API's duplicate-title rule.
+        LayoutDocument::parse(&format!(r#""controller_mappings" {{
+            "aurora_layer_serial" "2"
+            "actions" {{ "Walk" {{ "title" "{title}" }} "Drive" {{ "title" "{title}" }} }}
+            "action_layers" {{
+                "AuroraLayer_1" {{ "title" "{title}" "aurora_parent_set_key" "Walk" "aurora_layer_author_version" "1" }}
+                "AuroraLayer_2" {{ "title" "{title}" "aurora_parent_set_key" "Drive" "aurora_layer_author_version" "1" }}
+            }}
+            "preset" {{ "id" "1" "name" "Walk" }}
+            "preset" {{ "id" "2" "name" "Drive" }}
+            "preset" {{ "id" "3" "name" "Empty" }}
+            "preset" {{ "id" "4" "name" "AuroraLayer_1" }}
+            "preset" {{ "id" "5" "name" "AuroraLayer_2" }}
+        }}"#)).unwrap()
+    }
+
+    #[test]
+    fn w52_author_scope_follows_keys_after_parent_rename_and_empty_group() {
+        let mut doc = duplicate_title_document();
+        let walk = Operation::RenameLayer { parent: "Walk".into(), key: "AuroraLayer_1".into() };
+        let drive = Operation::RenameLayer { parent: "Drive".into(), key: "AuroraLayer_2".into() };
+        let empty = Operation::AddLayer { parent: "Empty".into() };
+        let original = document_rows(&doc);
+        let label = |rows: &[(Operation, String, bool)], op: &Operation|
+            rows.iter().find(|(candidate, _, enabled)| candidate == op && *enabled).unwrap().1.clone();
+        assert!(label(&original, &walk).lines().next().unwrap().contains("[Walk]"));
+        assert!(label(&original, &drive).lines().next().unwrap().contains("[Drive]"));
+        assert_eq!(label(&original, &walk).lines().nth(1), label(&original, &drive).lines().nth(1));
+        assert!(label(&original, &empty).contains(t!("None")));
+        assert_eq!(empty.return_target(&original), Some(empty.clone()));
+        let origin = walk.stable_id();
+        doc.rename_action_set("Walk", "Renamed Walk").unwrap();
+        let live = document_rows(&doc);
+        assert!(label(&live, &walk).contains("Renamed Walk"));
+        assert_eq!(walk.return_target(&live), Some(walk.clone()));
+        assert_eq!(walk.stable_id(), origin);
+        assert_eq!(walk.edit(&mut doc, "Renamed layer").unwrap(), "AuroraLayer_1");
+        assert_eq!(drive.parent_key(), "Drive");
+        assert!(label(&document_rows(&doc), &drive).contains(t!("Action layer")));
+        let foreign = Operation::RenameLayer { parent: "Drive".into(), key: "AuroraLayer_1".into() };
+        let add_walk = Operation::AddLayer { parent: "Walk".into() };
+        // Same layer key in a new parent is not the original operation.
+        let mut changed = vec![(foreign, label(&live, &walk), true), (add_walk.clone(), "Walk".into(), true)];
+        assert_eq!(walk.return_target(&changed), Some(add_walk));
+        changed.pop();
+        assert_eq!(walk.return_target(&changed), None);
+    }
+
+    #[test]
+    fn w52_author_scope_150_percent_renders_full_scope_off_button() {
+        let doc = duplicate_title_document();
+        let op = Operation::Ordinary { parent: "Drive".into(), layer: Some("AuroraLayer_2".into()), control: client::Control::A };
+        let label = document_rows(&doc).into_iter().find(|(row, _, enabled)| row == &op && *enabled).unwrap().1;
+        assert_eq!(label.lines().count(), 3);
+        let ctx = egui::Context::default();
+        let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(530.0, 1100.0))),
+            ..Default::default() }, |ui| {
+            let painter = ui.painter();
+            let base = Rect::from_min_size(pos2(12.0, 12.0), vec2(420.0, cfg_paint::EDITOR_CARD_H_CSS * 1.5));
+            let row = AuthorRow::measure(painter, base, 1.5, &label);
+            assert!(row.card.height() > base.height());
+            assert!(!row.galley.elided && row.galley.rows.len() > 3);
+            let controls = cfg_paint::BindingRowControlLayout::compute(row.card, 1.5);
+            assert!(row.right < controls.inline_action_btn.left());
+            assert!(row.card.contains_rect(controls.inline_action_btn));
+            assert!(row.galley.size().y + 12.0 <= row.card.height());
+            row.paint(painter, 1.5, true, t!("Edit Binding"), cfg_paint::ControlVisualState::Focused, egui::Color32::WHITE);
+            let editor_start = pos2(12.0, row.card.bottom()+10.0);
+            let caption = op.target_label(&doc);
+            let next = paint_scope_note(painter, editor_start, 420.0, 1.5, &caption, egui::Color32::WHITE);
+            assert!(next > editor_start.y + 18.0*1.5*4.0, "the original four-line cap would hide part of the scope");
+            assert!(painter.clip_rect().contains_rect(row.card));
+        });
+        result.textures_delta.clear();
+        let text = result.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some((text, clipped.clip_rect)),
+            _ => None,
+        }).unwrap();
+        assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
+    }
+
 }

@@ -54,6 +54,56 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
     ui::widgets::sized_url(url, egui::vec2(w, h), false)
 }
 
+/// Only unfiltered portrait covers participate. The full source URI (including
+/// its query or opaque local registration) is the identity, never an AppId,
+/// filename, or normalized path.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollCover<'a> {
+    pub source: &'a str,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub(crate) fn scroll_cover(uri: &str) -> Option<ScrollCover<'_>> {
+    let (source, cover, w, h) = ui::widgets::parse_sized(uri)?;
+    (cover && w < h).then_some(ScrollCover { source, w, h })
+}
+
+impl ScrollCover<'_> {
+    pub(crate) fn nearby(self, candidate: &str) -> Option<(u32, u32)> {
+        // Reject other sources cheaply and do not accept a source-prefix match.
+        if !candidate.strip_prefix(self.source)?.starts_with("#sir-fit=cover,") {
+            return None;
+        }
+        let cover = scroll_cover(candidate)?;
+        (self.w.max(cover.w) <= 2 * self.w.min(cover.w)
+            && self.h.max(cover.h) <= 2 * self.h.min(cover.h))
+            .then_some((cover.w, cover.h))
+    }
+
+    pub(crate) fn fits(self, candidate: (u32, u32), pixels: [usize; 2]) -> bool {
+        candidate.0 >= self.w && candidate.1 >= self.h
+            && pixels[0] >= self.w as usize && pixels[1] >= self.h as usize
+    }
+}
+
+/// Keep a single sufficiently large resized raster serving adjacent buckets;
+/// only return its existing URI, never pin another copy of the decoded pixels.
+pub(crate) fn existing_scroll_raster(request: ScrollCover<'_>, uri: &str) -> Option<String> {
+    if !crate::local_art::is_registered_uri(request.source) {
+        return None;
+    }
+    let entries = SHARED_SIZED_LOADER.get()?.entries.lock().ok()?;
+    let now = Instant::now();
+    entries.iter().filter_map(|(owner, entry)| {
+        let Entry::Ready(image, at) = entry else { return None };
+        let bucket = request.nearby(owner)?;
+        (owner != uri && request.fits(bucket, image.size)
+            && now.saturating_duration_since(*at) <= UNCLAIMED_FOR)
+            .then(|| (image.pixels.len(), owner))
+    }).min().map(|(_, owner)| owner.clone())
+}
+
 enum Entry {
     Probing(Arc<()>),
     Pending { job: Arc<DecodeRequest>, waiters: Vec<SizedWake>, last_demand: Instant },
@@ -737,6 +787,23 @@ impl ImageLoader for SizedLoader {
             if retire {
                 map.remove(uri);
             }
+            // An adjacent size of the same cover already owns a decode. Give
+            // it a chance to publish before admitting a competing reservation.
+            // Do not renew its demand from this size: scrolling away must
+            // still retire an old generation at the original idle deadline.
+            if let Some(request) = scroll_cover(uri) && map.iter().any(|(other, entry)| {
+                request.nearby(other).is_some()
+                    && match entry {
+                        Entry::Probing(_) => true,
+                        Entry::Pending { last_demand, .. } =>
+                            now.saturating_duration_since(*last_demand) < IDLE_PENDING,
+                        _ => false,
+                    }
+            }) {
+                drop(map);
+                ctx.request_repaint_after(SOURCE_RETRY);
+                return Ok(ImagePoll::Pending { size: None });
+            }
             if let Some(remaining) = self.source_retry.lock().unwrap().remaining(url, now) {
                 ctx.request_repaint_after(remaining);
                 return Ok(ImagePoll::Pending { size: None });
@@ -1323,6 +1390,33 @@ mod admission_tests {
         assert!(old.request.upgrade().is_none());
         assert!(replacement.request.upgrade().is_some());
         assert_eq!(loader.meter.lock().unwrap().jobs, 1);
+    }
+
+    #[test]
+    fn w52_scroll_adjacent_portrait_size_does_not_duplicate_a_live_decode() {
+        let ctx = egui::Context::default();
+        ctx.add_bytes_loader(Arc::new(W52Bytes));
+        let (loader, rx) = w52_suspended_queue();
+        let a = ui::widgets::sized_url(W52_SOURCE, egui::vec2(96.0, 160.0), true);
+        let b = ui::widgets::sized_url(W52_SOURCE, egui::vec2(128.0, 192.0), true);
+        assert_ne!(a, b);
+        for uri in [&a, &b, &a, &b] {
+            assert!(matches!(loader.load(&ctx, uri, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        }
+        assert_eq!(loader.meter.lock().unwrap().jobs, 1, "prior independent size keys reserved two jobs");
+        let old = rx.try_recv().unwrap();
+        assert_eq!(old.uri, a);
+        assert!(rx.try_recv().is_err());
+
+        let mut entries = loader.entries.lock().unwrap();
+        let Some(Entry::Pending { last_demand, .. }) = entries.get_mut(&a) else { unreachable!() };
+        *last_demand = Instant::now() - IDLE_PENDING;
+        drop(entries);
+        assert!(matches!(loader.load(&ctx, &b, SizeHint::default()), Ok(ImagePoll::Pending { .. })));
+        let replacement = rx.try_recv().unwrap();
+        assert_eq!(replacement.uri, b, "an off-screen old size cannot block the visible new size");
+        let generated = old.request.upgrade().unwrap();
+        assert!(live_decode_demand(&mut loader.entries.lock().unwrap(), &a, &generated, Instant::now()).is_none());
     }
 
     #[test]

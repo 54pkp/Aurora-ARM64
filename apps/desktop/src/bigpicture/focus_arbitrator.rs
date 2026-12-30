@@ -202,6 +202,9 @@ impl FocusArbitratorState {
         let active_layer = self.active_layer();
         let routing_target = self.routing_target();
         let intercept_desired = self.intercept_desired();
+        if active_layer != prev_layer || routing_target != prev_routing {
+            super::nav_sound::retire_foreground_focus_feedback();
+        }
 
         FocusTransitionEffect {
             active_layer,
@@ -228,9 +231,11 @@ impl FocusArbitratorState {
             }
         }
         self.ensure_base();
+        if old != self.active_layer() {
+            super::nav_sound::retire_foreground_focus_feedback();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if visible && old != self.active_layer() { crate::odin_session::game_focus_transition(false); }
-        let _ = old;
     }
 
     /// Returns the running game `app_id` if an overlay/QAM/Menu/OSK is currently
@@ -402,6 +407,10 @@ impl FocusArbitratorState {
         let active_layer = self.active_layer();
         let routing_target = self.routing_target();
         let intercept_desired = self.intercept_desired();
+        if active_layer != prev_layer || routing_target != prev_routing
+            || matches!(ev, FocusEvent::SystemWakeFromSleep) {
+            super::nav_sound::retire_foreground_focus_feedback();
+        }
 
         FocusTransitionEffect {
             active_layer,

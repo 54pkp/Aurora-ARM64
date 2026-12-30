@@ -34,10 +34,13 @@ fn root(bp: &BigPicture) -> bool {
 }
 
 pub(super) fn scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Scope> {
-    if !root(bp) || !bp.settings.osk_prefs_loaded || f.app.demo || f.app.exiting
-        || !crate::bigpicture::handoff::focused(ctx)
-        || ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref()
-            != Some(&bp.settings.osk_prefs) { return None; }
+    super::keyboard_layout_picker::published_prefs(bp, ctx)?;
+    owner_scope(bp, f, ctx)
+}
+
+fn owner_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Scope> {
+    if !root(bp) || f.app.demo || f.app.exiting || !crate::bigpicture::handoff::focused(ctx)
+    { return None; }
     let owner = crate::bigpicture::identity::viewer(&f.app.state)?;
     let epoch = f.app.state.launch_epoch;
     (epoch != 0).then(|| Scope { visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx),
@@ -103,6 +106,16 @@ struct Visit {
     keys: PreviewKeys,
 }
 impl Visit {
+    fn refresh_snapshot(&mut self, actual: Option<&OskPreferences>) {
+        if let Some(actual) = actual {
+            if &self.prefs == actual { return; }
+            self.prefs = actual.clone();
+        }
+        self.painted = None;
+        self.back = false;
+        self.touch = None;
+    }
+
     fn fresh(&self, frame: u64) -> bool {
         frame > self.opened && self.painted.is_some_and(|p| p == frame || p.checked_add(1) == Some(frame))
     }
@@ -221,7 +234,7 @@ pub(super) fn reserve_back(bp: &mut BigPicture) -> bool {
 pub(super) fn capture(bp: &mut BigPicture, ctx: &egui::Context,
     presses: &mut Vec<(Press,bool)>, foreground: bool, focused: bool) -> SettingsDropdownFrame {
     let valid = bp.settings.keyboard_preview.visit.as_ref().is_some_and(|v| {
-        v.scope.root_matches(bp,ctx) && v.prefs == bp.settings.osk_prefs
+        v.scope.root_matches(bp,ctx)
     });
     if !foreground || !focused || !valid {
         bp.settings.keyboard_preview.close(ctx);
@@ -245,8 +258,7 @@ pub(super) fn capture(bp: &mut BigPicture, ctx: &egui::Context,
 
 pub(super) fn current_valid(bp: &BigPicture, f: &Frame, ui: &Ui) -> bool {
     bp.settings.keyboard_preview.visit.as_ref().is_some_and(|v| {
-        scope(bp, f, ui.ctx()) == Some(v.scope) && v.prefs == bp.settings.osk_prefs
-            && ui.is_enabled()
+        owner_scope(bp, f, ui.ctx()) == Some(v.scope) && ui.is_enabled()
     })
 }
 
@@ -265,7 +277,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let ctx = ui.ctx().clone();
     if !valid || !screen.is_positive() || !screen.is_finite() { finish(bp,&ctx,visit,false); return; }
     let frame = ctx.cumulative_frame_nr();
-    let fresh = visit.fresh(frame) && !ctx.will_discard() && ctx.current_pass_index() == 0;
+    let current = super::keyboard_layout_picker::published_prefs(bp, &ctx);
+    let first_pass = !ctx.will_discard() && ctx.current_pass_index() == 0;
+    if first_pass { visit.refresh_snapshot(current); }
+    let fresh = visit.fresh(frame) && first_pass && current.is_some();
     let back = std::mem::take(&mut visit.back);
     let s = primitives::sanitize_scale(f.s);
     let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect());
@@ -589,4 +604,41 @@ mod tests {
             assert!(button.left()>=row.left() && button.right()<=row.right());
         }
     }
+
+    #[test]
+    fn w52_live_layout_preview_follows_published_snapshot_and_retires_old_back_contact() {
+        use OskInputLanguage::*;
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        bp.settings.osk_prefs_loaded=true;
+        bp.settings.osk_prefs=OskPreferences{enabled_languages:vec![EnUsQwerty,RuRu],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
+        let scope=Scope {visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
+            owner:42,epoch:1,wake:current_wake_epoch()};
+        let mut visit=Visit {scope,prefs:bp.settings.osk_prefs.clone(),scroll:(37.,51.),
+            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default()};
+        let box_rect=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
+        assert!(!visit.touch_close(2,box_rect,Some(box_rect.center()),true,true,false,true));
+
+        bp.settings.osk_prefs.enabled_languages=vec![FrFrAzerty,RuRu,EnUsColemak];
+        bp.settings.osk_prefs.current_layout=Some(EnUsColemak);
+        visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp,&ctx));
+        assert!(!visit.back && !visit.fresh(3));
+        assert_eq!(visit.prefs.current_layout,Some(EnUsQwerty));
+        notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
+        visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp,&ctx));
+        assert_eq!(visit.prefs,bp.settings.osk_prefs);
+        assert!(!visit.touch_close(3,box_rect,Some(box_rect.center()),false,false,true,false));
+        assert_eq!(visit.scope,scope);
+        visit.painted=Some(3);
+        assert!(visit.fresh(4));
+        let actual=bp.settings.osk_prefs.clone();
+        finish(&mut bp,&ctx,visit,true);
+        assert_eq!(bp.settings.last_focus,Some(osk_position_dropdown::theme_preview_focus_id()));
+        let scroll=bp.scroller("rows"); assert_eq!((scroll.pos,scroll.target),(37.,51.));
+        assert_eq!(bp.settings.osk_prefs,actual);
+    }
+
 }

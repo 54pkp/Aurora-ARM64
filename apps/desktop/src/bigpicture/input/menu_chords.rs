@@ -4,6 +4,24 @@ use serde::{Deserialize, Serialize};
 use crate::app::ScreenshotUiScope;
 use super::Press;
 
+/// Fixed ROOT actions that overlap the launcher capture surface. Gameplay
+/// Shift+Tab overlay and Ctrl+Shift+Tab cycling have a separate foreground
+/// owner and are intentionally not reservations of the launcher menu pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixedAction { Screenshot, ExitBigPicture }
+
+pub(crate) fn fixed_action(key: Key, mods: Modifiers) -> Option<FixedAction> {
+    if key == Key::F12 && mods.is_none() {
+        Some(FixedAction::Screenshot)
+    } else if !mods.alt && !mods.mac_cmd && mods.shift
+        && match key { Key::Escape => !mods.ctrl, Key::B => mods.ctrl, _ => false }
+    {
+        Some(FixedAction::ExitBigPicture)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Chord {
     key: String,
@@ -40,6 +58,13 @@ impl Chord {
         !mods.mac_cmd && (!mods.command || mods.ctrl)
             && key.name() == self.key && mods.shift == self.shift
             && mods.ctrl == self.ctrl && mods.alt == self.alt
+    }
+
+    pub(crate) fn fixed_conflict(&self) -> Option<FixedAction> {
+        fixed_action(Key::from_name(&self.key)?, Modifiers {
+            shift: self.shift, ctrl: self.ctrl, alt: self.alt,
+            command: self.ctrl, ..Modifiers::NONE
+        })
     }
 
     pub(crate) fn label(&self) -> String {
@@ -82,10 +107,17 @@ impl MenuChords {
             && !(self.guide.is_some() && self.guide == self.quick)
     }
     pub(crate) fn replaced(&self, which: Which, value: Option<Chord>) -> Option<Self> {
+        // Do not make persisted historical collisions invalidate the whole
+        // pair: keep the other binding exact. New/changed bindings cannot
+        // claim a fixed action; clearing or replacing it remains possible.
+        if value.as_ref().is_some_and(|chord| chord.fixed_conflict().is_some()) {
+            return None;
+        }
         let mut next = self.clone(); next.set(which, value);
         next.valid().then_some(next)
     }
     fn matches(&self, key: Key, mods: Modifiers) -> Option<Press> {
+        if fixed_action(key, mods).is_some() { return None; }
         if self.guide.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Press::Guide) }
         else if self.quick.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Press::QuickAccess) }
         else { None }
@@ -191,6 +223,7 @@ pub(crate) struct Draft {
     pub(crate) value: Option<Chord>,
     pub(crate) frame: u64,
     pub(crate) conflict: bool,
+    pub(crate) reserved: Option<FixedAction>,
     pub(crate) invalid: bool,
     pad: Option<(u64,DraftEdge)>,
 }
@@ -198,9 +231,12 @@ pub(crate) struct Draft {
 impl Draft {
     pub(crate) fn new(scope: EditScope, which: Which, initial: MenuChords, frame: u64) -> Self {
         let value = initial.get(which).cloned();
-        Self { scope, which, initial, value, frame, conflict: false, invalid: false, pad: None }
+        let reserved = value.as_ref().and_then(Chord::fixed_conflict);
+        let conflict = initial.replaced(which, value.clone()).is_none();
+        Self { scope, which, initial, value, frame, conflict, reserved, invalid: false, pad: None }
     }
     pub(crate) fn update(&mut self, value: Option<Chord>) {
+        self.reserved = value.as_ref().and_then(Chord::fixed_conflict);
         self.conflict = self.initial.replaced(self.which, value.clone()).is_none();
         self.invalid = false;
         self.value = value;
@@ -209,7 +245,7 @@ impl Draft {
         self.update(MenuChords::default().get(self.which).cloned());
     }
     pub(crate) fn replacement(&self) -> Option<MenuChords> {
-        if self.invalid || self.conflict { return None; }
+        if self.invalid || self.conflict || self.reserved.is_some() { return None; }
         self.initial.replaced(self.which, self.value.clone())
     }
 }
@@ -247,6 +283,32 @@ pub(crate) fn modal_fenced(ctx:&Context)->bool {
     let closed=id.with("closed-frame");
     let frame=ctx.cumulative_frame_nr();
     ctx.data(|d|d.get_temp::<Draft>(id).is_some() || d.get_temp::<u64>(closed)==Some(frame))
+}
+
+/// Native/Sway F12 may bypass the egui key stream. The ROOT capture owner
+/// consumes that fixed screenshot intent as the same explanatory conflict,
+/// including the close frame; it does not forward or retain a screenshot.
+pub(crate) fn capture_external_screenshot(ctx: &Context) -> bool {
+    if !modal_fenced(ctx) { return false; }
+    if let Some(mut active)=draft(ctx) {
+        active.reserved=Some(FixedAction::Screenshot);
+        active.conflict=true;
+        active.invalid=false;
+        store_draft(ctx,Some(active));
+        ctx.request_repaint();
+    }
+    true
+}
+
+/// Direct fallback screenshot edge. Modal capture (including its close
+/// frame) owns the key. The held/repeated or released edge after closing
+/// never triggers a screenshot; a new bare F12 press behaves as before.
+pub(crate) fn direct_screenshot_edge(ctx: &Context) -> bool {
+    !modal_fenced(ctx) && !ctx.egui_wants_keyboard_input()
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && ctx.input(|i| i.events.iter().any(|event| matches!(event,
+            Event::Key {key, pressed:true, repeat:false, modifiers, ..}
+                if fixed_action(*key,*modifiers)==Some(FixedAction::Screenshot))))
 }
 
 /// True only while the real settings visit still owns this modal. The ROOT
@@ -305,7 +367,17 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
     if mods == Modifiers::NONE && key == Key::Enter { return DraftEdge::Confirm; }
     if let Some(value) = Chord::from_edge(key, mods) {
         draft.update(Some(value));
-    } else { draft.invalid = true; draft.conflict = false; }
+    } else if let Some(reserved) = fixed_action(key, mods) {
+        // F12/Shift+Escape cannot become menu chords; retain only the
+        // reservation category for the explanatory UI, not a raw key log.
+        draft.reserved = Some(reserved);
+        draft.conflict = true;
+        draft.invalid = false;
+    } else {
+        draft.reserved = None;
+        draft.invalid = true;
+        draft.conflict = false;
+    }
     DraftEdge::None
 }
 
@@ -316,6 +388,99 @@ mod tests {
         Event::Key { key, physical_key: None, pressed: true, repeat,
             modifiers: Modifiers { shift, ctrl, command: ctrl, ..Modifiers::NONE } }
     }
+    #[test]
+    fn w52_fixed_action_chords_preserve_legacy_pair_and_contextual_overlay_share() {
+        let defaults=MenuChords::default();
+        let exit=Chord::new(Key::B,true,true,false).unwrap();
+        let mods=Modifiers {shift:true,ctrl:true,command:true,..Modifiers::NONE};
+        assert_eq!(fixed_action(Key::B,mods),Some(FixedAction::ExitBigPicture));
+        assert_eq!(fixed_action(Key::B,Modifiers {command:false,..mods}),Some(FixedAction::ExitBigPicture));
+        assert_eq!(fixed_action(Key::B,Modifiers {alt:true,..mods}),None);
+        assert_eq!(fixed_action(Key::Escape,Modifiers::SHIFT),Some(FixedAction::ExitBigPicture));
+        assert_eq!(fixed_action(Key::F12,Modifiers::NONE),Some(FixedAction::Screenshot));
+        assert_eq!(fixed_action(Key::F12,Modifiers::SHIFT),None);
+        assert_eq!(fixed_action(Key::Tab,Modifiers::SHIFT),None);
+        assert!(defaults.replaced(Which::Guide,Some(exit.clone())).is_none());
+        // Never silently default the unrelated user's existing shortcut.
+        let mut legacy=defaults.clone();
+        legacy.set(Which::Guide,Some(exit));
+        assert!(legacy.valid());
+        assert_eq!(legacy.matches(Key::B,mods),None);
+        let cleared=legacy.replaced(Which::Guide,None).unwrap();
+        assert_eq!(cleared.get(Which::Quick),defaults.get(Which::Quick));
+        let rebound=cleared.replaced(Which::Guide,defaults.get(Which::Guide).cloned()).unwrap();
+        assert_eq!(rebound,defaults);
+        let reassigned=cleared.replaced(Which::Quick,defaults.get(Which::Guide).cloned()).unwrap();
+        assert!(reassigned.get(Which::Guide).is_none());
+        assert_eq!(reassigned.matches(Key::Tab,Modifiers::SHIFT),Some(Press::QuickAccess));
+    }
+
+    #[test]
+    fn w52_capture_fixed_screenshot_never_dispatches_modal_close_or_repeat_only_new_press() {
+        let ctx=Context::default();
+        let key=|pressed,repeat| Event::Key {key:Key::F12,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
+        ctx.run_ui(egui::RawInput::default(),|ui| {
+            let ctx=ui.ctx();
+            let draft=Draft::new(EditScope{owner:ScreenshotUiScope::synthetic(11,12,Some(13)),
+                visit:1,opened:2,viewport:ViewportId::ROOT},Which::Guide,MenuChords::default(),ctx.cumulative_frame_nr());
+            store_draft(ctx,Some(draft));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+            let ctx=ui.ctx();
+            assert!(!direct_screenshot_edge(ctx));
+            assert!(capture_external_screenshot(ctx)); // Sway producer without a key edge
+            let mut active=draft(ctx).unwrap();
+            assert_eq!(active.reserved,Some(FixedAction::Screenshot));
+            assert_eq!(take_draft_edge(ctx,&mut active),DraftEdge::None);
+            assert_eq!(active.reserved,Some(FixedAction::Screenshot));
+            assert!(active.replacement().is_none());
+            store_draft(ctx,None);
+            ctx.input_mut(|i|i.events.push(key(true,false)));
+            assert!(!direct_screenshot_edge(ctx));
+            assert!(capture_external_screenshot(ctx));
+        }).textures_delta.clear();
+        for event in [key(true,true),key(false,false)] {
+            ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
+                assert!(!direct_screenshot_edge(ui.ctx()));
+            }).textures_delta.clear();
+        }
+        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+            assert!(direct_screenshot_edge(ui.ctx()));
+            assert!(!capture_external_screenshot(ui.ctx()));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_capture_exit_chord_owns_root_then_retires_release_and_repeats() {
+        let ctx=Context::default();
+        let key=|pressed,repeat| Event::Key {key:Key::B,physical_key:None,pressed,repeat,
+            modifiers:Modifiers {shift:true,ctrl:true,command:true,..Modifiers::NONE}};
+        ctx.run_ui(egui::RawInput::default(),|ui| {
+            let ctx=ui.ctx();
+            store_draft(ctx,Some(Draft::new(EditScope{owner:ScreenshotUiScope::synthetic(11,12,Some(13)),
+                visit:1,opened:2,viewport:ViewportId::ROOT},Which::Guide,MenuChords::default(),ctx.cumulative_frame_nr())));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+            let ctx=ui.ctx();
+            assert!(!super::super::super::exit_shortcut(ctx));
+            let mut active=draft(ctx).unwrap();
+            assert_eq!(take_draft_edge(ctx,&mut active),DraftEdge::None);
+            assert_eq!(active.reserved,Some(FixedAction::ExitBigPicture));
+            assert!(active.replacement().is_none());
+            store_draft(ctx,None);
+            ctx.input_mut(|i|i.events.push(key(true,false)));
+            assert!(!super::super::super::exit_shortcut(ctx));
+        }).textures_delta.clear();
+        for event in [key(true,true),key(false,false)] {
+            ctx.run_ui(egui::RawInput {events:vec![event],..Default::default()},|ui| {
+                assert!(!super::super::super::exit_shortcut(ui.ctx()));
+            }).textures_delta.clear();
+        }
+        ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
+            assert!(super::super::super::exit_shortcut(ui.ctx()));
+        }).textures_delta.clear();
+    }
+
     #[test]
     fn w50_menu_exact_modifier_and_single_new_edge() {
         let pair = MenuChords::default();

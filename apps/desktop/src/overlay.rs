@@ -3974,16 +3974,21 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Consume global Sway screenshot binding/tick or direct F12 keypress in
     // both Big Picture and in-game modes.
     if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) {
-        // The Sway/native hotkey producer already stamped its explicit request.
-        // Never retarget an old event to the account/game now in the foreground.
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { app.overlay.take_shot_requested = client::ingame::parent_screenshot_allowed(); }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        app.overlay.request_screenshot();
+        // Sway F12 is intercepted by the compositor and can reach ROOT as
+        // a flag rather than an egui key. Capture must own this same action.
+        if crate::bigpicture::input::menu_chords::capture_external_screenshot(ctx) {
+            app.overlay.take_shot_requested = false;
+            revoke_pending_screenshot();
+        } else {
+            // The Sway/native hotkey producer already stamped its explicit request.
+            // Never retarget an old event to the account/game now in the foreground.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { app.overlay.take_shot_requested = client::ingame::parent_screenshot_allowed(); }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            app.overlay.request_screenshot();
+        }
     }
-    if !ctx.egui_wants_keyboard_input()
-        && ctx.input(|i| i.key_pressed(egui::Key::F12) && i.modifiers.is_none())
-    {
+    if crate::bigpicture::input::menu_chords::direct_screenshot_edge(ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if client::ingame::parent_screenshot_allowed() {
             shot_route::request(Instant::now());

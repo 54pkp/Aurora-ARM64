@@ -2838,7 +2838,11 @@ pub(crate) fn draw_gear_menu(
         state.retire_input();
         return (None, true);
     }
+    let before_navigation = state.focus.current;
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
+    let navigation_target = (fresh_frame && pointer_eligible && !drag_blocked
+        && super::super::nav_sound::verified_focus_move(dir.is_some(), state.focus.moved,
+            before_navigation, state.focus.current)).then_some(state.focus.current).flatten();
     if local_pointer {
         // Register geometry and controller edges with shared Focus, but
         // do not let its generic clicked() emit a premature confirm.
@@ -3244,6 +3248,14 @@ pub(crate) fn draw_gear_menu(
 
     if let Some(first) = first_id {
         state.focus.end(&[first], first);
+    }
+    if let Some(id) = navigation_target
+        && state.focus.current == Some(id) && state.focus.exists(id)
+        && rows.iter().enumerate().any(|(i, row)| focusable(row) && row_id(row, i) == id)
+        && !close_menu && emitted_action.is_none() && submenu_push.is_none() && !pop_submenu
+        && !ui.ctx().will_discard()
+    {
+        super::super::nav_sound::play_input_cue(ui.ctx(), super::super::nav_sound::Cue::FocusMove, true);
     }
     let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
     menu::scroll_body(
