@@ -655,7 +655,7 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
 struct RecentRailAnchor {
     owner: Option<(SteamId, u64)>,
     app: AppId,
-    focus: Id,
+    focus: egui::Id,
     visit: u64,
     covered: bool,
     head: AppId,
@@ -708,7 +708,7 @@ mod home_recents_paint_tests {
     #[test]
     fn w52_recent_viewport_preserves_position_only_for_the_same_selected_game() {
         let old = RecentRailAnchor {
-            owner: Some((7, 3)), app: 42, focus: Id::new(42), visit: 10, covered: false,
+            owner: Some((7, 3)), app: 42, focus: egui::Id::new(42), visit: 10, covered: false,
             head: 42, rank: 0, left: 0.0, width: 460.0, view: 800.0,
         };
         let portrait = RecentRailAnchor { head: 99, rank: 1, left: 472.0, width: 146.0, ..old };
@@ -730,7 +730,7 @@ mod home_recents_paint_tests {
 
     #[test]
     fn w52_recent_return_preserves_origin_only_for_the_original_shortcut() {
-        let key = Id::new(("shortcut", 0x8000_002au32));
+        let key = egui::Id::new(("shortcut", 0x8000_002au32));
         let saved = RecentRailAnchor {
             owner: Some((7, 3)), app: 0x8000_002a, focus: key, visit: 10, covered: false,
             head: 99, rank: 2, left: 260.0, width: 180.0, view: 700.0,
@@ -743,7 +743,7 @@ mod home_recents_paint_tests {
         let visible_reorder = RecentRailAnchor { rank: 3, left: 440.0, ..saved };
         assert_eq!(drawer.restore(visible_reorder, 0.0, 1300.0), Some(180.0));
         assert_eq!(drawer.restore(saved, 100.0, 1300.0), None, "unchanged return does not move");
-        assert_eq!(drawer.restore(RecentRailAnchor { focus: Id::new("replacement"), ..current },
+        assert_eq!(drawer.restore(RecentRailAnchor { focus: egui::Id::new("replacement"), ..current },
             0.0, 1300.0), None);
         assert_eq!(drawer.restore(RecentRailAnchor { app: 42, ..current }, 0.0, 1300.0), None);
     }
