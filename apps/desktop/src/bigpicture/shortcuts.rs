@@ -8462,6 +8462,7 @@ mod m29l_library_facets_tests {
         );
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
         let compat_rect = shortcut_button_hit_rect(pos2(24.0, 120.0), 220.0, 1.0, true);
         let save_rect = shortcut_button_hit_rect(pos2(24.0, 210.0), 140.0, 1.0, true);
@@ -8497,13 +8498,14 @@ mod m29l_library_facets_tests {
         };
 
         // Frame 1: settle both controls against catalog_a.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             let hit_c = bp.focus.item(ui, compat_id, compat_rect, screen, crate::bigpicture::focus::Place::Page);
             let hit_s = bp.focus.item(ui, save_id, save_rect, screen, crate::bigpicture::focus::Place::Page);
             assert!(!visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, false, true, true));
             assert!(!visible_shortcut_action(&mut bp, ui, stamp_save(&editor), &hit_s, false, true, true));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Discovery reorders before Frame 2: refresh keeps GE-Proton9-2, updates cycle order,
         // and retires old settled inputs so A on Frame 2 cannot act on stale options.
@@ -8513,7 +8515,7 @@ mod m29l_library_facets_tests {
             next_shortcut_runtime_pin(&editor.compatible, &editor.values.pin),
             Some(Some("GE-Proton9-1".to_owned()))
         );
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             retire_shortcut_runtime_inputs(ui);
             bp.recording_fresh_a = true;
             bp.focus.begin(ui, None, true);
@@ -8523,10 +8525,11 @@ mod m29l_library_facets_tests {
                 !visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, before, true, true),
                 "reordered catalog must retire stale compatibility input"
             );
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Once the refreshed catalog settles on Frame 2, a fresh A on Frame 3 is accepted.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.recording_fresh_a = true;
             bp.focus.begin(ui, None, true);
             let before = bp.focus.controller_press_on(compat_id);
@@ -8535,7 +8538,8 @@ mod m29l_library_facets_tests {
                 visible_shortcut_action(&mut bp, ui, stamp_compat(&editor), &hit_c, before, true, true),
                 "fresh A after refreshed catalog settles must be accepted"
             );
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // 3. Removal of drafted pin while editor stays open retires draft back to stored broken pin
         //    without auto-selecting another runtime.

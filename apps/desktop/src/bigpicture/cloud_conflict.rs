@@ -3855,24 +3855,28 @@ mod tests {
         // While family_block is active with a fresh report, request_family_display_repaint
         // schedules a finite repaint so expiry can refresh the projected notice.
         let ctx = egui::Context::default();
-        let mut live_textures = BTreeMap::new();
-        let out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
-                time: Some(1.0),
-                focused: true,
-                ..Default::default()
-            },
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let input = |time| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        };
+        // egui 0.37 arms a zero-delay repaint at startup. A quiet negative
+        // control distinguishes the family's actual deadline from that repaint.
+        let idle = (0..8).any(|frame| {
+            let mut warm = ctx.run_ui(input(f64::from(frame) / 60.0), |_| {});
+            textures.finish(&mut warm);
+            warm.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::MAX
+        });
+        assert!(idle, "empty viewport must settle before checking the family deadline");
+        let mut out = ctx.run_ui(
+            input(1.0),
             |ui| {
                 super::super::identity::request_family_display_repaint(ui.ctx(), &state, s.app_id);
             },
         );
-        for (id, delta) in out.textures_delta.set {
-            live_textures.insert(id, delta);
-        }
-        for id in out.textures_delta.free {
-            live_textures.remove(&id);
-        }
+        textures.finish(&mut out);
         let repaint_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(repaint_delay > std::time::Duration::ZERO);
         assert!(repaint_delay <= std::time::Duration::from_secs(120));

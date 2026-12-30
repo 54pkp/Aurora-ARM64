@@ -1565,21 +1565,9 @@ fn w53_m29s_pause_recovery_route_synthetic_network_407_full_unknown_and_reopen()
     use crate::bigpicture::{BigPicture, Page, Tab, focus::Place, tab_id};
     use egui::{FontId, Rect, pos2, vec2};
     use local::odin_storage::StorageError;
-    use std::collections::HashMap;
-
-    // Consume every egui frame's texture delta into an in-memory store rather than
-    // bare-dropping or clearing (ready to wire to M28LM FrameTextures upon merge).
-    let mut textures: HashMap<egui::TextureId, egui::ImageDelta> = HashMap::new();
-    let mut finish_frame = |out: &mut egui::FullOutput| {
-        for (id, delta) in std::mem::take(&mut out.textures_delta.set) {
-            textures.insert(id, delta);
-        }
-        for id in std::mem::take(&mut out.textures_delta.free) {
-            textures.remove(&id);
-        }
-    };
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
     let owner = 77u64;
     let epoch = 3u64;
@@ -1665,7 +1653,7 @@ fn w53_m29s_pause_recovery_route_synthetic_network_407_full_unknown_and_reopen()
                 }
                 bp.focus.end(&[dl_key], dl_key);
             });
-            finish_frame(&mut out);
+            textures.finish(&mut out);
 
             assert!(bp.focus.exists(dl_key), "{case_name}: downloads row missing");
             assert_eq!(bp.focus.exists(storage_key), *expect_storage, "{case_name}: storage row mismatch");

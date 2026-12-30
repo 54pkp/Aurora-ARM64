@@ -1231,6 +1231,29 @@ mod tests {
     }
 
     #[test]
+    fn m29w_pause_cause_round_trip_keeps_class_but_retires_old_row_tickets() {
+        let mut q = live();
+        let unknown = q.hold(request("public"), Reason::PausedFailure(None));
+        let mut disk_req = request("public");
+        disk_req.app_id = 18;
+        let storage = q.hold_with_cause(
+            disk_req, Reason::PausedFailure(Some("synthetic".into())), Some(PausedFailureCause::Storage),
+        );
+        assert_ne!(unknown, storage);
+        let expected = [(17, unknown, PausedFailureCause::Unknown), (18, storage, PausedFailureCause::Storage)];
+        let restored = Queue::decode(&q.encode(None, false, &VecDeque::new()).unwrap()).unwrap();
+        for (app, old, cause) in expected {
+            let original = q.rows.iter().find(|row| row.request.app_id == app).unwrap();
+            assert_eq!((original.row_id, original.ticket, original.paused_failure_cause()), (old, old, Some(cause)));
+            let new = restored.rows.iter().find(|row| row.request.app_id == app).unwrap();
+            assert_eq!(new.paused_failure_cause(), Some(cause));
+            assert!(new.row_id != unknown && new.row_id != storage);
+            assert_eq!(new.ticket, new.row_id);
+            assert!(new.reconnect_ticket().is_none());
+        }
+    }
+
+    #[test]
     fn w106_manual_current_dispatch_does_not_grant_catalog_or_background_readiness() {
         let mut q=Queue::default();
         let successful=app("public",7);

@@ -18364,12 +18364,13 @@ mod m29l_library_facets_tests {
         };
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         // Tall enough so both Added and Importable sections sit unclipped inside the viewport.
         let view_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
         let mut bp = BigPicture::default();
 
-        let step = |bp: &mut BigPicture, model: &LibraryModel, press: bool| -> Option<LibraryAction> {
+        let mut step = |bp: &mut BigPicture, model: &LibraryModel, press: bool| -> Option<LibraryAction> {
             let mut action = None;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(view_rect), focused: true, ..Default::default() },
@@ -18422,7 +18423,7 @@ mod m29l_library_facets_tests {
                     .1;
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             action
         };
 
