@@ -7785,7 +7785,9 @@ mod tests {
             }
             for (i, card) in model.news.iter_mut().enumerate() { card.post_index = i; }
             let live = w25_news_fixture(&mut model);
-            bp.page_focus_epoch = 22;
+            let returned_visit = if removed { 24 } else { 22 };
+            bp.page_focus_epoch = returned_visit;
+            bp.home_news_back = Some((21, returned_visit));
             bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
             bp.scroller("page").pos = 40.0;
             bp.scroller("page").target = 40.0;
