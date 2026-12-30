@@ -1022,6 +1022,7 @@ pub(crate) fn handle_launcher_toast_overflow(
         // final visible animation strip is gone. Let shell own that exact slot.
         || crate::shell::painted_qam_panel_rect(ctx).is_some()
         || crate::shell::painted_controller_notice_row(ctx).is_some()
+        || crate::shell::painted_controller_view_tabs(ctx).is_some()
     {
         return false;
     }

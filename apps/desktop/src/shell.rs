@@ -2597,6 +2597,13 @@ fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
 
+/// The read-only Desktop/Gamepad selector is one small band. Keep its
+/// actual visible union separate from shoulders, overview help/gear and
+/// the much larger lower mapping-row witness.
+fn controller_view_tabs_notice_key(viewport:egui::ViewportId)->egui::Id {
+    egui::Id::unique(("w52-protected-controller-view-tabs",viewport))
+}
+
 /// The actual help button, either painted shoulder hint, Browse arrow and
 /// overview device gear are independent. Their intervening gaps are free.
 #[derive(Clone, Copy, Debug, Hash)]
@@ -2630,6 +2637,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let qam = qam_panel_key(input.viewport_id);
         let controller = controller_notice_key(input.viewport_id);
+        let controller_view_tabs=controller_view_tabs_notice_key(input.viewport_id);
         let controller_top = ControllerNoticeTop::ALL.map(|control| controller_top_notice_key(input.viewport_id, control));
         let storage = storage_capacity_key(input.viewport_id);
         let header = notice_header_key(input.viewport_id);
@@ -2637,6 +2645,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
+            data.remove::<ToastPaintFootprint>(controller_view_tabs);
             for key in controller_top { data.remove::<ToastPaintFootprint>(key); }
             data.remove::<ToastStorageCapacity>(storage);
             data.remove::<ToastPaintFootprint>(header);
@@ -2741,6 +2750,17 @@ pub(crate) fn protect_visible_controller_row(ctx: &egui::Context, clipped: egui:
 
 pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect> {
     current_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()))
+}
+
+/// Geometry from each actually painted/registered visible View selector.
+/// Uses the existing per-viewport/per-frame/per-pass union and retirement;
+/// a selection/focus bit is neither required nor sufficient.
+pub(crate) fn protect_visible_controller_view_tabs(ctx:&egui::Context,clipped:Rect) {
+    reserve_toast_paint_rect(ctx,controller_view_tabs_notice_key(ctx.viewport_id()),clipped);
+}
+
+pub(crate) fn painted_controller_view_tabs(ctx:&egui::Context)->Option<Rect> {
+    current_toast_paint_rect(ctx,controller_view_tabs_notice_key(ctx.viewport_id()))
 }
 
 pub(crate) fn protect_visible_controller_top(ctx: &egui::Context, control: ControllerNoticeTop, clipped: Rect) {
@@ -3010,6 +3030,7 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
+    let controller_view_tabs=steam_skin.then(||painted_controller_view_tabs(ctx)).flatten();
     let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 5] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
@@ -3017,7 +3038,11 @@ fn render_toasts(
     let form_first = form.as_ref().and_then(|f| f.first);
     let switches = form.as_ref().map_or(&[][..], |f| f.switches.as_slice());
     let focused = chrome.and_then(|c| c.focused).map(|r| r.intersect(viewport))
-        .filter(|r| r.is_finite() && r.is_positive());
+        .filter(|r| r.is_finite() && r.is_positive())
+        // Both actual tab hit slots already belong to the same union. A
+        // redundant focused-tab edge would otherwise split the solver's
+        // search widths differently when LB/RB changes selection.
+        .filter(|r| !controller_view_tabs.is_some_and(|tabs|tabs.contains_rect(*r)));
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
     // egui Area first rounds its fixed origin to UI coordinates, then to
     // physical pixels and UI coordinates again. Reserve that displacement
@@ -3042,7 +3067,7 @@ fn render_toasts(
         }))
     } else { None };
     let motion = (!base_scoped && (controller.is_some() || controller_top.iter().any(Option::is_some)
-        || clock.is_some() || !storage.is_empty()
+        || controller_view_tabs.is_some() || clock.is_some() || !storage.is_empty()
         || form_first.is_some() || !switches.is_empty() || focused.is_some())).then(|| {
         let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
         toasts.iter().rev().take(4).filter_map(notice_pose)
@@ -3050,7 +3075,7 @@ fn render_toasts(
             .expand(v.card_gap)
     });
     let row_collision = motion.is_some_and(|motion| controller.into_iter()
-        .chain(controller_top.iter().copied().flatten()).chain(clock)
+        .chain(controller_top.iter().copied().flatten()).chain(controller_view_tabs).chain(clock)
         .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
     let scoped_slot = base_scoped || row_collision || storage_collision;
@@ -3064,7 +3089,7 @@ fn render_toasts(
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
             .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
-            .chain(clock).chain(form_first)
+            .chain(controller_view_tabs).chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
             Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
@@ -3082,7 +3107,7 @@ fn render_toasts(
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
             if moved.is_none() && (!storage.is_empty() || protected
-                || controller_top.iter().any(Option::is_some)) {
+                || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()) {
                 // Preserve the complete label/body and font sizes: try a
                 // bounded set of narrower cards, re-measuring at each width.
                 let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
@@ -3099,6 +3124,16 @@ fn render_toasts(
                     r.left() - slot_viewport.left() - v.card_gap - 4.0 - padding,
                     slot_viewport.right() - r.right() - v.card_gap - 4.0 - padding,
                 ]).filter(|w| w.is_finite() && *w >= min_width && *w < v.width).collect::<Vec<_>>();
+                if let Some(tabs)=controller_view_tabs {
+                    // At 150% the real gap between the tab union and an
+                    // independently painted shoulder can be narrower than
+                    // the viewport-side width. Try that complete-card width
+                    // before dropping to the generic half-width candidate.
+                    let pad=2.0*v.card_gap+4.0+padding;
+                    edges.extend(blocked.iter().flat_map(|r|[
+                        tabs.left()-r.right()-pad,r.left()-tabs.right()-pad,
+                    ]).filter(|w|w.is_finite()&&*w>=min_width&&*w<v.width));
+                }
                 edges.sort_by(|a,b| b.total_cmp(a));
                 edges.dedup();
                 edges.truncate(12);
@@ -3212,6 +3247,16 @@ fn render_toasts(
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
+}
+
+// Test-only entry to the exact production solver/Area painter. The View
+// fixture publishes real tab geometry before calling it, not fake obstacles.
+#[cfg(test)]
+pub(crate) fn render_controller_view_toasts_for_test(
+    toasts:&mut Vec<crate::app::Toast>,ctx:&egui::Context,scale:f32,reduced:bool,now:f64,
+) {
+    render_toasts(toasts,ctx,&Theme::default(),48.0,scale,true,reduced,true,
+        crate::bigpicture::system::notif_rules::ToastCorner::TopRight,now,None);
 }
 
 #[cfg(test)]
@@ -3369,6 +3414,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
             assert!(painted_launcher_notice_header(ui.ctx()).is_none());
             assert!(painted_notice_form(ui.ctx()).is_none());
             assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 5]);
+            assert!(painted_controller_view_tabs(ui.ctx()).is_none());
             if paint {
                 set_launcher_notice_header(ui.ctx(), header);
                 protect_visible_form_field(ui.ctx(), Some(row), Some(row));
@@ -3378,6 +3424,14 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::RightShoulder, right);
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::Help, Rect::NOTHING);
                 assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right), None, None]);
+                let left_tab=Rect::from_min_max(egui::pos2(330.0,86.0),egui::pos2(480.0,130.0));
+                let right_tab=Rect::from_min_max(egui::pos2(490.0,86.0),egui::pos2(640.0,130.0));
+                protect_visible_controller_view_tabs(ui.ctx(),left_tab);
+                protect_visible_controller_view_tabs(ui.ctx(),right_tab);
+                protect_visible_controller_view_tabs(ui.ctx(),Rect::NOTHING);
+                assert_eq!(painted_controller_view_tabs(ui.ctx()),Some(left_tab.union(right_tab)));
+                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right), None, None]);
+                assert!(painted_controller_notice_row(ui.ctx()).is_none(),"independent tabs are not the lower-row union");
                 protect_visible_form_field(ui.ctx(), Some(Rect::NOTHING), Some(Rect::NOTHING));
                 assert_eq!(painted_launcher_notice_header(ui.ctx()), Some(header));
                 let f = painted_notice_form(ui.ctx()).unwrap();
