@@ -16,7 +16,14 @@ pub(in crate::bigpicture) fn lost_proven_track(prior: &[AppAudioStream], current
         rows.next().is_some()
             || current.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
             || row.app_id != old.app_id || row.app_name != old.app_name || row.binary_name != old.binary_name
-            || !row.pulse_receipt.is_some_and(|now| receipt.same_track(now))
+            || !row.pulse_receipt.is_some_and(|now| {
+                // Loss of a previously readable control is a gap, even if
+                // the same track recovers before the next paint. Mere value
+                // changes or the arrival of new observations are not gaps.
+                receipt.same_track(now)
+                    && (!receipt.observed_gain || now.observed_gain)
+                    && (receipt.observed_mute.is_none() || now.observed_mute.is_some())
+            })
     })
 }
 
