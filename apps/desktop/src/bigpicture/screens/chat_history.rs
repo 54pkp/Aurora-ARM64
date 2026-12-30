@@ -570,6 +570,7 @@ struct ReadingPosition {
     frame: u64,
     pos: f32,
     anchors: VisibleAnchors,
+    retried: bool,
 }
 
 // A viewport clamped to a short/replaced history is not a user request to
@@ -632,11 +633,11 @@ fn relocated_scroll(
 
 fn relocated_reading(
     rows: impl Iterator<Item = AnchorRow> + Clone, reading: ReadingPosition, clip: (f32, f32),
-) -> Option<f32> {
+) -> Option<Option<f32>> {
     let offset = relocated_scroll(rows, reading.anchors, clip)?;
-    // Appending below an unchanged reader requires no scroll write. Do not
-    // continuously reset native scroller animation on unchanged geometry.
-    ((offset - reading.pos).abs() > 0.5).then_some(offset)
+    // A matching row with unchanged geometry is resolved, not missing.
+    // Do not reset native scroller animation for an append below it.
+    Some(((offset - reading.pos).abs() > 0.5).then_some(offset))
 }
 
 fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
@@ -744,8 +745,18 @@ impl History {
         }
     }
 
-    fn remember_prepend(&mut self, anchors: VisibleAnchors) {
+    fn forget_prepend_origin(&mut self) {
         if matches!(self.prepend, Some(PrependPosition::Waiting(_))) {
+            self.prepend = Some(PrependPosition::Waiting([None; 4]));
+        }
+    }
+
+    fn remember_prepend(&mut self, anchors: VisibleAnchors) {
+        // An unmeasurable frame is not a new reading position. Keep the last
+        // certified rows of this request; an explicit scroll clears them.
+        if anchors.iter().any(Option::is_some)
+            && matches!(self.prepend, Some(PrependPosition::Waiting(_)))
+        {
             self.prepend = Some(PrependPosition::Waiting(anchors));
         }
     }
@@ -772,9 +783,22 @@ impl History {
         self.bookmark
     }
 
-    fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, following: bool) {
-        self.reading = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
-            .then_some(ReadingPosition { frame, pos, anchors });
+    fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, blocked: bool) {
+        if blocked || !pos.is_finite() {
+            self.reading = None;
+        } else if anchors.iter().any(Option::is_some) {
+            self.reading = Some(ReadingPosition { frame, pos, anchors, retried: false });
+        } else if !self.reading.is_some_and(|row| row.frame == frame && row.retried) {
+            self.reading = None;
+        }
+    }
+
+    fn defer_reading_once(&mut self, frame: u64, reading: ReadingPosition) -> bool {
+        if reading.retried || reading.frame.checked_add(1) != Some(frame) {
+            return false;
+        }
+        self.reading = Some(ReadingPosition { frame, retried: true, ..reading });
+        true
     }
 
     fn take_reading(&mut self, frame: u64, keep_input: bool) -> Option<ReadingPosition> {
@@ -957,7 +981,13 @@ pub(super) fn restore_prepend(
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
         let dormant = f.app.chat_tab_restore_session.has_dormant_reader(
             &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
-        let pending = history.bookmark_candidate(current, dormant, explicit_scroll && visible);
+        let user_scroll = explicit_scroll && visible;
+        if user_scroll {
+            // Older may still be loading, but its pre-scroll anchor must
+            // not move the reader back after a transient empty layout.
+            history.forget_prepend_origin();
+        }
+        let pending = history.bookmark_candidate(current, dormant, user_scroll);
         d.insert_temp(key, history);
         pending
     });
@@ -985,11 +1015,31 @@ pub(super) fn restore_prepend(
     })?;
     if prepend.is_none() && reading.is_none() { return None; }
     let clip = transcript_clip(ui, area)?;
-    let rows = laid_reader_rows(bp, &f.app.state, target)?;
-    if let Some(anchor) = prepend {
-        return relocated_scroll(rows.into_iter(), anchor, clip);
+    let rows = laid_reader_rows(bp, &f.app.state, target);
+    if let Some(anchors) = prepend
+        && let Some(offset) = rows.as_deref()
+            .and_then(|rows| relocated_scroll(rows.iter().copied(), anchors, clip))
+    {
+        return Some(offset);
     }
-    relocated_reading(rows.into_iter(), reading?, clip)
+    let reading = reading?;
+    if let Some(offset) = rows.as_deref()
+        .and_then(|rows| relocated_reading(rows.iter().copied(), reading, clip))
+    {
+        return offset;
+    }
+    // Only a currently visible same-visit transcript with a paintable clip
+    // reaches this point. One incomplete/ambiguous frame can keep the hint;
+    // another miss, input, a covered frame or a new visit retires it.
+    let deferred = ctx.data_mut(|d| {
+        let Some(mut history) = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))
+        else { return false; };
+        let deferred = history.defer_reading_once(frame, reading);
+        d.insert_temp(key, history);
+        deferred
+    });
+    if deferred { ctx.request_repaint(); }
+    None
 }
 
 pub(super) fn reader_bookmark_pending(
@@ -1012,9 +1062,9 @@ pub(super) fn record_prepend(
     let Some(mut history) = ctx.data(|d| d.get_temp::<History>(key)).filter(|h|
         h.scope == Some(scope))
     else { return; };
-    if ctx.will_discard() { return; }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
     let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
-        && ui.opacity() >= 0.99;
+        && ui.opacity() >= 0.99 && ui.is_enabled();
     let clip = transcript_clip(ui, area);
     // chat_edges tells navigation what the animation targets, not what was
     // painted. The header runs before this pass, and a covered/short viewport
@@ -1039,7 +1089,8 @@ pub(super) fn record_prepend(
             .unwrap_or_default()
     };
     history.remember_prepend(anchors);
-    history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors, following);
+    history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors,
+        following || !visible || clip.is_none());
     if visible && ui.is_enabled() && ctx.current_pass_index() == 0
         && history.bookmark.is_none() && !history.bookmark_waiting {
         let position = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
@@ -2026,6 +2077,60 @@ mod tests {
     }
 
     #[test]
+    fn m26a_prepend_retains_certified_rows_until_a_new_paint_or_user_scroll() {
+        let now = Instant::now();
+        let visit = super::super::Id::unique(("room", 10_u64, 4_u64));
+        let same_name_other_room = super::super::Id::unique(("room", 11_u64, 4_u64));
+        let mut history = History::default();
+        history.bind_scope(visit);
+        let row = |time, ordinal, top| AnchorRow {
+            key: Some(((time, ordinal), 7)),
+            top,
+            height: 40.0,
+        };
+        let clip = (2.0, 80.0);
+        let old = [row(30, 1, 10.0), row(30, 2, 52.0), row(31, 1, 95.0)];
+        let old_view = visible_anchors(old.into_iter(), 25.0, clip);
+        let new = [row(20, 1, 10.0), row(30, 2, 100.0), row(31, 1, 143.0),
+            row(32, 1, 187.0)];
+        let before = (30, 1);
+        let cursor = Some((20, 1));
+        let arrive = |h: &mut History, frame| {
+            let pending = h.older;
+            h.earlier(now, &Step::Ready, cursor, true);
+            h.reconcile_prepend(true, pending, cursor, now, frame);
+            h.take_prepend(frame, false)
+                .and_then(|anchors| relocated_scroll(new.into_iter(), anchors, clip))
+        };
+
+        history.begin_prepend(before, now);
+        history.remember_prepend(old_view);
+        // A short/empty presentation or ambiguous duplicate carries no new
+        // read position. The earlier page can arrive after either.
+        history.remember_prepend(visible_anchors([old[0], old[0]].into_iter(), 25.0, clip));
+        history.remember_prepend([None; 4]);
+        assert_eq!(arrive(&mut history, 7), Some(73.0)); // first row deleted, same second row
+        assert!(history.take_prepend(7, false).is_none());
+
+        history.begin_prepend(before, now);
+        history.remember_prepend(old_view);
+        history.forget_prepend_origin();
+        history.remember_prepend([None; 4]);
+        assert_eq!(arrive(&mut history, 8), None); // input won, never use old geometry
+
+        history.begin_prepend(before, now);
+        history.remember_prepend(old_view);
+        history.forget_prepend_origin();
+        history.remember_prepend(visible_anchors(old.into_iter(), 62.0, clip));
+        assert_eq!(arrive(&mut history, 9), Some(110.0)); // fresh paint at new position
+
+        history.begin_prepend(before, now);
+        history.remember_prepend(old_view);
+        assert!(history.bind_scope(same_name_other_room));
+        assert_eq!(arrive(&mut history, 10), None);
+    }
+
+    #[test]
     fn w52_restore_bookmark_waits_for_exact_relocated_row_and_user_scroll_wins() {
         let bookmark = crate::app::chat_tab_restore::ReaderPosition {pos:54.0,
             anchors:[Some(VisibleAnchor {row:((30,2),7),inset:-5.0}),None,None,None]};
@@ -2079,10 +2184,10 @@ mod tests {
         assert!(history.take_reading(20, false).is_none(), "no same-frame consume");
         let reading = history.take_reading(21, false).unwrap();
         let unchanged_tail = [a, b, c, row(99, 1, 160.0, 20.0)];
-        assert_eq!(relocated_reading(unchanged_tail.into_iter(), reading, clip), None);
+        assert_eq!(relocated_reading(unchanged_tail.into_iter(), reading, clip), Some(None));
         let relaid = [row(29, 1, 5.0, 75.0), row(30, 1, 90.0, 50.0),
             row(30, 2, 150.0, 75.0), row(31, 1, 231.0, 40.0)];
-        assert_eq!(relocated_reading(relaid.into_iter(), reading, clip), Some(153.0));
+        assert_eq!(relocated_reading(relaid.into_iter(), reading, clip), Some(Some(153.0)));
         assert!(history.take_reading(21, false).is_none(), "one active-frame consumption");
 
         history.remember_reading(21, 54.0, anchors, false);
@@ -2095,6 +2200,52 @@ mod tests {
         history.remember_reading(26, 54.0, anchors, false);
         assert!(history.bind_scope(super::super::Id::unique("synthetic-reader-b")));
         assert!(history.take_reading(27, false).is_none(), "different friend/room/login has no old row");
+    }
+
+    #[test]
+    fn m26a_direct_reader_recovers_one_incomplete_paint_without_replaying_input() {
+        let mut history = History::default();
+        let owner = 1;
+        let peer = 2;
+        let visit = super::super::Id::unique(("direct", owner, peer, 4_u64));
+        let other = super::super::Id::unique(("direct", owner, peer, 5_u64));
+        history.bind_scope(visit);
+        let row = |from, time, top| AnchorRow {
+            key: friend_anchor_key(owner, peer, peer, from, time),
+            top,
+            height: 40.0,
+        };
+        let clip = (2.0, 75.0);
+        let old = [row(peer, 30, 10.0), row(owner, 31, 52.0)];
+        let anchors = visible_anchors(old.into_iter(), 25.0, clip);
+        history.remember_reading(6, 25.0, anchors, false);
+        let first = history.take_reading(7, false).unwrap();
+        let twins = [old[0], old[0]];
+        assert_eq!(relocated_reading(twins.into_iter(), first, clip), None);
+        assert!(history.defer_reading_once(7, first));
+        history.remember_reading(7, 0.0, [None; 4], false);
+        let retry = history.take_reading(8, false).unwrap();
+        assert!(!history.defer_reading_once(8, retry));
+        let new = [row(peer, 20, 10.0), row(owner, 31, 100.0), row(peer, 32, 150.0)];
+        assert_eq!(relocated_reading(new.into_iter(), retry, clip), Some(Some(73.0)));
+        assert!(history.take_reading(8, false).is_none());
+
+        history.remember_reading(8, 25.0, anchors, false);
+        let first = history.take_reading(9, false).unwrap();
+        assert!(history.defer_reading_once(9, first));
+        assert!(history.take_reading(10, true).is_none()); // current wheel/controller wins
+
+        history.remember_reading(10, 25.0, anchors, false);
+        let first = history.take_reading(11, false).unwrap();
+        assert!(history.defer_reading_once(11, first));
+        history.remember_reading(11, 0.0, [None; 4], true); // covered/disabled
+        assert!(history.take_reading(12, false).is_none());
+
+        history.remember_reading(12, 25.0, anchors, false);
+        let first = history.take_reading(13, false).unwrap();
+        assert!(history.defer_reading_once(13, first));
+        history.bind_scope(other);
+        assert!(history.take_reading(14, false).is_none()); // re-login/new visit
     }
 
     #[test]
