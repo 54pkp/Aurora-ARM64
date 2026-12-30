@@ -391,6 +391,7 @@ mod geometry_tests {
     fn w52_crop_edges_real_egui_retains_freshness_and_rejects_competing_commands() {
         use egui::{Context, Event, Key, Modifiers, RawInput};
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let event = |key, pressed| Event::Key {
             key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
         };
@@ -403,10 +404,11 @@ mod geometry_tests {
         ] {
             let mut input = RawInput { events, ..Default::default() };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
-            ctx.run_ui(input, |root| {
+            let mut output = ctx.run_ui(input, |root| {
                 assert_eq!(root.ctx().pixels_per_point(), 1.5);
                 observed.push(ctx.input(|i| crop_direction_batch(&i.events, &[], PadDirections::default(), false)));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut output);
         }
         let key = DirectionSource::Key(Key::ArrowRight);
         assert_eq!(observed, [
