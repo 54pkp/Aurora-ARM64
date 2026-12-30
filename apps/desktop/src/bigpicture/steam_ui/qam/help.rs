@@ -640,6 +640,7 @@ mod tests {
     #[test]
     fn w52_report_body_reveal_pages_cover_long_fixture_at_normal_and_large_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let fixture = format!("{}\n{}", "synthetic/fixture/".repeat(48), "\u{4e2d}\u{6587}\u{6545}\u{969c}".repeat(60));
         for (width, height, scale) in [(300.0, 240.0, 1.0), (240.0, 170.0, 1.5), (185.0, 170.0, 2.25)] {
@@ -681,13 +682,14 @@ mod tests {
                 assert_eq!(rows.focus.current, Some(body));
             });
             assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w51_help_report_action_fits_a_short_view_without_slice_reflow() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view = Rect::from_min_size(Pos2::ZERO, vec2(185.0, 170.0));
         let theme = ui::Theme::daylight();
@@ -712,7 +714,7 @@ mod tests {
                     assert!(height >= style.min_height && height <= view.height());
                     assert!((height - *first.get_or_insert(height)).abs() < 0.001);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -722,6 +724,7 @@ mod tests {
         use super::super::super::super::focus::Scroller;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
         let clip = Rect::from_min_size(pos2(400.0, 70.0), vec2(185.0, 72.0));
@@ -751,7 +754,7 @@ mod tests {
                     rows.focus.end(&[id], id);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (activation, row)
         };
 
@@ -792,17 +795,18 @@ mod tests {
         let back = Id::unique("help-other");
         for s in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             focus.current = Some(id);
             let style = ActionStyle { min_height: 48.0 * s, gap: 12.0 * s, font: 18.0 * s,
                 pad_x: 12.0 * s, pad_y: 6.0 * s, radius: 2.0, emphasize_focus: true };
-            let frame = |focus: &mut Focus, top: f32, enabled: bool, preferred: Option<Id>,
+            let mut frame = |focus: &mut Focus, top: f32, enabled: bool, preferred: Option<Id>,
                          press: bool, events: Vec<egui::Event>| {
                 if preferred.is_some() { focus.current = preferred; focus.by_pointer = false; }
                 let mut result = (false, false);
                 let mut rect = Rect::NOTHING;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
                     ..Default::default() }, |ui| {
                     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
                     body.set_clip_rect(clip);
@@ -817,7 +821,8 @@ mod tests {
                     result = draw_action(&mut rows, id, "Review the report before submitting", true, style);
                     rect = Rect::from_min_max(pos2(clip.left(), top),
                         pos2(clip.right(), rows.y - style.gap));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
                 (result, rect)
             };
             let y = clip.top() + 100.0;
@@ -858,6 +863,7 @@ mod tests {
     #[test]
     fn wave25_help_bilingual_labels_wrap_entire_text_at_narrow_and_wide_widths() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.5] {
@@ -873,7 +879,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -885,6 +891,7 @@ mod tests {
 
         for percent in [100_u8, 150] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let (layout, s) = super::super::rail::compute_calibrated_qam_layout(
                 screen, 1.42, 1.0, percent, false, 1.0, true,
@@ -906,7 +913,7 @@ mod tests {
             };
             let theme = ui::Theme::daylight();
             let id = Id::unique(("w52-long-help-action", percent));
-            let frame = |top: f32, press: bool| {
+            let mut frame = |top: f32, press: bool| {
                 let mut action = (false, false);
                 let mut height = 0.0;
                 let mut focus = Focus::default();
@@ -925,7 +932,7 @@ mod tests {
                     height = rows.y - top - style.gap;
                     rows.focus.end(&[id], id);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut label_painted = false;
                 for shape in &out.shapes {
                     if let Shape::Text(text) = &shape.shape
@@ -981,18 +988,20 @@ mod tests {
     #[test]
     fn m22_help_disconnect_retires_only_shortcut_focus_to_its_back_row() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut model = full();
         model.family = GlyphFamily::Keyboard;
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let span = Rangef::new(0.0, 600.0);
         for old in [id(0), id(6), guide_row_id(SAVE_CLIP_UNAVAILABLE), Id::unique("elsewhere")] {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut focus = Focus::default();
                 focus.current = Some(old);
                 assert_eq!(draw_help(ui, &mut focus, screen, span, 7.0, 1.0, true, Place::Page, &model), 7.0);
                 let back = guide_row_id("help-detail-back");
                 assert_eq!(focus.current, Some(if old == Id::unique("elsewhere") { old } else { back }));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -1001,6 +1010,7 @@ mod tests {
         use super::super::super::super::focus::{Dir, Scroller};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
         let clip = Rect::from_min_size(pos2(400.0, 40.0), vec2(190.0, 130.0));
@@ -1014,7 +1024,7 @@ mod tests {
         model.magnifier = false;
         model.open_game_menu = false;
 
-        let frame = |focus: &mut Focus, dir, scroll, ready, press| {
+        let mut frame = |focus: &mut Focus, dir, scroll, ready, press| {
             let mut m = model;
             m.save_clip = ready;
             let mut bottom = 0.0;
@@ -1031,7 +1041,7 @@ mod tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (bottom, out)
         };
 
@@ -1068,6 +1078,7 @@ mod tests {
     #[test]
     fn m4_help_alternates_paint_real_glyphs_and_never_register_unavailable_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 540.0));
         let span = Rangef::new(400.0, 652.0);
         let mut m = full();
@@ -1096,6 +1107,7 @@ mod tests {
                 );
             },
         );
+        textures.finish(&mut out);
         assert!(focus.exists(id(0)) && focus.exists(id(1)) && focus.exists(id(2)));
         assert!(!focus.exists(id(3)) && !focus.exists(id(4)));
         assert!(focus.exists(guide_row_id(SAVE_CLIP_UNAVAILABLE)));
@@ -1112,7 +1124,6 @@ mod tests {
                 "missing {label}"
             );
         }
-        out.textures_delta.clear();
 
         m.family = GlyphFamily::Keyboard;
         let mut out = ctx.run_ui(
@@ -1135,7 +1146,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(y, 40.0, "no empty Guide header or reserved row");
         assert!((0..7).all(|i| !focus.exists(id(i))));
         assert!(
@@ -1150,6 +1161,7 @@ mod tests {
         use super::super::super::super::focus::Scroller;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
         let full_clip = Rect::from_min_size(pos2(400.0, 20.0), vec2(280.0, 840.0));
@@ -1226,7 +1238,7 @@ mod tests {
                     });
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (
                 back_result,
                 back_has_response,
@@ -1366,6 +1378,7 @@ mod tests {
     #[test]
     fn m27l_disabled_action_never_exposes_confirm_and_short_pad_tightens_above_floor() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
         let short_clip = Rect::from_min_size(pos2(380.0, 80.0), vec2(180.0, 52.0));
@@ -1411,7 +1424,7 @@ mod tests {
                 assert!(ui.ctx().read_response(disabled_id).is_none());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Tight vertical padding on a 52px short viewport still fits above the 44px touch floor.
         focus.current = Some(tight_id);
@@ -1448,6 +1461,6 @@ mod tests {
                 assert!(ui.ctx().read_response(tight_id).is_some());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
