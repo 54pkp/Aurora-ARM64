@@ -858,6 +858,18 @@ mod tests {
     }
 
     #[test]
+    fn m28z_rank_long_mixed_keyboard_literal_does_not_leak_between_candidates() {
+        let text = format!("{}\u{0130} \u{1f469}\u{200d}\u{1f680}", "\u{661f}\u{6cb3}\u{ff21}bc ".repeat(128));
+        let query = CompiledQuery::new(&text);
+        let normalized = format!("{}\u{0069}\u{0307} \u{1f469}\u{200d}\u{1f680}",
+            "\u{661f}\u{6cb3}abc ".repeat(128));
+        let mut scratch = SearchScratch::default();
+        assert_eq!(query.match_aliases(&normalized, &[], &mut scratch), Some(MatchTier::Exact));
+        assert_eq!(query.match_aliases("unrelated", &[], &mut scratch), None);
+        assert_eq!(query.match_aliases("fixture title", &[&normalized], &mut scratch), Some(MatchTier::Exact));
+    }
+
+    #[test]
     fn exact_match_ranks_above_prefix_acronym_and_substring() {
         let items = [
             cand(1, "Super Star Wars", None, true, 500),

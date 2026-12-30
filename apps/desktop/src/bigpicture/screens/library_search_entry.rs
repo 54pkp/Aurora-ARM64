@@ -360,6 +360,20 @@ impl SearchIme {
         let focused = owns_editor
             && !events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
         let current = focused && self.owned && self.scope == Some(scope);
+        // Search has no verified surrounding-text replacement context. Like
+        // the activity editor, consume the entire replacement batch rather
+        // than inserting its Commit while silently dropping its deletion.
+        // Keep a later split terminal retired until a fresh candidate arrives.
+        if events.iter().any(|event| matches!(event, Event::Ime(ImeEvent::DeleteSurrounding { .. }))) {
+            self.retire_candidate();
+            self.retired_boundary = focused;
+            self.scope = Some(scope);
+            self.frame = Some(frame);
+            self.owned = focused;
+            self.fenced = true;
+            events.retain(|event| !matches!(event, Event::Ime(_)));
+            return (String::new(), true);
+        }
         let mut fenced = self.preediting;
         if !current && self.preediting {
             self.retired = true;
@@ -495,6 +509,20 @@ impl SearchTabExt {
             return None;
         }
         Some(self.keyboard_result.take().filter(|(tab, _)| *tab == self.tab).map(|(_, anchor)| anchor))
+    }
+
+    fn observe_keyboard_for_visit(
+        &mut self, open: bool, foreground: bool, same_view: bool, visit: &Visit, query: &str,
+    ) -> Option<Option<EditorResult>> {
+        let cleared = visit.clears_typed_query(query);
+        if cleared {
+            // Clear via physical Backspace, Delete, or the OSK is just as
+            // final as explicit X Clear. Keep a pending return to the current
+            // category, but never resolve the old typed identity in idle rows.
+            self.keyboard_result = None;
+        }
+        let selected = if cleared { None } else { visit.editor_result() };
+        self.observe_keyboard_result(open, foreground, same_view, selected)
     }
 
     /// The root captures the page's top before preparing this visit, and
@@ -2370,6 +2398,37 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn m28z_search_ime_unverified_surrounding_delete_never_inserts_half_replacement() {
+        use egui::{Event, ImeEvent};
+        let scope = SearchImeScope { visit: 5, account: 42, session: (1, 2),
+            language: "schinese", edit_epoch: 3 };
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni hao".into(), active_range_chars: None });
+        let terminal = || Event::Ime(ImeEvent::Commit("\u{65e7}".into()));
+        let deletion = || Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 });
+        for coalesced in [false, true] {
+            let mut ime = SearchIme::default();
+            let mut bp = BigPicture::default();
+            bp.query = "\u{539f}\u{6587}\u{1f469}\u{200d}\u{1f680}".into();
+            let before = bp.query.clone();
+            ime.take(scope, 1, true, &mut vec![]);
+            assert!(ime.take(scope, 2, true, &mut vec![preedit()]).1);
+            let mut batch = if coalesced { vec![terminal(), deletion()] } else { vec![deletion()] };
+            let (text, fenced) = ime.take(scope, 3, true, &mut batch);
+            assert!(text.is_empty() && fenced && batch.is_empty());
+            assert_eq!(ime.take(scope, 4, true, &mut vec![terminal()]), (String::new(), true));
+            assert_eq!(ime.take(scope, 5, true, &mut vec![terminal()]), (String::new(), true));
+            assert_eq!(bp.query, before);
+            let fresh = "\u{65b0}\u{4eba}";
+            assert!(ime.take(scope, 6, true, &mut vec![preedit()]).1);
+            let (text, fenced) = ime.take(scope, 7, true, &mut vec![Event::Ime(ImeEvent::Commit(fresh.into()))]);
+            assert!(fenced && text == fresh);
+            bp.osk.caret = bp.query.chars().count();
+            assert!(crate::bigpicture::osk::insert_text_at_caret(&mut bp.osk, &mut bp.query, &text, None, false));
+            assert_eq!(bp.query, format!("{before}{fresh}"));
+        }
+    }
+
+    #[test]
     fn m24s_reopened_search_replaces_long_cjk_emoji_selection_without_scalar_offset() {
         use crate::bigpicture::osk::ActivityCursor;
         let prefix = "\u{4f60}\u{597d}".repeat(60);
@@ -3284,9 +3343,18 @@ impl Entry {
             // a late candidate from the previous field must not amend it.
             ext.ime.retire_explicit_replacement();
         }
-        let (committed, ime_fenced) = ctx.input_mut(|input| {
-            ext.ime.take(ime_scope, frame, owns_editor, &mut input.events)
+        let ((committed, ime_fenced), surrounding_rejected) = ctx.input_mut(|input| {
+            let surrounding = input.events.iter().any(|event| matches!(
+                event, egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. })
+            ));
+            (ext.ime.take(ime_scope, frame, owns_editor, &mut input.events), surrounding)
         });
+        if surrounding_rejected {
+            // The host saw DeleteSurrounding before Search retired the batch.
+            // Do not keep physical Backspace/Enter fenced indefinitely if
+            // the backend omits a subsequent Disabled or final Commit.
+            bp.editor_footer_ime.composing = false;
+        }
         let ime_fenced = ime_fenced || replacement;
         if !committed.is_empty()
             && crate::bigpicture::osk::insert_text_at_caret(
@@ -3329,8 +3397,8 @@ impl Entry {
         let prior_focus = bp.focus.current;
         let arrival = bp.page_since.to_bits();
         let same_editor_visit = visit.same_editor_visit(&owner, arrival);
-        let keyboard_return = ext.observe_keyboard_result(bp.search_osk_open,
-            owns_editor && !editor_fenced, same_editor_visit, visit.editor_result());
+        let keyboard_return = ext.observe_keyboard_for_visit(bp.search_osk_open,
+            owns_editor && !editor_fenced, same_editor_visit, &visit, bp.query.trim());
         // The persistent expanded field, not the selected category, owns
         // continuing physical/IME edits even as the result keys are retired.
         let retain_header = owns_editor && prior_focus == Some(top_search_id())
@@ -5951,6 +6019,38 @@ mod search_idle_count_tests {
     }
 
     #[test]
+    fn m28z_search_physical_clear_retires_keyboard_hint_in_all_five_tabs() {
+        let (mut visit, who) = super::tests::w19_friend_visit(42);
+        let mut ext = SearchTabExt::default();
+        for (i, tab) in SearchTab::ALL.into_iter().enumerate() {
+            let epoch = (i as u64 + 1) * 10;
+            visit.sync(who.clone(), "typed", epoch, 1, false);
+            ext.tab = tab;
+            visit.scope = tab.projection_scope();
+            let old = match tab {
+                SearchTab::Friends => FocusAnchor::Friend { key: visit.friend_key(123).unwrap(), slot: 2 },
+                SearchTab::Store => FocusAnchor::Row(visit.key(Source::Store, 99)),
+                _ => FocusAnchor::Row(visit.key(Source::Library, 99)),
+            };
+            visit.remember_focus(old);
+            assert!(visit.editor_result().is_some());
+            assert_eq!(ext.observe_keyboard_for_visit(true, true, true, &visit, "typed"), None);
+            assert!(ext.keyboard_result.is_some());
+            // The host clear is visible before Visit::sync; close may instead
+            // arrive later while covered. Neither path may recover old focus.
+            assert_eq!(ext.observe_keyboard_for_visit(true, false, true, &visit, ""), None);
+            assert!(ext.keyboard_result.is_none());
+            visit.sync(who.clone(), "", epoch + 1, 1, false);
+            assert_eq!(ext.observe_keyboard_for_visit(false, false, true, &visit, ""), None);
+            assert_eq!(ext.observe_keyboard_for_visit(false, true, true, &visit, ""), Some(None));
+            assert_eq!(ext.observe_keyboard_for_visit(false, true, true, &visit, ""), None);
+            assert!(visit.focus_anchor().is_none());
+            // Back into an empty view cannot recover a previous generation.
+            assert!(!visit.current(visit.key(Source::Store, 99), &who, "", epoch + 1));
+        }
+    }
+
+    #[test]
     fn w44_search_five_tabs_clear_rapid_edit_and_back_keep_current_input_fenced() {
         let (mut visit, who) = super::tests::w19_friend_visit(42);
         let session = (9, 11);
@@ -6694,10 +6794,21 @@ mod re5_search_geometry_tests {
     fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
         let ctx = search_paint_context();
         let title = "An exceptionally long synthetic library title ".repeat(12);
+        exercise_long_missing_title(&ctx, &title);
+    }
+
+    #[test]
+    fn m28z_search_long_mixed_visible_title_remains_clipped_inside_card() {
+        let ctx = search_paint_context();
+        let title = "Synthetic \u{661f}\u{6cb3} \u{ff21}bc \u{1f469}\u{200d}\u{1f680} e\u{301} ".repeat(20);
+        exercise_long_missing_title(&ctx, &title);
+    }
+
+    fn exercise_long_missing_title(ctx: &egui::Context, title: &str) {
         for s in [1.0, 1.25, 1.42, 1.5] {
             let art = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards[0].art_rect;
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                re5_paint_art_title(ui.painter(), art, &title, s);
+                re5_paint_art_title(ui.painter(), art, title, s);
             });
             out.textures_delta.clear();
             let (paint, clip) = out.shapes.iter().find_map(|shape| {
