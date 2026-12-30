@@ -3894,12 +3894,12 @@ fn next_layer_wake(armed: &mut Option<Instant>, now: Instant, delay: Option<Dura
     } else { None }
 }
 
-const PASSIVE_HUD_SAMPLE: Duration = Duration::from_millis(250);
+use super::perf_hud_layout::{PassiveHudCadence, PASSIVE_HUD_SAMPLE};
 
 // Root ticks, buffer callbacks and the passive worker's timer all reach the
 // same painter. Only the sampled deadline, not every visit to draw(), can
 // turn otherwise unchanged managed HUD telemetry into redraw work.
-fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
+fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool, interval: Duration)
     -> (bool, Option<Duration>)
 {
     if !active {
@@ -3909,7 +3909,7 @@ fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
     let due = next.is_none_or(|at| now >= at);
     if due {
         // Do not replay missed sample intervals when the layer was occluded.
-        *next = now.checked_add(PASSIVE_HUD_SAMPLE);
+        *next = now.checked_add(interval);
     }
     (due, next.map(|at| at.saturating_duration_since(now)))
 }
@@ -3918,18 +3918,44 @@ fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
 fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
     let now = Instant::now();
     let mut next = None;
-    assert_eq!(passive_hud_sample(&mut next, now, false), (false, None));
-    assert_eq!(passive_hud_sample(&mut next, now, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, now, false, PASSIVE_HUD_SAMPLE), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, now, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
     for ms in [0, 3, 8, 16, 48, 120, 249] {
         let elapsed = Duration::from_millis(ms);
-        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true),
+        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true, PASSIVE_HUD_SAMPLE),
             (false, Some(PASSIVE_HUD_SAMPLE - elapsed)));
     }
     let late = now + Duration::from_secs(2);
-    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
-    assert_eq!(passive_hud_sample(&mut next, late, true), (false, Some(PASSIVE_HUD_SAMPLE)));
-    assert_eq!(passive_hud_sample(&mut next, late, false), (false, None));
-    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (false, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, false, PASSIVE_HUD_SAMPLE), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
+}
+
+#[test]
+fn w52_managed_hud_adaptive_deadline_ignores_old_wake_and_resets_target() {
+    let start = Instant::now();
+    let mut cadence = PassiveHudCadence::default();
+    let mut next = None;
+    assert!(passive_hud_sample(&mut next, start, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(20));
+    next = start.checked_add(cadence.interval());
+    let old_wake = start + PASSIVE_HUD_SAMPLE;
+    assert_eq!(passive_hud_sample(&mut next, old_wake, true, cadence.interval()),
+        (false, Some(PASSIVE_HUD_SAMPLE)));
+    let due = start + Duration::from_millis(500);
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(4));
+    let due = due + cadence.interval();
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
+    cadence.observe(Duration::from_millis(4));
+    next = due.checked_add(cadence.interval());
+    assert_eq!(passive_hud_sample(&mut next, due, true, cadence.interval()),
+        (false, Some(PASSIVE_HUD_SAMPLE)));
+    // Different game/output/level starts at once, never with the old deadline.
+    cadence = PassiveHudCadence::default();
+    next = None;
+    assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
 }
 
 fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
@@ -3974,6 +4000,7 @@ struct ToastOverlay {
     configure_deadline: Instant,
     next_wake: Option<Instant>,
     next_managed_sample: Option<Instant>,
+    managed_cadence: PassiveHudCadence,
     game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
@@ -4261,6 +4288,7 @@ impl ToastOverlay {
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
             next_managed_sample: None,
+            managed_cadence: PassiveHudCadence::default(),
             game_series: Default::default(),
             last_ppp: None,
             last_hud_text_factor: None,
@@ -4297,6 +4325,8 @@ impl ToastOverlay {
 
     fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
+            self.managed_cadence = PassiveHudCadence::default();
+            self.next_managed_sample = None;
             clear_steam_hud_binding(&mut app.overlay, main);
             app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
@@ -4409,6 +4439,8 @@ impl ToastOverlay {
             .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
         if self.managed_last != managed || binding_reset {
             self.game_series.clear();
+            self.managed_cadence = PassiveHudCadence::default();
+            self.next_managed_sample = None;
             self.managed_last = managed;
             self.managed_ack = None;
             self.managed_pending_sequence = None;
@@ -4468,7 +4500,8 @@ impl ToastOverlay {
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
         let (sample_due, managed_delay) = passive_hud_sample(
-            &mut self.next_managed_sample, now_instant, managed.is_some() || probing);
+            &mut self.next_managed_sample, now_instant, managed.is_some() || probing,
+            if managed.is_some() { self.managed_cadence.interval() } else { PASSIVE_HUD_SAMPLE });
         // A transparent probe still wakes logic for its proof/deadline; only
         // live HUD samples need new meshes. Configure/output/retry stay dirty.
         self.dirty |= sample_due && managed.is_some();
@@ -4521,6 +4554,7 @@ impl ToastOverlay {
         vp.focused = Some(false);
         let t = &app.prefs.theme;
         let mut managed_draw=None;
+        let paint_started = (sample_due && managed.is_some()).then(Instant::now);
         let mut out = self.ctx.run_ui(raw, |ui| {
             super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
@@ -4561,7 +4595,30 @@ impl ToastOverlay {
         });
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-        let Some(primitives) = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true) else {
+        let prepared = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true);
+        if let Some(started) = paint_started.filter(|_| managed_draw.is_some()) {
+            let prior = self.managed_cadence.interval();
+            self.managed_cadence.observe(started.elapsed());
+            let interval = self.managed_cadence.interval();
+            if interval != prior {
+                self.next_managed_sample = now_instant.checked_add(interval);
+                // If recovering, arm the earlier deadline immediately. A
+                // previously armed early wake during backoff is harmless.
+                let after_paint = Instant::now();
+                let delay = self.next_managed_sample.map(|at| at.saturating_duration_since(after_paint));
+                if let Some(at) = next_layer_wake(&mut self.next_wake, after_paint, delay) {
+                    if !self.host.wake_at(at) {
+                        // This host is closing without consuming the generated
+                        // texture operations; do not carry them into another scope.
+                        out.textures_delta.clear();
+                        self.retire_managed_hud(main, app, managed_key.is_some());
+                        self.close();
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(primitives) = prepared else {
             return true;
         };
         self.slot = false;

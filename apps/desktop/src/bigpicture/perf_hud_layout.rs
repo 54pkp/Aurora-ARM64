@@ -42,6 +42,8 @@ const SPARKLINE_MIN_CEIL_MS: f32 = TARGET_30FPS_MS;
 #[path = "perf_hud_layout/level.rs"]
 mod level;
 pub(crate) use level::PerfOverlayLevel;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use level::{PassiveHudCadence, PASSIVE_HUD_SAMPLE};
 
 impl PerfOverlayLevel {
     pub(crate) fn from_profile_level(level: client::perf_profile::OverlayLevel) -> Self {
@@ -1941,10 +1943,10 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 let label = if let Some(label) = text_label {
                     (hud_galley_bounds(&label).height() <= ink_h).then_some(label)
                 } else if label_room > 0.0 {
-                    let mut label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
-                    if hud_galley_bounds(&label).width() > label_room {
-                        label = ellipsize_hud_text(&clipped, &seg.label, &font, label_color, label_room);
-                    }
+                    // An abbreviated metric identity can misrepresent a full
+                    // numeric reading. Keep the whole label or skip this cell,
+                    // leaving the fitting trailing readings available.
+                    let label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
                     (hud_galley_bounds(&label).width() <= label_room && hud_galley_bounds(&label).height() <= ink_h).then_some(label)
                 } else {
                     None
@@ -3758,6 +3760,7 @@ mod tests {
                 layout.rows = vec![HudRow { segments: vec![
                     HudSegment::new("FPS", "60", MetricTone::Normal),
                     HudSegment::new("Clock", "9999.999–9999.999 MHz", MetricTone::Normal),
+                    HudSegment::new("UnidentifiableVeryLongMetricLabel", "7", MetricTone::Normal),
                     HudSegment::new("CPU", "8%", MetricTone::Normal),
                 ] }];
                 paint_layout_contents(ui.painter(), &layout, &snap);
@@ -3906,6 +3909,49 @@ mod tests {
                     assert!(painted.is_empty());
                 }
                 out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_live_hud_runtime_scale_level_and_missing_snapshot_replace_old_panel() {
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot();
+        let missing = PerfHudSnapshot::default();
+        let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let steps = [
+            (PerfOverlayLevel::FullVertical, 1.0_f32, 1.0_f32, &snap),
+            (PerfOverlayLevel::HorizontalBar, 1.5, 1.5, &snap),
+            (PerfOverlayLevel::DetailVertical, 1.25, 1.25, &missing),
+            (PerfOverlayLevel::FpsOnly, 1.5, 1.5, &missing),
+            (PerfOverlayLevel::Off, 1.5, 1.5, &missing),
+            (PerfOverlayLevel::FullVertical, 1.0, 1.0, &snap),
+        ];
+        for (level, ppp, factor, snapshot) in steps {
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / ppp, 800.0 / ppp));
+            let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut layout = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                layout = paint_perf_hud_with_observation(ui.ctx(), level, snapshot,
+                    HudCorner::TopRight, HudLocale::En, None, false);
+            });
+            out.textures_delta.clear();
+            let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == background => Some((rect.rect, shape.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(layout.is_some(), level.is_visible());
+            if let Some(layout) = layout {
+                assert_eq!(painted, vec![(layout.panel_rect, layout.panel_rect)]);
+                assert!(viewport.contains_rect(layout.panel_rect));
+                if snapshot.native_fps.is_none() {
+                    assert!(flat_text(&layout).contains(MISSING_METRIC));
+                    assert!(!flat_text(&layout).contains("59.6"));
+                }
+            } else {
+                assert!(painted.is_empty());
             }
         }
     }
