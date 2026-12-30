@@ -385,11 +385,9 @@ fn w53_system_preferred_locale_readout_preserves_real_ui_and_saved_runtime_key()
         // imply a new translated Aurora interface.
         let (runtime, translation) = system_language_choice(start, ChoiceChange::Pick(japanese)).unwrap();
         assert!(translation.is_none());
-        let prefs = crate::app::Prefs {
-            language: Some(lang.code().to_owned()),
-            steam_ui_language: Some(runtime.to_owned()),
-            ..Default::default()
-        };
+        let mut prefs = crate::app::Prefs::default();
+        prefs.language = Some(lang.code().to_owned());
+        prefs.steam_ui_language = Some(runtime.to_owned());
         let saved = serde_json::to_string(&prefs).unwrap();
         let decoded: crate::app::Prefs = serde_json::from_str(&saved).unwrap();
         let current = decoded.language.as_deref().and_then(i18n::Lang::from_code).unwrap();
