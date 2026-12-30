@@ -1079,6 +1079,7 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use egui::{Context, FontDefinitions, FontFamily, RawInput};
 
     fn test_context() -> Context {
@@ -1104,6 +1105,7 @@ mod tests {
         for skin in [None, Some(ActiveSkin::AuroraDefault), Some(ActiveSkin::SteamGameMode)] {
             for (width, height, dpi) in [(1280., 720., 1.), (1280., 720., 1.5), (1920., 1080., 1.5)] {
                 let ctx = test_context();
+                let mut textures = FrameTextures::default();
                 if let Some(skin) = skin {
                     crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, skin);
                 }
@@ -1112,7 +1114,7 @@ mod tests {
                     assert_eq!(draw_with_gyro(ui, &Theme::default(), 1., &pad, &view,
                         PadCalibration::default(), false, false, Some(controls)), (false, false, false));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 // Inspect registered interactions, not a second copy of the geometry formula.
                 let rects = ["calibrate-gyro-drift", "pad-test-vibration", "close-controller-test"]
                     .map(|id| ctx.read_response(Id::unique(id)).expect("live Canvas action").rect);
@@ -1136,6 +1138,7 @@ mod tests {
             can_probe:false,probe_count:0,probe_interval_ms:None,receipt:super::super::ProbeReceipt::NoEndpoint,
         };
         let ctx=test_context();
+        let mut textures = FrameTextures::default();
         let mut prior=None;
         for (state,failure,can_calibrate) in [
             (CalibrationState::Idle,None,true),
@@ -1154,7 +1157,7 @@ mod tests {
                 assert!(screen.contains_rect(status) && screen.contains_rect(bias));
                 assert!(!status.intersects(bias));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let rect=ctx.read_response(Id::unique("calibrate-gyro-drift")).unwrap().rect;
             assert!(screen.contains_rect(rect));
             if let Some(prior)=prior { assert_eq!(rect,prior); }
@@ -1174,6 +1177,7 @@ mod tests {
         let footer_label = "Calibrer soigneusement la dérive du gyroscope";
         for scale in [1., 1.25, 1.5, 1.42, f32::NAN] {
             let ctx = test_context();
+            let mut textures = FrameTextures::default();
             let mut footer_text_box = Rect::NOTHING;
             let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(clip);
@@ -1191,7 +1195,7 @@ mod tests {
                 footer_text_box = d.box_at(FOOTER_X[0], FOOTER_Y, FOOTER_W, FOOTER_H)
                     .shrink2(vec2(10., 3.) * s);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some((shape.clip_rect, text)),
                 _ => None,
@@ -1217,6 +1221,7 @@ mod tests {
     #[test]
     fn w37_pad_calibration_pointer_requires_the_same_visible_position_and_device() {
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
         let after_scroll = Rect::from_min_max(egui::pos2(8., 3.), egui::pos2(1276., 711.));
         let initial = Device { id: "fixture-A".into(), name: "Same display caption".into(),
@@ -1229,7 +1234,7 @@ mod tests {
             can_probe: false, probe_count: 0, probe_interval_ms: None,
             receipt: super::super::ProbeReceipt::NoEndpoint,
         };
-        let render = |clip: Rect, pad: &Device, events| {
+        let mut render = |clip: Rect, pad: &Device, events| {
             let mut result = (false, false, false);
             let mut output = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
                 |ui| {
@@ -1237,7 +1242,7 @@ mod tests {
                     result = draw_with_gyro(ui, &Theme::default(), 1.5, pad, &view,
                         PadCalibration::default(), false, false, Some(controls));
                 });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         let id = Id::unique("calibrate-gyro-drift");
@@ -1264,6 +1269,7 @@ mod tests {
     fn read_only_general_routes_only_supported_tabs_and_hides_missing_axes() {
         for capable in [false, true] {
             let ctx = test_context();
+            let mut textures = FrameTextures::default();
             let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
                 vendor: 1, product: 2, has_gyro: capable };
             let live = LiveInput { raw_lx: f32::NAN, has_motion: true,
@@ -1279,7 +1285,7 @@ mod tests {
                     PadCalibration { gyro_enabled: true, ..Default::default() },
                     false, false, Section::General, sample, capable, true), (false, None));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             for i in 0usize..3 {
                 assert!(ctx.read_response(Id::unique(("calibration-readback-section", i))).is_some());
             }
@@ -1295,6 +1301,7 @@ mod tests {
     #[test]
     fn w52_read_only_invalid_channels_do_not_erase_independent_markers_or_readings() {
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
             vendor: 1, product: 2, has_gyro: false };
         let mut reading = LiveInput {
@@ -1323,7 +1330,7 @@ mod tests {
                     PadCalibration::default(), false, false, Section::General,
                     sample, false, true), (false, None));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let has_text = |expected| out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(text) if text.galley.job.text == expected));
             let plotted = |radius: f32| out.shapes.iter().filter(|s| matches!(&s.shape,
@@ -1423,6 +1430,7 @@ mod tests {
             name: "Precision wireless controller for accessible play and handheld testing across environments".into(),
             backend: "SDL3", vendor: 0x045e, product: 0x028e, has_gyro: false };
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / 1.5, 720.0 / 1.5));
         let view = View { host: Some(super::super::TestOrigin::ExistingRoot),
             bound: Some(std::sync::Arc::new(pad.clone())), live: Some(LiveInput::default()),
@@ -1430,7 +1438,7 @@ mod tests {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             draw_with_gyro(ui, &Theme::default(), 1.5, &pad, &view, PadCalibration::default(), false, false, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t) => Some((shape.clip_rect, t)), _ => None,
         }).collect::<Vec<_>>();
@@ -1458,6 +1466,7 @@ mod tests {
             live: Some(live), seen: Buttons(0x1000), ..Default::default() };
         for zoom in [1.0_f32, 1.5] {
             let ctx = test_context();
+            let mut textures = FrameTextures::default();
             crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / zoom, 720.0 / zoom));
             let mut caps = (Rect::NOTHING, Rect::NOTHING);
@@ -1468,7 +1477,7 @@ mod tests {
                 draw_read_only(ui, &Theme::default(), zoom, &initial, &view,
                     PadCalibration::default(), false, false, Section::General, sample, false, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let text = |expected| out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == expected));
             assert!(text("SDL3  ·  0001:0003") && !text("SDL3  ·  0001:0002"));
@@ -1488,7 +1497,7 @@ mod tests {
                 draw_read_only(ui, &Theme::default(), zoom, &initial, &disconnected,
                     PadCalibration::default(), false, false, Section::General, None, false, false);
             });
-            lost.textures_delta.clear();
+            textures.finish(&mut lost);
             assert!(lost.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == "SDL3  ·  0001:0002")));
             assert!(!lost.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -1507,7 +1516,7 @@ mod tests {
                 draw_read_only(ui, &Theme::default(), zoom, &initial, &next,
                     PadCalibration::default(), false, false, Section::General, next_sample, false, true);
             });
-            next_out.textures_delta.clear();
+            textures.finish(&mut next_out);
             let next_mapping = format!("{}: X → Y", t!("Button layout"));
             assert!(next_out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == next_mapping)));
@@ -1640,6 +1649,7 @@ mod tests {
         // Positive control: the non-wizard renderer still presents explicit
         // global reference values. A pinned wizard visit presents neither.
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let root_view = View { host: None, ..active.clone() };
         let mut output = ctx.run_ui(RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.))),
@@ -1647,7 +1657,7 @@ mod tests {
         }, |ui| {
             draw_with_gyro(ui, &Theme::default(), 1., &selected, &root_view, global, false, false, None);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(unbound_guides.iter().all(|expected| output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if &t.galley.job.text == expected))));
         let unqualified = [t!("Deadzone {pct}%", pct = 41_u32), t!("Threshold {pct}%", pct = 43_u32)];
@@ -1659,6 +1669,7 @@ mod tests {
         let lost = t!("Controller disconnected. Return to settings and select it again.");
         for zoom in [1.0_f32, 1.42, 1.5] {
             let ctx = test_context(); // no skin override: default SteamGameMode
+            let mut textures = FrameTextures::default();
             assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / zoom, 1080.0 / zoom));
             for (device, observed, leaving, has_paddle, expected_status) in [
@@ -1676,7 +1687,7 @@ mod tests {
                         (false, false, false)
                     );
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(ctx.read_response(Id::unique("close-controller-test")).is_some());
                 assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
                 let text = |expected: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -1701,6 +1712,7 @@ mod tests {
     #[test]
     fn draw_stays_finite_and_in_bounds_with_nan_and_out_of_range_inputs() {
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let pad = Device {
             id: "bad".into(),
             name: "Odin 3".into(),
@@ -1750,6 +1762,7 @@ mod tests {
                 assert!(!draw_with_gyro(ui, &Theme::default(), f32::NAN, &pad, &view, bad_cal, false, false, None).0);
             },
         );
+        textures.finish(&mut output);
         assert!(output.shapes.len() > 40);
         for shape in &output.shapes {
             let bounds = shape.shape.visual_bounding_rect();
@@ -1763,6 +1776,5 @@ mod tests {
                 "{bounds:?} invalid or outside {screen:?}"
             );
         }
-        output.textures_delta.clear();
     }
 }

@@ -1508,6 +1508,7 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn m26l_global_rumble_and_ui_haptics_readbacks_are_independent_read_only() {
@@ -1739,6 +1740,7 @@ mod tests {
             row: Id::unique(("bp-set-row", super::super::CONTROLLER, key)), title: label,
             value, options: step.menu.clone().unwrap() };
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut dropdown = ListedDropdown::default();
         let mut opening = Some((origin.clone(), step));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1747,7 +1749,7 @@ mod tests {
             }
             assert!(dropdown.is_open());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let fresh_roster = order_fixture_roster(&mut st, &pads, 8).unwrap();
         let new = observe_order_view(&mut st, scope, fresh_roster, 2, true, || Some(32)).unwrap();
         let Row::Choice { key, label, value, step, .. } = controller_order_row_with(
@@ -1769,7 +1771,7 @@ mod tests {
                 assert!(dropdown.fresh.is_none());
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(dropdown.fresh.is_none());
         assert_eq!(st.mgr.slots(), new.roster.slots);
     }
