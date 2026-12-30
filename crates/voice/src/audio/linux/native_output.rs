@@ -44,6 +44,15 @@ struct Timeline {
     presented: Option<Progress>,
     // Set only by distinct, time-validated reports on this stream.
     queue_end: Option<(u64, bool)>,
+    // Monotonic floor of accepted samples already retired by a drain or PCM
+    // epoch cut. Pre-cut driver buffers draining later cannot cut a new scope.
+    cut_floor: u64,
+    // Most recent validated report had an empty stream queue (queued == 0 &&
+    // buffered == 0), even when downstream hardware/graph `delay` > 0.
+    last_empty: bool,
+    // True when `presented` came from an already-empty/early-drained report
+    // whose finish time predates `at`; never publish `at` as played time.
+    unproven_frontier: bool,
 }
 fn ns_for_frames(frames: u64) -> Option<u64> {
     frames.checked_mul(NS).map(|n| n / RATE)
@@ -60,18 +69,35 @@ fn elapsed(a: PcmTime, b: PcmTime) -> Option<Duration> {
     (m.abs_diff(w) < Duration::from_millis(5)).then_some(m)
 }
 impl Timeline {
+    fn reset(&mut self) {
+        let cut_floor = self.cut_floor;
+        *self = Self::default();
+        self.cut_floor = cut_floor;
+    }
+
     /// A single end-of-queue observation can be the normal handoff between
     /// two buffers. Two advancing graph reports at the same accepted end
     /// prove an interval with no submitted PCM. Cut once, not on each poll.
     fn cut_drained(&mut self, frontier: u64, accepted: u64) -> bool {
-        if frontier != accepted || accepted == 0 {
+        let empty = self.last_empty || frontier == accepted;
+        if accepted <= self.cut_floor {
+            if empty {
+                self.queue_end = (accepted != 0).then_some((accepted, true));
+            }
+            return false;
+        }
+        if !empty {
             self.queue_end = None;
             return false;
         }
         if let Some((position, cut)) = self.queue_end.as_mut()
             && *position == accepted
         {
-            return !std::mem::replace(cut, true);
+            if !std::mem::replace(cut, true) {
+                self.cut_floor = self.cut_floor.max(accepted);
+                return true;
+            }
+            return false;
         }
         self.queue_end = Some((accepted, false));
         false
@@ -83,11 +109,11 @@ impl Timeline {
     ) {
         if self.cut_drained(p.frontier, accepted) {
             Self::cut_buffered(staged, stable, history, source);
-        } else if history.publish(p, source).is_err() {
+        } else if !self.unproven_frontier && history.publish(p, source).is_err() {
             // The frontier can arrive after capture armed a new scope. Lose
             // this history, never an unrelated replacement's first receipt.
             history.discard_ticket(source);
-            *self = Self::default();
+            self.reset();
         }
     }
 
@@ -104,6 +130,7 @@ impl Timeline {
     }
 
     fn mark_drained(&mut self, accepted: u64) {
+        self.cut_floor = self.cut_floor.max(accepted);
         self.queue_end = (accepted != 0).then_some((accepted, true));
     }
 
@@ -111,17 +138,18 @@ impl Timeline {
         &mut self, accepted: u64, staged: &mut StagedFrame, stable: &mut usize,
         history: &mut History, source: &PresentedQueue,
     ) {
-        if self.queue_end == Some((accepted, false)) {
+        if accepted > self.cut_floor && self.queue_end == Some((accepted, false)) {
             // Last validated frontier reached this exact nonzero submitted
             // end. No new buffer was accepted before its clock disappeared.
             // Break the pre-gap suffix/partial credit once, even under 120ms.
             Self::cut_buffered(staged, stable, history, source);
+            self.cut_floor = self.cut_floor.max(accepted);
         } else {
             // An optional clock read failure with buffered (or newer) PCM is
             // not proof of a drain. Drop unproven reference history only.
             history.discard_ticket(source);
         }
-        *self = Self::default();
+        self.reset();
     }
 
     fn sync_pcm_epoch_at(
@@ -132,7 +160,7 @@ impl Timeline {
             *epoch = current;
             staged.reset();
             history.clear();
-            *self = Self::default();
+            self.reset();
             self.mark_drained(accepted);
             *stable = 0;
             // OutputRetirement::discard_pcm invalidated the source before
@@ -175,7 +203,7 @@ impl Timeline {
             return Err(());
         }
         // No extrapolating a previous report across an xrun/suspend/rate jump.
-        if let Some((old, old_at)) = self.prior {
+        let prior_empty = if let Some((old, old_at)) = self.prior {
             let local = elapsed(before, old_at).ok_or(())?;
             let pw_delta = c.observed_ns.checked_sub(old.observed_ns).ok_or(())?;
             if local.as_nanos().abs_diff(u128::from(pw_delta)) > 2_000_000 {
@@ -202,20 +230,35 @@ impl Timeline {
             {
                 return Err(());
             }
+            old.queued == 0 && old.buffered == 0
         } else {
             self.prior = Some((c, before));
             return Ok(None);
-        }
+        };
         self.prior = Some((c, before));
         // No accepted media newer than the time report; otherwise the
         // sample total and the graph snapshot are not a common observation.
         if last_accept_ns == 0 || report <= last_accept_ns {
             return Ok(None);
         }
+        let delay = u128::from(u64::try_from(c.delay).map_err(|_| ())?);
         let graph_elapsed = (u128::from(age) * u128::from(c.rate_denom))
             / (u128::from(c.rate_num) * u128::from(NS));
-        let remaining =
-            u128::from(u64::try_from(c.delay).map_err(|_| ())?).saturating_sub(graph_elapsed);
+        // Never extrapolate past the reported graph delay into unmeasured age:
+        // anchor the frontier timestamp at report_ns + min(age, delay) so a
+        // late non-RT poll cannot erroneously advance the played timestamp.
+        let (remaining, unaccounted_ns) = if graph_elapsed <= delay {
+            (delay - graph_elapsed, 0u64)
+        } else {
+            let delay_ns = delay
+                .checked_mul(u128::from(c.rate_num))
+                .ok_or(())?
+                .checked_mul(u128::from(NS))
+                .ok_or(())?
+                / u128::from(c.rate_denom);
+            let extra = u128::from(age).saturating_sub(delay_ns);
+            (0, u64::try_from(extra).map_err(|_| ())?)
+        };
         let graph_frames = remaining
             .checked_mul(u128::from(c.rate_num))
             .ok_or(())?
@@ -237,22 +280,50 @@ impl Timeline {
         // The exact stream clock sample was taken between before/after.
         // The measured sub-ms bracket bounds our local monotonic/wall map.
         let half = span / 2;
-        let at = PcmTime {
+        let observed = PcmTime {
             monotonic: before.monotonic + half,
             wall: before.wall + half,
         };
+        let at = subtract_time(observed, Duration::from_nanos(unaccounted_ns)).ok_or(())?;
+        let queue_empty = c.queued == 0 && c.buffered == 0;
+        let drained = queue_empty || frontier == accepted;
+        let mut unproven = false;
         if let Some(prior) = self.presented {
             let advanced = frontier.checked_sub(prior.frontier).ok_or(())?;
             let dt = elapsed(at, prior.at).ok_or(())?;
-            // A jump larger than clock elapsed (with measured bracket/quantum
-            // tolerance) means dropped/reset frames, not observed playback.
-            if dt > MAX_CLOCK_AGE
-                || ns_for_frames(advanced).ok_or(())? > dt.as_nanos() as u64 + 2_000_000
-            {
+            if dt > MAX_CLOCK_AGE {
                 return Err(());
             }
+            let adv_ns = ns_for_frames(advanced).ok_or(())?;
+            let dt_ns = dt.as_nanos() as u64;
+            // A jump larger than clock elapsed (with measured bracket/quantum
+            // tolerance) means dropped/reset frames, not observed playback.
+            if adv_ns > dt_ns + 2_000_000 {
+                return Err(());
+            }
+            let resuming_from_cut = self.cut_floor != 0
+                && accepted > self.cut_floor
+                && prior.frontier <= self.cut_floor;
+            if !drained {
+                // While audio remains queued/buffered, a stalled or under-advancing
+                // frontier means PipeWire dropped render cycles or paused; never
+                // carry the old frontier forward to a newer timestamp.
+                if !resuming_from_cut && adv_ns.abs_diff(dt_ns) > 2_000_000 {
+                    return Err(());
+                }
+            } else if prior_empty || adv_ns + 2_000_000 < dt_ns {
+                // The stream already ran dry before `at`; do not publish `at` as
+                // the played time of samples that finished earlier.
+                unproven = true;
+            }
+        } else if drained && (prior_empty || pending == 0) {
+            // Without a prior live frontier, an already-empty queue (or zero
+            // pending frames) cannot prove when the last sample actually played.
+            unproven = true;
         }
         let p = Progress { frontier, at };
+        self.last_empty = queue_empty;
+        self.unproven_frontier = unproven;
         self.presented = Some(p);
         Ok(Some(p))
     }
@@ -653,7 +724,8 @@ impl Playout {
             *chunk = StagedChunk::silent();
             self.stable_samples = 0;
             self.history.clear();
-            self.clock = Timeline::default();
+            self.clock.reset();
+            self.clock.mark_drained(self.accepted);
         } else {
             chunk.reject_stale(before_queue, &mut self.staged, source, pcm);
             if chunk.cut_stale {
@@ -661,7 +733,8 @@ impl Playout {
                 // accepted samples on both sides of the discarded gap.
                 self.stable_samples = 0;
                 self.history.discard_ticket(source);
-                self.clock = Timeline::default();
+                self.clock.reset();
+                self.clock.mark_drained(self.accepted);
             }
         }
     }
@@ -694,18 +767,28 @@ impl Playout {
             && signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire) == self.epoch;
         if !timely_mix || bad_clock {
             if let Some(ticket) = chunk.ticket { source.discard_ticket(ticket); }
-            if !timely_mix {
-                if let Some(ticket) = self.staged.ticket { source.discard_ticket(ticket); }
+            if !timely_mix || !current_epoch {
+                if !timely_mix {
+                    if let Some(ticket) = self.staged.ticket { source.discard_ticket(ticket); }
+                }
                 self.staged.reset();
                 self.stable_samples = 0;
             }
             self.history.discard_ticket(source);
-            self.clock = Timeline::default();
-            if !timely_mix || !chunk.media_ok {
+            self.clock.reset();
+            if !timely_mix || !chunk.media_ok || !current_epoch {
                 self.clock.mark_drained(end);
             }
         } else if chunk.media_ok && chunk.contiguous && chunk.ticket.is_some() && current_epoch {
             self.history.append(self.accepted, chunk.ticket, pcm);
+        } else if !current_epoch {
+            // A policy/channel cut raced the admitted queue call. Drop any
+            // remaining old-channel suffix immediately and fence pre-cut
+            // samples so they cannot later trigger a new-epoch drain cut.
+            self.staged.reset();
+            self.history.clear();
+            self.clock.reset();
+            self.clock.mark_drained(end);
         } else {
             self.history.discard_ticket(source);
             if !chunk.media_ok {
@@ -2219,5 +2302,310 @@ mod tests {
         let mut bad = r0;
         bad.ticks += 1;
         assert!(tl.sample(bad, 960, 999_000_000, base, base).is_err());
+    }
+
+    #[test]
+    fn w53_m29d_frame_drop_stall_and_stale_age_never_advance_played_timestamp() {
+        use super::super::{Pull, Signal};
+        let base = PcmTime::now();
+        let make_clock = |report_ms: u64, observed_ms: u64, ticks: u64, delay: i64, queued: u64| {
+            Clock {
+                observed_ns: 1_000_000_000 + observed_ms * 1_000_000,
+                report_ns: (1_000_000_000 + report_ms * 1_000_000) as i64,
+                ticks,
+                delay,
+                queued,
+                buffered: 0,
+                rate_num: 1,
+                rate_denom: 48_000,
+            }
+        };
+
+        // 1. Stale report age > hardware delay must anchor at report_ns + delay,
+        // never erroneously pushing the played timestamp forward to observed_ns.
+        let mut tl = Timeline::default();
+        let c1 = make_clock(20, 20, 960, 96, 960);
+        assert!(tl.sample(c1, 4_800, 1_019_000_000, at(base, 20), at(base, 20)).unwrap().is_none());
+        let c2 = make_clock(40, 55, 1_920, 96, 480); // age=15ms > delay=2ms
+        let p2 = tl.sample(c2, 4_800, 1_019_000_000, at(base, 55), at(base, 55)).unwrap().unwrap();
+        assert_eq!(p2.frontier, 4_320);
+        assert_eq!(elapsed(p2.at, base), Some(Duration::from_millis(42)));
+
+        // Follow-up fresh report stays coherent with the anchored 42ms frontier.
+        let c3 = make_clock(60, 60, 2_880, 96, 480);
+        let p3 = tl.sample(c3, 5_760, 1_059_000_000, at(base, 60), at(base, 60)).unwrap().unwrap();
+        assert_eq!(p3.frontier, 5_184);
+        assert_eq!(elapsed(p3.at, base), Some(Duration::from_millis(60)));
+
+        // 2. PipeWire stall / dropped render cycle while queued > 0 must be
+        // rejected instead of advancing the old frontier's timestamp.
+        let stalled = make_clock(80, 80, 3_840, 96, 480);
+        assert!(tl.sample(stalled, 5_760, 1_059_000_000, at(base, 80), at(base, 80)).is_err());
+
+        // Forward frame drop (1920 frames = 40ms in 20ms) is also rejected.
+        let mut drop_tl = Timeline::default();
+        assert!(drop_tl.sample(make_clock(20, 20, 960, 96, 1_920), 4_800, 1_019_000_000, at(base, 20), at(base, 20)).unwrap().is_none());
+        assert!(drop_tl.sample(make_clock(40, 40, 1_920, 96, 1_920), 4_800, 1_019_000_000, at(base, 40), at(base, 40)).unwrap().is_some());
+        assert!(drop_tl.sample(make_clock(60, 60, 2_880, 96, 0), 4_800, 1_019_000_000, at(base, 60), at(base, 60)).is_err());
+
+        // 3. Real sink with nonzero delay (240 ticks @ 24kHz = 480 app frames)
+        // draining (queued == 0 && buffered == 0) must neither publish an
+        // unproven timestamp nor keep an old staged suffix alive across dry ticks.
+        let signal = Signal::default();
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let mut playout = Playout::new(0);
+        let mut pull: Pull = Box::new(|out| out.fill(0.25));
+        let mut full = [0i16; FRAME * 2];
+        let mut small = [0i16; 256 * 2];
+        for step in 0..3u64 {
+            let t = at(base, 20 + step * 20);
+            let mut chunk = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut full, || t);
+            playout.prepare_submit(&signal, &q, t, &mut chunk, &mut full);
+            assert!(playout.complete_submit(&signal, &q, &chunk, &full, FRAME, 1_020_000_000 + step * 20_000_000, t).unwrap());
+        }
+        let t_part = at(base, 80);
+        let mut part = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut small, || t_part);
+        playout.prepare_submit(&signal, &q, t_part, &mut part, &mut small);
+        assert!(playout.complete_submit(&signal, &q, &part, &small, 256, 1_080_000_000, t_part).unwrap());
+        assert_eq!((playout.accepted, playout.staged.cursor, playout.history.end), (3_136, 256, 3_136));
+
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        for ms in [100u64, 120] {
+            let mut c = report(ms);
+            c.queued = 0; c.buffered = 0; // delay stays 240 (480 app frames)
+            let t = at(base, ms);
+            playout.observe_clock(Some((c, t, t)), &q);
+        }
+        // First dry validated report must not publish an unproven timestamp.
+        assert!(q.try_copy(scope(14), at(base, 120), &mut out).is_none());
+        assert_eq!(playout.staged.cursor, 256);
+
+        // Second advancing empty report at the same accepted position cuts once
+        // even though hardware delay > 0 keeps frontier < accepted.
+        let mut dry2 = report(140);
+        dry2.queued = 0; dry2.buffered = 0;
+        playout.observe_clock(Some((dry2, at(base, 140), at(base, 140))), &q);
+        assert_eq!((playout.staged.cursor, playout.stable_samples, playout.history.end), (FRAME, 0, 0));
+        assert!(q.begin_window().is_none());
+
+        // Rearming survives subsequent dry reports at the already-cut position.
+        assert!(q.arm_scope(scope(14)));
+        let fresh = q.begin_window().unwrap();
+        let mut dry3 = report(160);
+        dry3.queued = 0; dry3.buffered = 0;
+        playout.observe_clock(Some((dry3, at(base, 160), at(base, 160))), &q);
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+    }
+
+    #[test]
+    fn w53_m29d_pause_disconnect_reconnect_never_replays_prior_channel_tail_or_clobbers_new_scope() {
+        use super::super::{OutputRetirement, Pull, Signal};
+        use std::sync::Arc;
+
+        let base = PcmTime::now();
+        let signal = Arc::new(Signal::default());
+        let source = Arc::new(PresentedQueue::new());
+        let cut_sig = signal.clone();
+        let retire_sig = signal.clone();
+        let live_sig = signal.clone();
+        let control = OutputRetirement::with_clocked_frame_control(
+            move || retire_sig.retire(),
+            move || live_sig.live(),
+            move || cut_sig.discard_playback_pcm(),
+            source.clone(),
+        );
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify());
+        assert!(source.arm_scope(scope(14)));
+
+        let mut playout = Playout::new(0);
+        let mut ch1_pull: Pull = Box::new(|out| out.fill(0.5));
+        let mut full = [0i16; FRAME * 2];
+        let mut small = [0i16; 256 * 2];
+        for step in 0..2u64 {
+            let t = at(base, step * 20);
+            let mut chunk = playout.staged.fill_checked(&mut ch1_pull, &signal, &source, 0, true, &mut full, || t);
+            playout.prepare_submit(&signal, &source, t, &mut chunk, &mut full);
+            assert!(playout.complete_submit(&signal, &source, &chunk, &full, FRAME, 1_000_000_000 + step * 20_000_000, t).unwrap());
+        }
+        // Channel 1 queues a 256-sample prefix, leaving a 704-sample trailing suffix.
+        let t_cut = at(base, 40);
+        let mut part = playout.staged.fill_checked(&mut ch1_pull, &signal, &source, 0, true, &mut small, || t_cut);
+        playout.prepare_submit(&signal, &source, t_cut, &mut part, &mut small);
+        // Channel switch / disconnect races right before complete_submit, and
+        // capture immediately rearms Channel 2's scope.
+        control.discard_pcm();
+        assert!(source.arm_scope(scope(15)));
+        let ch2 = source.begin_window().unwrap();
+        assert!(playout.complete_submit(&signal, &source, &part, &small, 256, 1_040_000_000, t_cut).unwrap());
+        assert_eq!((playout.accepted, playout.staged.cursor, playout.history.end, playout.stable_samples), (2_176, FRAME, 0, 0));
+        assert!(source.begin_window().unwrap().same_scope(ch2));
+        playout.sync_epoch(&signal);
+        assert_eq!(playout.epoch, 1);
+
+        // Pre-cut driver buffers draining (queued 480 -> 0 -> 0) and even a
+        // clock loss before Channel 2 submits must never clobber Channel 2's
+        // rearmed scope or publish Channel 1's retired PCM.
+        for (ms, queued) in [(60u64, 480u64), (80, 480), (100, 0), (120, 0)] {
+            let mut c = report(ms);
+            c.queued = queued; c.buffered = 0;
+            playout.observe_clock(Some((c, at(base, ms), at(base, ms))), &source);
+        }
+        playout.observe_clock(None, &source);
+        for ms in [140u64, 160, 180] {
+            let mut c = report(ms);
+            c.queued = 0; c.buffered = 0;
+            playout.observe_clock(Some((c, at(base, ms), at(base, ms))), &source);
+        }
+        assert!(source.begin_window().unwrap().same_scope(ch2));
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(source.try_copy(scope(14), at(base, 180), &mut out).is_none());
+        assert!(source.try_copy(scope(15), at(base, 180), &mut out).is_none());
+
+        // Channel 2 starts muted -> emits pure zeroes (no 0.5 tail from Channel 1).
+        let mut muted: Pull = Box::new(|_| {});
+        let t_mute = at(base, 185);
+        let mut silent = playout.staged.fill_checked(&mut muted, &signal, &source, playout.epoch, true, &mut small, || t_mute);
+        assert!(silent.media_ok && silent.ticket.unwrap().same_scope(ch2));
+        assert!(small.iter().all(|&v| v == 0));
+        playout.prepare_submit(&signal, &source, t_mute, &mut silent, &mut small);
+        assert!(playout.complete_submit(&signal, &source, &silent, &small, 256, 1_185_000_000, t_mute).unwrap());
+
+        // Channel 2 unmutes (-0.25) and publishes clean post-reconnect windows
+        // at real 20 ms clock cadence (observe_clock -> fill -> submit).
+        let mut ch2_pull: Pull = Box::new(|out| out.fill(-0.25));
+        for step in 0..3u64 {
+            let ms = 200 + step * 20;
+            let t = at(base, ms);
+            let mut c = report(ms);
+            c.queued = 256; c.buffered = 0;
+            playout.observe_clock(Some((c, t, t)), &source);
+            let mut chunk = playout.staged.fill_checked(&mut ch2_pull, &signal, &source, playout.epoch, true, &mut full, || t);
+            assert!(chunk.media_ok && chunk.contiguous);
+            playout.prepare_submit(&signal, &source, t, &mut chunk, &mut full);
+            assert!(playout.complete_submit(&signal, &source, &chunk, &full, FRAME, 1_001_000_000 + ms * 1_000_000, t).unwrap());
+        }
+        let mut c_pub = report(260);
+        c_pub.queued = 256; c_pub.buffered = 0;
+        playout.observe_clock(Some((c_pub, at(base, 260), at(base, 260))), &source);
+        assert!(source.try_copy(scope(14), at(base, 260), &mut out).is_none());
+        let receipt = source.try_copy(scope(15), at(base, 260), &mut out).unwrap();
+        assert_eq!(receipt.origin, scope(15));
+        assert!(out[..FRAME].iter().all(|&v| v == 0.0));
+        assert!(out[FRAME..].iter().all(|&v| v == -0.25));
+
+        // Full circuit-break seals the old stream permanently without leaking into
+        // an unverified replacement stream.
+        signal.fail("PipeWire stream paused".into());
+        source.retire_source();
+        assert!(!control.is_live());
+        assert!(!playout.staged.fill_checked(&mut ch2_pull, &signal, &source, playout.epoch, true, &mut small, || at(base, 285)).media_ok);
+        assert!(small.iter().all(|&v| v == 0));
+
+        let replacement_signal = Signal::default();
+        let replacement_source = PresentedQueue::new();
+        assert!(replacement_source.attach_once());
+        let mut replacement = Playout::new(0);
+        let mut denied: Pull = Box::new(|_| panic!("unverified replacement pulled mixer"));
+        let pre = replacement.staged.fill_checked(&mut denied, &replacement_signal, &replacement_source, 0, false, &mut full, || at(base, 290));
+        assert!(!pre.media_ok && full.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn w53_m29d_real_sample_rate_change_rebuilds_timeline_and_stabilizes_output_delay() {
+        use super::super::{Pull, Signal};
+
+        let base = PcmTime::now();
+        let at_ns = |delta_ns: u64| {
+            let d = Duration::from_nanos(delta_ns);
+            PcmTime { monotonic: base.monotonic + d, wall: base.wall + d }
+        };
+        let clock_ns = |delta_ns: u64, rate_denom: u32, ticks: u64, delay: i64, queued: u64| {
+            let ns = 1_000_000_000 + delta_ns;
+            Clock {
+                observed_ns: ns,
+                report_ns: ns as i64,
+                ticks,
+                delay,
+                queued,
+                buffered: 0,
+                rate_num: 1,
+                rate_denom,
+            }
+        };
+
+        let signal = Signal::default();
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let mut playout = Playout::new(0);
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+
+        let submit_frames = |playout: &mut Playout, level: f32, times_ms: &[u64]| {
+            let mut full = [0i16; FRAME * 2];
+            let mut pull: Pull = Box::new(move |buf| buf.fill(level));
+            for &ms in times_ms {
+                let t = at(base, ms);
+                let mut chunk = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut full, || t);
+                assert!(chunk.media_ok && chunk.contiguous);
+                playout.prepare_submit(&signal, &q, t, &mut chunk, &mut full);
+                assert!(playout.complete_submit(&signal, &q, &chunk, &full, FRAME, 1_000_000_000 + ms * 1_000_000, t).unwrap());
+            }
+        };
+
+        // 1. Steady 48 kHz (delay = 240 ticks = 5ms = 240 app frames).
+        submit_frames(&mut playout, 0.25, &[100, 120, 140]);
+        for (ms, ticks, queued) in [(160u64, 48_000u64, 960u64), (180, 48_960, 0)] {
+            let t = at(base, ms);
+            playout.observe_clock(Some((clock_ns(ms * 1_000_000, 48_000, ticks, 240, queued), t, t)), &q);
+        }
+        assert!(q.try_copy(scope(14), at(base, 180), &mut out).is_some());
+        assert_eq!(out, [0.25; PLAYED_WINDOW]);
+
+        // 2. Real graph switch to 44.1 kHz with settling delay (1024 -> 640 -> 441).
+        submit_frames(&mut playout, -0.5, &[185]);
+        let t_jump = at(base, 200);
+        playout.observe_clock(Some((clock_ns(200_000_000, 44_100, 10_000, 1_024, 480), t_jump, t_jump)), &q);
+        assert_eq!(playout.history.end, 0);
+        assert!(q.begin_window().is_none());
+
+        assert!(q.arm_scope(scope(14)));
+        submit_frames(&mut playout, -0.5, &[205, 225, 245]);
+        let ns_a = 250_000_000u64;
+        let ns_b = ns_a + 23_219_955; // 1024 ticks @ 44.1 kHz
+        playout.observe_clock(Some((clock_ns(ns_a, 44_100, 11_024, 640, 960), at_ns(ns_a), at_ns(ns_a))), &q);
+        playout.observe_clock(Some((clock_ns(ns_b, 44_100, 12_048, 441, 480), at_ns(ns_b), at_ns(ns_b))), &q);
+        assert!(q.try_copy(scope(14), at_ns(ns_b), &mut out).is_none());
+        assert_eq!(playout.history.end, 0);
+
+        // Once 44.1 kHz delay stabilizes at 441 ticks (10ms -> 480 app frames),
+        // playout locks cleanly and publishes exact 48 kHz-mapped windows.
+        assert!(q.arm_scope(scope(14)));
+        submit_frames(&mut playout, 0.125, &[280, 300, 320]);
+        let ns_1 = 330_000_000u64;
+        let ns_2 = ns_1 + 23_219_955;
+        playout.observe_clock(Some((clock_ns(ns_1, 44_100, 13_072, 441, 1_115), at_ns(ns_1), at_ns(ns_1))), &q);
+        playout.observe_clock(Some((clock_ns(ns_2, 44_100, 14_096, 441, 0), at_ns(ns_2), at_ns(ns_2))), &q);
+        assert_eq!(playout.clock.presented.unwrap().frontier, 9_120);
+        assert!(q.try_copy(scope(14), at_ns(ns_2), &mut out).is_some());
+        assert_eq!(out, [0.125; PLAYED_WINDOW]);
+
+        // 3. Switch again to 96 kHz (delay = 480 ticks = 5ms -> 240 app frames).
+        let ns_3 = ns_2 + 20_000_000;
+        playout.observe_clock(Some((clock_ns(ns_3, 96_000, 100_000, 480, 480), at_ns(ns_3), at_ns(ns_3))), &q);
+        assert_eq!(playout.history.end, 0);
+        assert!(q.arm_scope(scope(14)));
+        submit_frames(&mut playout, -0.125, &[380, 400, 420]);
+        for (ms, ticks, queued) in [(430u64, 101_920u64, 960u64), (450, 103_840, 0)] {
+            let t = at(base, ms);
+            playout.observe_clock(Some((clock_ns(ms * 1_000_000, 96_000, ticks, 480, queued), t, t)), &q);
+        }
+        assert_eq!(playout.clock.presented.unwrap().frontier, 12_240);
+        assert!(q.try_copy(scope(14), at(base, 450), &mut out).is_some());
+        assert_eq!(out, [-0.125; PLAYED_WINDOW]);
     }
 }
