@@ -718,6 +718,7 @@ impl AccessibilityScaleFace {
 #[test]
 fn w52_accessibility_scale_card_retains_numbers_and_track_at_measured_scales() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     for (view, text, shown) in [(1.0, 1.0, "100%"), (1.42, 1.0, "142%"),
         (1.5, 1.0, "150%"), (1.42, 1.5, "142%"), (1.0, 1.42, "100%")]
     {
@@ -771,7 +772,7 @@ fn w52_accessibility_scale_card_retains_numbers_and_track_at_measured_scales() {
             assert!(settings_wide_slider_pick(slider, Some(1.0), field, view, field.right()).is_none());
             face.paint(p, card, field, view);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Text(_))).count() >= 6);
     }
 }
@@ -2165,6 +2166,7 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
         (ACCESSIBILITY,"disp-acc-colorblind"),(ACCESSIBILITY,"disp-reader-language"),
         (NOTIFICATIONS,"notif-toast-corner")] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
@@ -2192,7 +2194,7 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
                     .map(|(s,r,pick)|{assert_eq!((s,r),(section,row));pick.map(|(_,i)|i)});
                 hit=sheet.focus.current.and_then(|id|ctx.read_response(id)).map(|r|r.interact_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (result,hit)
         };
         assert_eq!(draw(&mut sheet,old,true,None,true,false,vec![]).0,None);
@@ -2247,6 +2249,7 @@ fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and
         (1.42, 1.42, 100, 960.0, 430.0), (1.5, 1.42, 150, 340.0, 270.0),
     ] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
@@ -2302,7 +2305,7 @@ fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if let Some(index) = focused {
                 let rect = focus_rect.expect("current real option has a hit receipt");
                 assert!(body.contains_rect(rect) && rect.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
@@ -2373,6 +2376,7 @@ fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_miss
     let other_labels=["Bottom right","Top right","Bottom left","Top left"];
     for scale in [1.,1.25,1.42,1.5] {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes=1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let mut sheet=ListedDropdown::default();
@@ -2395,7 +2399,7 @@ fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_miss
                 result=sheet.draw(ui,screen,scale,&SettingsDropdownFrame{dir,confirm,raw_move:dir.is_some(),..Default::default()},None)
                     .map(|(section,id,pick)|{assert_eq!((section,id),(NOTIFICATIONS,row));pick.map(|(_,index)|index)});
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert_eq!(draw(&mut sheet,true,true,None,true),None);
@@ -2417,6 +2421,7 @@ fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_miss
 #[test]
 fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_confirm() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     // Each input below represents one *presented* frame. A discarded layout
     // pass is not a geometry receipt, and may retire its one-shot input.
     ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
@@ -2458,7 +2463,7 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
                 response.interact_rect
             });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         (outcome, focused, hit)
     };
     assert_eq!(drive(&mut sheet, long, 1.0, true, None, true, false).0, None);
@@ -2483,6 +2488,7 @@ fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_r
     use crate::bigpicture::Press;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 430.0));
     let source = Id::unique(("bp-set-row", SYSTEM, "gen-lang"));
@@ -2528,7 +2534,7 @@ fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_r
                 }
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         (receipt, focused)
     };
 
@@ -2557,6 +2563,7 @@ fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_r
 #[test]
 fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readout() {
     let ctx=egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
     for s in [1.0,1.25,1.5] {
@@ -2592,7 +2599,7 @@ fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readou
             let cols=settings_dropdown_columns(540.0,s,250.0);
             assert!(cols.label_right<cols.selector_left && cols.selector_right<=540.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }
 
@@ -2602,6 +2609,7 @@ fn w52_game_cap_more_back_reveals_the_exact_parent_row_before_closing() {
     use egui::{Event, Modifiers};
     for (scale, text_pct) in [(0.85, 85), (1.0, 100), (1.25, 125), (1.42, 100), (1.5, 150)] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(29.0, 31.0), vec2(930.0, 534.0));
@@ -2627,7 +2635,7 @@ fn w52_game_cap_more_back_reveals_the_exact_parent_row_before_closing() {
                     assert!(chosen.is_none(), "Back and More are navigation only");
                 });
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         let more_id = |sheet: &ListedDropdown| {
@@ -2667,6 +2675,7 @@ fn w52_game_cap_saved_child_projects_exact_parent_then_only_real_extra_rows() {
     use egui::{Event, Modifiers, PointerButton};
     for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(23.0, 31.0), vec2(1100.0, 650.0));
@@ -2696,7 +2705,7 @@ fn w52_game_cap_saved_child_projects_exact_parent_then_only_real_extra_rows() {
                     }
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         let id=|sheet:&ListedDropdown,i:usize| {
@@ -2748,6 +2757,7 @@ fn w51_adaptive_more_cancel_and_outside_release_use_current_appearance() {
     use egui::{Event, Modifiers, PointerButton};
     for scale in [1.0, 1.25, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
@@ -2781,7 +2791,7 @@ fn w51_adaptive_more_cancel_and_outside_release_use_current_appearance() {
                     assert!(actual.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         let point = screen.min + vec2(2.0, 2.0); // always outside the centered sheet
@@ -3232,6 +3242,7 @@ fn w52_reader_language_reflow_keeps_the_complete_retained_galley_beside_the_care
     use crate::bigpicture::steam_ui::settings_paint;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
     let locales = [
@@ -3279,7 +3290,7 @@ fn w52_reader_language_reflow_keeps_the_complete_retained_galley_beside_the_care
                             plan.paint(&p, face, screen, text == 150);
                             measured = Some((row, face, plan.galley.clone(), 16.0 * layout.paint_scale * f32::from(text) / 100.0));
                         });
-                        output.textures_delta.clear();
+                        textures.finish(&mut output);
                         let (row, face, measured, font_size) = measured.unwrap();
                         let (clip, rendered) = output.shapes.iter().find_map(|s| match &s.shape {
                             egui::Shape::Text(t) if t.galley.job.text == value => Some((s.clip_rect, t)),
@@ -3311,6 +3322,7 @@ fn w52_reader_language_wrap_is_measured_before_card_focus_and_uses_the_paint_cli
     use crate::bigpicture::steam_ui::settings_paint;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     ctx.set_pixels_per_point(1.42);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 750.0));
@@ -3343,7 +3355,7 @@ fn w52_reader_language_wrap_is_measured_before_card_focus_and_uses_the_paint_cli
         plan.paint(&p, face, scroll_clip, true);
         measured = Some((face, layout.paint_scale, scroll_clip));
     });
-    output.textures_delta.clear();
+    textures.finish(&mut output);
     let (face, scale, scroll_clip) = measured.unwrap();
     let text_clip = selector_value_bounds(face, scale).0.intersect(scroll_clip);
     assert!(output.shapes.iter().any(|s| s.clip_rect == text_clip
@@ -3364,6 +3376,7 @@ fn w52_reader_language_touch_rejects_old_readback_visit_geometry_or_clip() {
 
     for case in 0..7 {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let pos = face.center();
         let button = |pressed| egui::Event::PointerButton {
             pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
@@ -3394,7 +3407,7 @@ fn w52_reader_language_touch_rejects_old_readback_visit_geometry_or_clip() {
                 observed.push(body.pointer_scoped(ui, id, row, Some(&response), phase == 2,
                     clipped, Some(scope(current))));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         assert_eq!(observed, [false, false, case == 0], "scope change case {case}");
     }
@@ -3432,6 +3445,7 @@ fn w52_reader_language_picker_keeps_real_tokens_and_returns_to_its_existing_row(
     use crate::bigpicture::Press;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
     let origin = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-language"));
@@ -3463,7 +3477,7 @@ fn w52_reader_language_picker_keeps_real_tokens_and_returns_to_its_existing_row(
                 assert_eq!(active.options.entries[1].0, "ru");
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         result
     };
 
@@ -3488,6 +3502,7 @@ fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear()
     use crate::bigpicture::steam_ui::settings_paint;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
     let full = "HDMI Speakers";
@@ -3515,7 +3530,7 @@ fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear()
                 paint_settings_dropdown_box(&faded, unavailable, long, false, s);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         let expected_size = 16.0 * s * (f32::from(preview.unwrap_or(native)) / 100.0);
         for (face, value, elided) in [(audio, full, false), (refresh, "120 Hz", false), (unavailable, long, true)] {
@@ -3898,6 +3913,7 @@ pub(super) struct ChoiceEntry {
 #[test]
 fn w52_display_scale_endpoint_halos_fit_the_pane_without_moving_the_thumb() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     for (kind, steps) in [
@@ -3922,7 +3938,7 @@ fn w52_display_scale_endpoint_halos_fit_the_pane_without_moving_the_thumb() {
                     );
                     assert_eq!(painted, field);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let (clip, radius) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Circle(c) if c.center == thumb.handle_center && c.stroke.width > 2.0 * s =>
                         Some((shape.clip_rect, c.radius + c.stroke.width * 0.5)),
@@ -3942,11 +3958,12 @@ fn w52_display_scale_endpoint_halos_fit_the_pane_without_moving_the_thumb() {
 #[test]
 fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let card = Rect::from_min_size(pos2(30.0, 35.0), vec2(450.0, 86.0));
     let id = Id::unique(("bp-set-row", "display", "brightness"));
     let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 21, enabled: true };
-    let frame = |t: f64, focused, enabled, scope: Option<Id>| {
+    let mut frame = |t: f64, focused, enabled, scope: Option<Id>| {
         let mut track = Rect::NOTHING;
         let mut out = ctx.run_ui(egui::RawInput { time: Some(t), ..Default::default() }, |ui| {
             // A transition can draw a passive copy as well as the owning Settings row in one frame.
@@ -3956,7 +3973,7 @@ fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
                 Some(0.5), "Brightness", "50%", "", focused, 1.0, true,
                 scope.map(|id| primitives::SpSliderFocus { id, animate: enabled }));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let travel = primitives::compute_sp_slider_geometry(track, 0.5, 1.0);
         let radius = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Circle(c) if c.center == travel.handle_center && c.fill != egui::Color32::TRANSPARENT => Some(c.radius),
@@ -3977,6 +3994,7 @@ fn w120_mt39_settings_wide_focus_preserves_the_real_track_and_disabled_state() {
 #[test]
 fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let card = Rect::from_min_size(pos2(30.0, 35.0), vec2(450.0, 86.0));
     let slider = WideSlider { kind: WideSliderKind::Brightness, steps: 21, enabled: false };
@@ -3985,8 +4003,7 @@ fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
         track = paint_settings_wide_slider_with_focus(ui.painter(), card, slider, None,
             "Brightness", "", "Backlight unavailable", false, 1.0, true, None);
     });
-    // This shape-only fixture does not submit textures to a renderer.
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let geometry = primitives::compute_sp_slider_geometry(track, 0.0, 1.0);
     assert!(geometry.track.is_positive());
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
@@ -4001,6 +4018,7 @@ fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
 #[test]
 fn w50_reader_unknown_readback_paints_no_handle_or_value() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(900.0, 48.0));
     let slider = WideSlider { kind: WideSliderKind::Reader, steps: 101, enabled: true };
     let mut field = Rect::NOTHING;
@@ -4008,7 +4026,7 @@ fn w50_reader_unknown_readback_paints_no_handle_or_value() {
         field = paint_settings_wide_slider_with_focus(ui.painter(), card, slider, None,
             "Fixture reader", "unknown-value", "", false, 1.0, true, None);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let geometry = primitives::compute_sp_slider_geometry(field, 0.0, 1.0);
     let rail = Rect::from_min_max(pos2(field.left(), geometry.track.top()),
         pos2(field.right(), geometry.track.bottom()));
@@ -4180,6 +4198,7 @@ fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
     }
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let title = "Background recording with a long localized heading";
     let description = "Record only the game you authorize. This example represents a longer localized recording description.";
     let retention = "A later authorization can keep up to 120 minutes for replay, but only when that footage is available.";
@@ -4203,8 +4222,7 @@ fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
             assert!(card.height >= card.retention_top + retained.size().y);
         }
     });
-    // Geometry-only fixture: there is no GPU texture consumer.
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -4220,6 +4238,7 @@ fn w52_recording_manual_chord_is_native_only_and_wraps_in_one_card() {
     assert_eq!(description, t!("Start and stop recording the authorized game yourself. Saved clips stay on this device."));
     assert!(retention.is_none());
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let long = "Die Aufnahme dieses Abschnitts erst im Schnellzugriff ausdrücklich erlauben. Innerhalb von 20 Sekunden zum Spiel zurückkehren und Guide + View drücken; nach dem aktiven Beginn erneut drücken, um zu stoppen und zu speichern.";
     for unit in [1.0,1.25,1.42,1.5] {
         for width in [175.0,340.0,900.0] {
@@ -4234,7 +4253,7 @@ fn w52_recording_manual_chord_is_native_only_and_wraps_in_one_card() {
                 }
                 layouts = Some((plain,manual));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (plain,manual) = layouts.unwrap();
             let hint = manual.manual_hint.as_ref().unwrap();
             let room = width-66.0*unit;
@@ -4694,6 +4713,7 @@ mod w21_settings_body_tests {
     fn w52_download_region_empty_readback_never_opens_and_manual_can_return_to_automatic() {
         use crate::builtin::downloads::RegionProbeStatus;
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let id=download_region_row_id();
         let other=Id::unique(("bp-set-row",DOWNLOADS,"dl-speed"));
         let clip=r(0.,0.,400.,200.);
@@ -4711,7 +4731,7 @@ mod w21_settings_body_tests {
 
         let mut picker=ListedDropdown::default();
         for status in [RegionProbeStatus::AwaitingReceipt,RegionProbeStatus::Empty,RegionProbeStatus::Offline] {
-            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
                 let body=input(clip,false,None);
                 assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
                 assert!(!picker.is_open() && picker.fresh.is_none());
@@ -4726,11 +4746,12 @@ mod w21_settings_body_tests {
                 paint_settings_dropdown_box_impl(ui.painter(),selector,status.label(),false,1.0,false,None,true);
                 assert!(ui.ctx().data(|d|d.get_temp::<(egui::ViewportId,u64)>(
                     Id::unique("w21-settings-body-confirm"))).is_none());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
         // A fresh current provider's sole *unselected* automatic choice is
         // valid for saved manual, and measured alternatives are valid too.
-        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             let body=input(clip,false,None);
             assert!(download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&auto)));
             let activation=download_region_activation(&body,ui,id,&confirm_hit(),row,selector,3,Some(&auto));
@@ -4740,28 +4761,32 @@ mod w21_settings_body_tests {
                 value:"Stored manual".into(),options:auto.clone()};
             picker.route_row(ui.ctx(),origin,step,true);
             assert!(picker.is_open() && picker.fresh.is_some());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         // Revocation while the old specific picker is open closes it before
         // a second pass or an old A can reach the prior immutable options.
-        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
             assert!(!picker.is_open() && picker.fresh.is_none() && picker.closed_this_frame(ui.ctx()));
             assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&measured)));
             assert!(picker.draw(ui,clip,1.,&SettingsDropdownFrame{confirm:true,..Default::default()},None).is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
             assert!(download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&measured)));
             let step=StepAct{menu:Some(measured.clone()),run:Box::new(|_,_,_,_|panic!("synthetic callback"))};
             picker.route_row(ui.ctx(),ListedChoiceOrigin{section:DOWNLOADS,row:other,title:"Other row".into(),
                 value:"Automatic".into(),options:measured.clone()},step,true);
             assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
             assert!(picker.is_open() && picker.fresh.is_some(),"unrelated picker must remain live");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_download_region_open_menu_keeps_presented_keys_and_focus_during_same_request_sort() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = download_region_row_id();
         let clip = r(0.,0.,400.,200.);
         let origin = |request: u64, cells: &[&str], selected| ListedChoiceOrigin {
@@ -4784,27 +4809,31 @@ mod w21_settings_body_tests {
         let mut picker = ListedDropdown::default();
         let step = |o: &ListedChoiceOrigin| StepAct { menu: Some(o.options.clone()), run: Box::new(|_,_,_,_| panic!("no real write")) };
         let focus = Id::new("region-41-fixture");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             picker.route_row(ui.ctx(), first.clone(), step(&first), true);
             picker.focus.current = Some(focus);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             picker.route_row(ui.ctx(), sorted.clone(), step(&sorted), false);
             assert_eq!(picker.opened.as_ref().map(|(o,_)| o), Some(&first));
             assert_eq!(picker.focus.current, Some(focus));
             assert_eq!(picker.fresh.as_ref().and_then(|(_,step)| step.menu.as_ref()), Some(&first.options));
             assert_eq!(download_region_remap(&first, &sorted).unwrap()[1], 2);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             let replaced = origin(8, &["auto", "41"], Some(0));
             picker.route_row(ui.ctx(), replaced.clone(), step(&replaced), false);
             assert!(picker.fresh.is_none(), "new request cannot revive previous gesture");
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_download_region_pointer_release_cannot_cross_empty_or_replaced_receipt() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let id=download_region_row_id();
         let clip=r(0.,0.,400.,200.);
         let row=r(20.,20.,360.,60.);
@@ -4832,7 +4861,7 @@ mod w21_settings_body_tests {
             (vec![event(true)],true,3),
             (vec![event(false)],true,4),
         ] {
-            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui|{
                 let body=input(clip,false,None);
                 let menu=menu(epoch);
                 focus.begin(ui,None,false);
@@ -4852,7 +4881,8 @@ mod w21_settings_body_tests {
                     accepted.push(false);
                 }
                 focus.end(&[id],id);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
         assert_eq!(accepted,[false,false,false,false,false,false,true,false,false]);
     }
@@ -4860,6 +4890,7 @@ mod w21_settings_body_tests {
     #[test]
     fn w52_recording_oversized_header_contains_radio_and_first_wrapped_title_and_reveals_first() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut checked = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -4882,7 +4913,7 @@ mod w21_settings_body_tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (card, header, radio, title, aligned) in checked {
             assert!(card.height() > aligned.height());
             assert!(card.contains_rect(header) && header.contains_rect(radio)
@@ -4901,20 +4932,22 @@ mod w21_settings_body_tests {
         let visible_card = card.translate(shift);
         let visible_target = target.translate(shift);
         let mut result = None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let body = input(clip, false, None);
             let first = body.activate(ui, id, &confirm_hit(), card, Some(target));
             let reveal = body.reveal.get();
             let repeated = body.activate(ui, id, &confirm_hit(), visible_card, Some(visible_target));
             result = Some((first, reveal, repeated));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let (first, reveal, repeated) = result.unwrap();
         assert!(first == W21BodyActivation::None && repeated == W21BodyActivation::None);
         assert_eq!(reveal, Some((id,target)));
         let mut activated = W21BodyActivation::None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             activated = input(clip, false, None).activate(ui, id, &confirm_hit(), visible_card, Some(visible_target));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(activated == W21BodyActivation::Confirm);
     }
 
@@ -4922,6 +4955,7 @@ mod w21_settings_body_tests {
     fn w52_recording_header_old_scroll_release_cannot_activate_and_fresh_tap_can() {
         let clip = r(0., 0., 240., 150.);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut geometry = None;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let (title,description,retention)=recording_radio_text(recording::RecordingMode::Manual,45);
@@ -4931,7 +4965,7 @@ mod w21_settings_body_tests {
             geometry=Some((card.height,card.title.rows.first().map_or(0.,
                 |row|row.size.y.max(row.visuals.mesh_bounds.bottom()))));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (height,first_line)=geometry.unwrap();
         assert!(height>clip.height(), "actual manual card needs header reveal");
         let first = r(0., 25., 240., height);
@@ -4965,7 +4999,7 @@ mod w21_settings_body_tests {
                         == W21BodyActivation::Pointer);
                     focus.end(&[id],id);
                 });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         assert_eq!(observed, [false,false,false,false,false,false,true]);
     }
@@ -5048,6 +5082,7 @@ mod w21_settings_body_tests {
     #[test]
     fn hidden_a_reveals_without_cue_and_cannot_replay_in_the_same_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = Id::new("anonymous-audio-toggle");
         let cue = Id::unique("w21-settings-body-confirm");
         let clip = r(0., 0., 200., 120.);
@@ -5060,7 +5095,7 @@ mod w21_settings_body_tests {
             old.confirm(ui.ctx(), old.activate(ui, id, &confirm_hit(), visible, None));
             assert!(ui.ctx().data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let new = input(clip, false, None);
             let expected = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr());
@@ -5070,16 +5105,17 @@ mod w21_settings_body_tests {
             new.confirm(ui.ctx(), new.activate(ui, id, &confirm_hit(), visible, None));
             assert!(ui.ctx().data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w30_settings_confirm_records_current_pass_without_reentering_data_lock() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let cue = Id::unique("w21-settings-body-confirm");
         let body = input(r(0., 0., 200., 120.), false, None);
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
                 body.confirm(ctx, W21BodyActivation::None);
@@ -5090,7 +5126,8 @@ mod w21_settings_body_tests {
                 assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
                 body.confirm(ctx, W21BodyActivation::Pointer);
                 assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -5114,6 +5151,7 @@ mod w21_settings_body_tests {
         };
         for prior in [Some(policy), None] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let (_, cues) = nav_sound::record_test_cues(|| {
                 for (events, expected) in [
@@ -5143,7 +5181,7 @@ mod w21_settings_body_tests {
                             focus.end(&[id], id);
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             });
             let expected = if prior.is_some() { &[Cue::Confirm][..] } else { &[][..] };
@@ -5154,6 +5192,7 @@ mod w21_settings_body_tests {
     #[test]
     fn w30_audio_range_a_reveal_only_never_selects_or_cues_and_direction_is_separate() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = Id::new("synthetic-audio-range");
         let cue = Id::unique("w21-settings-body-confirm");
         let clip = r(0., 0., 200., 120.);
@@ -5161,7 +5200,7 @@ mod w21_settings_body_tests {
         let hidden_track = r(40., 110., 160., 35.);
         let row = r(0., 20., 200., 35.);
         let track = r(40., 20., 160., 35.);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let body = input(clip, false, None);
             body.reveal_range(ui, id, &confirm_hit(), hidden, hidden_track);
             assert_eq!(body.reveal.get(), Some((id, hidden)));
@@ -5169,19 +5208,22 @@ mod w21_settings_body_tests {
             assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(1)), None,
                 "reveal A cannot leak a same-frame adjustment");
             assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let body = input(clip, false, None);
             body.reveal_range(ui, id, &confirm_hit(), row, track);
             assert!(body.reveal.get().is_none());
             assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(-1)), None);
             assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let body = input(clip, false, Some(Dir::Right));
             assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(1)), Some(1));
             assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5190,6 +5232,7 @@ mod w21_settings_body_tests {
         let cue = Id::unique("w21-settings-body-confirm");
         for s in [1.0, 1.42, 1.50] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let clip = r(0., 0., 320. * s, 80. * s);
             let row = r(0., 10. * s, 320. * s, 40. * s);
             let arrows = r(190. * s, 10. * s, 120. * s, 40. * s);
@@ -5209,7 +5252,7 @@ mod w21_settings_body_tests {
                 (&focus, row, arrows, Some(Dir::Left), Some(-1), false, Some(-1), None),
                 (&focus, row, arrows, Some(Dir::Right), Some(1), false, Some(1), None),
             ] {
-                ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let body = input(clip, scrolling, direction);
                     assert_eq!(body.charge_threshold_step(ui, id, hit, (target, controls), pending,
                         (false, false), (false, false)), expected);
@@ -5219,7 +5262,8 @@ mod w21_settings_body_tests {
                         assert_eq!(body.charge_threshold_step(ui, id, hit, (target, controls), pending,
                             (false, false), (false, false)), None, "no second step in the same frame");
                     }
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         }
     }
@@ -5227,6 +5271,7 @@ mod w21_settings_body_tests {
     #[test]
     fn w52_charge_threshold_accepted_arrow_release_is_directional_and_stops_at_the_end() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = Id::new("w52-charge-arrow");
         let clip = r(0., 0., 320., 100.);
         let row = r(0., 10., 320., 44.);
@@ -5243,11 +5288,12 @@ mod w21_settings_body_tests {
             ((true, true), (false, false), None, None),
             ((true, false), (false, false), Some(Dir::Up), None),
         ] {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let body = input(clip, false, direction);
                 assert_eq!(body.charge_threshold_step(ui, id, &focus, (row, controls), None,
                     taps, limits), expected);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -5264,13 +5310,14 @@ mod w21_settings_body_tests {
             button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
         for replacement in [None, Some(fresh), Some(old)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut output = Vec::new();
             for (frame, events) in [
                 vec![egui::Event::PointerMoved(point)], vec![event(true)], vec![event(false)],
                 vec![], vec![event(true)], vec![event(false)],
             ].into_iter().enumerate() {
                 let scope = if frame < 2 { Some(old) } else if frame == 2 { replacement } else { Some(fresh) };
-                ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                     let body = input(clip, false, None);
                     let response = ui.interact(arrow, id, egui::Sense::click());
                     let accepted = body.charge_threshold_arrow(ui, id, arrow, Some(&response),
@@ -5279,7 +5326,8 @@ mod w21_settings_body_tests {
                     hit.activated = false;
                     output.push(body.charge_threshold_step(ui, id, &hit, (row, arrow), None,
                         (false, accepted), (false, false)));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
             assert_eq!(output, [None, None, (replacement == Some(old)).then_some(1),
                 None, None, Some(1)]);
@@ -5293,12 +5341,13 @@ mod w21_settings_body_tests {
         let id = Id::new("anonymous-choice");
         for (moving, dir) in [(false, Some(Dir::Right)), (true, None)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let body = input(clip, moving, dir);
                 assert!(body.activate(ui, id, &confirm_hit(), row, None) == W21BodyActivation::None);
                 assert_eq!(body.step(ui, id, &confirm_hit(), row, None, Some(1)), None);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 }
@@ -5344,7 +5393,9 @@ fn night_time_pair(p: &egui::Painter, origin: egui::Pos2, width: f32, u: f32,
 
 #[test]
 fn w52_night_time_pair_is_one_band_with_disjoint_faces_at_every_scale() {
-    egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for u in [1.0, 1.15, 1.3, 1.42, 1.5] {
             for width in [280.0, 560.0, 1007.0 * u] {
                 let pair = night_time_pair(ui.painter(), pos2(15.0, 60.0), width, u,
@@ -5365,7 +5416,8 @@ fn w52_night_time_pair_is_one_band_with_disjoint_faces_at_every_scale() {
                 paint_settings_dropdown_box(ui.painter(), end, "07:45", true, pair.unit);
             }
         }
-    }).textures_delta.clear();
+    });
+    textures.finish(&mut out);
 }
 
 #[test]
@@ -5373,6 +5425,7 @@ fn w52_night_time_faces_fit_scaled_clock_values_without_joining_the_two_carets()
     use crate::bigpicture::steam_ui::settings_paint;
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
     for (u, width, room_for_nominal_size) in [
@@ -5404,7 +5457,7 @@ fn w52_night_time_faces_fit_scaled_clock_values_without_joining_the_two_carets()
                 paint_settings_dropdown_box(p, faces[1], "07:45", true, scaled.unit);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         for (face, value) in faces.into_iter().zip(["00:00", "07:45"]) {
             let caret = out.shapes.iter().find_map(|s| match &s.shape {

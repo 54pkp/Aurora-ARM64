@@ -2405,7 +2405,7 @@ fn w50_recovery_paint_read_and_clear_do_not_reenter_context_lock() {
         assert_eq!(read_recovery_paint(ctx), None);
         assert_eq!(ctx.data(|d| d.get_temp::<RecoveryPaint>(other)), Some(witness));
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 #[cfg(test)]
@@ -2434,7 +2434,7 @@ fn w45_recovery_multilingual_reason_and_controls_fit_at_150_percent() {
             assert!(layout.top+copy.tops[i]+g.size().y<=layout.buttons[0].top()+0.1);
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert_eq!(recovery_reason(&reason),reason);
     let bounded=recovery_reason(&"错".repeat(700));
     assert_eq!(bounded.chars().count(),481);
@@ -2476,7 +2476,7 @@ fn connection_recovery_keeps_back_reachable_with_long_labels() {
             focus.item(ui, err_auto_id(), layout.notice.translate(vec2(0.0, -scroll)), view, Place::Page);
             focus.end(&ids, exit_bp_id());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert_eq!(focus.current, Some(target));
         assert_eq!(selected, press.then_some(ids[2]));
     }
@@ -2742,7 +2742,7 @@ fn w52_login_motion_merges_current_preferences_and_stops_only_decorative_repaint
                     paint_login_progress(ui,&p,bar,1.0,&theme,true,now);
                     paint_login_progress(ui,&p,fallback_bar,1.0,&theme,false,now);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let caret=out.shapes.iter().find_map(|c| match &c.shape {
                     egui::Shape::LineSegment{stroke,..} if stroke.width==2.5 => Some(stroke.color),
                     _=>None,
@@ -2795,7 +2795,7 @@ fn w52_splash_wraps_notice_above_reachable_actions() {
                 }
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -3442,7 +3442,7 @@ fn w52_expired_offline_picker_paints_localized_notice_and_room_for_back_at_150()
                 assert!(view.contains_rect(banner) && back.bottom() < banner.top());
                 assert!(banner.bottom() + (8.0 + 8.0 + 154.0) * s <= view.bottom());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text.contains(reason) && !t.galley.elided)));
         }
@@ -3476,7 +3476,7 @@ fn w52_local_offline_notice_precedes_old_error_and_reserves_a_complete_tile() {
             assert!(view.contains_rect(banner));
             assert!(banner.bottom() + (8.0 + 8.0 + 154.0) * s <= view.bottom());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
             if t.galley.job.text.contains(reason) && t.galley.rows.len() > 1 && !t.galley.elided)));
     }
@@ -3716,7 +3716,7 @@ fn w47_long_login_error_is_measured_before_short_form_actions() {
             }
         }
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 }
 
 #[cfg(test)]
@@ -4014,7 +4014,7 @@ mod login_focus_safety_tests {
                     }
                     focus.end(&ids, exit_bp_id());
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 assert_eq!(focus.current, Some(expected_focus));
                 assert_eq!(selected, expected_selected);
             }
@@ -4039,7 +4039,7 @@ mod login_focus_safety_tests {
             focus.item(ui, form_remember_id(), rem_r, view, Place::Page);
             focus.end(&[form_password_id()], exit_bp_id());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert_eq!(focus.current, Some(form_password_id()));
     }
 
@@ -4079,7 +4079,7 @@ mod login_focus_safety_tests {
             let expected_footer_h = 41.5 * (screen.width() / 1353.5);
             assert!((footer_h - expected_footer_h).abs() < 0.05);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
             if r.rect == container && r.fill == LOGIN_FORM_CONTAINER_BG
                 && r.corner_radius == paint::radius(LOGIN_FORM_CONTAINER_RADIUS_CSS))));
@@ -4110,7 +4110,7 @@ mod login_focus_safety_tests {
                         bp.focus.paint_ring(ui, &theme, 1.0, 12.0, view);
                     }
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 output
                     .shapes
                     .iter()

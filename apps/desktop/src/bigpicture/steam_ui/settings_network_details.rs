@@ -1039,13 +1039,13 @@ pub(super) fn check_cached_back_reveal(
                 (pane.top(), true, false, false, false),
                 (pane.top(), true, true, true, false),
             ] {
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     focus.begin(ui, None, press);
                     assert_eq!(draw(ui, &mut focus, pane, origin, scale, active), action);
                     assert_eq!(focus.current, Some(id));
                     assert_eq!(focus.exists(id), active);
                     assert_eq!(focus.moved, reveal);
-                }).textures_delta.clear();
+                }));
             }
         }
     }
@@ -1089,7 +1089,7 @@ fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
                         assert!(focus.moved, "the first A must reveal, not go Back");
                     }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 if expected {
                     assert!(out.shapes.iter().any(|shape| match &shape.shape {
                         egui::Shape::Text(text) => !text.galley.elided
@@ -1117,12 +1117,12 @@ fn w52_cached_back_short_body_keeps_a_real_pointer_target() {
     let mut focus = Focus::default();
     let mut frame = |clip: Rect, events: Vec<Event>| {
         let mut action = false;
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             action = draw_cached_back(
                 ui, &mut focus, id, clip, pane.x_range(), pane.top(), 1.5, true, Place::Page, &caption,
             ).1;
-        }).textures_delta.clear();
+        }));
         action
     };
     assert!(!frame(pane, vec![]));
@@ -1192,7 +1192,7 @@ pub(super) fn check_long_cached_readout(
                     assert_eq!(place, Place::Page);
                     row = bounds;
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 (row, extent, output.shapes)
             };
             let (initial, extent, _) = frame(0.0);
@@ -1565,13 +1565,13 @@ mod tests {
             for pct in [100_u8,125,150]{
                 settings_paint::publish_native_text_scale(&ctx,pct);
                 focus.current=Some(info_id("wired-dns"));
-                ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                     focus.begin(ui,None,true);
                     let body=draw(ui,&mut focus,screen,Rangef::new(240.0,800.0),screen.top(),scale,true,Place::Page,&cached);
                     assert_eq!(body.action,None,"press belongs to the vanished readout, never Back");
                     assert_eq!(focus.current,Some(back_id()));
                     assert!(focus.moved);
-                }).textures_delta.clear();
+                }));
             }
         }
     }
@@ -1584,13 +1584,13 @@ mod tests {
         let mut focus=Focus::default();
         for key in ["default-iface4","default-iface6"] {
             focus.current=Some(info_id(key));
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 focus.begin(ui,None,true);
                 let body=draw(ui,&mut focus,screen,Rangef::new(240.0,800.0),screen.top(),1.42,true,Place::Page,&cached);
                 assert_eq!(body.action,None,"press belongs to the vanished global route");
                 assert_eq!(focus.current,Some(info_id("status")));
                 assert!(focus.moved);
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -1798,7 +1798,7 @@ mod tests {
                     bounds = focus.focused().expect("actual focused readout").0;
                     extent = result.next_y - origin;
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 (bounds, extent, output.shapes)
             };
             let (mut bounds, extent, mut shapes) = draw_frame(0.0);
@@ -1963,7 +1963,7 @@ mod tests {
                 rect = focus.focused().expect("real focused clock row").0;
                 extent = result.next_y - origin;
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (rect, extent, focus.moved)
         };
         let (row, _, _) = frame(large, large.top(), &old_wifi, old_v6, &old_wire, old_defaults);
@@ -2062,7 +2062,7 @@ mod tests {
                             extent = result.next_y - origin;
                         },
                     );
-                    output.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                     (row, extent, focus.moved, output)
                 };
                 // Follow the network-details owner: reveal the registered
@@ -2103,7 +2103,7 @@ mod tests {
         let mut focus = Focus::default();
         let target = info_id("clock");
         focus.current = Some(target);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             for active in [true, false] {
                 let result = draw(ui, &mut focus, initial, initial.x_range(), initial.top(), 1.0,
@@ -2112,8 +2112,8 @@ mod tests {
                 assert_eq!(focus.current, Some(target));
                 assert!(initial.contains_rect(focus.focused().unwrap().0));
             }
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        }));
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             let result = draw(ui, &mut focus, resized, resized.x_range(), resized.top(), 1.0,
                               true, Place::Page, &cached);
@@ -2121,7 +2121,7 @@ mod tests {
             assert_eq!(focus.current, Some(target));
             assert!(!resized.intersects(focus.focused().unwrap().0));
             assert!(focus.moved, "viewport reflow must reveal the same focused readout");
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -2135,7 +2135,7 @@ mod tests {
             bp.sync_skin_with_ctx(&ctx);
             assert_eq!(enter_network_details(&mut bp), skin.is_steam_game_mode());
         }
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let text = "网络连接与缓存状态 Network connection and cached status";
             for s in [1.0_f32, 1.5] {
                 let measure = |width| {
@@ -2144,7 +2144,7 @@ mod tests {
                 };
                 assert!(measure(92.0 * s) > measure(1500.0 * s));
             }
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -2268,7 +2268,7 @@ mod tests {
                     bounds = focus.focused().unwrap().0;
                     scroll = result.readout_scroll;
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 (bounds, scroll, output.shapes)
             };
 
@@ -2403,7 +2403,7 @@ mod tests {
                             requested_reveal = focus.moved;
                         },
                     );
-                    output.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                     (focused, extent, requested_reveal, output.shapes)
                 };
 
@@ -2570,6 +2570,7 @@ mod tests {
                     ));
                 },
             );
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let painted = outcome.expect("real egui details frame");
             assert_eq!(painted.action, expected);
             assert!(painted.next_y > 50.0 && painted.next_y < screen.bottom());
@@ -2585,7 +2586,6 @@ mod tests {
                     "missing {value}"
                 );
             }
-            output.textures_delta.clear();
         }
         // Candidate child interception and restoration with a real Settings
         // stack. The final host must verify this against its actual B routing.
@@ -2663,7 +2663,7 @@ mod tests {
                 assert_eq!(rect.x_range(), pane.x_range());
                 assert!(res.next_y > pane.bottom(), "tall details body scrolls within short pane");
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for entry in &out.shapes {
                 if let Shape::Text(text) = &entry.shape {
                     assert!(!text.galley.elided, "long address/label must wrap without eliding");
@@ -2732,7 +2732,7 @@ mod tests {
                 assert_eq!(res.action, None);
                 assert_eq!(focus.current, Some(back_id()));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!out.shapes.iter().any(|s| has_value(&s.shape, "ExampleWiFi")
                 || has_value(&s.shape, "169.254.12.34/16")));
         });

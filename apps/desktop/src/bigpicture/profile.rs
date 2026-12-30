@@ -5479,6 +5479,7 @@ mod tests {
     #[test]
     fn w52_profile_hero_keeps_long_name_and_level_in_their_lanes() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.42, super::super::settings::clamp_bp_scale(f32::MAX)] {
                 for width in [240.0, 364.0, 550.0, 940.0] {
@@ -5505,7 +5506,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5546,6 +5547,7 @@ mod tests {
     #[test]
     fn w43_profile_review_cards_measure_wrapping_and_keep_all_lanes_inside() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "Recommended · Longer game title with several parts";
         let body = "这是离线示例。 This preview has multiple lines and should not touch its footnote. ".repeat(7);
         let copy = [title, "Posted at the time · 1,000 hours on record", body.as_str(), "63 people found this helpful"];
@@ -5572,7 +5574,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5659,6 +5661,7 @@ mod tests {
         let copy = Id::unique(("bp-prof-copy", id));
         let inventory = Id::unique(("bp-prof-link", id, "inventory"));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = super::super::focus::Focus::default();
         for (src, dir, rb, dest) in [(None, Some(Dir::Down), false, inventory),
             (Some(edit), Some(Dir::Right), false, copy), (Some(copy), None, true, inventory),
@@ -5676,7 +5679,7 @@ mod tests {
                 assert_eq!(focus.current, Some(dest));
                 assert_eq!(ui.memory(|m| m.focused()), Some(dest));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         assert_eq!(own_profile_edge(id, Some(Id::unique(("bp-prof-edit", 8u64))), Some(Dir::Down), false, 3), None);
     }
@@ -5989,6 +5992,7 @@ mod tests {
 
         let measure = |steam_skin: bool, clip: Option<Rect>, paint_ring: bool| -> (usize, bool) {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.focus.current = Some(id);
             let mut out = ctx.run_ui(
@@ -6003,10 +6007,11 @@ mod tests {
                     }
                 },
             );
-            out.textures_delta.clear();
-            let strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
-            let has_white_stroke = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG && r.stroke.width >= 1.5));
-            (strokes, has_white_stroke)
+            textures.with_frame(&mut out, |_, out| {
+                let strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
+                let has_white_stroke = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG && r.stroke.width >= 1.5));
+                (strokes, has_white_stroke)
+            })
         };
 
         for clip in [None, Some(screen)] {
@@ -6034,6 +6039,7 @@ mod tests {
 
         let measure = |steam_skin: bool| -> (Rect, usize, bool) {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if !steam_skin {
                 crate::bigpicture::steam_skin_switch::publish_active_skin(
                     &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
@@ -6074,10 +6080,11 @@ mod tests {
                     bp.focus.paint_ring(ui, &theme, 1.0, 4.0, screen);
                 },
             );
-            out.textures_delta.clear();
-            let strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
-            let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
-            (btn_rect, strokes, has_white_fill)
+            textures.with_frame(&mut out, |_, out| {
+                let strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
+                let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+                (btn_rect, strokes, has_white_fill)
+            })
         };
 
         let (steam_rect, steam_strokes, steam_white) = measure(true);

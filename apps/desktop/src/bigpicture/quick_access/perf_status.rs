@@ -3377,6 +3377,7 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
     let title = t!("Performance overlay level");
     for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
         let mut focus = Focus::default();
         let theme = ui::Theme::daylight();
@@ -3408,7 +3409,7 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                 render_thermals(&mut rows, &thermal);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let y = |name: &str| ctx.read_response(qa_id(name)).map(|r| r.interact_rect.top());
         let battery_y = y("perf-battery").expect("existing battery focus ID");
         let thermal_y = y("perf-thermals").expect("retained telemetry focus ID");
@@ -3522,6 +3523,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         (1.5, 150, "Приблизительное оставшееся время работы от аккумулятора: 24 минуты", "Уровень оверлея производительности"),
     ] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let s = qam_calibrated_scale(screen, dpr, dpr, text_pct, false);
@@ -3560,7 +3562,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
                 false
             });
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let rect = |key| ctx.read_response(qa_id(key)).expect(key).interact_rect;
         assert!(ctx.read_response(qa_id("perf-battery")).is_none(),
             "a discharging battery must not steal focus or register a click");
@@ -3604,6 +3606,7 @@ fn w52_native_battery_eta_narrow_200_percent_keeps_every_line_and_reserves_ink()
     let span = Rangef::new(1320.0, 1630.0);
     let viewport = Rect::from_min_max(pos2(1300.0, 50.0), pos2(1650.0, 1030.0));
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
     let s = qam_calibrated_scale(screen, 1.5, 1.5, 200, false);
@@ -3626,7 +3629,7 @@ fn w52_native_battery_eta_narrow_200_percent_keeps_every_line_and_reserves_ink()
         render_native_battery_eta(&mut rows, note);
         following = rows.next_rect(1.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     let (clip, text) = out.shapes.iter().find_map(|entry| match &entry.shape {
         egui::Shape::Text(text) if text.galley.text() == note => Some((entry.clip_rect, text)),
         _ => None,
@@ -3733,8 +3736,8 @@ fn check_full_battery_hero(source: FullBatterySource, next_source: FullBatterySo
     // Container gutters must be part of the real button in every scale.
     for s in [1.0, 1.42, 2.13, 2.84] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
-        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let theme = ui::Theme::daylight();
         let mut focus = Focus::default();
@@ -3941,6 +3944,7 @@ fn m4_performance_host_preserves_full_dual_thermal_values_and_focus() {
 
     for active_skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), active_skin));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let theme = ui::Theme::daylight();
@@ -3964,9 +3968,7 @@ fn m4_performance_host_preserves_full_dual_thermal_values_and_focus() {
             };
             render_thermals(&mut rows, &status);
         });
-        // Consume textures before assertion so a useful diagnostic is not
-        // obscured by the vendor double-panic on an unconsumed frame.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(ctx.read_response(id).is_some(), "read-only row remains navigable");
         for value in [format_temp_tenths(483), format_temp_tenths(524)] {
             assert!(
@@ -4014,6 +4016,7 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
                 let case = format!("{skin:?}, app_fonts={app_fonts}, {key}, {value:?}");
                 let id = qa_id(key);
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 if app_fonts {
                     ui::install_fonts(&ctx);
                 }
@@ -4035,7 +4038,7 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
                         next_y = rows.y;
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
 
                 let emitted = |text: &str| {
                     out.shapes
@@ -4113,6 +4116,7 @@ fn w52_pipeline_saved_and_failure_status_rows_keep_full_text_at_scale() {
     let value="LSFG-VK (LSFG 3x)\nSaved for the next launch\nThe pending runtime response has not been confirmed.";
     for scale in [1.0,1.25,1.42,1.5] {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),ActiveSkin::SteamGameMode));
         let theme=ui::Theme::daylight();
@@ -4128,7 +4132,7 @@ fn w52_pipeline_saved_and_failure_status_rows_keep_full_text_at_scale() {
             rect=Rect::from_min_max(pos2(390.0,90.0),pos2(642.0,rows.y-10.0*scale));
             assert!(rect.height()>66.0*scale);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(focus.exists(qa_id("perf-game-pipeline")));
         assert!(out.shapes.iter().any(|shape|complete(&shape.shape,rect,title)));
         assert!(out.shapes.iter().any(|shape|complete(&shape.shape,rect,value)));
@@ -4178,6 +4182,7 @@ fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
             let values = [full.as_ref(), native.as_str(), output.as_str()];
             for s in [1.0, 1.25, 1.42, 1.5] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
                 let theme = ui::Theme::daylight();
@@ -4221,7 +4226,7 @@ fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
                         content_height = rows.y + offset - viewport.top() + super::STEAM_QAM_BOTTOM_SPACE * s;
                         rows.focus.end(&ids, ids[2]);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert!(viewport.is_positive());
                     assert!(ids.iter().all(|id| section.focus.exists(*id)));
                     assert!(allocated.windows(2).all(|pair|
@@ -4319,6 +4324,7 @@ fn w47_performance_measured_rows_keep_full_values_and_drawer_order_at_100_125_15
     let ids = [qa_id("perf-fg-effective"), qa_id("perf-thermals"), Id::new("w47-disabled-action-fixture")];
     for s in [1.0, 1.25, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let theme = ui::Theme::daylight();
@@ -4344,7 +4350,7 @@ fn w47_performance_measured_rows_keep_full_values_and_drawer_order_at_100_125_15
                 let tail = rows.next_rect(48.0);
                 rows.focus.item(rows.ui, ids[2], tail, rows.clip, rows.place);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(focus.current, Some(expected), "scale={s}");
             assert!(ids.iter().all(|id| focus.exists(*id)));
             let [status, thermals, tail] = ids.map(|id| ctx.read_response(id).unwrap().rect);

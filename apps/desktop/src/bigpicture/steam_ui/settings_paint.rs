@@ -82,8 +82,7 @@ mod w19_settings_scale_tests {
     fn w19_settings_readback_requires_a_nondiscarded_painted_pass() {
         let ctx = egui::Context::default();
         let mut passes = 0;
-        // This readback-only fixture has no renderer to upload its atlas deltas.
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             assert_eq!(settings_scale_readback(ctx), None);
             if ctx.current_pass_index() == 0 {
@@ -96,9 +95,9 @@ mod w19_settings_scale_tests {
                 assert_eq!(settings_scale_readback(ctx), Some((125, 1.0, 1.42, false)));
             }
             passes += 1;
-        }).textures_delta.clear();
+        }));
         assert_eq!(passes, 2);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             assert_eq!(settings_scale_readback(ctx), None);
             publish_settings_scale_readback(ctx, Some((100, f32::NAN, 1.42, false)));
@@ -106,14 +105,14 @@ mod w19_settings_scale_tests {
             publish_settings_scale_readback(ctx, Some((100, 1.0, 1.0, false)));
             publish_settings_scale_readback(ctx, None);
             assert_eq!(settings_scale_readback(ctx), None);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w50_settings_text_preview_lookup_uses_live_pass_and_clear_without_nested_lock() {
         let ctx = egui::Context::default();
         let mut passes = 0;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() == 0 {
                 publish_native_text_scale(ctx, 125);
@@ -133,17 +132,17 @@ mod w19_settings_scale_tests {
                 assert_eq!(native_text_scale_pct(ctx),125);
             }
             passes += 1;
-        }).textures_delta.clear();
+        }));
         assert_eq!(passes,2);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(settings_text_scale_pct(ui.ctx()),125);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w19_settings_text_preview_is_pass_local_and_preserves_legacy_saved_size() {
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             publish_native_text_scale(ctx, 125);
             assert_eq!(settings_text_scale_pct(ctx), 125);
@@ -163,10 +162,10 @@ mod w19_settings_scale_tests {
                     20.0 * (f32::from(expected) / 100.0));
                 assert_eq!(native_text_scale_pct(ctx), 125);
             }
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        }));
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(settings_text_scale_pct(ui.ctx()), 125);
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -1433,7 +1432,7 @@ fn w52_secondary_caption_scales_and_stays_in_its_existing_face() {
                 paint_secondary_button(ui.painter(), narrow, "Adjust external display colors",
                     FontId::proportional(16.0 * scale), true, SECONDARY_BASELINE * scale, scale);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(label) => Some((shape.clip_rect, label)),
                 _ => None,
@@ -2098,7 +2097,7 @@ mod tests {
                     row_surface: SpPalette::GREYNEUTRAL_6,
                 }.paint(ui.painter()),
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             out.shapes.into_iter().filter_map(|item| match item.shape {
                 egui::Shape::Path(path) => Some(path), _ => None
             }).collect::<Vec<_>>()
@@ -2170,7 +2169,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             paint_rail_divider(ui.painter(), rail, 40.0, inset, 2.0);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let expected = Rect::from_min_max(pos2(26.0, 39.0), pos2(82.0, 41.0));
         assert!(out.shapes.iter().any(|s| {
             matches!(&s.shape, egui::Shape::Rect(r)
@@ -2205,8 +2204,7 @@ mod tests {
             paint_switch_track(ui.painter(), track, SpPalette::SURFACE_TRANSLUCENT_15);
             paint_switch_thumb(ui.painter(), None, SpPalette::HIGH_EMPHASIS);
         });
-        // This test inspects paint geometry only; no atlas consumer runs.
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(
             out.shapes
                 .iter()
@@ -2246,7 +2244,7 @@ fn measured_category_descendants_follow_inner_flex_and_explicit_line_box() {
             assert!(galley.size().x <= 46.0);
         }
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
     let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(45.0, 44.0));
     let content = launcher_category_content(tiny, 220.0, 1.5, true);
     assert!(content.label.right() <= tiny.right());
@@ -2410,7 +2408,7 @@ fn settings_header_backdrop_and_topbar_policy_omit_wattage() {
             paint_footer_backdrop(ui.painter(), screen, rail, pane);
         },
     );
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
         egui::Shape::Rect(r) if r.rect == rail_top && r.fill == SpPalette::PROPERTIES_NAV_BG)));
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
@@ -2440,7 +2438,7 @@ fn solid_steamos_rail_icons_cover_all_25_categories_and_match_wireless_vector() 
             egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
             |ui| paint_rail_icon(ui.painter(), slot, icon, SpPalette::HIGH_EMPHASIS, SpPalette::PROPERTIES_NAV_BG),
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!out.shapes.is_empty(), "expected solid shapes for {icon:?}");
     }
     for key in [
@@ -2457,12 +2455,12 @@ fn solid_steamos_rail_icons_cover_all_25_categories_and_match_wireless_vector() 
         egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
         |ui| paint_internet_category(ui.painter(), slot, SpPalette::HIGH_EMPHASIS),
     );
-    inet.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut inet);
     let mut wire = ctx.run_ui(
         egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
         |ui| paint_wireless_geometry(ui.painter(), slot, SpPalette::HIGH_EMPHASIS, None),
     );
-    wire.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut wire);
     assert_eq!(inet.shapes.len(), wire.shapes.len());
 }
 
@@ -2480,7 +2478,7 @@ fn zoo_field_focus_card_button_shadow_and_calibrated_gap_unit() {
         idle_ink = paint_action_button_face(ui.painter(), btn, false, 1.0);
         focused_ink = paint_action_button_face(ui.painter(), btn.translate(vec2(0.0, 80.0)), true, 1.0);
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert_eq!(idle_ink, SpPalette::FIELD_LABEL);
     assert_eq!(focused_ink, SpPalette::GREYNEUTRAL_6);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape,
@@ -2522,7 +2520,7 @@ fn section_subheader_and_storage_bar_match_steamos_142_metrics() {
             s,
         );
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     // Subheader emits text with #DCDEDF and zero underline rects inside `first`.
     assert!(out.shapes.iter().any(|item| matches!(&item.shape,
         egui::Shape::Text(t) if t.galley.job.text == "Updates" && t.fallback_color == SpPalette::FIELD_LABEL)));
@@ -2547,7 +2545,7 @@ fn section_subheader_and_storage_bar_match_steamos_142_metrics() {
             s,
         );
     });
-    full_out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut full_out);
     let full_rects: Vec<_> = full_out.shapes.iter().filter_map(|item| match &item.shape {
         egui::Shape::Rect(r) if bar.intersects(r.rect) => Some(r),
         _ => None,
@@ -2588,7 +2586,7 @@ fn w52_settings_body_split_follows_current_scale_and_actual_chrome_bands() {
                     paint_columns(&p.with_clip_rect(header), hr, hp);
                     paint_footer_columns(&p.with_clip_rect(footer), fr, fp);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let nav: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                     egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_NAV_BG => Some(r.rect),
                     _ => None,
@@ -2615,7 +2613,7 @@ fn w52_settings_body_columns_discard_resize_and_unpainted_pass_never_reuse_split
     let header = Rect::from_min_max(screen.min, pos2(screen.right(), 85.0));
     let body = Rect::from_min_max(pos2(0.0, 85.0), pos2(screen.right(), 992.0));
     let mut passes = 0;
-    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         let p = ui.painter();
         assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), 384.0);
         let split = if ui.ctx().current_pass_index() == 0 { 527.0 } else { 448.0 };
@@ -2634,17 +2632,17 @@ fn w52_settings_body_columns_discard_resize_and_unpainted_pass_never_reuse_split
             assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), 384.0);
         }
         passes += 1;
-    }).textures_delta.clear();
+    }));
     assert_eq!(passes, 2);
     let rotated = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 1920.0));
     let rotated_head = Rect::from_min_max(rotated.min, pos2(rotated.right(), 85.0));
     let rotated_body = Rect::from_min_max(pos2(0.0, 85.0), pos2(rotated.right(), 1818.0));
-    ctx.run_ui(egui::RawInput { screen_rect: Some(rotated), ..Default::default() }, |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(rotated), ..Default::default() }, |ui| {
         assert_eq!(settings_chrome_columns(ui.ctx(), rotated_head, 216.0).0.right(), 216.0);
         let (rail, pane) = columns(rotated_body, 300.0);
         paint_settings_body_columns(ui.painter(), rail, pane);
         assert_eq!(settings_chrome_columns(ui.ctx(), rotated_head, 216.0).0.right(), 300.0);
-    }).textures_delta.clear();
+    }));
 }
 
 #[test]
@@ -2666,7 +2664,7 @@ fn footer_seam_blur_applies_only_to_footer_strip_and_rail_divider_snaps_to_physi
         paint_footer_columns(ui.painter(), fr, fp);
         paint_rail_divider(ui.painter(), br, 216.5, 30.9, 1.0);
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     // Only the footer strip emits the Gaussian seam blur mesh; body & header stay razor-sharp.
     let blur_meshes: Vec<_> = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).collect();
     assert_eq!(blur_meshes.len(), 1);
@@ -2693,7 +2691,7 @@ fn w98_reference_rail_rule_is_one_native_pixel_and_ignores_invalid_ranges() {
         paint_rail_divider(ui.painter(), rail, 307.43, 200.0, 1.42);
         paint_rail_divider(ui.painter(), rail, f32::NAN, 44.0, 1.42);
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     let rules = out.shapes.iter().filter_map(|s| match &s.shape {
         egui::Shape::Rect(r) if r.fill == SpPalette::FIELD_SEPARATOR => Some(r.rect),
         _ => None,
@@ -2768,7 +2766,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
         paint_card(ui.painter(), flow.row(682.0, 46.5), false, 1.0);
         paint_footer_columns(ui.painter(), fr, fp);
     });
-    out_scroll.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out_scroll);
     let scroll_mesh = out_scroll.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Mesh(m) => Some(m),
         _ => None,
@@ -2785,7 +2783,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
         paint_card(ui.painter(), flow.row(200.0, 46.5), false, 1.0);
         paint_footer_columns(ui.painter(), fr, fp);
     });
-    out_short.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out_short);
     let short_mesh = out_short.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Mesh(m) => Some(m),
         _ => None,
@@ -2797,7 +2795,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
 #[test]
 fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
     let ctx = egui::Context::default();
-    ctx.run_ui(egui::RawInput::default(), |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
         for t in [100u8, 110, 120, 130, 140, 150] {
             publish_native_text_scale(ui.ctx(), t);
             for view in [85u8, 100, 115, 130, 150] {
@@ -2810,7 +2808,7 @@ fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
                 assert!((format.line_height.unwrap() - 22.0 * scale).abs() < 0.005);
             }
         }
-    }).textures_delta.clear();
+    }));
 }
 
 #[cfg(test)]

@@ -1967,6 +1967,7 @@ mod tests {
         let flags = super::super::settings::SharedFlags::default();
         let mut profile = super::Profile::new(flags.clone());
         let egui = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&egui);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
@@ -1984,7 +1985,7 @@ mod tests {
             profile.on_navigate("profile", profile_arg);
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             let mut output = egui.run_ui(egui::RawInput::default(), |ui| profile.page("profile", ui, &mut ctx));
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let mut page = false;
             let mut showcases = false;
             while let Ok(command) = rx.try_recv() {

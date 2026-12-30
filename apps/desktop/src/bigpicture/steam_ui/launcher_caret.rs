@@ -168,6 +168,7 @@ mod tests {
     #[test]
     fn m24s_long_search_replacement_caret_tracks_exact_clipped_galley_at_all_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let text = format!("{}\u{1f469}\u{200d}\u{1f680}\u{4eba}Z", "\u{4f60}\u{597d}".repeat(60));
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -194,12 +195,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w33_shared_launcher_caret_reads_multibyte_scalar_not_byte_offsets() {
         let context = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             let text = "\u{00e9}X\u{00f6}Y";
             assert_eq!(text.len(), 6);
@@ -219,8 +221,7 @@ mod tests {
             assert_eq!(launcher_caret_from_paint(text, &galley, origin,
                 egui::pos2(origin.x + galley.size().x + 50.0, y)), 4);
         });
-        // This measurement-only fixture has no texture renderer.
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -231,6 +232,7 @@ mod tests {
         ];
         for (scale, dpr) in [(1.25, 1.0), (1.25, 1.25), (1.5, 1.5), (1.42, 1.42)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(dpr);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for (text, stops) in tests {
@@ -250,7 +252,7 @@ mod tests {
                     }
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         assert_eq!(osk_cluster("X\u{0628}\u{08f0}\u{062a}Z", 2, false), Some((1, 3)));
     }
@@ -258,6 +260,7 @@ mod tests {
     #[test]
     fn w33_shared_launcher_caret_keeps_scalar_cluster_stops() {
         let context = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             for arrow in ['\u{2194}', '\u{2195}'] {
                 let text = format!("A\u{301}\u{1f642}\u{200d}{arrow}\u{fe0f}\u{6587}\u{1f1fa}\u{1f1f8}Z");
@@ -290,7 +293,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -329,6 +332,7 @@ mod tests {
         let terminal = text.chars().count();
         for (scale, dpr) in [(0.85, 1.0), (1.0, 1.0), (1.25, 1.25), (1.42, 1.42), (1.5, 1.5)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(dpr);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let galley = ui.painter().layout_no_wrap(
@@ -358,7 +362,7 @@ mod tests {
                 let after = egui::pos2(origin.x + local_x(terminal), field.center().y);
                 assert_eq!(launcher_caret_from_paint(&text, &galley, origin, after), terminal);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 }

@@ -1907,6 +1907,7 @@ fn paint_chord_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     fn viewport(w: f32, h: f32) -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
@@ -2130,6 +2131,7 @@ mod tests {
         for text in [1.0, 1.25, 1.5] {
             for corner in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let header = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + 78.0));
                 let footer = Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - 78.0), viewport.max);
                 let stack = LauncherToastStack { viewport, width: 540.0, scale: 1.5, text, corner };
@@ -2164,11 +2166,11 @@ mod tests {
                     stack.paint(ui.ctx(), cards, band, false);
                     assert_eq!(ui.ctx().memory(|memory| memory.focused()), focus_before);
                 });
+                textures.finish(&mut output);
                 let painted: Vec<_> = output.shapes.iter().filter(|shape|
                     matches!(shape.shape, egui::Shape::Text(_)) && shape.clip_rect.is_positive()).collect();
                 assert!(!painted.is_empty());
                 assert!(painted.iter().all(|shape| band.expand(0.01).contains_rect(shape.clip_rect)));
-                output.textures_delta.clear();
             }
         }
     }
@@ -2176,6 +2178,7 @@ mod tests {
     #[test]
     fn w52_launcher_burst_respects_current_hud_focus_and_both_chrome_edges() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let notices = [
             LauncherToastCopy { title: "Controller connected".into(), body: "Synthetic input".into(), elapsed: 500 },
@@ -2227,6 +2230,7 @@ mod tests {
                     stack.paint(ui.ctx(),cards,band,true);
                     assert_eq!(ui.ctx().memory(|m|m.focused()),before);
                 });
+                textures.finish(&mut output);
                 let (band,n)=witness.unwrap();
                 let titles=["Controller connected","Recording saved","Download complete"];
                 for title in titles.iter().take(n.min(3)) {
@@ -2238,7 +2242,6 @@ mod tests {
                     assert!(band.expand(0.5).contains_rect(shape.clip_rect));
                     assert!(hud.is_none_or(|h| !shape.clip_rect.shrink(0.01).intersects(h)));
                 }
-                output.textures_delta.clear();
             }
         }
     }
@@ -2272,6 +2275,7 @@ mod tests {
     fn four_corner_stack_stays_inside_and_reduced_motion_only_disables_travel() {
         // Check the actual clipped paint receipt, independently of the pose sampler.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(57.0, 31.0), vec2(1280.0, 720.0));
         let entry = toast_opacity(100, 5000);
         assert!(0.0 < entry && entry < 1.0);
@@ -2299,7 +2303,7 @@ mod tests {
                         assert_eq!(shown.left() < next.left(), anchor.x() == egui::Align::Min);
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -2370,6 +2374,7 @@ mod tests {
     #[test]
     fn w120_game_toast_draws_css_entry_then_only_fades_and_sleeps_during_hold() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let vp = viewport(1024.0, 576.0);
         let anchor = Align2::RIGHT_BOTTOM;
         let base = compute_toast_rect_in_corner(vp, anchor, 0.0);
@@ -2393,7 +2398,7 @@ mod tests {
                 assert_eq!(visible.right(), expected.intersect(vp).right());
                 assert_eq!(visible.top(), base.top());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
                 if r.fill == COLOR_PANEL_BG.gamma_multiply(pose.alpha)
                 && (r.rect.left() - expected.left()).abs() < 0.02 && r.rect.top() == base.top()
@@ -2508,6 +2513,7 @@ mod tests {
 
         // Exercise paint_steam_toast with SystemFeedback (icons::BELL badge).
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let vp = viewport(1280.0, 720.0);
         let raw = egui::RawInput {
             screen_rect: Some(vp),
@@ -2517,7 +2523,7 @@ mod tests {
             let painted = paint_steam_toast(ui.painter(), vp, &empty_title);
             assert!(painted.is_some());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 
@@ -2639,6 +2645,7 @@ mod tests {
     #[test]
     fn w52_screenshot_painter_only_draws_a_chord_with_the_return_caption() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // Register the painter's named weights without probing installed fonts.
         let mut fonts = egui::FontDefinitions::default();
         let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -2657,6 +2664,7 @@ mod tests {
                 rect = Some(layout.cells[SCREENSHOT_CHORD_INDEX].rect);
                 assert_eq!(ui.ctx().memory(|m| m.focused()), focused);
             });
+            textures.finish(&mut out);
             let rect = rect.expect("screenshot row painted");
             let texts: Vec<&str> = out.shapes.iter()
                 .filter(|shape| rect.contains_rect(shape.clip_rect) && shape.clip_rect.is_positive())
@@ -2674,7 +2682,6 @@ mod tests {
             assert_eq!(texts.contains(&paint::GlyphFamily::Xbox.shoulder_glyphs().1), glyph);
             assert_eq!(texts.contains(&"+"), glyph);
             assert!(!texts.contains(&i18n::t!("Screenshot")));
-            out.textures_delta.clear();
         }
     }
 

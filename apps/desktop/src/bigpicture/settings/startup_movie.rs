@@ -1173,6 +1173,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w52_saver_source_projection_does_not_invent_writers_or_screenshot_access() {
@@ -1273,6 +1274,7 @@ mod tests {
         assert_ne!(scope.key(Id::new("screen-saver"),"saver-recent-art"),
             Scope{visit:7,..scope}.key(Id::new("screen-saver"),"saver-recent-art"));
         let context=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut out=context.run_ui(Default::default(),|ui|{
             for scale in [1.0f32,1.25,1.5] {
                 let bounds=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.0,44.0));
@@ -1288,7 +1290,7 @@ mod tests {
                 assert!(row.contains(geom.track.center())); // actual shared pointer target
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     fn entry(id: u64, app: u32, url: &str) -> ProfileItemChoice {

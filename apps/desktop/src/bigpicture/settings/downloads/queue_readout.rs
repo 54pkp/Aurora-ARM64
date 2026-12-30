@@ -2269,6 +2269,7 @@ mod tests {
         assert!(properties_integrity_intent(&view, true, true).is_none(), "no invented cancel ticket");
 
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
         let mut bp=BigPicture::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,700.0));
@@ -2292,7 +2293,7 @@ mod tests {
                 result=Some(properties_integrity_permitted(&bp,ui,Some(intent),presentation,row,rect,clip,
                     hit.activated,controller_before,true));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert!(!draw(&first,screen,false,Some(shown)));

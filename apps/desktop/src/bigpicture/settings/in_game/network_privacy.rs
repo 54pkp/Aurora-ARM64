@@ -532,7 +532,7 @@ mod tests {
             assert_eq!(dropdown.close(ctx), Some((OVERLAY, row_id(KEY))));
             assert!(dropdown.fresh.is_none());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]

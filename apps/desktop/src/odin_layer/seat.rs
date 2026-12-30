@@ -567,6 +567,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     #[test]
     fn touch_masks_pointer_events_but_not_motion_or_leave_tracking() {
@@ -662,22 +663,25 @@ mod tests {
     #[test]
     fn w52_seat_touch_owner_pointer_cancel_balances_egui_without_click() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut input = Input::default();
         let at = pos(60.0, 60.0);
         input.on_pointer_enter(1);
         let motion = input.pointer_position(Some(at)).unwrap();
         let primary = input.pointer_button(0x110, true).unwrap();
         let secondary = input.pointer_button(0x111, true).unwrap();
-        ctx.run_ui(egui::RawInput { events: vec![motion, primary, secondary], ..Default::default() }, |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput { events: vec![motion, primary, secondary], ..Default::default() }, |ui| {
             ui.input(|i| assert!(i.pointer.primary_down() && i.pointer.button_down(PointerButton::Secondary)));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { events: input.on_pointer_leave(), ..Default::default() }, |ui| {
+        });
+        textures.finish(&mut frame_output);
+        let mut frame_output = ctx.run_ui(egui::RawInput { events: input.on_pointer_leave(), ..Default::default() }, |ui| {
             ui.input(|i| {
                 assert!(!i.pointer.any_click() && !i.pointer.any_down());
                 assert!(i.pointer.button_released(PointerButton::Primary));
                 assert!(i.pointer.button_released(PointerButton::Secondary));
             });
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame_output);
         input.on_pointer_enter(2);
         assert!(input.pointer_position(Some(at)).is_some());
         // A duplicate Down and both former releases cannot claim a new row.
@@ -686,9 +690,10 @@ mod tests {
         assert!(input.pointer_button(0x111, false).is_none());
         let down = input.pointer_button(0x110, true).unwrap();
         let up = input.pointer_button(0x110, false).unwrap();
-        ctx.run_ui(egui::RawInput { events: vec![down, up], ..Default::default() }, |ui| {
+        let mut frame_output = ctx.run_ui(egui::RawInput { events: vec![down, up], ..Default::default() }, |ui| {
             ui.input(|i| assert!(i.pointer.button_clicked(PointerButton::Primary)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut frame_output);
     }
 
     #[test]

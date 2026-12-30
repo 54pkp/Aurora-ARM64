@@ -442,6 +442,7 @@ mod friends_window_hygiene_tests {
 
         let viewport = egui::ViewportId::from_hash_of("friends-window");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut raw = egui::RawInput { viewport_id: viewport, focused: true,
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
             ..Default::default() };
@@ -449,7 +450,7 @@ mod friends_window_hygiene_tests {
         let mut fw = FriendsWindow { open: true, chat: Some(ChatTarget::Friend(peer)), ..Default::default() };
         let theme = ui::Theme::default();
         let mut text = String::new();
-        ctx.run_ui(raw.clone(), |ui| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
             fw.notice_visit = ui.ctx().cumulative_frame_nr();
             fw.notice_viewport = Some(ui.ctx().viewport_id());
             let (action, receipt) = crate::builtin::community::chat_body_visible(
@@ -459,13 +460,15 @@ mod friends_window_hygiene_tests {
             assert!(fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
             assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer+1), true));
             assert!(fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         raw.viewports.get_mut(&viewport).unwrap().minimized = Some(true);
-        ctx.run_ui(raw.clone(), |ui| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
             assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         raw.viewports.get_mut(&viewport).unwrap().minimized = Some(false);
-        ctx.run_ui(raw.clone(), |ui| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
             assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
             fw.notice_visit = ui.ctx().cumulative_frame_nr();
             fw.notice_viewport = Some(ui.ctx().viewport_id());
@@ -478,7 +481,8 @@ mod friends_window_hygiene_tests {
             assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
             fw.open = true;
             assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
     use super::*;
 

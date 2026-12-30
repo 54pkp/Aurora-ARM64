@@ -943,6 +943,7 @@ mod tests {
         let mut actions = Vec::new();
         let cx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
         let egui_ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = egui_ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 600.0))),
@@ -950,7 +951,7 @@ mod tests {
             },
             |ui| v.device_page(ui, &theme, &cx, None),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // A dynamic-only archive (with zero static groups) is still visible instead of silently dropped.
         let mut only_dyn = Library::default();

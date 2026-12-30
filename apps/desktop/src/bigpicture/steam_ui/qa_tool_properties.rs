@@ -686,6 +686,7 @@ mod tests {
     #[test]
     fn w124_result_is_the_complete_actual_glyph_not_title_or_overlap() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_max(egui::pos2(20.,20.),egui::pos2(240.,64.));
         let mut proof = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.,180.))), ..Default::default() }, |ui| {
@@ -704,7 +705,7 @@ mod tests {
             p.text(rect.center(),egui::Align2::CENTER_CENTER,"Last check fixture",egui::FontId::proportional(13.),egui::Color32::WHITE);
             assert!(probe(rect,"Last check fixture").is_none(), "ambiguous result");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let proof = proof.unwrap();
         let mut single: Vec<_> = out.shapes.into_iter().filter(|e| matches!(&e.shape, Shape::Text(t) if proof.glyph.ptr_eq(&std::sync::Arc::downgrade(&t.galley)))).take(1).collect();
         assert!(proof.retained(&single));

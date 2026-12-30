@@ -959,6 +959,7 @@ mod tests {
     #[test]
     fn w52_theme_entry_exact_scope_connection_and_one_shot_shelf() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,480.0));
         let mut points = Points::default();
         let legacy=theme_session_fixture(7,9,0);
@@ -976,7 +977,8 @@ mod tests {
             points.shelf=Shelf::Kind(class::AVATAR);
             assert!(!points.choose_theme_entry(Some((native.scope,0)),None));
             assert_eq!(points.shelf,Shelf::Kind(class::AVATAR),"do not reselect the entry after user navigation");
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
             let ctx=ui.ctx();
             Store::route_native_points_input(ctx,7,9,12,true,false,&mut Vec::new());
@@ -984,7 +986,8 @@ mod tests {
             assert!(!points.choose_theme_entry(Some((ordinary.scope,0)),None));
             assert_eq!(points.shelf,Shelf::Featured,"ordinary Points visit does not inherit a Settings category");
             Store::route_native_theme_points_entry(ctx,7,9,13,14,true);
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
             let ctx=ui.ctx();
             Store::route_native_points_input(ctx,7,9,14,true,false,&mut Vec::new());
@@ -997,13 +1000,15 @@ mod tests {
             points.retire_context(true);
             assert_eq!(points.shelf,Shelf::Featured);
             assert!(points.theme_visit.is_none());
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_theme_entry_denial_reconnect_offline_back_and_generation_retire() {
         let state=theme_session_fixture(7,9,13);
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let ctx=ui.ctx();
@@ -1030,13 +1035,15 @@ mod tests {
             let entry=NativeThemeEntry{scope:native.scope,connection_floor:13,shelf:Shelf::Kind(class::KEYBOARD),frame:1};
             assert!(advance_theme_entry(entry,native.scope,3,true).is_none());
             assert!(advance_theme_entry(entry,native.scope,2,false).is_none());
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_theme_entry_real_reconnect_gap_and_late_shelf_reply_are_retired() {
         use client::Event;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut state=theme_session_fixture(7,9,0);
         let mut points=Points::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
@@ -1080,12 +1087,14 @@ mod tests {
             state.apply(&Event::Link(client::Link::Offline));
             state.apply(&Event::Link(client::Link::Online));
             assert!(Store::native_theme_points_session(&state).is_none());
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w49_native_points_child_back_and_family_scope_do_not_replay() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let ctx=ui.ctx();let mut p=vec![(Press::A,false)];
@@ -1093,27 +1102,31 @@ mod tests {
             assert!(p.is_empty());
             let n=native_frame(ctx).unwrap();assert!(n.confirm&&!n.back);
             ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false),(Press::Move(Dir::Right),false)];
             Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
             let n=native_frame(ctx).unwrap();assert!(n.back&&!n.confirm&&n.dir.is_none());assert!(p.is_empty());
             ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:false}));
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let ctx=ui.ctx();let mut p=vec![(Press::B,false)];
             Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
             assert_eq!(p,[(Press::B,false)]);assert!(!native_frame(ctx).unwrap().back);
             let n=native_frame(ctx).unwrap();
             ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false)];
             Store::route_native_points_input(ctx,7,10,11,true,true,&mut p);
             assert_eq!(p,[(Press::B,false)]);
             assert!(Store::native_points_restricted(ctx)&&!Store::native_points_allowed(ctx));
             assert!(!native_frame(ctx).unwrap().back);
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]

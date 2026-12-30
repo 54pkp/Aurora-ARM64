@@ -83,7 +83,8 @@ mod w45_recording_preferences {
     #[test]
     fn w45_recording_long_failure_wraps_at_150_percent() {
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             let font = egui::FontId::proportional(12.0 * 1.5);
             let width = 216.0;
@@ -94,7 +95,8 @@ mod w45_recording_preferences {
             assert!(layout.size().y > line.size().y);
             assert!(layout.size().x <= width + 1.0);
             assert!(!layout.elided);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 }
 

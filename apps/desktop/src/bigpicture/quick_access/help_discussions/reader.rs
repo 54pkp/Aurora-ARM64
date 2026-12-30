@@ -1089,6 +1089,7 @@ mod tests {
     fn w52_qam_group_view_real_native_pad_touch_and_back_at_scales() {
         for scale in [1.0,1.25,1.42,1.5] {
             let ctx=Context::default();ui::install_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
             let full=Rect::from_min_size(pos2(0.0,0.0),vec2(540.0,800.0));
             let mut v=View::default();let s=scope(1);v.observe(Some(s),Access::Ready,origin());
             let mut focus=Focus::default();let theme=Theme::daylight();
@@ -1104,7 +1105,7 @@ mod tests {
                     focused=rows.focus.focused().map(|(r,_)|r);
                 });
                 assert!(!out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(_))));
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (nav,focused)
             };
             let id=v.action_id(Action::Load);
@@ -1232,6 +1233,7 @@ mod tests {
         let title="多语言 Norsk déjà vu información русский ".repeat(12);
         for scale in [1.0,1.25,1.42,1.5] {
             let ctx=Context::default();ui::install_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(250.0,620.0));let theme=Theme::daylight();
             let mut v=View::default();let s=scope(1);v.observe(Some(s),Access::Ready,origin());
             let ticket=load(&mut v);let current=page(ticket.read(),title.trim());v.complete(ticket,Ok(&current));
@@ -1248,7 +1250,7 @@ mod tests {
             assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
                 if text.galley.job.text==title.trim() && !text.galley.elided)));
             assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 }

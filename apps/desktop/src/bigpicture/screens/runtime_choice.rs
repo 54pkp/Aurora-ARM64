@@ -1733,6 +1733,7 @@ mod tests {
     #[test]
     fn w51_runtime_long_version_and_status_keep_complete_stable_row_bounds() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let prefix = "Synthetic-Proton-very-long-identical-build-prefix-".repeat(2);
         let a = format!("{}-aarch64", &prefix[..80]);
@@ -1763,7 +1764,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     fn synthetic_registration(key:&str,app:AppId,arm64:bool,version:u64,issue:Option<Issue>)->CatalogChoice {
@@ -1891,6 +1892,7 @@ mod tests {
         assert_ne!(rows[0].label,rows[1].label);
         assert!(rows[0].label.contains(rows[0].check.choice.as_ref().unwrap().as_str()));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,720.0))),
             ..Default::default()},|ui|{
             for s in [1.0,1.25,1.42,1.5] {
@@ -1902,7 +1904,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2053,6 +2055,7 @@ mod tests {
     #[test]
     fn w52_runtime_returns_to_long_list_row_after_short_review_and_catalog_repaint() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let key = Id::new("runtime-origin-test");
         let visit = key.with(("copy", 7, 12));
         let opener = visit.with("last-catalog-choice");
@@ -2083,12 +2086,13 @@ mod tests {
             assert!(bounds.contains_rect(reloaded.translate(vec2(0.0, -sc.target))));
             assert!(take_review_origin(ui, key).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_runtime_failed_catalog_falls_back_to_retry_without_using_old_geometry() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let key = Id::new("runtime-failed-origin-test");
         let visit = key.with("session");
         let opener = visit.with("old registration");
@@ -2114,7 +2118,7 @@ mod tests {
             assert_eq!(bp.scroller("page").target, 75.0);
             assert!(!bp.focus.controller_press_on(retry));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2500,6 +2504,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -2519,7 +2524,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()

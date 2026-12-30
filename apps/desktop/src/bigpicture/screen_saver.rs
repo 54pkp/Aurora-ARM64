@@ -1762,6 +1762,7 @@ mod tests {
     fn w52_saver_touch_release_never_activates_returned_row() {
         use egui::{Modifiers, PointerButton, TouchPhase};
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let now = Instant::now();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
         let row = egui::Rect::from_min_size(egui::pos2(24.0, 32.0), egui::vec2(180.0, 56.0));
@@ -1775,9 +1776,10 @@ mod tests {
         let mut saver = Saver::default();
         saver.fence.begin();
         let mut time = 0u64;
-        let mut frame = |events: Vec<Event>, blocked: bool, clicked: bool| {
+        let mut frame = |textures: &mut crate::test_textures::FrameTextures,
+                         events: Vec<Event>, blocked: bool, clicked: bool| {
             time += 50;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, time: Some(time as f64 / 1000.0),
                 events, ..Default::default()
             }, |ui| {
@@ -1788,16 +1790,17 @@ mod tests {
                 if disabled { ui.disable(); }
                 let response = ui.interact(row, Id::new("w52-saver-return-row"), egui::Sense::click());
                 assert_eq!(response.clicked(), clicked);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         };
-        frame(vec![Event::PointerMoved(point), touch(TouchPhase::Start), pointer(true)], true, false);
-        frame(vec![], true, false);
-        frame(vec![touch(TouchPhase::End), pointer(false)], true, false);
-        frame(vec![], true, false);
-        frame(vec![], false, false);
+        frame(&mut textures, vec![Event::PointerMoved(point), touch(TouchPhase::Start), pointer(true)], true, false);
+        frame(&mut textures, vec![], true, false);
+        frame(&mut textures, vec![touch(TouchPhase::End), pointer(false)], true, false);
+        frame(&mut textures, vec![], true, false);
+        frame(&mut textures, vec![], false, false);
         // A genuinely new touch after the neutral fence still activates.
-        frame(vec![touch(TouchPhase::Start), pointer(true)], false, false);
-        frame(vec![touch(TouchPhase::End), pointer(false)], false, true);
+        frame(&mut textures, vec![touch(TouchPhase::Start), pointer(true)], false, false);
+        frame(&mut textures, vec![touch(TouchPhase::End), pointer(false)], false, true);
     }
 
     #[test]

@@ -441,6 +441,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+use crate::test_textures::FrameTextures;
     use super::*;
     fn scope() -> Scope { Scope { account: 1, login: 2, drawer: 3, visit: 4 } }
     fn copy_visit(s: Scope, online: bool) -> help_discussions::Visit {
@@ -465,6 +466,7 @@ mod tests {
     #[test]
     fn w51_live_report_caret_stays_outside_both_keyboard_docks() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::pos2(31.0, 17.0), egui::vec2(640.0, 420.0));
         let text = "Step one\n設定とヘルプ\n".repeat(35);
@@ -486,7 +488,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(draft_band(screen, screen.height(), false, 2.0).is_none());
     }
 
@@ -539,13 +541,14 @@ mod tests {
         let theme = ui::Theme::daylight();
         for controller in [false, true] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut flow = Flow::default();
             flow.observe(Some(scope()), true);
             assert!(flow.open());
             flow.restore_draft("retained synthetic draft".into());
 
-            let paint = |flow: &mut Flow, now: f64, events: Vec<Event>, opening: bool, pad_back: bool| {
+            let mut paint = |flow: &mut Flow, now: f64, events: Vec<Event>, opening: bool, pad_back: bool| {
                 let mut out = ctx.run_ui(egui::RawInput {
                     focused: true,
                     screen_rect: Some(screen),
@@ -562,7 +565,7 @@ mod tests {
                     flow.capture_text(ui.ctx(), true);
                     flow.draw_editor(ui, screen, 1.5, &theme, now, true);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             };
 
             paint(&mut flow, 1.0, vec![key(Key::Escape, false), key(Key::Enter, false)], true, false);
@@ -666,6 +669,7 @@ mod tests {
     #[test]
     fn w50_report_editor_preserves_multiline_repro_paste_without_advancing() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
         let theme = ui::Theme::daylight();
@@ -674,7 +678,7 @@ mod tests {
         assert!(flow.open());
         flow.restore_draft("replace this draft".into());
 
-        let frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
+        let mut frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
             let mut out = ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
@@ -689,7 +693,7 @@ mod tests {
                 flow.capture_text(ui.ctx(), true);
                 flow.draw_editor(ui, screen, 1.0, &theme, now, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         // The default Steam private keyboard has a real 160 ms input
         // arming gate. Give each simulated frame the same monotonic
@@ -735,6 +739,7 @@ mod tests {
     #[test]
     fn w51_multiline_only_paste_owns_done_and_back_preserves_unsent_draft() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
         let theme = ui::Theme::daylight();
@@ -742,7 +747,7 @@ mod tests {
         flow.observe(Some(scope()), true);
         assert!(flow.open());
         flow.restore_draft("prior unsent".into());
-        let frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
+        let mut frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
             let mut out = ctx.run_ui(egui::RawInput {
                 focused: true, screen_rect: Some(screen), time: Some(now), events,
                 ..Default::default()
@@ -752,7 +757,7 @@ mod tests {
                 flow.capture_text(ui.ctx(), true);
                 flow.draw_editor(ui, screen, 1.0, &theme, now, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         frame(&mut flow, 2.0, vec![], true, &[]);
         frame(&mut flow, 2.02, vec![], false, &[]);
@@ -771,6 +776,7 @@ mod tests {
 
     struct W52ReportLanguage {
         ctx: Context,
+        textures: FrameTextures,
         screen: Rect,
         theme: ui::Theme,
     }
@@ -784,6 +790,7 @@ mod tests {
             );
             Self {
                 ctx,
+                textures: FrameTextures::default(),
                 screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)),
                 theme: ui::Theme::daylight(),
             }
@@ -797,7 +804,7 @@ mod tests {
             self.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_osk_prefs"), prefs));
         }
 
-        fn frame(&self, flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]) {
+        fn frame(&mut self, flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]) {
             let mut input = Some((open, presses));
             let mut out = self.ctx.run_ui(egui::RawInput {
                 focused: true,
@@ -821,10 +828,10 @@ mod tests {
                 flow.capture_text(ui.ctx(), true);
                 flow.draw_editor(ui, self.screen, 1.0, &self.theme, now, true);
             });
-            out.textures_delta.clear();
+            self.textures.finish(&mut out);
         }
 
-        fn settle(&self, flow: &mut Flow, t: f64) {
+        fn settle(&mut self, flow: &mut Flow, t: f64) {
             self.frame(flow, t, vec![], true, &[]);
             self.frame(flow, t + 0.02, vec![], false, &[]);
             self.frame(flow, t + 0.25, vec![], false, &[]);
@@ -832,7 +839,7 @@ mod tests {
 
         fn globe() -> egui::Id { egui::Id::unique(("bp-osk-k", 4usize, 1usize)) }
 
-        fn press_globe(&self, flow: &mut Flow, t: f64) {
+        fn press_globe(&mut self, flow: &mut Flow, t: f64) {
             let editor = flow.editor.as_mut().unwrap();
             assert!(editor.keyboard.focus.exists(Self::globe()), "Globe must be painted and registered");
             editor.keyboard.focus.current = Some(Self::globe());
@@ -842,7 +849,7 @@ mod tests {
 
     #[test]
     fn w52_report_english_globe_accepts_enabled_chinese_and_preserves_multiline_draft() {
-        let h = W52ReportLanguage::new();
+        let mut h = W52ReportLanguage::new();
         h.allow_chinese(true);
         let mut flow = Flow::default();
         flow.observe(Some(scope()), true);
@@ -867,7 +874,7 @@ mod tests {
 
     #[test]
     fn w52_report_globe_obeys_disabled_and_live_revoked_chinese() {
-        let h = W52ReportLanguage::new();
+        let mut h = W52ReportLanguage::new();
         h.allow_chinese(false);
         let mut flow = Flow::default();
         flow.observe(Some(scope()), true);
@@ -892,7 +899,7 @@ mod tests {
 
     #[test]
     fn w52_report_reopened_scope_does_not_inherit_chinese_or_old_input() {
-        let h = W52ReportLanguage::new();
+        let mut h = W52ReportLanguage::new();
         h.allow_chinese(true);
         let mut flow = Flow::default();
         let owner = scope();

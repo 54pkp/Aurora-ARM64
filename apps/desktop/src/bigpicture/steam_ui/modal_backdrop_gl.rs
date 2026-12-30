@@ -1544,6 +1544,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn m27a_modal_callback_rejects_old_size_same_dpr_and_stale_frame_or_pass() {
@@ -1561,20 +1562,21 @@ mod tests {
         // The real egui run_ui counters advance after the plan, before
         // the renderer receives the callback; a later scene is not accepted.
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut planned = None;
         let mut output = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
             let c = ui.ctx();
             planned = RootCallbackStamp::new(c.cumulative_frame_nr(), c.cumulative_pass_nr(),
                 c.input(|i| i.viewport_rect()), c.pixels_per_point());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let planned = planned.unwrap();
         let done = (ctx.cumulative_frame_nr_for(ViewportId::ROOT),
             ctx.cumulative_pass_nr_for(ViewportId::ROOT));
         assert!(planned.permits(done.0, done.1, planned.root_size_px, planned.ppp));
         let mut next = ctx.run_ui(RawInput { screen_rect: Some(root.with_max_x(360.0)),
             ..Default::default() }, |_| {});
-        next.textures_delta.clear();
+        textures.finish(&mut next);
         assert!(!planned.permits(ctx.cumulative_frame_nr_for(ViewportId::ROOT),
             ctx.cumulative_pass_nr_for(ViewportId::ROOT), planned.root_size_px, planned.ppp));
     }
@@ -1766,6 +1768,7 @@ mod tests {
         let veil = Color32::from_black_alpha(179);
         for (has_glow, allow_blur) in [(false, true), (true, true), (true, false)] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let _owner = PowerBackdrop::new(&ctx, has_glow);
             // A new scene on each pass: verify actual vendor callback type and
             // paint order, not a CPU surrogate or a demand for a GL device.
@@ -1776,7 +1779,7 @@ mod tests {
                     paint_launcher_qam_backdrop(&p, bounds, 60.0, 1.0, 1.0, allow_blur);
                     p.rect_filled(panel, 0.0, Color32::MAGENTA);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let ink = |color| out.shapes.iter().position(|shape| {
                     matches!(&shape.shape, Shape::Rect(r) if r.fill == color)
                 }).unwrap();
@@ -1806,6 +1809,7 @@ mod tests {
         // Left Main Menu shares the same BackgroundGlass Glow transport on the right exposed canvas.
         let right_exposed = Rect::from_min_max(pos2(45.0, bounds.top()), bounds.max);
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let _owner = PowerBackdrop::new(&ctx, true);
         let mut menu_out = ctx.run_ui(RawInput::default(), |ui| {
             let p = ui.painter().with_clip_rect(bounds);
@@ -1818,7 +1822,7 @@ mod tests {
             );
             p.rect_filled(bounds, 0.0, veil);
         });
-        menu_out.textures_delta.clear();
+        textures.finish(&mut menu_out);
         let cb_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
             Shape::Callback(m) if m.rect == right_exposed && m.callback.is::<CallbackFn>())).unwrap();
         let dim_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
@@ -1835,6 +1839,7 @@ mod tests {
         let chrome = Color32::from_rgba_unmultiplied(20, 34, 49, 127);
         for (has_glow, ordinary) in [(true, true), (false, true), (true, false)] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let _owner = PowerBackdrop::new(&ctx, has_glow);
             for (extent, base) in [
                 (0.0_f32, Color32::BLUE), (0.45, Color32::GREEN),
@@ -1856,7 +1861,7 @@ mod tests {
                     }
                     p.rect_filled(footer, 0.0, chrome);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let expected = if extent <= 0.0 {
                     vec![]
                 } else if ordinary {
@@ -1941,6 +1946,7 @@ mod tests {
     fn w39_side_glass_pair_requires_adjacent_same_pass_footer() {
         use egui::{RawInput, pos2};
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let _gl = PowerBackdrop::new(&ctx, true);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 120.0));
         let body = Rect::from_min_max(pos2(60.0, 0.0), pos2(200.0, 100.0));
@@ -1964,7 +1970,7 @@ mod tests {
                 assert_eq!(previous.pair.load(Ordering::Acquire), !intervening);
                 assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(),
                 if intervening {1}else{2});
         }
@@ -1974,6 +1980,7 @@ mod tests {
     fn w47_short_body_and_taller_footer_share_one_current_pre_glass_source() {
         use egui::{RawInput, pos2};
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let _gl = PowerBackdrop::new(&ctx, true);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(207.0, 111.0));
         let body = Rect::from_min_max(pos2(42.0, 45.0), pos2(207.0, 74.0));
@@ -1994,7 +2001,7 @@ mod tests {
                 assert_eq!(prior.pair.load(Ordering::Acquire), pass != 1);
                 assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(),
                 if pass==1 {1}else{2});
         }
@@ -2007,6 +2014,7 @@ mod tests {
         let body = full.with_max_y(200.0);
         for has_glow in [false, true] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let _gl = PowerBackdrop::new(&ctx, has_glow);
             for (scale, extent, valid) in [(1.0, 0.025, false), (1.25, 1.0, true),
                 (6.0, 1.0, false), (1.5, 0.5, true)]
@@ -2022,7 +2030,7 @@ mod tests {
                     let planned = ctx.data(|d| d.get_temp::<SideMarker>(key));
                     assert_eq!(planned.is_some_and(|m| m.pass == ctx.cumulative_pass_nr()), submitted);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let count = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count();
                 assert_eq!(count, if submitted { 4 } else { 0 });
                 for (dim, count) in [(shared::QAM_BACKDROP_DIM, 2), (shared::D01_DIM, 1)] {
@@ -2039,6 +2047,7 @@ mod tests {
     fn w51_adjacent_independent_glass_does_not_claim_previous_body() {
         use egui::{RawInput, pos2};
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let _gl = PowerBackdrop::new(&ctx, true);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 240.0));
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
@@ -2049,7 +2058,7 @@ mod tests {
             paint_launcher_side_drawer_footer_blur(&p, full.with_min_y(200.0), 8.0, 1.0, 1.0, false);
             assert!(!prior.pair.load(Ordering::Acquire));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2062,6 +2071,7 @@ mod tests {
         let dim=Color32::from_black_alpha(179);
         for has_glow in [true,false] {
             let ctx=Context::default();
+            let mut textures = FrameTextures::default();
             let _owner=PowerBackdrop::new(&ctx,has_glow);
             // Settle, clipped body, changed sigma, no body (e.g. retired
             // panel), new same-pass settle. An actual marker, not call order
@@ -2080,6 +2090,7 @@ mod tests {
                     shared::paint_background_glass_footer_dim(&p,footer,shared::BACKGROUND_GLASS_DIM,1.0);
                     if case!=3{p.rect_filled(body,0.0,dim);}
                 });
+                textures.finish(&mut out);
                 let callbacks=out.shapes.iter().filter_map(|entry| match &entry.shape {
                     Shape::Callback(mark)=>Some(mark.rect),_=>None,
                 }).collect::<Vec<_>>();
@@ -2092,7 +2103,6 @@ mod tests {
                     Shape::Rect(r) if r.rect==footer&&r.fill==dim)).count(),1);
                 assert_eq!(out.shapes.iter().filter(|entry|matches!(&entry.shape,
                     Shape::Rect(r) if r.rect==body&&r.fill==dim)).count(),usize::from(case!=3));
-                out.textures_delta.clear();
             }
         }
     }
@@ -2104,6 +2114,7 @@ mod tests {
         for glow in [false,true] {
             for reserved in [false,true] {
                 let ctx=Context::default();
+                let mut textures = FrameTextures::default();
                 let _owner=PowerBackdrop::new(&ctx,glow);
                 let mut out=ctx.run_ui(RawInput{screen_rect:Some(root),..Default::default()},|ui|{
                     let p=ui.painter().with_clip_rect(root);
@@ -2125,13 +2136,13 @@ mod tests {
                     let still=ctx.graphics(|g|g.get(p.layer_id()).unwrap().all_entries().nth(hdr.0).unwrap().shape.clone());
                     assert!(matches!(still,Shape::Rect(r) if r.fill==Color32::GREEN));
                 });
+                textures.finish(&mut out);
                 let mask_rect=if reserved {root}else{root.with_min_y(35.)};
                 assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r)
                     if r.fill==Color32::from_black_alpha(217) && r.rect==mask_rect)).count(),1);
                 assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r)
                     if r.fill==Color32::from_black_alpha(217))).count(),1);
                 assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,Shape::Callback(_))).count(),usize::from(glow));
-                out.textures_delta.clear();
             }
         }
     }

@@ -850,6 +850,7 @@ mod tests {
         let subtitle = super::entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
         let mic = i18n::t!("Microphone unavailable");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 300.0));
         for scale in [1.0f32, 1.25, 1.5] {
@@ -869,16 +870,17 @@ mod tests {
                 let _ = sp_row_action(ui, &mut focus, Id::new("synthetic-room-entry"), row, screen,
                     i18n::t!("Voice channels"), Some(&subtitle), Some(icons::CARET_RIGHT), false, scale);
             });
-            out.textures_delta.clear();
-            let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
-                Shape::Text(text) if text.galley.job.text == subtitle => Some(text),
-                _ => None,
-            }).expect("actual native row subtitle");
-            assert!(painted.galley.elided, "narrow fixture really crops the longer subtitle");
-            let glyphs: String = painted.galley.rows.iter()
-                .flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
-            assert!(glyphs.starts_with(mic), "complete microphone fault remains visible at {scale}x");
-            assert!(glyphs.contains('…'));
+            textures.with_frame(&mut out, |_, output| {
+                let painted = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.job.text == subtitle => Some(text),
+                    _ => None,
+                }).expect("actual native row subtitle");
+                assert!(painted.galley.elided, "narrow fixture really crops the longer subtitle");
+                let glyphs: String = painted.galley.rows.iter()
+                    .flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
+                assert!(glyphs.starts_with(mic), "complete microphone fault remains visible at {scale}x");
+                assert!(glyphs.contains('…'));
+            });
         }
     }
 

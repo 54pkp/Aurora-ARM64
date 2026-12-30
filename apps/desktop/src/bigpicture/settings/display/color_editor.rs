@@ -1087,12 +1087,13 @@ mod tests {
     #[test]
     fn w52_color_editor_long_captions_pair_or_stack_without_inverted_tracks() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let labels = [("Очень длинная подпись яркости и насыщенности", "1.25×".into()),
             ("Настройка цветовой температуры дисплея", "9300K".into()),
             ("Ajustar una configuración de gama de colores muy larga", "‹ sRGB ›".into()),
             ("Réinitialiser les couleurs de cet écran aux valeurs par défaut", String::new()),
             ("Back", String::new())];
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for unit in [1.0, 1.15, 1.42, 1.5] {
                 for width in [320.0, 620.0, 1040.0, 1920.0] {
                     let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
@@ -1123,20 +1124,22 @@ mod tests {
                     }
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_color_editor_short_view_reflow_reveals_same_back_without_eating_manual_scroll() {
         use crate::bigpicture::focus::Scroller;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let captions = [("Развернутое описание насыщенности цветов дисплея", "1.25×".into()),
             ("Настройка цветовой температуры дисплея", "9300K".into()),
             ("Réglage de la gamme des couleurs de l’écran", "‹ sRGB ›".into()),
             ("Restaurar los colores predeterminados de la pantalla", String::new()),
             ("Volver", String::new())];
         let readout = "HDR signal: unknown\nLa sortie réelle n'est pas confirmée. L'ajustement des couleurs de cet écran est suspendu.";
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let geo = |area: Rect, ppp, unit, text_scale: f32| {
                 let font = w::font(18.0 * unit * text_scale);
                 let laid = layout(ui.painter(), area, unit, &font, &captions, Some(readout));
@@ -1179,7 +1182,8 @@ mod tests {
                     }
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 
     #[test]

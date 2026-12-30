@@ -693,10 +693,12 @@ pub(super) fn paint_wrapped_settings_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w27_long_value_and_description_use_separate_clips() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let row = Rect::from_min_size(pos2(40.0, 60.0), vec2(134.0, 52.0));
         let label = "\u{957f}\u{6807}\u{9898}".repeat(12);
@@ -704,7 +706,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_settings_value_row(ui.painter(), row, &label, Some("Description"), &value, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let find_clip = |text: &str| out.shapes.iter().find_map(|c| match &c.shape {
             egui::Shape::Text(t) if t.galley.job.text == text => Some(c.clip_rect),
             _ => None,
@@ -742,12 +744,13 @@ mod tests {
     #[test]
     fn w10_settings_page_title_uses_official_white_without_underline() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let rect = Rect::from_min_size(pos2(256.0, 72.0), vec2(900.0, 54.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_settings_page_title(ui.painter(), rect, "System", 1.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut found = false;
         for clipped in out.shapes {
             match clipped.shape {
@@ -789,6 +792,7 @@ mod tests {
     #[test]
     fn w10_disabled_toggle_paints_actual_thumb_side_and_clips_overlong_text() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
         let row = Rect::from_min_size(pos2(40.0, 30.0), vec2(100.0, 70.0));
         let g = settings_toggle_geometry(row, 1.5, true);
@@ -803,7 +807,7 @@ mod tests {
             paint_locked_settings_toggle(p, g.track, true);
             paint_locked_settings_toggle(p, off_track, false);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for expected in [label, note] {
             let emitted = out.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.job.text == expected)).expect("production text painter emitted both lines");
@@ -884,6 +888,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -892,13 +897,14 @@ mod tests {
             paint_settings_value_row(p, Rect::from_min_size(pos2(300.0, 80.0), vec2(600.0, 52.0)), "Refresh", Some("Panel Hz"), "120 Hz", false);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(300.0, 140.0), vec2(600.0, 16.0)), &[(0.4, COLOR_ACCENT), (0.2, COLOR_TEXT_SECONDARY)]);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 
     #[test]
     fn settings_painters_draw_rail_fades_and_discrete_cards_with_readable_text() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 480.0));
         let rail = [40.0, 96.0, 152.0].map(|y| Rect::from_min_size(pos2(24.0, y), vec2(280.0, 52.0)));
@@ -922,7 +928,7 @@ mod tests {
                 paint_settings_value_row(&painter, focused, "Focused label", Some("Explanation"), "90 Hz", true);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let has_rect = |rect, color: Option<Color32>| {
             out.shapes.iter().any(|clipped| {
                 clipped.clip_rect == clip
@@ -985,6 +991,7 @@ mod tests {
     fn w22_launcher_rail_icons_use_vector_shapes_and_the_original_title() {
         use SteamSettingsCategory as C;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let row = Rect::from_min_size(pos2(0.0, 76.0), vec2(456.0, 80.0));
@@ -1000,7 +1007,7 @@ mod tests {
                     SettingsRailRowState { selected: false, focused: false, launcher_reference_icons: true },
                     scale, screen.width());
             });
-            full.textures_delta.clear();
+            textures.finish(&mut full);
             let glyph_shapes = full.shapes.iter().filter(|s| s.clip_rect == icon);
             assert_eq!(glyph_shapes.count(), count, "{category:?}: count vector elements, not text");
             let texts: Vec<_> = full.shapes.iter().filter_map(|s| match &s.shape {
@@ -1014,6 +1021,7 @@ mod tests {
     #[test]
     fn w22_launcher_rail_icon_geometry_tracks_reference_slots_and_inherited_clip() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let row = Rect::from_min_size(pos2(0.0, 156.0), vec2(456.0, 80.0));
         let clip = Rect::from_min_max(pos2(45.0, 190.0), pos2(400.0, 450.0));
@@ -1027,7 +1035,7 @@ mod tests {
                 Lang::English, SettingsRailRowState { selected: true, focused: true, launcher_reference_icons: true },
                 s, screen.width());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip.intersect(slot)
             && matches!(&q.shape, egui::Shape::Circle(c) if c.stroke.color == Color32::WHITE
                 && (c.radius * 2.0 + c.stroke.width - 34.4).abs() < 0.3)));
@@ -1038,6 +1046,7 @@ mod tests {
     #[test]
     fn w22_existing_fallback_and_narrow_slot_remain_unchanged() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
         for (category, launcher, narrow, expect_vector) in [
@@ -1055,7 +1064,7 @@ mod tests {
                         selected: false, focused: false, launcher_reference_icons: launcher,
                     }, 1.0, screen.width());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let old_icon_drawn = out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.job.text == category.icon()));
             assert_eq!(old_icon_drawn, !narrow && !expect_vector);
@@ -1068,13 +1077,14 @@ mod tests {
     #[test]
     fn w11_settings_rail_divider_is_inset_and_keeps_its_own_span() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let gap = Rect::from_min_size(pos2(0.0, 396.0), vec2(456.0, 30.4));
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_settings_rail_divider(ui.painter(), gap, 1.9, None),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(shape) if shape.rect.intersects(gap) => Some(shape),
             _ => None,
@@ -1089,6 +1099,7 @@ mod tests {
     #[test]
     fn launcher_settings_dividers_align_to_unzoomed_page_padding() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // qa-dsh45 System/Display/Keyboard share the same unscrolled
         // 270.5 CSS px rail and separator samples (x=44..339 at 1.42 DPR).
         for scale in [1.0_f32, 1.42, 1.5] {
@@ -1099,7 +1110,7 @@ mod tests {
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| paint_settings_rail_divider(ui.painter(), gap, scale, Some(screen.width())),
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let rulers: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                     egui::Shape::Rect(shape) if shape.rect.intersects(gap) => Some(shape),
                     _ => None,
@@ -1119,6 +1130,7 @@ mod tests {
     #[test]
     fn w12_card_inset_and_disabled_switch_stay_local_to_settings() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 720.0));
         let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(600.0, 122.0));
         let scale = 1.9;
@@ -1131,7 +1143,7 @@ mod tests {
             paint_settings_field_card(ui.painter(), row, false, scale);
             paint_locked_settings_toggle(ui.painter(), toggle.track, true);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let filled: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(shape) if shape.rect.intersects(row) => Some(shape),
             _ => None,
@@ -1190,6 +1202,7 @@ mod tests {
         assert_eq!(scale_from_height(0.0, STANDARD_ROW_HEIGHT), 1.0);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let mut out_100 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -1197,7 +1210,7 @@ mod tests {
             paint_settings_value_row(p, Rect::from_min_size(pos2(300.0, 80.0), vec2(600.0, 52.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(300.0, 150.0), vec2(600.0, 16.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
         });
-        out_100.textures_delta.clear();
+        textures.finish(&mut out_100);
 
         let mut out_150 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -1205,7 +1218,7 @@ mod tests {
             paint_settings_value_row(p, Rect::from_min_size(pos2(450.0, 120.0), vec2(900.0, 78.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
             paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(450.0, 225.0), vec2(900.0, 24.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
         });
-        out_150.textures_delta.clear();
+        textures.finish(&mut out_150);
 
         let max_text_h = |shapes: &[egui::epaint::ClippedShape]| -> f32 {
             shapes
@@ -1264,6 +1277,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let header_rect = Rect::from_min_size(pos2(300.0, 40.0), vec2(600.0, 36.0));
         let bar_rect = Rect::from_min_size(pos2(300.0, 100.0), vec2(600.0, 12.0));
@@ -1276,7 +1290,7 @@ mod tests {
             paint_settings_section_header_scaled(p, header_rect, "Storage Drives", None, 1.0);
             paint_storage_breakdown_bar(p, bar_rect, &[(0.45, COLOR_ACCENT), (0.20, SpPalette::PLAY_GREEN)]);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(COLOR_DIVIDER, SpPalette::GREYNEUTRAL_8);
         assert!(out.shapes.iter().any(|s| matches!(
             &s.shape,

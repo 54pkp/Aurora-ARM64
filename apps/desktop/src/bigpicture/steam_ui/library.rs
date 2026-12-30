@@ -8863,9 +8863,7 @@ mod tests {
             let preferred: Vec<_> = bp.preferred.into_iter().collect();
             bp.focus.end(&preferred, model.active_tab.id());
         });
-        // These offline frames have no texture renderer. Keep the real focus
-        // and action assertions, then explicitly release unused deltas.
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         action
     }
 
@@ -8928,7 +8926,7 @@ mod tests {
                     let preferred: Vec<_> = bp.preferred.into_iter().collect();
                     bp.focus.end(&preferred, model.active_tab.id());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 action
             };
             assert_eq!(frame(&mut bp, view, 0.0, false), None);
@@ -9079,7 +9077,7 @@ mod tests {
             let control = if filtered {clear} else {back};
             let frame = |bp: &mut BigPicture, m: &LibraryModel, press: bool, events: Vec<Event>| {
                 let mut action = None;
-                ctx.run_ui(egui::RawInput {screen_rect: Some(view), focused: true, events,
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput {screen_rect: Some(view), focused: true, events,
                     ..Default::default()}, |ui| {
                     ui.set_clip_rect(view);
                     bp.preferred = None;
@@ -9095,7 +9093,7 @@ mod tests {
                     action = crumb.or(grid);
                     let preferred: Vec<_> = bp.preferred.into_iter().collect();
                     bp.focus.end(&preferred, LibraryTab::Collections.id());
-                }).textures_delta.clear();
+                }));
                 action
             };
             bp.focus.current = Some(target);
@@ -9276,7 +9274,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 paint_library_section_header(ui.painter(), rect, &label, false, 1.25, None);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s, Shape::Text(t)
                 if t.galley.text() == label.as_str() && t.galley.elided && t.galley.rows.len() == 1
                 && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
@@ -9405,7 +9403,7 @@ mod tests {
             publish(&background);
             outcome = draw_library_overlay(state, ui, screen, 1.0, 0.0, model, true);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut inline = false;
         let mut f3 = false;
         for clipped in &out.shapes {
@@ -9485,7 +9483,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             paint_library_backplate(&ui.painter().with_clip_rect(clip), view, tab, high_contrast, scale);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         out.shapes
     }
 
@@ -9555,7 +9553,7 @@ mod tests {
                 };
                 assert_eq!(shown, card);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let layers = flatten_clipped_shapes(&out.shapes);
             assert!(layers.iter().any(|shape| matches!(shape, Shape::Rect(r)
                 if r.stroke.color == Color32::from_rgba_unmultiplied(6, 10, 14, 46))));
@@ -9592,7 +9590,7 @@ mod tests {
                 SpCapsuleStyle::default(), 1.0, true, None);
             assert_eq!(shown, card);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let dpr = out.pixels_per_point;
         let mut found = false;
         for part in ctx.tessellate(out.shapes, dpr) {
@@ -9668,7 +9666,7 @@ mod tests {
                 }
                 result = Some((action, region));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let (action, target) = result.expect("same one-card library");
             let visible: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter()
                 .filter(|shape| shape.texture_id() == texture.id()).collect();
@@ -9743,7 +9741,7 @@ mod tests {
                         1.8
                     };
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let edges: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| {
                     match shape {
                         Shape::Rect(r) if r.stroke.color == quiet || r.stroke.color == standard => {
@@ -9793,7 +9791,7 @@ mod tests {
                 let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
                 assert_eq!(action, None);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let gutter = backplate_rgb_at(&out.shapes, pos2(8.0, 704.0));
             if want_flat {
                 assert_eq!(gutter, [6, 10, 14]);
@@ -9873,7 +9871,7 @@ mod tests {
                     );
                     assert_eq!(shown, card);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let calls = loader.calls.lock().unwrap();
                 assert_eq!(calls.len(), 1, "{calls:?}");
                 assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
@@ -9910,7 +9908,7 @@ mod tests {
                 SpCapsuleStyle::default(), 1.8);
             assert_eq!(shown, card);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&dense_ctx, &mut out);
         let calls = loader.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
@@ -9977,7 +9975,7 @@ mod tests {
                     SpCapsuleStyle::default(), 1.0,
                 ), card);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let calls = recorder.0.lock().unwrap();
             assert!(!calls.is_empty(), "Library must actually request portrait art");
             for request in calls.iter() {
@@ -10045,7 +10043,7 @@ mod tests {
                         SpCapsuleStyle::default(), 1.0, false, Some((root, rt.handle(), *account)));
                     assert_eq!(shown, card);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let shapes = flatten_clipped_shapes(&out.shapes);
                 let texture_painted = |id| shapes.iter().any(|shape| match shape {
                     Shape::Mesh(mesh) => mesh.texture_id == id,
@@ -10091,7 +10089,7 @@ mod tests {
             let mut bp = BigPicture::default();
             let mut result = None;
             for press in [false, true] {
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
                     child.set_clip_rect(view);
                     bp.focus.current = Some(item.focus_id);
@@ -10103,7 +10101,7 @@ mod tests {
                     let (height, action) = draw_inner(&mut bp, &mut child, input, &model);
                     let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
                     result = Some((height, action, tile));
-                }).textures_delta.clear();
+                }));
             }
             result.unwrap()
         };
@@ -10193,7 +10191,7 @@ mod tests {
                 let (total_h, _) = draw_inner(&mut bp, &mut child, input, &model);
                 assert!(total_h >= view.height());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!out.shapes.is_empty(), "tab {tab:?} (search={search_open}) must emit shared shapes");
         }
 
@@ -10209,7 +10207,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let _ = draw_library_overlay(&mut overlay, ui, screen, 1.0, 1.0, &model, true);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!out.shapes.is_empty(), "overlay sort={sort_overlay} must emit shared shapes");
         }
     }
@@ -10222,7 +10220,7 @@ mod tests {
         let frame = |high_contrast| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_recent_section_header(ui.painter(), title, high_contrast, 1.3, None));
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             out
         };
         let (normal, accessible) = (frame(false), frame(true));
@@ -10266,7 +10264,7 @@ mod tests {
                     let target = ctx.read_response(item.focus_id).expect("card focus response").interact_rect;
                     result = Some((height, action, target));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result.expect("one Library frame")
             };
             let (height, action, target) = frame(&mut bp, vec![]);
@@ -10396,7 +10394,7 @@ mod tests {
                 });
                 ui.painter().rect_filled(card, 0., foreground);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             let mut order = Vec::new();
             for shape in &shapes {
@@ -10515,7 +10513,7 @@ mod tests {
                 clicked = action;
                 region = child.ctx().read_response(game.focus_id).map(|r| r.interact_rect);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(clicked.is_none());
             assert_eq!(bp.focus.current, Some(game.focus_id));
             let painted = flatten_clipped_shapes(&out.shapes).iter()
@@ -10600,7 +10598,7 @@ mod tests {
                     &base_draw_input(view, &theme), &metrics, &model, 1.0);
                 action = next;
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             (flatten_clipped_shapes(&output.shapes), action)
         };
         // `inside_pixel_cover_input` snaps focused cover edges to physical pixels,
@@ -10718,7 +10716,7 @@ mod tests {
                     assert!(action.is_none());
                     assert_eq!(bp.focus.current, Some(item.focus_id));
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 flatten_clipped_shapes(&output.shapes)
             };
             let title_count = |shapes: &[Shape]| shapes.iter()
@@ -10820,7 +10818,7 @@ mod tests {
                     (_, action) = draw_capsule_grid(bp, ui, left, top, view.width() - left * 2.0,
                         view, &input, &m, &model, 1.0);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (flatten_clipped_shapes(&out.shapes), action)
             };
             frame(&mut bp, 1.0, card(0).center(), false, false);
@@ -11242,9 +11240,9 @@ mod tests {
         let key = Id::unique(("bp-shortcut-filter", false));
         let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = draw_library_overlay(drawer, ui, screen, 1.0, 0.0, model, true);
-            }).textures_delta.clear();
+            }));
             result
         };
         let stage_added = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
@@ -11607,7 +11605,7 @@ mod tests {
                     assert_eq!(gap6_library_footer(ui, tab, owner),None);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -11652,7 +11650,7 @@ mod tests {
             (100.0, 100.0, true, false, true), // the unobscured card can advertise again
         ] {
             bp.library_filter_drawer = covered.then(|| LibraryFilterDrawerState::sort_menu(1.0));
-            ctx.run_ui(egui::RawInput { focused, screen_rect: Some(view), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { focused, screen_rect: Some(view), ..Default::default() }, |ui| {
                 let clip = Rect::from_min_max(pos2(40.0, clip_y), pos2(1240.0, 660.0));
                 ui.set_clip_rect(clip.intersect(Rect::from_min_max(pos2(0.0, painter_y), view.max)));
                 bp.focus.current = Some(item.focus_id);
@@ -11669,7 +11667,7 @@ mod tests {
                 );
                 assert_eq!(footer.and_then(Gap6LibraryFooter::options), expected.then_some(item.app_id));
                 assert!(current_grid_menu_card(ui, &model, Some(model.games[1].focus_id)).is_none());
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -11710,7 +11708,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let model = sample_model(LibraryTab::Installed);
         let focus = Some(model.games[0].focus_id);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             let footer = Gap6LibraryFooter::from_library(frame, &model, focus, None, true);
             assert!(footer.is_some());
@@ -11725,7 +11723,7 @@ mod tests {
             assert_eq!(gap6_library_footer(ui, model.active_tab, focus), footer);
             publish_gap6_library_footer(ui, bp.gap6_keyboard_hints(ButtonHintMode::Controller), footer);
             assert_eq!(gap6_library_footer(ui, model.active_tab, focus), None);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -11747,7 +11745,7 @@ mod tests {
             focus.current = Some(LibraryTab::AllGames.id());
             assert_eq!(painted_options_card(&model, &focus, clip), None);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -11811,9 +11809,9 @@ mod tests {
         let model = sample_model(LibraryTab::AllGames);
         let frame = |state: &mut LibraryFilterDrawerState| {
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = draw_library_overlay(state, ui, drawer, 1.8, 1.0, &model, true);
-            }).textures_delta.clear();
+            }));
             result
         };
         let mut filters = LibraryFilterDrawerState::new(0.0);
@@ -11936,7 +11934,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 result=Some(draw_library_overlay(&mut drawer,ui,screen,1.0,1.0,&changed,true));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(result,Some((None,true)));
         }
         let mut root=LibraryFilterDrawerState::new(0.0);
@@ -12103,7 +12101,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut anchor = None;
         for turn in 0..122 {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut input = base_draw_input(view, &theme);
                 let source = if turn < 120 { &model } else { &changed };
                 input.model_source = Some(source);
@@ -12115,7 +12113,7 @@ mod tests {
                 assert_eq!(plan.ids[0], source.games[0].focus_id);
                 assert_eq!(plan.index_of(source.games[11_999].focus_id), Some(11_999));
                 anchor = Some(plan);
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -12313,7 +12311,7 @@ mod tests {
                 result = Some(library_grid_plan(ui, false, &input, &metrics, source, shelf,
                     recent, None, Some(now), metrics.card_h + metrics.row_gap, 1.0));
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             result.unwrap()
         };
 
@@ -12470,7 +12468,7 @@ mod tests {
         // also run once the opening animation finishes, with no old contact.
         let mut tick = |now, permit, events| {
             let mut action = None;
-            ctx.run_ui(raw(now, events), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw(now, events), |ui| {
                 osk::set_launcher_caret_scope(ui.ctx(), if permit { Some(scope) } else { None }, screen, 1.0);
                 ui.scope(|ui| {
                     ui.disable();
@@ -12484,7 +12482,7 @@ mod tests {
                 assert!(ui.is_enabled());
                 assert!(osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, now, "Done",
                     osk::OskInput::default()).is_empty());
-            }).textures_delta.clear();
+            }));
             assert_eq!(action, None);
             assert_eq!(bp.library_query, "abcd");
             assert!(bp.library_search_open);
@@ -12526,7 +12524,7 @@ mod tests {
             action = draw_non_steam_grid(bp, ui, metrics.gutter, 0.0, view.width() - 2.0 * metrics.gutter,
                 view, &base_draw_input(view, &theme), &metrics, model, 1.0).1;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         action
     }
 
@@ -12545,7 +12543,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let frame = |bp: &mut BigPicture, model: &LibraryModel, source, rect, press, paging, events| {
             let mut accepted = false;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
                 ui.set_clip_rect(view);
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, press);
@@ -12558,7 +12556,7 @@ mod tests {
                     assert!(!gate.allow(bp, ui, id, rect, view, &hit), "one event cannot dispatch twice");
                 }
                 gate.finish(ui);
-            }).textures_delta.clear();
+            }));
             accepted
         };
         let tap = |pressed| egui::Event::PointerButton {
@@ -12615,7 +12613,7 @@ mod tests {
                 let frame = |bp: &mut BigPicture, model: &LibraryModel, top: f32,
                              press: bool, events: Vec<Event>| {
                     let mut action = None;
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
                         ..Default::default() }, |ui| {
                         ui.set_clip_rect(view);
                         bp.focus.current = Some(id);
@@ -12626,7 +12624,7 @@ mod tests {
                         action = draw_empty_state(bp, ui, view.left(), top, view.width(), view,
                             model, s, &mut gate).1;
                         gate.finish(ui);
-                    }).textures_delta.clear();
+                    }));
                     action
                 };
                 // Hidden and first visible A only reveal/settle, no dispatch.
@@ -12673,14 +12671,14 @@ mod tests {
         let clear = Id::unique("bp-steam-lib-empty-clear-filters");
         let frame = |bp: &mut BigPicture, x, y, press| {
             let mut action = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                 ui.set_clip_rect(view);
                 bp.focus.current = Some(clear);
                 bp.focus.begin(ui, None, press);
                 let mut input = base_draw_input(view, &theme);
                 input.x = x; input.y = y;
                 action = draw_inner(bp, ui, input, &model).1;
-            }).textures_delta.clear();
+            }));
             action
         };
         assert_eq!(frame(&mut bp, false, false, false), None);
@@ -12717,14 +12715,14 @@ mod tests {
             bp.focus.current = Some(id);
             let frame = |bp: &mut BigPicture, offset, press| {
                 let mut action = None;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                     ui.set_clip_rect(view);
                     bp.focus.begin(ui, None, press);
                     let metrics = shortcut_grid_metrics(view, scale);
                     let input = base_draw_input(view, &theme);
                     action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
                         view.width() - 2.0 * metrics.gutter, view, &input, &metrics, &model, scale).1;
-                }).textures_delta.clear();
+                }));
                 action
             };
             let offset = 2500.0;
@@ -12758,7 +12756,7 @@ mod tests {
             bp.focus.current = Some(collection_card_id(&key));
             let frame = |bp: &mut BigPicture, offset, press| {
                 let mut action = None;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                     ui.set_clip_rect(view);
                     bp.focus.begin(ui, None, press);
                     let mut input = base_draw_input(view, &theme);
@@ -12766,7 +12764,7 @@ mod tests {
                     input.scale = 1.5;
                     input.strip_unit = strip;
                     action = draw_inner(bp, ui, input, &model).1;
-                }).textures_delta.clear();
+                }));
                 action
             };
             let offset = 1600.0;
@@ -12977,9 +12975,9 @@ mod tests {
         let import_row = ShortcutOptionsRow::Import.id();
         let render = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             let mut out = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 out = draw_library_overlay(drawer, ui, screen, 1.0, 0.0, model, true);
-            }).textures_delta.clear();
+            }));
             out
         };
         let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
@@ -13030,7 +13028,7 @@ mod tests {
             action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
                 view.width() - 2.0 * metrics.gutter, view, &input, &metrics, model, 1.0).1;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let text = flatten_clipped_shapes(&out.shapes).iter().filter_map(|shape| match shape {
             Shape::Text(t) => Some(t.galley.text().to_owned()),
             _ => None,
@@ -13141,14 +13139,14 @@ mod tests {
         let frame = |model: &Arc<LibraryModel>, backing: &Arc<LibraryModel>,
                      view: Rect, scale, now, in_game| {
             let mut observed = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 let metrics = shortcut_grid_metrics(view, scale);
                 let mut input = base_draw_input(view, &theme);
                 input.model_source = Some(backing);
                 input.wall_unix = Some(now);
                 observed = Some(live_shortcut_grid_plan(ui, in_game, &input, model, Some(7),
                     metrics.cols, metrics.card_h + 100.0 * scale, 42.0 * scale, scale, false));
-            }).textures_delta.clear();
+            }));
             observed.unwrap()
         };
         let first = frame(&source, &source, view, 1.0, 1_790_000_000, false);
@@ -13188,7 +13186,7 @@ mod tests {
         let model = Arc::new(model);
         let frame = |bp: &mut BigPicture, model: &Arc<LibraryModel>, offset, dir, press| {
             let mut action = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                 ui.set_clip_rect(view);
                 bp.scroller("page").pos = offset;
                 bp.scroller("page").target = offset;
@@ -13200,7 +13198,7 @@ mod tests {
                 input.scale = scale;
                 action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
                     view.width() - 2.0 * metrics.gutter, view, &input, &metrics, model, scale).1;
-            }).textures_delta.clear();
+            }));
             action
         };
 
@@ -13291,14 +13289,14 @@ mod tests {
         let panel = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let draw = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, opener: Option<Id>| {
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(panel), focused: true, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(panel), focused: true, ..Default::default() }, |ui| {
                 w08_store_view(ui, W08View {
                     owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(), tab: LibraryTab::NonSteam,
                     ready: false, shortcut_scope: model.shortcut_view.scope,
                     shortcut_alphabetical: false, shortcut_opener: opener,
                 });
                 result = draw_library_overlay(drawer, ui, panel, 1.0, 0.0, model, true);
-            }).textures_delta.clear();
+            }));
             result
         };
         let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
@@ -13373,7 +13371,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now), ..Default::default() }, |ui| {
                 paint_ready_library_glow(ui.painter(), owner.map(|o| (Id::unique(o), texture, card, 1.0)), now, animate);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let alpha = flatten_clipped_shapes(&out.shapes).into_iter().find_map(|shape| {
                 if let Shape::Mesh(m) = shape && m.texture_id == texture {
                     assert_eq!(m.calc_bounds(), gallery_paint::focus_glow_rect(card, 1.0));
@@ -13398,7 +13396,7 @@ mod tests {
         assert_eq!(frame(3.3, Some(2), true), (0, true)); // lost focus, then reacquired
         assert_eq!(frame(3.4, Some(2), false), (255, false)); // reduced motion snaps
         assert_eq!(frame(3.5, Some(2), true), (255, false));
-        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); // no Library paint on another page
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |_| {})); // no Library paint on another page
         assert_eq!(frame(3.7, Some(2), true), (0, true));
     }
 
@@ -13470,7 +13468,7 @@ mod tests {
                 i.x = x;
                 action = draw_inner(&mut bp, ui, i, &model).1;
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             action
         };
         use LibraryTab::{AllGames, Favorites, Installed};
@@ -13513,7 +13511,7 @@ mod tests {
             let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(band.expand(10.0)),..Default::default()},|ui|{
                 paint_soundtrack_heading(ui.painter(),band,Some(t!("Never")),false,1.0);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert!(output.shapes.iter().any(|shape|band.contains_rect(shape.clip_rect)),
                 "a real heading must use its own clip at width {width}");
             for shape in flatten_clipped_shapes(&output.shapes) {
@@ -13555,9 +13553,9 @@ mod tests {
             model.search_query = "中🧑‍🚀".into();
             let mut frame = |state: &mut LibraryFilterDrawerState, model: &LibraryModel, now| {
                 let mut action = (None, false);
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                     action = draw_library_overlay(state, ui, screen, 1.42, now, model, true);
-                }).textures_delta.clear();
+                }));
                 action
             };
             assert_eq!(frame(&mut state, &model, 1.0), (None, false));
@@ -13601,7 +13599,7 @@ mod tests {
                 });
                 let _ = draw_inner(&mut bp, &mut page, input, &model);
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             let field = ctx.read_response(Id::unique("bp-steam-lib-search-field")).unwrap().interact_rect;
             let button = if open { "bp-steam-lib-search-close" } else { "bp-steam-lib-search-clear" };
             let tail = ctx.read_response(Id::unique(button)).unwrap().interact_rect;
@@ -13667,7 +13665,7 @@ mod tests {
                 assert_eq!(lines, vec![a.to_owned(),b.to_owned()]);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -13708,7 +13706,7 @@ mod tests {
             assert!(lines.last().is_some_and(|r| r.ends_with("Go")));
             assert!(lines.len() <= 3);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -13753,7 +13751,7 @@ mod tests {
                 assert!((bounds.height()-grid.height).abs()<0.01);
                 assert!(bp.focus.exists(tab.id()));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -13854,7 +13852,7 @@ mod tests {
                 let _ = draw_inner(&mut bp, &mut child, base_draw_input(vp_720, &theme), &model);
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
 
         // Collect all painted text strings and positions.
@@ -13946,7 +13944,7 @@ mod tests {
                     reference_top = Some(first.top());
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let status = if sort == LibrarySortMode::Recent && filters == 0 {
                 t!("Recent").to_owned()
             } else if let Some(label) = applied_filter_label(&model) { label } else { format_filter_header_status(sort, filters) };
@@ -14254,7 +14252,7 @@ mod tests {
                 close(next.left(), first.left());
                 close(next.top() - first.top(), stride);
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
         }
     }
 
@@ -14463,7 +14461,7 @@ mod tests {
                     gallery_paint::paint_live_card_decorations(ui.painter(), card, 1.0,
                         gallery_paint::RecentCardDecor { focused, rim: None, badges: badges.standard, date: None, reserve_date_strip: false }, None);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let shapes = flatten_clipped_shapes(&out.shapes);
                 let drawn_card = if focused {
                     crate::bigpicture::steam_ui::library_material_paint::focused_compositor_rect(card, 1.0)
@@ -14527,7 +14525,7 @@ mod tests {
             assert!(!bp.focus.exists(LibraryTab::RemotePlay.id()));
             assert!(bp.focus.exists(LibraryTab::AllGames.id()));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -14575,7 +14573,7 @@ mod tests {
                 let first = ctx.read_response(model.games[0].focus_id).unwrap().interact_rect;
                 close(first.top(), 148.5 * css, 1.0);
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
 
             let shapes = flatten_clipped_shapes(&frame.shapes);
             let pill = shapes.iter().find_map(|shape| match shape {
@@ -14685,7 +14683,7 @@ mod tests {
                 let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     paint_cover_focus(ui.painter(), cover, view, scale, false);
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect == cover && r.stroke_kind == StrokeKind::Inside && s.clip_rect.bottom() <= date.top())));
             }
@@ -14720,7 +14718,7 @@ mod tests {
                     draw_capsule_grid(&mut bp,&child,view.left()+m.gutter,body.top()+0.02*m.card_h,
                         view.width()-2.*m.gutter,body,&input,&m,&model,s);
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 let art = frame.shapes.iter().find_map(|s| match &s.shape {
                     Shape::Rect(r) if s.shape.texture_id() == texture.id() => Some(r.rect),
                     _ => None,
@@ -14767,7 +14765,7 @@ mod tests {
                 let hit = |i: usize| child.ctx().read_response(model.games[i].focus_id).expect("live tile").interact_rect;
                 observation = Some((bottom, action, hit(0), hit(1), hit(2)));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (observation.unwrap(), flatten_clipped_shapes(&out.shapes))
         };
         let ((bottom, act, known, missing, future), shapes) = frame(&mut bp, &model, vec![]);
@@ -14865,7 +14863,7 @@ mod tests {
             result = draw_sort_menu(state, ui, drawer, scale, LibrarySortMode::Title, true);
             observe(ui, state);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     }
 
@@ -14946,7 +14944,7 @@ mod tests {
                 assert_eq!(draw_sort_menu(&mut state,ui,drawer,1.8,LibrarySortMode::Title,true), (None,false));
                 let r = state.focus.focused().unwrap().0;
                 assert_eq!(r.left()==762. && r.top()==145., actual==Some(false));
-            }); out.textures_delta.clear();
+            }); crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -14983,7 +14981,7 @@ mod tests {
             let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 let r=gap16_filter::reference(ui,drawer,1.8,true,&model).unwrap();
                 let (out,close)=gap16_filter::draw(state,ui,drawer,r,&model);assert!(!close);a=out;
-            }); rendered.textures_delta.clear();
+            }); crate::test_textures::finish_frame(&ctx, &mut rendered);
             a
         };
         assert_eq!(step(&mut state,None),None);
@@ -15041,7 +15039,7 @@ mod tests {
                 installed.install_scope = InstallScope::All;
                 assert!(!gap16_filter::paint_return_chip(ui, &installed, 69., strip, Some(1.)));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             state.scroll.pos = state.scroll.target;
         }
     }
@@ -15062,7 +15060,7 @@ mod tests {
                     let r = gap16_filter::reference(ui, screen, 1.8, true, &m).unwrap();
                     assert_eq!(gap16_filter::draw(&mut state, ui, screen, r, &m), (None, false));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 state.scroll.pos = state.scroll.target;
             }
             let (actual, _) = state.focus.focused().unwrap();
@@ -15106,7 +15104,7 @@ mod tests {
             ui.set_clip_rect(screen.shrink(170.));
             assert!(gap16_filter::reference(ui, screen, 1.2, true, &m).is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -15123,13 +15121,13 @@ mod tests {
             let r=gap16_filter::reference(ui,screen,1.8,true,&model).unwrap();
             let mut state=LibraryFilterDrawerState::new(0.);
             assert_eq!(gap16_filter::draw(&mut state,ui,screen,r,&model),(None,false));
-        }); rendered.textures_delta.clear();
+        }); crate::test_textures::finish_frame(&ctx, &mut rendered);
         let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(full),..Default::default()},|ui|{
             assert!(gap16_filter::paint_return_chip(ui,&model,69.,strip,Some(1.)));
             model.active_tab=LibraryTab::Favorites;
             assert!(!gap16_filter::paint_return_chip(ui,&model,69.,strip,Some(1.)));
             assert!(gap16_filter::reference(ui,screen,1.8,true,&model).is_none());
-        }); rendered.textures_delta.clear();
+        }); crate::test_textures::finish_frame(&ctx, &mut rendered);
     }
 
     #[test]
@@ -15178,7 +15176,7 @@ mod tests {
                     assert_eq!(ui.ctx().read_response(entry.id()).is_some(), entry.selectable().is_some());
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                 if r.rect == card && r.fill == SpPalette::GREYNEUTRAL_6)), !high);
@@ -15215,7 +15213,7 @@ mod tests {
         for scale in [1.8, 2.25, 2.7] {
             let ctx = egui::Context::default();
             let mut state = LibraryFilterDrawerState::sort_menu(0.0);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 assert_eq!(draw_sort_menu(&mut state, ui, drawer, scale, LibrarySortMode::Title, true), (None, false));
                 let title = ui.ctx().read_response(sort_menu_id(LibrarySortMode::Title)).unwrap().interact_rect;
                 assert!(title.height() >= paint::MIN_HIT_TARGET_PX);
@@ -15236,19 +15234,19 @@ mod tests {
                     let expected = SORT_PICKER_REFERENCE_PITCH * scale / 1.8;
                     assert!(title.height() >= expected - 1.0);
                 }
-            }).textures_delta.clear();
+            }));
             if scale == 1.8 {
                 state.focus.current = Some(w08_sort_cancel_id());
                 assert!(!state.handle_press(Press::A, 0.2));
-                ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                     assert_eq!(draw_sort_menu(&mut state, ui, drawer, scale, LibrarySortMode::Title, true), (None, true));
-                }).textures_delta.clear();
+                }));
             }
             // Independent B always closes without returning a sort update.
             let mut back = LibraryFilterDrawerState::sort_menu(0.0);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 assert_eq!(draw_sort_menu(&mut back, ui, drawer, scale, LibrarySortMode::Title, true), (None, false));
-            }).textures_delta.clear();
+            }));
             assert!(back.handle_press(Press::B, 0.3));
         }
     }
@@ -15263,7 +15261,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 result = draw_sort_menu(state, ui, drawer, 1.8, LibrarySortMode::Title, true);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             result
         };
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
@@ -15375,7 +15373,7 @@ mod tests {
             assert_eq!(galley.job.sections.len(), 1);
             assert_eq!(galley.job.sections[0].format.font_id, w::font(18.0 * 1.8));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
 
@@ -15398,7 +15396,7 @@ mod tests {
             original_families = Some(ui.ctx().fonts(|fonts| fonts.definitions().families.clone()));
             w52_queue_sort_friends_face(ui.ctx());
         });
-        first.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut first);
         let mut second = ctx.run_ui(input(), |ui| {
             let family = w52_sort_friends_family();
             let mut families = ui.ctx().fonts(|fonts| {
@@ -15422,7 +15420,7 @@ mod tests {
             assert_eq!(style.font_id, egui::FontId::new(30.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR, family));
             assert_eq!(style.color, ink);
         });
-        second.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut second);
     }
 
     #[test]
@@ -15434,7 +15432,7 @@ mod tests {
         let ctx = egui::Context::default();
         let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut install = ctx.run_ui(input(), |ui| w52_queue_sort_friends_face(ui.ctx()));
-        install.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut install);
         let mut out = ctx.run_ui(input(), |ui| {
             let normal = SortPickerText::new(1.8, false, Some(r));
             let accessible = SortPickerText::new(1.8, true, None);
@@ -15454,7 +15452,7 @@ mod tests {
                 assert_eq!(galley.job.sections[0].format.color, ink);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -15463,7 +15461,7 @@ mod tests {
         let ctx = egui::Context::default();
         let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut install = ctx.run_ui(input(), |ui| w52_queue_sort_friends_face(ui.ctx()));
-        install.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut install);
         let mut state = LibraryFilterDrawerState::sort_menu(0.0);
         let mut out = ctx.run_ui(input(), |ui| {
             assert_eq!(draw_sort_menu(&mut state, ui, screen, 1.8, LibrarySortMode::Title, true), (None, false));
@@ -15475,7 +15473,7 @@ mod tests {
                 assert_eq!(ui.ctx().read_response(entry.id()).is_some(), actionable);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
     #[test]
     fn w42_sort_picker_clips_only_blank_tail_and_keeps_visible_status() {
@@ -15490,7 +15488,7 @@ mod tests {
             assert_eq!(SORT_MENU_ENTRIES.iter().filter(|e| e.selectable().is_some()).count(), 10);
             assert!(SORT_MENU_ENTRIES.last().unwrap().selectable().is_some());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -15786,9 +15784,9 @@ mod tests {
         reordered.swap(1, 2);
         let frame = |state: &mut LibraryFilterDrawerState, entries: &[SortMenuEntry], events| {
             let mut result = (None, false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 result = draw_sort_picker(state, ui, screen, 1.0, current, entries, true);
-            }).textures_delta.clear();
+            }));
             result
         };
         let edge = |pos, pressed| egui::Event::PointerButton {
@@ -15987,7 +15985,7 @@ mod tests {
                         drawer, ui, screen, 1.0, 1.0, &model, true,
                     ), (None, false, vec![]));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             });
             cues
         };
@@ -16040,7 +16038,7 @@ mod tests {
             }, |ui| {
                 output = Some(draw_library_overlay_with_filter_batch(drawer, ui, screen, 1.5, 0.0, &model, true));
             });
-            rendered.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             output.unwrap()
         };
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
@@ -16139,7 +16137,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut model = sample_model(LibraryTab::AllGames);
         let scope = model.filter_scope.unwrap();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let view = W08View {
                 owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(),
                 tab: model.active_tab, ready: false, shortcut_scope: ShortcutScope::All,
@@ -16190,7 +16188,7 @@ mod tests {
             let current = w08_live_view(ui, &model).unwrap();
             assert_eq!(current.owner, other.owner);
             assert!(current.ready);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -16370,7 +16368,7 @@ mod tests {
                     egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
                     |ui| result = draw_filter_drawer(drawer, ui, screen, 1.0, now, 0.0, &model),
                 );
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result
             };
             assert_eq!(run(&mut drawer, 1.0, vec![]), (None, false));
@@ -16439,7 +16437,7 @@ mod tests {
                     emitted = act;
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             emitted
         };
 
@@ -16475,7 +16473,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| result = draw_filter_drawer(drawer, ui, drawer_screen, 1.0, 1.0, 0.0, &model),
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (result, flatten_clipped_shapes(&out.shapes))
         };
         let (result, shapes) = frame(&mut drawer);
@@ -16599,7 +16597,7 @@ mod tests {
                 activation.finish(ui);
                 bp.focus.end(&[id],LibraryTab::Collections.id());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (root.accepted.get().is_some(),root.registered.get().is_some())
         };
         for count in [Some(0),Some(1),Some(12_000)] {
@@ -16652,7 +16650,7 @@ mod tests {
                     observed.push((area,badge,collection_accessible_name(&card)));
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for (i,(area,badge,label)) in observed.into_iter().enumerate() {
                 assert_eq!(badge.is_some(),i<2);
                 if let Some(badge)=badge {
@@ -16722,7 +16720,7 @@ mod tests {
                 let preferred: Vec<_> = bp.preferred.into_iter().collect();
                 bp.focus.end(&preferred, model.active_tab.id());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             action
         };
         assert_eq!(paint(&mut bp, &model, false), None);
@@ -16769,7 +16767,7 @@ mod tests {
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
             result = Some(root_collection_plan(ui, in_game, view, scale, strip, source));
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         result.expect("root projection")
     }
 
@@ -16875,7 +16873,7 @@ mod tests {
             assert!(rect.is_positive() && !rect.intersects(view));
             geometry = Some((height, rect));
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         geometry.expect("actual root layout registered focus")
     }
 
@@ -16940,7 +16938,7 @@ mod tests {
             let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = draw_library_overlay(menu, ui, screen, 1.0, 0.5, model, false);
             });
-            rendered.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             result
         };
 
@@ -17011,7 +17009,7 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(id));
                 rect = bp.focus.focused().expect("all keyed cards register even offscreen").0;
             });
-            rendered.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             rect
         };
         let first = paint(&mut bp, &model);
@@ -17079,7 +17077,7 @@ mod tests {
                 assert!((rect.size() - vec2(side, side)).length() < 0.01);
                 assert!((height - *first_extent.get_or_insert(height)).abs() < 0.01);
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
         }
     }
 
@@ -17114,7 +17112,7 @@ mod tests {
         assert!(model.gap16_facets.categories.is_empty());
 
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(drawer.filter_apply(ui, None), (None, false), "no partial host commit");
             drawer.accepts_filter_batch = true;
             assert_eq!(drawer.filter_apply(ui, None), (None, true));
@@ -17125,7 +17123,7 @@ mod tests {
                 LibraryAction::SetFacetLanguage(Some("english".into())),
             ]);
             assert_eq!(drawer.filter_apply(ui, None), (None, false));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -17167,7 +17165,7 @@ mod tests {
             clock.set(time);
             current_paint.set(None);
             let mut out = (None, false, vec![]);
-            ctx.run_ui(egui::RawInput {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
             }, |ui| {
                 out = draw_library_overlay_with_filter_batch(
@@ -17187,7 +17185,7 @@ mod tests {
                         (matches && clip.contains_rect(rect)).then_some((frame,id,rect,clip))
                     }));
                 }
-            }).textures_delta.clear();
+            }));
             out
         };
         // Follow the actual controller row ordering. Repeated directions in
@@ -17355,7 +17353,7 @@ mod tests {
                 assert_eq!(act, None);
             },
         );
-        out_col.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_col);
         let col_texts: Vec<String> = flatten_clipped_shapes(&out_col.shapes)
             .iter()
             .filter_map(|sh| match sh {
@@ -17380,7 +17378,7 @@ mod tests {
                 let _ = draw_inner(&mut bp_drilled, ui, base_draw_input(vp, &theme), &drilled_model);
             },
         );
-        out_drilled.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_drilled);
         let drilled_texts: Vec<String> = flatten_clipped_shapes(&out_drilled.shapes)
             .iter()
             .filter_map(|sh| match sh {
@@ -17405,7 +17403,7 @@ mod tests {
                 let _ = draw_inner(&mut bp_rp, ui, base_draw_input(vp, &theme), &rp_model);
             },
         );
-        out_rp.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_rp);
         let rp_texts: Vec<String> = flatten_clipped_shapes(&out_rp.shapes)
             .iter()
             .filter_map(|sh| match sh {
@@ -17434,7 +17432,7 @@ mod tests {
                 let _ = draw_inner(&mut bp_ns, ui, base_draw_input(vp, &theme), &ns_model);
             },
         );
-        out_ns.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_ns);
         let ns_texts: Vec<String> = flatten_clipped_shapes(&out_ns.shapes)
             .iter()
             .filter_map(|sh| match sh {
@@ -17472,7 +17470,7 @@ mod tests {
                 let _ = draw_inner(&mut bp_ost, ui, base_draw_input(vp, &theme), &ost_model);
             },
         );
-        out_ost.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_ost);
         let ost_shapes = flatten_clipped_shapes(&out_ost.shapes);
         let m = compute_library_grid_metrics(vp, 1.0);
         let ost_top = vp.top()
@@ -17548,7 +17546,7 @@ mod tests {
                 let _ = draw_inner(&mut bp, ui, base_draw_input(vp, &theme), &model);
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         let (focused_rect, _) = bp.focus.focused().expect("focused library card rect");
         let label = crate::bigpicture::qa_state::lookup_explicit_label(bp.focus.current, focused_rect);
@@ -17649,7 +17647,7 @@ mod tests {
                     None,
                 );
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert!(
                 shapes.iter().all(|s| !matches!(s, Shape::Text(t) if t.galley.text() == item.title)),
@@ -17703,7 +17701,7 @@ mod w37_program_cta_tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -18103,7 +18101,7 @@ fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() 
         };
         let _ = draw_capsule_grid(&mut bp, &child, left, top, screen.width() - 2.0 * metrics.gutter, clip, &input, &metrics, &model, 1.0);
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     // Focused card 0 zooms past `clip` top & bottom; verify download arc & compat/controller meshes remain strictly inside `clip`.
     fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<(Rect, &'a Shape)>) {
         fn push<'a>(clip: Rect, shape: &'a Shape, out: &mut Vec<(Rect, &'a Shape)>) {
@@ -18295,7 +18293,7 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
                 let (_, act) = draw_capsule_grid(&mut bp, ui, left, top, screen.width() - 2.0 * metrics.gutter, screen, &input, &metrics, &model, scale);
                 action = act;
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (out.shapes, action)
         };
 

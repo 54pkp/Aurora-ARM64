@@ -63,6 +63,7 @@ fn w52_gear_root_chevrons_and_manage_disabled_text_share_actual_row_geometry() {
                 };
 
                 let ctx = make_ctx();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let root_rows = build_gear_menu_rows(&model, GearMenuView::Root);
                 let mut state = GameGearMenuState::new(model.app_id, 0.0);
                 state.observe_login(model.steam_account, 2);
@@ -77,7 +78,7 @@ fn w52_gear_root_chevrons_and_manage_disabled_text_share_actual_row_geometry() {
                         ).collect::<Vec<_>>();
                     },
                 );
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
                 assert_eq!(result, Some((None, false)));
                 assert_eq!(hits.len(), root_rows.len());
                 for (row, hit) in root_rows.iter().zip(hits) {
@@ -117,6 +118,7 @@ fn w52_gear_root_chevrons_and_manage_disabled_text_share_actual_row_geometry() {
                 // and the disabled long reason just above it. Both remain
                 // inside the same aperture (and the disabled reason is not a hit).
                 let ctx = make_ctx();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut state = GameGearMenuState::new(model.app_id, 0.0);
                 state.observe_login(model.steam_account, 2);
                 state.view = GearMenuView::Manage;
@@ -137,7 +139,7 @@ fn w52_gear_root_chevrons_and_manage_disabled_text_share_actual_row_geometry() {
                         move_hit = ui.ctx().read_response(move_id).map(|r| r.interact_rect);
                     },
                 );
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
                 assert_eq!(result, Some((None, false)));
                 assert!(move_hit.is_none(), "a disabled Move reason must not expose an action");
                 let back = back_hit.expect("the bottom row is revealed on first layout");
@@ -189,6 +191,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
     //    -> installed vs pending-download (Deferred) -> foreign AppID switch.
     for scale in [1.0_f32, 1.42, 1.5] {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let width = 1007.0 * scale.min(1.42);
@@ -313,7 +316,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
                     assert_eq!(focus.exists(row_id), access == PropertyLanguageAccess::Select);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(activated, expect_activate, "scale={scale} access={access:?} caption={caption}");
             assert_eq!(painted, scope.is_some());
             assert!(
@@ -328,6 +331,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
     // 2. Adaptive language picker: long-list D-pad scroll & option replacement
     //    (e.g., newly added language arriving mid-session) must never fire a stale press.
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
     let mut focus = Focus::default();
@@ -359,7 +363,7 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         outcome
     };
     assert_eq!(step(&mut focus, sig_v1, &base_options, None, true), SpDropdownOutcome::Open);

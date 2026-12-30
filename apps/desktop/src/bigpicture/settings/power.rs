@@ -2331,6 +2331,7 @@ mod w16_charge_pref_tests{
         use crate::bigpicture::Press;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 490.0));
         let source = Id::unique(("bp-set-row", POWER, key));
@@ -2379,7 +2380,7 @@ mod w16_charge_pref_tests{
                     outcome = Some(pick.is_some());
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             outcome
         };
 
@@ -2420,6 +2421,7 @@ mod w16_charge_pref_tests{
     #[test]
     fn w51_power_retired_charge_rows_reveal_toggle_and_consume_old_press_at_all_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let id = |key: &str| Id::unique(("bp-set-row", POWER, key));
         let target = id("power-charge-limit-enable");
         let rows = [toggle("power-charge-limit-enable", "fixture", "", false, act(|_, _, _| {}))];
@@ -2446,7 +2448,7 @@ mod w16_charge_pref_tests{
                         assert!(hit.focused && ui.clip_rect().contains_rect(rect));
                         activated |= hit.activated;
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     assert_eq!(settings.last_focus, Some(target));
                     assert!(settings.pending_step.is_none());
                     assert_eq!(activated, expected);

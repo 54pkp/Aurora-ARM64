@@ -815,6 +815,7 @@ mod tests {
             // The old web tile disappeared. Drive the actual focus engine for
             // two library frames: default selection, then controller confirm.
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(web);
             let mut activated = false;
@@ -825,7 +826,7 @@ mod tests {
                     activated |= focus.item(ui, local, rect, rect, Place::Page).activated;
                     focus.end(&[local], local);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(focus.current, Some(local));
                 assert_eq!(activated, confirm);
             }

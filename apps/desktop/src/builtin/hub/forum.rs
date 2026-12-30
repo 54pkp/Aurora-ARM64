@@ -755,7 +755,7 @@ mod tests {
                         });
                     });
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let drawn = |label: &str| {
                     out.shapes.iter().find_map(|s| match &s.shape {
                         egui::Shape::Text(text) if text.galley.text() == label => Some((text, s.clip_rect)),

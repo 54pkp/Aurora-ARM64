@@ -312,6 +312,7 @@ mod tests {
     #[test]
     fn w52_property_manage_card_wraps_status_and_preserves_complete_touch_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             for s in [1.0, 1.5] {
                 // Same fixed viewport widths at both text scales: the 500
@@ -349,7 +350,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     fn idle_control()->RecordingControlSnapshot {
@@ -401,9 +402,10 @@ mod tests {
         assert_ne!(loading.value,recording::format_size_bytes(0));
         assert_ne!(failed.value,recording::format_size_bytes(0));
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let key=RecordingSettingsButton::Manage.scoped_key(11);
         let earlier=RecordingSettingsButton::Manage.scoped_key(10);
-        ctx.run_ui(Default::default(),|ui|{
+        let mut output = ctx.run_ui(Default::default(),|ui|{
             publish(ui.ctx(),7,11,Some(measured.clone()));
             assert_eq!(current(ui.ctx(),7,&key),Some(measured.clone()));
             assert_eq!(current(ui.ctx(),7,&format!("{key}.disabled")),Some(measured.clone()));
@@ -412,17 +414,20 @@ mod tests {
             publish(ui.ctx(),7,11,None);
             assert!(current(ui.ctx(),7,&key).is_none());
             publish(ui.ctx(),7,11,Some(loading.clone()));
-        }).textures_delta.clear();
-        ctx.run_ui(Default::default(),|ui|{
+        });
+        textures.finish(&mut output);
+        let mut output = ctx.run_ui(Default::default(),|ui|{
             assert!(current(ui.ctx(),7,&key).is_none(),"old receipt not repainted");
             publish(ui.ctx(),7,11,Some(failed.clone()));
             assert_eq!(current(ui.ctx(),7,&key),Some(failed.clone()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_recording_summary_layout_keeps_complete_copy_separate_button_and_scroll_target() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let texts=[
             ("Background recording is off","Existing recordings remain on this device.","Current total usage","Manage recordings"),
@@ -431,7 +436,7 @@ mod tests {
             ("Hintergrundaufzeichnung deaktiviert","Vorhandene Aufzeichnungen bleiben auf diesem Gerät.","Aktuelle Gesamtauslastung","Aufzeichnungen verwalten"),
             ("Фоновая запись отключена","Существующие записи остаются на этом устройстве.","Текущее использование","Управление записями"),
         ];
-        ctx.run_ui(Default::default(),|ui|{
+        let mut output = ctx.run_ui(Default::default(),|ui|{
             for u in [1.,1.25,1.42,1.5] {
                 for width in [320.*u,604.*u,1007.*u] {
                     for (title,note,usage_title,action) in texts {
@@ -463,6 +468,7 @@ mod tests {
                     }
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut output);
     }
 }

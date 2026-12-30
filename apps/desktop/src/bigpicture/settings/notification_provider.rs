@@ -668,6 +668,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w52_m25n_delivery_confirmation_requires_matching_current_readback() {
@@ -861,6 +862,7 @@ mod tests {
     #[test]
     fn w47_account_preferences_leaving_the_page_drops_the_watch() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (sender, receiver) = watch::channel(PrefState::Loading);
         let mut receiver = Some(receiver);
         let mut frame_output = ctx.run_ui(Default::default(), |ui| {
@@ -880,10 +882,10 @@ mod tests {
             });
             assert!(Arc::ptr_eq(&view, &current_handle(ctx).unwrap()));
         });
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
         assert!(!sender.is_closed());
         let mut frame_output = ctx.run_ui(Default::default(), |_| {});
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
         assert!(sender.is_closed());
         assert!(current_handle(&ctx).is_none());
     }
@@ -891,6 +893,7 @@ mod tests {
     #[test]
     fn w50_notification_context_handle_create_read_retire_in_real_egui_pass() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut frame_output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(current_handle(ctx).is_none());
@@ -905,7 +908,7 @@ mod tests {
             retire(ctx);
             assert!(current_handle(ctx).is_none());
         });
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
     }
 
     #[test]

@@ -1710,7 +1710,7 @@ mod tests {
                     }
                 });
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 
@@ -1809,7 +1809,7 @@ mod tests {
                     });
                 heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         let last = heights[heights.len() - 1];
         assert!((last - heights[5]).abs() < 0.5, "window grew: {:?}", &heights[..]);

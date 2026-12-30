@@ -4400,24 +4400,26 @@ pub(crate) mod zoo {
         let card=Rect::from_center_size(screen.center(),vec2(500.0,200.0));
         let identity=Id::new("synthetic-entrance");
         let legacy=egui::Context::default();
+        let mut legacy_textures=crate::test_textures::FrameTextures::default();
         let mut out=legacy.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(1.0),
             focused:true,..Default::default()},|ui| {
             let (shown,_,guard)=paint_d01_entrance(ui,screen,card,1.0,true,identity,true);
             assert_eq!(shown,card);
             assert!(guard.fade.is_none() && guard.presentation.is_none());
         });
-        out.textures_delta.clear();
+        legacy_textures.finish(&mut out);
 
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
-        let run=|now| {
+        let mut run=|now| {
             let mut result=None;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),
                 focused:true,..Default::default()}, |ui| {
                 let (shown,_,guard)=paint_d01_entrance_gated(ui,screen,card,1.0,true,identity,true,1.0);
                 result=Some((shown,guard.confirmation_allowed(),guard.fade.is_some()));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         let first=run(1.0);
@@ -4524,6 +4526,7 @@ pub(crate) mod zoo {
     fn w52_scale_exit_d01_fades_outgoing_card_without_fading_next_layer() {
         for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let animated = !motion_low_power();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
             let card = Rect::from_center_size(screen.center(), vec2(310.0, 144.0));
@@ -4532,7 +4535,7 @@ pub(crate) mod zoo {
             let next_mark = Rect::from_min_size(next_card.min + vec2(20.0, 27.0), vec2(15.0, 15.0));
             let ink = Color32::from_rgb(90, 160, 220);
             let next_ink = Color32::from_rgb(215, 160, 40);
-            let sample = |time, extent: f32, cover: bool| {
+            let mut sample = |time, extent: f32, cover: bool| {
                 let mut foreground = Rect::NOTHING;
                 let mut marker = Rect::NOTHING;
                 let mut output = ctx.run_ui(egui::RawInput {
@@ -4559,7 +4562,7 @@ pub(crate) mod zoo {
                     }
                     drop(guard);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let fills = |rect| output.shapes.iter().filter_map(|entry| match &entry.shape {
                     Shape::Rect(shape) if shape.rect == rect && shape.stroke.width == 0.0 => Some(shape.fill),
                     _ => None,
@@ -4592,13 +4595,14 @@ pub(crate) mod zoo {
     #[test]
     fn w52_egui_take_d01_retires_changed_geometry_during_exit() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
         let card = Rect::from_center_size(screen.center(), vec2(310.0, 144.0));
         let moved = card.translate(vec2(8.0, 0.0));
         let identity = Id::new("synthetic d01 exit");
-        let sample = |time, rect, extent| {
+        let mut sample = |time, rect, extent| {
             let mut owned = false;
             let mut ready = false;
             let mut out = ctx.run_ui(egui::RawInput {
@@ -4609,7 +4613,7 @@ pub(crate) mod zoo {
                 owned = guard.accepts_input();
                 ready = guard.confirmation_allowed();
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (owned, ready, ctx.data(|data| data.count::<EntranceVisit>()))
         };
 
@@ -4624,12 +4628,13 @@ pub(crate) mod zoo {
     #[test]
     fn w42_d01_only_last_active_modal_receives_completed_review() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
         let card=Rect::from_center_size(screen.center(),vec2(500.0,200.0));
         let a=Id::new("synthetic-a");
         let b=Id::new("synthetic-b");
-        let sample=|time,replace| {
+        let mut sample=|time,replace| {
             let mut ready=false;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),
                 focused:true,..Default::default()},|ui| {
@@ -4644,7 +4649,7 @@ pub(crate) mod zoo {
                 // presentation's completed-frame stamp.
                 drop(old);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             ready
         };
         assert!(!sample(1.0,true));
@@ -4655,6 +4660,7 @@ pub(crate) mod zoo {
     #[test]
     fn w42_d01_old_fade_guard_cannot_touch_new_modal_range() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
         let old_rect=Rect::from_min_size(pos2(10.0,10.0),vec2(25.0,25.0));
         let new_rect=Rect::from_min_size(pos2(45.0,45.0),vec2(35.0,35.0));
@@ -4670,7 +4676,7 @@ pub(crate) mod zoo {
             ui.painter().rect_filled(new_rect,CornerRadius::ZERO,Color32::WHITE);
             drop(old);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Rect(r) if r.rect==old_rect)));
         assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Rect(r)
             if r.rect==new_rect && r.fill==Color32::WHITE)));
@@ -5578,6 +5584,7 @@ mod tests {
             for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
                 for dock_top in [true, false] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 440.0));
                     let h = 144.0 * scale;
@@ -5615,7 +5622,7 @@ mod tests {
                             assert!(live.contains_rect(pair.0) && live.contains_rect(pair.1));
                             assert_eq!(*footer.get_or_insert(pair), pair);
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                         if delta == 0.0 { continue; }
                         let (text, clip) = out.shapes.iter().find_map(|entry| match &entry.shape {
                             egui::Shape::Text(t) if t.galley.job.text == tail => Some((t, entry.clip_rect)),
@@ -5636,6 +5643,7 @@ mod tests {
     fn w52_power_auto_root_actual_row_uses_142_and_same_top_without_action() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
         let drawer=Rect::from_min_max(screen.min,pos2(1920.0,1021.0));
@@ -5662,15 +5670,17 @@ mod tests {
             assert!((row.width()-397.6).abs()<0.5 && (row.height()-68.16).abs()<0.5);
             assert!(row.top()>=body.top() && !row.contains(row.right_center()+vec2(1.0,0.0)));
         });
-        out.textures_delta.clear();
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(launcher_power_root_geometry(ui,drawer,body,true,true).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn power_shell_tracks_picture_scale_without_changing_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
         let model = PowerModalModel {
@@ -5684,7 +5694,7 @@ mod tests {
         assert_eq!(launcher_power_picture_scale(1.8, false), Some(1.8));
         assert_eq!(launcher_power_picture_scale(1.8, true), None);
         assert_eq!(launcher_power_picture_scale(1.9, false), Some(1.9));
-        let draw = |scale, press| {
+        let mut draw = |scale, press| {
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut outcome = (None, false);
@@ -5700,7 +5710,7 @@ mod tests {
                 assert!(ui.ctx().read_response(disabled_restart).is_none());
                 cancel = ui.ctx().read_response(menu_id("power-cancel")).is_some();
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let pane = out.shapes.iter().find_map(|item| match &item.shape {
                 egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.height() > 400.0 => Some(r.rect),
                 _ => None,
@@ -5759,6 +5769,7 @@ mod tests {
     #[test]
     fn w02_power_unavailable_desktop_is_not_registered_or_activated() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = screen();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -5780,14 +5791,14 @@ mod tests {
             assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &available), (None, false));
             center = ui.ctx().read_response(menu_id("leave")).unwrap().rect.center();
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.current = Some(menu_id("leave"));
             focus.begin(ui, None, true);
             assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &available),
                 (Some(PowerModalItemAction::SwitchToDesktop), false));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         // Capability disappears: stale A must not activate a replacement row.
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.current = Some(menu_id("leave"));
@@ -5796,7 +5807,7 @@ mod tests {
             assert!(!focus.exists(menu_id("leave")));
             assert_eq!(focus.current, Some(menu_id("power-cancel")));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         for pressed in [true, false] {
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                 events: vec![egui::Event::PointerMoved(center), egui::Event::PointerButton {
@@ -5806,7 +5817,7 @@ mod tests {
                     assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model), (None, false));
                     assert!(!focus.exists(menu_id("leave")));
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
         }
     }
 
@@ -5840,6 +5851,7 @@ mod tests {
         assert_eq!(build_power_modal_rows(&in_game).iter().map(|row| row.action).collect::<Vec<_>>(), [ReturnToGame]);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let screen = screen();
@@ -5850,7 +5862,7 @@ mod tests {
             assert!(!focus.exists(menu_id("restart-steam")));
             assert_eq!(result, (None, false));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_finite(&flat_shapes(&out));
         assert!(!flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Text(text)
             if text.galley.text() == t!("Restart Steam"))));
@@ -5887,6 +5899,7 @@ mod tests {
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1021.0));
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
@@ -5905,13 +5918,14 @@ mod tests {
                 assert!((cancel.top() - desktop.bottom() - 2.0 * scale).abs() < 0.01);
                 assert!(viewport.contains_rect(cancel));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w15_power_flat_launcher_paints_real_groups_and_keeps_safe_default() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1003.0));
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -5932,7 +5946,7 @@ mod tests {
             let change = ui.ctx().read_response(menu_id("signout")).unwrap().rect;
             assert!((change.top() - restart.bottom() - 3.8).abs() < 1e-3);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(flat_shapes(&out).iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect)
             if rect.fill == Color32::BLACK && (rect.rect.width() - 280.0 * 1.9).abs() < 1e-3
                 && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 2);
@@ -5941,6 +5955,7 @@ mod tests {
     #[test]
     fn d01_launcher_power_keeps_card_geometry_and_dims_full_viewport() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1020.0));
         let page_scale = 1.5;
         let picture_scale = 1.8;
@@ -5962,7 +5977,7 @@ mod tests {
             assert!((row.center().x - viewport.center().x).abs() < 0.5);
             assert!((row.height() - 86.4).abs() < 1e-3);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
             if r.fill == Color32::from_black_alpha(217) && r.rect == viewport)));
         assert!(!flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
@@ -5972,7 +5987,7 @@ mod tests {
             focus.begin(ui, None, false);
             assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model), (None, false));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
             if r.fill == Color32::from_black_alpha(188) && r.rect.top() == 60.0 && r.rect.bottom() == viewport.bottom())));
     }
@@ -5980,6 +5995,7 @@ mod tests {
     #[test]
     fn w16_in_game_power_ignores_launcher_scale_and_keeps_only_return() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1020.0));
         let model = PowerModalModel {
             in_game: true, power_supported: true, sleep_available: true,
@@ -5996,7 +6012,7 @@ mod tests {
             assert!(!focus.exists(power_row_id(PowerAction::Sleep)));
             assert_eq!(ui.ctx().read_response(menu_id("leave")).unwrap().rect.width(), CONFIRM_CARD_WIDTH);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_finite(&flat_shapes(&out));
     }
 
@@ -6005,6 +6021,7 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1003.0));
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
@@ -6024,7 +6041,7 @@ mod tests {
             assert!((first.top() - expected.top()).abs() < 0.5, "actual first row: {first:?}");
             assert!((first.width() - 280.0 * 1.9).abs() < 1e-3);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_finite(&flat_shapes(&out));
     }
 
@@ -6037,6 +6054,7 @@ mod tests {
         };
         let rows = build_power_modal_rows(&model);
         let rect = Rect::from_min_size(pos2(4.0, 8.0), vec2(240.0, 48.0));
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
             for row in &rows {
                 paint::qa_begin_frame(true);
@@ -6051,12 +6069,13 @@ mod tests {
             assert!(paint::qa_menu_label(rows[0].id, rect).is_none());
             paint::qa_begin_frame(false);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w17_power_long_unavailable_status_cannot_overrun_the_action_column() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
         let row_rect = Rect::from_min_size(pos2(20.0, 45.0), vec2(215.0, 48.0));
@@ -6072,7 +6091,7 @@ mod tests {
             assert!(!paint_power_row(ui, &mut focus, view, row_rect, &row, true, 1.0, true, false));
             assert!(!focus.exists(row.id));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let all = flat_shapes(&out);
         let which = |prefix| all.iter().find_map(|s| match s {
             egui::Shape::Text(t) if t.galley.text().starts_with(prefix) =>
@@ -6089,6 +6108,7 @@ mod tests {
     fn w14_power_cancel_can_be_reached_and_emits_only_explicit_back() {
         use super::super::super::focus::Dir;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 270.0));
@@ -6109,7 +6129,7 @@ mod tests {
                 assert!(!focus.exists(power_row_id(PowerAction::Sleep)));
                 result = (intent, visible, focus.current);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result
         };
         assert_eq!(frame(None, false, true).2, Some(menu_id("power-cancel")));
@@ -6131,6 +6151,7 @@ mod tests {
         assert_eq!(footer_height(viewport, scale), 40.0 * scale);
         assert_eq!(pin_error_shake_offset_px(0.05, true), 0.0);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let spec = uninstall_confirm_spec(42, "Fixture", "1 MB", String::new(), false);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -6141,7 +6162,7 @@ mod tests {
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!intent.confirm_focused && !intent.confirm_activated && !intent.cancel_activated);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_finite(&flat_shapes(&out));
         }
     }
@@ -6210,7 +6231,8 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn w18_uninstall_fixture_frame(
-        ctx: &egui::Context, focus: &mut Focus, scroll: &mut Scroller, spec: &SpConfirmModalSpec,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        focus: &mut Focus, scroll: &mut Scroller, spec: &SpConfirmModalSpec,
         scale: f32, events: Vec<egui::Event>, axis_and_wheel: f32, accept: bool,
     ) -> (SpConfirmOutcome, Rect, Option<Rect>, egui::FullOutput) {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 400.0));
@@ -6227,8 +6249,7 @@ mod tests {
                 .expect("actual scoped uninstall touch geometry on this layer");
             frame = Some((result, view.body_clip, ctx.read_response(spec.confirm_id).map(|r| r.rect)));
         });
-        // No renderer consumes this fixture frame; callers still inspect its shapes.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (outcome, body, button) = frame.unwrap();
         (outcome, body, button, out)
     }
@@ -6240,6 +6261,7 @@ mod tests {
         for scale in [1.42, 1.50] {
             for directory in paths {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                 let mut focus = Focus::default();
                 let mut scroll = Scroller::default();
@@ -6247,7 +6269,7 @@ mod tests {
                 let path = format!("fixture/{}/end", format!("{directory}/").repeat(36));
                 let spec = uninstall_confirm_spec(42, "Fixture", "1 MB", path, false);
                 let (outcome, body, button, _) = w18_uninstall_fixture_frame(
-                    &ctx, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
+                    &ctx, &mut textures, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
                 );
                 assert!(!outcome.confirm_activated && !outcome.cancel_activated);
                 assert_eq!(focus.current, Some(spec.cancel_id));
@@ -6258,14 +6280,14 @@ mod tests {
                 let low = pos2(body.center().x, body.bottom() - 6.0);
                 for (origin, end, expected) in [(high, low, 0.0), (low, high, limit)] {
                     for _ in 0..20 {
-                        w18_uninstall_fixture_frame(&ctx, &mut focus, &mut scroll, &spec, scale,
+                        w18_uninstall_fixture_frame(&ctx, &mut textures, &mut focus, &mut scroll, &spec, scale,
                             vec![w18_touch(1, Start, origin), w18_touch(1, Move, end), w18_touch(1, End, end)],
                             0.0, false);
                         if scroll.pos == expected { break; }
                     }
                     assert_eq!(scroll.pos, expected, "{directory} @ {scale}");
                     let (_, _, last, out) = w18_uninstall_fixture_frame(
-                        &ctx, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
+                        &ctx, &mut textures, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
                     );
                     assert_eq!(last, Some(button));
                     let visible = if expected == 0.0 { spec.title.to_uppercase() } else { spec.warning_callout.clone().unwrap() };
@@ -6281,6 +6303,7 @@ mod tests {
     fn w18_uninstall_touch_preserves_cancel_and_eats_cross_footer_confirm() {
         use egui::TouchPhase::{End, Move, Start};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -6288,13 +6311,13 @@ mod tests {
             42, "Fixture", "1 MB", format!("fixture/{}/end", "anonymous-folder/".repeat(36)), false,
         );
         let (_, body, confirm, _) = w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, false,
+            &ctx, &mut textures, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, false,
         );
         let a = pos2(body.center().x, body.center().y + 30.0);
         let b = pos2(a.x, a.y - 40.0);
         let confirm = confirm.unwrap().center();
         let (outcome, _, _, _) = w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![
+            &ctx, &mut textures, &mut focus, &mut scroll, &spec, 1.42, vec![
                 w18_primary(true, a), w18_touch(1, Start, a), w18_touch(1, Move, b),
             ], 17.0 - 5.0, false,
         );
@@ -6302,7 +6325,7 @@ mod tests {
         assert_eq!(scroll.pos, 52.0, "touch, stick and wheel compose once");
         focus.current = Some(spec.confirm_id);
         let (outcome, _, _, _) = w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![
+            &ctx, &mut textures, &mut focus, &mut scroll, &spec, 1.42, vec![
                 egui::Event::PointerMoved(confirm), w18_touch(1, Move, confirm),
                 w18_touch(1, End, confirm), w18_primary(false, confirm),
             ], 0.0, true,
@@ -6311,18 +6334,18 @@ mod tests {
         assert!(!focus.take_press(), "same-batch controller accept cannot replay");
         focus.current = Some(spec.confirm_id);
         assert!(w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, true,
+            &ctx, &mut textures, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, true,
         ).0.confirm_activated, "a fresh button press remains available");
 
         let short = uninstall_confirm_spec(42, "Fixture", "1 MB", "fixture/copy".into(), false);
         focus.current = Some(short.cancel_id);
         let (_, body, _, _) = w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &short, 1.42, vec![], 0.0, false,
+            &ctx, &mut textures, &mut focus, &mut scroll, &short, 1.42, vec![], 0.0, false,
         );
         let a = body.center();
         let b = pos2(a.x, body.top() + 1.0);
         let (outcome, _, _, _) = w18_uninstall_fixture_frame(
-            &ctx, &mut focus, &mut scroll, &short, 1.42,
+            &ctx, &mut textures, &mut focus, &mut scroll, &short, 1.42,
             vec![w18_touch(2, Start, a), w18_touch(2, Move, b), w18_touch(2, End, b)], 2000.0, true,
         );
         assert_eq!(scroll.pos, 0.0);
@@ -6335,6 +6358,7 @@ mod tests {
         assert_eq!(spec.confirm_id, Id::unique(("bp-manage-uninst-go", 42_u32)));
         assert_eq!(spec.cancel_id, Id::unique(("bp-manage-uninst-cancel", 42_u32)));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         for (active, pressed) in [(false, true), (true, false), (true, true)] {
@@ -6345,7 +6369,7 @@ mod tests {
                 assert!(!intent.confirm_activated);
                 assert_eq!(intent.cancel_activated, active && pressed);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             // Wave 26 disables the child Ui when !active for Uninstall as well,
             // which dims GREYNEUTRAL_2 via egui's disabled opacity; active frames
             // still paint the exact GREYNEUTRAL_2 shell.
@@ -6363,6 +6387,7 @@ mod tests {
     fn w24_uninstall_paints_official_shape_without_changing_the_safe_default() {
         let spec = uninstall_confirm_spec(42, "Fixture title", "72 MB", "games/fixture-copy".to_owned(), false);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -6378,7 +6403,7 @@ mod tests {
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!intent.cancel_activated && !intent.confirm_activated);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             out = Some(frame);
         }
         let out = out.unwrap();
@@ -6424,7 +6449,7 @@ mod tests {
             let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, screen, s, 1.0, 0.0, true, &spec);
             assert!(intent.confirm_focused && !intent.confirm_activated);
         });
-        moved.textures_delta.clear();
+        textures.finish(&mut moved);
         assert!(flat_shapes(&moved).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
             if r.fill == SpPalette::DESTRUCTIVE_RED)));
     }
@@ -6434,6 +6459,7 @@ mod tests {
         let path = format!("fixture/copy/{}/last", "deep-folder/".repeat(40));
         let spec = uninstall_confirm_spec(43, "Narrow fixture", "1 MB", path.clone(), false);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -6445,7 +6471,7 @@ mod tests {
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!intent.confirm_activated);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             if dy == 0.0 && scroll.pos == 0.0 {
@@ -6469,6 +6495,7 @@ mod tests {
     fn steam_handoff_draw_keeps_native_consent_and_orders_two_660px_buttons() {
         use super::super::super::handoff::{Consent, Input};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut consent = Consent::default();
         let mut cancel = Rect::ZERO;
         let mut decision = None;
@@ -6485,7 +6512,7 @@ mod tests {
                 assert_eq!(modal.inner.0.rect.height(), 48.0);
                 assert!(consent.decide_for_request(7, Input::default(), &modal, SpPalette::FOCUS_BG).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             found_shell |= flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
                 if rect.fill == SpPalette::GREYNEUTRAL_2 && (rect.rect.width() - 660.0).abs() < 3.0));
         }
@@ -6502,7 +6529,7 @@ mod tests {
                     "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time", &mut Input::default());
                 decision = decision.or_else(|| consent.decide_for_request(7, Input::default(), &modal, SpPalette::FOCUS_BG));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         assert_eq!(decision, Some(false));
     }
@@ -6518,6 +6545,7 @@ mod tests {
         spec.warning_callout = Some(warning.clone());
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(510.0, 320.0));
             let mut focus = Focus::default();
@@ -6533,7 +6561,7 @@ mod tests {
                     assert!(!hit.cancel_activated && !hit.confirm_activated);
                     assert_eq!(focus.current, Some(spec.cancel_id));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let footer = flat_shapes(&out).into_iter().find_map(|shape| match shape {
                     egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() > r.rect.height() => Some(r.rect),
                     _ => None,
@@ -6563,6 +6591,7 @@ mod tests {
     fn w46_compact_exit_review_keeps_a_complete_line_and_fixed_actions() {
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             // Keep room for the normal hit height plus one text row, not for
             // both full-size padding margins and the original footer gap.
@@ -6592,7 +6621,7 @@ mod tests {
                     assert!(cancel.rect.right() < confirm.rect.left());
                     assert_eq!(*footer.get_or_insert((cancel.rect, confirm.rect)), (cancel.rect, confirm.rect));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let sought = if frame == 0 { &heading } else { &name };
                 let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text.as_str() == sought.as_str() => {
@@ -6615,6 +6644,7 @@ mod tests {
     fn w52_scale_exit_long_title_scroll_keeps_complete_actions_and_blocks_old_press() {
         for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let screen = Rect::from_min_size(pos2(10.0, 12.0), vec2(380.0, 144.0 * scale));
             let mut spec = restart_confirm_spec();
@@ -6648,7 +6678,7 @@ mod tests {
                     let pair = (cancel.rect, confirm.rect);
                     assert_eq!(*footer.get_or_insert(pair), pair);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let sought = if frame == 0 { &heading } else { &tail };
                 let (shape, clip) = out.shapes.iter().find_map(|entry| match &entry.shape {
                     egui::Shape::Text(text) if text.galley.job.text.as_str() == sought.as_str() => {
@@ -6672,6 +6702,7 @@ mod tests {
     fn w52_stop_review_requires_current_complete_copy_and_fixed_actions() {
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let screen = Rect::from_min_size(pos2(22.0, 14.0), vec2(720.0, 247.0 * s));
             let mut spec = restart_confirm_spec();
@@ -6701,7 +6732,7 @@ mod tests {
                     }
                     shown = Some(result);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 shown.unwrap()
             };
             assert!(!run(1.0, &spec, 0.0, false, true).1);
@@ -6722,6 +6753,7 @@ mod tests {
     fn w52_guide_stop_information_one_fixed_back_for_long_copy_and_fresh_touch() {
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let screen = Rect::from_min_size(pos2(22.0, 14.0), vec2(720.0, 247.0 * s));
             let mut spec = restart_confirm_spec();
@@ -6750,7 +6782,7 @@ mod tests {
                     let rect = ui.ctx().read_response(spec.cancel_id).map(|r| r.rect);
                     drawn = Some((result, rect, scroll.pos));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 drawn.unwrap()
             };
             assert!(!run(1.0, 0.0, true, false, vec![]).0.0.cancel_activated);
@@ -6794,6 +6826,7 @@ mod tests {
     #[test]
     fn w52_stop_long_title_fixed_actions_and_same_copy_replacement_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(pos2(22.0, 14.0), vec2(720.0, 370.5));
         let mut spec = restart_confirm_spec();
@@ -6824,7 +6857,7 @@ mod tests {
                 }
                 shown = Some(result);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             shown.unwrap()
         };
         let old = Id::unique("synthetic-stop-old-instance");
@@ -6848,6 +6881,7 @@ mod tests {
             for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
                 for keyboard_at_top in [None, Some(false), Some(true)] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
                     let box_height = 116.0 * scale;
@@ -6902,7 +6936,7 @@ mod tests {
                             let pair = (cancel.rect, action.rect);
                             assert_eq!(*footer.get_or_insert(pair), pair);
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                         let sought = if frame == 0 { "REVIEW DEVICE AND PATH" } else { error.as_str() };
                         let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                             egui::Shape::Text(text) if text.galley.job.text.as_str() == sought =>
@@ -6925,6 +6959,7 @@ mod tests {
         let scale = 1.5;
         for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
             let live = Rect::from_min_max(pos2(18.0, 0.0), pos2(598.0, 116.0 * scale));
@@ -6966,7 +7001,7 @@ mod tests {
                     assert!(cancel.rect.right() <= action.rect.left());
                     assert_eq!(*footer.get_or_insert((cancel.rect, action.rect)), (cancel.rect, action.rect));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let sought = if at_tail { error.as_str() } else { heading.as_str() };
                 let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text == sought => Some((text, shape.clip_rect)),
@@ -7001,6 +7036,7 @@ mod tests {
     #[test]
     fn w52_unreadable_confirm_consumes_affirmative_and_preserves_cancel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
         let short = Rect::from_min_size(screen.min, vec2(620.0, 80.0));
@@ -7025,7 +7061,7 @@ mod tests {
                 let hit = draw_confirm_modal(ui, &mut focus, &mut scroll, screen, 1.5, 1.0, 0.0, true, &spec);
                 assert_eq!((hit.cancel_activated, hit.confirm_activated), (cancel, confirm));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -7039,6 +7075,7 @@ mod tests {
         ] {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 330.0));
@@ -7096,7 +7133,7 @@ mod tests {
                         let tail = text.pos.y + text.galley.size().y;
                         tail_seen |= scroll.pos > 0.0 && tail > clip.top() && tail <= clip.bottom() + 1.0;
                     }
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
                 assert!(tail_seen, "Page Down must expose the last disclosure line at {scale}");
                 assert_eq!(scroll.pos, 0.0, "Page Up must return to the start at {scale}");
@@ -7107,6 +7144,7 @@ mod tests {
     #[test]
     fn w46_exit_review_replacement_discards_old_scroll_and_cancel_is_default() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(490.0, 286.0));
         let mut original = restart_confirm_spec();
@@ -7132,7 +7170,7 @@ mod tests {
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!focus.take_press(), "old press cannot survive a disclosure replacement");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if matches!(frame, 1 | 4) {
                 assert!(scroll.pos > 0.0, "body keeps normal scrolling");
             } else {
@@ -7145,9 +7183,10 @@ mod tests {
     #[test]
     fn w52_review_wheel_has_one_owner_and_keeps_event_free_inertia() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(640., 400.));
         for (raw, smooth, expected) in [(true, -6., 6.), (false, -3., 3.), (true, 0., 24.)] {
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(bounds), focused: true,
                 events: vec![egui::Event::PointerMoved(bounds.center())], ..Default::default()
             }, |ui| {
@@ -7163,13 +7202,15 @@ mod tests {
                 });
                 assert_eq!(take_confirm_wheel(ui, bounds, 1.5), expected);
                 assert_eq!(take_confirm_wheel(ui, bounds, 1.5), 0.);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_reading_long_disclosure_does_not_confirm_or_replay() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));
         let mut spec = restart_confirm_spec();
@@ -7177,7 +7218,7 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         for frame in 0..7 {
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(bounds), focused: true, ..Default::default()
             }, |ui| {
                 if frame == 4 { focus.current = Some(spec.confirm_id); }
@@ -7189,13 +7230,15 @@ mod tests {
                     assert!(scroll.pos > 0.0);
                     assert!(!focus.take_press());
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_standard_actions_keep_full_translations_across_dpi_and_auto_return() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));
         let mut spec = restart_confirm_spec();
@@ -7225,7 +7268,7 @@ mod tests {
                     assert!(!found.galley.elided);
                     assert!(row.expand(1.).contains_rect(Rect::from_min_size(found.pos, found.galley.size())));
                 }
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -7233,6 +7276,7 @@ mod tests {
     #[test]
     fn w52_unreadable_standard_action_cannot_spend_or_replay_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let spec = restart_confirm_spec();
         let mut focus = Focus::default();
         let row = Rect::from_min_size(pos2(50., 180.), vec2(410., 72.));
@@ -7242,7 +7286,7 @@ mod tests {
             (spec.confirm_label.as_str(), false, false),
             (spec.confirm_label.as_str(), true, true),
         ] {
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen()), focused: true, ..Default::default()
             }, |ui| {
                 focus.current = Some(spec.confirm_id);
@@ -7252,13 +7296,15 @@ mod tests {
                     1.5, ConfirmPresentation::Standard, false);
                 assert_eq!(result.confirm_activated, allowed);
                 assert!(!result.cancel_activated);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w38_standard_cancel_does_not_execute_or_replay_a_from_a_clipped_row() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let spec = restart_confirm_spec();
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
         let row = Rect::from_min_size(pos2(140.0, 270.0), vec2(360.0, 48.0));
@@ -7277,7 +7323,7 @@ mod tests {
                 assert_eq!(hit.cancel_activated, allowed);
                 assert!(!hit.confirm_activated);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -7290,6 +7336,7 @@ mod tests {
         for message in [&title_en, &title_zh, &url] {
             for zoom in [None, Some(1.0_f32), Some(1.25), Some(1.5)] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let native = if zoom.is_none() { 1.42 } else { 1.0 };
                 let effective_scale = native * zoom.unwrap_or(1.0);
                 if let Some(zoom) = zoom {
@@ -7338,7 +7385,7 @@ mod tests {
                             if frame == 4 { footer = pair; } else { assert_eq!(footer, pair, "body must not move footer"); }
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     if frame >= 4 {
                         let (y, clip, height) = out.shapes.iter().find_map(|shape| {
                             let egui::Shape::Text(t) = &shape.shape else { return None };
@@ -7386,6 +7433,7 @@ mod tests {
         let detail = "Synthetic disclosure end.";
         for (native, zoom) in [(1.42, 1.0), (1.0, 1.25), (1.0, 1.5)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.set_zoom_factor(zoom);
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0) / (native * zoom));
@@ -7439,7 +7487,7 @@ mod tests {
                         assert_eq!(*fixed_actions.get_or_insert(pair), pair);
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if should_cancel {
                     assert_eq!(decision, Some(false), "a fresh A stays on Cancel at {native} x {zoom}");
                     cancelled = true;
@@ -7476,6 +7524,7 @@ mod tests {
         ] {
             for (native, zoom) in [(1.42, 1.0), (1.0, 1.0), (1.0, 1.25), (1.0, 1.5)] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 ctx.set_zoom_factor(zoom);
                 let effective = native * zoom;
@@ -7536,7 +7585,7 @@ mod tests {
                             rects = Some(pair);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     if let Some((left, right)) = rects {
                         for (label, rect) in [(cancel, left), (confirm, right)] {
                             let (galley, clip, pos) = out.shapes.iter().find_map(|shape| {
@@ -7597,6 +7646,7 @@ mod tests {
     fn w51_handoff_unrenderable_action_never_arms_but_escape_remains_available() {
         use super::super::super::handoff::{Consent, Input};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 250.0));
         let impossible = "Synthetic action meaning. ".repeat(100);
@@ -7609,7 +7659,7 @@ mod tests {
                     pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
                 }]
             } else { Vec::new() };
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), events, ..Default::default()
             }, |_| {
                 let mut input = Input::default();
@@ -7625,7 +7675,8 @@ mod tests {
                 assert_ne!(decision, Some(true));
                 if frame < 7 { assert!(decision.is_none()); }
                 back_seen |= decision == Some(false);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
         assert!(back_seen, "true Escape remains a safe Back even with impossible copy bounds");
     }
@@ -7644,6 +7695,7 @@ mod tests {
             destructive: true,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -7668,7 +7720,7 @@ mod tests {
                 ));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let outcome = outcome.unwrap();
         assert!(!outcome.cancel_activated && !outcome.confirm_activated);
         assert_eq!(
@@ -7729,7 +7781,7 @@ mod tests {
                 ));
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         assert!(outcome2.unwrap().confirm_focused);
         assert!(
             flat_shapes(&out2).iter().any(|shape| matches!(
@@ -7773,6 +7825,7 @@ mod tests {
         let clip = Rect::from_min_max(pos2(20.0, 15.0), pos2(640.0, 450.0));
         for scale in [0.85, 1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -7801,7 +7854,7 @@ mod tests {
                         assert!(hit.interact_rect.contains_rect(hit.rect));
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 if frame == 0 {
                     let (text, body) = out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.job.text.as_str() == note.as_str() =>
@@ -7838,6 +7891,7 @@ mod tests {
         let clip = Rect::from_min_size(pos2(16.0, 10.0), vec2(360.0, 330.0));
         for scale in [0.85, 1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -7867,7 +7921,7 @@ mod tests {
                     assert!(back.interact_rect.contains_rect(back.rect));
                     assert_eq!(*fixed_back.get_or_insert(back.rect), back.rect);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let (text, body) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.job.text.as_str() == note.as_str() =>
                         Some((t, shape.clip_rect)),
@@ -7901,6 +7955,7 @@ mod tests {
         };
         for is_power in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
             // The standard review pauses geometry while inactive. Its first
@@ -7933,7 +7988,7 @@ mod tests {
                         }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -7941,6 +7996,7 @@ mod tests {
     #[test]
     fn inactive_review_repaints_only_cancel_and_discards_the_old_press() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let spec = restart_confirm_spec();
         let mut focus = Focus::default();
         focus.current = Some(spec.confirm_id);
@@ -7958,7 +8014,7 @@ mod tests {
                     assert!(!focus.take_press());
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -7971,6 +8027,7 @@ mod tests {
             pending_focus_id: None, notes: Vec::new(),
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (active, extent) in [(false, 1.0), (true, 0.0)] {
             let mut parent = Focus::default();
             parent.current = Some(power_row_id(PowerAction::Restart));
@@ -7991,13 +8048,14 @@ mod tests {
                 assert_eq!(child.current, Some(spec.cancel_id));
                 assert!(!child.take_press());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w114_d01_actual_review_blocks_until_a_completed_presentation_and_consumes_press() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let spec=restart_confirm_spec(); // synthetic outcome only, no dispatch
         let mut focus=Focus::default();
         let mut scroll=Scroller::default();
@@ -8011,7 +8069,7 @@ mod tests {
                     extent,0.0,true,&spec));
                 assert!(!focus.take_press(),"the blocked confirmation must not remain queued");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert!(!run(1.0,0.25,true,false).confirm_activated);
@@ -8025,6 +8083,7 @@ mod tests {
     #[test]
     fn w42_d01_scoped_same_copy_text_new_target_and_exit_never_confirm_stale() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let spec=uninstall_confirm_spec(42,"Synthetic","72 MB","fixture-copy".to_owned(),false);
         let mut focus=Focus::default();
@@ -8041,7 +8100,7 @@ mod tests {
                     scale,extent,0.0,true,&spec,scope));
                 assert!(!focus.take_press(),"never replay the opener/exit press");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert!(!run(1.0,a,1.0,true,false,1.0).confirm_activated);
@@ -8059,6 +8118,7 @@ mod tests {
     #[test]
     fn w114_d01_cross_boundary_pointer_release_is_discarded_not_delayed() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let spec=restart_confirm_spec();
         let mut focus=Focus::default();
@@ -8072,7 +8132,7 @@ mod tests {
                 result=Some(draw_confirm_modal(ui,&mut focus,&mut scroll,screen(),1.0,
                     extent,0.0,true,&spec));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result.unwrap()
         };
         assert!(!run(1.0,0.25,vec![]).confirm_activated);
@@ -8093,6 +8153,7 @@ mod tests {
     #[test]
     fn w114_d01_reduced_motion_and_discarded_pass_still_require_review() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         ctx.options_mut(|opts|opts.max_passes=std::num::NonZeroUsize::new(2).unwrap());
         let spec=restart_confirm_spec();
@@ -8113,7 +8174,7 @@ mod tests {
                 ctx.request_discard("synthetic discarded D01 pass");
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(passes,2);
         for (now,expected) in [(1.016,false),(1.032,true)] {
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen()),time:Some(now),
@@ -8125,7 +8186,7 @@ mod tests {
                 assert_eq!(outcome.confirm_activated,expected);
                 assert!(!focus.take_press());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -8133,6 +8194,7 @@ mod tests {
     fn outside_release_beats_a_same_frame_destructive_confirm() {
         let spec = restart_confirm_spec();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         let pos = pos2(40.0, 40.0);
@@ -8160,7 +8222,7 @@ mod tests {
                     assert!(!outcome.confirm_clicked_primary);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
     #[test]
@@ -8194,6 +8256,7 @@ mod tests {
             ] {
                 for scale in [1.0, 1.25, 1.5] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let expected = pin_modal_prompt(purpose, stage, mode);
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), focused: true, ..Default::default()
@@ -8208,7 +8271,7 @@ mod tests {
                         assert_eq!(events, Default::default());
                         assert!(!ready, "the first visible prompt frame is not a confirmed presentation");
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let (prompt, clip) = out.shapes.iter().find_map(|shape| {
                         let egui::Shape::Text(text) = &shape.shape else { return None };
                         (text.galley.job.text == expected).then_some((text, shape.clip_rect))
@@ -8218,12 +8281,13 @@ mod tests {
 
                     let alternate_band = Rect::from_min_size(pos2(24.0, 36.0), vec2(392.0 * scale, 26.0 * scale));
                     let alt = egui::Context::default();
+                    let mut alt_textures = crate::test_textures::FrameTextures::default();
                     let mut painted = alt.run_ui(egui::RawInput {
                         screen_rect: Some(screen), focused: true, ..Default::default()
                     }, |ui| {
                         paint_pin_label(ui.painter(), alternate_band, expected, w::font(15.0 * scale), Color32::WHITE);
                     });
-                    painted.textures_delta.clear();
+                    alt_textures.finish(&mut painted);
                     let (label, band_clip) = painted.shapes.iter().find_map(|shape| {
                         let egui::Shape::Text(text) = &shape.shape else { return None };
                         (text.galley.job.text == expected).then_some((text, shape.clip_rect))
@@ -8254,6 +8318,7 @@ mod tests {
         let spec = restart_confirm_spec();
         for reduced in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
             let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let mut focus = Focus::default();
@@ -8270,7 +8335,7 @@ mod tests {
                     approved = result.confirm_activated;
                     assert!(!focus.take_press(), "blocked confirm must not carry into the next frame");
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shapes = flat_shapes(&out);
                 let callbacks: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
                     matches!(shape, egui::Shape::Callback(cb) if cb.rect == bounds
@@ -8321,6 +8386,7 @@ mod tests {
         };
         for reduced in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, reduced);
             let _gl = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let animated = !reduced && !zoo::motion_low_power();
@@ -8328,7 +8394,7 @@ mod tests {
                 confirm_second_stage: false, input_mode: PinInputMode::Numeric, entered_len: 4,
                 focused_cell: KeypadCell::Confirm, locked_out: false, feedback: None,
                 error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck };
-            let sample = |time, events, opened_frame| {
+            let mut sample = |time, events, opened_frame| {
                 let mut result = None;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(time),
                     events, focused: true, ..Default::default() }, |ui| {
@@ -8336,7 +8402,7 @@ mod tests {
                         opened_frame, active: true, allow_motion: true, feedback_scroll: 0.0,
                     }));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shapes = flat_shapes(&out);
                 let blurs: Vec<_> = shapes.iter().enumerate().filter_map(|(i, s)|
                     matches!(s, egui::Shape::Callback(cb) if cb.rect == bounds
@@ -8390,6 +8456,7 @@ mod tests {
         };
         for (view, has_glow) in (0..3).flat_map(|v| [(v, true), (v, false)]) {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, has_glow);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -8406,7 +8473,7 @@ mod tests {
                     assert!(!event.confirm_activated && !event.cancel_activated);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             let callbacks: Vec<_> = shapes.iter().enumerate().filter_map(|(i, shape)| {
                 matches!(shape, egui::Shape::Callback(cb) if cb.rect == bounds
@@ -8433,6 +8500,7 @@ mod tests {
         assert!(pin_error_shake_offset_px(0.05, false).abs() > 0.0);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let numeric = PinModalViewSpec {
@@ -8457,7 +8525,7 @@ mod tests {
                 assert!(events.clicked_cell.is_none());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         let filled_dots = shapes
@@ -8497,7 +8565,7 @@ mod tests {
                 let _ = draw_pin_modal(ui, screen(), 1.0, true, &quick);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         let badges = shapes
@@ -8536,6 +8604,7 @@ mod tests {
                 (true, false, 6), (false, false, 4), (true, true, 4),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
                 let spec = PinModalViewSpec {
@@ -8577,7 +8646,7 @@ mod tests {
                             }
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -8586,6 +8655,7 @@ mod tests {
     #[test]
     fn pin_cooldown_retains_cancel_focus_but_disables_confirmation() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         for (cell, pt, fill) in [
@@ -8606,7 +8676,7 @@ mod tests {
                     assert_eq!(events, PinModalDrawEvents::default());
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(flat_shapes(&out).iter().any(|shape| matches!(
                 shape, egui::Shape::Rect(rect)
                     if rect.fill == fill && rect.rect.contains(pt)
@@ -8652,6 +8722,7 @@ mod tests {
     fn w32_pin_held_touch_cannot_follow_resize_or_stage_but_fresh_click_can() {
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let point = |scale| {
             let layout = pin_card_layout(bounds, scale, PinInputMode::Numeric).unwrap();
@@ -8660,7 +8731,7 @@ mod tests {
         let pointer = |pos, pressed| egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let frame = |scale, second_stage, events| {
+        let mut frame = |scale, second_stage, events| {
             let spec = PinModalViewSpec {
                 mandatory: false,
                 purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: second_stage,
@@ -8675,7 +8746,7 @@ mod tests {
                     opened_frame: 0, active: true, allow_motion: true, feedback_scroll: 0.0,
                 }));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result.unwrap()
         };
         let (old, new) = (point(1.38), point(2.07));
@@ -8701,11 +8772,12 @@ mod tests {
             "\u{5f53}\u{524d}\u{53cd}\u{9988}\u{5fc5}\u{987b}\u{5728}\u{72ec}\u{7acb}\u{533a}\u{57df}\u{663e}\u{793a}".repeat(20),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let bounds = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 448.0));
             let layout = pin_card_layout(bounds, 2.07, PinInputMode::Numeric).unwrap();
             let confirm = layout.confirm(layout.card);
-            let identity_result = |scroll| {
+            let mut identity_result = |scroll| {
                 let mut offset = None;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
                     ..Default::default() }, |ui| {
@@ -8723,8 +8795,7 @@ mod tests {
                     let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
                     offset = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map(|(_, y)| (y, ready));
                 });
-                // This geometry-only fixture has no renderer.
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(flat_shapes(&out).iter().any(|shape| matches!(shape,
                     egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG
                         && r.rect.min.distance(confirm.min) < 0.5 && r.rect.max.distance(confirm.max) < 0.5)));
@@ -8741,11 +8812,12 @@ mod tests {
     #[test]
     fn m26e_pin_long_error_reaches_tail_in_live_clip_and_restarts_at_new_text_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
         let region = Rect::from_min_size(pos2(50.0, 50.0), vec2(420.0, 72.0));
         let clip = Rect::from_min_size(pos2(66.0, 69.0), vec2(210.0, 28.0));
         let text = "LongErrorWithNoWordBreaks".repeat(35);
-        let run = |text_pct, delta| {
+        let mut run = |text_pct, delta| {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, ..Default::default()
@@ -8757,6 +8829,7 @@ mod tests {
                 let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
                 result = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map(|(_, offset)| offset);
             });
+            textures.finish(&mut out);
             let mut bottom = None;
             for shape in &out.shapes {
                 if let egui::Shape::Text(g) = &shape.shape {
@@ -8766,7 +8839,6 @@ mod tests {
                     }
                 }
             }
-            out.textures_delta.clear();
             (result.unwrap(), bottom.unwrap())
         };
         for text_pct in [100, 125, 150] {
@@ -8789,6 +8861,7 @@ mod tests {
             (true, true, outside, true),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             // This fixture asserts exact settled geometry/ink; MT36 has its own clock regression.
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             let spec = PinModalViewSpec {
@@ -8828,7 +8901,7 @@ mod tests {
                         assert_eq!(event.clicked_quick_key, None);
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
         }
     }
@@ -8910,6 +8983,7 @@ mod tests {
         assert!((child_icon.width() - zoo::FIELD_BELOW_INDENTED_WIDTH_CSS).abs() < 1e-3);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(zoo_viewport()), ..Default::default() },
             |ui| {
@@ -8917,7 +8991,7 @@ mod tests {
                 zoo::paint_field_card(ui.painter(), card_below, true, 1.0);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         assert!(shapes.iter().any(|s| matches!(
@@ -8948,6 +9022,7 @@ mod tests {
         assert_eq!(zoo::MODAL_BUTTON_ROW_GAP_CSS, 12.0);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let model = PowerModalModel {
             in_game: false,
@@ -8970,7 +9045,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         // Focused Sleep row uses white fill `#ffffff` with `r = 0` and `#0e141b` ink.
@@ -8997,7 +9072,7 @@ mod tests {
                 zoo::paint_context_menu_row(ui.painter(), r1, "Shut Down", false, true, false, 1.0);
             },
         );
-        out_ctx.textures_delta.clear();
+        textures.finish(&mut out_ctx);
         let shapes_ctx = flat_shapes(&out_ctx);
         assert!(shapes_ctx.iter().any(|s| matches!(
             s, egui::Shape::Rect(r) if r.rect == r0 && r.fill == SpPalette::FOCUS_BG && r.corner_radius == CornerRadius::ZERO
@@ -9012,6 +9087,7 @@ mod tests {
 
         // Handoff dialog uses calibrated `/zoo/buttons` idle fill (`SURFACE_TRANSLUCENT_15`).
         let hctx = egui::Context::default();
+        let mut htextures = crate::test_textures::FrameTextures::default();
         let dt = f64::from(egui::RawInput::default().predicted_dt);
         let settled = f64::from(hctx.global_style().animation_time) + 2.0 * dt;
         let mut saw_zoo_handoff_btn = false;
@@ -9031,7 +9107,7 @@ mod tests {
                     );
                 },
             );
-            hout.textures_delta.clear();
+            htextures.finish(&mut hout);
             saw_zoo_handoff_btn |= flat_shapes(&hout).iter().any(|s| matches!(
                 s, egui::Shape::Rect(r) if r.fill == zoo::BUTTON_IDLE_BG
                     && r.corner_radius == CornerRadius::same(2)
@@ -9074,6 +9150,7 @@ mod tests {
         assert_eq!(zoo::BUTTON_FOCUSED_INK, Color32::from_rgb(0x23, 0x26, 0x2e));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(160.0, 40.0));
         for state in [
             zoo::ZooButtonState::Idle,
@@ -9092,7 +9169,7 @@ mod tests {
                     zoo::paint_zoo_button(ui.painter(), rect, "Click me", state, 1.0);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             assert!(shapes.iter().any(|s| matches!(
@@ -9127,6 +9204,7 @@ mod tests {
         assert_eq!(zoo::TOGGLE_DISABLED_THUMB_BG, Color32::from_rgb(0x8b, 0x92, 0x9a));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(1261.5, 114.0), vec2(38.0, 22.0));
 
         // ON idle: `#1a9fff` track + `#ffffff` thumb at right (+16 CSS travel) + soft shadow.
@@ -9142,7 +9220,7 @@ mod tests {
                 );
             },
         );
-        out_on.textures_delta.clear();
+        textures.finish(&mut out_on);
         let on_shapes = flat_shapes(&out_on);
         assert_finite(&on_shapes);
         assert!(on_shapes.iter().any(|s| matches!(
@@ -9168,7 +9246,7 @@ mod tests {
                 );
             },
         );
-        out_off.textures_delta.clear();
+        textures.finish(&mut out_off);
         let off_shapes = flat_shapes(&out_off);
         assert!(off_shapes.iter().any(|s| matches!(
             s, egui::Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15
@@ -9192,7 +9270,7 @@ mod tests {
                 );
             },
         );
-        out_focus.textures_delta.clear();
+        textures.finish(&mut out_focus);
         let focus_shapes = flat_shapes(&out_focus);
         assert!(focus_shapes.iter().any(|s| matches!(
             s, egui::Shape::Rect(r) if r.stroke.color == zoo::TOGGLE_FOCUSED_HALO_COLOR
@@ -9217,7 +9295,7 @@ mod tests {
                 );
             },
         );
-        out_dis.textures_delta.clear();
+        textures.finish(&mut out_dis);
         let dis_shapes = flat_shapes(&out_dis);
         assert!(dis_shapes.iter().any(|s| matches!(
             s, egui::Shape::Rect(r) if r.fill == zoo::TOGGLE_DISABLED_TRACK_BG
@@ -9252,6 +9330,7 @@ mod tests {
         assert!(((tri[2].y - tri[0].y) - zoo::SLIDER_DEFAULT_TRIANGLE_H_CSS).abs() < 1e-3);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(zoo_viewport()), ..Default::default() },
             |ui| {
@@ -9266,7 +9345,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         assert!(shapes.iter().any(|s| matches!(
@@ -9316,6 +9395,7 @@ mod tests {
         assert!(((rect.right() - pts[1].x) - zoo::DROPDOWN_CHEVRON_RIGHT_INSET_CSS).abs() < 1e-3);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (state, expected_ink) in [
             (zoo::ZooButtonState::Idle, zoo::BUTTON_IDLE_INK),
             (zoo::ZooButtonState::Focused, zoo::BUTTON_FOCUSED_INK),
@@ -9327,7 +9407,7 @@ mod tests {
                     zoo::paint_zoo_dropdown_trigger(ui.painter(), rect, "Two", state, 1.0);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             assert!(shapes.iter().any(|s| matches!(
@@ -9357,6 +9437,7 @@ mod tests {
         assert_eq!(zoo::CHECKBOX_RADIUS_CSS, 2.0);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let input_rect = Rect::from_min_size(pos2(308.5, 226.0), vec2(1007.0, 40.0));
         let prog_rect = Rect::from_min_size(pos2(1053.5, 376.0), vec2(250.0, 8.0));
         let check_rect = Rect::from_min_size(pos2(400.0, 500.0), vec2(22.0, 22.0));
@@ -9376,7 +9457,7 @@ mod tests {
                 zoo::paint_zoo_checkbox(ui.painter(), check_rect, true, true, 1.0);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         assert!(shapes.iter().any(|s| matches!(
@@ -9415,7 +9496,7 @@ mod tests {
                 zoo::paint_zoo_text_input(ui.painter(), input_rect, "TUNIC", "Type here", true, 1.0);
             },
         );
-        out_f.textures_delta.clear();
+        textures.finish(&mut out_f);
         let f_shapes = flat_shapes(&out_f);
         assert!(f_shapes.iter().any(|s| matches!(
             s, egui::Shape::Rect(r) if r.rect == input_rect && r.fill == SpPalette::FOCUS_BG
@@ -9445,6 +9526,7 @@ mod tests {
         ];
         assert_eq!(zoo::ZooTypeStyle::ALL.len(), expected.len());
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
@@ -9465,7 +9547,7 @@ mod tests {
                 }
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_finite(&flat_shapes(&out));
     }
 
@@ -9479,6 +9561,7 @@ mod tests {
 
         // Dynamic controller icon switching across all 4 families without ever hardcoding STEAM.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut emitted = Vec::new();
         for family in [
             GlyphFamily::SteamDeck,
@@ -9509,7 +9592,7 @@ mod tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             assert!(shapes.len() >= 4, "all 4 glyph tiers painted for {family:?}");
@@ -9539,6 +9622,7 @@ mod tests {
         assert_eq!(tab_left, Color32::from_rgb(0x24, 0x5b, 0x85));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let tab_rect = Rect::from_min_size(pos2(0.0, 124.0), vec2(zoo::RAIL_WIDTH_CSS, zoo::RAIL_TAB_HEIGHT_CSS));
         let pill_rect = Rect::from_min_size(pos2(200.0, 52.0), vec2(120.0, zoo::PILL_TAB_HEIGHT_CSS));
         let card_rect = Rect::from_min_size(pos2(308.5, 138.0), vec2(400.0, 64.0));
@@ -9571,7 +9655,7 @@ mod tests {
                 );
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let shapes = flat_shapes(&out);
         assert_finite(&shapes);
         // Active+focused left rail tab paints `1.41 CSS` `#1a9fff` border + blue gradient mesh.
@@ -9602,12 +9686,13 @@ mod tests {
         const H: usize = 160;
         let render_rects = |bg: Color32, draw: &dyn Fn(&Painter)| -> Vec<Color32> {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let canvas = Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32));
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(canvas), ..Default::default() },
                 |ui| draw(ui.painter()),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut buf = vec![bg; W * H];
             for shape in flat_shapes(&out) {
                 if let egui::Shape::Rect(r) = shape {
@@ -9679,6 +9764,7 @@ mod tests {
         // 3. Multiline 60px `/zoo/modals` button wraps to 2 centered lines without
         // single-line truncation, while 40px buttons stay single-line.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let multi_rect = Rect::from_min_size(pos2(1053.5, 150.0), vec2(210.0, zoo::BUTTON_MULTILINE_HEIGHT_CSS));
         let single_rect = Rect::from_min_size(pos2(320.5, 150.0), vec2(160.0, zoo::BUTTON_HEIGHT_CSS));
@@ -9701,7 +9787,7 @@ mod tests {
                 );
             },
         );
-        out_btn.textures_delta.clear();
+        textures.finish(&mut out_btn);
         let btn_shapes = flat_shapes(&out_btn);
         assert_finite(&btn_shapes);
         let multi_text = btn_shapes.iter().find_map(|s| match s {
@@ -9737,7 +9823,7 @@ mod tests {
                     );
                 },
             );
-            out_g.textures_delta.clear();
+            textures.finish(&mut out_g);
             let g_shapes = flat_shapes(&out_g);
             assert_finite(&g_shapes);
             let wide_bg = g_shapes.iter().find_map(|s| match s {
@@ -9772,7 +9858,7 @@ mod tests {
                     let _ = draw_pin_modal(ui, vp, 1.0, true, &pin_spec);
                 },
             );
-            out_pin.textures_delta.clear();
+            textures.finish(&mut out_pin);
             let pin_shapes = flat_shapes(&out_pin);
             assert_finite(&pin_shapes);
             let expected_left = vp.center().x - 0.5 * 412.0;

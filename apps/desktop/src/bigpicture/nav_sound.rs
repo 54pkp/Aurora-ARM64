@@ -1518,6 +1518,7 @@ pub fn play(cue: Cue, _enabled: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+use crate::test_textures::FrameTextures;
     use super::*;
 
     fn audible() -> PlaybackPolicy {
@@ -1528,9 +1529,10 @@ mod tests {
     #[test]
     fn retained_root_prefers_touch_action_over_same_frame_pad_tick_in_either_order() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (_, cues) = record_test_cues(|| {
             for controller_first in [true, false] {
-                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                     let ctx = ui.ctx();
                     begin_reader_feedback(ctx);
                     {
@@ -1548,10 +1550,11 @@ mod tests {
                         assert!(!controller()); // nominally the same accepted focus change
                     }
                     finish_reader_feedback(ctx, true, false);
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
             // A direction that did not move has no submitted cue at all.
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 begin_reader_feedback(ctx);
                 {
@@ -1559,7 +1562,8 @@ mod tests {
                     set_input_policy(ctx, audible());
                 }
                 finish_reader_feedback(ctx, true, false);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         });
         assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
     }
@@ -1646,12 +1650,13 @@ mod tests {
     #[test]
     fn root_blur_without_new_policy_retires_only_its_old_owner() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mailbox = Mailbox::new();
         let unrelated_epoch = InputEpoch::default();
         let t = Instant::now();
         let (_, cues) = record_test_cues(|| {
             let mut previous = None;
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 begin_reader_feedback(ctx);
                 {
@@ -1660,18 +1665,20 @@ mod tests {
                     previous = current_input(ctx).map(|s| s.permit);
                 }
                 finish_reader_feedback(ctx, true, false);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             let previous = previous.unwrap();
             assert!(mailbox.try_enqueue_owned(Cue::Confirm, t, Some(previous.clone())));
             let dequeued = mailbox.pending.lock().unwrap().take().unwrap();
             assert!(mailbox.try_enqueue_owned(Cue::FocusMove, t, Some(previous)));
             let unrelated = unrelated_epoch.permit(mailbox.master_generation());
 
-            ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 begin_reader_feedback(ctx);
                 finish_reader_feedback(ctx, false, false); // no set_input_policy on early exit
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
 
             assert!(!mailbox.authorized(&dequeued));
             assert!(!mailbox.authorized(mailbox.pending.lock().unwrap().as_ref().unwrap()));
@@ -1871,10 +1878,11 @@ mod tests {
     #[test]
     fn w52_voice_feedback_fallback_obeys_original_owner_veto_and_frame() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (_, cues) = record_test_cues(|| {
             for mode in 0..4 {
                 let mut admission = (false, true);
-                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                     let ctx = ui.ctx();
                     begin_reader_feedback(ctx);
                     {
@@ -1892,7 +1900,8 @@ mod tests {
                     }
                     // mode 2 leaves before end; its prior cue cannot be played
                     // in the following frame. Only mode 3's live cue plays.
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
                 assert_eq!(admission, (true, false));
             }
         });
@@ -1907,11 +1916,12 @@ mod tests {
             (true, false, Vec::new()),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
             let (_, cues) = record_test_cues(|| {
                 let mut release = None;
                 for (time, pressed) in [(1.0, true), (1.01, false)] {
-                    ctx.run_ui(
+                    let mut out = ctx.run_ui(
                         egui::RawInput {
                             focused: true,
                             time: Some(time),
@@ -1938,7 +1948,8 @@ mod tests {
                             }
                             finish_reader_feedback(ctx, true, !pressed && spoken);
                         },
-                    ).textures_delta.clear();
+                    );
+                    textures.finish(&mut out);
                 }
                 assert_eq!(release, Some((true, true, discard)));
             });
@@ -1949,9 +1960,10 @@ mod tests {
     #[test]
     fn w19_nav_policy_scope_and_owned_actions_without_duplicate() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let drawer = egui::Context::default();
         let (_, cues) = record_test_cues(|| {
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _frame = input_frame(ctx);
                 assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
@@ -1976,18 +1988,21 @@ mod tests {
                     assert_eq!(input_policy(ctx), audible());
                 }
                 assert_eq!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())), Some(audible()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(input_policy(&ctx), PlaybackPolicy::SILENT);
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 assert!(!play_input_cue(ctx, Cue::Confirm, true));
                 set_input_policy(ctx, audible());
                 assert!(play_input_cue(ctx, Cue::Confirm, true));
-            }).textures_delta.clear();
-            ctx.run_ui(Default::default(), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         });
         assert_eq!(cues, [Cue::Confirm, Cue::FocusMove, Cue::Back, Cue::TabSwitch, Cue::Confirm]);
     }
@@ -1995,9 +2010,10 @@ mod tests {
     #[test]
     fn w36_controller_and_touch_share_a_cue_pass_in_either_order() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (_, cues) = record_test_cues(|| {
             for controller_first in [true, false] {
-                ctx.run_ui(Default::default(), |ui| {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
                     let ctx = ui.ctx();
                     let _frame = input_frame(ctx);
                     let controller_snapshot = set_input_policy(ctx, audible());
@@ -2015,7 +2031,8 @@ mod tests {
                     assert!(!play_input_cue(ctx, Cue::Back, true));
                     let _mute = mute_input_scope(ctx);
                     assert!(!play_with_policy(Cue::Back, controller_snapshot));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             }
         });
         assert_eq!(cues, [Cue::Confirm, Cue::TabSwitch, Cue::Confirm, Cue::TabSwitch]);
@@ -2024,9 +2041,11 @@ mod tests {
     #[test]
     fn w41_generic_focus_requires_exact_live_draw_owner_and_never_borrows_compatibility_policy() {
         let owner = egui::Context::default();
+        let mut owner_textures = FrameTextures::default();
         let other = egui::Context::default();
+        let mut other_textures = FrameTextures::default();
         let (_, cues) = record_test_cues(|| {
-            owner.run_ui(Default::default(), |ui| {
+            let mut out = owner.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _frame = input_frame(ctx);
                 set_input_policy(ctx, audible());
@@ -2036,8 +2055,9 @@ mod tests {
                 // An old compatibility-only snapshot cannot revive it.
                 ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
                 assert!(!play_generic_focus_confirm(ctx));
-            }).textures_delta.clear();
-            other.run_ui(Default::default(), |ui| {
+            });
+            owner_textures.finish(&mut out);
+            let mut out = other.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
                 assert!(!play_generic_focus_confirm(ctx));
@@ -2047,7 +2067,8 @@ mod tests {
                 assert!(!play_generic_focus_confirm(ctx));
                 drop(mute);
                 assert!(play_generic_focus_confirm(ctx));
-            }).textures_delta.clear();
+            });
+            other_textures.finish(&mut out);
         });
         assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
     }
@@ -2064,9 +2085,10 @@ mod tests {
             (Sequence::Retired, vec![Cue::TabSwitch]),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let (_, cues) = record_test_cues(|| {
                 for (time, pressed) in [(1.0, true), (1.01, false)] {
-                    ctx.run_ui(egui::RawInput {
+                    let mut out = ctx.run_ui(egui::RawInput {
                         time: Some(time),
                         events: vec![egui::Event::PointerButton {
                             pos: egui::pos2(50.0, 50.0),
@@ -2096,15 +2118,17 @@ mod tests {
                             Sequence::Retired => seal_input_handoff(ctx),
                             Sequence::ConfirmOnly | Sequence::TabBefore => {}
                         }
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 }
-                ctx.run_ui(egui::RawInput { time: Some(1.02), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { time: Some(1.02), ..Default::default() }, |ui| {
                     let ctx = ui.ctx();
                     if ctx.current_pass_index() != 0 { return; }
                     let _frame = input_frame(ctx);
                     let policy = set_input_policy(ctx, audible());
                     assert!(play_with_policy(Cue::TabSwitch, policy));
-                }).textures_delta.clear();
+                });
+                textures.finish(&mut out);
             });
             assert_eq!(cues, expected);
         }
@@ -2113,11 +2137,12 @@ mod tests {
     #[test]
     fn w52_discarded_touch_release_stays_silent_and_back_has_one_owner() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
         let (_, cues) = record_test_cues(|| {
             let mut discarded_repaints = 0;
             for (step, pressed) in [true, false, true, false, true, false].into_iter().enumerate() {
-                ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         time: Some(1.0 + step as f64 * 0.01),
                         events: vec![egui::Event::PointerButton {
@@ -2151,7 +2176,8 @@ mod tests {
                             assert!(!play_input_cue(ctx, Cue::Back, true));
                         }
                     },
-                ).textures_delta.clear();
+                );
+                textures.finish(&mut out);
             }
             assert_eq!(discarded_repaints, 1);
         });
@@ -2161,8 +2187,9 @@ mod tests {
     #[test]
     fn w40_web_handoff_keeps_one_accepted_cue_and_rejects_retired_pass_suffix() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let (_, cues) = record_test_cues(|| {
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _frame = input_frame(ctx);
                 let stale = set_input_policy(ctx, audible());
@@ -2175,9 +2202,10 @@ mod tests {
                 assert!(!play_with_policy(Cue::FocusMove, stale));
                 assert_eq!(set_input_policy(ctx, audible()), PlaybackPolicy::SILENT);
                 assert!(!play_input_cue(ctx, Cue::Confirm, true));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // A fresh native input frame gets the usual live policy.
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _frame = input_frame(ctx);
                 let published = set_input_policy(ctx, audible());
@@ -2187,7 +2215,8 @@ mod tests {
                 drop(generic);
                 assert!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())).is_none());
                 assert!(!play_with_policy(Cue::Back, published));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         });
         assert_eq!(cues, [Cue::Back, Cue::Confirm]);
     }
@@ -2195,10 +2224,11 @@ mod tests {
     #[test]
     fn w47_discarded_input_pass_cannot_emit_again_via_direct_compatibility() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
         let (_, cues) = record_test_cues(|| {
             let mut passes = 0;
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 passes += 1;
                 if ctx.current_pass_index() == 0 {
@@ -2217,15 +2247,17 @@ mod tests {
                     assert!(!play_with_policy(Cue::Back, audible()));
                     assert!(!play_input_cue(ctx, Cue::Confirm, true));
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(passes, 2);
-            ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let _frame = input_frame(ui.ctx());
                 assert!(!play_with_policy(Cue::Confirm, audible()));
                 set_input_policy(ui.ctx(), audible());
                 assert!(play_generic_focus_confirm(ui.ctx()));
                 assert!(!play_with_policy(Cue::Confirm, audible()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             // Independently authorized notification delivery is not a
             // discarded paint and retains its compatibility entry point.
             assert!(play_with_policy(Cue::Back, audible()));
@@ -2291,7 +2323,8 @@ mod tests {
             let pending = mailbox.pending.lock().unwrap();
 
             let ctx = egui::Context::default();
-            ctx.run_ui(Default::default(), |ui| {
+            let mut textures = FrameTextures::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _scope = mute_input_scope(ctx);
                 let report = |policy| {
@@ -2311,7 +2344,8 @@ mod tests {
                 assert_eq!(report(enabled), PlaybackPolicy::SILENT);
                 assert!(!mailbox.authorized(&active));
                 assert!(!mailbox.authorized(pending.as_ref().unwrap()));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 

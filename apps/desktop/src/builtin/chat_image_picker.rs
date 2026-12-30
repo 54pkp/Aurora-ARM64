@@ -480,6 +480,7 @@ mod tests {
         let left = Path::new("left/synthetic.png");
         let right = Path::new("right/synthetic.png");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let picker = Id::new("synthetic-picker");
         let mut previous = None;
@@ -489,13 +490,13 @@ mod tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             previous = Some([left, right].map(|path| picker_row(ui, &theme, picker, path, true).id));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             reordered = Some([right, left].map(|path| picker_row(ui, &theme, picker, path, true).id));
             other_kind = Some(picker_row(ui, &theme, picker, left, false).id);
             other_picker = Some(picker_row(ui, &theme, picker.with("other"), left, true).id);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let previous = previous.unwrap();
         let reordered = reordered.unwrap();
 
@@ -509,12 +510,13 @@ mod tests {
     #[test]
     fn escape_closes_the_picker_and_is_consumed() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let id = Id::unique("test-chat-image-picker");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(ImagePicker::default().show(ui, &t, id).is_none());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
                 key: Key::Escape,
@@ -533,6 +535,6 @@ mod tests {
             assert!(!ui.input(|input| input.key_pressed(Key::Escape)));
             assert!(ui.data(|data| data.get_temp::<ImagePicker>(id)).is_none());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 }

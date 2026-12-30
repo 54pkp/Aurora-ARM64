@@ -2346,6 +2346,7 @@ mod tests {
     #[test]
     fn m26b_short_hud_keeps_current_readings_across_level_and_launch_changes() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(3.25, 7.75), vec2(260.0, 62.0));
         let old = HudObservation {
             launch: (7, 3), native_mfps: Some(71_000), output_mfps: None,
@@ -2386,7 +2387,7 @@ mod tests {
                     }
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let painted = |candidate| output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(text) => text.galley.text() == candidate,
                 _ => false,
@@ -2445,6 +2446,7 @@ mod tests {
     #[test]
     fn visible_qam_receipt_cannot_bleed_into_other_game_exit_or_later_hud_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut first = ctx.run_ui(egui::RawInput::default(), |ui| {
             let sample = HudObservation { launch: (7, 3), native_mfps: Some(50000), output_mfps: None,
                 generated: None, direct: None, upscale: Default::default() };
@@ -2453,16 +2455,17 @@ mod tests {
             assert!(visible_hud_observation(ui.ctx(), 8).is_none());
             assert!(visible_hud_observation(ui.ctx(), 0).is_none());
         });
-        first.textures_delta.clear();
+        textures.finish(&mut first);
         let mut next = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(visible_hud_observation(ui.ctx(), 7).is_none());
         });
-        next.textures_delta.clear();
+        textures.finish(&mut next);
     }
 
     #[test]
     fn w35_managed_rate_is_launch_scoped_and_never_enters_the_frame_history() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let launch = (7, 3);
         let receipt = HudObservation {
             launch,
@@ -2472,7 +2475,7 @@ mod tests {
             direct: None,
             upscale: Default::default(),
         };
-        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport_1080p()), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport_1080p()), ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             publish_hud_observation(ctx, Some(receipt));
             assert!(managed_standalone_observation(ctx, launch).is_none());
@@ -2526,7 +2529,8 @@ mod tests {
             }));
             assert_eq!(stopped.native_fps, Some(0.0));
             assert!(window_interval_ms(stopped.native_fps).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2555,6 +2559,7 @@ mod tests {
         assert_eq!(HudRates::from_snapshot(&snap, None).native_fps, Some(90.0));
         for factor in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let viewport = Rect::from_min_size(pos2(21.25, 14.5), vec2(930.0, 620.0));
             for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
                 for (draw_level, sample, native, output) in [
@@ -2591,12 +2596,12 @@ mod tests {
                             assert!(text.contains("FT Range 8.0/12.0/16.0 ms"), "{text}");
                         }
                     });
+                    textures.finish(&mut out);
                     for shape in &out.shapes {
                         if let Shape::Text(text) = &shape.shape {
                             assert!(shape.clip_rect.expand(1.0).contains_rect(text.visual_bounding_rect()));
                         }
                     }
-                    out.textures_delta.clear();
                 }
             }
         }
@@ -2664,6 +2669,7 @@ mod tests {
     #[test]
     fn discarded_qam_or_standalone_pass_does_not_supply_retained_hud() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
@@ -2680,13 +2686,14 @@ mod tests {
                 paint_with_staged_observation(ctx, || assert!(managed_standalone_observation(ctx, launch).is_none()));
             }
         });
+        textures.finish(&mut out);
         assert_eq!(out.platform_output.num_completed_passes, 2);
-        out.textures_delta.clear();
     }
 
     #[test]
     fn w35_standalone_sgsr_receipt_is_consumed_only_inside_its_paint_scope() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let sample = HudObservation { launch: (7,3), native_mfps: Some(41000), output_mfps: None,
@@ -2700,7 +2707,7 @@ mod tests {
             assert!(visible_hud_observation(ctx, 7).is_none());
             paint_with_staged_observation(ctx, || assert!(visible_hud_observation(ctx, 7).is_none()));
         });
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
     }
 
     #[test]
@@ -2745,12 +2752,13 @@ mod tests {
                     let vp = Rect::from_min_size(Pos2::ZERO, screen);
                     let mut layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, locale).unwrap();
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() },
                         |ui| {
                             reflow_hud_rows(ui.ctx(), &mut layout, vp, HudCorner::TopLeft);
                             paint_layout_contents(ui.painter(), &layout, &snap);
                         });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     let mut seen = Vec::new();
                     for clipped in &output.shapes {
                         if let Shape::Text(text) = &clipped.shape {
@@ -2794,6 +2802,7 @@ mod tests {
             for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
                 let vp = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0) / dpi);
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut raw = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
                 let mut layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::BottomRight, HudLocale::ZhCn).unwrap();
@@ -2801,7 +2810,7 @@ mod tests {
                     reflow_hud_rows(ui.ctx(), &mut layout, vp, HudCorner::BottomRight);
                     paint_layout_contents(ui.painter(), &layout, &snap);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 assert!(vp.contains_rect(layout.panel_rect), "{dpi} {level:?}");
                 let rect = hud_text_rect(&layout);
                 let mut rendered = Vec::new();
@@ -2902,6 +2911,7 @@ mod tests {
                 lost.frametime_ms = None;
                 lost.frametime_history.clear();
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
                 let mut painted = None;
@@ -2910,8 +2920,7 @@ mod tests {
                         ui.ctx(), level, &lost, HudCorner::BottomRight, HudLocale::En, None, true,
                     );
                 });
-                // Pure painter fixture: no backend consumes the font atlas.
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let layout = painted.unwrap();
                 assert!(layout.sparkline_rect.is_none());
                 assert_eq!(hud_text_rect(&layout), layout.content_rect);
@@ -3208,6 +3217,7 @@ mod tests {
     #[test]
     fn w47_bar_reflows_graph_below_long_reading_without_changing_samples() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut snap = sample_snapshot();
         snap.gpu_percent = Some(100.0);
         snap.gpu_temp_c = Some(150.0);
@@ -3242,6 +3252,7 @@ mod tests {
             assert!(layout.content_rect.contains_rect(graph));
             paint_layout_contents(ui.painter(), &layout, &snap);
         });
+        textures.finish(&mut out);
         let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             Shape::Text(g) => Some(g),
             _ => None,
@@ -3257,7 +3268,6 @@ mod tests {
         assert!(peaks.iter().all(|(p, clip)| plot.contains(*p) && plot.contains_rect(*clip)));
         assert_eq!(snap.frametime_history.stats().unwrap().max_ms, 500.0);
         assert_eq!(snap.frametime_history.latest(), Some(8.0));
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -3301,6 +3311,7 @@ mod tests {
     #[test]
     fn egui_paint_helper_is_non_interactive_and_handles_all_levels() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let vp = viewport_1080p();
         let snap = sample_snapshot();
 
@@ -3327,7 +3338,7 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             has_shapes = !output.shapes.is_empty();
         }
 
@@ -3342,6 +3353,7 @@ mod tests {
     #[test]
     fn current_locale_helper_renders_levels_0_through_4_with_ring_updates() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let vp = viewport_1080p();
         let mut snap = PerfHudSnapshot {
             native_fps: Some(60.0),
@@ -3363,7 +3375,7 @@ mod tests {
                 }
             },
         );
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
     }
 
     #[test]
@@ -3374,6 +3386,7 @@ mod tests {
         assert_eq!(format_percent(Some(100.0)), "100%");
         assert_eq!(format_percent(Some(101.0)), MISSING_METRIC);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let receipt = HudObservation {
             launch: (7, 3), native_mfps: Some(250), output_mfps: Some(750),
             generated: None, direct: Some(false), upscale: Default::default(),
@@ -3399,7 +3412,7 @@ mod tests {
                         assert!(viewport.contains_rect(layout.panel_rect));
                         assert_eq!(layout.sparkline_rect.is_some(), present && level != PerfOverlayLevel::FpsOnly);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let texts: Vec<_> = out.shapes.iter().filter_map(|shape| {
                         if let Shape::Text(text) = &shape.shape {
                             let ink = text.galley.rect.translate(text.pos.to_vec2());
@@ -3424,6 +3437,7 @@ mod tests {
     #[test]
     fn w52_mix_hud_reserves_rate_and_processor_cells_across_sample_loss() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for factor in [1.0_f32, 1.25, 1.42, 1.5] {
             for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
                 let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(780.0, 480.0) / factor);
@@ -3445,7 +3459,7 @@ mod tests {
                         let _ = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
                             HudCorner::TopRight, HudLocale::En, None, false);
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                         Shape::Text(text) => {
                             let ink = text.visual_bounding_rect();
@@ -3475,6 +3489,7 @@ mod tests {
     #[test]
     fn w52_dynamic_hud_power_withdrawal_keeps_real_cells_and_chart_at_dpr(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for ppp in [1.0_f32,1.25,1.42,1.5,2.0] {
             let viewport=Rect::from_min_size(pos2(10.125,7.625),vec2(1100.,900.)/ppp);
             for locale in [HudLocale::En,HudLocale::ZhCn,HudLocale::Fr,HudLocale::Ru]{
@@ -3501,7 +3516,7 @@ mod tests {
                             super::super::level_hud::publish_native_passive_text_factor(ui.ctx(),1.5);
                             layout=paint_perf_hud_with_observation(ui.ctx(),level,&snap,HudCorner::BottomRight,locale,None,false);
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                         let layout=layout.unwrap();
                         assert!(viewport.expand(0.01).contains_rect(layout.panel_rect));
                         let rows=layout.rows.iter().map(|row|row.segments.iter().map(|seg|seg.label.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -3540,6 +3555,7 @@ mod tests {
     #[test]
     fn w52_dynamic_hud_narrow_bar_moves_real_plot_below_and_reclaims_failed_plot(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut sample=sample_snapshot();
         sample.frametime_history.clear();
         for ms in [TARGET_60FPS_MS,8.0,1000.0]{sample.push_frametime(ms);}
@@ -3549,7 +3565,7 @@ mod tests {
             // actual full-width region below the measured rows is available.
             let initial=compute_perf_hud_layout(PerfOverlayLevel::HorizontalBar,&sample,viewport,HudCorner::TopLeft,HudLocale::En).unwrap();
             assert!(initial.sparkline_rect.is_none()&&initial.plot_requested);
-            let render=|snapshot:&PerfHudSnapshot,vp:Rect|{
+            let mut render=|snapshot:&PerfHudSnapshot,vp:Rect|{
                 let mut raw=egui::RawInput{screen_rect:Some(vp),..Default::default()};
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
                 let mut layout=None;
@@ -3557,7 +3573,7 @@ mod tests {
                     layout=paint_perf_hud_with_observation(ui.ctx(),PerfOverlayLevel::HorizontalBar,
                         snapshot,HudCorner::TopLeft,HudLocale::En,None,false);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 (layout.unwrap(),output)
             };
             let (shown,out)=render(&sample,viewport);
@@ -3613,6 +3629,7 @@ mod tests {
     #[test]
     fn w52_hud_measured_sensors_keep_zero_and_exact_units_on_first_reopen() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for factor in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
             let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(480.0, 420.0) / factor);
             for (level, fan, clock, expected_fan, expected_clock) in [
@@ -3636,7 +3653,7 @@ mod tests {
                         ui.ctx(), level, &snap, HudCorner::TopRight, HudLocale::En, None, true,
                     );
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Text(text) => {
                         let ink = text.visual_bounding_rect();
@@ -3671,6 +3688,7 @@ mod tests {
     #[test]
     fn w52_hud_dpr_snapped_ink_preserves_real_extremes_beside_low_battery_notice() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut snap = sample_snapshot();
         snap.push_frametime(10_000.0);
         snap.cpu_temp_c = None;
@@ -3708,7 +3726,7 @@ mod tests {
                             assert!(!hud_text_rect(&layout).intersect(plot).is_positive());
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     assert!((out.pixels_per_point - ppp).abs() < 0.001);
                     let mut painted = Vec::<(&str, Rect)>::new();
                     for shape in &out.shapes {
@@ -3749,6 +3767,7 @@ mod tests {
             Some("300–3456.789 MHz"));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for factor in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
             let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(480.0, 420.0) / factor);
             for (level, clock, expected) in [
@@ -3772,7 +3791,7 @@ mod tests {
                         ui.ctx(), level, &snapshot, HudCorner::TopRight, HudLocale::En, None, true,
                     );
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Text(text) => {
                         let ink = text.visual_bounding_rect();
@@ -3794,6 +3813,7 @@ mod tests {
     #[test]
     fn w52_mix_hud_side_plot_defers_to_same_full_width_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(10.0, 12.0), vec2(430.0, 270.0));
         let mut snapshot = sample_snapshot();
         snapshot.framegen_output_fps = Some(203.0);
@@ -3812,7 +3832,7 @@ mod tests {
                 layout = paint_perf_hud_with_observation(ui.ctx(), PerfOverlayLevel::HorizontalBar,
                     &snapshot, HudCorner::TopLeft, HudLocale::En, None, false);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let layout = layout.unwrap();
             if has_history {
                 assert!(layout.bar_plot_below);
@@ -3886,6 +3906,7 @@ mod tests {
         use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         for (physical, ppp, origin) in [
             (vec2(1920.0, 1080.0), 1.5, pos2(17.0, 23.0)),
@@ -3942,8 +3963,7 @@ mod tests {
                             }
                         }
                     });
-                    // Headless test never uploads egui textures; clear per-frame delta before drop.
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let drawn: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                         Shape::Rect(r) if r.fill == fill => Some(r.rect),
                         _ => None,
@@ -3984,6 +4004,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snap = sample_snapshot();
         let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         let corner = HudCorner::TopRight;
@@ -4081,7 +4102,7 @@ mod tests {
                                 panel = Some(layout.panel_rect);
                             }
                         });
-                        out.textures_delta.clear();
+                        textures.finish(&mut out);
                         let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                             Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
                             _ => None,
@@ -4124,6 +4145,7 @@ mod tests {
         // the HUD cleanly with zero empty plate or leaked text.
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let viewport = Rect::from_min_size(pos2(7.25, 11.5), vec2(360.0, 240.0));
             let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
@@ -4148,7 +4170,7 @@ mod tests {
                 ).expect("unprotected footer band admits a BottomRight L1 pill");
                 assert!(leaked.panel_rect.intersect(footer).is_positive());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
 
         for (ppp, text_factor, text_pct) in [
@@ -4157,6 +4179,7 @@ mod tests {
             (1.42, None, 100),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let narrow = vec2(360.0, 240.0);
             let wide = vec2(1440.0, 1080.0);
             let mut displaced = None;
@@ -4235,7 +4258,7 @@ mod tests {
                         panel = Some(layout.panel_rect);
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                     Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
                     _ => None,
@@ -4290,6 +4313,7 @@ mod tests {
     #[test]
     fn m27r_managed_hud_impossible_width_has_no_empty_plate_and_recovers_next_pass() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snapshot = PerfHudSnapshot { native_fps: Some(60.0), ..Default::default() };
         let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
@@ -4306,7 +4330,7 @@ mod tests {
                         ui.ctx(), level, &snapshot, HudCorner::TopLeft, (42, 7),
                     ).map(|layout| layout.panel_rect);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                     Shape::Rect(r) if r.fill == fill => Some(r.rect),
                     _ => None,
@@ -4328,6 +4352,7 @@ mod tests {
     #[test]
     fn w52_relocated_scaled_hud_respects_real_safe_margin_and_ink() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport=Rect::from_min_size(pos2(21.25,14.5),vec2(900.0,620.0));
         let mut snap=sample_snapshot(); snap.native_fps=Some(120.0);
         let mut raw=egui::RawInput{screen_rect:Some(viewport),..Default::default()};
@@ -4352,6 +4377,7 @@ mod tests {
             assert!(!draw.panel_rect.intersect(blocking).is_positive());
             assert!(draw.panel_rect.contains_rect(draw.content_rect));
         });
+        textures.finish(&mut out);
         let texts:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape {
             Shape::Text(t)=>{
                 assert!(shape.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()));
@@ -4359,12 +4385,12 @@ mod tests {
             },_=>None
         }).collect();
         assert!(texts.contains(&"120"));
-        out.textures_delta.clear();
     }
 
     #[test]
     fn w52_native_passive_hud_keeps_actual_notice_geometry_and_paint_priority() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snap = sample_snapshot();
         let hud_fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         let critical_fill = Color32::from_rgb(199, 31, 17);
@@ -4406,6 +4432,7 @@ mod tests {
                 placed = Some(layout.panel_rect);
                 ui.painter().rect_filled(notice_rect, 0, notice_fill);
             });
+            textures.finish(&mut out);
             let find = |color, rect| out.shapes.iter().position(|s| {
                 matches!(&s.shape, Shape::Rect(r) if r.fill == color && r.rect == rect)
             }).expect("actual painted mesh");
@@ -4414,13 +4441,13 @@ mod tests {
             let critical_z = find(critical_fill, critical.unwrap());
             assert!(hud_z < notice_z && notice_z < critical_z,
                 "system and critical notices must be above the passive HUD even without spare geometry");
-            out.textures_delta.clear();
         }
     }
 
     #[test]
     fn w52_passive_hud_uses_current_confirmed_scale_and_current_metrics() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for ppp in [1.0_f32, 1.5] {
             let viewport = Rect::from_min_size(pos2(7.125, 13.625), vec2(1440.0, 900.0) / ppp);
             for (factor, clock, ft, expect_clock) in [
@@ -4459,6 +4486,7 @@ mod tests {
                         assert_eq!(values(labels_for(HudLocale::En).frametime),
                             (level != PerfOverlayLevel::FpsOnly).then_some(expect_ft.as_str()));
                     });
+                    textures.finish(&mut out);
                     assert!((out.pixels_per_point - ppp).abs() < 0.001);
                     let mut ink = Vec::new();
                     for shape in &out.shapes {
@@ -4472,7 +4500,6 @@ mod tests {
                         }
                     }
                     assert!(!ink.is_empty());
-                    out.textures_delta.clear();
                 }
             }
         }
@@ -4481,6 +4508,7 @@ mod tests {
     #[test]
     fn w52_compact_fitted_row_does_not_draw_a_separator_for_an_omitted_reading() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snap = sample_snapshot();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 240.0));
         for ppp in [1.0_f32, 1.5] {
@@ -4500,18 +4528,19 @@ mod tests {
                 ] }];
                 paint_layout_contents(ui.painter(), &layout, &snap);
             });
+            textures.finish(&mut out);
             let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
             }).collect();
             assert_eq!(texts, ["FPS", "60", "|", "CPU", "8%"]);
-            out.textures_delta.clear();
         }
     }
 
     #[test]
     fn w52_hud_compact_bar_releases_unused_width_and_keeps_the_real_plot() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(7.25, 9.75), vec2(1920.0, 1080.0));
         let mut sample = sample_snapshot();
         sample.native_fps = Some(1234.0);
@@ -4553,13 +4582,14 @@ mod tests {
                 assert!(!text.contains("1234") && !text.contains("17.5"));
                 assert!(text.contains(MISSING_METRIC));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn m26s_real_sparkline_endpoint_ink_fits_at_fractional_dpr() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let peak = Color32::from_rgb(255, 184, 104);
         let trace = Color32::from_rgb(104, 224, 146);
         for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
@@ -4576,6 +4606,7 @@ mod tests {
                     let mut out = ctx.run_ui(raw, |ui| {
                         assert!(paint_sparkline(ui.painter(), plot, &history, scale));
                     });
+                    textures.finish(&mut out);
                     assert!((out.pixels_per_point - ppp).abs() < 0.001);
                     let raster = 0.5 / ppp;
                     let mut peaks = 0;
@@ -4603,7 +4634,6 @@ mod tests {
                     assert_eq!((peaks, dots, traces),
                         if samples.len() == 1 { (1, 1, 0) } else { (2, 0, 1) });
                     assert_eq!(history.latest(), samples.last().copied());
-                    out.textures_delta.clear();
                 }
             }
         }
@@ -4612,6 +4642,7 @@ mod tests {
     #[test]
     fn m26s_safe_frame_with_long_reading_low_battery_and_focused_menu() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let focus = Id::new("m26s-menu-existing-focus");
         let mut snap = sample_snapshot();
         snap.native_fps = Some(240.0);
@@ -4642,6 +4673,7 @@ mod tests {
                     assert_eq!(layout.sparkline_rect.is_some(), level != PerfOverlayLevel::FpsOnly);
                     actual = Some(layout);
                 });
+                textures.finish(&mut out);
                 let layout = actual.unwrap();
                 let mut texts = Vec::new();
                 for clipped in &out.shapes {
@@ -4663,7 +4695,6 @@ mod tests {
                     assert!(texts.contains(&("18446744073709551615", false)));
                     assert!(texts.iter().any(|(text, elided)| text.starts_with("Unusually long") && *elided));
                 }
-                out.textures_delta.clear();
             }
         }
     }
@@ -4671,6 +4702,7 @@ mod tests {
     #[test]
     fn w52_hud_inline_qam_preview_draws_only_current_level_and_no_measurements() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(414.0, 600.0));
         let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
@@ -4699,12 +4731,12 @@ mod tests {
                         expected_panel = Some(layout.panel_rect);
                     }
                 });
+                textures.finish(&mut out);
                 let panels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                     Shape::Rect(r) if r.fill == background => Some((r.rect, s.clip_rect)),
                     _ => None,
                 }).collect();
                 assert_eq!(panels, expected_panel.into_iter().map(|r| (r, r)).collect::<Vec<_>>());
-                out.textures_delta.clear();
             }
         }
     }
@@ -4712,6 +4744,7 @@ mod tests {
     #[test]
     fn m27v_qam_inline_preview_preserves_scroll_height_offscreen_and_skips_narrow_plate() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(414.0, 600.0));
         let narrow_pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(8.0, 240.0));
@@ -4722,7 +4755,7 @@ mod tests {
                 visible_rect = paint_qam_layout_preview(ui.painter(), pane, level, 1.0, HudLocale::En)
                     .map(|layout| layout.panel_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let visible_rect = visible_rect.expect("visible QAM preview layout");
             let offscreen_clip = Rect::from_min_size(
                 pos2(pane.left(), visible_rect.bottom() + 20.0),
@@ -4736,7 +4769,7 @@ mod tests {
                 offscreen_rect = paint_qam_layout_preview(&clipped, pane, level, 1.0, HudLocale::En)
                     .map(|layout| layout.panel_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(offscreen_rect, Some(visible_rect),
                 "scrolled-off QAM preview must preserve row geometry without painting");
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == background)));
@@ -4747,7 +4780,7 @@ mod tests {
                 narrow_rect = paint_qam_layout_preview(ui.painter(), narrow_pane, level, 1.0, HudLocale::En)
                     .map(|layout| layout.panel_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(narrow_rect.is_none(), "impossible narrow preview must not report a drawn panel");
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == background)));
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
@@ -4757,6 +4790,7 @@ mod tests {
     #[test]
     fn w41_hud_level_switch_paints_on_the_first_pass_and_leaves_no_old_panel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snap = sample_snapshot();
         let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         let steps = [
@@ -4779,6 +4813,7 @@ mod tests {
                     panel = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
                         corner, HudLocale::En, None, false).map(|layout| layout.panel_rect);
                 });
+                textures.finish(&mut out);
                 let painted: Vec<_> = out.shapes.iter().filter_map(|shape| {
                     match &shape.shape {
                         egui::Shape::Rect(rect) if rect.fill == background => Some((rect.rect, shape.clip_rect)),
@@ -4799,7 +4834,6 @@ mod tests {
                 } else {
                     assert!(painted.is_empty());
                 }
-                out.textures_delta.clear();
             }
         }
     }
@@ -4807,6 +4841,7 @@ mod tests {
     #[test]
     fn w52_live_hud_runtime_scale_level_and_missing_snapshot_replace_old_panel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let snap = sample_snapshot();
         let missing = PerfHudSnapshot::default();
         let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
@@ -4828,7 +4863,7 @@ mod tests {
                 layout = paint_perf_hud_with_observation(ui.ctx(), level, snapshot,
                     HudCorner::TopRight, HudLocale::En, None, false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Rect(rect) if rect.fill == background => Some((rect.rect, shape.clip_rect)),
                 _ => None,

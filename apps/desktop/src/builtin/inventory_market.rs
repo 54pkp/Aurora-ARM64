@@ -2408,15 +2408,17 @@ mod w95_a7_n0708_ui_tests {
         let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.1 };
         let render = |steam_skin, pays| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut d = SellDialog::new(7, 440, 2, 15, "Fixture".into(), String::new(), None, 1, pays, 23, 0.1, "Fixture".into(), rules);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(!d.price_input(ui, steam_skin).changed());
             });
-            output.textures_delta.clear();
-            let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                _ => None,
-            }).collect::<Vec<_>>();
+            let text = textures.with_frame(&mut output, |_, output| {
+                output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            });
             (parse_amount(&d.pays), text)
         };
 
@@ -2480,20 +2482,22 @@ mod w95_a7_n0708_ui_tests {
 
         // White-inversion focused D01 button uses FOCUS_BG + FOCUS_INK, >=44px height, zero cyan ring.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0));
         let mut btn_rect = Rect::ZERO;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             btn_rect = steam_d01_modal_button(ui, "Cancel", false, true, true).rect;
         });
-        out.textures_delta.clear();
-        assert!(btn_rect.height() >= 44.0);
-        let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
-        let has_focus_ink = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.fallback_color == SpPalette::FOCUS_INK));
-        let has_cyan_stroke = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0 && (r.stroke.color == SpPalette::BLUE_8 || r.stroke.color == SpPalette::BLUE_9 || r.stroke.color == SpPalette::FRIEND_ONLINE)));
-        assert!(has_white_fill, "focused D01 modal button must paint white inversion fill");
-        assert!(has_focus_ink, "focused D01 modal button must paint dark FOCUS_INK label");
-        assert!(!has_cyan_stroke, "SteamGameMode D01 modal button must not paint cyan focus ring");
+        textures.with_frame(&mut out, |_, out| {
+            assert!(btn_rect.height() >= 44.0);
+            let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+            let has_focus_ink = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.fallback_color == SpPalette::FOCUS_INK));
+            let has_cyan_stroke = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0 && (r.stroke.color == SpPalette::BLUE_8 || r.stroke.color == SpPalette::BLUE_9 || r.stroke.color == SpPalette::FRIEND_ONLINE)));
+            assert!(has_white_fill, "focused D01 modal button must paint white inversion fill");
+            assert!(has_focus_ink, "focused D01 modal button must paint dark FOCUS_INK label");
+            assert!(!has_cyan_stroke, "SteamGameMode D01 modal button must not paint cyan focus ring");
+        });
     }
 
     #[test]

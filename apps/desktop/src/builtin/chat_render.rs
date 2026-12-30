@@ -909,6 +909,7 @@ mod tests {
     #[test]
     fn w52_access_chat_leaving_group_closes_scoped_lightbox_before_any_media_draw() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let scope = GroupPreviewScope {owner: 7, login: 9, group: 42, room: 2, viewport: egui::ViewportId::ROOT};
         let url = "https://example.invalid/group-fixture.png";
@@ -923,7 +924,7 @@ mod tests {
             assert!(lightbox_open(ui.ctx()));
             // No lightbox paint or network: only state/receipt setup.
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(Default::default(), |ui| {
             // The group view did not repaint. The actual lightbox entry
             // must retire before it can request any image or link action.
@@ -931,7 +932,7 @@ mod tests {
             assert!(!lightbox_open(ui.ctx()));
             assert!(ui.ctx().data(|d| d.get_temp::<Option<ChatLightbox>>(lightbox_id(ui.ctx().viewport_id()))).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[derive(Default)]
@@ -998,7 +999,9 @@ mod tests {
         let first = prefs.chat_inline_policy();
         assert!(first.enabled);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let hidden = egui::Context::default();
+        let mut hidden_textures = crate::test_textures::FrameTextures::default();
         let loader = std::sync::Arc::new(InlineLoadWitness::default());
         for c in [&ctx, &hidden] {
             c.add_bytes_loader(loader.clone());
@@ -1014,7 +1017,7 @@ mod tests {
             url: "https://youtu.be/aaaaaaaaaaa".into(), label: None, trusted: true };
         let message = egui::Id::new("synthetic-msg");
         let mut old = None;
-        for c in [&ctx, &hidden] {
+        for (c, cache) in [(&ctx, &mut textures), (&hidden, &mut hidden_textures)] {
             let mut out = c.run_ui(Default::default(), |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 let visit = observe_direct_preview(ui.ctx(), 7, 9, 42, true).unwrap();
@@ -1029,7 +1032,7 @@ mod tests {
                 assert!(lightbox_open(ui.ctx()));
                 if std::ptr::eq(c, &ctx) { old = Some(witness); }
             });
-            out.textures_delta.clear();
+            cache.finish(&mut out);
         }
         let before = loader.counts();
         assert!(prefs.set_chat_inline_policy(first, false));
@@ -1044,13 +1047,13 @@ mod tests {
             show_lightbox(ui.ctx(), &t);
             assert!(!group_image_current(ui.ctx(), old.unwrap(), &image.url));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(loader.counts(), before);
         assert!(prefs.set_chat_inline_policy(disabled, true));
         let reopened = prefs.chat_inline_policy();
         assert_ne!(first, reopened);
         assert!(!prefs.set_chat_inline_policy(first, false)); // stale setting receipt
-        for c in [&ctx, &hidden] {
+        for (c, cache) in [(&ctx, &mut textures), (&hidden, &mut hidden_textures)] {
             let mut out = c.run_ui(Default::default(), |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 // Hidden context never observed the disabled frame.
@@ -1069,7 +1072,7 @@ mod tests {
                 assert!(!present_group_image(ui.ctx(), GroupMediaWitness {visit: changed, message}, &image.url));
                 assert!(observe_direct_preview(ui.ctx(), 7, 9, 43, false).is_none());
             });
-            out.textures_delta.clear();
+            cache.finish(&mut out);
         }
         assert_eq!(loader.counts(), before);
         // A fresh trusted image and supported video can still request via
@@ -1086,12 +1089,13 @@ mod tests {
             observe_group_preview(ui.ctx(), None);
             assert!(!group_image_current(ui.ctx(), GroupMediaWitness {visit, message}, &image.url));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn multiline_link_hit_uses_glyphs_not_the_nearest_caret() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let prefix = "中文🙂\n]";
             let text = format!("{prefix}https://example.invalid/x");
@@ -1108,7 +1112,7 @@ mod tests {
             assert_eq!(message_byte_at(&galley, right_half(row.glyphs.len() - 1)), Some(text.len() - 1));
             assert_eq!(message_byte_at(&galley, vec2(row.rect().right() + 20.0, y)), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -1122,6 +1126,7 @@ mod tests {
     #[test]
     fn escape_closes_only_the_chat_preview_before_overlay_exit() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         for open in [true, false] {
             let input = egui::RawInput {
@@ -1139,7 +1144,7 @@ mod tests {
                 assert!(!lightbox_open(ui.ctx()));
                 assert_eq!(ui.input(|i| i.key_pressed(Key::Escape)), !open);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1207,6 +1212,7 @@ mod tests {
     #[test]
     fn chat_render_draws_selectable_links_and_lightbox() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let media = vec![ChatMedia {
             kind: ChatMediaKind::Link,
@@ -1229,7 +1235,7 @@ mod tests {
                 None, egui::Id::new("fixture-link"));
             show_lightbox(ui.ctx(), &t);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]

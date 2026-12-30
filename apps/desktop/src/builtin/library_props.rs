@@ -2509,6 +2509,7 @@ mod cloud_quota_tests {
     #[test]
     fn w52_multilingual_long_cloud_path_does_not_cover_confirmation_controls() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::daylight();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(488.0, 280.0));
@@ -2523,8 +2524,8 @@ mod cloud_quota_tests {
                 assert!(back.rect.top() >= path_rect.bottom() && screen.contains_rect(back.rect));
                 assert!(!back.clicked());
             });
+            textures.finish(&mut out);
             assert!(!out.shapes.is_empty());
-            out.textures_delta.clear();
         }
     }
 

@@ -1643,7 +1643,7 @@ mod tests {
                 retry = reader_error(&mut io, ui, &Theme::default(), "fixture");
                 assert!(io.cmds.is_empty(), "fixture never performs a read");
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             (raw_clicked, retry, center)
         };
         for (admission, expected) in [(ReaderAdmission::None, false), (ReaderAdmission::Pointer, true)] {
@@ -1830,7 +1830,7 @@ mod tests {
                     offset = result.state.clamped_offset().y;
                 });
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             offset
         };
         let open = |hub: &mut HubView, attempt| {

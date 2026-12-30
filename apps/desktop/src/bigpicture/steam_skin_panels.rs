@@ -367,6 +367,7 @@ pub(super) fn paint_action_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn w41a_qam_field_and_action_keep_their_fill_and_inset_focus_edge() {
@@ -376,6 +377,7 @@ mod tests {
             for action in [false, true] {
                 for focused in [false, true] {
                     let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
                     let mut fonts = egui::FontDefinitions::default();
                     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                     fonts.families.insert(w::font_medium(14.).family, fallback);
@@ -388,7 +390,7 @@ mod tests {
                             paint_qam_field_surface(&p, row, focused, scale);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let radius = paint::radius(if action { row.height() * 0.5 } else { 4.0 * scale });
                     let mut fills = 0;
                     let mut edges = 0;
@@ -452,6 +454,7 @@ mod tests {
     #[test]
     fn w36_refresh_version_galley_is_not_elided_with_measured_fonts() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut defs = egui::FontDefinitions::default();
         let fallback = defs.families[&egui::FontFamily::Proportional].clone();
         defs.families.insert(w::font_medium(14.0).family, fallback);
@@ -475,7 +478,7 @@ mod tests {
                 }
             }
         });
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
     }
 
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
@@ -512,11 +515,12 @@ mod tests {
             for (size, scale) in [(vec2(90.0, 122.0), 1.9), (vec2(22.0, 21.0), 1.5)] {
                 let rect = Rect::from_min_size(pos2(180.0, 75.0), size);
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| paint_qam_rail_slot(ui.painter(), &QamLiveRailSlot { rect }, glyph, false, false, scale, &palette),
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(out.shapes.len() >= 2, "{glyph:?}");
                 for shape in &out.shapes {
                     assert!(!matches!(shape.shape, egui::Shape::Text(_)), "{glyph:?}");
@@ -541,11 +545,12 @@ mod tests {
             (QamRailGlyph::Help, 35.0, 42.0),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(full), ..Default::default() },
                 |ui| paint_qam_rail_slot(ui.painter(), &slot, glyph, false, false, 1.495, &palette),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut ink = Rect::NOTHING;
             for shape in &out.shapes {
                 assert!(!matches!(shape.shape, egui::Shape::Text(_)));
@@ -568,12 +573,13 @@ mod tests {
             assert_eq!(qam_rail_glyph_base_size(rect, QamRailGlyph::Help, scale), s);
             for focused in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| paint_qam_rail_slot(ui.painter(), &QamLiveRailSlot { rect }, QamRailGlyph::Help,
                         false, focused, scale, &palette),
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(out.shapes.iter().all(|shape| rect.expand(0.01).contains_rect(shape.shape.visual_bounding_rect())));
                 let white_focus = out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
                     if r.rect == rect && r.fill == palette.focus_fill));

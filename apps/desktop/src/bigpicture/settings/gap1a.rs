@@ -476,7 +476,7 @@ An unusually long separately observed phase",
             }
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -701,7 +701,7 @@ mod tests {
                         card = Reference { unit }.remote_status(ui.painter(), pos2(60.0, 80.0), width, status);
                     },
                 );
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
 
                 let text_bounds = |expected: &str| frame.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.job.text == expected =>
@@ -845,7 +845,7 @@ mod tests {
                     );
                 },
             );
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             frame
                 .shapes
                 .iter()
@@ -1182,7 +1182,7 @@ pub(super) mod rail {
                                 selected: true, focused: true, launcher_reference_icons: true,
                             }, layout.rail_scale, screen.width(), css.is_some());
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                         if t.galley.job.text == title && !t.galley.elided
                         && row.expand(0.51).contains_rect(t.visual_bounding_rect()))), "{lang:?} {title} {user}");
@@ -1212,7 +1212,7 @@ pub(super) mod rail {
                     result = (hit.focused, hit.activated, hit.response.is_some());
                     focus.end(&[keyboard], keyboard);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result
             };
             let button = |pressed| egui::Event::PointerButton {

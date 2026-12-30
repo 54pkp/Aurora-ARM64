@@ -1705,6 +1705,7 @@ mod standalone_tests {
     fn standalone_paint_cannot_read_even_same_frame_qam_evidence() {
         use crate::bigpicture::perf_hud_layout::{HudObservation, StampedHud, publish_hud_observation};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             publish_hud_observation(ctx, Some(HudObservation { launch: (7, 1), native_mfps: None,
@@ -1715,7 +1716,7 @@ mod standalone_tests {
             // The standalone draw did not erase the other panel's own reading.
             assert_eq!(read(), Some(77));
         });
-        out.textures_delta.clear(); // No renderer consumes this test frame.
+        textures.finish(&mut out);
     }
 
     #[test]

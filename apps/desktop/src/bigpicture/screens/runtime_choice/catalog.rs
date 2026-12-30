@@ -276,6 +276,7 @@ mod tests {
     #[test]
     fn w52_runtime_back_unpainted_frame_retires_old_picker_origin_and_catalog_receipt() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let key=Id::new("synthetic-back-picker");
         let catalog_key=key.with("catalog");
         let origin_key=key.with("origin");
@@ -299,13 +300,13 @@ mod tests {
                 d.insert_temp(origin_key,origin);
             });
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(ctx.data(|d|d.get_temp::<Picker>(key)).is_some());
         assert!(ctx.data(|d|d.get_temp::<Job>(catalog_key)).is_some());
         assert!(ctx.data(|d|d.get_temp::<ReviewOrigin>(origin_key)).is_some());
         // Back to actual parent page: no picker paint this settled frame.
         let mut output=ctx.run_ui(egui::RawInput::default(),|_|{});
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(ctx.data(|d|d.get_temp::<Picker>(key)).is_none());
         assert!(ctx.data(|d|d.get_temp::<Job>(catalog_key)).is_none());
         assert!(ctx.data(|d|d.get_temp::<ReviewOrigin>(origin_key)).is_none());

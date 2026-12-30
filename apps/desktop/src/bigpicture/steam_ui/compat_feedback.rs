@@ -967,6 +967,7 @@ mod tests {
     fn w52_store_feedback_properties_measured_rows_scale_and_reject_old_geometry() {
         let (mut bp, _, mut visit) = property_fixture();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let viewport = Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
         let area = Rect::from_min_size(pos2(360.0,60.0),vec2(240.0,1.0));
@@ -974,14 +975,15 @@ mod tests {
         visit.flow.set_stage(Stage::Reasons(1));
         let mut prior: Option<Vec<RowProof>> = None;
         for scale in [1.0, 1.25, 1.5] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
                 let height = visit.flow.paint(&mut bp, ui, 42, area, viewport, scale, true);
                 assert!(height >= 7.0 * 48.0 * scale);
                 assert!(!visit.flow.current_rows.is_empty());
                 assert!(visit.flow.current_rows.iter().all(|row| row.rect.height() + 0.01 >= 48.0*scale && viewport.contains_rect(row.rect)));
                 assert!(visit.flow.intent.is_none());
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             if let Some(old) = prior.as_ref() {
                 assert!(old.as_slice() != visit.flow.current_rows.as_slice(), "measured targets change at a new scale");
             }
@@ -1070,8 +1072,9 @@ mod tests {
     #[test]
     fn w52_store_feedback_detail_long_reasons_wrap_at_narrow_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0,1.25,1.5] {
                 for text in ["合成兼容性反馈：输入、性能与较长名称", "Синтетическая проверка совместимости и причин", "Synthetic compatibility feedback with a long description"] {
                     let text = text.repeat(5);
@@ -1081,6 +1084,7 @@ mod tests {
                     assert!(g.size().y > 48.0*s);
                 }
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 }
