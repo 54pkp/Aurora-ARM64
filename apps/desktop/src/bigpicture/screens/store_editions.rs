@@ -673,7 +673,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     member_choice = member_choice.filter(|x| Some(x.row) == bp.focus.current);
     if input_owner && member_choice != previous_members {
         ui.ctx().data_mut(|d| match member_choice {
-            Some(cursor) => d.insert_temp(member_key, cursor),
+            Some(cursor) => { d.insert_temp(member_key, cursor); }
             None => d.remove::<MemberCursor>(member_key),
         });
         ui.ctx().request_repaint();

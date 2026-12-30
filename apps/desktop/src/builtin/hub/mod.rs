@@ -672,7 +672,7 @@ struct ReaderListReturn {
 
 fn hub_banner_columns(banner: Rect, overlay: bool, store_width: Option<f32>) -> (Rect, Rect, Option<Rect>) {
     let pad = (if overlay { 12.0_f32 } else { 32.0_f32 }).min(banner.width() * 0.12);
-    let cap_h = if overlay { 44.0 } else { 62.0 };
+    let cap_h: f32 = if overlay { 44.0 } else { 62.0 };
     let cover_width = (cap_h * 460.0 / 215.0).min((banner.width() - 2.0 * pad) * 0.42);
     let cover_h = cover_width * 215.0 / 460.0;
     let content_right = banner.right() - pad;
@@ -1250,18 +1250,18 @@ impl HubView {
                 // Both sections must have settled before restoring a pixel
                 // offset: the first section contributes to the second's Y.
                 let media = |kind| {
-                    page(media_slot(kind)?, &ReaderTarget::PublicMedia {
-                        kind, page: self.media_page_number(visit.app, kind),
+                    let number = self.media_page_number(visit.app, kind);
+                    let data = page(media_slot(kind)?, &ReaderTarget::PublicMedia {
+                        kind, page: number,
+                    })?;
+                    Some(match data {
+                        Some(ReaderPage::PublicMedia(result))
+                            if result.kind == kind && result.page == number => Some(result),
+                        _ => None,
                     })
                 };
-                let exact = |data, kind| match data {
-                    Some(ReaderPage::PublicMedia(result))
-                        if result.kind == kind && result.page == self.media_page_number(visit.app, kind)
-                        => Some(result),
-                    _ => None,
-                };
-                let screenshots = exact(media(FileKind::Screenshots)?, FileKind::Screenshots);
-                let art = exact(media(FileKind::Art)?, FileKind::Art);
+                let screenshots = media(FileKind::Screenshots)?;
+                let art = media(FileKind::Art)?;
                 Some(match selected {
                     None => screenshots.is_some() && art.is_some(),
                     Some((kind, id)) => {
