@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative left-shift check for abandoned egui FullOutput texture deltas and temporary caches.
+"""Conservative left-shift check for abandoned egui FullOutput texture deltas and Context write-lock reentry.
 
 No Rust build, dependencies or network. Scan project Rust sources/tests (not
 vendor/target); --base compares exact commit to working tree, allowing existing
@@ -21,7 +21,11 @@ import subprocess
 import sys
 
 PRODUCERS = {"run_ui", "end_pass"}
-HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|forget)\b")
+# Pinned egui 0.37.0: even the input/graphics/output reader callbacks
+# borrow through Context::write. data/memory/options readers do not.
+CONTEXT_WRITERS = {"data_mut", "memory_mut", "input", "input_mut", "output", "output_mut", "graphics", "graphics_mut"}
+CONTEXT_GETTERS = {"viewport_id", "cumulative_frame_nr", "cumulative_pass_nr"}
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
 DISCARD_CALLS = {"drop", "mem::forget"}
 FRAME_TYPES = {"FullOutput", "TexturesDelta"}
 TOKEN = re.compile(r"(?:[^\W\d]\w*|\d[\w.]*)|::|=>|->|==|!=|<=|>=|&&|\|\||[^\s]", re.UNICODE)
@@ -34,6 +38,7 @@ ROOTS = {"apps", "crates", "tools"}
 SOURCE_DIRS = {"src", "tests", "examples", "benches"}
 
 REASONS = {
+    "context-write-reentry": "same egui Context is read inside its write-lock callback; capture the current viewport/frame/pass before entering the writer",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
@@ -58,6 +63,7 @@ class Finding:
     line: int
     code: str
     signature: str
+    detail: str = ""
 
     def key(self) -> tuple[str, str]:
         return self.code, self.signature
@@ -776,6 +782,180 @@ class Syntax:
                     yield self.evidence(use, use + 6, "misplaced-frame-cache", path)
                 reported.update(consumers)
 
+    def context_reentries(self, path: str):
+        """Only exact, witnessed egui Context receivers, not alias/dataflow analysis.
+
+        Resolve a simple function parameter or local default constructor. Decline
+        ambiguous occurrences (including shadow patterns), deferred closures,
+        macro token trees and non-egui receivers rather than guessing.
+        """
+        t = self.t
+
+        def wrapper(start: int, read: int):
+            for op in self.ancestors(read):
+                if self.at(op) != "(" or self.at(op - 1) not in CONTEXT_WRITERS:
+                    continue
+                name = t[start]
+                if not self.seq(op - 3, name, ".") or self.at(op - 4) in {".", "::"}:
+                    continue
+                # These egui methods each take one immediately-invoked FnOnce.
+                bar = op + 1 + int(self.at(op + 1) == "move")
+                if (self.at(bar) != "|" or not IDENT.fullmatch(self.at(bar + 1))
+                        or self.at(bar + 1) == name or self.at(bar + 2) != "|"
+                        or bar + 3 > start):
+                    continue
+                yield op, bar + 3
+
+        def function_body(use: int):
+            name = self.function[use]
+            if not name:
+                return None
+            scopes = set(self.ancestors(use))
+            for j in range(use - 1, -1, -1):
+                if not self.seq(j, "fn", name, "("):
+                    continue
+                args = j + 2
+                body = next((k for k in self.siblings(self.pair[args] + 1, use)
+                             if t[k] in {"{", ";"}), -1)
+                if body in scopes and self.at(body) == "{":
+                    return j, args, body
+            return None
+
+        def context_path(words: list[str], fn: int, at: int) -> bool:
+            if words not in (["egui", "::", "Context"], ["Context"]):
+                return False
+            # Never decide from the identifier "ctx" alone. For a bare type
+            # require its import in the declaring module. Decline conflicting
+            # visible imports/types, local modules named egui, and macro trees.
+            bare = len(words) == 1
+            module = self.parent[fn]
+            visible = {-1, *self.ancestors(at)}
+            imported = False
+            for scope in visible:
+                if scope != -1 and self.at(scope) != "{":
+                    continue
+                for j in self.siblings(scope + 1, self.pair.get(scope, len(t))):
+                    if (self.at(j) in {"mod", "type", "struct", "enum", "trait", "union"}
+                            and self.at(j + 1) in ({"egui", "Context"} if bare else {"egui"})):
+                        return False
+                    if self.at(j) != "use":
+                        continue
+                    end = next((k for k in self.siblings(j + 1, self.scope_end(j))
+                                if t[k] == ";"), j + 1)
+                    clause = t[j + 1:end]
+                    if "egui" in clause and (clause[-1:] == ["egui"] or "as" in clause and "egui" in clause[1:]):
+                        return False
+                    if not bare or "Context" not in clause and "*" not in clause:
+                        continue
+                    direct = self.seq(j, "use", "egui", "::", "Context", ";")
+                    group = self.seq(j, "use", "egui", "::", "{") and any(
+                        t[k] == "Context" and self.at(k - 1) in {"{", ","} and self.at(k + 1) in {"}", ","}
+                        for k in self.siblings(j + 4, self.pair[j + 3]))
+                    if scope != module or not (direct or group):
+                        return False
+                    imported = True
+            return imported if bare else True
+
+        def typed_arg(args: int, name: str):
+            return next((i for i in self.siblings(args + 1, self.pair[args])
+                         if self.seq(i, name, ":")), None)
+
+        def proven(fn: int, args: int, body: int, name: str, lock: int, read: int) -> bool:
+            # No generic type parameters/where clauses that can hide Context.
+            arg = typed_arg(args, name)
+            first = body + 1
+            known = False
+            if arg is not None:
+                ty = arg + 2
+                if self.at(ty) == "&":
+                    ty += 1
+                    if self.at(ty) == "'":
+                        ty += 2
+                    ty += int(self.at(ty) == "mut")
+                end = ty
+                while end < self.pair[args] and self.at(end) != ",":
+                    end += 1
+                known = context_path(t[ty:end], fn, arg)
+            scopes = set(self.ancestors(lock))
+            for i in range(body + 1, lock):
+                if t[i] != "let" or self.parent[i] not in scopes:
+                    continue
+                k = i + 1 + int(self.at(i + 1) == "mut")
+                if not self.seq(k, name, "="):
+                    continue
+                for size in (1, 3):
+                    if (self.seq(k + 2 + size, "::", "default", "(", ")", ";")
+                            and context_path(t[k + 2:k + 2 + size], fn, k)):
+                        known, first = True, k + 7 + size
+            if not known:
+                return False
+            # Every other spelling of the name before the getter must itself
+            # be an evident *use*, never a local, closure, or match binding.
+            # Accept standalone function calls such as Popup::close_all(ctx).
+            for k in range(first, read):
+                if t[k] != name or self.at(k + 1) == ".":
+                    continue
+                par = self.parent[k]
+                if self.at(par) == "(" and self.seq(self.pair[par], ")", ";"):
+                    prefix = t[self.statement_start(par):par]
+                    if self.simple_path(prefix):
+                        continue
+                return False
+            return True
+
+        def immediate(first: int, read: int, args: int, body: int) -> bool:
+            # A nested unproved closure may be deferred past the lock. The
+            # frozen framegen case evaluates Option::filter synchronously in an
+            # if-let; only accept its literal callback on a named Option arg.
+            closing = set()
+            for j in range(first, read):
+                if j in closing or t[j] not in {"|", "||", "fn", "async", "!"}:
+                    continue
+                if t[j] == "!" and self.at(j + 1) not in OPEN:
+                    continue
+                k = j - 4
+                if (t[j] != "|" or not self.seq(k + 1, ".", "filter", "(", "|")
+                        or not IDENT.fullmatch(self.at(j + 1)) or self.at(j + 2) != "|"):
+                    return False
+                opt = self.at(k)
+                arg = typed_arg(args, opt)
+                # A pattern binding is not in scope in its own scrutinee.
+                before = k
+                if (self.seq(k - 7, "if", "let", "Some", "(")
+                        and self.seq(k - 2, ")", "=")):
+                    before -= 7
+                else:
+                    return False
+                if (arg is None or not self.seq(arg + 2, "Option", "<")
+                        or opt in t[body + 1:before]):
+                    return False
+                closing.add(j + 2)
+            return True
+
+        for i, word in enumerate(t):
+            if word not in CONTEXT_GETTERS or not self.seq(i - 1, ".", word, "(", ")"):
+                continue
+            start = i - 2
+            name = self.at(start)
+            if not IDENT.fullmatch(name) or self.at(start - 1) in {".", "::"}:
+                continue
+            for op, first in wrapper(start, i):
+                if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(op)):
+                    continue
+                frame = function_body(op)
+                if frame is None:
+                    continue
+                fn, args, body = frame
+                if (proven(fn, args, body, name, op, start)
+                        and immediate(first, start, args, body)):
+                    # Stable per getter/writer/function; unrelated edits inside
+                    # the closure must not make existing debt look new.
+                    f = self.evidence(start, i + 3, "context-write-reentry", path, i)
+                    writer = self.at(op - 1)
+                    yield Finding(path, f.line, f.code, writer + ":" + f.signature,
+                                  f"{name}.{writer}(...) -> {name}.{word}()")
+                    break
+
     def scan(self, path: str) -> list[Finding]:
         findings = []
         reported_forgets = set()
@@ -856,6 +1036,8 @@ class Syntax:
                     start = self.statement_start(op)
                     findings.append(self.evidence(start, self.pair[op] + 1, "explicit-discard", path, op))
         extra = list(self.misplaced_cache_uses(path)) if "FrameTextures" in self.t else []
+        if not CONTEXT_GETTERS.isdisjoint(self.t) and not CONTEXT_WRITERS.isdisjoint(self.t):
+            extra.extend(self.context_reentries(path))
         findings.extend(extra)
         if extra or "forget" in self.t:
             findings.sort(key=lambda finding: finding.line)
@@ -997,7 +1179,8 @@ def run(root: Path, base: str | None = None, changed_only: bool = False) -> int:
         raise ValueError(f"empty scan: {file_count} Rust files / {frame_count} run_ui/end_pass calls")
     shown = new_findings if base else all_findings
     for finding in sorted(shown, key=lambda f: (f.path, f.line, f.code)):
-        print(f"{finding.path}:{finding.line}: {finding.code}: {REASONS[finding.code]}")
+        detail = f"{finding.detail}: " if finding.detail else ""
+        print(f"{finding.path}:{finding.line}: {finding.code}: {detail}{REASONS[finding.code]}")
     if changed_only:
         print(
             f"Changed-only since {base}: {file_count} files compared; "
