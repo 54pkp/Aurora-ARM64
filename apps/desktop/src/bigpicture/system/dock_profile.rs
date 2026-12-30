@@ -2810,6 +2810,71 @@ mod tests {
     }
 
     #[test]
+    fn w53_drift_work_and_rollback_cannot_cross_second_output_or_replug() {
+        use super::super::display_ergonomics::live_output::{Identity, ImageFilter};
+        let uhd = OutputMode { width: 3840, height: 2160, mhz: 59_940 };
+        let source = ModeSnapshot { modes: vec![uhd], remaining_ms: 0,
+            ..mode_fixture(7, None, uhd, ModePhase::Idle, false) };
+        let other = ModeSnapshot { connector:"HDMI-A-1".into(), generation:8, ..source.clone() };
+        let returned = ModeSnapshot { generation:9, ..source.clone() };
+        let probe = |connector: &str| ExternalDisplayProbe {
+            connector_id:connector.into(), connected:true,
+            mode:Some(DisplayMode::new(3840,2160,60)), hdr_active:false,
+        };
+        let row = |name: &str, scale: f64| serde_json::json!({
+            "name":name, "make":"Synthetic", "model":"Dock", "serial":"test-panel-1",
+            "active":true, "power":true, "scale":scale, "scale_filter":"nearest",
+            "current_mode":{"width":3840,"height":2160,"refresh":59940},
+            "modes":[{"width":3840,"height":2160,"refresh":59940}]
+        });
+        // Identical models/timings on both heads; the non-target comes first.
+        let live = |scale| serde_json::json!([row("HDMI-A-1",1.5),row("DP-1",scale)]);
+        let id = Identity("DP-1".into(), ["Synthetic".into(),"Dock".into(),"test-panel-1".into()]);
+        let mut disk = DockStateMachine::with_defaults();
+        disk.reconcile_hotplug(&[probe("DP-1")]);
+        disk.set_active_scaling(ScalingMode::Integer);
+        let saved = disk.active_plan().clone();
+        let drift = classify_observed_scale_drift(&saved,&source,&live(1.5)).unwrap();
+        let edit = ScopedImageScale {
+            source:source.clone(), observed:scoped_image_output(&live(1.5),&source,&id).unwrap(),
+            previous:saved.clone(), scale:ScalingMode::Integer,
+            kind:ScopedScaleKind::DriftRecovery{drift:drift.clone()},
+        };
+        let checked = validate_managed_scale_edit(&saved,&disk,&source,&source,&live(1.5),&edit).unwrap();
+        assert_eq!((checked.from,checked.to), (384,512));
+        // Undo belongs to its own reviewed post-apply generation as well.
+        let rollback = ScopedImageScale {
+            source:source.clone(), observed:scoped_image_output(&live(2.0),&source,&id).unwrap(),
+            previous:saved.clone(), scale:ScalingMode::Integer,
+            kind:ScopedScaleKind::RollbackObserved{target_scale:1.5,target_filter:ImageFilter::Nearest,
+                restore_plan:saved.clone()},
+        };
+        assert!(validate_managed_scale_edit(&saved,&disk,&source,&source,&live(2.0),&rollback).is_ok());
+        let receipt = DockReceipt::for_source(&source).with_observed_drift(drift);
+        for next in [&other, &returned] {
+            assert!(receipt.clone().for_current(next).observed_scale_drift().is_none());
+            assert!(validate_managed_scale_edit(&saved,&disk,&source,next,&live(1.5),&edit).is_err());
+            assert!(validate_managed_scale_edit(&saved,&disk,&source,next,&live(2.0),&rollback).is_err());
+        }
+
+        // Even a delayed final receipt for the old edit cannot overwrite the
+        // new output preference after the active profile changed.
+        let journal = PendingScaleSave {ticket:11,generation:12,source_generation:7,mode:uhd.into(),
+            previous:saved.clone(), profile:disk.saved_profiles.get("DP-1").cloned(),
+            wanted:ScalingMode::Native, disk_active_plan:None};
+        let post = ModeSnapshot {generation:12,ticket:Some(11),..source};
+        disk.reconcile_hotplug(&[probe("HDMI-A-1")]);
+        let other_plan = disk.active_plan().clone();
+        let all_profiles = disk.saved_profiles.clone();
+        assert_eq!(other_plan.connector_id, "HDMI-A-1");
+        disk.pending_scale_save = Some(journal.clone());
+        assert!(!disk.settle_scale_save(&journal,&post));
+        assert_eq!(disk.active_plan(),&other_plan);
+        assert_eq!(disk.saved_profiles,all_profiles);
+        assert!(!disk.settle_scale_save(&journal,&post), "duplicate completion must stay retired");
+    }
+
+    #[test]
     fn w52_mode_begin_review_tracks_exact_roster_and_settled_ticket() {
         let a = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
         let b = OutputMode { width: 1280, height: 720, mhz: 59_940 };

@@ -1442,14 +1442,30 @@ impl ActiveRefreshQueue {
         }
         Some(self.panel_ticket)
     }
+    fn current_panel_ticket(&self, ticket: u64) -> bool {
+        ticket != 0 && self.panel_scope.is_some() && self.panel_ticket == ticket
+    }
+
+    // Normal game transitions bind on their first live read. An undock retry
+    // instead belongs to the particular witnessed return that scheduled it.
+    fn return_witness(&self, request: ActiveRefreshRequest) -> Result<Option<(u64, SwayPanelScope)>, ()> {
+        if self.in_flight != Some(request) { return Err(()); }
+        let Some(ticket) = self.in_flight_ticket else { return Ok(None); };
+        if !self.current_panel_ticket(ticket) { return Err(()); }
+        self.panel_scope.clone().map(|scope| Some((ticket, scope))).ok_or(())
+    }
+
     fn finish_attempt(&mut self, request: ActiveRefreshRequest, outcome: RefreshAttemptOutcome) {
-        let ticket = if self.in_flight == Some(request) {
-            self.in_flight = None;
-            self.in_flight_ticket.take()
-        } else {
-            None
-        };
-        if self.latest.is_some() {
+        // A late completion is not a new observation of the current panel.
+        if self.in_flight != Some(request) { return; }
+        self.in_flight = None;
+        let ticket = self.in_flight_ticket.take();
+        if self.latest.is_some() || ticket.is_some_and(|t| !self.current_panel_ticket(t)) {
+            return;
+        }
+        // Keep the consumed ticket. Only fresh topology telemetry may mint
+        // another one; a failed worker read must not manufacture an unplug.
+        if ticket.is_some() && matches!(outcome, RefreshAttemptOutcome::Failed { .. }) {
             return;
         }
         match outcome {
@@ -1490,7 +1506,7 @@ impl ActiveRefreshQueue {
         ticket: u64,
         next_generation: impl FnOnce() -> u64,
     ) -> Option<ActiveRefreshRequest> {
-        if ticket == 0 || self.latest.is_some() || self.in_flight.is_some() {
+        if !self.current_panel_ticket(ticket) || self.latest.is_some() || self.in_flight.is_some() {
             return None;
         }
         let pending = self.pending_resume?;
@@ -2248,8 +2264,12 @@ fn reconcile_active_refresh_request(request: ActiveRefreshRequest) -> RefreshAtt
     // Serialize with manual QAM switches; the actual request may have been
     // replaced while awaiting an in-flight command, so check again at entry.
     let active_app = request.app;
+    let Ok(witness) = ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+        .return_witness(request) else { return RefreshAttemptOutcome::Superseded; };
     let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == request.generation
-        && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
+        && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app
+        && witness.as_ref().is_none_or(|(ticket, _)| ACTIVE_REFRESH_QUEUE.lock()
+            .is_ok_and(|queue| queue.current_panel_ticket(*ticket)));
     let initial_rate = {
         let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
         if store.last_active_app != active_app {
@@ -2295,6 +2315,13 @@ fn reconcile_active_refresh_request(request: ActiveRefreshRequest) -> RefreshAtt
             panel_absent: true,
         };
     };
+    if let Some((_, scope)) = &witness {
+        // Do not rebind the old return to a new panel (or the Plasma backend)
+        // even if the topology poll has not yet seen the live replacement.
+        if endpoint.path.is_none() || endpoint.sway_scope.first.set(Some(scope.clone())).is_err() {
+            return RefreshAttemptOutcome::Failed { target: rate, observed_scope: None, panel_absent: false };
+        }
+    }
     match reconcile_refresh_target(
         rate, |next| endpoint.apply_current(next, &still_current),
         || endpoint.probe_current(&still_current), &still_current,
@@ -3101,6 +3128,8 @@ mod w21_refresh_tests {
                 attempted_ticket: None,
             })
         );
+        // Supply a real return rather than manufacturing a ticket.
+        assert_eq!(oq.observe_panel_scope(SwayPanelReadback::verifiable_scope(&return_outputs(8))), Some(1));
         // Stale A/B contexts cannot claim exit's pending resume.
         assert!(oq.queue_resume_for_ticket(Some(24), OdinRefreshRate::Hz60, 1, || 4).is_none());
         assert!(oq.queue_resume_for_ticket(Some(25), OdinRefreshRate::Hz60, 1, || 4).is_none());
@@ -3108,6 +3137,71 @@ mod w21_refresh_tests {
         assert_eq!(resumed, ActiveRefreshRequest { app: None, generation: 4 });
         // Same ticket cannot queue a second time while pending or after consumption.
         assert!(oq.queue_resume_for_ticket(None, OdinRefreshRate::Hz120, 1, || 5).is_none());
+    }
+
+    fn return_outputs(id: u64) -> Value {
+        let mode = |refresh| serde_json::json!({"width":1080, "height":1920, "refresh":refresh});
+        serde_json::json!([{"id":id, "name":"DSI-1", "active":true, "power":true,
+            "non_desktop":false, "transform":"90", "current_mode":mode(120_088),
+            "modes":[mode(60_090),mode(120_088)]}])
+    }
+
+    #[test]
+    fn w53_dock_readback_late_return_cannot_rebind_or_retire_the_new_epoch() {
+        use OdinRefreshRate::Hz60;
+        let mut queue = ActiveRefreshQueue::default();
+        let start = ActiveRefreshRequest { app: Some(42), generation: 1 };
+        let a = return_outputs(7);
+        let b = return_outputs(8);
+        let mut external = a.clone();
+        external[0]["name"] = "DP-1".into();
+        let failed = || RefreshAttemptOutcome::Failed {target:Hz60, observed_scope:None, panel_absent:true};
+        queue.submit(start);
+        assert!(queue.reserve_worker());
+        assert_eq!(queue.next(), Some(start));
+        queue.finish_attempt(start, failed());
+        assert_eq!(queue.next(), None);
+        assert_eq!(queue.observe_panel_scope(SwayPanelReadback::verifiable_scope(&external)), None);
+        let first = queue.observe_panel_scope(SwayPanelReadback::verifiable_scope(&a)).unwrap();
+        let resume = queue.queue_resume_for_ticket(Some(42), Hz60, first, || 2).unwrap();
+        assert!(queue.reserve_worker());
+        assert_eq!(queue.next(), Some(resume));
+        let (ticket, scope) = queue.return_witness(resume).unwrap().unwrap();
+        assert_eq!(ticket, first);
+
+        // The worker has not probed yet. A new DSI (same exact timings)
+        // already replaced the reviewed one, even before another UI poll.
+        let fence = SwayRefreshFence::default();
+        fence.first.set(Some(scope)).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        assert!(reconcile_refresh_target(Hz60, |_| {
+            attempts.set(attempts.get() + 1); Ok(())
+        }, || fence.accept(SwayPanelReadback::from_outputs(&b))?.transaction_rate(),
+           || queue.current_panel_ticket(ticket)).is_err());
+        assert_eq!(attempts.get(), 0);
+        assert!(fence.accept(SwayPanelReadback::from_outputs(&a)).is_none());
+
+        assert_eq!(queue.observe_panel_scope(SwayPanelReadback::verifiable_scope(&external)), None);
+        assert!(queue.return_witness(resume).is_err());
+        // The same original monitor reappears after detach: equality of scope
+        // is not continuity of the old ticket. Its late result cannot clear
+        // the pending target, poison the new epoch, or issue another write.
+        let second = queue.observe_panel_scope(SwayPanelReadback::verifiable_scope(&a)).unwrap();
+        assert_ne!(first, second);
+        queue.finish_attempt(resume, RefreshAttemptOutcome::Applied(Hz60));
+        assert!(queue.pending_resume.is_some());
+        assert_eq!(queue.next(), None);
+        assert!(queue.queue_resume_for_ticket(Some(42), Hz60, first, || panic!("stale ticket")).is_none());
+        let fresh = queue.queue_resume_for_ticket(Some(42), Hz60, second, || 3).unwrap();
+        assert!(queue.reserve_worker());
+        assert_eq!(queue.next(), Some(fresh));
+        queue.finish_attempt(resume, failed());
+        assert_eq!(queue.return_witness(fresh).unwrap().unwrap().0, second);
+        queue.finish_attempt(fresh, failed());
+        assert_eq!(queue.next(), None);
+        let same = queue.observe_panel_scope(SwayPanelReadback::verifiable_scope(&a)).unwrap();
+        assert_eq!(same, second);
+        assert!(queue.queue_resume_for_ticket(Some(42), Hz60, same, || panic!("retry loop")).is_none());
     }
 
     #[test]

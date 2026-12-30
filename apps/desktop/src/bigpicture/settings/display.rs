@@ -5134,8 +5134,14 @@ fn managed_scaling_row_from_state(
                     edit.observed.scale.map(f64::to_bits),
                     format!("{:?}", edit.observed.scale_filter),
                     saved,
+                    edit.drift.saved_plan.display_mode,
+                    &edit.drift.saved_plan.audio_sink,
+                    edit.drift.saved_plan.auto_hdr_preserved,
+                    edit.viewport,
                     edit.visit,
-                    edit.rendered_frame,
+                    // Stable across paints of this reviewed display; route_row
+                    // installs a fresh action with its own rendered_frame.
+                    // Including the frame here invalidates every open menu.
                 ),
             ));
             let options: Vec<_> = choices.iter().copied().map(|mode| {
@@ -5793,28 +5799,34 @@ mod w43_image_scale_scope_tests {
         //    and settles to Confirmed; failed apply rolls back to exact observed 1.50x/nearest;
         //    monitor swap / stale frame / unfocused / old-category clicks do ZERO writes.
         let edit = captured_edit.borrow().clone().expect("captured drift edit");
-        let base_check = |snap: &ModeSnapshot, rec: &DockReceipt, c: Option<&OutputCache>, frame_nr: u64| DriftInputCheck {
-            demo: false,
-            exiting: false,
-            will_discard: false,
-            focused: true,
-            in_settings_display: true,
-            in_game: false,
-            live_session: true,
-            mode_preview_pending: false,
-            viewport: egui::ViewportId::ROOT,
-            visit,
-            frame: frame_nr,
-            panel_change: (None, None),
-            now: replug_at,
-            wake,
-            mode_snapshot: snap,
-            receipt: rec,
-            cache: c,
-        };
+        fn base_check<'a>(
+            snap: &'a ModeSnapshot, rec: &'a DockReceipt, c: Option<&'a OutputCache>,
+            (visit, frame_nr, replug_at, wake): (u64, u64, Instant, u64),
+        ) -> DriftInputCheck<'a> {
+            DriftInputCheck {
+                demo: false,
+                exiting: false,
+                will_discard: false,
+                focused: true,
+                in_settings_display: true,
+                in_game: false,
+                live_session: true,
+                mode_preview_pending: false,
+                viewport: egui::ViewportId::ROOT,
+                visit,
+                frame: frame_nr,
+                panel_change: (None, None),
+                now: replug_at,
+                wake,
+                mode_snapshot: snap,
+                receipt: rec,
+                cache: c,
+            }
+        }
+        let paint_pass = (visit, captured_frame.get(), replug_at, wake);
         let mut guardian_writes = 0usize;
         let mut observed_live_scale = 1.5_f64;
-        if admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get())) {
+        if admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass)) {
             guardian_writes += 1;
             observed_live_scale = 2.0;
         }
@@ -5833,7 +5845,7 @@ mod w43_image_scale_scope_tests {
         applied_cache.began = Some(replug_at);
         applied_cache.wake_epoch = wake;
         applied_cache.observe_route(&snap_applied, replug_at, wake, None);
-        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_applied, &applied_receipt, Some(&applied_cache), captured_frame.get())));
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_applied, &applied_receipt, Some(&applied_cache), paint_pass)));
 
         // Failure rollback verification: if a post-apply check fails after 2.00x landed,
         // the output qualifies for rollback back to the exact previously observed 1.50x/nearest
@@ -5870,21 +5882,21 @@ mod w43_image_scale_scope_tests {
         swapped_cache.began = Some(replug_at);
         swapped_cache.wake_epoch = wake;
         swapped_cache.observe_route(&snap_swapped, replug_at, wake, None);
-        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_swapped, &swapped_receipt, Some(&swapped_cache), captured_frame.get())),
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_swapped, &swapped_receipt, Some(&swapped_cache), paint_pass)),
             "swapped monitor must reject old restore button");
 
         // Stale frame, stale visit, unfocused, discarded pass, unmanaged session, or cross-filter target all reject.
         for bad in [
-            DriftInputCheck { frame: captured_frame.get() + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
-            DriftInputCheck { visit: visit + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
-            DriftInputCheck { focused: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
-            DriftInputCheck { will_discard: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
-            DriftInputCheck { live_session: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
-            DriftInputCheck { mode_preview_pending: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get()) },
+            DriftInputCheck { frame: captured_frame.get() + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { visit: visit + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { focused: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { will_discard: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { live_session: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { mode_preview_pending: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
         ] {
             assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, bad));
         }
-        assert!(!admit_drift_image_edit(&edit, ScalingMode::Auto, base_check(&snap_replug, &drift_receipt, Some(&cache), captured_frame.get())));
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Auto, base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass)));
 
         // 5. Unknown filter, unrepresentable scale, unstable identity, or unpowered display stay locked.
         let mut frame4_out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5914,6 +5926,32 @@ mod w43_image_scale_scope_tests {
             }
         });
         textures.finish(&mut frame4_out);
+        // Route the real listed picker across independent paints. The same
+        // target gets a fresh action, never a replay of the opening closure;
+        // identical timing/scale on a replaced monitor cannot inherit it.
+        use super::super::dropdowns::{ListedChoiceOrigin, ListedDropdown};
+        let mut picker = ListedDropdown::default();
+        for (n, (snap, rec, sample)) in [
+            (&snap_replug, &drift_receipt, &cache),
+            (&snap_replug, &drift_receipt, &cache),
+            (&snap_swapped, &swapped_receipt, &swapped_cache),
+        ].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx();
+                let row = managed_scaling_row_from_state(&saved_plan, image_scale_row_state_from(
+                    &saved_plan, Some(sample.clone()), snap, rec, None, false,
+                    replug_at, wake, c.viewport_id(), visit, c.cumulative_frame_nr()),
+                    replug_at, wake, |_,_,_,_,_| panic!("unexpected write"),
+                    |_,_,_,_,_| panic!("navigation cannot write"));
+                let Row::Choice { key, label, value, step, .. } = row else { panic!("missing dock picker") };
+                let origin = ListedChoiceOrigin { section: DISPLAY, row: Id::unique(("bp-set-row", DISPLAY, key.as_str())),
+                    title: label, value, options: step.menu.clone().expect("verified drift choices") };
+                picker.route_row(c, origin, step, n == 0);
+                assert_eq!(picker.fresh.as_ref().map(|(frame, _)| *frame),
+                    (n != 2).then_some(c.cumulative_frame_nr()), "fresh only on original return");
+            });
+            textures.finish(&mut out);
+        }
         assert_eq!(guardian_writes, 1, "no rejected/locked path may ever write");
         assert_eq!(drift.observed_filter, ImageFilter::Nearest);
     }
