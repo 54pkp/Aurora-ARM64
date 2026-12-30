@@ -1744,13 +1744,17 @@ impl LaunchPopup {
     // occupancy or convert it into progress. A separate deliberate detail
     // action can show current copy availability through the normal UI.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn note_retry_enqueue(&mut self, queued: bool) {
+    fn note_retry_enqueue(&mut self, queued: bool, offline_recovery: bool) {
         if matches!(self.stage, Stage::Failed { .. }) {
             self.retry_not_queued = !queued;
             if queued {
                 // An acknowledged channel enqueue is not a launch success,
                 // but the waiting card is a new attempt, not the old failure.
                 self.review_failure = None;
+                // This original offline recovery card spends its one retry
+                // only when the request actually queues. A rejected channel
+                // send still requires a fresh presentation and confirmation.
+                if offline_recovery { self.retry_allowed = false; }
             }
             if !queued {
                 self.failure_focus = FailureFocus::default();
@@ -2243,6 +2247,17 @@ fn current_scoped_failure_copy<'a>(popup: &'a LaunchPopup, state: &client::State
         .then_some(copy.as_str())
 }
 
+// Only the exact current actor outcome can mark this as offline recovery.
+// A generic Offline result is evidence of an unavailable path, not a
+// missing per-game licence. Never infer it from translated/unscoped text.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn current_offline_recovery(popup: &LaunchPopup, state: &client::State) -> bool {
+    matches!(&popup.stage, Stage::Failed { .. })
+        && matches!(state.launch_outcome.as_ref(), Some(client::LaunchOutcome::Failed(reason))
+            if reason == "Offline")
+        && current_scoped_failure_copy(popup, state).is_some()
+}
+
 // Only the current authenticated actor turn may expose safe phase metadata.
 // No raw worker text, path, account/turn IDs or diagnostic arguments appear.
 fn scoped_technical_detail(scope: &client::LaunchScope, outcome: &client::LaunchOutcome) -> Option<String> {
@@ -2381,9 +2396,21 @@ struct FailureFocus {
     reading_owner_frame: Option<u64>,
     details_open: bool,
     device_gate_seen: Option<(DeviceRetryGate, Option<std::time::Instant>)>,
+    offline_retry_seen: Option<bool>,
 }
 
 impl FailureFocus {
+    fn observe_offline_retry(&mut self, current: Option<bool>) -> bool {
+        if self.offline_retry_seen == current { return false; }
+        self.offline_retry_seen = current;
+        // Reconnecting or losing a retry candidate is not a new consent
+        // gesture. Require a new painted target on both skins.
+        self.selected = FailureAction::Close;
+        self.geometry = None;
+        self.opened_frame = None;
+        true
+    }
+
     fn observe_device_gate(&mut self, witness: (DeviceRetryGate, Option<std::time::Instant>)) -> bool {
         let changed = self.device_gate_seen.replace(witness).is_some_and(|prior| prior != witness);
         if changed {
@@ -3241,6 +3268,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let retryable = retry_library_launch(app, app_id, false, &mut Vec::new());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let offline_recovery = app.launch_popup.as_ref().is_some_and(|p| current_offline_recovery(p, &app.state));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let offline_recovery = false;
     // The live provider may no longer offer the selected copy; return to
     // its real Detail surface for the current family/copy choices. Only an
     // attempted but unsent retry displays Request not queued.
@@ -3320,6 +3351,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
     let device_gate_changed = failure.observe_device_gate(device_witness);
+    let offline_retry_changed = failure.observe_offline_retry(offline_recovery.then_some(retryable));
     let frame = ctx.cumulative_frame_nr();
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
     let technical = (!waiting && ordinary_steam && secondary.is_none()).then(|| {
@@ -3486,7 +3518,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let armed = failure.steam_confirm_allowed(
                 // Reading also retires a competing held/touch confirmation,
                 // not just the pad/keyboard A edge. Back still wins below.
-                frame, ready && stable && owner && topmost && !keys.reading_gesture,
+                frame, ready && stable && owner && topmost && !keys.reading_gesture && !offline_retry_changed,
                 keys.down, keys.released, pointer_down, pointer_released,
             );
             if moved && owner && topmost { nav_sound::play_with_policy(Cue::FocusMove, policy); }
@@ -3512,16 +3544,18 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         }
     } else {
         let keys = failure_keys(ctx, focused, false, pad, dismiss);
-        let device_gesture_guard = device_denied || device_blocked || device_gate_changed
+        let retry_gesture_guard = offline_recovery || offline_retry_changed
+            || device_denied || device_blocked || device_gate_changed
             || failure.confirm_key_held || failure.pointer_held
             || failure.confirm_key_release_frame == Some(frame)
             || failure.pointer_release_frame == Some(frame);
-        let retry_armed = !device_gesture_guard || failure.steam_confirm_allowed(
-            frame, focused && retryable && !device_gate_changed,
+        let retry_armed = !retry_gesture_guard || failure.steam_confirm_allowed(
+            frame, focused && retryable && !device_gate_changed && !offline_retry_changed,
             keys.down, keys.released, pointer_down, pointer_released,
         );
         let previous = failure.selected;
-        let action = failure.step_options(frame, retryable, verifyable, keys.direction, keys.accept, keys.back);
+        let action = failure.step_options(frame, retryable, verifyable, keys.direction, keys.accept, keys.back)
+            .filter(|a| *a != FailureAction::Retry || !offline_recovery || keys.fresh || pad.1);
         let selected = failure.selected;
         if selected != previous { nav_sound::play_with_policy(Cue::FocusMove, policy); }
         let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
@@ -3627,6 +3661,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 // Requery immediately before Retry: a newly trusted busy
                 // result is a hard block, not permission to select a lender.
                 if !retryable
+                    || app.launch_popup.as_ref().is_some_and(|p| current_offline_recovery(p, &app.state)) != offline_recovery
                     || current_device_retry_witness(app.launch_popup.as_ref(), &app.state) != device_witness
                     || device_witness.0 != DeviceRetryGate::Open
                     || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
@@ -3653,7 +3688,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 if let Some(popup) = app.launch_popup.as_mut().filter(|p|
                     p.instance == instance && p.copy_pending.is_none()) {
                     if let Some((ticket, queued)) = submission {
-                        popup.note_retry_enqueue(queued);
+                        popup.note_retry_enqueue(queued, offline_recovery);
                         if queued {
                             popup.failure_focus = FailureFocus::default();
                             popup.copy_pending = Some((ticket.clone(), Some(policy)));
@@ -5954,7 +5989,7 @@ mod tests {
         let mut p = LaunchPopup::new(42, "Fixture".into(), 1.0);
         assert!(p.present_copy_admission_failure(CopyAdmissionFailure::OtherDeviceBusy, 2.0));
         p.device_busy_denial = Some(denial);
-        p.note_retry_enqueue(false);
+        p.note_retry_enqueue(false, false);
         assert!(p.device_busy_denial.is_some());
         assert!(matches!(&p.stage, Stage::Failed { message, preformatted: true }
             if message == CopyAdmissionFailure::OtherDeviceBusy.message()));
@@ -6079,9 +6114,9 @@ mod tests {
         assert_ne!(OtherDeviceBusy.message(),Unavailable.message());
         assert_eq!(progress_deadline(&p,None,None),None);
         // A retry that wasn't queued is not a new actor failure.
-        p.note_retry_enqueue(false);
+        p.note_retry_enqueue(false, false);
         assert!(matches!(&p.stage,Stage::Failed {message,..} if message==OtherDeviceBusy.message()));
-        p.note_retry_enqueue(true);
+        p.note_retry_enqueue(true, false);
         // Old/foreign or not-yet-delivered receipts are filtered to None:
         // the selected retry waits for its own actor receipt.
         assert_eq!(selected_copy_failure(true,false,true,None),None);
@@ -6092,7 +6127,7 @@ mod tests {
             if message==Unavailable.message()));
         assert!(!p.retry_not_queued);
         // A later current retry can report its own busy reason.
-        p.note_retry_enqueue(true);
+        p.note_retry_enqueue(true, false);
         assert!(p.present_copy_admission_failure(selected_copy_failure(true,false,true,
             Some(OtherDeviceBusy)).unwrap(),3.0));
         assert!(matches!(&p.stage,Stage::Failed {message,..} if message==OtherDeviceBusy.message()));
@@ -6105,15 +6140,70 @@ mod tests {
     }
 
     #[test]
+    fn w52_only_current_offline_failure_retries_once_after_a_queued_confirmation() {
+        use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+        let scope = LaunchScope { owner: 7, login_epoch: 3, app_id: 42, turn: 9, phase: LaunchPhase::Prepare };
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = scope.owner;
+        state.launch_epoch = scope.login_epoch;
+        state.launch_scope = Some(scope);
+        state.launch_outcome = Some(LaunchOutcome::Failed("Offline".into()));
+        let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
+        p.stage = Stage::Failed { message: "Synthetic".into(), preformatted: true };
+        assert!(!current_offline_recovery(&p, &state)); // an unbound claim never earns Retry
+        p.scoped_failure_message = Some((scope, "Synthetic".into()));
+        assert!(current_offline_recovery(&p, &state));
+        for reason in [
+            "Offline: unverified arbitrary detail",
+            "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.",
+            "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry.",
+        ] {
+            state.launch_outcome = Some(LaunchOutcome::Failed(reason.into()));
+            assert!(!current_offline_recovery(&p, &state), "{reason}");
+        }
+        state.launch_outcome = Some(LaunchOutcome::Failed("Offline".into()));
+        state.launch_epoch += 1;
+        assert!(!current_offline_recovery(&p, &state));
+        state.launch_epoch = scope.login_epoch;
+        state.launch_scope = Some(LaunchScope { app_id: 43, ..scope });
+        assert!(!current_offline_recovery(&p, &state));
+        state.launch_scope = Some(scope);
+
+        let mut focus = FailureFocus::default();
+        assert!(focus.observe_offline_retry(Some(false))); // offline or exact copy blocked
+        assert!(!focus.steam_confirm_allowed(1, false, true, false, true, false));
+        assert!(focus.observe_offline_retry(Some(true))); // reconnect is not confirmation
+        assert!(!focus.steam_confirm_allowed(2, false, true, false, true, false));
+        assert!(!focus.steam_confirm_allowed(3, true, false, true, false, true));
+        assert!(focus.steam_confirm_allowed(4, true, false, false, false, false));
+        assert!(!focus.observe_offline_retry(Some(true)));
+
+        p.note_retry_enqueue(false, current_offline_recovery(&p, &state));
+        assert!(p.retry_not_queued);
+        assert!(popup_allows_retry(Some(&p), 42));
+        assert!(!popup_allows_retry(Some(&p), 43));
+        assert_eq!(p.failure_focus.selected, FailureAction::Close);
+        p.note_retry_enqueue(true, current_offline_recovery(&p, &state));
+        assert!(!p.retry_not_queued);
+        assert!(!popup_allows_retry(Some(&p), 42));
+        // A definite actor rejection can clear pending but cannot recreate
+        // the one-shot permission on this original offline failure popup.
+        assert!(p.present_copy_admission_failure(CopyAdmissionFailure::Unavailable, 5.0));
+        assert!(!popup_allows_retry(Some(&p), 42));
+        assert_eq!(failure_close_destination(Some(FailureDestination::GameDetails), false, true, true), None);
+    }
+
+    #[test]
     fn w24_retry_false_keeps_exact_failure_and_running_deadline() {
         let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
         p.stage = Stage::Failed { message: "Synthetic ordinary failure".into(), preformatted: true };
-        p.note_retry_enqueue(false);
+        p.note_retry_enqueue(false, false);
         assert!(p.retry_not_queued);
         assert!(matches!(&p.stage, Stage::Failed { message, preformatted: true } if message == "Synthetic ordinary failure"));
         assert_eq!(progress_deadline(&p, None, None), None);
         assert_eq!(p.failure_focus.selected, FailureAction::Close);
-        p.note_retry_enqueue(true);
+        p.note_retry_enqueue(true, false);
         assert!(!p.retry_not_queued);
         assert!(matches!(p.stage, Stage::Failed { .. })); // queueing alone isn't Started
         p.stage = Stage::Running(9.0);

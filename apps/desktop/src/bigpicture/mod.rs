@@ -11399,6 +11399,9 @@ impl BigPicture {
         }
         self.status_intent = None;
         screens::friend_nickname::retire(self,app,&ctx);
+        // Only this exact nickname editor may normalize its native commit
+        // before the generic physical text loop drains Text and key events.
+        screens::friend_nickname::prepare_native_ime(self,&ctx);
         let nickname_input_origin=self.friend_nickname.as_ref().and_then(|e|e.target(self));
         let nickname_typing=nickname_input_origin.is_some();
         let status_typing = self.status_editing_for(&page) && app.state.online();
@@ -11434,7 +11437,8 @@ impl BigPicture {
         // not become subsequent Back edges, even after the tray is gone.
         let escape_hold = Id::unique("bp-chat-escape-hold");
         let was_escape_held = ctx.data(|d| d.get_temp::<bool>(escape_hold)).unwrap_or(false);
-        if native_chat_back || collection_page || shortcut_keyboard.is_some() || was_escape_held {
+        let nickname_editor_open=self.friend_nickname.as_ref().is_some_and(|edit|edit.on_page(self));
+        if native_chat_back || collection_page || shortcut_keyboard.is_some() || nickname_editor_open || was_escape_held {
             let held = ctx.input_mut(|i| {
                 i.events.retain(|e| !Self::is_chat_escape_repeat(e));
                 i.key_down(egui::Key::Escape)

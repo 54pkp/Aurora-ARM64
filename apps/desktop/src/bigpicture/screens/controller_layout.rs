@@ -4353,6 +4353,8 @@ pub(in crate::bigpicture) struct Picker {
     personal_delete: bool,
     personal_confirm: bool,
     personal_edit: Option<PersonalEdit>,
+    template_copy: Option<personal_save::TemplateCopy>,
+    template_copy_return: Option<personal_save::TemplateCopyReturn>,
     personal_rename: Option<personal_save::PersonalRename>,
     personal_rename_return: bool,
     personal_catalog_opener: Option<PersonalCatalogOpener>,
@@ -5124,6 +5126,8 @@ impl Picker {
             self.personal_confirm = false;
         }
         if !matches!(view, View::KeyBinding(..)) { self.personal_edit = None; }
+        self.template_copy = None;
+        self.template_copy_return = None;
         self.personal_rename = None;
         self.personal_rename_return = false;
         if matches!(view, View::Closed | View::Browse) { self.retire_personal_navigation(); }
@@ -5274,6 +5278,12 @@ impl Picker {
     }
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
+        if let Some(edit) = self.template_copy.take() {
+            self.template_copy_return = Some(edit.cancel());
+            self.displayed = None;
+            return true;
+        }
+        if self.template_copy_return.is_some() && self.displayed != Some(self.epoch) { return true; }
         if self.r5_editor_transition || self.r5_editor_return.is_some() || self.return_template_opener.is_some()
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
@@ -10477,7 +10487,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // A retired job may still be inside an already-entered system call.
     // Do not re-enter the same controller read while it holds the old CAS,
     // and do not claim that it saved or can be repeated.
-    if personal_save::busy() && !picker.personal_rename.as_ref().is_some_and(personal_save::PersonalRename::pending) {
+    if personal_save::busy() && !picker.personal_rename.as_ref().is_some_and(personal_save::PersonalRename::pending)
+        && !picker.template_copy.as_ref().is_some_and(personal_save::TemplateCopy::pending) {
         let mut y=top+12.0*f.s;heading(ui,f,&mut y,t!("Checking layout"));
         bp.focus.take_press();bp.focus.moved=true;
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -11892,6 +11903,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.settings.layout = picker;
         return Some(height);
     }
+    if picker.template_copy.is_some() {
+        if picker.view == View::CachedCommunity
+            && !picker.template_copy.as_ref().is_some_and(personal_save::TemplateCopy::pending)
+        {
+            picker.refresh_cached_preview(ui, f, scope);
+        }
+        if picker.template_copy.is_some() {
+            personal_save::draw_template_copy(&mut picker, bp, ui, f, scope, &mut y, step, &rect, &key,
+                ready, input.as_ref(), wake);
+            bp.bg_want = Some(id);
+            bp.settings.layout = picker;
+            return Some((y - top + 24.0 * s).max(f.view.height()));
+        }
+    }
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
     // Default Back must not overwrite the verified return from a gear or command.
@@ -11928,6 +11953,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     bp.focus.retire_drawer_pointer_for_repaint();
                 }
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
+                personal_save::restore_copy_preview(&mut picker, bp, ui, f, scope, key(40), !retired);
                 if let Some((_, preview)) = picker.cached_community_preview(scope, catalog_login(f)) {
                     let column = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
                     y = paint_cached_community_provenance(ui, &mut bp.focus, preview, column, f.s,
@@ -11965,32 +11991,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             summary_reveal(bp, row, top + (body.top() - f.view.top()), body, s);
                         }
                         if personal_action_ready(ui, f, ready && !changing, &hit, row) {
-                            let result = personal_guard(input.as_ref(), wake, || {
-                                let proof = picker.personal_proof.as_ref()?;
-                                if !proof.current(bp, f, picker.native_endpoint.as_ref()) || !picker.community_action_current(scope, f) { return None; }
-                                let item = picker.selection.preview.as_ref()?;
-                                if !matches!(&item.choice, BindingChoice::Community(_)) { return None; }
-                                let cached = client::binding_document(&item.choice, &f.app.local.steam_root,
-                                    model::account_id(scope.owner), id)?;
-                                if cached != preview.document || !item.matches_header(cached.title(), cached.mappings().str("controller_type")) { return None; }
-                                let raw = cached.write();
-                                templates::save_personal_template(&proof.scope, None, PersonalOrigin {
-                                    choice: item.choice.clone(), revision: proof.revision, document: raw.clone(),
-                                }, PersonalContent::Document(raw)).ok()
-                            });
-                            if let Some(record) = result {
-                                if let Some(opener) = picker.catalog_opener.take() {
-                                    picker.personal_catalog_opener = Some(PersonalCatalogOpener {
-                                        target: PersonalReturnTarget::Catalog(opener.item), visit: opener.visit,
-                                        login: opener.login, tab: opener.tab, search_revision: picker.catalog_search.revision,
-                                        scroll: opener.scroll,
-                                    });
-                                }
-                                picker.switch(View::PersonalTemplates);
-                                picker.notice = Some(Notice::TemplateApplied);
-                                picker.personal_record = Some(record);
-                            } else { picker.notice = Some(Notice::ControllerSaveFailed); }
-                            ui.ctx().request_repaint();
+                            personal_save::open_template_copy(&mut picker, bp, ui, f, scope);
                         }
                     }
                     if let Some(next)=change {
@@ -13616,6 +13617,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }else if !can_save {
                         note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved."));
                     }
+                    personal_save::restore_copy_preview(&mut picker, bp, ui, f, scope, key(1), can_save);
                     let apply_hit = can_save.then(|| layout_action_row(
                         bp,
                         ui,
@@ -13629,26 +13631,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if apply_hit.is_some() { y += step; }
                     if let Some(apply_hit) = apply_hit
                         && personal_action_ready(ui, f, ready, &apply_hit, rect(y - step)) {
-                        let result = personal_guard(input.as_ref(), wake, || {
-                            let proof = picker.personal_proof.as_ref()?;
-                            if !personal_template_surface(bp, ui, f, scope)
-                                || !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
-                            templates::save_personal_template(&proof.scope, None, proof.origin(),
-                                PersonalContent::Preview(preview_layout.clone())).ok()
-                        });
-                        if let Some(record) = result {
-                            if let Some(opener) = picker.template_opener.take() {
-                                picker.personal_catalog_opener = Some(PersonalCatalogOpener {
-                                    target: PersonalReturnTarget::Template(opener.template), visit: opener.visit,
-                                    login: opener.login, tab: 0, search_revision: picker.catalog_search.revision,
-                                    scroll: opener.scroll,
-                                });
-                            }
-                            picker.switch(View::PersonalTemplates);
-                            picker.personal_record = Some(record);
-                            picker.notice = Some(Notice::TemplateApplied);
-                        } else { picker.notice = Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write)); }
-                        ui.ctx().request_repaint();
+                        personal_save::open_template_copy(&mut picker, bp, ui, f, scope);
                     }
                     for binding in &tpl.bindings {
                         let line = format!(

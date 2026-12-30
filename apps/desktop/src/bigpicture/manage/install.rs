@@ -2652,8 +2652,16 @@ pub(in crate::bigpicture) fn properties_integrity_intent(
 #[derive(Clone, PartialEq)]
 struct PropertiesIntegrityStamp<T = client::IntegrityVerifyTicket> {
     action: PropertiesIntegrityIntent<T>,
+    presentation: Id,
     visit: (u64, u64), control: Id, rect: Rect, clip: Rect,
 }
+
+impl<T: PartialEq> PropertiesIntegrityStamp<T> {
+    fn continues(&self, prior_frame: u64, frame: u64, current: &Self) -> bool {
+        prior_frame.checked_add(1) == Some(frame) && self == current
+    }
+}
+
 #[derive(Clone)]
 struct PropertiesIntegrityWitness {
     stamp: PropertiesIntegrityStamp,
@@ -2666,16 +2674,16 @@ struct PropertiesIntegrityWitness {
 // A worker acceptance/restart can change the same row from Start to Cancel.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn properties_integrity_permitted(bp: &BigPicture, ui: &Ui,
-    intent: Option<&PropertiesIntegrityIntent>, row: Id, rect: Rect, clip: Rect,
+    intent: Option<&PropertiesIntegrityIntent>, presentation: Option<Id>, row: Id, rect: Rect, clip: Rect,
     activated: bool, controller_before: bool, live: bool) -> bool
 {
     let ctx = ui.ctx();
     let cache = Id::unique(("bp-properties-integrity", ctx.viewport_id(), row));
-    let Some(intent) = intent else {
+    let (Some(intent), Some(presentation)) = (intent, presentation) else {
         ctx.data_mut(|d| d.remove::<PropertiesIntegrityWitness>(cache));
         return false;
     };
-    let stamp = PropertiesIntegrityStamp { action: intent.clone(), control: row, rect,
+    let stamp = PropertiesIntegrityStamp { action: intent.clone(), presentation, control: row, rect,
         clip: clip.intersect(ui.clip_rect()).intersect(ctx.content_rect()),
         visit: (bp.page_focus_epoch, bp.page_since.to_bits()) };
     let frame = ctx.cumulative_frame_nr();
@@ -2685,7 +2693,7 @@ pub(in crate::bigpicture) fn properties_integrity_permitted(bp: &BigPicture, ui:
         && super::super::recording_full_rect(rect, stamp.clip)
         && response.as_ref().is_some_and(|r| r.enabled() && r.layer_id == ui.layer_id()
             && r.rect == rect && r.interact_rect == rect);
-    let stable = shown && prior.as_ref().is_some_and(|p| p.frame.checked_add(1) == Some(frame) && p.stamp == stamp);
+    let stable = shown && prior.as_ref().is_some_and(|p| p.stamp.continues(p.frame, frame, &stamp));
     let (pointer_busy, down, released) = ui.input(|i| {
         let busy = i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
             || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
@@ -2862,7 +2870,14 @@ mod tests {
         let (remounted, _) = w30_verify_fixture(4);
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(500.0, 60.0));
         let stamp = PropertiesIntegrityStamp { action: PropertiesIntegrityIntent::Cancel(copy.clone(), 7u64),
-            visit: (1, 2), control: Id::new("synthetic-verify"), rect, clip: rect };
+            presentation: Id::new("first-presentation"), visit: (1, 2),
+            control: Id::new("synthetic-verify"), rect, clip: rect };
+        assert!(stamp.continues(10, 11, &stamp));
+        assert!(!stamp.continues(10, 12, &stamp));
+        let reflow = PropertiesIntegrityStamp { presentation: stamp.presentation.with("new-dpr"),
+            ..stamp.clone() };
+        assert!(!stamp.continues(10, 11, &reflow));
+        assert!(reflow.continues(11, 12, &reflow));
         let mut changed = stamp.clone();
         changed.action = PropertiesIntegrityIntent::Cancel(copy.clone(), 8);
         assert!(changed != stamp);

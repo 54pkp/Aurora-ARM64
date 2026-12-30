@@ -128,6 +128,15 @@ pub(super) fn reviewed_document_current<T: PartialEq>(expected: Option<&T>, actu
     expected.is_some_and(|old| actual == Some(old))
 }
 
+/// No catalog row order, title or cached metadata can replace the exact
+/// managed community choice and document already reviewed by the user.
+pub(super) fn personal_copy_review_matches(choice: &BindingChoice, expected: &super::LayoutDocument,
+    actual_choice: &BindingChoice, actual: Option<&super::LayoutDocument>) -> bool {
+    matches!((choice, actual_choice), (BindingChoice::Community(id), BindingChoice::Community(actual_id))
+        if *id != 0 && id == actual_id)
+        && reviewed_document_current(Some(expected), actual)
+}
+
 impl super::Picker {
     /// A preview is opened for the controller roster on which the card was
     /// chosen. A replacement endpoint must not inherit its receiver, visible
@@ -191,6 +200,21 @@ impl LiveBrowse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_personal_copy_does_not_follow_a_twin_or_a_replaced_managed_body() {
+        let choice = BindingChoice::Community(42);
+        let reviewed = super::LayoutDocument::automatic();
+        let mut replacement = reviewed.clone();
+        replacement.set_binding(client::Control::A, &client::Output::Pad(client::Control::B));
+        assert!(personal_copy_review_matches(&choice, &reviewed, &choice, Some(&reviewed)));
+        assert!(!personal_copy_review_matches(&choice, &reviewed, &BindingChoice::Community(43), Some(&reviewed)));
+        assert!(!personal_copy_review_matches(&choice, &reviewed, &choice, Some(&replacement)));
+        assert!(!personal_copy_review_matches(&choice, &reviewed, &choice, None));
+        assert!(personal_copy_review_matches(&choice, &reviewed, &choice, Some(&reviewed)));
+        assert!(!personal_copy_review_matches(&BindingChoice::Community(0), &reviewed,
+            &BindingChoice::Community(0), Some(&reviewed)));
+    }
+
     #[test]
     fn w52_template_review_actions_are_scoped_and_exclude_stale_documents() {
         assert_eq!(next_review_set(0,0,false,true,true),None);
