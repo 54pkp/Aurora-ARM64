@@ -5301,6 +5301,15 @@ impl QuickAccess {
         }
     }
 
+    pub(super) fn from_support_back(now: f64) -> Self {
+        let mut drawer = Self::new(now, Section::System);
+        drawer.steam_mode = true;
+        drawer.select_steam_tab(SteamRailTab::Help);
+        drawer.help_state.focus.current = Some(HelpEntry::Support.id());
+        drawer.pending_sound = None;
+        drawer
+    }
+
     pub(super) fn select(&mut self, section: Section) {
         if self.section != section || self.help_active || self.voice_active {
             self.tab_motion.step_direction = 0;
@@ -8185,7 +8194,7 @@ fn show_with_geometry(
         drawer.stop.0 = None;
     }
     let help_owner = if f.app.demo { None } else { super::identity::viewer(&f.app.state) };
-    let help_support = HelpSupport::from_session(help_owner, f.app.state.online());
+    let help_support = HelpSupport::for_viewer(help_owner, &f.app.state, !bp.in_game());
     if drawer.help_owner != help_owner || !focused || !bp.active
         || bp.pin_modal_open() || bp.is_lock_screen_active() || current_wake_epoch() != drawer.last_wake_epoch
     {
@@ -9050,7 +9059,7 @@ fn show_with_geometry(
             // has a separate consent surface; Help never opens a browser.
             help_nav = None;
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            bp.open(Page::Support(owner, None), f.now);
+            bp.open_support_from_qam(owner, f.now);
             true
         } else {
             false
@@ -19703,6 +19712,12 @@ enum HelpSupport {
 }
 
 impl HelpSupport {
+    fn for_viewer(owner: Option<model::SteamId>, state: &client::State, launcher: bool) -> Self {
+        let cached = launcher && state.launch_epoch != 0 && state.apps.is_some()
+            && state.link == client::Link::Offline;
+        Self::from_session(owner, state.online() || cached)
+    }
+
     fn from_session(owner: Option<model::SteamId>, online: bool) -> Self {
         match (owner, online) {
             (None, _) => Self::SignIn,
@@ -20076,6 +20091,37 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
             assert_eq!(paint_frame(None, false, true, vec![pointer(false)]), entered);
         }
     }
+}
+
+#[test]
+fn w53_qam_help_cached_launcher_returns_to_support_control() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".to_owned() });
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(HelpSupport::for_viewer(Some(7), &state, true), HelpSupport::Offline);
+    state.apply(&client::Event::Apps(vec![model::OwnedApp { app_id: 42, ..Default::default() }]));
+    assert_eq!(HelpSupport::for_viewer(Some(7), &state, false), HelpSupport::Offline);
+    assert_eq!(HelpSupport::for_viewer(Some(7), &state, true), HelpSupport::Local(7));
+    assert_eq!(HelpSupport::for_viewer(None, &state, true), HelpSupport::SignIn);
+
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.open_support_from_qam(7, 1.0);
+    let root = bp.stack.len();
+    assert_eq!(bp.qam_support_return, Some((7, root - 1)));
+    bp.open(Page::Support(7, Some(42)), 2.0);
+    bp.back(3.0);
+    assert_eq!(bp.page(), Page::Support(7, None));
+    assert_eq!(bp.qam_support_return, Some((7, root - 1)));
+    bp.back(4.0);
+    assert!(bp.qam_support_return.is_none());
+
+    let drawer = bp.quick_access.as_ref().expect("actual Back reopens Help");
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Help);
+    assert_eq!(drawer.help_state.focus.current, Some(HelpEntry::Support.id()));
+    assert!(!drawer.pending.press && drawer.help_visit.origin().is_none());
 }
 
 #[test]

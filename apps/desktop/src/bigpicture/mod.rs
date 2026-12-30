@@ -1545,6 +1545,8 @@ pub struct BigPicture {
     quick_access: Option<quick_access::QuickAccess>,
     // One return ticket for a Settings visit explicitly entered from QAM.
     qam_return_section: Option<quick_access::Section>,
+    // Exact Support root entry reached from the launcher Help tab.
+    qam_support_return: Option<(SteamId, usize)>,
     // Only the exact original Bluetooth Settings child visit may recall a
     // typed source row. Parent section return itself keeps its old contract.
     qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
@@ -4003,6 +4005,11 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        if self.qam_support_return.is_some_and(|(owner, depth)| {
+            self.stack.get(depth) != Some(&Page::Support(owner, None))
+        }) {
+            self.qam_support_return = None;
+        }
         let voice_destination = matches!(self.page(), Page::Voice(..));
         input::retire_voice_visit(&mut self.voice_navigation_visit, voice_destination);
         self.chat_tab_restore_view = None;
@@ -4602,6 +4609,9 @@ impl BigPicture {
             let install_storage_restore = self.install_storage_return.take()
                 .filter(|origin| origin.matches_child(self));
             let popped = self.stack.pop();
+            let restore_support_help = self.qam_support_return.is_some_and(|(owner, depth)| {
+                popped == Some(Page::Support(owner, None)) && self.stack.len() == depth
+            });
             let running_restore=if running_pop {
                 self.running_controller_return.take().filter(|origin|
                     popped==Some(Page::Controller(origin.app)) && origin.parent_is_current(self))
@@ -4614,6 +4624,10 @@ impl BigPicture {
             self.controller_property_paint = None;
             self.controller_property_pending = None;
             self.arrive(now, -1.0);
+            if restore_support_help && self.can_restore_qam() && self.is_steam_skin() {
+                self.quick_access = Some(quick_access::QuickAccess::from_support_back(now));
+                self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+            }
             self.home_news_back = home_news.map(|opened| (opened, self.page_focus_epoch));
             self.install_storage_return = install_storage_restore.filter(|origin|
                 popped==Some(Page::Settings) && origin.parent==self.stack
@@ -4825,6 +4839,15 @@ impl BigPicture {
             && signed_recording_owner(app).is_some()
     }
 
+    fn open_support_from_qam(&mut self, owner: SteamId, now: f64) {
+        let depth = self.stack.len();
+        let target = Page::Support(owner, None);
+        self.open(target.clone(), now);
+        if !self.in_game() && self.stack.len() == depth + 1 && self.page() == target {
+            self.qam_support_return = Some((owner, depth));
+        }
+    }
+
     fn can_restore_qam(&self) -> bool {
         self.active && !self.in_game() && self.playback == Playback::Idle
             && self.menu.is_none() && self.quick_access.is_none()
@@ -4840,6 +4863,7 @@ impl BigPicture {
         let launched = self.playback == Playback::Idle && target != Playback::Idle;
         if launched {
             self.qam_return_section = None;
+            self.qam_support_return = None;
             self.qam_bluetooth_return = None;
             self.qam_audio_return = None;
         }

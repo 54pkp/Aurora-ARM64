@@ -124,10 +124,40 @@ struct SupportReview {
     opener_fraction: Option<f32>,
     shown: Option<u64>,
     last_seen: u64,
+    browser_blocked: bool,
+}
+
+impl SupportReview {
+    fn observe_browser_capability(&mut self, blocked: bool, frame: u64) -> bool {
+        if self.browser_blocked == blocked {
+            return false;
+        }
+        self.browser_blocked = blocked;
+        self.shown = Some(frame);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewAction { Cancel, Open, Copy }
+
+impl ReviewAction {
+    fn row(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Open => "open",
+            Self::Copy => "copy",
+        }
+    }
+
+    fn visible(self, topic: SupportTopic, browser_blocked: bool) -> bool {
+        match self {
+            Self::Cancel => true,
+            Self::Open => !browser_blocked,
+            Self::Copy => topic == SupportTopic::General,
+        }
+    }
+}
 
 fn review_action(shown: u64, frame: u64, settled: bool, cancel: bool, open: bool, copy: bool) -> Option<ReviewAction> {
     if cancel || (open && copy) { return Some(ReviewAction::Cancel); }
@@ -569,6 +599,295 @@ fn restore_local_game_focus(bp: &mut BigPicture, active: bool, id: Id) {
     }
 }
 
+const PICKER_PAGE: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CatalogProof {
+    Current(u64),
+    Cached,
+}
+
+fn picker_catalog(state: &client::State, owner: SteamId) -> Option<(&std::collections::BTreeMap<AppId, model::OwnedApp>, CatalogProof)> {
+    if super::super::identity::viewer(state) != Some(owner) || state.launch_epoch == 0 {
+        return None;
+    }
+    let apps = state.apps.as_ref()?;
+    if state.online() {
+        // Online Apps can still be the startup cache. Only the accepted
+        // account/transport catalogue can confirm a currently owned row.
+        let turn = state.current_catalog_license.as_ref().map_or(0, |proof| proof.turn);
+        (apps.is_empty() || apps.keys().any(|&id| state.has_current_catalog_license(id)))
+            .then_some((apps, CatalogProof::Current(turn)))
+    } else {
+        // The session loads the offline catalogue by exact account and the
+        // reducer clears Apps on account replacement. Do not claim live ownership.
+        Some((apps, CatalogProof::Cached))
+    }
+}
+
+fn eligible_game(state: &client::State, proof: CatalogProof, id: AppId, row: &model::OwnedApp) -> bool {
+    id != 0 && id == row.app_id && row.parent.is_none() && row.kind.eq_ignore_ascii_case("game")
+        && (proof == CatalogProof::Cached || state.has_current_catalog_license(id))
+}
+
+fn filtered_owned_games(state: &client::State, owner: SteamId, query: &str) -> Option<(CatalogProof, Vec<(AppId, String)>)> {
+    let (apps, proof) = picker_catalog(state, owner)?;
+    let needle = query.trim().to_lowercase();
+    let mut rows: Vec<_> = apps.iter().filter_map(|(&id, row)| {
+        if !eligible_game(state, proof, id, row) {
+            return None;
+        }
+        let title = crate::builtin::support_game_label(id, Some(row.name.as_str()), std::iter::empty::<&str>());
+        (needle.is_empty() || title.to_lowercase().contains(&needle) || id.to_string() == needle)
+            .then(|| (row.name.to_lowercase(), id, title))
+    }).collect();
+    rows.sort_unstable();
+    Some((proof, rows.into_iter().map(|(_, id, title)| (id, title)).collect()))
+}
+
+fn cached_library_caption() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::SimplifiedChinese => "离线：仅显示已缓存的游戏库。",
+        i18n::Lang::French => "Hors ligne : seule la bibliothèque en cache est affichée.",
+        i18n::Lang::Spanish => "Sin conexión: solo se muestra la biblioteca en caché.",
+        i18n::Lang::Russian => "Не в сети: показана только сохранённая библиотека.",
+        i18n::Lang::English => "Offline: showing only the cached library.",
+    }
+}
+
+fn still_owned(state: &client::State, owner: SteamId, app: AppId) -> bool {
+    picker_catalog(state, owner).is_some_and(|(apps, proof)| {
+        apps.get(&app).is_some_and(|row| eligible_game(state, proof, app, row))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct PickedGame {
+    id: AppId,
+    child_visit: u64,
+    fraction: Option<f32>,
+    retired: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PickerPaint {
+    proof: CatalogProof,
+    visible: Vec<AppId>,
+    aperture: [u32; 2],
+    query: String,
+}
+
+#[derive(Clone)]
+struct OwnedPicker {
+    owner: SteamId,
+    epoch: u64,
+    visit: u64,
+    depth: usize,
+    query: String,
+    offset: usize,
+    child: Option<PickedGame>,
+    painted: Option<(u64, PickerPaint)>,
+}
+
+impl OwnedPicker {
+    fn returning(&self, owner: SteamId, depth: usize, visit: u64) -> bool {
+        self.owner == owner && self.depth == depth
+            && self.child.is_some_and(|c| c.child_visit.wrapping_add(1) == visit)
+    }
+}
+
+fn picker_state_id() -> Id {
+    Id::unique("support-owned-game-picker")
+}
+
+fn picker_row_id(owner: SteamId, epoch: u64, proof: CatalogProof, app: AppId) -> Id {
+    Id::unique(("support-game-choice", owner, epoch, proof, app))
+}
+
+fn fence_picker_input(bp: &mut BigPicture) {
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+}
+
+fn picker_search(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, field: Id, query: &mut String, active: bool) -> bool {
+    let rect = Rect::from_min_size(
+        pos2(f.view.left() + f.pad, *y),
+        vec2((f.view.width() - 2.0 * f.pad).max(1.0), paint::row_height(52.0, f.s)),
+    );
+    *y = rect.bottom() + 12.0 * f.s;
+    let hit = support_hit(&mut bp.focus, ui, field, rect);
+    let edit = field.with("text");
+    let enabled = active && !bp.focus.moved && ui.clip_rect().contains_rect(rect) && !ui.ctx().will_discard();
+    let mut child = Ui::new(ui.ctx().clone(), edit.with("ui"), egui::UiBuilder::new()
+        .max_rect(rect).layer_id(ui.layer_id()));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    if !enabled { child.disable(); }
+    if !enabled || !hit.focused {
+        ui.ctx().memory_mut(|m| m.surrender_focus(edit));
+    }
+    let response = child.add_sized(rect.size(), egui::TextEdit::singleline(query)
+        .id(edit).font(w::font(17.0 * f.s)).hint_text(t!("Find a game you own")).char_limit(96));
+    if enabled && response.clicked() {
+        bp.focus.current = Some(field);
+        bp.focus.by_pointer = false;
+    }
+    if enabled && hit.activated { response.request_focus(); }
+    if bp.focus.current == Some(field) {
+        bp.focus.ring_around_clipped(rect, 4.0 * f.s, ui.clip_rect());
+    }
+    enabled && response.changed()
+}
+
+fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut f32, owner: SteamId, active: bool) -> bool {
+    let state = &f.app.state;
+    let epoch = state.launch_epoch;
+    let id = picker_state_id();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let visit = bp.page_focus_epoch;
+    let depth = bp.stack.len();
+    let prior = ui.data(|d| d.get_temp::<OwnedPicker>(id));
+    let is_return = |p: &OwnedPicker| p.returning(owner, depth, visit);
+    let returning = prior.as_ref().filter(|p| is_return(p)).cloned();
+    let mut picker = prior.filter(|p| p.owner == owner && p.epoch == epoch && p.depth == depth
+        && (p.visit == visit || is_return(p)))
+        .unwrap_or_else(|| OwnedPicker { owner, epoch, visit, depth, query: String::new(),
+            offset: 0, child: None, painted: None });
+    let returned = returning.as_ref().and_then(|p| p.child);
+    let back = support_key((owner, None), "back");
+    let field = Id::unique(("support-owned-search", owner, epoch, visit));
+    let mut restore = None;
+    if let Some(child) = returned {
+        if active {
+            fence_picker_input(bp);
+            if returning.as_ref().is_some_and(|p| p.epoch == epoch) && !child.retired && still_owned(state, owner, child.id) {
+                let proof = picker_catalog(state, owner).map_or(CatalogProof::Cached, |(_, proof)| proof);
+                let row = picker_row_id(owner, epoch, proof, child.id);
+                bp.focus.redirect_direction(row);
+                restore = Some((row, child.fraction));
+            } else {
+                bp.focus.redirect_direction(back);
+            }
+            picker.visit = visit;
+            picker.child = None;
+            picker.painted = None;
+        } else {
+            // Wait until this page owns input before consuming the Back receipt.
+            return false;
+        }
+    }
+
+    heading(ui, f, y, t!("Help with a game"));
+    let mut text = |s: &str| {
+        let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text };
+        let r = local_text(ui.painter(), pos2(f.view.left() + f.pad, *y),
+            (f.view.width() - 2.0 * f.pad).max(1.0), f.s, ink, s);
+        *y = r.bottom() + 14.0 * f.s;
+    };
+    let Some((_, proof)) = picker_catalog(state, owner) else {
+        text(t!("Not verified for this session"));
+        picker.painted = None;
+        ui.data_mut(|d| d.insert_temp(id, picker));
+        return false;
+    };
+    if proof == CatalogProof::Cached {
+        text(cached_library_caption());
+    }
+    if picker_search(bp, ui, f, y, field, &mut picker.query, active && returned.is_none()) {
+        picker.offset = 0;
+        picker.painted = None;
+    }
+    let Some((_, rows)) = filtered_owned_games(state, owner, &picker.query) else {
+        return false;
+    };
+    while picker.offset >= rows.len() && picker.offset != 0 {
+        picker.offset = picker.offset.saturating_sub(PICKER_PAGE);
+    }
+    if let Some(child) = returned.filter(|_| restore.is_some()) {
+        if let Some(index) = rows.iter().position(|(id, _)| *id == child.id) {
+            picker.offset = (index / PICKER_PAGE) * PICKER_PAGE;
+        } else {
+            bp.focus.redirect_direction(back);
+            restore = None;
+        }
+    }
+    let shown = &rows[picker.offset..rows.len().min(picker.offset + PICKER_PAGE)];
+    let aperture = ui.clip_rect();
+    let paint = PickerPaint { proof, visible: shown.iter().map(|r| r.0).collect(),
+        aperture: [aperture.width().to_bits(), aperture.height().to_bits()], query: picker.query.clone() };
+    let stable = picker.painted.as_ref().is_some_and(|(seen, previous)| {
+        frame.checked_sub(*seen) == Some(1) && previous == &paint
+    });
+    if !stable && active {
+        fence_picker_input(bp);
+        ui.ctx().request_repaint();
+    }
+    picker.painted = active.then_some((frame, paint));
+    let allow = active && stable && returned.is_none() && !bp.focus.moved
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    if shown.is_empty() {
+        let r = local_text(ui.painter(), pos2(f.view.left() + f.pad, *y),
+            (f.view.width() - 2.0 * f.pad).max(1.0), f.s, f.t.text, t!("No games match."));
+        *y = r.bottom() + 14.0 * f.s;
+    }
+    for (app, title) in shown {
+        let row = picker_row_id(owner, epoch, proof, *app);
+        let hit = support_row(bp, ui, f, row, y, icons::INFO, title, "");
+        if let Some((target, Some(fraction))) = restore && target == row
+            && restore_opener_placement(bp, row, aperture, f.view.top() - top, fraction)
+        {
+            ui.ctx().request_repaint();
+        }
+        if hit.activated && allow && still_owned(state, owner, *app) {
+            let fraction = bp.focus.focused().and_then(|(rect, place)| {
+                (place == Place::Page).then(|| support_opener_fraction(rect, aperture)).flatten()
+            });
+            ui.ctx().memory_mut(|m| m.surrender_focus(field.with("text")));
+            fence_picker_input(bp);
+            bp.open(Page::Support(owner, Some(*app)), f.now);
+            if bp.page() == Page::Support(owner, Some(*app)) {
+                picker.child = Some(PickedGame { id: *app, child_visit: bp.page_focus_epoch,
+                    fraction, retired: false });
+                ui.data_mut(|d| d.insert_temp(id, picker));
+                return true;
+            }
+        }
+    }
+    for (action, show, label) in [
+        (-1, picker.offset > 0, t!("Previous")),
+        (1, picker.offset + PICKER_PAGE < rows.len(), t!("Next")),
+    ] {
+        if !show { continue; }
+        let action_key = field.with((action, picker.offset));
+        if support_row(bp, ui, f, action_key, y, icons::SEARCH, label, "").activated && allow {
+            picker.offset = if action < 0 { picker.offset - PICKER_PAGE } else { picker.offset + PICKER_PAGE };
+            picker.painted = None;
+            fence_picker_input(bp);
+            bp.focus.redirect_direction(field);
+            ui.ctx().request_repaint();
+            break;
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, picker));
+    false
+}
+
+fn picker_child_retired(bp: &mut BigPicture, ui: &Ui, state: &client::State, owner: SteamId, app: AppId) -> Option<bool> {
+    let key = picker_state_id();
+    let mut picker = ui.data(|d| d.get_temp::<OwnedPicker>(key))?;
+    if picker.owner != owner || picker.depth + 1 != bp.stack.len() || picker.depth == 0
+        || bp.stack.get(picker.depth - 1) != Some(&Page::Support(owner, None))
+    {
+        return None;
+    }
+    let child = picker.child.as_mut().filter(|c| c.id == app)?;
+    let invalid = child.retired || picker.epoch != state.launch_epoch || !still_owned(state, owner, app);
+    if !invalid { return None; }
+    let first = !child.retired;
+    child.retired = true;
+    ui.data_mut(|d| d.insert_temp(key, picker));
+    Some(first)
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
     let state = &f.app.state;
     let route_id = Id::unique("support-ingame-visit");
@@ -593,6 +912,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         && !bp.launch_dialog
         && bp.menu.is_none()
         && bp.quick_access.is_none()
+        && !bp.pin_modal_open()
         && super::super::handoff::focused(ui.ctx());
     let scope = (owner, app);
     if bp.in_game() && app.is_some() {
@@ -661,6 +981,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             ui.ctx().request_repaint();
         }
     }
+    if let Some(first) = app.and_then(|app| picker_child_retired(bp, ui, state, owner, app)) {
+        bp.support_pending = None;
+        bp.support_local_detail_back = None;
+        if first {
+            ui.data_mut(|d| {
+                d.remove::<SupportReview>(review_id);
+                d.remove::<detail::OpenPanel>(detail_id);
+            });
+            fence_picker_input(bp);
+            bp.focus.redirect_direction(key("back"));
+        }
+        heading(ui, f, &mut y, t!("Help with a game"));
+        bp.preferred = Some(key("back"));
+        let back = support_row(bp, ui, f, key("back"), &mut y, icons::CARET_LEFT, t!("Back"), "");
+        line(&mut y, t!("Not verified for this session"));
+        if back.activated && page_active && !first && !bp.focus.moved
+            && ui.ctx().current_pass_index() == 0
+        {
+            bp.back(f.now);
+        }
+        return y - top + 20.0 * s;
+    }
     if let Some((_, first)) = bp.support_pending {
         let Some(mut review) = review.filter(|r| r.scope == scope && r.armed == first
             && r.visit == bp.page_focus_epoch && support_review_login_current(*r, login_epoch)) else {
@@ -670,16 +1012,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             return 0.0;
         };
         let kind = review.topic;
+        let browser_blocked = crate::links::external_browser_blocked_in_session();
+        if review.observe_browser_capability(browser_blocked, frame) {
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.redirect_direction(key("cancel"));
+            ui.ctx().request_repaint();
+        }
         let shown = *review.shown.get_or_insert(frame);
         review.last_seen = frame;
         ui.data_mut(|d| d.insert_temp(review_id, review));
-        heading(ui, f, &mut y, if kind == SupportTopic::Refund { kind.title() } else { t!("Open in browser") });
-        line(
-            &mut y,
-            t!(
-                "This opens Steam Support in your external browser. Check which account is signed in there. Aurora will not submit a request."
-            ),
-        );
+        let title = if kind == SupportTopic::Refund || browser_blocked {
+            kind.title()
+        } else {
+            t!("Open in browser")
+        };
+        heading(ui, f, &mut y, title);
+        if browser_blocked {
+            line(&mut y, &format!("{} · {}", t!("Open in browser"), t!("Not available in Aurora")));
+            if kind == SupportTopic::Refund {
+                line(&mut y, t!("For refunds or order cancellations, check the purchase in Steam Support. Aurora cannot submit or verify a request."));
+            }
+        } else {
+            line(
+                &mut y,
+                t!(
+                    "This opens Steam Support in your external browser. Check which account is signed in there. Aurora will not submit a request."
+                ),
+            );
+        }
         let Some(url) = kind.url(app) else {
             bp.support_pending = None;
             ui.data_mut(|d| d.remove::<SupportReview>(review_id));
@@ -688,41 +1049,32 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         line(&mut y, topic.as_deref().unwrap_or_else(|| t!("Privacy and security")));
         line(&mut y, &url);
         bp.preferred = Some(key("cancel"));
-        let cancel = support_row(
-            bp,
-            ui,
-            f,
-            key("cancel"),
-            &mut y,
-            EntryKind::Local.icon(icons::CARET_LEFT),
-            t!("Cancel"),
-            EntryKind::Local.badge(t!("Aurora")),
-        )
-        .activated;
-        let open = support_row(
-            bp,
-            ui,
-            f,
-            key("open"),
-            &mut y,
-            EntryKind::ExternalWeb.icon(icons::INFO),
-            t!("Open in browser"),
-            EntryKind::ExternalWeb.badge(""),
-        )
-        .activated;
-        let copy = kind == SupportTopic::General && support_row(
-            bp,
-            ui,
-            f,
-            key("copy"),
-            &mut y,
-            EntryKind::Local.icon(icons::COPY),
-            t!("Copy link"),
-            EntryKind::Local.badge(t!("Aurora")),
-        )
-        .activated;
+        let mut activated = [false; 3];
+        for (index, action) in [ReviewAction::Cancel, ReviewAction::Open, ReviewAction::Copy].into_iter().enumerate() {
+            if !action.visible(kind, browser_blocked) {
+                continue;
+            }
+            let (entry, icon, label) = match action {
+                ReviewAction::Cancel => (EntryKind::Local, icons::CARET_LEFT, t!("Cancel")),
+                ReviewAction::Open => (EntryKind::ExternalWeb, icons::INFO, t!("Open in browser")),
+                ReviewAction::Copy => (EntryKind::Local, icons::COPY, t!("Copy link")),
+            };
+            activated[index] = support_row(
+                bp, ui, f, key(action.row()), &mut y, entry.icon(icon), label, entry.badge(t!("Aurora")),
+            ).activated;
+        }
+        let [cancel, open, copy] = activated;
         let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
         if let Some(action) = review_action(shown, frame, settled, cancel, open, copy) {
+            // Session policy can change after the rows were registered. Keep
+            // the review and its safe choices instead of dismissing on a refusal.
+            if action == ReviewAction::Open && crate::links::external_browser_blocked_in_session() {
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+                bp.focus.redirect_direction(key("cancel"));
+                ui.ctx().request_repaint();
+                return y - top + 20.0 * s;
+            }
             bp.support_pending = None;
             bp.focus.take_press();
             // The source row is not registered in this review pass. Retain
@@ -744,11 +1096,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         if app.is_some() {
             t!("Help with a game")
         } else {
-            t!("Privacy and security")
+            t!("Steam Support")
         },
     );
     bp.preferred = Some(key("back"));
-    let can_act = page_active && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+    let returning_picker = app.is_none() && ui.data(|d| d.get_temp::<OwnedPicker>(picker_state_id()))
+        .is_some_and(|p| p.returning(owner, bp.stack.len(), bp.page_focus_epoch));
+    if returning_picker && page_active {
+        fence_picker_input(bp);
+    }
+    let can_act = page_active && !returning_picker && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
     if support_row(
         bp,
         ui,
@@ -764,6 +1121,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     {
         bp.back(f.now);
         return 0.0;
+    }
+    if app.is_none() && !bp.in_game()
+        && draw_owned_picker(bp, ui, f, top, &mut y, owner, page_active)
+    {
+        return 0.0;
+    }
+    if app.is_none() && !bp.in_game() {
+        heading(ui, f, &mut y, t!("Privacy and security"));
     }
     // A read-only explanation, not a promise that a purchase is eligible.
     // Keep it before installation advice and never dispatch a financial action.
@@ -932,8 +1297,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
     } else if opener_present {
         for kind in [SupportTopic::General, SupportTopic::Refund] {
+            let browser_blocked = crate::links::external_browser_blocked_in_session();
+            let entry = if browser_blocked { EntryKind::Local } else { EntryKind::ExternalWeb };
             let request = support_row(bp, ui, f, key(kind.row()), &mut y,
-                EntryKind::ExternalWeb.icon(icons::INFO), kind.title(), EntryKind::ExternalWeb.badge(""));
+                entry.icon(icons::INFO), kind.title(), entry.badge(t!("Aurora")));
             if request.activated && allow && can_act {
                 let review = SupportReview {
                     scope,
@@ -949,6 +1316,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                     },
                     shown: None,
                     last_seen: frame,
+                    browser_blocked,
                 };
                 ui.data_mut(|d| d.insert_temp(review_id, review));
                 bp.support_pending = Some((scope, frame));
@@ -975,6 +1343,150 @@ mod tests {
     use super::*;
     use crate::bigpicture::input::Press;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn w53_support_owned_uninstalled_game_picker_keeps_scope_and_back_anchor() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".to_owned() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(filtered_owned_games(&state, 7, "").is_none());
+        let owned = |app_id, kind: &str| model::OwnedApp {
+            app_id, name: "Same title".to_owned(), kind: kind.to_owned(), ..Default::default()
+        };
+        state.apply(&client::Event::Apps(vec![owned(42, "game"), owned(43, "game"), owned(44, "tool")]));
+        let (proof, rows) = filtered_owned_games(&state, 7, "same title").unwrap();
+        assert_eq!(proof, CatalogProof::Cached);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [42, 43]);
+        assert_ne!(rows[0].1, rows[1].1);
+        assert_eq!(filtered_owned_games(&state, 7, "43").unwrap().1[0].0, 43);
+        assert!(filtered_owned_games(&state, 7, "different").unwrap().1.is_empty());
+        assert!(filtered_owned_games(&state, 8, "").is_none());
+
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert!(filtered_owned_games(&state, 7, "").is_none());
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 10 });
+        let license = |apps: Option<std::collections::BTreeSet<AppId>>| client::Event::CurrentCatalogLicense(
+            client::CurrentCatalogLicense { owner: 7, epoch: 10, turn: 1, apps: apps.map(std::sync::Arc::new) }
+        );
+        state.apply(&license(None));
+        state.apply(&license(Some([42].into_iter().collect())));
+        assert!(still_owned(&state, 7, 42));
+        assert!(!still_owned(&state, 7, 43));
+
+        let mut bp = BigPicture::default();
+        bp.open(Page::Support(7, None), 1.0);
+        let parent_visit = bp.page_focus_epoch;
+        let row = picker_row_id(7, 10, CatalogProof::Current(1), 42);
+        assert_ne!(row, picker_row_id(7, 10, CatalogProof::Current(2), 42));
+        bp.focus.current = Some(row);
+        bp.open(Page::Support(7, Some(42)), 2.0);
+        let picker = OwnedPicker { owner: 7, epoch: 10, depth: bp.stack.len() - 1, visit: parent_visit,
+            query: "same title".to_owned(), offset: 0, painted: None, child: Some(PickedGame {
+                id: 42, child_visit: bp.page_focus_epoch, fraction: Some(0.25), retired: false,
+            }) };
+        bp.back(3.0);
+        assert!(picker.returning(7, bp.stack.len(), bp.page_focus_epoch));
+        assert_eq!(picker.query, "same title");
+        assert_eq!(bp.page(), Page::Support(7, None));
+        assert_eq!(bp.focus.current, Some(row));
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        for scale in [1.0, 1.42] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(470.0 * scale, 330.0 * scale));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.current = Some(row);
+                bp.focus.begin(ui, None, true);
+                fence_picker_input(&mut bp);
+                let hit = support_hit(&mut bp.focus, ui, row,
+                    Rect::from_min_size(pos2(15.0, 100.0), vec2(400.0, 62.0 * scale)));
+                assert!(hit.focused && !hit.activated);
+                assert!(restore_opener_placement(&mut bp, row, ui.clip_rect(), 135.0, 0.25));
+            });
+            textures.finish(&mut out);
+        }
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".to_owned() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert!(!still_owned(&state, 7, 42));
+        let replacement = picker_row_id(7, state.launch_epoch, CatalogProof::Cached, 42);
+        assert_ne!(replacement, row);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 360.0));
+        let bounds = Rect::from_min_size(pos2(24.0, 90.0), vec2(380.0, 72.0));
+        let pos = bounds.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for (id, events, hit) in [
+            (row, vec![], false),
+            (row, vec![egui::Event::PointerMoved(pos), button(true)], false),
+            (replacement, vec![button(false)], false),
+            (replacement, vec![button(true)], false),
+            (replacement, vec![button(false)], true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                assert_eq!(support_hit(&mut bp.focus, ui, id, bounds).activated, hit);
+                bp.focus.end(&[id], id);
+            });
+            textures.finish(&mut out);
+        }
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "replacement".to_owned() });
+        assert!(filtered_owned_games(&state, 7, "").is_none());
+    }
+
+    #[test]
+    fn w53_support_review_blocks_odin_opener_and_preserves_safe_fallback() {
+        let scope = (7, Some(42));
+        let mut review = SupportReview { scope, login_epoch: 9, visit: 2, armed: 3,
+            topic: SupportTopic::General, opener_fraction: None, shown: Some(4), last_seen: 4, browser_blocked: false };
+        assert!(ReviewAction::Open.visible(review.topic, false));
+        assert!(review.observe_browser_capability(true, 5));
+        assert_eq!(review_action(review.shown.unwrap(), 5, true, false, true, false), None);
+        assert!(!ReviewAction::Open.visible(review.topic, review.browser_blocked));
+        assert!(ReviewAction::Cancel.visible(review.topic, review.browser_blocked));
+        assert!(ReviewAction::Copy.visible(review.topic, review.browser_blocked));
+        assert!(!ReviewAction::Copy.visible(SupportTopic::Refund, review.browser_blocked));
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 360.0));
+        let open = support_key(scope, "open");
+        let cancel = support_key(scope, "cancel");
+        let copy = support_key(scope, "copy");
+        let row = |i| Rect::from_min_size(pos2(15.0, 33.0 + 86.0 * i as f32), vec2(392.0, 64.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut before = ctx.run_ui(input.clone(), |ui| {
+            bp.focus.current = Some(open);
+            bp.focus.begin(ui, None, false);
+            assert!(!support_hit(&mut bp.focus, ui, open, row(1)).activated);
+        });
+        textures.finish(&mut before);
+        let mut blocked = ctx.run_ui(input.clone(), |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(open));
+            fence_picker_input(&mut bp);
+            bp.focus.redirect_direction(cancel);
+            let registered = [ReviewAction::Cancel, ReviewAction::Open, ReviewAction::Copy].into_iter()
+                .filter(|action| action.visible(review.topic, review.browser_blocked))
+                .enumerate().map(|(i, action)| {
+                    let id = support_key(scope, action.row());
+                    assert!(!support_hit(&mut bp.focus, ui, id, row(i)).activated);
+                    id
+                }).collect::<Vec<_>>();
+            assert_eq!(registered, [cancel, copy]);
+        });
+        textures.finish(&mut blocked);
+        let mut usable = ctx.run_ui(input, |ui| {
+            bp.focus.current = Some(copy);
+            bp.focus.begin(ui, None, true);
+            assert!(support_hit(&mut bp.focus, ui, copy, row(1)).activated);
+            assert_eq!(review_action(review.shown.unwrap(), 6, true, false, false, true), Some(ReviewAction::Copy));
+            assert_eq!(review.topic.url(scope.1).as_deref(), Some("https://help.steampowered.com/en/wizard/HelpWithGame/?appid=42"));
+        });
+        textures.finish(&mut usable);
+    }
 
     #[test]
     fn w51_support_requires_full_row_before_open_or_copy() {
@@ -1178,6 +1690,7 @@ mod tests {
                 review = Some(SupportReview {
                     scope, login_epoch: 9, visit: bp.page_focus_epoch, armed, topic, opener_fraction: None,
                     shown: Some(shown), last_seen: shown,
+                    browser_blocked: false,
                 });
                 bp.focus.current = Some(consent);
                 bp.focus.by_pointer = false;
@@ -1245,6 +1758,7 @@ mod tests {
         let review = SupportReview {
             scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::General,
             opener_fraction: None, shown: Some(11), last_seen: 12,
+            browser_blocked: false,
         };
         let cancel = Some(support_key(scope, "cancel"));
         bp.focus.current = cancel;
@@ -1268,6 +1782,7 @@ mod tests {
             scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10,
             topic: SupportTopic::General, opener_fraction: Some(0.75),
             shown: Some(11), last_seen: 12,
+            browser_blocked: false,
         };
         assert!(support_review_login_current(review, 9));
         assert!(!support_review_login_current(review, 0));
@@ -1309,6 +1824,7 @@ mod tests {
         let review = SupportReview {
             scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::Refund,
             opener_fraction: None, shown: Some(11), last_seen: 12,
+            browser_blocked: false,
         };
         let review_row = support_key(scope, "open");
         let back = support_key(scope, "back");
