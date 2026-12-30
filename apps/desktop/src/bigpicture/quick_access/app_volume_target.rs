@@ -137,6 +137,10 @@ struct Binding {
     app_name: String,
     binary_name: String,
     launch_observation: Option<LaunchObservation>,
+    // Only the independent multi-process entry can attach a complete typed
+    // inventory and its separately observed managed-launch proof.
+    multi_cohort:Option<Arc<MultiCohort>>,
+    multi_observation:Option<MultiLaunchObservation>,
 }
 
 impl PartialEq for Binding {
@@ -148,6 +152,7 @@ impl PartialEq for Binding {
             && self.app_id == rhs.app_id
             && self.app_name == rhs.app_name
             && self.binary_name == rhs.binary_name
+            && self.multi_cohort==rhs.multi_cohort
     }
 }
 
@@ -239,6 +244,80 @@ fn steam_cohort(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStr
     secure_cohort(candidates, latest, None)
 }
 
+// Keep the original same-process selector unchanged. A second, explicitly
+// independently verified entry may group distinct process births belonging
+// to the *same current managed Steam launch*, never by names or raw AppId.
+const MAX_MULTI_PROCESSES:usize=16; // the existing Pulse process-proof budget
+
+#[derive(Clone,Debug)]
+struct CohortMember {
+    numeric_id:u32,
+    receipt:PulseStreamReceipt,
+}
+impl PartialEq for CohortMember {
+    fn eq(&self,other:&Self)->bool {
+        self.numeric_id==other.numeric_id && self.receipt.same_track(other.receipt)
+    }
+}
+
+#[derive(Clone,Debug,PartialEq)]
+struct MultiCohort {
+    scope:AudioScope,
+    game:AppId,
+    members:Vec<CohortMember>,
+    launches:Vec<SteamLaunch>,
+}
+impl MultiCohort {
+    fn verified(&self)->bool {
+        !self.launches.is_empty() && self.launches.len()<=MAX_MULTI_PROCESSES
+            && self.launches.iter().all(|launch|launch.verified())
+    }
+}
+
+/// Structural candidates only. No permission or process readback is obtained
+/// here; every distinct process in this exact set must pass the existing
+/// managed-launch verifier before painting a value or issuing a write.
+fn steam_multi_candidates(game:AppId, latest:Publication<'_>)->Option<(Vec<&AppAudioStream>,Arc<MultiCohort>)> {
+    let scope=latest.owner?;
+    if latest.backend!=StreamBackend::ObservedPulseSinkInput || game==0 || scope.account==0
+        || scope.login==0||scope.playing_revision==0||scope.playing!=Some(game) {return None;}
+    let mut tracks:Vec<_>=latest.streams.iter().filter(|stream|game_candidate(stream,game)).collect();
+    if tracks.len()<2{return None;}
+    let mut daemon=None;
+    let mut processes=BTreeMap::new();
+    let mut member_ids=BTreeMap::<u32,usize>::new();
+    let mut member_serials=BTreeMap::<u64,usize>::new();
+    for stream in latest.streams {
+        if let Some(id)=numeric_id(&stream.stream_id){*member_ids.entry(id).or_default()+=1;}
+        if let Some(receipt)=stream.pulse_receipt{*member_serials.entry(receipt.serial).or_default()+=1;}
+    }
+    let mut members=Vec::with_capacity(tracks.len());
+    for stream in &tracks {
+        let receipt=stream.pulse_receipt?;
+        let proof=receipt.track_owner?;
+        let process=receipt.secure_process()?;
+        let id=numeric_id(&stream.stream_id)?;
+        if receipt.game!=Some(game)||stream.app_id!=Some(game)||stream.secure_pid!=Some(process.0)
+            || !has_label(stream)||transient_source(stream)||stream.observed_pulse_volume().is_none()
+            || stream.stream_id!=id.to_string()
+            || member_ids.get(&id)!=Some(&1)||member_serials.get(&receipt.serial)!=Some(&1)
+            || daemon.replace(proof.daemon_cookie).is_some_and(|old|old!=proof.daemon_cookie)
+            || processes.insert(process.0,process.1).is_some_and(|old|old!=process.1) {
+            return None;
+        }
+        if processes.len()>MAX_MULTI_PROCESSES{return None;}
+        members.push(CohortMember{numeric_id:id,receipt});
+    }
+    if processes.len()<2{return None;} // existing one-process cohort owns this
+    members.sort_by_key(|member|member.numeric_id);
+    tracks.sort_by_key(|stream| {
+        let process=stream.pulse_receipt.and_then(PulseStreamReceipt::secure_process);
+        (process,numeric_id(&stream.stream_id))
+    });
+    let launches=processes.into_iter().map(|process|SteamLaunch{scope,app:game,process}).collect();
+    Some((tracks,Arc::new(MultiCohort{scope,game,members,launches})))
+}
+
 fn shortcut_cohort(identity: ShortcutIdentity, latest: Publication<'_>) -> Option<Vec<&AppAudioStream>> {
     if latest.streams.iter().any(|stream| stream.secure_pid == Some(0)) {
         return None;
@@ -265,12 +344,16 @@ impl Binding {
     }
 
     fn current_launch_verified(&self) -> bool {
+        if let Some(cohort)=self.multi_cohort.as_ref(){return cohort.verified();}
         self.kind.steam_game().is_none()
             || (cfg!(test) && self.owner.is_none())
             || self.steam_launch().is_some_and(SteamLaunch::verified)
     }
 
     fn cached_launch_verified(&self, now: Instant) -> bool {
+        if let Some(cohort)=self.multi_cohort.as_ref(){
+            return self.multi_observation.as_ref().is_some_and(|proof|proof.permits(cohort,now));
+        }
         self.kind.steam_game().is_none()
             || self.steam_launch().zip(self.launch_observation)
                 .is_some_and(|(launch, observation)| observation.permits(launch, now))
@@ -334,9 +417,14 @@ impl Binding {
             || transient_source(stream)
             || self.kind.steam_game().is_some_and(|game| {
                 self.receipt.game != Some(game)
-                    || !(display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
-                        || steam_cohort(game, latest).is_some_and(|tracks|
-                            tracks.iter().any(|selected| std::ptr::eq(*selected, stream))))
+                    || !if let Some(cohort)=self.multi_cohort.as_ref(){
+                        steam_multi_candidates(game,latest).is_some_and(|(tracks,current)|
+                            current.as_ref()==cohort.as_ref() && tracks.iter().any(|selected|std::ptr::eq(*selected,stream)))
+                    }else{
+                        display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
+                            || steam_cohort(game, latest).is_some_and(|tracks|
+                                tracks.iter().any(|selected| std::ptr::eq(*selected, stream)))
+                    }
             })
             || latest.streams.iter().filter(|s| {
                 s.pulse_receipt.is_some_and(|r| r.serial == self.receipt.serial)
@@ -410,6 +498,12 @@ fn select_bound(
     latest: Publication<'_>,
     stream: &AppAudioStream,
 ) -> Option<Binding> {
+    select_bound_cohort(kind,latest,stream,None)
+}
+
+fn select_bound_cohort(
+    kind:BindingKind,latest:Publication<'_>,stream:&AppAudioStream,multi_cohort:Option<Arc<MultiCohort>>,
+)->Option<Binding>{
     let receipt = stream.pulse_receipt?;
     if !has_label(stream) || kind.steam_game().is_some_and(|id| receipt.game != Some(id)) {
         return None;
@@ -423,6 +517,8 @@ fn select_bound(
         app_name: stream.app_name.clone(),
         binary_name: stream.binary_name.clone(),
         launch_observation: None,
+        multi_cohort,
+        multi_observation:None,
     };
     // The receipt identifies a track, but does not certify either editable
     // value. The game shortcut is gain-only; the full mixer can also admit
@@ -657,10 +753,29 @@ impl PulsePriority {
             }
         }
     }
+
+    fn candidates(self,streams:&[AppAudioStream],cookie:u32,sinks:&BTreeMap<u32,u64>)->Option<BTreeSet<u32>> {
+        // Preserve the original one-process/explicit confirmation scheduling.
+        if let Some(pid)=self.candidate(streams,cookie,sinks){return Some(BTreeSet::from([pid]));}
+        let Self::Playing(scope)=self else{return None;};
+        let game=scope.playing.filter(|id|*id!=0)?;
+        if scope.account==0||scope.login==0||scope.playing_revision==0{return None;}
+        let mut pids=BTreeSet::new();
+        for row in streams.iter().filter(|row|game_candidate(row,game)){
+            let receipt=row.pulse_receipt?;
+            let pid=receipt.secure_pid.filter(|pid|*pid>1)?;
+            if receipt.game!=Some(game)||row.app_id!=Some(game)||receipt.process_pid!=Some(pid)
+                ||row.secure_pid!=Some(pid)||!sinks.contains_key(&receipt.sink)
+                ||!has_label(row)||transient_source(row)||!receipt.observed_gain{return None;}
+            pids.insert(pid);
+            if pids.len()>MAX_MULTI_PROCESSES{return None;}
+        }
+        (pids.len()>1).then_some(pids)
+    }
 }
 
 /// Capture inventory and proofs; absent proofs leave rows readable but never writable.
-/// Only the selected process is re-probed on the command path. Snapshot process
+/// Only the selected process set is re-probed on the command path. Snapshot process
 /// reads are bounded; older/larger inventories remain visible without write proof.
 pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
@@ -671,7 +786,7 @@ pub(in crate::bigpicture) fn observe_pulse_tracks(
 
 fn sample_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
-    only_pid: Option<u32>,
+    only_pids: Option<&BTreeSet<u32>>,
     confirm_inventory: bool,
     priority: Option<PulsePriority>,
 ) -> Option<PulseStreamSample> {
@@ -680,16 +795,19 @@ fn sample_pulse_tracks(
     let Some(cookie) = before else { return Some(sample) };
     let sinks = command("pactl", &["list", "sinks"]).as_deref().map(sink_serials).unwrap_or_default();
     let mut starts = BTreeMap::new();
-    // Reserve one of the same sixteen distinct probes, including failures.
-    // The ordinary pass below shares this entry with every sibling track.
-    if let Some(pid) = priority.and_then(|p| p.candidate(&sample.streams, cookie, &sinks)) {
-        starts.insert(pid, probe_process_start(command, pid));
+    // Reserve the same bounded sixteen probes, failures included. A
+    // structural multi-process candidate only gets read scheduling priority;
+    // every resulting birth still needs independent managed-launch proof.
+    if let Some(pids)=priority.and_then(|p|p.candidates(&sample.streams,cookie,&sinks)){
+        for pid in pids{
+            starts.insert(pid,probe_process_start(command,pid));
+        }
     }
     for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
         let Some(pid) = receipt.process_pid else { continue };
         let Some(&sink_serial) = sinks.get(&receipt.sink) else { continue };
-        if only_pid.is_some_and(|selected| pid != selected)
-            || (starts.len() >= 16 && !starts.contains_key(&pid)) {
+        if only_pids.is_some_and(|selected|!selected.contains(&pid))
+            || (starts.len()>=MAX_MULTI_PROCESSES&&!starts.contains_key(&pid)) {
             continue;
         }
         let start = *starts.entry(pid).or_insert_with(|| probe_process_start(command, pid));
@@ -728,19 +846,18 @@ fn sample_pulse_tracks(
     }
     // A stale Pulse row can outlive its process, including while the final
     // route and daemon probes are in flight. Recheck the selected birth *after*
-    // those probes, not before them. Keep the same two inventories and same
-    // selected-PID probe count; this still cannot make Pulse CLI list/write
-    // atomic. Losing proof never transfers authority to a different row.
-    if confirm_inventory && let Some(pid) = only_pid
-        && let Some(&Some(earlier_birth)) = starts.get(&pid)
-        && sample.streams.iter().any(|row| row.pulse_receipt.is_some_and(|r| {
-            r.process_pid == Some(pid) && r.track_owner.is_some()
-        }))
-        && probe_process_start(command, pid) != Some(earlier_birth)
-    {
-        for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
-            if receipt.process_pid == Some(pid) {
-                receipt.track_owner = None;
+    // those probes, not before them. Keep the same two inventories and
+    // one final birth observation per selected, bounded distinct process;
+    // this still cannot make Pulse CLI list/write atomic.
+    if confirm_inventory && let Some(pids)=only_pids {
+        for &pid in pids {
+            if let Some(&Some(earlier_birth))=starts.get(&pid)
+                && sample.streams.iter().any(|row|row.pulse_receipt.is_some_and(|r|
+                    r.process_pid==Some(pid)&&r.track_owner.is_some()))
+                && probe_process_start(command,pid)!=Some(earlier_birth){
+                for receipt in sample.streams.iter_mut().filter_map(|s|s.pulse_receipt.as_mut()){
+                    if receipt.process_pid==Some(pid){receipt.track_owner=None;}
+                }
             }
         }
     }
@@ -794,7 +911,14 @@ pub(in crate::bigpicture) fn execute_pulse(
             return command("pactl", &["list", "sink-inputs"])
                 .as_deref().map(parse_pulse_stream_sample);
         }
-        sample_pulse_tracks(command, intent.binding.receipt.process_pid, true, None)
+        if let Some(cohort)=intent.binding.multi_cohort.as_ref(){
+            let selected:BTreeSet<_>=cohort.launches.iter().map(|launch|launch.process.0).collect();
+            if selected.len()>MAX_MULTI_PROCESSES{return None;}
+            sample_pulse_tracks(command,Some(&selected),true,None)
+        }else{
+            let selected=intent.binding.receipt.process_pid.map(|pid|BTreeSet::from([pid]));
+            sample_pulse_tracks(command,selected.as_ref(),true,None)
+        }
     }
     fn publication(owner: Option<AudioScope>, streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { backend: StreamBackend::ObservedPulseSinkInput, owner, streams }
@@ -869,6 +993,7 @@ impl SteamLaunch {
         #[cfg(test)]
         {
             SYNTHETIC_LAUNCH.with(|launch| launch.get() == Some(self))
+                || SYNTHETIC_MULTI_LAUNCHES.with(|launches|launches.borrow().contains(&self))
         }
         #[cfg(not(test))]
         {
@@ -887,6 +1012,7 @@ impl SteamLaunch {
 #[cfg(test)]
 std::thread_local! {
     static SYNTHETIC_LAUNCH: std::cell::Cell<Option<SteamLaunch>> = const { std::cell::Cell::new(None) };
+    static SYNTHETIC_MULTI_LAUNCHES:std::cell::RefCell<Vec<SteamLaunch>>=const{std::cell::RefCell::new(Vec::new())};
 }
 
 const STEAM_LAUNCH_DISPLAY_FRESH: Duration = Duration::from_millis(200);
@@ -1061,6 +1187,126 @@ impl SteamLaunchReadback {
     }
 }
 
+/// One bounded asynchronous batch for the complete distinct process set,
+/// not a per-track worker or a synchronous proc walk on the UI thread.
+#[derive(Clone,Debug)]
+struct MultiLaunchObservation{
+    cohort:Arc<MultiCohort>,
+    sampled_at:Instant,
+    verified:bool,
+}
+impl MultiLaunchObservation{
+    fn fresh(&self,cohort:&Arc<MultiCohort>,now:Instant)->bool{
+        self.cohort==*cohort && now.checked_duration_since(self.sampled_at)
+            .is_some_and(|age|age<STEAM_LAUNCH_DISPLAY_FRESH)
+    }
+    fn permits(&self,cohort:&Arc<MultiCohort>,now:Instant)->bool{self.verified&&self.fresh(cohort,now)}
+}
+
+#[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+struct MultiLaunchWorker {
+    requests:std::sync::mpsc::SyncSender<(u64,Arc<MultiCohort>,egui::Context)>,
+    results:std::sync::mpsc::Receiver<(u64,MultiLaunchObservation)>,
+    pending:bool,
+}
+#[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+impl MultiLaunchWorker{
+    fn spawn()->Option<Self>{
+        let (requests,inbox)=std::sync::mpsc::sync_channel::<(u64,Arc<MultiCohort>,egui::Context)>(1);
+        let (outbox,results)=std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("qam-cohort-readback".into()).spawn(move||{
+            while let Ok((generation,cohort,ctx))=inbox.recv(){
+                let sampled_at=Instant::now();
+                let verified=cohort.verified();
+                if outbox.send((generation,MultiLaunchObservation{cohort,sampled_at,verified})).is_err(){break;}
+                ctx.request_repaint();
+            }
+        }).ok()?;
+        Some(Self{requests,results,pending:false})
+    }
+}
+
+#[derive(Default)]
+struct MultiLaunchReadback{
+    current:Option<Arc<MultiCohort>>,
+    generation:u64,
+    observed:Option<MultiLaunchObservation>,
+    #[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+    worker:Option<MultiLaunchWorker>,
+    #[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+    worker_failed:bool,
+}
+impl MultiLaunchReadback{
+    fn select(&mut self,cohort:Option<Arc<MultiCohort>>){
+        if self.current!=cohort{
+            self.generation=self.generation.saturating_add(1);
+            self.current=cohort;
+            self.observed=None;
+            #[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+            {self.worker_failed=false;}
+        }
+    }
+    fn clear(&mut self){self.select(None);}
+    fn accept(&mut self,generation:u64,observation:MultiLaunchObservation,now:Instant){
+        if self.generation!=u64::MAX && generation==self.generation
+            && self.current.as_ref().is_some_and(|cohort|observation.fresh(cohort,now)){
+            self.observed=Some(observation);
+        }
+    }
+    fn read(&self,cohort:&Arc<MultiCohort>,now:Instant)->Option<MultiLaunchObservation>{
+        (self.generation!=u64::MAX&&self.current.as_ref()==Some(cohort)).then_some(self.observed.as_ref())
+            .flatten().filter(|proof|proof.permits(cohort,now)).cloned()
+    }
+    fn observe(&mut self,cohort:Arc<MultiCohort>,now:Instant,ctx:&egui::Context){
+        self.select(Some(cohort.clone()));
+        if self.generation==u64::MAX{return;}
+        #[cfg(test)]
+        {
+            let _=ctx;
+            if !self.observed.as_ref().is_some_and(|proof|proof.fresh(&cohort,now)){
+                let verified=cohort.verified();
+                self.accept(self.generation,MultiLaunchObservation{cohort,sampled_at:now,verified},now);
+            }
+        }
+        #[cfg(all(not(test),target_os="linux",target_arch="aarch64"))]
+        {
+            if self.worker.is_none()&&!self.worker_failed{
+                self.worker=MultiLaunchWorker::spawn();
+                self.worker_failed=self.worker.is_none();
+            }
+            let mut result=None;
+            if let Some(worker)=self.worker.as_mut(){
+                match worker.results.try_recv(){
+                    Ok(received)=>{worker.pending=false;result=Some(received);}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>self.worker_failed=true,
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{}
+                }
+            }
+            if self.worker_failed{self.worker=None;}
+            if let Some((generation,observation))=result{self.accept(generation,observation,now);}
+            const REFRESH:Duration=Duration::from_millis(150);
+            let refresh_due=!self.observed.as_ref().is_some_and(|proof|proof.cohort==cohort
+                && now.checked_duration_since(proof.sampled_at).is_some_and(|age|age<REFRESH));
+            if let Some(worker)=self.worker.as_mut(){
+                if refresh_due&&!worker.pending{
+                    match worker.requests.try_send((self.generation,cohort.clone(),ctx.clone())){
+                        Ok(())=>worker.pending=true,
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_))=>self.worker_failed=true,
+                        Err(std::sync::mpsc::TrySendError::Full(_))=>{}
+                    }
+                }
+            }
+            if self.worker_failed{self.worker=None;}
+            if let Some(proof)=self.observed.as_ref().filter(|proof|proof.fresh(&cohort,now)){
+                let wake=if refresh_due{STEAM_LAUNCH_DISPLAY_FRESH}else{REFRESH};
+                ctx.request_repaint_after((proof.sampled_at+wake).saturating_duration_since(now));
+            }
+        }
+        #[cfg(not(any(test,all(target_os="linux",target_arch="aarch64"))))]
+        let _=(now,ctx);
+    }
+}
+
 /// A stale Pulse node does not acquire the identity of a newly recycled PID.
 /// Keep this observation across row retirement and background/foreground changes.
 #[derive(Default)]
@@ -1219,6 +1465,7 @@ pub(super) struct Gate {
     displayed: Option<Binding>,
     game_processes: GameProcesses,
     steam_launch_readback: SteamLaunchReadback,
+    multi_launch_readback:MultiLaunchReadback,
     track_births: TrackBirths,
     pointer_owner: bool,
     gain_pointer_pos: Option<egui::Pos2>,
@@ -1257,8 +1504,12 @@ impl Gate {
     }
 
     fn clear_group(&mut self) {
+        self.clear_group_rows();
+        self.multi_launch_readback.clear();
+    }
+    fn clear_group_rows(&mut self){
         self.group_rows.clear();
-        self.group_current = None;
+        self.group_current=None;
     }
 
     fn reset_single(&mut self) {
@@ -1327,13 +1578,14 @@ impl Gate {
         latest: Publication<'_>,
         tracks: Vec<&AppAudioStream>,
         kind: BindingKind,
+        multi_cohort:Option<Arc<MultiCohort>>,
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
         self.reset_single();
         self.track_births.observe(latest);
         let bindings: Option<Vec<_>> = tracks.iter().map(|stream|
-            select_bound(kind.clone(), latest, stream)).collect();
+            select_bound_cohort(kind.clone(),latest,stream,multi_cohort.clone())).collect();
         let now = Instant::now();
         let ctx = rows.ui.ctx().clone();
         let Some(mut bindings) = bindings else {
@@ -1344,18 +1596,32 @@ impl Gate {
             rows.note(super::t!("Unavailable"));
             return None;
         };
-        let tracks_proven = bindings.iter().all(|binding| self.track_births.permits(binding));
-        if !tracks_proven { self.steam_launch_readback.clear(); }
-        if !tracks_proven || !bindings.iter_mut().all(|binding|
-            !matches!(&kind, BindingKind::Steam(_))
-                || (self.steam_launch_readback.bind(binding, now, &ctx)
-                    && self.game_processes.permits(binding, latest))) {
-            self.clear_group();
-            level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
-                super::t!("Per-app volume"), None, 0, false);
+        let tracks_proven=bindings.iter().all(|binding|self.track_births.permits(binding));
+        let verified=if let Some(cohort)=multi_cohort.as_ref(){
+            self.steam_launch_readback.clear();
+            if tracks_proven{
+                self.multi_launch_readback.observe(cohort.clone(),now,&ctx);
+                if let Some(observation)=self.multi_launch_readback.read(cohort,now){
+                    for binding in &mut bindings{binding.multi_observation=Some(observation.clone());}
+                    bindings.iter().all(|binding|self.game_processes.permits(binding,latest))
+                }else{false}
+            }else{self.multi_launch_readback.clear();false}
+        }else{
+            self.multi_launch_readback.clear();
+            if !tracks_proven {self.steam_launch_readback.clear();}
+            tracks_proven&&bindings.iter_mut().all(|binding|
+                !matches!(&kind,BindingKind::Steam(_))||
+                (self.steam_launch_readback.bind(binding,now,&ctx)&&self.game_processes.permits(binding,latest)))
+        };
+        if !verified{
+            // Drop all writable rows immediately. Keep the single bounded
+            // pending multi-launch probe only for this exact current cohort.
+            self.clear_group_rows();
+            level(rows,step,"app-volume-unknown",super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"),None,0,false);
             rows.note(super::t!("Unavailable"));
             return None;
-        };
+        }
         let active_ids: BTreeSet<_> = bindings.iter().map(|binding| binding.numeric_id).collect();
         self.group_rows.retain(|id, _| active_ids.contains(id));
         let mut intent = None;
@@ -1495,7 +1761,7 @@ impl Gate {
         let scope = Some(game);
         if let Some(latest)=latest {self.game_processes.observe(latest);}
         let latest = latest.filter(|p| p.backend.is_pulse());
-        let grouped = latest.and_then(|p| steam_cohort(game, p)).is_some();
+        let grouped=latest.is_some_and(|p|steam_cohort(game,p).is_some()||steam_multi_candidates(game,p).is_some());
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
             self.steam_launch_readback.clear();
             if let Some(latest) = latest {
@@ -1544,7 +1810,7 @@ impl Gate {
                 && let Some(tracks) = shortcut_cohort(authority.identity, latest)
             {
                 return self.draw_cohort(rows, step, latest, tracks,
-                    BindingKind::Shortcut(authority.clone()), usable, pending);
+                    BindingKind::Shortcut(authority.clone()),None,usable,pending);
             }
         }
         self.clear_group();
@@ -1593,11 +1859,13 @@ impl Gate {
         };
         self.game_processes.observe(latest);
         self.track_births.observe(latest);
-        if let Some(game) = playing
-            && let Some(tracks) = steam_cohort(game, latest)
-        {
-            return self.draw_cohort(rows, step, latest, tracks, BindingKind::Steam(game),
-                usable, pending);
+        if let Some(game)=playing{
+            if let Some(tracks)=steam_cohort(game,latest){
+                return self.draw_cohort(rows,step,latest,tracks,BindingKind::Steam(game),None,usable,pending);
+            }
+            if let Some((tracks,cohort))=steam_multi_candidates(game,latest){
+                return self.draw_cohort(rows,step,latest,tracks,BindingKind::Steam(game),Some(cohort),usable,pending);
+            }
         }
         self.clear_group();
         let Some(stream) = display(playing, latest) else {
@@ -1767,17 +2035,13 @@ impl Gate {
         let mute_same = same_surface && mute_visible && self.mute_rect == mute_rect;
         if !gain_same {
             self.pointer_owner = false;
-            // A dedicated group child may still be visible after a reflow.
-            // Do not let its old geometry keep a presentation/write lease.
-            if self.group_member || !same_surface {
-                revoke(&mut self.gain_visible);
-            }
+            // A logical track can keep focus, but no previously painted
+            // control geometry (including full-mixer reflow) owns a write.
+            revoke(&mut self.gain_visible);
         }
         if !mute_same {
             self.mute_pointer_owner = false;
-            if !same_surface {
-                revoke(&mut self.mute_visible);
-            }
+            revoke(&mut self.mute_visible);
         }
         let in_gain = pointer.zip(gain_rect).is_some_and(|(pos, rect)| rect.contains(pos));
         let in_mute = pointer.zip(mute_rect).is_some_and(|(pos, rect)| rect.contains(pos));
@@ -2705,6 +2969,7 @@ mod tests {
         // Pointer remains physically inside both positions, but the change
         // in row placement invalidates the previously captured gesture.
         assert!(frame(100.0, 600.0, 0, vec![Event::PointerMoved(Pos2::new(557.0, 135.0))]).is_none());
+        assert!(sent.authorize(latest).is_none(),"reflow retires the queued old contact, not only its next move");
         assert!(frame(100.0, 600.0, 0, pointer(false)).is_none());
         // A partially visible rect still reaches Focus::item but cannot
         // produce either a controller write or an attributed receipt.
@@ -3995,6 +4260,176 @@ mod tests {
 
     fn w52_observed_launch() -> SteamLaunch {
         SteamLaunch { scope: w15_owner(), app: 42, process: (19, 732) }
+    }
+
+    struct SyntheticMultiWitness(Vec<SteamLaunch>);
+    impl SyntheticMultiWitness {
+        fn new(launches:Vec<SteamLaunch>)->Self{
+            Self(SYNTHETIC_MULTI_LAUNCHES.with(|slot|std::mem::replace(&mut *slot.borrow_mut(),launches)))
+        }
+    }
+    impl Drop for SyntheticMultiWitness{
+        fn drop(&mut self){SYNTHETIC_MULTI_LAUNCHES.with(|slot|*slot.borrow_mut()=std::mem::take(&mut self.0));}
+    }
+
+    #[test]
+    fn w52_qam_multi_game_only_actual_full_launch_cohort_can_write_and_recheck() {
+        let first=w37_secure_game_track(41,74,19,38).replace("Mute: no","Mute: yes");
+        let second=w37_secure_game_track(42,75,20,21);
+        let other=w37_secure_game_track(43,76,20,64).replace("steam.app_id = \"42\"","steam.app_id = \"99\"");
+        let raw=format!("{first}{second}{other}");
+        let streams=w33_observed(&raw);
+        let latest=w37_live_game(&streams);
+        assert!(steam_cohort(42,latest).is_none(),"old raw different-process selector never grants a group");
+        let (tracks,cohort)=steam_multi_candidates(42,latest).unwrap();
+        assert_eq!(tracks.iter().map(|row|row.stream_id.as_str()).collect::<Vec<_>>(),["41","42"]);
+        assert!(tracks.iter().all(|row|row.app_name=="Twin"));
+        assert_eq!(cohort.launches.iter().map(|launch|launch.process).collect::<Vec<_>>(),[(19,732),(20,733)]);
+        let mut selected=select_bound_cohort(BindingKind::Steam(42),latest,tracks[1],Some(cohort.clone())).unwrap();
+        assert!(!selected.current_launch_verified());
+        let _one=SyntheticLaunch::new(w52_observed_launch());
+        assert!(!selected.current_launch_verified(),"only one managed birth cannot admit the other");
+        let now=Instant::now();
+        let mut proof=MultiLaunchReadback::default();
+        proof.observe(cohort.clone(),now,&egui::Context::default());
+        assert!(proof.read(&cohort,now).is_none());
+        let _both=SyntheticMultiWitness::new(cohort.launches.clone());
+        let refreshed=now+STEAM_LAUNCH_DISPLAY_FRESH+Duration::from_millis(1);
+        proof.observe(cohort.clone(),refreshed,&egui::Context::default());
+        selected.multi_observation=proof.read(&cohort,refreshed);
+        assert!(selected.cached_launch_verified(refreshed));
+        assert!(!selected.cached_launch_verified(refreshed+STEAM_LAUNCH_DISPLAY_FRESH));
+        let intent=Intent{binding:selected.clone(),visit:Arc::new(AtomicBool::new(true)),
+            owner_lease:None,visible_lease:None,change:TrackChange::Volume(26)};
+        assert_eq!(intent.authorize(latest),Some(("42",TrackChange::Volume(26))));
+        let reordered=w33_observed(&format!("{other}{second}{first}"));
+        let reordered=w37_live_game(&reordered);
+        assert_eq!(intent.authorize(reordered),Some(("42",TrackChange::Volume(26))));
+        assert_eq!(steam_multi_candidates(42,reordered).unwrap().1.as_ref(),cohort.as_ref());
+        let mut current=raw.clone();
+        let mut writes=0;
+        let mut probes=BTreeMap::new();
+        assert!(execute_pulse(&intent,100,||true,|tool,args|match(tool,args){
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sinks"])=>Some(W15_SINK.into()),
+            ("pactl",["list","sink-inputs"])=>Some(current.clone()),
+            ("/usr/bin/cat",["/proc/19/stat"])=>{*probes.entry(19).or_insert(0)+=1;Some(w15_start(19,732))},
+            ("/usr/bin/cat",["/proc/20/stat"])=>{*probes.entry(20).or_insert(0)+=1;Some(w15_start(20,733))},
+            ("pactl",["set-sink-input-volume","42",gain])=>{
+                assert_eq!(*gain,"17039");writes+=1;
+                current=format!("{first}{}{other}",w37_secure_game_track(42,75,20,26));
+                Some(String::new())
+            }
+            _=>panic!("unexpected command {tool} {args:?}"),
+        }));
+        assert_eq!(writes,1);assert_eq!(probes,BTreeMap::from([(19,4),(20,4)]));
+        // A sibling's birth changes only at the final pre-command check.
+        // Even the separately verified selected PID must not issue a write
+        // for the retired complete cohort.
+        let mut sibling_probes=0;
+        assert!(!execute_pulse(&intent,100,||true,|tool,args| match(tool,args){
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sinks"])=>Some(W15_SINK.into()),
+            ("pactl",["list","sink-inputs"])=>Some(raw.clone()),
+            ("/usr/bin/cat",["/proc/19/stat"])=>{
+                sibling_probes+=1;
+                Some(w15_start(19,if sibling_probes==1{732}else{999}))
+            }
+            ("/usr/bin/cat",["/proc/20/stat"])=>Some(w15_start(20,733)),
+            _=>panic!("stale sibling must never write: {tool} {args:?}"),
+        }));
+        assert_eq!(sibling_probes,2);
+        let new=w37_secure_game_track(44,77,19,51);
+        let expanded=w33_observed(&format!("{current}{new}"));
+        let expanded=w37_live_game(&expanded);
+        assert!(intent.authorize(expanded).is_none(),"member changes revoke the exact old gesture");
+        let (expanded_tracks,expanded_cohort)=steam_multi_candidates(42,expanded).unwrap();
+        let old_muted=expanded_tracks.iter().find(|row|row.stream_id=="41").unwrap();
+        let new_unmuted=expanded_tracks.iter().find(|row|row.stream_id=="44").unwrap();
+        assert_eq!(old_muted.observed_pulse_mute(),Some(true));
+        assert_eq!(new_unmuted.observed_pulse_mute(),Some(false));
+        assert!(dedicated_mute_confirmed(old_muted,expanded.backend,select_bound_cohort(
+            BindingKind::Steam(42),expanded,old_muted,Some(expanded_cohort.clone())).as_ref()));
+        assert!(!dedicated_mute_confirmed(new_unmuted,expanded.backend,select_bound_cohort(
+            BindingKind::Steam(42),expanded,new_unmuted,Some(expanded_cohort.clone())).as_ref()));
+        let old_generation=proof.generation;
+        let old_observation=proof.read(&cohort,refreshed).unwrap();
+        proof.select(Some(expanded_cohort.clone()));
+        proof.accept(old_generation,old_observation,refreshed);
+        assert!(proof.read(&expanded_cohort,refreshed).is_none(),"late old group proof cannot re-arm new membership");
+        let mut swapped=raw.clone();
+        swapped=swapped.replace("object.serial = \"75\"","object.serial = \"997\"");
+        let swapped=w33_observed(&swapped);
+        assert!(intent.authorize(w37_live_game(&swapped)).is_none());
+        let changed=Publication{owner:Some(AudioScope{login:6,..w15_owner()}),..latest};
+        assert!(intent.authorize(changed).is_none());
+    }
+
+    #[test]
+    fn w52_qam_multi_game_probes_reserve_full_set_within_original_budget() {
+        let prefix:String=(100..116).map(|pid|w33_track(pid,Some(u64::from(pid)),pid,Some(pid),23)).collect();
+        let a=w37_secure_game_track(41,74,19,38);
+        let b=w37_secure_game_track(42,75,20,21);
+        let mut probes=Vec::new();
+        let raw=format!("{prefix}{b}{a}");
+        let streams=observe_pulse_tracks(&mut |tool,args| match(tool,args){
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sinks"])=>Some(W15_SINK.into()),
+            ("pactl",["list","sink-inputs"])=>Some(raw.clone()),
+            ("/usr/bin/cat",[path])=>{
+                probes.push(path.to_string());
+                match *path{"/proc/19/stat"=>Some(w15_start(19,732)),"/proc/20/stat"=>Some(w15_start(20,733)),_=>None}
+            }
+            _=>panic!("unrecognized synthetic probe"),
+        },Some(PulsePriority::Playing(w15_owner()))).unwrap();
+        assert_eq!(streams.len(),18);
+        assert_eq!(probes.len(),MAX_MULTI_PROCESSES);
+        assert_eq!(probes.iter().collect::<BTreeSet<_>>().len(),MAX_MULTI_PROCESSES);
+        assert_eq!(probes[..2].iter().map(String::as_str).collect::<Vec<_>>(),["/proc/19/stat","/proc/20/stat"]);
+        assert!(steam_cohort(42,w37_live_game(&streams)).is_none());
+        assert!(steam_multi_candidates(42,w37_live_game(&streams)).is_some());
+    }
+
+    #[test]
+    fn w52_qam_multi_game_real_gate_retains_track_focus_but_retires_membership() {
+        let a=w37_secure_game_track(41,74,19,38);
+        let b=w37_secure_game_track(42,75,20,21);
+        let streams=w33_observed(&format!("{b}{a}"));
+        let latest=w37_live_game(&streams);
+        let (tracks,cohort)=steam_multi_candidates(42,latest).unwrap();
+        let selected=select_bound_cohort(BindingKind::Steam(42),latest,tracks[1],Some(cohort.clone())).unwrap();
+        let _both=SyntheticMultiWitness::new(cohort.launches.clone());
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,1080.0));
+        let mut focus=Focus::default();
+        let mut gate=Gate::default();
+        let theme=Theme::default();
+        let mut paint=|publication:Publication<'_>,delta| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                focus.current=Some(selected.row_id());focus.begin(ui,None,false);
+                let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:screen,
+                    span:Rangef::new(140.0,720.0),y:90.0,s:1.0,active:true,place:Place::Page,open_style:true};
+                result=gate.draw_live_game(&mut rows,Step{item:Some(selected.row_id()),delta},42,
+                    Some(publication),true,false);
+                rows.focus.end(&[selected.row_id()],selected.row_id());
+            });
+            out.textures_delta.clear();
+            result
+        };
+        assert!(paint(latest,0).is_none());
+        let sent=paint(latest,1).expect("proved second process, actual focused gain row");
+        assert_eq!(sent.authorize(latest),Some(("42",TrackChange::Volume(26))));
+        let back=w33_observed(&format!("{a}{b}"));
+        let back=w37_live_game(&back);
+        assert!(paint(back,0).is_none());
+        assert!(sent.active());
+        let expanded=w33_observed(&format!("{a}{b}{}",w37_secure_game_track(44,77,19,51)));
+        let expanded=w37_live_game(&expanded);
+        assert!(paint(expanded,1).is_none(),"stale step on changed inventory does not write");
+        assert!(!sent.active());
+        assert_eq!(paint(expanded,1).unwrap().authorize(expanded),Some(("42",TrackChange::Volume(26))));
     }
 
     #[test]
