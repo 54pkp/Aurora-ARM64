@@ -272,6 +272,25 @@ fn stale_or_invalid_mount_receipts_cannot_authorize_resume_or_rename() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn unavailable_disk_and_empty_staging_never_succeed_or_fallback() {
+    let internal = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("home/odin/Steam");
+    let sd_root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("run/media/odin/SD/Library");
+    for err in [
+        StorageError::Unavailable,
+        StorageError::ReadOnly,
+        StorageError::PermissionDenied,
+        StorageError::SpaceUnknown,
+        StorageError::Full,
+        StorageError::LibraryChanged,
+    ] {
+        assert_eq!(ensure_no_fallback_target(&sd_root, Err(err), &internal), Err(err));
+    }
+    assert_eq!(Space { available: 0, allocation_unit: 4096 }.require_staging([], 0), Err(StorageError::Full));
+    assert_eq!(Space { available: 8192, allocation_unit: 0 }.require_staging([], 0), Err(StorageError::SpaceUnknown));
+}
+
 /// Caller must match an existing installation to its ACF (or the task's
 /// own interrupted install) before requesting Existing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

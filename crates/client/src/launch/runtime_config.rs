@@ -2735,6 +2735,27 @@ fn registered_tool_has_arm64_payload(tool: &CompatToolRegistration) -> bool {
         .iter().any(|rel| compat_payload_evidence(root, &root.join(rel)).is_some_and(|(arm64, _)| arm64))
 }
 
+/// Resolve a fresh, explicit game pin for the native Odin session. A prior
+/// picker row, a marketing label or the architecture of the outer Steam
+/// Linux Runtime is not evidence for the tool in the current directory.
+#[cfg(any(not(windows), test))]
+pub(super) fn current_arm64_game_pin(
+    name: &str,
+    candidates: impl IntoIterator<Item = local::compat::CompatTool>,
+) -> Option<local::compat::CompatTool> {
+    let name = sanitize_tool_name(Some(name))?;
+    if is_reserved_tool_name(&name) {
+        return None;
+    }
+    let mut matching = candidates.into_iter().filter(|tool| tool_name_matches(&name, &tool.name));
+    let tool = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let registration = registered_compat_tool(&tool)?;
+    registered_tool_has_arm64_payload(&registration).then_some(tool)
+}
+
 // Only the Linux global Settings picker consumes this extra identity. The
 // established per-title/launch/installation discovery remains unchanged.
 #[cfg(target_os = "linux")]
@@ -5707,6 +5728,61 @@ mod tests {
         let mut mock_script = [0u8; 64];
         mock_script[..17].copy_from_slice(b"#!/bin/sh # ARM64");
         assert!(!is_arm64_compat_elf(&mock_script, 120));
+    }
+
+    #[test]
+    fn w53_explicit_game_pin_retry_rechecks_the_current_directory_not_the_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("synthetic-steam");
+        let custom = root.join("compatibilitytools.d");
+        let key = "proton_11-arm64";
+        let lookup = |name: &str, base: &Path| {
+            current_arm64_game_pin(name, local::compat::compat_tools_in(&root, [base.to_owned()]))
+        };
+        let resolve = |base: &Path| lookup("4628740", base);
+        let package = |base: &Path, folder: &str, name: &str, machine: u16| {
+            let dir = base.join(folder);
+            let bin = dir.join("files/bin-arm64");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{name}" {{ "display_name" "Proton (ARM64)" }} }} }}"#
+            )).unwrap();
+            std::fs::write(dir.join("proton"), b"#!/bin/sh\n").unwrap();
+            let mut elf = sample_elf(2, machine);
+            elf[20] = 1;
+            elf[32] = 64;
+            elf[52] = 64;
+            elf[54] = 56;
+            elf[56] = 1;
+            elf.resize(120, 0);
+            std::fs::write(bin.join("wine"), elf).unwrap();
+            dir
+        };
+
+        // Same label, but the ordinary x86 registration cannot satisfy an ARM pin.
+        package(&custom, "ordinary", "proton_11", 62);
+        assert!(resolve(&custom).is_none());
+        let old = package(&custom, "before", key, 62);
+        assert!(resolve(&custom).is_none()); // ARM-looking wrapper, directory and key are not proof.
+        #[cfg(not(windows))]
+        {
+            let err = super::super::odin_launch::tool(Some("4628740"), Some("proton_11"),
+                |name| lookup(name, &custom), || panic!("an explicit failed pick cannot fall back")).unwrap_err();
+            assert_eq!(super::super::proton_preflight::missing_compat_tool_name(&err), Some("4628740"));
+        }
+        // A new mounted library has the same pin under a different directory.
+        let repaired = root.join("new-library").join("compatibilitytools.d");
+        package(&repaired, "also-x86", "proton_11", 62);
+        let current = package(&repaired, "after", key, 183);
+        let selected = resolve(&repaired).expect("fresh ARM64 registration");
+        assert_eq!(selected.dir.canonicalize().unwrap(), current.canonicalize().unwrap());
+        assert_ne!(selected.dir.canonicalize().unwrap(), old.canonicalize().unwrap());
+        assert!(resolve(&custom).is_none()); // No retained directory/approval from the successful retry.
+        package(&repaired, "after", key, 62);
+        assert!(resolve(&repaired).is_none()); // Even at the same path, a replaced payload loses admission.
+        package(&repaired, "after", key, 183);
+        package(&repaired, "competing-alias", "proton11_arm64", 62);
+        assert!(resolve(&repaired).is_none()); // A documented alias cannot silently retarget the pin.
     }
 
     #[test]

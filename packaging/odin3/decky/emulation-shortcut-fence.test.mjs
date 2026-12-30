@@ -114,24 +114,29 @@ test("duplicate in-flight remove is not dispatched twice", async () => {
   c.native.resolve(true); await clear; assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 1);
 });
 
-test("out-of-order, failed, or hidden get_status never revives stale shortcuts or advances ledger", async () => {
+test("out-of-order, failed, or hidden get_status suppresses stale publication and never revives shortcuts", async () => {
   const c = setup();
   const stale = deferred(), fresh = deferred();
   const pStale = c.fence.call("get_status", [], () => stale.promise);
   const pFresh = c.fence.call("get_status", [], () => fresh.promise);
   fresh.resolve({shortcuts: {[app]: two}});
   await pFresh;
+  // Competing stale read still in flight blocks mutation before dispatch.
+  assert.throws(() => c.apps.Apps.RemoveShortcut(two));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
   stale.resolve({shortcuts: {[app]: one}});
-  await pStale;
+  await assert.rejects(pStale);
   assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
 
-  // record_shortcut bumps serial so an already in-flight get_status cannot revive the mapping.
+  // record_shortcut bumps epoch/serial so an already in-flight get_status is rejected and cannot revive the mapping.
   const inflight = deferred();
   const pInflight = c.fence.call("get_status", [], () => inflight.promise);
   await c.call("record_shortcut", app, two);
   inflight.resolve({shortcuts: {[app]: two}});
-  await pInflight;
+  await assert.rejects(pInflight);
   assert.throws(() => c.apps.Apps.RemoveShortcut(two));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
 
   // Rejected get_status clears cached mapping and rejects pending clear.
   await c.observe({[app]: one});
@@ -145,11 +150,12 @@ test("out-of-order, failed, or hidden get_status never revives stale shortcuts o
   await assert.rejects(clearing);
   assert.equal(ledger(c).length, 0);
 
-  // Hidden view ignores get_status observation.
+  // Hidden view rejects get_status publication and never accepts shortcuts.
   c.fence.setVisible(false);
-  await c.observe({[app]: one});
+  await assert.rejects(c.observe({[app]: one}));
   c.fence.setVisible(true);
   assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 1);
 });
 
 test("malformed get_status payloads and invalid clear_shortcut arguments fail closed", async () => {
@@ -355,6 +361,128 @@ test("installServices enforces emuShortcuts in both Steam-parity and strict mode
     ["remove_shortcut", {appid: one}],
   ]);
   plain.services.dispose();
+});
+
+test("pending status with recycled same ID blocks native remove before dispatch", async () => {
+  const c = setup();
+  await c.observe({[app]: one});
+  const next = deferred();
+  const pending = c.fence.call("get_status", [], () => next.promise);
+
+  // While a newer status read is in flight (recycling the same numeric ID to another app),
+  // RemoveShortcut must fail before touching native remove_shortcut.
+  assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  await assert.rejects(c.clear(app, false, null));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+  assert.equal(ledger(c).length, 0);
+
+  next.resolve({shortcuts: {other: one}});
+  await pending;
+  await assert.rejects(c.clear(app, false, null));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+  assert.equal(ledger(c).length, 0);
+});
+
+test("hide/reopen suppresses stale in-flight status publication and blocks remove without fresh status", async () => {
+  const c = setup();
+  const preHide = deferred();
+  const pPreHide = c.fence.call("get_status", [], () => preHide.promise);
+  c.fence.setVisible(false);
+  c.fence.setVisible(true);
+  preHide.resolve({shortcuts: {[app]: one}});
+  await assert.rejects(pPreHide);
+  assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+
+  // Accepted status before hide is also cleared across hide/reopen.
+  await c.observe({[app]: one});
+  c.fence.setVisible(false);
+  c.fence.setVisible(true);
+  assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+});
+
+test("A-B-A status transitions and reassigned record_shortcut never reuse an obsolete receipt", async () => {
+  // In-flight receipt invalidated by A -> B -> A status transition.
+  const c = setup();
+  await c.observe({[app]: one});
+  c.apps.Apps.RemoveShortcut(one);
+  await c.observe({[app]: two});
+  await c.observe({[app]: one});
+  const clearing = c.clear(app, false, null);
+  c.native.resolve(true);
+  await assert.rejects(clearing);
+  assert.equal(ledger(c).length, 0);
+
+  // record_shortcut for another app reusing the same numeric AppID invalidates the old mapping.
+  const c2 = setup();
+  await c2.observe({[app]: one});
+  await c2.call("record_shortcut", "other-emu", one);
+  assert.throws(() => c2.apps.Apps.RemoveShortcut(one));
+  assert.equal(c2.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+});
+
+test("delayed status failures: superseded failure preserves fresh read; latest failure stays read-only", async () => {
+  // Superseded older get_status fails late without clearing the newer accepted status.
+  const c = setup();
+  const older = deferred(), newer = deferred();
+  const pOlder = c.fence.call("get_status", [], () => older.promise);
+  const pNewer = c.fence.call("get_status", [], () => newer.promise);
+  newer.resolve({shortcuts: {[app]: one}});
+  await pNewer;
+  assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+
+  older.reject(new Error("delayed older failure"));
+  await assert.rejects(pOlder, /delayed older failure/);
+  const removal = c.apps.Apps.RemoveShortcut(one);
+  const clearing = c.clear();
+  c.native.resolve(true);
+  assert.equal(await removal, true);
+  assert.equal(await clearing, true);
+  assert.deepEqual(ledger(c), [["clear_shortcut", [app, false, null]]]);
+
+  // Latest get_status fails late: no remove while pending, and remains read-only after failure.
+  const c2 = setup();
+  await c2.observe({[app]: one});
+  const latest = deferred();
+  const pLatest = c2.fence.call("get_status", [], () => latest.promise);
+  assert.throws(() => c2.apps.Apps.RemoveShortcut(one));
+  assert.equal(c2.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+  latest.reject(new Error("delayed latest failure"));
+  await assert.rejects(pLatest, /delayed latest failure/);
+  assert.throws(() => c2.apps.Apps.RemoveShortcut(one));
+  assert.equal(c2.calls.filter(([k]) => k === "remove_shortcut").length, 0);
+});
+
+test("local removal receipt stays separate from backend clear/readback with no auto-retry", async () => {
+  // After backend clear succeeds, local mapping is dropped until a fresh get_status readback.
+  const c = setup();
+  await c.observe({[app]: one});
+  const removal = c.apps.Apps.RemoveShortcut(one);
+  const clearing = c.clear();
+  c.native.resolve(true);
+  assert.equal(await removal, true);
+  assert.equal(await clearing, true);
+  assert.throws(() => c.apps.Apps.RemoveShortcut(one));
+  assert.equal(c.calls.filter(([k]) => k === "remove_shortcut").length, 1);
+
+  // If backend clear fails after local native removal succeeds, do not auto-retry and require fresh readback.
+  const c2 = setup();
+  await c2.observe({[app]: one});
+  const rem2 = c2.apps.Apps.RemoveShortcut(one);
+  let clearAttempts = 0;
+  const failingClear = c2.fence.call("clear_shortcut", [app, false, null], () => {
+    clearAttempts++;
+    return Promise.reject(new Error("backend clear failed"));
+  });
+  c2.native.resolve(true);
+  assert.equal(await rem2, true);
+  await assert.rejects(failingClear, /backend clear failed/);
+  assert.equal(clearAttempts, 1);
+  assert.throws(() => c2.apps.Apps.RemoveShortcut(one));
+  await assert.rejects(c2.clear());
+  assert.equal(c2.calls.filter(([k]) => k === "remove_shortcut").length, 1);
 });
 
 test("stock actual archive call sites against real compatibility API", {skip: !process.env.AURORA_EMULATION_ARCHIVE}, async () => {

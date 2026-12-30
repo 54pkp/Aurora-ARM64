@@ -1,4 +1,4 @@
-use super::{APP, Checked, DENY, DEPOT, GID, Link, decode, installed, require, validate_graph};
+use super::{Checked, DENY, DEPOT, GID, Link, decode, installed, require, validate_graph};
 use crate::download::{InstallRequest, odin};
 use rustix::fs::{openat2, symlinkat, readlinkat, Mode, OFlags, ResolveFlags, CWD};
 use std::{collections::{BTreeMap, HashSet}, fs::File, io::{self, Read},
@@ -246,13 +246,45 @@ pub fn repair_lepton_rootfs(steam_root: &Path, library: &Path, apply: bool) -> C
 }
 
 
+fn cache_evidence(cache: &File, expected: &[u8]) -> Checked<()> {
+    let name = CACHE.strip_prefix("depotcache/").ok_or(DENY)?;
+    let (pin, id, raw) = source(cache, name)?;
+    require(pin.metadata().map_err(|_| DENY)?.nlink() == 1 && raw.as_slice() == expected
+        && stamp(&lookup(cache, name).map_err(|_| DENY)?)? == id)
+}
+
+/// The reviewed manifest is required evidence, not an optional cache, for
+/// this specific Lepton install. Run only after real link finalization under
+/// the same library writer; never repair an arbitrary or newer manifest here.
+pub(in crate::download) fn prepare_install_evidence(
+    req: &InstallRequest, manifests: &[depot::Manifest],
+) -> depot::Result<Option<(u32, u64)>> {
+    if !super::reviewed_install(req.app_id, manifests.iter().map(|m| (m.depot, m.gid))) {
+        return Ok(None);
+    }
+    let checked = || -> Checked<&depot::Manifest> {
+        require(uid() != 0 && uid() == unsafe { libc::getuid() })?;
+        require(manifests.iter().filter(|m| m.depot == DEPOT).count() == 1)?;
+        manifests.iter().find(|m| m.depot == DEPOT && m.gid == GID).ok_or_else(|| DENY.into())
+    };
+    let manifest = checked().map_err(depot::Error::Format)?;
+    let expected = manifest.to_bytes();
+    decode(&expected).map_err(depot::Error::Format)?;
+    // The cache directory is pinned by the checked root helper. Reuse the
+    // exact same safe file reader as repair, and compare the named anchor.
+    odin::cache_required_manifest(req, manifest, |cache| {
+        cache_evidence(cache, &expected).map_err(depot::Error::Format)
+    })?;
+    Ok(Some((DEPOT, GID)))
+}
+
 /// Extract only the reviewed links from the regular-file planner. Keep the
 /// full manifest for the depotcache, .acf and resume fingerprint.
 pub(in crate::download) fn install_plan(
     req: &InstallRequest, folder: &str, writer: &std::sync::Arc<File>, jobs: &mut [depot::DepotJob],
     retained: Option<&HashSet<String>>,
 ) -> Checked<Option<depot::install::RecordedFinish>> {
-    if req.app_id != APP || !jobs.iter().any(|j| j.depot == DEPOT && j.manifest.gid == GID) {
+    if !super::reviewed_install(req.app_id, jobs.iter().map(|j| (j.depot, j.manifest.gid))) {
         return Ok(None);
     }
     require(folder == "Lepton" && uid() != 0 && uid() == unsafe { libc::getuid() })?;
@@ -294,6 +326,27 @@ pub(in crate::download) fn install_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_m28w_cache_evidence_requires_exact_bytes_and_nonaliased_named_entry() {
+        // No real depot or manifest; exercise the native production readback
+        // against a fresh synthetic directory and bytes only.
+        let temp = tempfile::tempdir().unwrap();
+        let cache = root(&temp.path().canonicalize().unwrap()).unwrap();
+        let path = temp.path().join(CACHE.strip_prefix("depotcache/").unwrap());
+        let expected = b"synthetic reviewed manifest bytes";
+        assert!(cache_evidence(&cache, expected).is_err());
+        fs::write(&path, b"wrong").unwrap();
+        assert!(cache_evidence(&cache, expected).is_err());
+        fs::write(&path, expected).unwrap();
+        assert!(cache_evidence(&cache, expected).is_ok());
+        fs::hard_link(&path, temp.path().join("alias")).unwrap();
+        assert!(cache_evidence(&cache, expected).is_err());
+        let alternate = tempfile::tempdir().unwrap();
+        let alternate_cache = root(&alternate.path().canonicalize().unwrap()).unwrap();
+        symlink(&path, alternate.path().join(CACHE.strip_prefix("depotcache/").unwrap())).unwrap();
+        assert!(cache_evidence(&alternate_cache, expected).is_err());
+    }
 
     #[test]
     fn w52_lepton_link_creation_keeps_capacity_and_interruption_typed() {

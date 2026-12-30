@@ -38,7 +38,7 @@ function fixture(t) {
       fn();
     }
   }
-  const install = () => installTransport(scope, () => {});
+  const install = bridge => installTransport(scope, () => {}, bridge);
   install();
   return {scope, install, takeDue, drain, advance(ms) { now += ms; }};
 }
@@ -102,6 +102,62 @@ test("replacement during error dispatch suppresses stale callbacks and retries",
   assert.deepEqual(events, []);
   const retired = new Old("wss://fixture.invalid/a");
   assert.equal(retired.readyState, retired.CLOSED);
+});
+
+test("explicit close wins clean host echo but view dispose retires a queued local terminal callback", t => {
+  const clock = fixture(t);
+  const opened = [], closed = [];
+  const controller = clock.install({
+    local: {url:"ws://localhost:8887/",readOnly:true},
+    open: id => opened.push(id), send: () => {}, close: id => closed.push(id),
+  });
+  const socket = new clock.scope.WebSocket("ws://localhost:8887/");
+  const events = observe(socket);
+  const flags=[];
+  socket.addEventListener("close", e => flags.push(e.wasClean));
+  controller.receive({id: opened[0], event:"open"});
+  socket.close();
+  controller.receive({id: opened[0], event:"close",code:1001,clean:true});
+  assert.equal(socket.readyState,socket.CLOSING);
+  clock.drain();
+  assert.deepEqual(events,["open",["close",1000,socket.CLOSED]]);
+  assert.deepEqual(flags,[true]);
+
+  const pending = new clock.scope.WebSocket("ws://localhost:8887/");
+  const pendingEvents = observe(pending);
+  controller.receive({id:opened[1],event:"open"});
+  pending.close();
+  controller.receive({id:opened[1],event:"close",code:1001,clean:true});
+  const alreadyQueued=clock.takeDue();
+  assert.equal(typeof alreadyQueued,"function");
+  controller.dispose();
+  alreadyQueued();
+  clock.drain();
+  assert.equal(pending.readyState,pending.CLOSED);
+  assert.deepEqual(pendingEvents,["open"],"disposed view suppresses queued terminal callbacks");
+  assert.deepEqual(closed,opened);
+});
+
+test("throwing open retires immediately and view dispose suppresses its queued failure and new opens", t => {
+  const clock = fixture(t);
+  let opens=0;
+  const controller=clock.install({
+    local:{url:"ws://localhost:8887/",readOnly:true},
+    open:()=>{opens++;throw Error("mock channel failed");}, send:()=>{},close:()=>{},
+  });
+  const socket=new clock.scope.WebSocket("ws://localhost:8887/");
+  const events=observe(socket);
+  assert.equal(socket.readyState,socket.CONNECTING);
+  const alreadyQueued=clock.takeDue();
+  assert.equal(typeof alreadyQueued,"function");
+  controller.dispose();
+  alreadyQueued();
+  clock.drain();
+  assert.deepEqual(events,[]);
+  assert.equal(socket.readyState,socket.CLOSED);
+  const retired=new clock.scope.WebSocket("ws://localhost:8887/");
+  assert.equal(retired.readyState,retired.CLOSED);
+  assert.equal(opens,1);
 });
 
 test("loopback fetch AbortSignal and ReadableStream.cancel() immediately send loopback_stream_close", async () => {

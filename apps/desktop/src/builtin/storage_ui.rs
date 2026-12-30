@@ -59,13 +59,14 @@ mod volumes {
     // still performs its own checks. Never dispatch from a refresh callback.
     pub(super) fn confirm(
         ui: &Ui, ctx: &mut Ctx, picker: &mut Picker, path: &Path, selected: &Result<LibraryId, StorageError>,
+        required: Option<u64>,
     ) -> bool {
         let checked = (|| {
             let rows = picker.rows.get().ok_or(StorageError::SpaceUnknown)?;
             let shown = pinned_bytes(rows, path, selected)?;
             let id = selected.as_ref().map_err(|e| *e)?;
             let live = local::odin_storage::recheck(path, Some(id))?.space();
-            live.require_peak(Some(0))?;
+            live.require_peak(required)?;
             Ok::<_, StorageError>(live.available == shown)
         })();
         match checked {
@@ -248,22 +249,22 @@ impl MoveDialog {
                             Ok(id) => {
                                 self.target = Ok(id);
                                 ctx.act(Action::ReloadLocal);
+                                apply_destination_choice(&mut self.libraries, &mut self.dest, p, true);
                             }
                             Err(e) => {
                                 ctx.toast(super::library::install_storage::message(e));
-                                return;
                             }
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        if let Err(e) = local::add_library(&p) {
-                            ctx.toast(format!("{}: {e}", p.display()));
-                        } else {
-                            ctx.act(Action::ReloadLocal);
+                        match local::add_library(&p) {
+                            Ok(()) => {
+                                ctx.act(Action::ReloadLocal);
+                                apply_destination_choice(&mut self.libraries, &mut self.dest, p, true);
+                            }
+                            Err(e) => {
+                                ctx.toast(format!("{}: {e}", p.display()));
+                            }
                         }
-                        if !self.libraries.iter().any(|l| same_move_library(l, &p)) {
-                            self.libraries.push(p.clone());
-                        }
-                        self.dest = Some(p);
                     }
                 }
             }
@@ -274,7 +275,7 @@ impl MoveDialog {
             ui.add_space(8.0);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let may_rename = self.source.as_ref().ok().zip(self.target.as_ref().ok())
-                .is_some_and(|(from, to)| from.mount_point() == to.mount_point());
+                .is_some_and(|(from, to)| from.shares_rename_domain(to));
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let may_rename = false;
             if need > 0 {
@@ -326,8 +327,9 @@ impl MoveDialog {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if self.target.is_err() || local::odin_storage::scanned_library(&dest_library) != self.target {
                 ctx.toast(t!("Storage or session changed. Review the move again."));
-                // A newly chosen library can still be waiting for its discovery snapshot.
-                return !ctx.local.libraries.contains(&dest_library);
+                let mut choice = dest_library.clone();
+                self.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut choice, true);
+                return true;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if library_contains_game(ctx.local.installations.iter(), app, &dest_library) {
@@ -335,12 +337,19 @@ impl MoveDialog {
                 return true;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !volumes::confirm(ui, ctx, &mut self.picker, &dest_library, &self.target) {
+            let same_mount_preflight = self.source.as_ref().ok().zip(self.target.as_ref().ok())
+                .is_some_and(|(from, to)| from.shares_rename_domain(to));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !volumes::confirm(
+                ui,
+                ctx,
+                &mut self.picker,
+                &dest_library,
+                &self.target,
+                move_preflight_required_bytes(need, same_mount_preflight),
+            ) {
                 return true;
             }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let same_mount_preflight = self.source.as_ref().ok().zip(self.target.as_ref().ok())
-                .is_some_and(|(from, to)| from.mount_point() == to.mount_point());
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let same_mount_preflight = false;
             let running_apps: Vec<AppId> = ctx.state.playing.into_iter().chain(ctx.state.launching).collect();
@@ -644,22 +653,22 @@ impl RestoreDialog {
                         Ok(id) => {
                             self.selection = Ok(id);
                             ctx.act(Action::ReloadLocal);
+                            apply_destination_choice(&mut self.libraries, &mut self.dest_library, p, true);
                         }
                         Err(e) => {
                             ctx.toast(super::library::install_storage::message(e));
-                            return;
                         }
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    if let Err(e) = local::add_library(&p) {
-                        ctx.toast(format!("{}: {e}", p.display()));
-                    } else {
-                        ctx.act(Action::ReloadLocal);
+                    match local::add_library(&p) {
+                        Ok(()) => {
+                            ctx.act(Action::ReloadLocal);
+                            apply_destination_choice(&mut self.libraries, &mut self.dest_library, p, true);
+                        }
+                        Err(e) => {
+                            ctx.toast(format!("{}: {e}", p.display()));
+                        }
                     }
-                    if !self.libraries.iter().any(|l| same_move_library(l, &p)) {
-                        self.libraries.push(p.clone());
-                    }
-                    self.dest_library = Some(p);
                 }
             }
 
@@ -715,7 +724,14 @@ impl RestoreDialog {
                 _ => return true,
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !volumes::confirm(ui, ctx, &mut self.picker, &dest_library, &self.selection) {
+            if !volumes::confirm(
+                ui,
+                ctx,
+                &mut self.picker,
+                &dest_library,
+                &self.selection,
+                Some(selection.1.total_bytes),
+            ) {
                 return true;
             }
             ctx.send(Command::RestoreGame {
@@ -803,6 +819,21 @@ fn storage_block(state: &client::State, app: AppId) -> Option<&'static str> {
         return Some(t!("Wait for the download to finish first."));
     }
     (state.moving.contains_key(&app) || state.backing_up.contains_key(&app)).then(|| t!("Busy"))
+}
+
+fn apply_destination_choice(
+    libraries: &mut Vec<PathBuf>,
+    dest: &mut Option<PathBuf>,
+    candidate: PathBuf,
+    accepted: bool,
+) {
+    if !accepted {
+        return;
+    }
+    if !libraries.iter().any(|l| same_move_library(l, &candidate)) {
+        libraries.push(candidate.clone());
+    }
+    *dest = Some(candidate);
 }
 
 fn library_contains_game<'a>(mut rows: impl Iterator<Item = &'a InstalledGame>, app: AppId, root: &Path) -> bool {
@@ -902,6 +933,24 @@ fn move_preflight_headroom_and_shader_cache_formatting() {
     assert_eq!(format_shader_cache_row(0), None);
     let row = format_shader_cache_row(256 * 1024 * 1024).expect("non-zero shader cache");
     assert!(row.contains(t!("Shader cache")));
+}
+
+#[cfg(test)]
+#[test]
+fn failed_destination_registration_preserves_existing_target_selection() {
+    let original = PathBuf::from("/mnt/sd/SteamLibrary");
+    let failed = PathBuf::from("/mnt/readonly/BadLibrary");
+    let mut libraries = vec![original.clone()];
+    let mut dest = Some(original.clone());
+
+    apply_destination_choice(&mut libraries, &mut dest, failed.clone(), false);
+    assert_eq!(libraries, vec![original.clone()]);
+    assert_eq!(dest, Some(original.clone()));
+
+    let added = PathBuf::from("/mnt/usb/SteamLibrary");
+    apply_destination_choice(&mut libraries, &mut dest, added.clone(), true);
+    assert_eq!(libraries, vec![original, added.clone()]);
+    assert_eq!(dest, Some(added));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]

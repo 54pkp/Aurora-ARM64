@@ -32,27 +32,29 @@ pub(crate) fn admit<T>(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn local_now() -> Option<LocalClockTime> {
-    refresh_local_rules();
+    refresh_local_zone()?;
     let local = local_parts(unix_now()?)?;
     if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return None; }
     Some(LocalClockTime { hour: local.tm_hour as u8, minute: local.tm_min as u8 })
 }
 
+// Refresh only the process's read cache, just as the native civil-time
+// readback does. No setenv, timedate1, device time writes, or scheduling I/O.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn refresh_local_zone() -> Option<()> {
+    unsafe extern "C" { fn tzset(); }
+    if std::env::var_os("TZ").is_none() && std::fs::metadata("/etc/localtime").is_err() {
+        return None;
+    }
+    // SAFETY: tzset has no arguments and refreshes libc's own local rules.
+    // We neither mutate the environment nor write the timezone configuration.
+    unsafe { tzset(); }
+    Some(())
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn unix_now() -> Option<i64> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
-}
-
-/// Refresh libc's process-local view before a schedule observation. The
-/// reentrant conversion alone may retain the timezone of this long-lived
-/// actor after the host replaces /etc/localtime. Do not set TZ or the clock.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn refresh_local_rules() {
-    unsafe extern "C" {
-        fn tzset();
-    }
-    // SAFETY: no arguments or caller-owned pointers; libc refreshes its rules.
-    unsafe { tzset() };
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -69,6 +71,30 @@ fn local_parts(unix: i64) -> Option<libc::tm> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn offset_at(unix: i64) -> Option<i32> { local_parts(unix)?.tm_gmtoff.try_into().ok() }
+
+// Preserve the exact offset (and seconds when supplied), since a repeated
+// local hour can have two separate real deadlines. Never parse this label
+// back to a UTC timestamp or use it as an admission input.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn planned_local_label(date: (i32, i32, i32), clock: (i32, i32, i32), offset: i32) -> Option<String> {
+    let (year, month, day) = date;
+    let (hour, minute, second) = clock;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second)
+        || !(-86_400..86_400).contains(&offset) {
+        return None;
+    }
+    let time = if second == 0 { format!("{hour:02}:{minute:02}") }
+        else { format!("{hour:02}:{minute:02}:{second:02}") };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let magnitude = offset.unsigned_abs();
+    let hours = magnitude / 3600;
+    let minutes = magnitude % 3600 / 60;
+    let seconds = magnitude % 60;
+    let zone = if seconds == 0 { format!("UTC{sign}{hours:02}:{minutes:02}") }
+        else { format!("UTC{sign}{hours:02}:{minutes:02}:{seconds:02}") };
+    Some(format!("{year:04}-{month:02}-{day:02} {time} ({zone})"))
+}
 
 fn plan_window(policy: &ThrottlePolicy) -> Option<(u16, u16)> {
     let w = policy.allowed_window?;
@@ -183,16 +209,24 @@ impl AutomaticUpdateBook {
         let (policy, rev) = super::automatic_plan_policy();
         if policy.allowed_window != Some(expected) { return None; }
         let now = unix_now()?;
-        // Do not refresh for an unrelated row with no live booking. A single
-        // reading also does not need to refresh for each offset comparison.
+        // Do not touch the system clock on repaint, do not refresh for an
+        // unrelated row with no live booking, and do not choose an alternate
+        // booking. Refresh zone rules once at the actual read boundary.
         let refreshed = std::cell::OnceCell::new();
-        let plan = self.booked(owner, epoch, app, library, release, (&policy, rev), now, |at| {
-            refreshed.get_or_init(refresh_local_rules);
-            offset_at(at)
-        })?;
+        let offset = |unix| {
+            (*refreshed.get_or_init(refresh_local_zone))?;
+            offset_at(unix)
+        };
+        let plan = self.booked(owner, epoch, app, library, release, (&policy, rev), now, offset)?;
         if !plan.target.as_ref()?.matches_update_volume(volume) { return None; }
         let t = local_parts(plan.opening.unix)?;
-        Some(format!("{:04}-{:02}-{:02} {:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min))
+        let local_offset: i32 = t.tm_gmtoff.try_into().ok()?;
+        if local_offset != plan.opening.expected_offset() { return None; }
+        planned_local_label(
+            (t.tm_year.checked_add(1900)?, t.tm_mon.checked_add(1)?, t.tm_mday),
+            (t.tm_hour, t.tm_min, t.tm_sec),
+            local_offset,
+        )
     }
 
     pub fn revoke(&mut self, app: model::AppId) {
@@ -297,11 +331,9 @@ impl DeferredAutomatic {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn arm_current(&mut self) -> bool {
-        let Some(now) = unix_now() else { self.unplan(); return false; };
         let (policy, rev) = super::automatic_plan_policy();
-        if plan_window(&policy).is_some() {
-            refresh_local_rules();
-        }
+        if plan_window(&policy).is_none() { self.unplan(); return false; }
+        let Some(now) = refresh_local_zone().and_then(|()| unix_now()) else { self.unplan(); return false; };
         self.arm((&policy, rev), now, offset_at)
     }
 
@@ -356,6 +388,47 @@ mod tests {
         for trigger in [DownloadTriggerKind::Manual, DownloadTriggerKind::AdmittedBackground] {
             assert!(evaluate_throttle(&p, &ThrottleContext { trigger, ..Default::default() }).is_allowed());
         }
+    }
+
+    #[test]
+    fn m28y_repeated_local_hour_readout_distinguishes_exact_booked_instants() {
+        let date = (2026, 11, 1);
+        assert_eq!(planned_local_label(date, (1, 30, 0), -4*3600).as_deref(),
+            Some("2026-11-01 01:30 (UTC-04:00)"));
+        assert_eq!(planned_local_label(date, (1, 30, 0), -5*3600).as_deref(),
+            Some("2026-11-01 01:30 (UTC-05:00)"));
+        assert_eq!(planned_local_label(date, (2, 30, 17), 1800).as_deref(),
+            Some("2026-11-01 02:30:17 (UTC+00:30)"));
+        assert_eq!(planned_local_label(date, (4, 10, 5), -12617).as_deref(),
+            Some("2026-11-01 04:10:05 (UTC-03:30:17)"));
+        assert_eq!(planned_local_label(date, (1, 30, 0), i32::MIN), None);
+    }
+
+    #[test]
+    fn m28y_actor_and_readback_retire_discontinuity_even_with_same_endpoint_offsets() {
+        let scope = sample_scope(); let release = release(77);
+        let mut book = AutomaticUpdateBook::default();
+        let offer = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
+        let mut candidate = DeferredAutomatic::new(scope, offer.clone(), native_request(), release.clone());
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(3, 4)), ..Default::default() };
+        let rule = (&policy, 1);
+        let old = |u| Some(if u < 2*3600 + 1700 { 0 } else { 3600 });
+        let new = |u| Some(if u < 2*3600 { 0 } else { 3600 });
+        assert!(candidate.arm(rule, 3600, old));
+        let read = |now, offset: fn(i64) -> Option<i32>| {
+            book.booked(scope.owner, scope.login_epoch, 42, Path::new("fixture-library"), &release, rule, now, offset)
+                .map(|plan| plan.opening.unix)
+        };
+        assert_eq!(read(3600, old), Some(2*3600+1700));
+        assert_eq!(read(3660, new), None);
+        assert!(candidate.arm(rule, 3660, new));
+        let confirmed = 2*3600;
+        assert_eq!(read(3660, new), Some(confirmed));
+        assert_eq!(candidate.deadline(), std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(confirmed as u64)));
+        assert_eq!(read(confirmed, new), None);
+        assert!(!candidate.arm(rule, confirmed, new));
+        assert!(offer.current(scope, 42, Some(&release)));
+        assert!(candidate.deadline().is_none());
     }
 
     #[test]

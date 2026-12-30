@@ -2707,9 +2707,16 @@ pub(crate) async fn run_tracked_frozen(
     }
     // platform_for must see the pre-operation on-disk set, not the resulting
     // retained depots (which may include other platforms).
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let required = lepton::publish_after_evidence(
+        || lepton::prepare_install_evidence(&req, &manifests).map_err(Failure::from),
+        || write_app_manifest(&req, &app, &folder, &installed, need, owner,
+            platform_for(&app, &req, &on_disk)).map_err(Failure::from),
+    )?;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     write_app_manifest(&req, &app, &folder, &installed, need, owner, platform_for(&app, &req, &on_disk))?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    odin::cache_manifests(&req, &manifests);
+    odin::cache_manifests(&req, &manifests, required);
     Ok(report)
 }
 

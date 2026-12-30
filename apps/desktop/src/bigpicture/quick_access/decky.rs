@@ -237,6 +237,7 @@ pub(super) struct Panel {
     picker_probe: Option<Receiver<Option<PickerInstallScope>>>,
     picker_checking_same_root: bool,
     picker_refresh_focus: Option<PickerFocusAnchor>,
+    picker_wait_feedback: Option<Id>,
     aux: PanelAux,
     snapshot_rev: u64,
     overlap_key: Option<(Option<u32>, u64, client::perf_profile::PerformanceProfile, model::SteamId, bool)>,
@@ -660,6 +661,7 @@ impl Panel {
         self.picker_refresh_focus = None;
         self.picker_probe = None;
         self.picker_checking_same_root = false;
+        self.picker_wait_feedback = None;
         self.collection_disclosure = None;
         self.tech_review = None;
         self.host = None;
@@ -704,6 +706,7 @@ impl Panel {
                 self.picker_install = None;
                 self.picker_probe = None;
                 self.picker_checking_same_root = false;
+                self.picker_wait_feedback = None;
                 self.picker_refresh_focus = None;
             }
         } else {
@@ -751,6 +754,7 @@ impl Panel {
         let (probe_tx, probe_rx) = mpsc::channel();
         self.picker_probe = Some(probe_rx);
         self.picker_checking_same_root = false;
+        self.picker_wait_feedback = None;
         let isolated = isolated_probe();
         let task = f.app._rt.spawn(async move {
             let (mut local, mut aux) = tokio::task::spawn_blocking(|| {
@@ -893,6 +897,7 @@ impl Panel {
         self.aux = aux;
         self.picker_probe = None;
         self.picker_checking_same_root = false;
+        self.picker_wait_feedback = None;
         // Even an unchanged order replaces the checking header and makes
         // rows actionable again. Input aimed at the loading pass must expire.
         self.picker_input_fence = true;
@@ -1290,12 +1295,8 @@ impl Panel {
                         && self.picker_checking_same_root && context_ready
                         && !snapshot.local.unavailable
                     {
-                        for plugin in &snapshot.local.plugins {
-                            if plugin.status == Status::Disabled {
-                                continue;
-                            }
-                            let _ = plugin_row(body, plugin, true, self.row_cache.entry(plugin_id(plugin)).or_default());
-                        }
+                        pending_picker_rows(body, &snapshot.local, true, &mut self.row_cache,
+                            block_picker_action, &mut self.picker_wait_feedback);
                     }
                     None
                 });
@@ -1306,9 +1307,8 @@ impl Panel {
                 && self.picker_checking_same_root && context_ready
                 && !snapshot.local.unavailable
             {
-                for plugin in &snapshot.local.plugins {
-                    let _ = plugin_row(rows, plugin, false, self.row_cache.entry(plugin_id(plugin)).or_default());
-                }
+                pending_picker_rows(rows, &snapshot.local, false, &mut self.row_cache,
+                    block_picker_action, &mut self.picker_wait_feedback);
             }
             return None;
         }
@@ -1363,14 +1363,20 @@ impl Panel {
             && !self.fixture
             && !self.steam_reserved()
             && !isolated_probe();
-        let status_notice = match self.loader_condition() {
-            Some(loader::standard::LoaderCondition::NotInstalled) => Some(t!("Decky Loader is not installed.")),
+        let condition = self.loader_condition();
+        let not_installed = matches!(condition, Some(loader::standard::LoaderCondition::NotInstalled));
+        let status_notice = match condition {
+            Some(loader::standard::LoaderCondition::NotInstalled) => Some(if installed.unavailable {
+                t!("Decky Loader is not installed.")
+            } else {
+                condition_error_text(loader::standard::LoaderCondition::NotInstalled)
+            }),
             Some(loader::standard::LoaderCondition::Stopped) => Some(t!("Decky Loader is not running.")),
             Some(loader::standard::LoaderCondition::Unreachable) => Some(t!("Could not connect to Decky Loader.")),
             Some(loader::standard::LoaderCondition::Other(Failure::Version)) => Some(t!("The local Decky plugin folder could not be verified.")),
             _ => self.status_notice(),
         };
-        match render_picker_body(
+        match render_picker_body(not_installed,
             rows,
             installed,
             snapshot.runtime.is_ok(),
@@ -2267,8 +2273,46 @@ fn steam_inventory_note(rows: &mut DrawerRows<'_>, text: &str) {
     rows.y = rect.bottom() + 8.0 * s;
 }
 
+/// Cached rows keep the same manifest identity while a verified-root refresh
+/// is pending, but accepting A/pointer only produces a local waiting receipt.
+/// No pending activation is stored as a navigation intent or replayed.
+fn pending_picker_rows(
+    rows: &mut DrawerRows<'_>, installed: &Inventory, steam_picker: bool,
+    row_cache: &mut std::collections::HashMap<Id, RowMetrics>, blocked: bool,
+    feedback: &mut Option<Id>,
+) {
+    for plugin in &installed.plugins {
+        if steam_picker && plugin.status == Status::Disabled { continue; }
+        let id = plugin_id(plugin);
+        if plugin_row_state(rows, plugin, steam_picker, row_cache.entry(id).or_default(), true)
+            && rows.active && !blocked && !rows.ui.ctx().will_discard()
+        {
+            if *feedback != Some(id) {
+                *feedback = Some(id);
+                rows.ui.ctx().request_repaint();
+            }
+        }
+        if *feedback == Some(id) {
+            // Same existing localized status, near the attempted row rather
+            // than only a header that can be scrolled offscreen.
+            rows.note(&pending_picker_feedback_text());
+        }
+    }
+}
+
+fn pending_picker_feedback_text() -> String {
+    format!("{} — {}", t!("Unavailable"), t!("Checking installed plugins and Decky Loader…"))
+}
+
+fn loader_setup_steps() -> String {
+    // Read-only guidance using existing localized action labels. Decky Loader
+    // setup is external; the only native action offered here is Refresh.
+    format!("{} Decky Loader → {}", t!("Install"), t!("Refresh"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_picker_body(
+    not_installed: bool,
     rows: &mut DrawerRows<'_>,
     installed: &Inventory,
     runtime_ok: bool,
@@ -2283,7 +2327,15 @@ fn render_picker_body(
     returning: bool,
     local_scan_empty: bool,
 ) -> PickerAction {
-    let projection_notice = (!runtime_ok).then(|| {
+    // A positive absence classification is not an unknown visibility failure.
+    // A complete local folder scan can still provide its own separate facts.
+    let runtime_ok = runtime_ok && !not_installed;
+    let can_manage = can_manage && runtime_ok && context_ready && !fixture;
+    let offer_reconnect = offer_reconnect && !not_installed;
+    let complete_empty = !installed.unavailable && !installed.truncated
+        && installed.unreadable == 0 && installed.hidden_count == 0 && installed.plugins.is_empty();
+    let empty_actions = can_manage && complete_empty && !fixture;
+    let projection_notice = (!runtime_ok && !not_installed).then(|| {
         if !installed.plugins.is_empty() || installed.hidden_count != 0 {
             t!("Last verified plugin list. Refresh to use plugins.")
         } else {
@@ -2336,7 +2388,7 @@ fn render_picker_body(
                 _ => PickerAction::None,
             };
             if let Some(notice) = projection_notice { body.note(notice); }
-            let mut visible_count = 0usize;
+
             let mut disabled_count = 0usize;
             if context_ready && !installed.unavailable {
                 for plugin in &installed.plugins {
@@ -2344,7 +2396,7 @@ fn render_picker_body(
                         disabled_count += 1;
                         continue;
                     }
-                    visible_count += 1;
+
                     if plugin_row(body, plugin, true, row_cache.entry(plugin_id(plugin)).or_default())
                         && runtime_ok && !returning
                         && named_plugin(installed, &plugin.name).is_some()
@@ -2358,18 +2410,20 @@ fn render_picker_body(
                 body.note(t!("Loading…"));
                 return action;
             }
-            if (runtime_ok || local_scan_empty) && visible_count == 0
-                && installed.hidden_count == 0
-                && disabled_count == 0
-                && !installed.unavailable
-                && !installed.truncated
-                && installed.unreadable == 0
-            {
+            if (runtime_ok || local_scan_empty) && complete_empty {
                 body.note(if runtime_ok {
                     t!("No plugins are visible.")
                 } else {
                     t!("No Decky plugins are installed.")
                 });
+            }
+            if empty_actions {
+                if steam_muted_footer_row(body, qa_id("decky-empty-store"), icons::STORE, t!("Decky Store"), true)
+                    && !returning && action == PickerAction::None
+                { action = PickerAction::Store; }
+                if steam_muted_footer_row(body, qa_id("decky-empty-manage"), icons::GEAR, t!("Manage plugins"), true)
+                    && !returning && action == PickerAction::None
+                { action = PickerAction::Manage; }
             }
             if installed.hidden_count > 0 || disabled_count > 0 {
                 body.y += 6.0 * body.s;
@@ -2412,6 +2466,14 @@ fn render_picker_body(
                 );
                 body.y = rect.bottom() + 8.0 * s;
             }
+            if not_installed {
+                steam_inventory_note(body, &loader_setup_steps());
+                if steam_muted_footer_row(body, qa_id("decky-not-installed-refresh"), icons::REFRESH, t!("Refresh"), true)
+                    && !returning && action == PickerAction::None
+                {
+                    action = PickerAction::Refresh;
+                }
+            }
             // Only a complete directory read can be empty. In particular,
             // a discovery-limit abort is unavailable *and* truncated and
             // has no prefix of plugins to claim as displayed.
@@ -2439,6 +2501,9 @@ fn render_picker_body(
     if let Some(notice) = status_notice {
         rows.note(notice);
     }
+    if not_installed {
+        rows.note(&loader_setup_steps());
+    }
     if !installed.unavailable && !fixture {
         let filtered = filter_root_conflict_notices(overlap_notices);
         super::perf_profile::render_conflict_banners(rows, &filtered);
@@ -2450,9 +2515,7 @@ fn render_picker_body(
         if runtime_ok {
             rows.note(t!("Cannot read the local Decky plugins folder."));
         }
-    } else if installed.plugins.is_empty() && installed.unreadable == 0
-        && (runtime_ok || (local_scan_empty && !installed.truncated && installed.hidden_count == 0))
-    {
+    } else if context_ready && complete_empty && (runtime_ok || local_scan_empty) {
         rows.note(if runtime_ok {
             t!("No plugins are visible.")
         } else {
@@ -2486,6 +2549,14 @@ fn render_picker_body(
     } else {
         String::new()
     };
+    if empty_actions
+        && rows.button(qa_id("decky-empty-store"), icons::STORE, t!("Decky Store"), "", false)
+        && !returning
+    {
+        return PickerAction::Store;
+    }
+    // Aurora already has a visible Manage button. Keep its existing identity
+    // (including across a transition from empty to non-empty inventory).
     if can_manage
         && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), &manage_badge, false)
         && !returning
@@ -2637,6 +2708,10 @@ fn plugin_row_scales(width: f32, s: f32, quarantined: bool) -> (f32, f32) {
 }
 
 fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMetrics) -> bool {
+    steam_plugin_row_state(rows, plugin, item, false)
+}
+
+fn steam_plugin_row_state(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMetrics, pending: bool) -> bool {
     use crate::bigpicture::steam_skin::SpPalette;
     use crate::bigpicture::steam_ui::modals::zoo;
 
@@ -2693,7 +2768,7 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
         p.text(
             egui::pos2(chevron_x - 5.0 * chrome_scale, cy),
             Align2::CENTER_CENTER,
-            icons::CARET_RIGHT,
+            if pending { icons::REFRESH } else { icons::CARET_RIGHT },
             w::font(14.0 * chrome_scale),
             caret_ink,
         );
@@ -2713,7 +2788,14 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
 }
 
 fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, item: &mut RowMetrics) -> bool {
-    if steam_picker { return steam_plugin_row(rows, plugin, item); }
+    plugin_row_state(rows, plugin, steam_picker, item, false)
+}
+
+fn plugin_row_state(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, item: &mut RowMetrics, pending: bool) -> bool {
+    if steam_picker {
+        return if pending { steam_plugin_row_state(rows, plugin, item, true) }
+            else { steam_plugin_row(rows, plugin, item) };
+    }
     let r = rows.next_rect(70.0);
     let id = plugin_id(plugin);
     let hit = rows.tile(id, r);
@@ -2725,6 +2807,8 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, it
         let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
         let label = if quarantined {
             t!("Quarantined")
+        } else if pending {
+            t!("Loading…")
         } else {
             status_label(plugin.status)
         };
@@ -2745,7 +2829,7 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, steam_picker: bool, it
         p.text(
             r.right_center() - vec2(20.0 * s, 0.0),
             Align2::CENTER_CENTER,
-            icons::CARET_RIGHT,
+            if pending { icons::REFRESH } else { icons::CARET_RIGHT },
             w::font(17.0 * s),
             rows.theme.text_dim,
         );
@@ -7264,7 +7348,7 @@ mod tests {
                 focus.begin_drawer(ui, None, press, |_| false, false);
                 let mut rows = DrawerRows { ui, theme: &theme, focus, clip: screen,
                     span: screen.x_range(), y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true };
-                action = render_picker_body(&mut rows, &current, true, false, None,
+                action = render_picker_body(false, &mut rows, &current, true, false, None,
                     &[], &mut cache, true, true, false, true, returning, false);
             });
             out.textures_delta.clear();
@@ -7751,7 +7835,7 @@ mod tests {
                     open_style: true,
                 };
                 let y0 = rows.y;
-                action = render_picker_body(
+                action = render_picker_body(false,
                     &mut rows,
                     &installed,
                     true,
@@ -7912,7 +7996,7 @@ mod tests {
                         place: Place::Page,
                         open_style: true,
                     };
-                    let _ = render_picker_body(
+                    let _ = render_picker_body(false,
                         &mut rows,
                         &installed,
                         true,
@@ -8013,6 +8097,155 @@ mod tests {
     }
 
     #[test]
+    fn m29c_first_open_body_ctas_require_complete_empty_current_authority() {
+        use super::super::super::focus::{Focus, Place};
+        let theme = ui::Theme::default();
+        for steam in [false, true] {
+            let store_id = qa_id("decky-empty-store");
+            let manage_id = qa_id(if steam { "decky-empty-manage" } else { "decky-manage" });
+            for (inventory, runtime_ok, can_manage, context_ready, fixture, expected) in [
+                (Inventory::default(), true, true, true, false, true),
+                (Inventory::default(), true, false, true, false, false),
+                (Inventory::default(), false, true, true, false, false),
+                (Inventory::default(), true, true, false, false, false),
+                (Inventory::default(), true, true, true, true, false),
+                (Inventory { hidden_count: 1, ..Default::default() }, true, true, true, false, false),
+                (Inventory { truncated: true, ..Default::default() }, true, true, true, false, false),
+                (Inventory { unreadable: 1, ..Default::default() }, true, true, true, false, false),
+                (Inventory { unavailable: true, ..Default::default() }, true, true, true, false, false),
+                (Inventory { plugins: vec![Plugin { status: Status::Disabled, ..loaded_plugin("Synthetic disabled") }],
+                    ..Default::default() }, true, true, true, false, false),
+            ] {
+                let ctx = wave10_test_context();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 760.0));
+                let mut focus = Focus::default();
+                let mut cache = std::collections::HashMap::new();
+                for p in &inventory.plugins { cache.insert(plugin_id(p), RowMetrics { quarantined: Some(false) }); }
+                let mut draw = |focus: &mut Focus, press, returning| {
+                    let mut action = PickerAction::None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus, clip: screen,
+                            span: screen.x_range().shrink(12.0), y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                        action = render_picker_body(false, &mut rows, &inventory, runtime_ok, false, None, &[],
+                            &mut cache, steam, can_manage, fixture, context_ready, returning, false);
+                    });
+                    out.textures_delta.clear();
+                    action
+                };
+                assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+                assert_eq!(ctx.read_response(store_id).is_some(), expected);
+                if steam { assert_eq!(ctx.read_response(manage_id).is_some(), expected); }
+                if expected {
+                    assert!(ctx.read_response(manage_id).unwrap().interact_rect.is_positive());
+                    focus.current = Some(store_id);
+                    assert_eq!(draw(&mut focus, true, true), PickerAction::None);
+                    assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+                    assert_eq!(draw(&mut focus, true, false), PickerAction::Store);
+                    focus.current = Some(manage_id);
+                    assert_eq!(draw(&mut focus, false, false), PickerAction::None);
+                    assert_eq!(draw(&mut focus, true, false), PickerAction::Manage);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m29c_not_installed_uses_one_clear_readback_and_only_refresh_route() {
+        use super::super::super::focus::{Focus, Place};
+        let notice = t!("Decky Loader is not installed.");
+        let ambiguous = t!("Plugin visibility could not be verified. Refresh to retry.");
+        let inventory = Inventory { unavailable: true, ..Default::default() };
+        for steam in [false, true] {
+            let ctx = wave10_test_context();
+            let theme = ui::Theme::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 760.0));
+            let mut focus = Focus::default();
+            let mut cache = std::collections::HashMap::new();
+            let mut draw = |focus: &mut Focus, press| {
+                let mut action = PickerAction::None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus, clip: screen,
+                        span: screen.x_range().shrink(12.0), y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                    action = render_picker_body(true, &mut rows, &inventory, false, true, Some(notice),
+                        &[], &mut cache, steam, true, false, true, false, false);
+                });
+                output.textures_delta.clear();
+                let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect();
+                assert_eq!(texts.iter().filter(|&&text| text == notice).count(), 1);
+                assert!(!texts.contains(&ambiguous));
+                let steps = loader_setup_steps();
+                assert_eq!(texts.iter().filter(|&&text| text == steps.as_str()).count(), 1);
+                action
+            };
+            assert_eq!(draw(&mut focus, false), PickerAction::None);
+            for key in ["decky-empty-store", "decky-empty-manage", "decky-store", "decky-manage", "decky-reconnect"] {
+                assert!(ctx.read_response(qa_id(key)).is_none());
+            }
+            let refresh = qa_id(if steam { "decky-not-installed-refresh" } else { "decky-refresh" });
+            assert!(ctx.read_response(refresh).is_some());
+            focus.current = Some(refresh);
+            assert_eq!(draw(&mut focus, false), PickerAction::None);
+            assert_eq!(draw(&mut focus, true), PickerAction::Refresh);
+        }
+    }
+
+    #[test]
+    fn m29c_pending_row_feedback_does_not_replay_confirm_after_refresh() {
+        use super::super::super::focus::{Focus, Place};
+        let plugin = loaded_plugin("Synthetic cached plugin");
+        let id = plugin_id(&plugin);
+        let inventory = Inventory { plugins: vec![plugin.clone()], ..Default::default() };
+        let mut checking = Inventory { plugins: vec![plugin.clone()], ..Default::default() };
+        withdraw_loaded_state(&mut checking);
+        for steam in [false, true] {
+            let ctx = wave10_test_context();
+            let theme = ui::Theme::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 760.0));
+            let mut focus = Focus::default();
+            let mut cache = std::collections::HashMap::from([(id, RowMetrics { quarantined: Some(false) })]);
+            let mut feedback = None;
+            let waiting = pending_picker_feedback_text();
+            let mut draw = |focus: &mut Focus, feedback: &mut Option<Id>, pending, blocked, press| {
+                let mut action = PickerAction::None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus, clip: screen,
+                        span: screen.x_range().shrink(12.0), y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                    if pending {
+                        pending_picker_rows(&mut rows, &checking, steam, &mut cache, blocked, feedback);
+                    } else {
+                        action = render_picker_body(false, &mut rows, &inventory, true, false, None,
+                            &[], &mut cache, steam, true, false, true, blocked, false);
+                    }
+                });
+                output.textures_delta.clear();
+                let shown = output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == waiting.as_str()));
+                (action, shown)
+            };
+            assert_eq!(draw(&mut focus, &mut feedback, true, false, false), (PickerAction::None, false));
+            focus.current = Some(id);
+            assert_eq!(draw(&mut focus, &mut feedback, true, true, true), (PickerAction::None, false));
+            assert_eq!(feedback, None);
+            assert_eq!(draw(&mut focus, &mut feedback, true, false, false), (PickerAction::None, false));
+            assert_eq!(draw(&mut focus, &mut feedback, true, false, true), (PickerAction::None, true));
+            assert_eq!(feedback, Some(id));
+            assert_eq!(draw(&mut focus, &mut feedback, true, false, false), (PickerAction::None, true));
+            // Actual collect() clears the feedback and sets the fresh frame fence.
+            feedback = None;
+            assert_eq!(draw(&mut focus, &mut feedback, false, true, true), (PickerAction::None, false));
+            focus.current = Some(id);
+            assert_eq!(draw(&mut focus, &mut feedback, false, false, false), (PickerAction::None, false));
+            assert_eq!(draw(&mut focus, &mut feedback, false, false, true).0, PickerAction::Open((&plugin).into()));
+        }
+    }
+
+    #[test]
     fn w52_decky_root_scan_readout_distinguishes_empty_stopped_and_partial() {
         use super::super::super::focus::{Focus, Place};
 
@@ -8063,7 +8296,7 @@ mod tests {
                         clip: viewport, span: viewport.x_range().shrink(16.0),
                         y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true,
                     };
-                    assert_eq!(render_picker_body(
+                    assert_eq!(render_picker_body(false,
                         &mut rows, &inventory, runtime_ok, false, notice, &[],
                         &mut cache, true, true, false, context_ready, false,
                         inventory.plugins.is_empty() && !inventory.unavailable && !inventory.truncated && inventory.unreadable == 0,
@@ -8116,7 +8349,7 @@ mod tests {
                             clip: viewport, span: viewport.x_range().shrink(16.0),
                             y, s: scale, active: true, place: Place::Page, open_style: true,
                         };
-                        action = render_picker_body(
+                        action = render_picker_body(false,
                             &mut rows, &inventory, true, false, None, &[],
                             &mut cache, true, true, false, true, false, false,
                         );
@@ -8226,7 +8459,7 @@ mod tests {
                             place: Place::Page,
                             open_style: false,
                         };
-                        let _ = render_picker_body(
+                        let _ = render_picker_body(false,
                             &mut rows,
                             &installed,
                             true,
