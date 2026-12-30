@@ -1184,6 +1184,13 @@ impl Drafts {
             && self.retired_reader_frame != Some(frame)
     }
 
+    pub(super) fn accepts_emoticon_visit(
+        &self, state: &client::State, target: ChatTarget, login: u64, visit: u64, frame: u64,
+    ) -> bool {
+        self.accepts_picker_owner(state) && self.accepts_picker_edge(target, frame)
+            && self.reader.is_some_and(|r| r.login == login && r.visit == visit && r.online == state.online())
+    }
+
     fn remember_caret_mark(&mut self, target: ChatTarget, mark: DraftCaret) {
         if self.owner != 0 && self.target == Some(target) && self.suspended.is_none()
             && !self.navigation_blocked && !self.system_preedit
@@ -1197,11 +1204,12 @@ impl Drafts {
         self.remember_caret_mark(target, mark);
     }
 
-    // The picker returns a token to its existing host, which inserts after the
-    // header painted. Record the prospective caret only for the exact result;
-    // if insertion did not happen, the witness cannot move the old draft.
-    pub(super) fn remember_picker_caret(&mut self, target: ChatTarget, text: &str, caret: usize) {
-        self.remember_caret_mark(target, DraftCaret::new(text, caret));
+    // Record only the committed edit. The concrete release/Enter that chose
+    // a token must go neutral before the restored composer can confirm Send.
+    pub(super) fn finish_emoticon_pick(&mut self, target: ChatTarget, visit: u64, caret: usize) {
+        self.remember_caret(target, caret);
+        let _ = self.take_overlay_opener(target, visit, ChatOverlay::Emoticons);
+        self.retire_chat_handoff();
     }
 
     /// Before remembering the visible caret, translate the physical editor's
@@ -1835,10 +1843,10 @@ mod tests {
 
         assert!(d.try_select(Some(friend)));
         assert_eq!(d.composer_caret(friend), 2);
-        // The picker host applies exactly this later-in-the-frame edit.
+        // The picker records the caret of its already committed edit.
         let picked = "e\u{301}⭐ \u{2764}\u{fe0f}Z";
-        d.remember_picker_caret(friend, picked, 3);
         d.text = picked.into();
+        d.finish_emoticon_pick(friend, 10, 3);
         assert!(d.try_select(Some(room)));
         assert_eq!(d.composer_caret(room), 1);
         assert!(d.try_select(Some(friend)));

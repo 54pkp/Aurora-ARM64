@@ -9,7 +9,7 @@ use super::super::osk::{self, OskState};
 use super::super::paint;
 use super::super::steam_skin::SpPalette;
 use super::super::steam_ui::modals::zoo;
-use super::super::{BigPicture, Frame};
+use super::super::{BigPicture, ChatTarget, Frame};
 use egui::{Align2, Color32, Id, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
@@ -326,11 +326,15 @@ pub(super) fn collect_items(state: &client::State) -> Vec<PickerItem> {
 /// Adds a leading space before `:emoticon:` if the character immediately before
 /// the caret is ASCII alphanumeric (matching `steam_text::parse` word boundary rules).
 fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, bool)> {
-    let count = if osk.selected_all { 0 } else { text.chars().count() };
-    let caret = if osk.selected_all { 0 } else {
-        // Calculate spacing and capacity at the same boundary the actual
-        // editor will use, including non-emoji combining sequences.
-        super::super::chat_drafts::snap_draft_caret(text, osk.caret)
+    let len = text.chars().count();
+    // The physical composer may have a directional selection. Its insertion
+    // point is the left boundary, not necessarily the active OSK caret.
+    let (caret, count) = if osk.selected_all {
+        (0, 0)
+    } else if let Some(span) = osk.chat_selection_range(text) {
+        (span.start, len - span.len())
+    } else {
+        (super::super::chat_drafts::snap_draft_caret(text, osk.caret), len)
     };
     let needs_space = token.starts_with([':', 'ː']) && caret > 0
         && text.chars().nth(caret - 1).is_some_and(|c| c.is_ascii_alphanumeric());
@@ -340,17 +344,57 @@ fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, boo
     Some((caret, needs_space))
 }
 
+#[cfg(test)]
 fn token_fits(osk: &OskState, text: &str, token: &str) -> bool {
     insertion_plan(osk, text, token).is_some()
 }
 
 pub(super) fn insert_token(osk: &mut OskState, text: &mut String, token: &str) -> bool {
     let Some((caret, needs_space)) = insertion_plan(osk, text, token) else { return false; };
-    osk.caret = caret;
+    // Moving the active end of a forward selection would invalidate the
+    // range before the shared editor can replace it.
+    if osk.chat_selection_range(text).is_none() { osk.caret = caret; }
     if needs_space {
         osk::insert_text_at_caret(osk, text, &format!(" {token}"), Some(MAX_DRAFT_CHARS), false)
     } else {
         osk::insert_text_at_caret(osk, text, token, Some(MAX_DRAFT_CHARS), false)
+    }
+}
+
+// Only a live, open picker may edit its composer. A stale selection is not
+// a text command that can be delivered to another chat or replayed later.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PickerEdit {
+    target: ChatTarget,
+    visit: u64,
+    frame: u64,
+    login: u64,
+    owner: model::SteamId,
+    launch_epoch: u64,
+    composition: Id,
+}
+
+impl PickerEdit {
+    fn new(bp: &BigPicture, state: &client::State, target: ChatTarget, frame: u64, login: u64) -> Self {
+        Self { target, visit: bp.page_focus_epoch, frame, login,
+            owner: state.steam_id, launch_epoch: state.launch_epoch,
+            composition: Id::unique((&bp.drafts.text, bp.osk.caret, bp.osk.selected_all,
+                bp.osk.chat_selection_range(&bp.drafts.text))) }
+    }
+
+    fn apply(self, bp: &mut BigPicture, state: &client::State, frame: u64, demo: bool, token: &str) -> bool {
+        if !bp.chat_emoticon_picker || bp.drafts.quick_chat_open() || bp.chat_keys || bp.osk.composing()
+            || bp.chat_for != Some(self.target) || !bp.chat_page_open(self.target)
+            || self != Self::new(bp, state, self.target, frame, self.login)
+            || (!demo && !bp.drafts.accepts_emoticon_visit(state, self.target, self.login, self.visit, frame))
+        { return false; }
+        if !insert_token(&mut bp.osk, &mut bp.drafts.text, token) { return false; }
+        bp.chat_emoticon_picker = false; // consume this visit before returning focus
+        bp.drafts.finish_emoticon_pick(self.target, self.visit, bp.osk.caret);
+        bp.osk.cancel_confirm();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        return_to_composer(bp);
+        true
     }
 }
 
@@ -1074,8 +1118,8 @@ fn edit_tray_query(
 
 /// Draw the real Steam tabbed picker, retaining item identity instead of
 /// collection indices across a late inventory read, tab change, or resize.
-/// Returns (consumed height, picked token); the existing chat host performs
-/// the caret-safe insert and returns to its composer, never a send.
+/// Returns only the consumed height. The picker commits its own scoped draft
+/// edit once, before giving focus back; no transferable token or send action.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_tray(
     bp: &mut BigPicture,
@@ -1086,8 +1130,8 @@ pub(super) fn draw_tray(
     bottom: f32,
     head_bottom: f32,
     steam_skin: bool,
-) -> (f32, Option<String>) {
-    let Some(target) = bp.chat_for else { return (0.0, None); };
+) -> f32 {
+    let Some(target) = bp.chat_for else { return 0.0; };
     let frame = ui.ctx().cumulative_frame_nr();
     let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let cache_key = Id::unique(("bp-chat-picker-cursor", bp.in_game(), ui.ctx().viewport_id()));
@@ -1099,7 +1143,8 @@ pub(super) fn draw_tray(
     // This scope also names the editor used by consume_chat_search_back.
     let scope = super::super::chat_drafts::EmoticonSearch::scope(owner, account_epoch,
         f.app.state.launch_epoch, target, bp.page_focus_epoch, steam_skin).with((bp.in_game(), ui.ctx().viewport_id()));
-    let composition = Id::unique((&bp.drafts.text, bp.osk.caret, bp.osk.selected_all));
+    let edit = PickerEdit::new(bp, &f.app.state, target, frame, account_epoch);
+    let composition = edit.composition;
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
     let back_fenced = BigPicture::chat_back_frame(ui.ctx());
@@ -1140,7 +1185,7 @@ pub(super) fn draw_tray(
                 }
             }
         }
-        return (0.0, None);
+        return 0.0;
     };
     let left = layout.bounds.left();
     let right = layout.bounds.right();
@@ -1534,14 +1579,8 @@ pub(super) fn draw_tray(
                 }
             }
         }
-        if select && !changed_tab && !favorite_changed && !open_search && !clear_search {
-            let token = item.token();
-            // Same scalar and atomic-token limit as insert_token; only
-            // successful host insertion is eligible for recent history.
-            if token_fits(&bp.osk, &bp.drafts.text, &token) {
-                history.remember(item);
-                picked = Some(token);
-            }
+        if select && picked.is_none() && !changed_tab && !favorite_changed && !open_search && !clear_search {
+            picked = Some(item);
         }
     }
     if visible_count == 0 {
@@ -1570,10 +1609,16 @@ pub(super) fn draw_tray(
         controls.clear();
         tap = VisibleTap::default();
     }
+    if first_pass && !editing && !open_search && let Some(item) = picked
+        && edit.apply(bp, &f.app.state, frame, f.app.demo, &item.token())
+    {
+        history.remember(item);
+        ui.ctx().request_repaint();
+    }
     if first_pass {
         ui.ctx().data_mut(|d| {
             d.insert_temp(history_key, history);
-            if active {
+            if active && bp.chat_emoticon_picker {
                 d.insert_temp(cache_key, TrayCursor { scope, frame, layout: (layout, s), tab, item: selected,
                     focus: current_focus, painted: controls, draft, inventory_requested_at: requested_at, tap });
             } else {
@@ -1592,30 +1637,117 @@ pub(super) fn draw_tray(
     }
     if first_pass && (editing || open_search) {
         edit_tray_query(bp, ui, f, search_id, open_search, reader_current);
-        picked = None;
     }
-    if let Some(token) = picked.as_deref() {
-        // The host applies the same edit just after this call. This exact
-        // result is a caret hint for Back before another header is drawn.
-        let mut projected = bp.drafts.text.clone();
-        let mut keyboard = OskState::default();
-        keyboard.caret = bp.osk.caret;
-        keyboard.selected_all = bp.osk.selected_all;
-        if insert_token(&mut keyboard, &mut projected, token) {
-            bp.drafts.remember_picker_caret(target, &projected, keyboard.caret);
-            // Accepted tokens return to the composer, while dismissing the
-            // tray without a token returns to its actual opener.
-            let _ = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch,
-                super::super::chat_drafts::ChatOverlay::Emoticons);
-            return_to_composer(bp);
-        }
-    }
-    (outer_bottom - tray.top() + 10.0 * s, picked)
+    outer_bottom - tray.top() + 10.0 * s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_picker_commit_consumes_exact_visit_once_without_submitting() {
+        use super::super::super::Page;
+        let a = ChatTarget::Friend(2);
+        let b = ChatTarget::Group(3, 4);
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 17;
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        for (target, other) in [(a, b), (b, a)] {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.drafts.bind(1);
+            bp.drafts.select(Some(target));
+            bp.stack.push(Page::Chat(target));
+            bp.chat_for = Some(target);
+            bp.chat_emoticon_picker = true;
+            bp.drafts.text = "你\nni\u{30c}好".into();
+            bp.osk.caret = 4; // between i and its combining caron
+            let ctx = egui::Context::default();
+            ctx.run_ui(Default::default(), |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+            }).textures_delta.clear();
+            ctx.run_ui(Default::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                let pick = PickerEdit::new(&bp, &state, target, frame, 1);
+                bp.drafts.select(Some(other));
+                bp.stack.push(Page::Chat(other));
+                bp.chat_for = Some(other);
+                bp.drafts.text = "另一个草稿".into();
+                assert!(!pick.apply(&mut bp, &state, frame, false, "😀"));
+                assert_eq!(bp.drafts.text, "另一个草稿");
+                bp.stack.pop();
+                bp.drafts.select(Some(target));
+                bp.chat_for = Some(target);
+                bp.page_focus_epoch += 1;
+                bp.osk.caret = 4;
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                assert!(!pick.apply(&mut bp, &state, frame, false, "😀"));
+                assert_eq!(bp.drafts.text, "你\nni\u{30c}好");
+            }).textures_delta.clear();
+            ctx.run_ui(Default::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                let stale_login = PickerEdit::new(&bp, &state, target, frame, 7);
+                assert!(!stale_login.apply(&mut bp, &state, frame, false, "😀"));
+                bp.drafts.render_connected(target, true);
+                let fresh = PickerEdit::new(&bp, &state, target, frame, 1);
+                assert!(!fresh.apply(&mut bp, &state, frame + 1, false, "😀"));
+                state.launch_epoch += 1;
+                assert!(!fresh.apply(&mut bp, &state, frame, false, "😀"));
+                state.launch_epoch -= 1;
+                bp.osk.caret = 3;
+                assert!(!fresh.apply(&mut bp, &state, frame, false, "😀"));
+                bp.osk.caret = 4;
+                assert_eq!(bp.drafts.text, "你\nni\u{30c}好");
+                // Stable synthetic reader; a new click commits at the cluster end.
+                assert!(fresh.apply(&mut bp, &state, frame, false, "😀"));
+                assert!(!fresh.apply(&mut bp, &state, frame, false, "😀"));
+                assert_eq!(bp.drafts.text, "你\nni\u{30c}😀好");
+                assert_eq!((bp.osk.caret, bp.drafts.composer_caret(target)), (6, 6));
+                assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+                assert!(bp.drafts.reader_edge_retired());
+                bp.drafts.request(target);
+                assert!(bp.drafts.take_send(1, target, true, false).is_none());
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_picker_replaces_physical_selection_at_limit_in_either_direction() {
+        use egui::{Event, Key, Modifiers};
+        for (target, key) in [(ChatTarget::Friend(2), Key::ArrowRight),
+            (ChatTarget::Group(3, 4), Key::ArrowLeft)]
+        {
+            let ctx = egui::Context::default();
+            let mut osk = OskState::default();
+            let prefix = format!("{}\n", "界".repeat(MAX_DRAFT_CHARS - 6));
+            let mut text = format!("{prefix}Ae\u{301}漢Z");
+            let start = prefix.chars().count();
+            assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
+            osk.sync_target(Id::unique(("bp-osk-chat", target)), &text);
+            osk.observe_chat_selection_surface(&ctx, target);
+            osk.caret = if key == Key::ArrowRight { start } else { start + 4 };
+            let shift = Event::Key { key, physical_key: None, pressed: true, repeat: false,
+                modifiers: Modifiers::SHIFT };
+            ctx.input_mut(|i| i.events = vec![shift.clone(), shift.clone(), shift]);
+            osk::edit_chat_physical(&mut osk, &mut text, &ctx, false, target);
+            assert_eq!(osk.chat_selection_range(&text), Some(start..start + 4));
+            assert!(!insert_token(&mut osk, &mut text, ":long:"));
+            assert_eq!(osk.chat_selection_range(&text), Some(start..start + 4));
+            assert!(insert_token(&mut osk, &mut text, ":xx:"));
+            assert_eq!(text, format!("{prefix}:xx:Z"));
+            assert_eq!(osk.caret, start + 4);
+            assert_eq!(osk.chat_selection_range(&text), None);
+        }
+    }
 
     #[test]
     fn w43_candidate_enter_does_not_close_the_private_query() {
