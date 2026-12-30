@@ -22,6 +22,9 @@ fn own_choice(bp:&BigPicture)->bool {
 pub(super) struct Origin {
     owner: u64,
     login: u64,
+    // UI-side session events can be reduced between two paints, leaving the
+    // same transport/epoch tuple visible again. Do not restore that visit.
+    account_generation: u64,
     connection: Option<u64>,
     online: bool,
     page: u64,
@@ -32,6 +35,7 @@ pub(super) struct Origin {
 fn root_scope(bp: &BigPicture, state: &client::State, demo: bool, exiting: bool,
     ctx: &egui::Context) -> Option<Origin>
 {
+    let account_generation=super::super::security::personal_action_generation();
     if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page()!=Page::Settings
         || bp.settings.section!=FRIENDS_CHAT || ctx.viewport_id()!=egui::ViewportId::ROOT
         || !listed_dropdown_root(bp) || (settings_dropdown_visible(bp) && !own_choice(bp))
@@ -42,15 +46,25 @@ fn root_scope(bp: &BigPicture, state: &client::State, demo: bool, exiting: bool,
         || !crate::bigpicture::handoff::focused(ctx)
         || demo || exiting || state.account=="demo"
         || state.phase!=client::state::Phase::LoggedIn || state.steam_id==0
-        || state.launch_epoch==0 || bp.page_focus_epoch==0
+        || state.launch_epoch==0 || bp.page_focus_epoch==0 || account_generation==u64::MAX
     { return None; }
-    Some(Origin { owner:state.steam_id,login:state.launch_epoch,
+    Some(Origin { owner:state.steam_id,login:state.launch_epoch,account_generation,
         connection:state.connection_attempt.filter(|c|*c!=0),online:state.online(),
         page:bp.page_focus_epoch,since:bp.page_since.to_bits(),viewport:ctx.viewport_id() })
 }
 
 impl Origin {
     fn ready(self) -> bool { self.online && self.connection.is_some() }
+}
+
+fn visible_scope(origin: Option<Origin>, authenticating: bool) -> Option<Origin> {
+    origin.filter(|_| !authenticating)
+}
+
+fn frame_scope(bp:&BigPicture, f:&Frame, ctx:&egui::Context)->Option<Origin> {
+    // Login can start or be cancelled before the State/Link reducer changes.
+    visible_scope(root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx),
+        super::account_authenticating(f))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,11 +150,31 @@ pub(in crate::bigpicture::settings) fn prepare(bp:&mut BigPicture,state:&client:
     demo:bool,exiting:bool,ctx:&egui::Context)
 {
     let origin=root_scope(bp,state,demo,exiting,ctx);
+    prepare_scope(bp,ctx,origin);
+}
+
+fn prepare_scope(bp:&mut BigPicture,ctx:&egui::Context,origin:Option<Origin>){
     let invalid=!context_matches(&bp.settings.chat_filter,ctx,origin);
     if invalid{
+        // The native mode picker includes the displayed policy value. Close
+        // this review's picker before dropping its ownership witness.
+        if own_choice(bp){let _=bp.settings.listed_dropdown.close(ctx);}
+        let Some(previous)=bp.settings.chat_filter.current.as_ref().map(|r|r.origin) else{return;};
         bp.settings.retire_chat_filter_visit();
-        let id=visit_id(ctx.viewport_id());
+        let id=visit_id(previous.viewport);
         ctx.data_mut(|d|d.remove::<u64>(id));
+        if origin.is_some() {
+            // Re-enter with just the public Manage row, not the old draft
+            // or its scroll/pressed action. No read is sent automatically.
+            set_body_focus(bp,row_id(MANAGE),(0.0,0.0));
+        } else {
+            let private_row=|id|[BACK,READ,MODE,FRIENDS,CONFIRM,CANCEL]
+                .iter().any(|key|row_id(key)==id);
+            if bp.focus.current.is_some_and(private_row) {bp.focus.current=None;}
+            if bp.preferred.is_some_and(private_row) {bp.preferred=None;}
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
     }
     if origin.is_none()||invalid{
         let id=gesture_id(ctx.viewport_id());
@@ -165,7 +199,7 @@ fn arm(bp:&BigPicture,ctx:&egui::Context,origin:Origin)->Turn{
 }
 
 fn current_turn(bp:&BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn)->bool{
-    root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx)==Some(turn.origin)
+    frame_scope(bp,f,ctx)==Some(turn.origin)
         && bp.settings.chat_filter.turn(turn.origin)==turn
         && context_matches(&bp.settings.chat_filter,ctx,Some(turn.origin))
 }
@@ -306,7 +340,7 @@ pub(in crate::bigpicture::settings) fn manage_caption()->String{
 }
 
 pub(in crate::bigpicture::settings) fn manage_note(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->String{
-    match root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx){
+    match frame_scope(bp,f,ctx){
         Some(origin) if !origin.online=>t!("Offline").into(),
         Some(origin) if origin.connection.is_none()=>t!("Readback unavailable").into(),
         Some(_)=>t!("Read current filtering preferences").into(),
@@ -427,12 +461,12 @@ fn edit_rows(rows:&mut Vec<Row>,turn:Turn,review:ChatPolicyReview){
 
 fn draft_label(draft:Draft)->String{
     let before=draft.review.values();
+    // Current value already occupies its own readout row; don't concatenate
+    // two potentially long translations into a single truncated review line.
     match (draft.edit,before.text_filter_setting,before.ignore_friends) {
-        (ChatPolicyEdit::Mode(next),ChatPolicyField::Value(old),_) =>
-            format!("{}: {} → {}",t!("Text filter setting"),mode_label(old),mode_label(next)),
-        (ChatPolicyEdit::ExcludeFriends(next),_,ChatPolicyField::Value(old)) =>
-            format!("{}: {} → {}",t!("Exclude friends from filtering"),
-                if old{t!("Yes")}else{t!("No")},if next{t!("Yes")}else{t!("No")}),
+        (ChatPolicyEdit::Mode(next),ChatPolicyField::Value(_),_) => mode_label(next),
+        (ChatPolicyEdit::ExcludeFriends(next),_,ChatPolicyField::Value(_)) =>
+            if next{t!("Yes").into()}else{t!("No").into()},
         _=>t!("Not confirmed").into(),
     }
 }
@@ -440,26 +474,42 @@ fn draft_label(draft:Draft)->String{
 /// Return Some only while the actual policy subpage owns this section.
 /// Its data is never persisted or re-exposed on the parent.
 pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Option<Vec<Row>>{
-    prepare(bp,&f.app.state,f.app.demo,f.app.exiting,ctx);
-    let origin=root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx)?;
-    let turn=arm(bp,ctx,origin);
-    if turn.visit.is_none(){return None;}
+    let origin=frame_scope(bp,f,ctx);
+    prepare_scope(bp,ctx,origin);
+    let origin=origin?;
     let review=bp.settings.chat_filter.current.as_mut()?;
     let observed=status(&mut review.visit,origin,&f.app.state);
     let readback=if let ChatPolicyStatus::Reported(values)=observed{
         review.visit.review(&f.app.state).filter(|r|r.values()==values)
     }else{None};
     // Any expiry/hint/session change/re-read retires the old unconfirmed draft.
-    if review.draft.is_some_and(|d|Some(d.review)!=readback){review.draft=None;review.unconfirmed=true;}
+    let expired=review.draft.is_some_and(|d|Some(d.review)!=readback);
+    if expired{review.draft=None;review.unconfirmed=true;}
     let draft=review.draft;
     let failed=review.unconfirmed;
-    if let Some(after)=review.visit.repaint_after(){
+    let repaint_after=review.visit.repaint_after();
+    if expired{
+        // Confirmation no longer exists. Retire that press and prefer a
+        // visible Retry/Back instead of acting on the row beneath it.
+        bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
+        let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
+        let next=if can_read(origin,observed,observed){READ}else{BACK};
+        set_body_focus(bp,row_id(next),scroll);
+    }
+    let turn=arm(bp,ctx,origin);
+    if let Some(after)=repaint_after{
         ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
     }
     let mut rows=readout_rows(observed);
     if let Some(draft)=draft{
         rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
-        rows.push(Row::Info{label:t!("Review changes").into(),value:draft_label(draft)});
+        let field=match draft.edit {
+            ChatPolicyEdit::Mode(_)=>t!("Text filter setting"),
+            ChatPolicyEdit::ExcludeFriends(_)=>t!("Exclude friends from filtering"),
+        };
+        // Native Info rows use their measured wrapped height; each value
+        // stays independently legible at both normal and large scale.
+        rows.push(Row::Info{label:format!("{} · {field}",t!("Review changes")),value:draft_label(draft)});
         rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
             confirm(bp,f,ctx,turn,draft))));
         rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|{
@@ -488,7 +538,7 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
 }
 
 pub(in crate::bigpicture::settings) fn manage_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->Row{
-    if let Some(origin)=root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx){
+    if let Some(origin)=frame_scope(bp,f,ctx){
         let turn=arm(bp,ctx,origin);
         action_row(MANAGE,icons::GEAR,&title(),act(move|bp,f,ctx|open(bp,f,ctx,turn)))
     }else{
@@ -500,7 +550,7 @@ pub(in crate::bigpicture::settings) fn manage_row(bp:&BigPicture,f:&Frame,ctx:&e
 mod tests {
     use super::*;
     use client::chat_policy::ChatPolicyValues;
-    fn origin()->Origin{Origin{owner:7,login:9,connection:Some(13),online:true,page:17,since:3,viewport:egui::ViewportId::ROOT}}
+    fn origin()->Origin{Origin{owner:7,login:9,account_generation:1,connection:Some(13),online:true,page:17,since:3,viewport:egui::ViewportId::ROOT}}
     fn state(o:Origin)->client::State{
         let mut s=client::State::default();s.steam_id=o.owner;s.launch_epoch=o.login;
         s.connection_attempt=o.connection;s.phase=client::state::Phase::LoggedIn;s.link=client::Link::Online;
@@ -620,6 +670,41 @@ mod tests {
         // A delayed old-generation completion cannot be passed to this UI:
         // only status() on the new real visit is observed, which has no receipt.
         assert_eq!(readout_rows(status(&mut replacement.visit,o,&s)).len(),2);
+    }
+
+    #[test]
+    fn w52_chat_filter_reentry_retires_same_tuple_and_private_picker(){
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        let first=origin();
+        bp.settings.chat_filter.current=Some(review(first,24));
+        ctx.data_mut(|d|d.insert_temp(visit_id(first.viewport),24_u64));
+        let step=menu_step(MODES.into_iter().map(mode_label),Some(0),
+            |_,_,_,_|panic!("reentry must not dispatch the picker"));
+        let picker=ListedChoiceOrigin{section:FRIENDS_CHAT,row:row_id(MODE),
+            title:"synthetic".into(),value:mode_label(MODES[0]),options:step.menu.clone().unwrap()};
+        bp.settings.listed_dropdown.route_row(&ctx,picker,step,true);
+        assert!(own_choice(&bp));
+        assert!(context_matches(&bp.settings.chat_filter,&ctx,Some(first)));
+        let returned=Origin{account_generation:first.account_generation+1,..first};
+        assert!(!context_matches(&bp.settings.chat_filter,&ctx,Some(returned)));
+        prepare_scope(&mut bp,&ctx,Some(returned));
+        assert!(bp.settings.listed_dropdown.opened.is_none());
+        assert!(bp.settings.chat_filter.current.is_none());
+        assert_eq!(bp.focus.current,Some(row_id(MANAGE)));
+        assert_eq!(bp.settings.chat_filter.turn(returned).visit,None);
+        assert!(ctx.data(|d|d.get_temp::<u64>(visit_id(first.viewport))).is_none());
+
+        // Authentication starts before the actor changes identity. Cover
+        // the shown review and require a new explicit Manage after return.
+        bp.settings.chat_filter.current=Some(review(returned,25));
+        ctx.data_mut(|d|d.insert_temp(visit_id(returned.viewport),25_u64));
+        bp.focus.current=Some(row_id(CONFIRM));
+        prepare_scope(&mut bp,&ctx,visible_scope(Some(returned),true));
+        assert!(bp.settings.chat_filter.current.is_none());
+        assert_eq!(bp.focus.current,None);
+        assert_eq!(visible_scope(Some(returned),false),Some(returned));
+        assert_eq!(bp.settings.chat_filter.turn(returned).visit,None);
     }
 
     #[test]

@@ -661,17 +661,19 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             out.push(Row::Info { label: t!("External display apply status").into(), value });
         }
     }
+    // Reuse the existing same-scope observation for the game cap and the
+    // passive internal timing label. Neither grants managed output control.
+    let cap_context = (steam_skin && !bp.in_game()).then(|| {
+        let actual = current_launcher_game_cap_context(ctx, current_mode.as_ref(), f.app.demo);
+        if actual.scope == launcher_scope { actual }
+        else { GameCapContext { scope: LauncherOutputScope::Unknown, witness: None, ..actual } }
+    });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let passive_panel_mode = cap_context.as_ref().and_then(internal_mode::passive_mode);
     if let Some(mode) = current_mode {
         let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
         let saved_view = display_mode_saved_snapshot(bp,&mode);
-        // The saved external mode view can describe an older preview. The game
-        // cap catalog instead uses the current same-scope output observation.
-        let cap_context = (steam_skin && !bp.in_game()).then(|| {
-            let actual = current_launcher_game_cap_context(ctx, Some(&mode), f.app.demo);
-            if actual.scope == launcher_scope { actual }
-            else { GameCapContext { scope: LauncherOutputScope::Unknown, witness: None, ..actual } }
-        });
         out.splice(0..0, display_resolution_rows_scoped(
             f.app.prefs.display_resolution, &saved_view, editable, cap_context));
     }
@@ -681,7 +683,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         }
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         if !bp.in_game() {
-            out.splice(0..0, internal_mode::rows(bp,f,ctx,launcher_scope));
+            out.splice(0..0, internal_mode::rows(bp,f,ctx,launcher_scope,passive_panel_mode));
         }
         let overview = steam_display_rows(out, settings_brightness_row(bp, ctx, f.app.demo));
         if bp.in_game() {
