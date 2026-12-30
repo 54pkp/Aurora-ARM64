@@ -382,7 +382,13 @@ impl ProfileReadback {
             // The pre-game baseline file can be reread after exit. Require a
             // strictly newer daemon write than the matching override, and do
             // not adopt another game's override or an unrelated global value.
-            if game.is_some() || *when <= phase.after() || state.effective_override().is_some() {
+            if game.is_some() || *when <= phase.after() {
+                return None;
+            }
+            if state.effective_override().is_some() {
+                // Seeing a later active override also fences a rolled-back
+                // file; keep waiting for a still newer baseline.
+                self.last_sample = Some((*when, state.clone()));
                 return None;
             }
             if state.active == Some(true) || self.baseline.as_ref() != state.global.as_deref() {
@@ -5982,6 +5988,8 @@ mod w22_profile_projection {
         assert_eq!(panel.profile_history.accept(None, Some(&baseline), tick(5), now, tick(5)), None);
         let game_b = (tick(6), active("8", "eco"));
         assert_eq!(panel.profile_history.accept(None, Some(&game_b), tick(5), now, tick(6)), None);
+        let rolled_back = (tick(5), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&rolled_back), tick(5), now, tick(6)), None);
         let phase = panel.profile_history.returning.unwrap();
         assert!(matches!(phase.at(now), ProfileReturn::Waiting { .. }));
         assert!(matches!(phase.at(now + STATUS_MAX_AGE), ProfileReturn::Unconfirmed { .. }));
