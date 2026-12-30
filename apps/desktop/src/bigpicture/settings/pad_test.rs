@@ -3738,6 +3738,7 @@ fn example() -> Test {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use client::{ConnectionKind, ControllerFamily};
 
     #[test]
@@ -4047,6 +4048,7 @@ mod selection_tests {
     #[test]
     fn w52_retired_pulse_loses_its_timer_and_back_returns_to_refresh_not_to_a_twin() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(CONTROLLER, 0.0);
         let now = Instant::now();
@@ -4081,7 +4083,7 @@ mod selection_tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(input_test_at(&mut bp, ui, &theme, 1.0, presses, false, at));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         };
         let back = now + Duration::from_millis(12);
         step(back, &[(Press::B, true)]);
@@ -4103,6 +4105,7 @@ mod selection_tests {
         }
         for kind in 0..4 {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(CONTROLLER, 0.0);
             let mut test = example();
@@ -4149,20 +4152,21 @@ mod selection_tests {
                 assert!(!input_test_at(&mut bp, ui, &Theme::default(), 1.0, &[], false, Instant::now()));
                 assert!(!bp.preempt_input_test_for_modal(&ctx));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
             let mut next = ctx.run_ui(egui::RawInput::default(), |_| {
                 assert!(!crate::bigpicture::input::quicktest_boundary_frame(&ctx));
                 assert!(!bp.preempt_input_test_for_modal(&ctx));
             });
-            next.textures_delta.clear();
+            textures.finish(&mut next);
         }
     }
 
     #[test]
     fn w51_gyro_tester_retires_when_its_wizard_is_no_longer_open() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open(Page::Settings, 1.0);
         bp.settings.section = CONTROLLER;
@@ -4173,7 +4177,7 @@ mod selection_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(input_test_at(&mut bp, ui, &Theme::default(), 1.0, &[], false, Instant::now()));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
     }
 
@@ -4388,6 +4392,7 @@ mod selection_tests {
             for scale in [1.0, 1.25, 1.5] {
                 for disconnected in [false, true] {
                     let ctx = Context::default();
+                    let mut textures = FrameTextures::default();
                     let view = View {
                         host: Some(TestOrigin::WizardObserve), selected_back_only: true,
                         disconnected, ..View::default()
@@ -4400,8 +4405,7 @@ mod selection_tests {
                             PadCalibration::default(), false, false, None,
                         ), (false, false, false));
                     });
-                    // Headless layout test has no GPU renderer to apply texture deltas.
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     let back = ctx.read_response(Id::unique("close-controller-test")).unwrap();
                     assert!(back.rect.is_positive() && screen.contains_rect(back.rect));
                     assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
