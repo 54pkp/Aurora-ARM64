@@ -676,14 +676,50 @@ fn list_amount(bytes: u128) -> String {
     format!("{} {unit}", digits.trim_end_matches('0').trim_end_matches('.'))
 }
 
-pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
+/// Share only this projection's exact copy catalog. Never persist an index in egui or
+/// carry it into another receipt, mount, account or redraw.
+pub(super) struct CopyProjection<'a> {
+    pub(super) entry: &'a StorageEntry,
+    copies: std::cell::OnceCell<std::collections::BTreeMap<model::AppId, &'a CachedCopy>>,
+    #[cfg(test)]
+    builds: std::cell::Cell<usize>,
+    #[cfg(test)]
+    lookups: std::cell::Cell<usize>,
+}
+
+impl<'a> CopyProjection<'a> {
+    pub(super) fn new(entry: &'a StorageEntry) -> Self {
+        Self { entry, copies: Default::default(),
+            #[cfg(test)] builds: Default::default(),
+            #[cfg(test)] lookups: Default::default() }
+    }
+
+    pub(super) fn get(&self, id: model::AppId) -> Option<&'a CachedCopy> {
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
+        self.copies.get_or_init(|| {
+            #[cfg(test)]
+            self.builds.set(self.builds.get() + 1);
+            storage_top_apps::copy_by_app(self.entry)
+        }).get(&id).copied()
+    }
+}
+
+#[cfg(test)]
+fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     last_played: Option<u64>) -> Option<StorageCopyCard>
 {
+    indexed_storage_card(&CopyProjection::new(entry), copy, last_played)
+}
+
+pub(super) fn indexed_storage_card(projection: &CopyProjection<'_>, copy: &StorageCopyRow,
+    last_played: Option<u64>) -> Option<StorageCopyCard>
+{
+    let entry = projection.entry;
     if copy.volume.root() != entry.path || copy.volume.volume().is_none() || !entry_is_observed(entry) {
         return None;
     }
-    let cached = storage_top_apps::unambiguous_copy(entry, copy.app_id)
-        .filter(|candidate| candidate.install_dir == copy.install_dir)?;
+    let cached = projection.get(copy.app_id).filter(|c| c.install_dir == copy.install_dir)?;
     let auxiliary = entry.per_game.get(&copy.app_id).filter(|a| a.app_id == copy.app_id);
     let mut facts = Vec::new();
     if let Some(a) = auxiliary {
@@ -1039,6 +1075,12 @@ pub(super) struct StorageMediaRow {
 }
 
 impl StorageMediaRow {
+    fn rank_bytes(&self) -> Option<u128> {
+        // Even a known zero under a disabled/missing directory is a status row.
+        if !self.enabled || self.action == StorageMediaAction::RecordingSettings { return None; }
+        self.measured.map(|(_, bytes)| u128::from(bytes))
+    }
+
     pub(super) fn value(&self) -> String {
         if !self.enabled { return self.reason.to_owned(); }
         self.measured.map_or_else(|| self.reason.to_owned(), |(count, bytes)| {
@@ -2115,27 +2157,32 @@ pub(super) fn append_observed_rows(
     append_measured_rows(out, ctx, selected, snapshot, &[], copy_row, Default::default(), &Default::default())
 }
 
+#[cfg(test)]
 pub(super) fn append_measured_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, media: &[StorageMediaRow], copy_row: fn(&StorageCopyRow) -> super::Act,
     titles: storage_top_apps::VolumeTitles<'_>, played: &storage_top_apps::PlayedDates,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, false, media, played)
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, false, media, played,
+        None, |row| super::Row::Info { label: row.action.label().into(), value: row.value() })
 }
 
+#[cfg(test)]
 pub(super) fn append_retained_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
     titles: storage_top_apps::VolumeTitles<'_>, played: &storage_top_apps::PlayedDates,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, true, &[], played)
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, true, &[], played,
+        None, |_| unreachable!("retained projection has no media actions"))
 }
 
-fn append_observed_rows_phase(
+pub(super) fn append_observed_rows_phase(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
     titles: storage_top_apps::VolumeTitles<'_>, retained: bool,
     media: &[StorageMediaRow], played: &storage_top_apps::PlayedDates,
+    projection: Option<&CopyProjection<'_>>, mut media_row: impl FnMut(&StorageMediaRow) -> super::Row,
 ) -> bool {
     use super::Row;
 
@@ -2178,30 +2225,63 @@ fn append_observed_rows_phase(
 
     if usage.inventory_unknown {
         out.push(Row::Info { label: t!("Installed games").into(), value: t!("Unknown").into() });
+        out.extend(media.iter().map(&mut media_row));
         return true;
     }
-    let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false, !played.is_empty());
+    let media_count = media.iter().filter(|r| r.rank_bytes().is_some()).count();
+    let order = append_root_order(out, ctx, selected, view.games.len() + media_count,
+        usage.omitted_copies, retained, false, !played.is_empty());
     let mut games = view.games;
     titles.sort(&mut games, order, played);
-    let copies = storage_top_apps::copy_by_app(entry);
-    for game in games {
-        let Some(copy) = copies.get(&game.app_id) else {
+    let local = CopyProjection::new(entry);
+    let index = projection.filter(|p| std::ptr::eq(p.entry, entry)).unwrap_or(&local);
+    append_ranked_volume_items(out, games, media, order, |game| {
+        let Some(copy) = index.get(game.app_id) else {
             // An exact accounted secondary root can display its copies but
             // cannot grant the legacy Inspect/Manage action or publish cards.
-            out.push(Row::Info { label: game.name, value: list_amount(game.bytes) });
-            continue;
+            return Row::Info { label: game.name, value: list_amount(game.bytes) };
         };
         let target = StorageCopyRow {
             volume: selected.clone(), app_id: copy.app_id, install_dir: copy.install_dir.clone(),
         };
-        out.push(Row::Button {
+        Row::Button {
             key: target.row_key(), icon: icons::DRIVES,
             label: format!("{} · {}", game.name, list_amount(game.bytes)),
             danger: false, checked: false,
             act: copy_row(&target),
-        });
-    }
+        }
+    }, media_row);
     true
+}
+
+/// Input games are already sorted by the selected, localized game order.
+/// Only independently measured occupied bytes enter a size comparison.
+fn append_ranked_volume_items<R>(out: &mut Vec<R>, games: Vec<GameLine>,
+    media: &[StorageMediaRow], order: storage_top_apps::RootOrder,
+    mut game_row: impl FnMut(GameLine) -> R, mut media_row: impl FnMut(&StorageMediaRow) -> R)
+{
+    use storage_top_apps::RootOrder;
+    if !matches!(order, RootOrder::Largest | RootOrder::Smallest) {
+        out.extend(games.into_iter().map(game_row));
+        out.extend(media.iter().map(media_row));
+        return;
+    }
+    let largest = order == RootOrder::Largest;
+    // Stable sort of the small list of measured media; existing game order wins
+    // cross-kind ties. No new ordering or actions attach to disabled/unknown rows.
+    let mut measured: Vec<_> = media.iter().filter_map(|r| r.rank_bytes().map(|size| (size, r))).collect();
+    measured.sort_by(|a,b| if largest { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+    let mut measured = measured.into_iter().peekable();
+    for game in games {
+        while let Some((_, row)) = measured.next_if(|(size,_)| {
+            if largest { *size > game.bytes } else { *size < game.bytes }
+        }) {
+            out.push(media_row(row));
+        }
+        out.push(game_row(game));
+    }
+    out.extend(measured.map(|(_, row)| media_row(row)));
+    out.extend(media.iter().filter(|r| r.rank_bytes().is_none()).map(media_row));
 }
 
 fn root_order_caption(order: storage_top_apps::RootOrder, has_played: bool) -> String {
@@ -3150,6 +3230,150 @@ mod tests {
         assert!(sample(next,b,-20.0,false,true).2);
         assert!(!sample(next,b,-20.0,false,false).2);
         assert!(!sample(next,b,-20.0,true,true).2);
+    }
+
+
+    #[test]
+    fn w53_storage_ready_media_interleaves_exact_bytes_and_keeps_receipt_focus() {
+        use super::super::{Act, Row, downloads::storage_media_display_row};
+        use StorageMediaAction::{Screenshots, Recordings, Background, RecordingSettings};
+        use storage_top_apps::RootOrder;
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let mut entry = w37_observed_entry("/fixture/ranked", 40, 0);
+        for (id, bytes) in [(11, 24_420_001), (22, 10_980_000)] {
+            entry.cached_copies.push(CachedCopy { app_id: id, base_bytes: bytes,
+                name: format!("Game {id}"), install_dir: entry.path.join(id.to_string()) });
+        }
+        let key = root_focus_volume("/fixture/ranked", 7, at);
+        let ready = |action, bytes| storage_media_row(action, &[(action, 1, bytes)], true, "");
+        let mut disabled = storage_media_row(Recordings, &[], false, "unavailable");
+        disabled.measured = Some((0, 0));
+        for scale in [1.0_f32, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                let build = |current: &VolumeKey, order: RootOrder, shot_size: u64, receipt| {
+                    let selected = ReadOnlyLibrarySelection::from_volume(current);
+                    ctx.data_mut(|d| d.insert_temp(sort_id(&entry.path).with(("root-order", Some(&current.mount))), order));
+                    let media = [ready(Screenshots, shot_size), disabled.clone(),
+                        ready(Background, 10_180_000), storage_media_row(RecordingSettings, &[], true, "")];
+                    let mut rows = vec![Row::StorageTabs { tabs: vec![VolumeTab { key: current.clone(),
+                        title: "Same".into(), capacity: String::new(), preferred: true,
+                        read_only: false, kind: StorageKind::InternalStorage }], selected: current.clone() }];
+                    let ok = append_observed_rows_phase(&mut rows, ctx, &selected,
+                        VolumeSnapshot::Ready { receipt, entries: std::slice::from_ref(&entry) },
+                        |c| Act::InspectStorageCopy(c.clone()), Default::default(), false, &media,
+                        &Default::default(), None, |r| storage_media_display_row(r, &selected, None));
+                    (ok, rows)
+                };
+                let labels = |rows: &[Row], selection: &ReadOnlyLibrarySelection| rows.iter().filter_map(|row| match row {
+                    Row::Button { act: Act::InspectStorageCopy(copy), .. } => Some(copy.app_id),
+                    Row::Button { key, .. } if *key == Screenshots.row_key(selection) => Some(1),
+                    Row::Button { key, .. } if *key == Background.row_key(selection) => Some(2),
+                    Row::Button { key, .. } if *key == RecordingSettings.row_key(selection) => Some(4),
+                    Row::Info { value, .. } if value == "unavailable" => Some(3),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let sel = ReadOnlyLibrarySelection::from_volume(&key);
+                let (ok, rows) = build(&key, RootOrder::Largest, 23_380_000, at);
+                assert!(ok);
+                assert_eq!(labels(&rows, &sel), [11,1,22,2,3,4]);
+                assert!(rows.iter().any(|r| matches!(r, Row::Choice { note, .. } if note == &format!("{} 4", t!("Items")))));
+                let original = StorageRootFocusRows::from_rows(&rows);
+                let focused = Screenshots.root_id(&sel);
+                assert!(original.contains(focused));
+                for (size, expected) in [(24_420_001,[11,1,22,2,3,4]), (24_420_002,[1,11,22,2,3,4])] {
+                    let (_, tied) = build(&key, RootOrder::Largest, size, at);
+                    assert_eq!(labels(&tied,&sel), expected, "ties and one-byte differences are not rounded");
+                }
+                let (_, asc) = build(&key, RootOrder::Smallest, 23_380_000, at);
+                assert_eq!(labels(&asc,&sel), [2,22,1,11,3,4]);
+                let newer = VolumeKey { receipt: at + Duration::from_millis(2), ..key.clone() };
+                let (_, refreshed) = build(&newer, RootOrder::Largest, 24_420_002, newer.receipt);
+                let refreshed_focus = StorageRootFocusRows::from_rows(&refreshed);
+                let fresh_id = Screenshots.root_id(&ReadOnlyLibrarySelection::from_volume(&newer));
+                assert_eq!(refreshed_focus.focus_after_change(Some(&original), Some(focused)), Some(fresh_id));
+                let scope = StorageRootFocusScope { visit: 1, opened: 2, owner: Some(7),
+                    login: 3, connection: Some(4), viewport: ctx.viewport_id() };
+                let (prior, _, _) = StorageRootFocusVisit::advance(None, 10, scope, original.clone(), false, false);
+                let (held, blocked, changed) = StorageRootFocusVisit::advance(Some(&prior), 11, scope,
+                    refreshed_focus.clone(), true, true);
+                assert!(blocked && changed, "no held touch/controller action may follow a reordered row");
+                let (released, blocked, _) = StorageRootFocusVisit::advance(Some(&held), 12, scope,
+                    refreshed_focus.clone(), false, true);
+                assert!(blocked, "the old contact's release stays inert");
+                let (_, blocked, _) = StorageRootFocusVisit::advance(Some(&released), 13, scope,
+                    refreshed_focus, false, false);
+                assert!(!blocked);
+                let (valid, late) = build(&newer, RootOrder::Largest, 23_380_000, at);
+                assert!(!valid);
+                assert!(labels(&late,&sel).is_empty());
+                let replacement = VolumeKey { mount: MountInstance { inode: 99, ..newer.mount.clone() }, ..newer };
+                let (_, replaced) = build(&replacement, RootOrder::Largest, 23_380_000, replacement.receipt);
+                assert_eq!(StorageRootFocusRows::from_rows(&replaced).focus_after_change(Some(&original), Some(focused)),
+                    Some(replacement.tab_id()), "never map a held/focused row onto a replacement volume");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
+    }
+
+    #[test]
+    fn w53_storage_root_card_and_played_projection_build_one_index_for_100_and_2000() {
+        use super::super::{Act, downloads::{project_copy_dates, project_storage_copy_cards}};
+        for n in [100_u32, 2_000] {
+            let mut entry = w37_observed_entry("/fixture/indexed", 123, 0);
+            for id in 1..=n {
+                entry.cached_copies.push(CachedCopy { app_id: id, name: format!("G{id}"),
+                    base_bytes: u64::from(id), install_dir: entry.path.join(id.to_string()) });
+            }
+            let at = Instant::now();
+            for pass in 0..3 {
+                if pass == 1 { entry.cached_copies.reverse(); }
+                if pass == 2 {
+                    let mut conflict = entry.cached_copies[0].clone();
+                    conflict.install_dir = entry.path.join("different");
+                    entry.cached_copies.push(conflict);
+                }
+                let key = root_focus_volume("/fixture/indexed", 7, at + Duration::from_millis(pass));
+                let selection = ReadOnlyLibrarySelection::from_volume(&key);
+                let projection = CopyProjection::new(&entry);
+                let games: Vec<_> = entry.cached_copies.iter().map(|c| model::InstalledGame {
+                    app_id: c.app_id, library: entry.path.clone(), name: c.name.clone(), install_dir: c.install_dir.clone(),
+                    size_on_disk: c.base_bytes, last_played: Some(22), last_updated: None, last_update_bytes: None,
+                    playtime_minutes: None, state: model::InstallState::Installed,
+                }).collect();
+                let mut by_app = std::collections::BTreeMap::<_,Vec<_>>::new();
+                for g in &games { by_app.entry(g.app_id).or_default().push(g); }
+                let dates = project_copy_dates(&projection, by_app, true, Some(42));
+                let expected = n as usize - usize::from(pass == 2);
+                assert_eq!(dates.len(), expected);
+                assert_eq!(projection.lookups.get(), n as usize);
+                let ctx = egui::Context::default();
+                let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    let before = projection.lookups.get();
+                    let mut rows = Vec::new();
+                    assert!(append_observed_rows_phase(&mut rows, ctx, &selection,
+                        VolumeSnapshot::Ready { receipt: key.receipt, entries: std::slice::from_ref(&entry) },
+                        |c| Act::InspectStorageCopy(c.clone()), Default::default(), false, &[],
+                        &dates, Some(&projection), |_| unreachable!()));
+                    let cards = project_storage_copy_cards(&projection, &selection, &rows, Default::default(), &dates);
+                    assert_eq!(cards.len(), expected);
+                    assert!(cards.values().all(|c| c.copy.volume == selection &&
+                        c.copy.install_dir == entry.path.join(c.copy.app_id.to_string()) &&
+                        c.facts.iter().any(|f| matches!(f, StorageFact::Played(_)))));
+                    assert!(pass != 2 || !cards.values().any(|c| c.copy.app_id == n));
+                    // Directly counts real date, row, and card projection lookups; never per-card scans.
+                    assert_eq!(projection.lookups.get() - before, 2 * expected);
+                    assert_eq!(projection.builds.get(), 1);
+                    let different = root_focus_volume("/fixture/indexed", 8, key.receipt);
+                    assert!(project_storage_copy_cards(&projection, &ReadOnlyLibrarySelection::from_volume(&different),
+                        &rows, Default::default(), &dates).is_empty());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut result);
+            }
+        }
     }
 
     #[test]
