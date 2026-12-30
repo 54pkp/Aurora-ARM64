@@ -1495,6 +1495,8 @@ struct ClosedReplaySegment {
 // the existing mux edge allowance. Interior gaps have no such allowance.
 #[cfg(any(target_os="linux",test))]
 const GAME_PCM_EDGE_NS:u64=40_000_000;
+#[cfg(any(target_os="linux",test))]
+const REPLAY_AUDIO_REBUILDING:&str="Replay is rebuilding continuous game audio";
 
 #[cfg(any(target_os="linux",test))]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -1536,7 +1538,7 @@ struct ReplayLedgerState{
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     capture_audio:Option<screencopy::ReplayAudioReadback>,
     #[cfg(test)]
-    fixture_audio:Option<Option<ReplayAudioWindow>>,
+    fixture_audio:Option<Result<ReplayAudioWindow,&'static str>>,
     origin:Option<(Instant,SystemTime)>,
     last_frame:Option<Instant>,
     latest_ms:u64,
@@ -1643,10 +1645,10 @@ impl ReplayLedgerState {
     // not equivalent to the explicitly video-only case.
     fn audio_window(&self,allow_stopped:bool)->Result<Option<ReplayAudioWindow>,&'static str>{
         #[cfg(test)]
-        if let Some(window)=self.fixture_audio{return window.map(Some).ok_or("Replay is rebuilding continuous game audio");}
+        if let Some(window)=self.fixture_audio{return window.map(Some);}
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         if let Some(audio)=self.capture_audio.as_ref(){
-            return audio.window(allow_stopped).map(Some).ok_or("Replay is rebuilding continuous game audio");
+            return audio.window(allow_stopped)?.map(Some).ok_or(REPLAY_AUDIO_REBUILDING);
         }
         let _=allow_stopped;
         Ok(None)
@@ -1658,7 +1660,7 @@ impl ReplayLedgerState {
         let Some(window)=self.audio_window(allow_stopped)? else{return Ok(None)};
         let origin=self.source_pts.map(|(first,_)|first).ok_or("Replay audio source clock unavailable")?;
         if !window.covers(origin,begin,end,requested,live_edge){
-            return Err("Replay is rebuilding continuous game audio");
+            return Err(REPLAY_AUDIO_REBUILDING);
         }
         Ok((!window.covers(origin,begin,end,requested,false)).then_some(window.generation))
     }
@@ -2092,8 +2094,12 @@ impl ReplayReadTicket {
             };
         }
         if let Some(generation)=self.pending_audio_generation {
-            let Ok(Some(window))=state.audio_window(state.source_stopped) else {
-                return Ok(None); // unknown/paused never certifies an audio edge
+            let window=match state.audio_window(state.source_stopped) {
+                Ok(Some(window)) => window,
+                // Temporary loss of proof can wait within the existing
+                // deadline. Hard source loss fails this original ticket.
+                Ok(None) | Err(REPLAY_AUDIO_REBUILDING) => return Ok(None),
+                Err(reason) => return Err(reason),
             };
             if window.generation!=generation{return Err("Replay game audio continuity was interrupted");}
             let origin=state.source_pts.map(|(first,_)|first).ok_or("Replay audio source clock unavailable")?;
@@ -2369,23 +2375,26 @@ impl RingCapture {
             (RecordingReadbackPhase::Failed { reason: "Replay source crossed suspend or wake generation" }, 0)
         } else if self.stop_flag.load(Ordering::Acquire) || state.source_stopped {
             (RecordingReadbackPhase::Stopping, 0)
-        } else if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) {
-            (RecordingReadbackPhase::Failed { reason: exited_reason() }, 0)
-        } else if state.last_frame.is_none() || !children.iter().all(Capture::ready) {
-            (RecordingReadbackPhase::Starting, 0)
-        } else if self.expected_audio && match state.audio_window(false) {
-            Ok(Some(window))=>window.generation!=0 && current_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000,
-            _=>true,
-        } {
-            // No healthy/continuous 30s claim during pause or while the
-            // exact new episode is still rebuilding its closed window.
-            (RecordingReadbackPhase::Starting,0)
-        } else if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) {
-            // A stall may recover but this observation cannot certify health.
-            return None;
         } else {
-            (RecordingReadbackPhase::Healthy { started_unix_secs: self.started_unix_secs },
-                current_closed_replay_ms(&state))
+            let audio=if self.expected_audio { state.audio_window(false) } else { Ok(None) };
+            match audio {
+                Err(reason) if reason!=REPLAY_AUDIO_REBUILDING => (RecordingReadbackPhase::Failed {reason},0),
+                _ if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) =>
+                    (RecordingReadbackPhase::Failed {reason:exited_reason()},0),
+                _ if state.last_frame.is_none() || !children.iter().all(Capture::ready) =>
+                    (RecordingReadbackPhase::Starting,0),
+                Err(_) => (RecordingReadbackPhase::Starting,0),
+                Ok(None) if self.expected_audio => (RecordingReadbackPhase::Starting,0),
+                // A new episode needs an actual closed 30s window. A source
+                // without authorized audio is separately video-only.
+                Ok(Some(window)) if window.generation!=0
+                    && current_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 =>
+                    (RecordingReadbackPhase::Starting,0),
+                _ if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) =>
+                    return None, // a stale video observation cannot certify health
+                _ => (RecordingReadbackPhase::Healthy { started_unix_secs: self.started_unix_secs },
+                    current_closed_replay_ms(&state)),
+            }
         };
         Some(result)
     }
@@ -11305,25 +11314,30 @@ mod ui_w10_rolling_replay_tests{
             let mut state=l.state.lock().unwrap();
             for seq in 0..15 {state.closed.push_back(memory_segment(seq,seq*2000,(seq+1)*2000,now));}
             state.next_seq=15;state.last_end=Some(30_000);
-            state.fixture_audio=Some(Some(initial));
+            state.fixture_audio=Some(Ok(initial));
         }
         let complete=l.admit_at(30,now).unwrap();
         let frozen=complete.wait_closed().unwrap();
         assert_eq!((complete.begin,complete.end),(0,30_000));
         assert_eq!(frozen.len(),15);
         assert_eq!(complete.ticket.as_ref().unwrap().pending_audio_generation,None);
-        l.state.lock().unwrap().fixture_audio=Some(Some(ReplayAudioWindow{
+        l.state.lock().unwrap().fixture_audio=Some(Ok(ReplayAudioWindow{
             end_ns:initial.end_ns-20_000_000,..initial}));
         let pending=l.admit_at(30,now).unwrap();
         assert_eq!(pending.ticket.as_ref().unwrap().pending_audio_generation,Some(0));
         {
             let mut state=l.state.lock().unwrap();
-            state.fixture_audio=Some(None); // route paused, no sound proof
+            state.fixture_audio=Some(Err(REPLAY_AUDIO_REBUILDING)); // route paused, no sound proof
             let ticket=pending.ticket.as_ref().unwrap();
             ticket.deadline.set(now+Duration::from_secs(6)).unwrap();
             assert!(ticket.proved_segments(&state,now).unwrap().is_none());
             assert_eq!(complete.ticket.as_ref().unwrap().proved_segments(&state,now).unwrap().unwrap().len(),15);
-            state.fixture_audio=Some(Some(ReplayAudioWindow{generation:1,origin_ns:origin,
+            state.fixture_audio=Some(Err("game playback is muted"));
+            assert_eq!(ticket.proved_segments(&state,now).unwrap_err(),"game playback is muted");
+            assert_eq!(state.audio_admission(0,30_000,30_000,false,false).unwrap_err(),"game playback is muted");
+            // A different source/episode observation cannot finish the old
+            // pending edge. The previous immutable seal still owns its bytes.
+            state.fixture_audio=Some(Ok(ReplayAudioWindow{generation:1,origin_ns:origin,
                 start_ns:origin+30_001_000_000,end_ns:origin+30_021_000_000}));
             assert_eq!(ticket.proved_segments(&state,now).unwrap_err(),"Replay game audio continuity was interrupted");
             assert_eq!(complete.ticket.as_ref().unwrap().proved_segments(&state,now).unwrap().unwrap().len(),15);
@@ -11344,7 +11358,7 @@ mod ui_w10_rolling_replay_tests{
             for seq in 15..30 {state.closed.push_back(memory_segment(seq,seq*2000,(seq+1)*2000,now));}
             state.closed.push_back(memory_segment(30,60_000,60_100,now));
             state.next_seq=31;state.last_end=Some(60_100);
-            state.fixture_audio=Some(Some(ReplayAudioWindow{generation:1,origin_ns:origin,
+            state.fixture_audio=Some(Ok(ReplayAudioWindow{generation:1,origin_ns:origin,
                 start_ns:origin+30_100_000_000,end_ns:origin+60_100_000_000}));
         }
         let next=l.admit_at(30,now).unwrap();
@@ -11364,28 +11378,28 @@ mod ui_w10_rolling_replay_tests{
         }
         // Actual admit_window: Video-only is not an unavailable audio stream.
         assert!(l.admit_at(30,now+Duration::from_millis(132)).is_ok());
-        l.state.lock().unwrap().fixture_audio=Some(None);
+        l.state.lock().unwrap().fixture_audio=Some(Err(REPLAY_AUDIO_REBUILDING));
         assert!(l.admit_at(30,now+Duration::from_millis(132)).is_err());
         let first=ReplayAudioWindow{generation:0,origin_ns:origin,start_ns:origin,end_ns:origin+120_000_000};
-        l.state.lock().unwrap().fixture_audio=Some(Some(first));
+        l.state.lock().unwrap().fixture_audio=Some(Ok(first));
         let pending=l.admit_at(30,now+Duration::from_millis(132)).unwrap();
         assert_eq!(pending.ticket.as_ref().unwrap().pending_audio_generation,Some(0));
         drop(pending);
         let resumed=ReplayAudioWindow{generation:1,origin_ns:origin,start_ns:origin+100_000_000,end_ns:origin+132_000_000};
-        l.state.lock().unwrap().fixture_audio=Some(Some(resumed));
+        l.state.lock().unwrap().fixture_audio=Some(Ok(resumed));
         assert!(l.admit_at(30,now+Duration::from_millis(132)).is_err());
         // New episode must contain the complete requested 30s; exact start
         // and end are on the original timeline, never shortened across gap.
         let full=ReplayAudioWindow{end_ns:origin+30_100_000_000,..resumed};
         let mut s=l.state.lock().unwrap();
-        s.fixture_audio=Some(Some(full));
+        s.fixture_audio=Some(Ok(full));
         assert!(s.audio_admission(0,30_000,30_000,false,false).is_err());
         assert!(s.audio_admission(100,30_099,30_000,false,false).is_err());
         assert_eq!(s.audio_admission(100,30_100,30_000,false,false).unwrap(),None);
         assert!(s.audio_admission(100,30_101,30_000,false,false).is_err());
         assert_eq!(s.audio_admission(100,30_101,30_000,true,false).unwrap(),Some(1));
         let wrong_origin=ReplayAudioWindow{origin_ns:origin+1,..full};
-        s.fixture_audio=Some(Some(wrong_origin));
+        s.fixture_audio=Some(Ok(wrong_origin));
         assert!(s.audio_admission(100,30_100,30_000,false,true).is_err());
     }
 
