@@ -7261,12 +7261,16 @@ pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
 }
 
 fn recording_mode_feedback(
-    mode: recording::RecordingMode,
-    result: std::io::Result<()>,
+    result: Result<recording::RecordingConfigCommit, recording::RecordingConfigUpdateError>,
     display_status: impl FnOnce() -> String,
 ) -> Option<String> {
+    use recording::{
+        RecordingConfigCommit, RecordingConfigUpdateError as UpdateErr,
+        RecordingMode, RecordingTeardownOutcome as Teardown,
+    };
     match result {
-        Err(e) => {
+        Err(UpdateErr::Preflight { reason, .. }) => Some(i18n::tr(reason).to_owned()),
+        Err(UpdateErr::Persist(e)) => {
             // The error kind is diagnostic; never put arbitrary IO/path
             // text in a user-facing translated configuration notice.
             tracing::warn!(kind = ?e.kind(), "Recording preference write failed");
@@ -7276,8 +7280,35 @@ fn recording_mode_feedback(
                 _ => t!("Could not save settings."),
             }.to_owned())
         }
-        Ok(()) if mode == recording::RecordingMode::Off => None,
-        Ok(()) => Some(display_status()),
+        Ok(RecordingConfigCommit { mode, teardown: Teardown::Clean }) => {
+            if mode == RecordingMode::Off { None } else { Some(display_status()) }
+        }
+        Ok(RecordingConfigCommit { mode: RecordingMode::Off, teardown: Teardown::Stopping { .. } }) => {
+            // Preference committed as Off while the close/stop worker is still
+            // running; report truthfully without blaming settings persistence
+            // or claiming early worker exit.
+            Some(format!("{} · {}", t!("Recording off"), t!("Stopping…")))
+        }
+        Ok(RecordingConfigCommit { mode: RecordingMode::Off, teardown: Teardown::Failed { reason, .. } }) => {
+            // Preference committed as Off and authorization was revoked;
+            // report only the privacy-safe teardown category, never raw paths
+            // or a false settings-save error.
+            Some(format!(
+                "{} · {}",
+                t!("Recording off"),
+                recording::capture_save_failure_label(reason),
+            ))
+        }
+        Ok(RecordingConfigCommit { teardown: Teardown::Stopping { .. }, .. }) => {
+            Some(display_status())
+        }
+        Ok(RecordingConfigCommit { teardown: Teardown::Failed { reason, .. }, .. }) => {
+            Some(format!(
+                "{} · {}",
+                display_status(),
+                recording::capture_save_failure_label(reason),
+            ))
+        }
     }
 }
 
@@ -7638,11 +7669,13 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
                 let mut next_cfg = mgr.config().clone();
                 next_cfg.mode = match change {
                      ChoiceChange::Step(delta) => super::step_recording_mode(next_cfg.mode, delta),
-                     ChoiceChange::Pick(i) => RECORDING_MODES[i],
+                     ChoiceChange::Pick(i) => {
+                         let Some(&picked) = RECORDING_MODES.get(i) else { return };
+                         picked
+                     }
                  };
-                let mode = next_cfg.mode;
-                let result = mgr.update_config(next_cfg);
-                if let Some(message) = recording_mode_feedback(mode, result, || mgr.scoped_settings_status(target).to_owned()) {
+                let result = mgr.update_config_detailed(next_cfg);
+                if let Some(message) = recording_mode_feedback(result, || mgr.scoped_settings_status(target).to_owned()) {
                     f.actions.push(Action::Toast(message));
                 }
             }),
@@ -11692,21 +11725,92 @@ mod wave8_settings_tests {
 
     #[test]
     fn switching_recording_off_is_quiet_but_configuration_errors_are_never_hidden() {
-        use recording::RecordingMode::{Background, Manual, Off};
-        assert_eq!(recording_mode_feedback(Off, Ok(()), || unreachable!()), None);
+        use recording::{
+            RecordingConfigCommit, RecordingConfigUpdateError as UpdateErr,
+            RecordingMode::{Background, Manual, Off},
+            RecordingScope, RecordingTeardownOutcome as Teardown,
+        };
+        let clean = |mode| Ok(RecordingConfigCommit { mode, teardown: Teardown::Clean });
+        assert_eq!(recording_mode_feedback(clean(Off), || unreachable!()), None);
         for mode in [Manual, Background] {
-            assert_eq!(recording_mode_feedback(mode, Ok(()), || "active".into()).as_deref(), Some("active"));
+            assert_eq!(recording_mode_feedback(clean(mode), || "active".into()).as_deref(), Some("active"));
         }
+        // Injected persistence write failure: maps cleanly to settings-save failure
+        // without leaking private path text.
         let err = std::io::Error::other("write failed: fixture/private/path");
-        let shown = recording_mode_feedback(Off, Err(err), || unreachable!()).unwrap();
+        let shown = recording_mode_feedback(Err(UpdateErr::Persist(err)), || unreachable!()).unwrap();
         assert_eq!(shown, t!("Could not save settings."));
         assert!(!shown.contains("fixture/private"));
         for (kind, expected) in [
             (std::io::ErrorKind::StorageFull, t!("Recording destination volume is full")),
             (std::io::ErrorKind::QuotaExceeded, t!("Recording destination filesystem quota exceeded")),
         ] {
-            assert_eq!(recording_mode_feedback(Off, Err(kind.into()), || unreachable!()).as_deref(), Some(expected));
+            assert_eq!(
+                recording_mode_feedback(Err(UpdateErr::Persist(kind.into())), || unreachable!()).as_deref(),
+                Some(expected),
+            );
         }
+        // Preflight refusal keeps its truthful localized reason, not save failure.
+        let preflight = recording_mode_feedback(
+            Err(UpdateErr::Preflight {
+                kind: std::io::ErrorKind::WouldBlock,
+                reason: "Wait for the manual recording to finish saving",
+            }),
+            || unreachable!(),
+        ).unwrap();
+        assert_eq!(preflight, i18n::tr("Wait for the manual recording to finish saving"));
+        assert_ne!(preflight, t!("Could not save settings."));
+
+        // Committed Off with an active close worker still running: confirms Off
+        // and truthfully reports Stopping without claiming early worker exit.
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "synthetic".into() };
+        let stopping = recording_mode_feedback(
+            Ok(RecordingConfigCommit {
+                mode: Off,
+                teardown: Teardown::Stopping { scope: Some(scope.clone()), job_id: Some(71) },
+            }),
+            || unreachable!(),
+        ).unwrap();
+        assert_eq!(stopping, format!("{} · {}", t!("Recording off"), t!("Stopping…")));
+        assert_ne!(stopping, t!("Could not save settings."));
+
+        // Committed Off with a failed close worker spawn: confirms Off and reports
+        // privacy-safe teardown failure, never false settings-save error or paths.
+        let failed = recording_mode_feedback(
+            Ok(RecordingConfigCommit {
+                mode: Off,
+                teardown: Teardown::Failed {
+                    scope: Some(scope.clone()),
+                    job_id: Some(72),
+                    reason: "Failed to spawn recording save worker",
+                    recovery_path: Some("fixture/private/recovery".into()),
+                },
+            }),
+            || unreachable!(),
+        ).unwrap();
+        assert_eq!(
+            failed,
+            format!("{} · {}", t!("Recording off"), recording::capture_save_failure_label("Failed to spawn recording save worker")),
+        );
+        assert_ne!(failed, t!("Could not save settings."));
+        assert!(!failed.contains("fixture/private"));
+
+        // Raw/unclassified teardown diagnostic must stay privacy-safe too.
+        let raw_failed = recording_mode_feedback(
+            Ok(RecordingConfigCommit {
+                mode: Off,
+                teardown: Teardown::Failed {
+                    scope: Some(scope),
+                    job_id: Some(73),
+                    reason: "close failed: fixture/private/socket",
+                    recovery_path: None,
+                },
+            }),
+            || unreachable!(),
+        ).unwrap();
+        assert_eq!(raw_failed, format!("{} · {}", t!("Recording off"), t!("Recording save not confirmed")));
+        assert_ne!(raw_failed, t!("Could not save settings."));
+        assert!(!raw_failed.contains("fixture/private"));
     }
 
     #[test]
