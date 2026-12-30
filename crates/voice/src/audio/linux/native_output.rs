@@ -85,13 +85,22 @@ impl Timeline {
         if self.cut_drained(p.frontier, accepted) {
             // Route and microphone authorization have not changed. However,
             // neither staged PCM nor the DSP overlap can cross the dry gap.
+            // A scope may already have been armed for recovery. Cut any
+            // tickets attached to pre-gap PCM, not its unused replacement.
+            // Without provenance, keep the conservative stream-wide cutoff.
+            if staged.ticket.is_none() && history.ticket.is_none() {
+                source.discard();
+            }
+            if let Some(ticket) = staged.ticket {
+                source.discard_ticket(ticket);
+            }
             staged.reset();
             *stable = 0;
-            history.clear();
-            source.discard();
+            history.discard_ticket(source);
         } else if history.publish(p, source).is_err() {
-            history.clear();
-            source.discard();
+            // The frontier can arrive after capture armed a new scope. Lose
+            // this history, never an unrelated replacement's first receipt.
+            history.discard_ticket(source);
             *self = Self::default();
         }
     }
@@ -228,6 +237,12 @@ impl History {
         self.start = 0;
         self.end = 0;
         self.last_published = None;
+    }
+    fn discard_ticket(&mut self, source: &PresentedQueue) {
+        if let Some(ticket) = self.ticket {
+            source.discard_ticket(ticket);
+        }
+        self.clear();
     }
     fn append(&mut self, first: u64, ticket: Option<WindowTicket>, stereo: &[i16]) {
         let Some(ticket) = ticket else {
@@ -782,10 +797,7 @@ mod sdk {
                     {
                         history.append(accepted, chunk.ticket, &pcm[..n * 2]);
                     } else {
-                        if history.ticket.is_some() {
-                            state.source.discard();
-                        }
-                        history.clear();
+                        history.discard_ticket(&state.source);
                     }
                     last_ns = ns;
                     accepted = end;
@@ -1560,6 +1572,70 @@ mod tests {
                 "kind {kind}"
             );
         }
+    }
+
+    #[test]
+    fn w52_m26a_late_frontier_preserves_first_muted_recovery_window() {
+        use super::super::{Pull, Signal};
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        let old = scope(14);
+        let new = scope(15);
+        assert!(q.attach_once() && q.arm_scope(old));
+        let mut staged = StagedFrame::new();
+        let mut history = History::default();
+        let mut clock = Timeline::default();
+        let mut stable = 0;
+        let n = 2 * FRAME + 13; // an already pulled suffix still belongs to the old mix
+        let mut pcm = vec![0; 2 * n];
+        let mut audible: Pull = Box::new(|out| out.fill(0.5));
+        let mix_time = PcmTime::now();
+        let part = staged.fill_checked(&mut audible, &signal, &q, 0, true, &mut pcm, || mix_time);
+        assert!(part.media_ok && part.contiguous);
+        history.append(0, part.ticket, &pcm);
+        let stale = part.ticket.unwrap();
+        assert_eq!(staged.cursor, 13);
+
+        // Receive/capture policy was cut. This simulated callback may already
+        // have a graph report for the last accepted block; no new sink I/O.
+        signal.discard_playback_pcm();
+        q.discard();
+        assert!(q.arm_scope(new));
+        let fresh = q.begin_window().unwrap();
+        let base = PcmTime::now();
+        let frontier = Progress { frontier: n as u64, at: at(base, 60) };
+        clock.observe_frontier(frontier, n as u64 + 1, &mut staged, &mut stable, &mut history, &q);
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+        assert!(history.ticket.is_none());
+        assert!(!fresh.same_scope(stale));
+
+        // Two advancing observations now prove the old submission drained.
+        // Its still-staged ticket also predates the new scope.
+        for ms in [65, 75] {
+            let p = Progress { frontier: n as u64, at: at(base, ms) };
+            clock.observe_frontier(p, n as u64, &mut staged, &mut stable, &mut history, &q);
+        }
+        assert_eq!(staged.cursor, FRAME);
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+
+        // A muted mixer intentionally writes nothing. The first post-cut
+        // quantum must be zeros, not any of the retired 0.5 suffix.
+        let mut muted: Pull = Box::new(|_| {});
+        let recovery_time = PcmTime::now();
+        let part = staged.fill_checked(&mut muted, &signal, &q, 1, true, &mut pcm, || recovery_time);
+        assert!(part.media_ok && part.contiguous && pcm.iter().all(|&s| s == 0));
+        history.append(n as u64, part.ticket, &pcm);
+        let finish = Progress { frontier: (2 * n) as u64, at: at(PcmTime::now(), 70) };
+        assert!(history.publish(finish, &q).unwrap());
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(q.try_copy(old, finish.at, &mut out).is_none());
+        assert!(q.try_copy(new, finish.at, &mut out).is_some());
+        assert_eq!(out, [0.0; PLAYED_WINDOW]);
+        signal.retire();
+        q.retire_source();
+        assert!(!staged.fill(&mut audible, &signal, &q, 1, true, &mut pcm).media_ok);
+        assert!(pcm.iter().all(|&s| s == 0) && q.begin_window().is_none());
     }
 
     #[test]
