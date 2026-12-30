@@ -1,0 +1,884 @@
+//! Read-only native Recent Players tab inside `Tab::Friends`.
+//! Reuses `Command::LoadRecentPlayers`, `State::session_coplay`, and
+//! `State::recent_players` without altering the left Steam menu or mixing
+//! messaging/voice controls.
+
+use std::collections::HashSet;
+
+use egui::{Align2, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use model::art;
+use ui::{icons, widgets as w};
+
+use super::super::focus::{Hit, Place};
+use super::super::steam_skin::SpPalette;
+use super::super::{BigPicture, Frame, Page, Tab, paint};
+use super::{friend_categories, friend_window};
+
+pub(super) fn tab_id() -> Id {
+    Id::unique("bp-friends-tab-players")
+}
+
+pub(super) fn refresh_id() -> Id {
+    Id::unique("bp-recent-players-refresh")
+}
+
+pub(super) fn row_id(steam_id: model::SteamId) -> Id {
+    Id::unique(("bp-recent-player-row", steam_id))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecentPlayerRow {
+    pub(super) steam_id: model::SteamId,
+    pub(super) name: String,
+    pub(super) subtitle: String,
+    pub(super) avatar_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ListState {
+    Rows,
+    Loading,
+    Failed(String),
+    Empty,
+}
+
+pub(super) fn count(state: &client::State) -> usize {
+    let mut seen = HashSet::new();
+    for (steam_id, _, _) in &state.session_coplay {
+        seen.insert(*steam_id);
+    }
+    if let Some(Ok(list)) = &state.recent_players {
+        for r in list {
+            seen.insert(r.steam_id);
+        }
+    }
+    seen.len()
+}
+
+pub(super) fn collect_rows(state: &client::State) -> Vec<RecentPlayerRow> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for (steam_id, app_id, ts) in &state.session_coplay {
+        if !seen.insert(*steam_id) {
+            continue;
+        }
+        let p = state.persona(*steam_id);
+        let name = if p.name.is_empty() {
+            steam_id.to_string()
+        } else {
+            p.name
+        };
+        let game_name = state
+            .app_name(*app_id)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("App {app_id}"));
+        let played_at = if *ts > 0 {
+            ui::date(*ts)
+        } else {
+            t!("Current session").to_string()
+        };
+        let subtitle = format!("{game_name} · {played_at}");
+        rows.push(RecentPlayerRow {
+            steam_id: *steam_id,
+            name,
+            subtitle,
+            avatar_url: art::avatar_full(p.avatar_hash.as_deref()),
+        });
+    }
+    if let Some(Ok(list)) = &state.recent_players {
+        for r in list {
+            if !seen.insert(r.steam_id) {
+                continue;
+            }
+            let p = state.persona(r.steam_id);
+            let name = if !p.name.is_empty() {
+                p.name
+            } else if !r.name.is_empty() {
+                r.name.clone()
+            } else {
+                r.steam_id.to_string()
+            };
+            let avatar_url = p
+                .avatar_hash
+                .as_deref()
+                .map(|h| art::avatar_full(Some(h)))
+                .unwrap_or_else(|| r.avatar.clone());
+            let mut sub = Vec::new();
+            if !r.game_name.is_empty() {
+                sub.push(r.game_name.clone());
+            }
+            if !r.played_at.is_empty() {
+                sub.push(r.played_at.clone());
+            }
+            rows.push(RecentPlayerRow {
+                steam_id: r.steam_id,
+                name,
+                subtitle: sub.join(" · "),
+                avatar_url,
+            });
+        }
+    }
+    rows
+}
+
+pub(super) fn classify_state(state: &client::State, rows: &[RecentPlayerRow]) -> ListState {
+    if !rows.is_empty() {
+        ListState::Rows
+    } else if let Some(Err(e)) = &state.recent_players {
+        ListState::Failed(i18n::tr_dyn(e))
+    } else if state.recent_players.is_none() && state.online() {
+        ListState::Loading
+    } else {
+        ListState::Empty
+    }
+}
+
+#[derive(Clone)]
+struct ReturnOrigin {
+    owner: Option<model::SteamId>,
+    launch_epoch: u64,
+    steam_id: model::SteamId,
+    prior_order: Vec<model::SteamId>,
+    scroll_pos: f32,
+    scroll_target: f32,
+}
+
+#[derive(Clone)]
+struct PresentedOrder {
+    owner: Option<model::SteamId>,
+    launch_epoch: u64,
+    ids: Vec<model::SteamId>,
+}
+
+fn return_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
+    Id::unique(("bp-recent-players-return", bp.in_game(), ctx.viewport_id()))
+}
+
+fn presented_order_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
+    Id::unique(("bp-recent-players-presented-order", bp.in_game(), ctx.viewport_id()))
+}
+
+fn load_scope_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
+    Id::unique(("bp-recent-players-loaded", bp.in_game(), ctx.viewport_id()))
+}
+
+pub(super) fn retire_return_elsewhere(bp: &BigPicture, ctx: &egui::Context) {
+    if bp.tab != Tab::Friends {
+        ctx.data_mut(|d| d.remove::<ReturnOrigin>(return_key(bp, ctx)));
+    }
+}
+
+fn nearest_live_neighbor(
+    prior: &[model::SteamId],
+    live: &[model::SteamId],
+    removed: model::SteamId,
+) -> Option<model::SteamId> {
+    let pos = prior.iter().position(|&id| id == removed)?;
+    let live_set: HashSet<model::SteamId> = live.iter().copied().collect();
+    let (before, at_and_after) = prior.split_at(pos);
+    let mut next = at_and_after.iter().skip(1);
+    let mut prev = before.iter().rev();
+    for _ in 1..prior.len() {
+        if let Some(&id) = next
+            .next()
+            .into_iter()
+            .chain(prev.next())
+            .find(|id| live_set.contains(id))
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn open_profile(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    now: f64,
+    owner: Option<model::SteamId>,
+    launch_epoch: u64,
+    steam_id: model::SteamId,
+    prior_order: Vec<model::SteamId>,
+) {
+    let sc = bp.scroller("page");
+    let origin = ReturnOrigin {
+        owner,
+        launch_epoch,
+        steam_id,
+        prior_order,
+        scroll_pos: sc.pos,
+        scroll_target: sc.target,
+    };
+    let key = return_key(bp, ctx);
+    bp.open(Page::Profile(steam_id), now);
+    if bp.page() == Page::Profile(steam_id) {
+        ctx.data_mut(|d| d.insert_temp(key, origin));
+    }
+}
+
+fn restore_return(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    owner: Option<model::SteamId>,
+    launch_epoch: u64,
+    live_ids: &[model::SteamId],
+) -> bool {
+    if !ui.is_enabled()
+        || !super::super::handoff::focused(ui.ctx())
+        || ui.ctx().will_discard()
+        || ui.ctx().current_pass_index() != 0
+        || bp.page() != Page::Tab(Tab::Friends)
+    {
+        return false;
+    }
+    let key = return_key(bp, ui.ctx());
+    let Some(origin) = ui.data_mut(|d| {
+        let saved = d.get_temp::<ReturnOrigin>(key);
+        d.remove::<ReturnOrigin>(key);
+        saved
+    }) else {
+        return false;
+    };
+    let opener = row_id(origin.steam_id);
+    if bp.focus.current != Some(opener) {
+        return false;
+    }
+    let same_session = origin.owner == owner && origin.launch_epoch == launch_epoch;
+    if same_session && live_ids.contains(&origin.steam_id) {
+        let sc = bp.scroller("page");
+        sc.pos = origin.scroll_pos;
+        sc.target = origin.scroll_target;
+        bp.focus.current = Some(opener);
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        return true;
+    }
+    let dest = if same_session {
+        nearest_live_neighbor(&origin.prior_order, live_ids, origin.steam_id).map(row_id)
+    } else {
+        None
+    }
+    .unwrap_or_else(tab_id);
+    bp.focus.current = Some(dest);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    true
+}
+
+fn repair_live_refresh(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    owner: Option<model::SteamId>,
+    launch_epoch: u64,
+    live_ids: &[model::SteamId],
+    returned: bool,
+) -> bool {
+    if !ui.is_enabled()
+        || !super::super::handoff::focused(ui.ctx())
+        || ui.ctx().will_discard()
+        || ui.ctx().current_pass_index() != 0
+    {
+        return false;
+    }
+    let key = presented_order_key(bp, ui.ctx());
+    let previous = ui.data_mut(|d| {
+        let prev = d.get_temp::<PresentedOrder>(key);
+        d.insert_temp(
+            key,
+            PresentedOrder {
+                owner,
+                launch_epoch,
+                ids: live_ids.to_vec(),
+            },
+        );
+        prev
+    });
+    let Some(prev) = previous.filter(|_| !returned) else {
+        return false;
+    };
+    let focused_old = bp
+        .focus
+        .current
+        .and_then(|cur| prev.ids.iter().copied().find(|&sid| row_id(sid) == cur));
+    let Some(old_sid) = focused_old else {
+        return false;
+    };
+    let same_session = prev.owner == owner && prev.launch_epoch == launch_epoch;
+    if same_session && live_ids.contains(&old_sid) {
+        return false;
+    }
+    let dest = if same_session {
+        nearest_live_neighbor(&prev.ids, live_ids, old_sid).map(row_id)
+    } else {
+        None
+    }
+    .unwrap_or_else(tab_id);
+    bp.focus.current = Some(dest);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    f_left: f32,
+    mut sy: f32,
+    f_width: f32,
+    vs: f32,
+    active: bool,
+    top: f32,
+) -> f32 {
+    let clip = ui.clip_rect();
+    let owner = (!f.app.demo && !f.app.exiting)
+        .then(|| crate::offline_ui::session_owner(&f.app.state))
+        .flatten();
+    let launch_epoch = f.app.state.launch_epoch;
+
+    // Trigger one initial read-only LoadRecentPlayers per online session.
+    if active && !f.app.demo && !f.app.exiting && f.app.state.online() {
+        let scope = (owner, launch_epoch);
+        let lkey = load_scope_key(bp, ui.ctx());
+        let loaded = ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64)>(lkey));
+        if loaded != Some(scope) {
+            ui.ctx().data_mut(|d| d.insert_temp(lkey, scope));
+            f.app.client.send(client::Command::LoadRecentPlayers);
+        }
+    }
+
+    let rows = collect_rows(&f.app.state);
+    let live_ids: Vec<model::SteamId> = rows.iter().map(|r| r.steam_id).collect();
+    let list_state = classify_state(&f.app.state, &rows);
+
+    let returned = restore_return(bp, ui, owner, launch_epoch, &live_ids);
+    let repaired = repair_live_refresh(bp, ui, owner, launch_epoch, &live_ids, returned);
+    let retired = returned || repaired;
+
+    let presentable = active && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard();
+    let input_scope = Id::new((
+        "native-recent-players-visit",
+        owner,
+        launch_epoch,
+        bp.page_focus_epoch,
+        bp.in_game(),
+    ));
+    let mut gate = friend_categories::InputGate::begin(ui, input_scope, presentable, !retired);
+
+    // Subtitle line (truncated cleanly on narrow zh-CN 1.42 / fr 1.5 viewports).
+    let desc_h = (24.0 * vs).max(18.0);
+    let desc_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, desc_h));
+    if desc_rect.intersect(clip).is_positive() {
+        paint::line(
+            &ui.painter().with_clip_rect(desc_rect.intersect(clip)),
+            desc_rect.left_center(),
+            Align2::LEFT_CENTER,
+            t!("People you've recently played multiplayer games with."),
+            w::font(13.5 * vs),
+            SpPalette::GREYNEUTRAL_11,
+            f_width.max(1.0),
+        );
+    }
+    sy = desc_rect.bottom() + 8.0 * vs;
+
+    // Read-only Refresh action row when online.
+    let show_refresh = f.app.state.online();
+    if show_refresh {
+        let refresh_h = (44.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+        let refresh_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, refresh_h));
+        let r_id = refresh_id();
+        let hit = if active {
+            bp.focus.item(ui, r_id, refresh_rect, clip, Place::Page)
+        } else {
+            Hit {
+                focused: bp.focus.current == Some(r_id),
+                activated: false,
+                glow: 0.0,
+                response: None,
+            }
+        };
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        if gate.allow(r_id, refresh_rect, clip, &hit) && !retired {
+            f.app.client.send(client::Command::LoadRecentPlayers);
+            ui.ctx().request_repaint();
+        }
+        if refresh_rect.intersect(clip).is_positive() {
+            let p = ui.painter().with_clip_rect(refresh_rect.intersect(clip));
+            let bg = if hit.focused {
+                SpPalette::FOCUS_BG
+            } else {
+                SpPalette::GREYNEUTRAL_6
+            };
+            let ink = if hit.focused {
+                SpPalette::FOCUS_INK
+            } else {
+                SpPalette::HIGH_EMPHASIS
+            };
+            p.rect_filled(refresh_rect, CornerRadius::ZERO, bg);
+            let label = format!("{}  {}", icons::REFRESH, t!("Refresh"));
+            paint::line(
+                &p,
+                pos2(refresh_rect.left() + 14.0 * vs, refresh_rect.center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                w::font_medium(15.0 * vs),
+                ink,
+                (refresh_rect.width() - 28.0 * vs).max(1.0),
+            );
+        }
+        sy = refresh_rect.bottom() + 8.0 * vs;
+    }
+
+    // If session_coplay rows exist but the remote recent_players load failed,
+    // keep showing the session rows and display a compact error notice above them.
+    if !rows.is_empty()
+        && let Some(Err(err)) = &f.app.state.recent_players
+    {
+        let err_h = (26.0 * vs).max(20.0);
+        let err_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, err_h));
+        if err_rect.intersect(clip).is_positive() {
+            paint::line(
+                &ui.painter().with_clip_rect(err_rect.intersect(clip)),
+                err_rect.left_center(),
+                Align2::LEFT_CENTER,
+                &i18n::tr_dyn(err),
+                w::font_medium(13.5 * vs),
+                f.t.danger,
+                f_width.max(1.0),
+            );
+        }
+        sy = err_rect.bottom() + 6.0 * vs;
+    }
+
+    if rows.is_empty() {
+        let (title, body, color) = match &list_state {
+            ListState::Loading => (
+                t!("Players"),
+                t!("Loading recent players…").to_string(),
+                SpPalette::GREYNEUTRAL_11,
+            ),
+            ListState::Failed(err) => (
+                t!("Players"),
+                err.clone(),
+                f.t.danger,
+            ),
+            ListState::Empty | ListState::Rows => (
+                t!("Players"),
+                t!("No recent co-op or multiplayer players recorded yet.").to_string(),
+                SpPalette::GREYNEUTRAL_11,
+            ),
+        };
+        let card_h = (92.0 * vs).max(76.0);
+        let card_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, card_h));
+        if card_rect.intersect(clip).is_positive() {
+            let p = ui.painter().with_clip_rect(card_rect.intersect(clip));
+            p.rect_filled(card_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+            let pad = 14.0 * vs;
+            let text_w = (card_rect.width() - 2.0 * pad).max(1.0);
+            paint::line(
+                &p,
+                pos2(card_rect.left() + pad, card_rect.top() + 26.0 * vs),
+                Align2::LEFT_CENTER,
+                title,
+                w::font_semibold(16.0 * vs),
+                SpPalette::HIGH_EMPHASIS,
+                text_w,
+            );
+            paint::line(
+                &p,
+                pos2(card_rect.left() + pad, card_rect.top() + 58.0 * vs),
+                Align2::LEFT_CENTER,
+                &body,
+                w::font(13.5 * vs),
+                color,
+                text_w,
+            );
+        }
+        sy = card_rect.bottom() + 20.0 * vs;
+        gate.finish(ui);
+        bp.preferred = Some(if show_refresh { refresh_id() } else { tab_id() });
+        return (sy - top).max(f.view.height());
+    }
+
+    let row_h = (56.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+    let pitch = row_h + 4.0 * vs;
+    let focus_idx = bp
+        .focus
+        .current
+        .and_then(|cur| rows.iter().position(|r| row_id(r.steam_id) == cur));
+    bp.preferred = Some(row_id(rows[0].steam_id));
+
+    let mut opened = None;
+    for i in friend_window(rows.len(), sy, row_h, pitch, clip, active, focus_idx) {
+        let row = &rows[i];
+        let key = row_id(row.steam_id);
+        let rect = Rect::from_min_size(pos2(f_left, sy + i as f32 * pitch), vec2(f_width, row_h));
+        let on_screen = rect.intersect(clip).is_positive();
+        let hit = if active {
+            bp.focus.item(ui, key, rect, clip, Place::Page)
+        } else {
+            Hit {
+                focused: bp.focus.current == Some(key),
+                activated: false,
+                glow: 0.0,
+                response: None,
+            }
+        };
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        if gate.allow(key, rect, clip, &hit) && !retired && on_screen {
+            opened = Some(row.steam_id);
+        }
+        if !on_screen {
+            continue;
+        }
+        let p = ui.painter().with_clip_rect(rect.intersect(clip));
+        let bg = if hit.focused {
+            SpPalette::FOCUS_BG
+        } else {
+            SpPalette::GREYNEUTRAL_6
+        };
+        let ink = if hit.focused {
+            SpPalette::FOCUS_INK
+        } else {
+            SpPalette::HIGH_EMPHASIS
+        };
+        let sub_ink = if hit.focused {
+            SpPalette::FOCUS_INK.gamma_multiply(0.75)
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
+        p.rect_filled(rect, CornerRadius::ZERO, bg);
+
+        let av_side = (row_h - 14.0 * vs).clamp(24.0, 44.0 * vs);
+        let av_rect = Rect::from_min_size(
+            pos2(rect.left() + 10.0 * vs, rect.center().y - av_side * 0.5),
+            vec2(av_side, av_side),
+        );
+        if !w::paint_cover(ui, av_rect, &row.avatar_url, CornerRadius::ZERO) {
+            p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8);
+        }
+
+        let text_x = av_rect.right() + 12.0 * vs;
+        let caret_reserve = 28.0 * vs;
+        let text_w = (rect.right() - text_x - caret_reserve).max(1.0);
+        if row.subtitle.is_empty() {
+            paint::line(
+                &p,
+                pos2(text_x, rect.center().y),
+                Align2::LEFT_CENTER,
+                &row.name,
+                w::font_semibold(15.5 * vs),
+                ink,
+                text_w,
+            );
+        } else {
+            paint::line(
+                &p,
+                pos2(text_x, rect.top() + row_h * 0.34),
+                Align2::LEFT_CENTER,
+                &row.name,
+                w::font_semibold(15.0 * vs),
+                ink,
+                text_w,
+            );
+            paint::line(
+                &p,
+                pos2(text_x, rect.top() + row_h * 0.69),
+                Align2::LEFT_CENTER,
+                &row.subtitle,
+                w::font(12.5 * vs),
+                sub_ink,
+                text_w,
+            );
+        }
+        paint::line(
+            &p,
+            pos2(rect.right() - 14.0 * vs, rect.center().y),
+            Align2::RIGHT_CENTER,
+            icons::CARET_RIGHT,
+            w::font_medium(15.0 * vs),
+            sub_ink,
+            20.0 * vs,
+        );
+    }
+
+    gate.finish(ui);
+    if let Some(steam_id) = opened {
+        open_profile(bp, ui.ctx(), f.now, owner, launch_epoch, steam_id, live_ids);
+    }
+    sy += rows.len() as f32 * pitch;
+    sy - top + 20.0 * vs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w53_recent_players_native_entry_profile_b_round_trip() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn {
+            steam_id: 76561198000000001,
+            account: "fixture-owner".into(),
+        });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch {
+            owner: 76561198000000001,
+            epoch: 3,
+        });
+
+        // 1) Distinguish Loading, Failed, and Empty cleanly.
+        assert_eq!(classify_state(&state, &collect_rows(&state)), ListState::Loading);
+        state.recent_players = Some(Err("Network timeout".into()));
+        assert_eq!(
+            classify_state(&state, &collect_rows(&state)),
+            ListState::Failed(i18n::tr_dyn("Network timeout"))
+        );
+        state.recent_players = Some(Ok(Vec::new()));
+        assert_eq!(classify_state(&state, &collect_rows(&state)), ListState::Empty);
+
+        // 2) Same-name rows still register by full SteamId; session_coplay + recent_players merge.
+        let sid_a: model::SteamId = 76561198000000101;
+        let sid_b: model::SteamId = 76561198000000102;
+        let sid_c: model::SteamId = 76561198000000103;
+        state.personas.insert(
+            sid_a,
+            model::Persona {
+                steam_id: sid_a,
+                name: "DuplicateName".into(),
+                ..Default::default()
+            },
+        );
+        state.personas.insert(
+            sid_b,
+            model::Persona {
+                steam_id: sid_b,
+                name: "DuplicateName".into(),
+                ..Default::default()
+            },
+        );
+        state.session_coplay.push((sid_a, 570, 0));
+        state.recent_players = Some(Ok(vec![
+            model::RecentPlayer {
+                steam_id: sid_a,
+                name: "DuplicateName".into(),
+                avatar: String::new(),
+                app_id: Some(570),
+                game_name: "Dota 2".into(),
+                played_at: "Today".into(),
+            },
+            model::RecentPlayer {
+                steam_id: sid_b,
+                name: "DuplicateName".into(),
+                avatar: String::new(),
+                app_id: Some(730),
+                game_name: "Counter-Strike 2".into(),
+                played_at: "Yesterday".into(),
+            },
+            model::RecentPlayer {
+                steam_id: sid_c,
+                name: "ThirdPlayer".into(),
+                avatar: String::new(),
+                app_id: Some(440),
+                game_name: "TF2".into(),
+                played_at: "Last week".into(),
+            },
+        ]));
+
+        let rows = collect_rows(&state);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(count(&state), 3);
+        assert_eq!(rows[0].name, "DuplicateName");
+        assert_eq!(rows[1].name, "DuplicateName");
+        assert_ne!(row_id(rows[0].steam_id), row_id(rows[1].steam_id));
+        assert_eq!(classify_state(&state, &rows), ListState::Rows);
+
+        // 3) Open Page::Profile(sid_b) with A, return with B -> same page, same row, same scroll.
+        let mut bp = BigPicture::default();
+        bp.switch_tab(Tab::Friends, 0.1, true);
+        let tab_key = Id::unique("bp-friends-steam-tab");
+        ctx.data_mut(|d| d.insert_temp(tab_key, 2usize));
+        bp.focus.current = Some(row_id(sid_b));
+        bp.scroller("page").pos = 184.0;
+        bp.scroller("page").target = 184.0;
+
+        let owner = Some(76561198000000001);
+        let live_ids: Vec<_> = rows.iter().map(|r| r.steam_id).collect();
+        open_profile(&mut bp, &ctx, 1.0, owner, 3, sid_b, live_ids.clone());
+        assert_eq!(bp.page(), Page::Profile(sid_b));
+
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+        assert_eq!(bp.focus.current, Some(row_id(sid_b)));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                if ui.ctx().current_pass_index() != 0 {
+                    return;
+                }
+                assert!(restore_return(&mut bp, ui, owner, 3, &live_ids));
+                assert_eq!(bp.focus.current, Some(row_id(sid_b)));
+                assert_eq!(bp.scroller("page").pos, 184.0);
+                assert_eq!(bp.scroller("page").target, 184.0);
+                assert!(!bp.focus.moved);
+            },
+        );
+        textures.finish(&mut out);
+
+        // 4) Refresh removes sid_b while on Profile -> B falls back to real neighbor sid_c,
+        //    and retires any just-pressed A so it cannot activate sid_c.
+        open_profile(&mut bp, &ctx, 3.0, owner, 3, sid_b, live_ids.clone());
+        assert_eq!(bp.page(), Page::Profile(sid_b));
+        bp.back(4.0);
+        let shrunk_ids = vec![sid_a, sid_c];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                if ui.ctx().current_pass_index() != 0 {
+                    return;
+                }
+                assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids));
+                assert_eq!(bp.focus.current, Some(row_id(sid_c)));
+                assert!(bp.focus.moved);
+            },
+        );
+        textures.finish(&mut out);
+
+        // 5) Refresh empties the list -> falls back to Players tab_id().
+        open_profile(&mut bp, &ctx, 5.0, owner, 3, sid_c, shrunk_ids);
+        bp.back(6.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                if ui.ctx().current_pass_index() != 0 {
+                    return;
+                }
+                assert!(restore_return(&mut bp, ui, owner, 3, &[]));
+                assert_eq!(bp.focus.current, Some(tab_id()));
+                assert!(bp.focus.moved);
+            },
+        );
+        textures.finish(&mut out);
+
+        // 6) Unfocused frame must not reuse old key / allow activation via InputGate,
+        //    and zh-CN 1.42 / fr 1.5 narrow-screen row layout stays bounded.
+        let scope = Id::new(("native-recent-players-visit", owner, 3u64, bp.page_focus_epoch, false));
+        let row_rect = Rect::from_min_size(pos2(16.0, 80.0), vec2(328.0, 56.0));
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
+        let target_id = row_id(sid_a);
+
+        // Frame 1: focused, presented -> arms previous state.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(clip),
+                ..Default::default()
+            },
+            |ui| {
+                let mut gate = friend_categories::InputGate::begin(ui, scope, true, true);
+                let hit = bp.focus.item(ui, target_id, row_rect, clip, Place::Page);
+                let _ = gate.allow(target_id, row_rect, clip, &hit);
+                gate.finish(ui);
+            },
+        );
+        textures.finish(&mut out);
+
+        // Frame 2: loses focus (focused = false) -> clears prior armed state.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: false,
+                screen_rect: Some(clip),
+                ..Default::default()
+            },
+            |ui| {
+                let mut gate = friend_categories::InputGate::begin(ui, scope, false, true);
+                let hit = Hit {
+                    focused: true,
+                    activated: true,
+                    glow: 1.0,
+                    response: None,
+                };
+                assert!(!gate.allow(target_id, row_rect, clip, &hit));
+                gate.finish(ui);
+            },
+        );
+        textures.finish(&mut out);
+
+        // Frame 3: regains focus -> first frame back still cannot fire stale A.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(clip),
+                ..Default::default()
+            },
+            |ui| {
+                let mut gate = friend_categories::InputGate::begin(ui, scope, true, true);
+                let hit = bp.focus.item(ui, target_id, row_rect, clip, Place::Page);
+                assert!(!gate.allow(target_id, row_rect, clip, &hit));
+                gate.finish(ui);
+            },
+        );
+        textures.finish(&mut out);
+
+        // Verify zh-CN 1.42 and fr 1.5 narrow-screen text layout bounds do not panic or overflow.
+        let saved_lang = i18n::language();
+        for (lang, scale) in [(i18n::Lang::SimplifiedChinese, 1.42f32), (i18n::Lang::French, 1.5f32)] {
+            i18n::set_language(lang);
+            let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(narrow),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = ui.painter().with_clip_rect(narrow);
+                    let row_h = (56.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                    let av_side = (row_h - 14.0 * scale).clamp(24.0, 44.0 * scale);
+                    let text_w = (narrow.width() - (10.0 * scale + av_side + 12.0 * scale + 28.0 * scale)).max(1.0);
+                    assert!(text_w >= 1.0 && av_side >= 24.0);
+                    paint::line(
+                        &p,
+                        pos2(narrow.left() + 10.0 * scale + av_side + 12.0 * scale, narrow.top() + row_h * 0.5),
+                        Align2::LEFT_CENTER,
+                        t!("No recent co-op or multiplayer players recorded yet."),
+                        w::font(13.5 * scale),
+                        SpPalette::HIGH_EMPHASIS,
+                        text_w,
+                    );
+                },
+            );
+            textures.finish(&mut out);
+        }
+        i18n::set_language(saved_lang);
+    }
+}

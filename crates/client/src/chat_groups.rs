@@ -215,6 +215,16 @@ pub fn observe_history_navigation(owner: SteamId, epoch: u64, room: Option<(Grou
     s.history_view = room.filter(|(g, r)| *g != 0 && *r != 0).map(|(g, r)| (g, r, order));
 }
 
+impl crate::GroupHistoryReadTicket {
+    pub(crate) fn current(&self) -> bool {
+        let state = history_views().lock().ok()
+            .and_then(|views| views.get(&(self.owner, self.epoch))?.upgrade());
+        state.is_some_and(|state| state.lock().is_ok_and(|s|
+            s.history_generation(self.group, self.room) == Some(self.membership)
+                && s.history_view == Some((self.group, self.room, self.visit))))
+    }
+}
+
 impl ActiveGroups {
     pub(crate) fn bind_history_view(&self, owner: SteamId, epoch: u64) {
         if owner == 0 || epoch == 0 { return; }
@@ -1017,10 +1027,13 @@ pub fn load_group_state(conn: Connection, me: SteamId, group_id: GroupChatId, ac
     tokio::spawn(activate_groups(conn, me, active, revision, all_active, vec![group_id], sink));
 }
 
-pub(crate) fn load_history(conn: Connection, me: SteamId, read: HistoryRead, before: Option<(u32, u32)>, sink: Sink) {
+pub(crate) type HistorySink = Arc<dyn Fn(crate::GroupHistoryOutcome) + Send + Sync>;
+
+pub(crate) fn load_history(conn: Connection, me: SteamId, read: HistoryRead, before: Option<(u32, u32)>, sink: HistorySink) {
     let (group_id, chat_id) = (read.group, read.room);
     tokio::spawn(async move {
-        if !read.with_current(|| {}) || !group_transport_current(&conn, me) { return; }
+        if !group_transport_current(&conn, me)
+            || !read.with_current(|| sink(crate::GroupHistoryOutcome::Loading)) { return; }
         let req = CChatRoomGetMessageHistoryRequest {
             chat_group_id: Some(group_id),
             chat_id: Some(chat_id),
@@ -1029,22 +1042,25 @@ pub(crate) fn load_history(conn: Connection, me: SteamId, read: HistoryRead, bef
             max_count: Some(50),
             ..Default::default()
         };
-        match conn.call::<_, CChatRoomGetMessageHistoryResponse>("ChatRoom.GetMessageHistory#1", &req).await {
-            Ok(r) => {
-                if !group_transport_current(&conn, me) { return; }
+        let response = tokio::time::timeout(std::time::Duration::from_secs(15),
+            conn.call::<_, CChatRoomGetMessageHistoryResponse>("ChatRoom.GetMessageHistory#1", &req)).await;
+        if !group_transport_current(&conn, me) { return; }
+        match response {
+            Ok(Ok(r)) => {
                 let mut messages: Vec<GroupMessage> = r.messages.iter().map(|m| message_from_history(group_id, chat_id, m)).collect();
                 messages.sort_by_key(|m| (m.time, m.ordinal));
                 let senders: Vec<SteamId> = messages.iter().map(|m| m.from).collect();
-                let delivered = read.with_current(|| sink(Event::GroupHistory {
-                    group_id,
-                    chat_id,
-                    prepend: before.is_some(),
+                let delivered = read.with_current(|| sink(crate::GroupHistoryOutcome::Page {
                     more: r.more_available(),
                     messages,
                 }));
                 if delivered { request_personas(&conn, me, senders); }
             }
-            Err(e) => tracing::warn!("group chat history: {e}"),
+            Ok(Err(_)) | Err(_) => {
+                // A failure (including deadline) is not an empty page or
+                // exhausted frontier, and uses precisely the success gate.
+                read.with_current(|| sink(crate::GroupHistoryOutcome::Failed));
+            }
         }
     });
 }
@@ -2297,6 +2313,81 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m29l_group_history_reducer_retains_server_frontier_on_failure_and_drops_retired_reads() {
+        use crate::{Event, GroupHistoryOutcome as O, GroupHistoryReadTicket as Ticket, GroupHistoryStatus as S};
+        let active = super::ActiveGroups::default();
+        let owner = 771;
+        let epoch = crate::session::community_order();
+        let g = model::ChatGroup { id: 4, time_joined: 10, my_rank: 20, default_role_id: 7,
+            role_actions: vec![model::ChatRoleActions { role_id: 7, can_chat: true, can_view_history: true, ..Default::default() }],
+            rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() },
+                model::ChatRoomChannel { id: 3, ..Default::default() }], ..Default::default() };
+        assert!(super::replace_active(&active, active.snapshot_revision(), std::slice::from_ref(&g)));
+        active.bind_history_view(owner, epoch);
+        super::observe_history_navigation(owner,epoch,Some((4,2)),false);
+        let request = |before| {
+            let order = crate::session::community_order();
+            let read = active.history_request(4, 2, order).unwrap();
+            let (group, room, membership, visit) = read.turn();
+            Ticket { owner, epoch, group, room, before, membership, visit, order }
+        };
+        let row = |time| model::GroupMessage { group_id: 4, chat_id: 2, from: 12, time, ordinal: 1,
+            text: "synthetic".into(), invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
+        let mut state = crate::State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::ChatGroups(vec![g.clone()]));
+        let send = |state:&mut crate::State, ticket, outcome| state.apply(&Event::GroupHistoryReadback { ticket, outcome });
+
+        let first = request(None);
+        send(&mut state,first,O::Loading);
+        send(&mut state,first,O::Failed);
+        assert_eq!(state.group_history_status(4,2,None),Some((first.order,S::Failed)));
+        assert!(!state.group_messages.contains_key(&(4,2)));
+        assert!(!state.group_more_history.contains_key(&(4,2)));
+        let retry = request(None);
+        send(&mut state,retry,O::Loading);
+        send(&mut state,first,O::Page{more:false,messages:vec![]});
+        send(&mut state,retry,O::Page{more:true,messages:vec![row(40)]});
+        state.apply(&Event::GroupMessage(row(30))); // live row is not a server-page boundary
+        let before = (40,1);
+        assert_eq!(state.group_history_cursor(4,2),Some(before));
+        assert!(state.older_group_history(4,2,(30,1)).is_none());
+        let older = request(Some(before));
+        send(&mut state,older,O::Loading);
+        assert!(state.older_group_history(4,2,before).is_none());
+        send(&mut state,older,O::Failed);
+        assert_eq!(state.group_history_cursor(4,2),Some(before));
+        assert_eq!(state.group_more_history.get(&(4,2)),Some(&true));
+        assert_eq!(state.group_messages.get(&(4,2)).unwrap().len(),2);
+        assert!(state.older_group_history(4,2,before).is_some());
+        let next = request(Some(before));
+        send(&mut state,next,O::Loading);
+        send(&mut state,older,O::Failed);
+        assert_eq!(state.group_history_status(4,2,Some(before)),Some((next.order,S::Loading)));
+
+        super::observe_history_navigation(owner,epoch,Some((4,3)),false);
+        super::observe_history_navigation(owner,epoch,Some((4,2)),false);
+        send(&mut state,next,O::Page{more:false,messages:vec![row(20)]});
+        send(&mut state,next,O::Failed);
+        assert_eq!(state.group_history_cursor(4,2),Some(before));
+        let new = request(Some(before));
+        send(&mut state,new,O::Loading);
+        let mut deny = g.clone();
+        deny.role_actions[0].can_view_history = false;
+        active.header_updated(&deny);
+        send(&mut state,new,O::Failed);
+        send(&mut state,new,O::Page{more:false,messages:vec![row(20)]});
+        assert!(state.group_history_status(4,2,Some(before)).is_none());
+        assert_eq!(state.group_history_cursor(4,2),Some(before));
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert!(state.older_group_history(4,2,before).is_none());
+        assert!(state.group_history_reads.is_empty());
+    }
+
     #[test]
     fn w52_history_binds_queued_and_pending_reads_to_one_text_membership() {
         let active = super::ActiveGroups::default();

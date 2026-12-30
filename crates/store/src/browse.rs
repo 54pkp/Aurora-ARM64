@@ -72,6 +72,21 @@ impl StoreClient {
 
     /// Review summary, tags and trailers for a batch of apps.
     pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
+        let Some(req) = self.browse_request(ids)? else { return Ok(Vec::new()); };
+        let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
+        Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+    }
+
+    /// An explicit retry after a classification omission needs new evidence:
+    /// a successful but partial cached response can last six hours. Use the
+    /// identical anonymous, localized request without reading/writing that cache.
+    pub async fn browse_fresh(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
+        let Some(req) = self.browse_request(ids)? else { return Ok(Vec::new()); };
+        let resp: Envelope<RawItems> = req.send().await?.error_for_status()?.json().await?;
+        Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+    }
+
+    fn browse_request(&self, ids: &[AppId]) -> Result<Option<reqwest::RequestBuilder>> {
         let mut unique = Vec::with_capacity(ids.len());
         let mut seen = std::collections::HashSet::with_capacity(ids.len());
         for &id in ids {
@@ -80,16 +95,15 @@ impl StoreClient {
             }
         }
         if unique.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let input = serde_json::json!({
             "ids": unique.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
             "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true }
         });
-        let req = self.http()?.get(format!("{API}/IStoreBrowseService/GetItems/v1/")).query(&[("input_json", input.to_string())]);
-        let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
-        Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+        Ok(Some(self.http()?.get(format!("{API}/IStoreBrowseService/GetItems/v1/"))
+            .query(&[("input_json", input.to_string())])))
     }
 
     /// Localized names for all store tags, in the current Steam language.
