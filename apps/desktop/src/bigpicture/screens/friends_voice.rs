@@ -3170,7 +3170,7 @@ fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
     else { InCall }
 }
 
-fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
+pub(super) fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> &'static str {
     match participant_activity(state, scope, call, person) {
         ParticipantActivity::InCall => t!("In voice chat"),
@@ -3218,7 +3218,7 @@ pub(in crate::bigpicture) fn qam_party_media(state: &State, scope: VoiceCallScop
     Some((output, speaking))
 }
 
-fn participant_sound_status(state: &State, call: &Call,
+pub(super) fn participant_sound_status(state: &State, call: &Call,
     person: &model::voice::Participant) -> Option<&'static str> {
     let sound_off = if person.steam_id == state.steam_id { call.deaf } else { person.deaf };
     (call.phase == CallPhase::InCall && sound_off).then(|| t!("Sound off"))
@@ -3350,15 +3350,21 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             && ticket.session == scope.session && ticket.call == Some(scope))
         .and_then(|(_, _, ticket)| state.voice_settings.readback.receipt.as_ref()
             .filter(|receipt| receipt.ticket == ticket));
-    // Ambiguous duplicate IDs are not a member stream; avoid first-row wins.
-    let mut seen = std::collections::HashSet::new();
-    let mut ambiguous = std::collections::HashSet::new();
-    for person in &call.people {
-        if !seen.insert(person.steam_id) { ambiguous.insert(person.steam_id); }
-    }
-    let participants = || call.people.iter().filter(|p| p.steam_id != 0 && !ambiguous.contains(&p.steam_id));
     let is_group = matches!(controls.view, View::Group(_));
-    let mut labels: Vec<_> = participants().map(|person| {
+    // Use the same stable member order as QAM. Per-member actions below are
+    // still keyed by the exact call/visit and stream witness, not by this order.
+    let participants: Vec<_> = if is_group {
+        super::group_voice::ordered_party_people(&call.people, state.steam_id)
+    } else {
+        // Direct calls retain their existing order and duplicate guard.
+        let mut seen = std::collections::HashSet::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for person in &call.people {
+            if !seen.insert(person.steam_id) { ambiguous.insert(person.steam_id); }
+        }
+        call.people.iter().filter(|p| p.steam_id != 0 && !ambiguous.contains(&p.steam_id)).collect()
+    };
+    let mut labels: Vec<_> = participants.iter().map(|person| {
         let id = person.steam_id;
         let name = if id == state.steam_id { t!("You").to_string() } else { state.persona(id).display_name() };
         let label = if is_group { super::group_voice::voice_identity(&name) } else { name };
@@ -3397,7 +3403,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         bp.focus.take_press();
         bp.focus.redirect_direction(group_member_origin(scope, controls.visit, who));
     }
-    for (person, (id, name)) in participants().zip(labels) {
+    for (person, (id, name)) in participants.into_iter().zip(labels) {
         let own = id == state.steam_id;
         let status = if live { participant_label(state, scope, call, person) }
             else { call_phase_label(call.phase) };

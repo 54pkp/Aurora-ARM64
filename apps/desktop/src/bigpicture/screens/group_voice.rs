@@ -156,7 +156,51 @@ pub(in crate::bigpicture) struct CallMedia {
     output: friends_voice::CallPlaybackReadout,
 }
 
+pub(in crate::bigpicture) struct PartyReadout {
+    pub(in crate::bigpicture) name: String,
+    pub(in crate::bigpicture) activity: &'static str,
+    pub(in crate::bigpicture) sound_off: bool,
+}
+
+/// Exact unique people, in stable identity order. Presentation order does not
+/// change with speech, route readback, or the order of a fresh actor snapshot.
+pub(super) fn ordered_party_people(
+    people: &[model::voice::Participant], local: u64,
+) -> Vec<&model::voice::Participant> {
+    let mut by_id = std::collections::BTreeMap::new();
+    for person in people.iter().filter(|person| person.steam_id != 0) {
+        by_id.entry((person.steam_id != local, person.steam_id))
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(person));
+    }
+    by_id.into_values().flatten().collect()
+}
+
 impl CallMedia {
+    /// The QAM caller first validates the live room lease via current_call_media.
+    /// Recheck the call scope/phase before deriving any private roster readout.
+    pub(in crate::bigpicture) fn party_roster(
+        &self, state: &State, scope: model::voice::VoiceCallScope,
+    ) -> Vec<PartyReadout> {
+        use model::voice::CallTarget;
+        if !matches!(scope.target, CallTarget::Room { .. }) { return Vec::new(); }
+        if friends_voice::call_playback_readout(state, scope).is_none() { return Vec::new(); }
+        let Some(call) = state.voice.call.as_ref() else { return Vec::new(); };
+        let people = ordered_party_people(&call.people, scope.session.account);
+        let mut names: Vec<_> = people.iter().map(|person| {
+            let id = person.steam_id;
+            let name = if id == scope.session.account { i18n::t!("You").to_owned() }
+                else { voice_identity(&state.persona(id).display_name()) };
+            (id, name)
+        }).collect();
+        member_labels(&mut names);
+        people.into_iter().zip(names).map(|(person, (_, name))| PartyReadout {
+            name,
+            activity: friends_voice::participant_label(state, scope, call, person),
+            sound_off: friends_voice::participant_sound_status(state, call, person).is_some(),
+        }).collect()
+    }
+
     pub(in crate::bigpicture) fn mic_label(&self) -> String {
         if self.input_pending {
             return [Some(i18n::t!("Pending")), self.muted.then_some(i18n::t!("Muted"))]
