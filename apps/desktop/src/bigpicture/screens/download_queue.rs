@@ -5,6 +5,8 @@ use super::{AppId, BigPicture, Command, Frame, Id, Kind, Page, Tab, Ui, button, 
 use crate::builtin::downloads::held_ui;
 use crate::odin_resume::{Input, InputStamp};
 use model::{DownloadStatus, SteamId};
+use crate::bigpicture::settings::StorageIssue;
+use crate::builtin::downloads::{NativeTransferOutcome, NativeTransferResult};
 
 use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
@@ -1604,7 +1606,9 @@ pub(super) fn select_results(history: &mut Vec<&DownloadStatus>) {
 }
 
 fn detail(error: &str) -> String {
-    if retryable_connection_error(error) {
+    if let Some(issue) = StorageIssue::from_receipt(error) {
+        format!("{}: {}", t!("Storage"), issue.label())
+    } else if retryable_connection_error(error) {
         t!("Temporary network error. You can retry shortly.").to_owned()
     } else {
         held_ui::failure_detail(error.trim())
@@ -1627,15 +1631,51 @@ fn result_focus_key(owner: SteamId, login: u64, id: AppId, result: Outcome, mana
 }
 fn result_contact_key(row:Id,visit:u64)->Id {row.with(("result-contact",visit))}
 
-pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadStatus, y: &mut f32) {
+/// The renderer can only use the already-retained current native terminal
+/// receipt. A same-AppID new worker/hold, replaced account or contradictory
+/// raw status cannot inherit a failure card's action.
+pub(super) fn current_terminal_receipt(
+    state: &client::State, d: &DownloadStatus, receipt: Option<NativeTransferResult>,
+) -> Option<NativeTransferResult> {
+    let r = receipt?;
+    let live = state.downloads.get(&d.app_id)?;
+    (state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+        && state.steam_id != 0 && state.launch_epoch != 0
+        && (r.owner, r.login_epoch, r.app) == (state.steam_id, state.launch_epoch, d.app_id)
+        && r.matches_terminal(d) && r.matches_terminal(live)
+        && (d.phase, &d.error, &d.install_dir) == (live.phase, &live.error, &live.install_dir)
+        && !state.download_queue.contains(&r.app) && !state.download_held(r.app)
+        && state.held.worker().is_none_or(|(app, _)| app != r.app))
+        .then_some(r)
+}
+
+pub(super) fn result_task_key(
+    base: Id, receipt: NativeTransferResult, issue: Option<StorageIssue>, d: &DownloadStatus,
+) -> Id {
+    // Destination path is only an ephemeral local focus identity, never
+    // rendered or used to identify a remounted volume. No retry capability
+    // can be reconstructed from it.
+    base.with(("terminal-job", receipt.owner, receipt.login_epoch, receipt.app, receipt.job,
+        std::mem::discriminant(&receipt.outcome), issue, &d.install_dir))
+}
+
+pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, d: &DownloadStatus, y: &mut f32) {
     let id = d.app_id;
+    let observed = super::with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_terminal_result(cx.state, id)).flatten();
     let state = &f.app.state;
+    let Some(receipt) = current_terminal_receipt(state, d, observed) else { return; };
     let name = state.app_name(id).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("#{id}"));
-    let result = outcome(d);
+    let result = match receipt.outcome {
+        NativeTransferOutcome::Completed => Outcome::Completed,
+        NativeTransferOutcome::Cancelled => Outcome::Canceled,
+        NativeTransferOutcome::Failed => Outcome::Failed,
+    };
+    let issue = (result == Outcome::Failed).then(||
+        d.error.as_deref().and_then(StorageIssue::from_receipt)).flatten();
     // The download row is still historical while a separate local move,
     // backup or restore owns this AppId. Do not relabel it as that worker or
     // route a stale Retry CTA into its progress/confirmation UI.
-    let manage = result == Outcome::Failed
+    let manage = result == Outcome::Failed && issue.is_none()
         && !super::super::manage::local_storage_worker_active(state, id)
         && state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc())
         && !super::is_soundtrack_app(state, &f.app.local, id);
@@ -1650,7 +1690,8 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     let pad = if steam_skin { (24.0 * vs).min(f.view.width() * 0.12) } else { f.pad };
     let left = f.view.left() + pad;
     let width = (f.view.width() - 2.0 * pad).max(1.0);
-    let key = result_focus_key(state.steam_id,state.launch_epoch,id,result,manage);
+    let key = result_task_key(result_focus_key(state.steam_id,state.launch_epoch,id,result,manage),
+        receipt, issue, d);
     let contact=result_contact_key(key,bp.page_focus_epoch);
     let controller = bp.focus.controller_press_on(key);
     let activated = if steam_skin {
@@ -1728,7 +1769,9 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
         }
     }
     if result == Outcome::Failed {
-        let reason = failed_detail(d);
+        let reason = if d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result) {
+            t!("The last download did not finish.").to_owned()
+        } else { failed_detail(d) };
         let warn_col = if steam_skin { SpPalette::AMBER } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
@@ -3020,6 +3063,37 @@ mod tests {
             assert!(fitted_cancel_warning(ui.painter(),tiny,1.5,QueueVisualState::Active,text).is_none());
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_storage_result_receipt_cannot_cross_new_task_or_destination() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.steam_id = 7;
+        state.launch_epoch = 3;
+        let d = DownloadStatus { app_id: 17, phase: model::DownloadPhase::Failed,
+            error: Some("No space available on the selected drive".into()),
+            install_dir: Some("fixture/volume-a/game".into()), ..Default::default() };
+        state.downloads.insert(17,d.clone());
+        let r = NativeTransferResult { owner:7, login_epoch:3, app:17, job:12, outcome:NativeTransferOutcome::Failed };
+        let issue = Some(StorageIssue::Full);
+        assert_eq!(current_terminal_receipt(&state,&d,Some(r)),Some(r));
+        assert_eq!(current_terminal_receipt(&state,&d,Some(NativeTransferResult{login_epoch:2,..r})),None);
+        assert_eq!(current_terminal_receipt(&state,&d,Some(NativeTransferResult{outcome:NativeTransferOutcome::Completed,..r})),None);
+        let base=result_focus_key(7,3,17,Outcome::Failed,false);
+        let key=result_task_key(base,r,issue,&d);
+        assert_eq!(key,result_task_key(base,r,issue,&d));
+        assert_ne!(key,result_task_key(base,NativeTransferResult{job:13,..r},issue,&d));
+        assert_ne!(key,result_task_key(base,r,Some(StorageIssue::Unavailable),&d));
+        let mut replacement=d.clone(); replacement.install_dir=Some("fixture/volume-b/game".into());
+        assert_ne!(key,result_task_key(base,r,issue,&replacement));
+        assert_eq!(current_terminal_receipt(&state,&replacement,Some(r)),None);
+        state.download_queue.push(17);
+        assert_eq!(current_terminal_receipt(&state,&d,Some(r)),None);
+        state.download_queue.clear();
+        state.downloads.insert(17, DownloadStatus { app_id:17, phase:model::DownloadPhase::Downloading, ..Default::default() });
+        assert_eq!(current_terminal_receipt(&state,&d,Some(r)),None);
     }
 
     #[test]

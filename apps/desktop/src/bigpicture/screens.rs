@@ -11714,6 +11714,53 @@ fn w29_integrity_start_contact_proof_is_per_owner_and_copy() {
     assert!(base!=IntegrityActionStamp{visit:2,..base.clone()});
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn verification_storage_failure(phase: &client::IntegrityVerifyPhase) -> Option<super::settings::StorageIssue> {
+    use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
+    match phase {
+        P::Terminal(O::Failed { reason }) => super::settings::StorageIssue::from_receipt(reason),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_verify_storage_failure(
+    state: &client::State, ticket: &client::IntegrityVerifyTicket,
+) -> Option<super::settings::StorageIssue> {
+    if state.phase != client::state::Phase::LoggedIn || state.account == "demo"
+        || state.integrity_verify_epoch != Some((state.steam_id,state.launch_epoch))
+        || !ticket.matches_context(state.steam_id,state.launch_epoch)
+        || state.integrity_verify_rejections.get(&ticket.app_id()).is_some_and(|(request,_)|
+            request.matches_context(state.steam_id,state.launch_epoch)
+                && request.attempt() > ticket.request().attempt()) { return None; }
+    let observed = state.integrity_verifies.get(&ticket.app_id())?;
+    if observed.ticket != *ticket { return None; }
+    verification_storage_failure(&observed.phase)
+}
+
+#[test]
+fn w52_verification_storage_failure_is_neither_a_pass_nor_a_transfer() {
+    use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
+    use super::settings::StorageIssue as I;
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "The selected library is unavailable".into(),
+    })), Some(I::Unavailable));
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "No space available on the selected drive".into(),
+    })), Some(I::Full));
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "private/path/No space available on the selected drive".into(),
+    })), None);
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "Download failed due to a network or server error.".into(),
+    })), None);
+    for phase in [P::Running, P::CancelRequested, P::Terminal(O::Cancelled),
+        P::Terminal(O::Passed { report: Default::default() }),
+        P::Terminal(O::NeedsReview { report: Default::default() })] {
+        assert_eq!(verification_storage_failure(&phase), None);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn draw_independent_integrity(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, left: f32, width: f32, top: f32,
@@ -11726,7 +11773,29 @@ fn draw_independent_integrity(
         let selected=bp.installation(f.app,id);
         rows.retain(|row|selected.is_some_and(|g|g.library==row.copy.library && g.install_dir==row.copy.install_dir));
     }
-    if rows.is_empty(){return(top,vec![],false);}
+    // The real provider omits a row if there is no current scanned volume.
+    // An actor-confirmed old failure may still explain why the original
+    // verification disappeared, but cannot authorize any action on a mount.
+    // Reveal it only in Downloads, for the exact still-known original copy
+    // in this account/epoch, and not alongside a replacement task or view.
+    let mut unavailable_failures = Vec::new();
+    if app.is_none() && !f.app.demo {
+        let state = &f.app.state;
+        for (&id,snapshot) in &state.integrity_verifies {
+            if id != snapshot.ticket.app_id() || rows.iter().any(|r| r.copy.app == id)
+                || state.downloads.contains_key(&id) || state.download_queue.contains(&id)
+                || state.download_held(id) || state.held.worker().is_some_and(|(app,_)|app==id)
+                || super::manage::local_storage_worker_active(state,id) { continue; }
+            let Some(issue)=exact_verify_storage_failure(state,&snapshot.ticket) else {continue;};
+            let mut copies=local::odin_verify::manual_targets(id,&f.app.local.installations)
+                .filter(|g| snapshot.ticket.request().matches_game(g));
+            let Some(copy)=copies.next() else {continue;};
+            if copies.next().is_some(){continue;}
+            unavailable_failures.push((id,copy.name.clone(),issue));
+        }
+        unavailable_failures.sort_unstable_by_key(|(id,_,_)|*id);
+    }
+    if rows.is_empty() && unavailable_failures.is_empty(){return(top,vec![],false);}
     let s=scale.max(0.1);let mut y=top;
     let label=t!("File integrity verification");
     paint::line(ui.painter(),pos2(left,y+14.0*s),Align2::LEFT_CENTER,label,
@@ -11738,11 +11807,16 @@ fn draw_independent_integrity(
         && !bp.osk_open() && re5_download_commands_ready(bp,ui,f)
         && f.stick_scroll==0.0 && !ui.input(re5_download_scroll_active);
     for row in rows {
-        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,112.0*s));
         let action_w=(220.0*s).min(width*0.35);
-        let action=Rect::from_min_size(pos2(box_rect.right()-action_w-12.0*s,y+32.0*s),vec2(action_w,48.0*s));
+        let action=Rect::from_min_size(pos2(left+width-action_w-12.0*s,y+32.0*s),vec2(action_w,48.0*s));
         let text_w=(action.left()-left-28.0*s).max(1.0);
         let p=ui.painter();
+        let issue=row.ticket.as_ref().and_then(|ticket|exact_verify_storage_failure(&f.app.state,ticket));
+        let storage_galley=issue.map(|issue|p.layout(
+            format!("{}: {}",t!("Verification failed"),issue.label()),
+            w::font(14.0*s),SpPalette::AMBER,text_w));
+        let height=storage_galley.as_ref().map_or(112.0*s,|g|(112.0*s).max(65.0*s+g.size().y+12.0*s));
+        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
         p.rect_filled(box_rect,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
         paint::line(p,pos2(left+12.0*s,y+19.0*s),Align2::LEFT_CENTER,&row.title,
             w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,text_w);
@@ -11750,8 +11824,12 @@ fn draw_independent_integrity(
         paint::line(p,pos2(left+12.0*s,y+43.0*s),Align2::LEFT_CENTER,&volume,
             w::font(13.0*s),SpPalette::GREYNEUTRAL_11,text_w);
         let status=if let Some(ticket)=row.ticket.as_ref(){format!("{} · #{}",row.status,ticket.worker())}else{row.status.clone()};
-        paint::line(p,pos2(left+12.0*s,y+68.0*s),Align2::LEFT_CENTER,&status,
-            w::font(14.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        if let Some(g)=storage_galley {
+            p.galley(pos2(left+12.0*s,y+58.0*s),g,SpPalette::AMBER);
+        }else{
+            paint::line(p,pos2(left+12.0*s,y+68.0*s),Align2::LEFT_CENTER,&status,
+                w::font(14.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        }
         if let Some(fraction)=row.fraction {
             let track=Rect::from_min_size(pos2(left+12.0*s,y+88.0*s),vec2(text_w,6.0*s));
             p.rect_filled(track,paint::radius(2.0*s),SpPalette::GREYNEUTRAL_6);
@@ -11783,13 +11861,28 @@ fn draw_independent_integrity(
                 if !accepted{f.actions.push(Action::Toast(t!("Verification unavailable").into()));}
                 ui.ctx().request_repaint();
                 // A draw cannot submit another row action on the same input.
-                return (y+128.0*s,focus_ids,true);
+                return (y+height+16.0*s,focus_ids,true);
             }
         }else{
             paint::line(p,action.center(),Align2::CENTER_CENTER,t!("Unavailable"),
                 w::font(14.0*s),SpPalette::GREYNEUTRAL_11,action.width());
         }
-        y+=124.0*s;
+        y+=height+12.0*s;
+    }
+    for (id,name,issue) in unavailable_failures {
+        // This is the last exact failure receipt, not a current volume or
+        // verification result. No focusable retry or hidden action is added.
+        let p=ui.painter();
+        let status=format!("{}: {} · {}", t!("Verification failed"),issue.label(),t!("Verification unavailable"));
+        let g=p.layout(status,w::font(14.0*s),SpPalette::AMBER,(width-24.0*s).max(1.0));
+        let height=(68.0*s).max(38.0*s+g.size().y+12.0*s);
+        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
+        p.rect_filled(box_rect,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
+        let title=if name.trim().is_empty(){format!("#{id}")}else{name};
+        paint::line(p,pos2(left+12.0*s,y+19.0*s),Align2::LEFT_CENTER,&title,
+            w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,(width-24.0*s).max(1.0));
+        p.galley(pos2(left+12.0*s,y+34.0*s),g,SpPalette::AMBER);
+        y+=height+12.0*s;
     }
     (y+10.0*s,focus_ids,false)
 }
@@ -20893,6 +20986,7 @@ fn re5_failed_copy_update(
 ) -> Option<usize> {
     if d.phase != model::DownloadPhase::Failed
         || d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result)
+        || d.error.as_deref().and_then(super::settings::StorageIssue::from_receipt).is_some()
     { return None; }
     let dir = d.install_dir.as_deref().filter(|dir| !dir.as_os_str().is_empty())?;
     let mut games = games.iter().filter(|g| g.app_id == d.app_id && g.install_dir.as_path() == dir);
@@ -21635,6 +21729,11 @@ fn steam_downloads(
                 let text = match &r.reason {
                     Reason::Paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
                     Reason::ReleaseChanged => re5_held_summaries(i18n::language()).0.to_owned(),
+                    Reason::Storage(raw) => super::settings::StorageIssue::from_receipt(raw)
+                        .map_or_else(|| held_ui::hold_reason(&r.reason), |issue| format!("{}: {}", t!("Storage"), issue.label())),
+                    Reason::PausedFailure(Some(raw)) => super::settings::StorageIssue::from_receipt(raw)
+                        .map_or_else(|| held_ui::hold_reason(&r.reason), |issue|
+                            format!("{} · {}: {}", t!("Download failed while paused. Review before resuming."), t!("Storage"), issue.label())),
                     reason => held_ui::hold_reason(reason),
                 };
                 (text, failure && !canceled)
@@ -21701,7 +21800,21 @@ fn steam_downloads(
             updates.iter().map(|(id, ..)| lib.download_update_mode(cx.state.steam_id, *id)).collect()
         }).unwrap_or_default()
     };
+    // The terminal AppID cache alone does not identify a job. Query the
+    // existing retained per-app receipts once; a new worker, queued or held
+    // task never inherits an old result or recovery contact.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let terminal_receipts: std::collections::HashMap<_, _> = with_downloads(f.app,f.actions, |dl,cx| {
+        completed.iter().filter_map(|d| download_queue::current_terminal_receipt(cx.state,d,
+            dl.native_queue_terminal_result(cx.state,d.app_id)).map(|r| (d.app_id,r))).collect()
+    }).unwrap_or_default();
     let failed_copy_updates: std::collections::HashMap<_, _> = completed.iter()
+        .filter(|d| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { terminal_receipts.get(&d.app_id).is_some_and(|r| r.outcome == crate::builtin::downloads::NativeTransferOutcome::Failed) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { let _ = d; true }
+        })
         .filter_map(|d| re5_failed_copy_update(d, &f.app.local.games, updates).map(|idx| (d.app_id, idx)))
         .collect();
     for (i, (id, name, size, path, _required)) in updates.iter().enumerate() {
@@ -21730,20 +21843,40 @@ fn steam_downloads(
     }
     for d in completed {
         let id = d.app_id;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let Some(receipt) = terminal_receipts.get(&id).copied() else { continue; };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (failed,canceled) = (
+            receipt.outcome != crate::builtin::downloads::NativeTransferOutcome::Completed,
+            receipt.outcome == crate::builtin::downloads::NativeTransferOutcome::Cancelled,
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let canceled = failed && d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result);
+        let issue = (failed && !canceled).then(|| d.error.as_deref()
+            .and_then(super::settings::StorageIssue::from_receipt)).flatten();
         let meta = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
         let update = failed_copy_updates.get(&id).copied();
         let key = Id::unique(("bp-re5-dl-result", owner, id, update.map(|idx| (update_view, idx, update_armed))));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let key = download_queue::result_task_key(key,receipt,issue,d);
         let mut row = Re5DownloadRow::new(key, Some(id), re5_download_title(f, id), meta);
         row.right_status = if failed {
             let err_text = if canceled {
                 t!("Download canceled.").to_owned()
+            } else if let Some(issue) = issue {
+                format!("{}: {}", t!("Storage"), issue.label())
             } else if let Some(message) = d.error.as_deref().filter(|m| !m.trim().is_empty()) {
-                crate::builtin::downloads::format_download_error(message)
+                if crate::builtin::downloads::cancelled_result(message) {
+                    t!("The last download did not finish.").to_owned()
+                } else { crate::builtin::downloads::format_download_error(message) }
             } else {
                 i18n::steam_loc_or("#DisplayStatus_DownloadFailed", t!("Failed"))
             };
+            // A narrow/high-scale row can elide the numeric space detail.
+            // The existing options sheet keeps the full reason accessible.
+            if issue.is_some() { row.detail = Some(err_text.clone()); }
             Re5DownloadRightStatus::Text { text: err_text, error: true }
         } else if let Some(when) = re5_download_completion_time(&f.app.local.games, d) {
             Re5DownloadRightStatus::Text {
@@ -21754,12 +21887,21 @@ fn steam_downloads(
             Re5DownloadRightStatus::None
         };
         row.icon = if failed { ssv::DownloadActionIcon::Inspect } else { ssv::DownloadActionIcon::Play };
-        let manage = failed && !canceled && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
+        // A historical storage failure has no retained original mount
+        // capability. Only the real held card can Review location; here
+        // Game details is a non-mutating route, never a fabricated Retry.
+        let manage = failed && !canceled && issue.is_none() && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
+            && !super::manage::local_storage_worker_active(&f.app.state,id)
             && !is_soundtrack_app(&f.app.state, &f.app.local, id);
         if manage { row.option(Re5DownloadAction::Manage(id), &i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))); }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
-            else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Downloads_GoToGame_Tooltip", t!("Game details"))) });
+        // A known storage failure uses the existing in-place options/reason
+        // sheet on A; Game details stays an explicit non-mutating menu row.
+        // A held request with its original volume can still Review location.
+        if issue.is_none() {
+            row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
+                else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Downloads_GoToGame_Tooltip", t!("Game details"))) });
+        }
         if let Some(i) = update {
             // Never reconstruct the failed request from history. Expose only the
             // identified live update, through the same account/volume/view gate.
@@ -23327,6 +23469,14 @@ mod re5_download_tests {
         assert_eq!(re5_failed_copy_update(&failed, &[game.clone(), game.clone()], &[update(5, "one")]), None);
         failed.error = Some("Download cancelled.".into());
         assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
+        // Even an otherwise unique currently visible update cannot become the
+        // original request's storage recovery capability.
+        for error in ["No space available on the selected drive",
+            "The selected library is unavailable",
+            "Insufficient space: need 1024 bytes, 1 available"] {
+            failed.error = Some(error.into());
+            assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
+        }
         failed.error = None;
         failed.install_dir = None;
         assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
@@ -23629,6 +23779,33 @@ mod re5_download_tests {
         row.option(Re5DownloadAction::Manage(18), "Confirm and queue");
         let reset = Re5DownloadReview::current(Some(review), menu, text, &row, layout);
         assert_eq!((reset.page, reset.shown_frame), (0, None));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_download_space_held_review_keeps_original_task_and_back_focus() {
+        use client::download::held::Action;
+        let visit=7;
+        let key=re5_held_row_key(12,visit,1);
+        let row=||Re5DownloadRow::new(key,Some(17),"Fixture".into(),String::new());
+        let reason=super::super::settings::StorageIssue::Full.label();
+        let (mut jobs,mut policies)=(Vec::new(),Vec::new());
+        re5_push_held_card(&mut jobs,&mut policies,row(),Some((reason,true)),true,30,
+            [(Action::Review,"Review location"),(Action::AskRemove,"Remove task")]);
+        assert!(jobs[0].primary.is_none());
+        assert!(re5_held_menu_command(Some(&jobs[0]),30,Action::Review,visit,visit).is_some());
+        assert!(re5_held_menu_command(Some(&jobs[0]),30,Action::Confirm,visit,visit).is_none());
+        let mut reviewed=Vec::new();
+        re5_push_held_card(&mut reviewed,&mut policies,row(),Some(("review".into(),false)),false,31,
+            [(Action::Back,"Back"),(Action::Confirm,"Confirm and queue")]);
+        assert_eq!(reviewed[0].key,key);
+        assert!(re5_held_menu_command(Some(&reviewed[0]),30,Action::Confirm,visit,visit).is_none());
+        assert!(re5_held_menu_command(Some(&reviewed[0]),31,Action::Confirm,visit,visit+1).is_none());
+        assert!(re5_held_menu_command(Some(&reviewed[0]),31,Action::Back,visit,visit).is_some());
+        let menu=Re5DownloadMenu {target:key,opened:100,last_seen:100};
+        let (remaining,focus,action)=re5_download_menu_transition(key,menu,101,Re5DownloadMenuOutcome::Close,None);
+        assert!(remaining.is_none() && action.is_none());
+        assert_eq!(focus,Some(key));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
