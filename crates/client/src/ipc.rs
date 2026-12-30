@@ -1705,9 +1705,17 @@ pub fn manifest_language_content(app_id: AppId, install_dir: &std::path::Path) -
 /// Game language and branch from Steam's `appmanifest_<id>.acf` next to
 /// the install (`<library>/steamapps/common/<dir>`): (language, beta, build id).
 pub fn manifest_info(app_id: AppId, install_dir: &std::path::Path) -> (Option<String>, String, u32) {
-    let manifest = install_dir.parent().and_then(|common| common.parent()).map(|steamapps| steamapps.join(format!("appmanifest_{app_id}.acf")));
-    let Some(text) = manifest.and_then(|m| std::fs::read_to_string(m).ok()) else { return (None, String::new(), 0) };
-    let Ok(kv) = vdf::parse(&text) else { return (None, String::new(), 0) };
+    let Some(text) = read_download_manifest(app_id, install_dir) else { return (None, String::new(), 0) };
+    parse_manifest_info(&text)
+}
+
+fn read_download_manifest(app_id: AppId, install_dir: &std::path::Path) -> Option<String> {
+    let steamapps = install_dir.parent()?.parent()?;
+    std::fs::read_to_string(steamapps.join(format!("appmanifest_{app_id}.acf"))).ok()
+}
+
+fn parse_manifest_info(text: &str) -> (Option<String>, String, u32) {
+    let Ok(kv) = vdf::parse(text) else { return (None, String::new(), 0) };
     let Some(state) = kv.obj("AppState") else { return (None, String::new(), 0) };
     let user = state.obj("UserConfig");
     let language = [user, state.obj("MountedConfig")].into_iter().flatten()
@@ -1718,6 +1726,53 @@ pub fn manifest_info(app_id: AppId, install_dir: &std::path::Path) -> (Option<St
     let beta = user.and_then(|u| u.str("BetaKey")).unwrap_or_default().to_string();
     let beta = if beta == "public" { String::new() } else { beta };
     (language, beta, state.u64("buildid").unwrap_or(0) as u32)
+}
+
+/// Download planning must preserve the installed language, not a stale
+/// UserConfig preference. Use one read for the mounted and legacy views so
+/// a manifest replacement cannot combine the language of one generation
+/// with the beta of another. Odin never treats legacy preference as mounted.
+pub fn manifest_download_preferences(app_id: AppId, install_dir: &std::path::Path,
+    require_mounted: bool) -> (Option<String>, String, u32) {
+    let Some(text) = read_download_manifest(app_id, install_dir) else { return (None, String::new(), 0) };
+    let (legacy, beta, build) = parse_manifest_info(&text);
+    let mounted = install_dir.parent()
+        .filter(|common| common.file_name().and_then(|n| n.to_str()) == Some("common"))
+        .and_then(|common| common.parent())
+        .filter(|steamapps| steamapps.file_name().and_then(|n| n.to_str()) == Some("steamapps"))
+        .and_then(|_| parse_language_content(app_id, install_dir, &text))
+        .and_then(|content| content.mounted);
+    let language = mounted.or_else(|| (!require_mounted).then_some(legacy).flatten());
+    (language, beta, build)
+}
+
+#[test]
+fn w53_m29x_download_manifest_preserves_mounted_language_and_legacy_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("steamapps/common/Game");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = tmp.path().join("steamapps/appmanifest_42.acf");
+    let input = r#""AppState" { "appid" "42" "installdir" "Game" "StateFlags" "4" "buildid" "11"
+        "UserConfig" { "language" "french" } "MountedConfig" { "language" "english" }
+        "InstalledDepots" { "1" { "manifest" "11" } } }"#;
+    for strict in [false, true] {
+        std::fs::write(&file, input).unwrap();
+        assert_eq!(manifest_download_preferences(42, &dir, strict).0.as_deref(), Some("english"));
+        assert_eq!(manifest_info(42, &dir).0.as_deref(), Some("french"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), input);
+    }
+    for unverified in [
+        input.replace(r#""language" "english""#, ""),
+        input.replace(r#""manifest" "11""#, r#""manifest" "0""#),
+        input.replace(r#""appid" "42""#, r#""appid" "43""#),
+        input.replace(r#""installdir" "Game""#, r#""installdir" "Other""#),
+        input.replace(r#""language" "french""#, r#""language" "french" "BetaKey" "other""#),
+    ] {
+        std::fs::write(&file, &unverified).unwrap();
+        assert_eq!(manifest_download_preferences(42, &dir, true).0, None);
+        assert_eq!(manifest_download_preferences(42, &dir, false).0.as_deref(), Some("french"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), unverified);
+    }
 }
 
 #[test]

@@ -1249,12 +1249,28 @@ fn pending_change(state: &client::State, id: AppId) -> bool {
         state.downloads.get(&id), state.held.worker())
 }
 
-fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> (String, String) {
-    let (previous, beta, _) = installed.map(|g| client::ipc::manifest_info(g.app_id, &g.install_dir)).unwrap_or_default();
-    let ui = if previous.is_none() && language.is_empty() { client::ipc::steam_ui_language() } else { None };
+fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> Option<(String, String, Option<String>)> {
+    game_download_preferences_with_policy(language, branch, installed, app,
+        cfg!(all(target_os = "linux", target_arch = "aarch64")), client::ipc::steam_ui_language)
+}
+
+// The third field is the exact installed-language read used for the request
+// (also needed by the DLC review's baseline). It is not the requested override.
+fn game_download_preferences_with_policy(language: &str, branch: &str, installed: Option<&InstalledGame>,
+    app: Option<&model::OwnedApp>, require_mounted: bool, steam_ui: impl FnOnce() -> Option<String>)
+    -> Option<(String, String, Option<String>)> {
+    let (previous, beta, _) = installed.map(|g| client::ipc::manifest_download_preferences(
+        g.app_id, &g.install_dir, require_mounted)).unwrap_or_default();
+    if installed.is_some() && require_mounted && previous.is_none()
+        && client::game_language::canonical_token(language).is_none() {
+        // Keep-language is not permission to replace unknown installed
+        // content with the menu locale (or an old UserConfig preference).
+        return None;
+    }
+    let ui = if previous.is_none() && language.is_empty() { steam_ui() } else { None };
     let current = client::game_language::resolve(app, language, previous.as_deref(), ui.as_deref()).current;
     let branch = if !branch.is_empty() { branch.to_owned() } else if !beta.is_empty() { beta } else { "public".into() };
-    (current, branch)
+    Some((current, branch, previous))
 }
 
 impl Default for GameSettings {
@@ -9476,7 +9492,12 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
+        let Some((language, branch, _)) = game_download_preferences(&s.language, &s.branch, installed, owned) else {
+            if !automatic {
+                ctx.toast(format!("{} · {}", t!("Language"), t!("Not confirmed")));
+            }
+            return false;
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if selection.is_some() {
             let current=self.current_install_estimate(ctx,id,&platform);
@@ -9540,7 +9561,12 @@ impl Library {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
+        let Some((language, branch, _)) = game_download_preferences(&s.language, &s.branch, installed, owned) else {
+            if !automatic {
+                ctx.toast(format!("{} · {}", t!("Language"), t!("Not confirmed")));
+            }
+            return false;
+        };
         let request = client::download::InstallRequest {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: Some(target),
@@ -11466,7 +11492,8 @@ fn scoped_new_install_estimate(ctx: &Ctx, account: Option<model::SteamId>, id: A
         return CurrentInstallEstimate::default();
     };
     // Resolve with the exact existing worker preferences; this is read-only.
-    let (language,branch)=game_download_preferences(&settings.language,&settings.branch,None,Some(app));
+    let Some((language,branch,_))=game_download_preferences(&settings.language,&settings.branch,None,Some(app))
+        else { return CurrentInstallEstimate::default(); };
     let req=client::download::InstallRequest {
         app_id:id, library:Default::default(),
         #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
@@ -13781,11 +13808,96 @@ mod themed_library_tests {
             app_id: 42, name: "Game".into(), install_dir: dir, library: tmp.path().into(), size_on_disk: 1024,
             last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
         };
-        let prefs = |lang: &str, version: &str| game_download_preferences(lang, version, Some(&game), None);
+        let prefs = |lang: &str, version: &str| {
+            game_download_preferences_with_policy(lang, version, Some(&game), None, false,
+                || panic!("legacy fixture has a resolved language")).map(|(lang, branch, _)| (lang, branch)).unwrap()
+        };
+        // Legacy non-Odin preference semantics remain available.
         assert_eq!(prefs("", ""), ("japanese".into(), "preview".into()));
         assert_eq!(prefs(&saved.games[&42].language, ""), ("schinese".into(), "preview".into()));
         assert_eq!(prefs("", "public"), ("japanese".into(), "public".into()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn w53_m29x_download_preferences_keep_mounted_language_and_explicit_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/common/Game");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("steamapps/appmanifest_42.acf");
+        let text = r#""AppState" { "appid" "42" "installdir" "Game" "StateFlags" "4" "buildid" "11"
+            "UserConfig" { "language" "french" } "MountedConfig" { "language" "english" }
+            "InstalledDepots" { "1" { "manifest" "11" } } }"#;
+        let game = InstalledGame {
+            app_id: 42, name: "Game".into(), install_dir: dir, library: tmp.path().into(), size_on_disk: 1024,
+            last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        std::fs::write(&file, text).unwrap();
+        let prefs = |lang: &str, strict: bool| game_download_preferences_with_policy(
+            lang, "", Some(&game), None, strict, || panic!("keep/explicit may not query the UI locale"));
+        for strict in [false, true] {
+            assert_eq!(prefs("", strict), Some(("english".into(), "public".into(), Some("english".into()))));
+            assert_eq!(prefs("schinese", strict), Some(("schinese".into(), "public".into(), Some("english".into()))));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // The DLC baseline follows the actual mounted language, not changes
+        // in an unrelated next-update preference.
+        let stale_changed = text.replace(r#""language" "french""#, r#""language" "german""#);
+        std::fs::write(&file, &stale_changed).unwrap();
+        assert_eq!(prefs("", true), Some(("english".into(), "public".into(), Some("english".into()))));
+        let mounted_changed = stale_changed.replace(r#""language" "english""#, r#""language" "japanese""#);
+        std::fs::write(&file, &mounted_changed).unwrap();
+        assert_eq!(prefs("", true), Some(("japanese".into(), "public".into(), Some("japanese".into()))));
+        let missing = text.replace(r#""language" "english""#, "");
+        std::fs::write(&file, &missing).unwrap();
+        assert_eq!(prefs("", true), None);
+        assert_eq!(prefs("schinese", true), Some(("schinese".into(), "public".into(), None)));
+        assert_eq!(prefs("", false), Some(("french".into(), "public".into(), Some("french".into()))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), missing);
+    }
+
+    #[test]
+    fn w53_m29x_fresh_install_estimate_matches_download_language_without_installed_copy() {
+        let depot = |id, lang: &str, bytes| model::DepotInfo {
+            id, language: lang.into(), os: "linux".into(),
+            manifests: vec![("public".into(), u64::from(id), bytes)],
+            ..Default::default()
+        };
+        let app = model::OwnedApp { app_id: 42, kind: "game".into(), depots: vec![
+            depot(1, "", 100), depot(2, "english", 50), depot(3, "schinese", 25)
+        ], ..Default::default() };
+        // An uninstalled title with no explicit override may use the menu
+        // locale, but never reads a historical manifest.
+        for strict in [false, true] {
+            assert_eq!(game_download_preferences_with_policy("", "", None, Some(&app), strict,
+                || Some("schinese".into())), Some(("schinese".into(), "public".into(), None)));
+        }
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 77;
+        state.launch_epoch = 11;
+        state.apps = Some(BTreeMap::from([(42, app)]));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { state.held.catalog_ready = true; }
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut library = Library { account: Some(77), ..Default::default() };
+        library.set_game_language(42, "schinese");
+        let (request_language, request_branch, previous) =
+            game_download_preferences("schinese", "", None, state.apps.as_ref().unwrap().get(&42)).unwrap();
+        let estimate = library.current_install_estimate(&ctx, 42, "linux");
+        assert_eq!((estimate.owner, estimate.login, estimate.app), (77, 11, 42));
+        assert_eq!(previous, None);
+        assert_eq!(estimate.request.language, request_language);
+        assert_eq!(estimate.request.branch, request_branch);
+        assert_eq!(estimate.request.total, Some(125));
+        assert!(rx.try_recv().is_err(), "estimate must not dispatch an installation");
     }
 
     #[test]
@@ -16967,9 +17079,9 @@ impl Library {
         let apps=ctx.state.apps.as_ref().ok_or(Unavailable)?;
         let app=apps.get(&id).ok_or(Unavailable)?;
         if app.is_dlc()||app.app_id!=id{return Err(Unavailable);}
-        let (language,branch)=game_download_preferences(&draft.language,&draft.branch,Some(g),Some(app));
+        let (language,branch,installed_language)=game_download_preferences(
+            &draft.language,&draft.branch,Some(g),Some(app)).ok_or(Unavailable)?;
         let installed_build=local::manage::installed_build(g);
-        let installed_language=client::ipc::manifest_info(id,&g.install_dir).0;
         let mut installed_depots:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
         installed_depots.sort_unstable();
         if installed_build.0==0||installed_depots.is_empty()||installed_depots.iter().any(|d|d.0==0||d.1==0)
@@ -16988,7 +17100,8 @@ impl Library {
         let mut rechecked:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
         rechecked.sort_unstable();
         if rechecked!=installed_depots||local::manage::installed_build(g)!=installed_build
-            ||client::ipc::manifest_info(id,&g.install_dir).0!=installed_language{return Err(Unavailable);}
+            ||client::ipc::manifest_download_preferences(id,&g.install_dir,
+                cfg!(all(target_os = "linux", target_arch = "aarch64"))).0!=installed_language{return Err(Unavailable);}
         Ok(FrozenDlcReview{draft:draft.clone(),request,installed_build,installed_language,
             installed_depots,target_depots,release,choices})
     }
@@ -19218,6 +19331,12 @@ mod w14_dlc_transaction_tests {
         stale=frozen.clone();
         stale.choices.get_mut(&201).unwrap().source=DlcChoiceSource::Target(vec![(2,22,1024,Some(201))]);
         assert!(!frozen.same_as(&stale));
+        stale=frozen.clone();
+        stale.installed_language=Some("french".into());
+        assert!(!frozen.same_as(&stale), "a new mounted language invalidates the reviewed DLC plan");
+        stale=frozen.clone();
+        stale.installed_language=None;
+        assert!(!frozen.same_as(&stale), "lost mounted-language evidence also invalidates the reviewed plan");
         stale=frozen.clone();
         stale.draft.set(202,true);
         assert!(!lib.save_verified_dlc_preferences(&stale));
