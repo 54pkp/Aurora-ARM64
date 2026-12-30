@@ -2436,6 +2436,44 @@ impl NativeTouchMode {
     pub const fn default_modes()->[Self;3]{[Self::Inherit;3]}
     fn is_default_modes(modes:&[Self;3])->bool{*modes==Self::default_modes()}
 }
+/// Independent physical trigger analog destinations. Inherit leaves the
+/// legacy same-side axis and calibration unchanged; digital stages are separate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeTriggerOutput {
+    #[default]
+    Inherit,
+    Off,
+    Lt,
+    Rt,
+}
+impl NativeTriggerOutput {
+    pub fn target(self, side: usize) -> Option<usize> {
+        match self { Self::Inherit => Some(side), Self::Off => None,
+            Self::Lt => Some(0), Self::Rt => Some(1) }
+    }
+    fn is_inherit(&self) -> bool { *self == Self::Inherit }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NativeTriggerOptions {
+    #[serde(skip_serializing_if="NativeTriggerOutput::is_inherit")]
+    pub output: NativeTriggerOutput,
+    /// Physical travel percent; absent uses the existing calibrated floor.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub start_pct: Option<u8>,
+    /// Physical travel percent; absent uses the existing analog ceiling.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub end_pct: Option<u8>,
+}
+impl NativeTriggerOptions {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+    pub fn valid(self) -> bool {
+        self.start_pct.unwrap_or(0) < self.end_pct.unwrap_or(100)
+            && self.end_pct.is_none_or(|v| v <= 100)
+    }
+}
+
 /// Desired gain/inversion, independent for the real right stick and right pad,
 /// plus the optional independent physical D-pad behavior. Saved is not output ACK.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -2470,6 +2508,10 @@ pub struct ScopedAxisTuning{
     pub gyro_mouse_response:ScopedGyroResponse,
     #[serde(default,skip_serializing_if="ScopedGyroResponse::is_default")]
     pub gyro_stick_response:ScopedGyroResponse,
+    #[serde(default,skip_serializing_if="NativeTriggerOptions::is_default")]
+    pub left_trigger: NativeTriggerOptions,
+    #[serde(default,skip_serializing_if="NativeTriggerOptions::is_default")]
+    pub right_trigger: NativeTriggerOptions,
 }
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -2544,11 +2586,11 @@ fn gyro_scope_for_preset(base:&serde_json::Value,document:&LayoutDocument,
     result["set"]=serde_json::json!(name);result["index"]=serde_json::json!(i);Some(result)
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,touch_modes:NativeTouchMode::default_modes(),gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None,gyro_mouse_response:Default::default(),gyro_stick_response:Default::default()}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,touch_modes:NativeTouchMode::default_modes(),gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None,gyro_mouse_response:Default::default(),gyro_stick_response:Default::default(),left_trigger:Default::default(),right_trigger:Default::default()}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)
-        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid()
+        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid() && self.triggers_valid()
         && self.gyro_mouse_response.valid() && self.gyro_stick_response.valid()
         && self.touch_modes[0]!=NativeTouchMode::RightStick
         && self.touch_modes[2]!=NativeTouchMode::RightStick}
@@ -2571,8 +2613,22 @@ impl ScopedAxisTuning{
     fn gyro_response_default(self)->bool{
         self.gyro_mouse_response.is_default() && self.gyro_stick_response.is_default()
     }
-    pub(crate) fn axis_adjusted(self)->bool{
+    pub fn triggers(self) -> [NativeTriggerOptions; 2] { [self.left_trigger,self.right_trigger] }
+    pub fn trigger_mut(&mut self, right: bool) -> &mut NativeTriggerOptions {
+        if right { &mut self.right_trigger } else { &mut self.left_trigger }
+    }
+    pub fn trigger_adjusted(self) -> bool { !self.left_trigger.is_default() || !self.right_trigger.is_default() }
+    fn triggers_valid(self) -> bool {
+        let left = self.left_trigger.output.target(0);
+        let right = self.right_trigger.output.target(1);
+        self.left_trigger.valid() && self.right_trigger.valid()
+            && (left.is_none() || right.is_none() || left != right)
+    }
+    pub(crate) fn axis_adjusted_without_triggers(self)->bool{
         self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y || self.stick_adjusted() || self.touch_modes!=NativeTouchMode::default_modes()
+    }
+    pub(crate) fn axis_adjusted(self)->bool{
+        self.axis_adjusted_without_triggers() || self.trigger_adjusted()
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -5946,6 +6002,38 @@ mod w42_private_action_set_tests {
         drop(dir);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn w52_trigger_analog_scoped_sparse_roundtrip_collision_and_gyro_denial() {
+    use NativeTriggerOutput::*;
+    let old=ScopedAxisTuning::default();
+    let legacy=serde_json::to_value(old).unwrap();
+    assert!(legacy.get("left_trigger").is_none() && legacy.get("right_trigger").is_none());
+    assert_eq!(serde_json::from_value::<ScopedAxisTuning>(legacy).unwrap(),old);
+    let scope=serde_json::json!({"scope_version":2,"owner":7,"login_epoch":2,"account":7,
+        "game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),"copy_sha256":"c".repeat(64),
+        "device":{"backend":"SDL3","id":"fixture","generation":3,"epoch":"fixture","vendor":1,"product":2},
+        "set":"Action","index":1});
+    let mut next=old; next.left_trigger.output=Rt;
+    assert!(!next.valid());
+    next.right_trigger.output=Lt;
+    next.left_trigger.start_pct=Some(15);next.left_trigger.end_pct=Some(90);
+    assert!(next.valid() && next.trigger_adjusted() && !next.axis_adjusted_without_triggers());
+    let mut groups=Vec::new();
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,old,next));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&scope),Some(next));
+    let restored:Vec<NativeAxisGroup>=serde_json::from_value(serde_json::to_value(&groups).unwrap()).unwrap();
+    assert_eq!(restored,groups);
+    let mut other=scope.clone();other["set"]="Other".into();other["index"]=2.into();
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&other),Some(old));
+    assert!(!NativeAxisGroup::set(42,&mut groups,&scope,old,old));
+    let mut invalid=next;invalid.left_trigger.end_pct=Some(15);
+    assert!(!NativeAxisGroup::set(42,&mut groups,&scope,next,invalid));
+    let mut imu=scope.clone();imu["device"]["gyro_source"]="sdl".into();imu["gyro_set_version"]=1.into();
+    assert!(!NativeAxisGroup::set(42,&mut groups,&imu,old,next));
+    assert!(NativeAxisGroup::set(42,&mut groups,&scope,next,old));
+    assert!(groups.is_empty());
 }
 
 #[test]
