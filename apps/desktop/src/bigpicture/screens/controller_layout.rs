@@ -4149,7 +4149,7 @@ impl TemplateOpener {
 /// Bind the actual locally parsed item to the worker that supplied the
 /// preview; same title/AppID does not identify another installed/community row.
 #[derive(Clone,PartialEq,Eq)]
-enum PersonalReturnTarget { Personal, Template(ControllerTemplateId), Catalog(BindingChoice) }
+enum PersonalReturnTarget { Personal, Template(ControllerTemplateId), Catalog(Item) }
 struct PersonalCatalogOpener {
     target: PersonalReturnTarget,
     visit: Visit,
@@ -4349,6 +4349,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
+    review_contact_retired: bool,
     config_review:Option<ConfigReview>,
     command_draft:Option<command_editor::Draft>,
     virtual_menu_confirm: Option<VirtualMenuConfirm>,
@@ -5070,7 +5071,17 @@ impl Picker {
             self.preview_origin = None;
         }
         if !matches!(view, View::Loading | View::Verified) { self.verified_preview_document = None; }
-        if view != View::CachedCommunity { self.cached_source_checked = None; }
+        if !matches!(view, View::CachedCommunity | View::Preview | View::Confirm)
+            || (matches!(view, View::Preview | View::Confirm) && view != self.view) {
+            self.cached_source_checked = None;
+        }
+        if view == View::Failed {
+            self.document = None;
+            self.summary_set = 0;
+        }
+        if view == View::PersonalTemplates && self.view != View::PersonalTemplates {
+            self.summary_set = 0;
+        }
         self.epoch = self.epoch.wrapping_add(1);
         self.view = view;
     }
@@ -5239,12 +5250,15 @@ impl Picker {
             } else if self.personal_delete || self.personal_confirm {
                 self.cancel_personal_review();
             } else if self.personal_record.take().is_some() {
+                self.summary_set=0;
                 let opener = self.personal_record_opener.take();
                 self.switch(View::PersonalTemplates);
                 self.return_personal_record = opener;
             } else {
                 let opener = self.personal_catalog_opener.take();
                 self.choose_tab = opener.as_ref().map_or(1, |origin| origin.tab);
+                self.catalog_refresh_pending = opener.as_ref().is_some_and(|origin|
+                    matches!(&origin.target,PersonalReturnTarget::Catalog(_)));
                 self.switch(View::Templates);
                 self.return_personal_catalog = opener;
                 self.personal_record_opener = None;
@@ -5467,6 +5481,41 @@ impl Picker {
         false
     }
 
+    /// A failed/replaced managed document must stop painting immediately,
+    /// not merely reject the later Apply. Keep the original card ticket for
+    /// Back/Refresh and never import a new, unseen body in its place.
+    fn refresh_managed_preview(&mut self, ui: &Ui, f: &Frame, visit: Visit) -> bool {
+        if !matches!(self.view, View::Preview | View::Confirm) { return false; }
+        let item = self.selection.preview.as_ref();
+        let valid = item.is_some_and(|item|
+            self.preview_origin.as_ref().is_some_and(|origin|origin.current(visit,catalog_login(f),Some(item)))
+                && exact_catalog_index(&self.selection.items,item).is_some());
+        let automatic = item.is_some_and(|item|item.choice==BindingChoice::Auto);
+        if valid && automatic && self.document.is_none() { return false; }
+        let now=std::time::Instant::now();
+        let interval=std::time::Duration::from_secs(1);
+        let due=self.cached_source_checked.is_none_or(|checked|now.saturating_duration_since(checked)>=interval);
+        let current = valid && !automatic && self.document.is_some() && (!due || {
+            self.cached_source_checked=Some(now);
+            let actual=item.and_then(|item|client::binding_document(&item.choice,&f.app.local.steam_root,
+                model::account_id(visit.owner),visit.game));
+            community_browse::reviewed_document_current(self.document.as_ref().map(|p|&p.document),actual.as_ref())
+        });
+        if current {
+            ui.ctx().request_repaint_after(interval);
+            return false;
+        }
+        self.document=None;
+        self.preview_origin=None;
+        self.selection.preview=None;
+        self.verified_preview_document=None;
+        self.community_review=None;
+        self.displayed=None;
+        self.switch(View::Failed);
+        ui.ctx().request_repaint();
+        true
+    }
+
     fn retire_changed_cached_preview(&mut self, actual: Option<&LayoutDocument>) -> bool {
         if self.cached_preview_matches(actual) {
             return false;
@@ -5478,6 +5527,7 @@ impl Picker {
         self.selection.preview = None;
         self.community_review = None;
         self.displayed = None;
+        self.summary_set = 0;
         true
     }
 
@@ -7880,7 +7930,13 @@ fn draw_steam_choose_config(
     // not to the scroll position and focus of a different row.
     let restore_scroll = restored.as_ref().map(|opener| (opener.tab, catalog_scroll))
         .or_else(|| template_restored.as_ref().map(|opener| (0, opener.scroll)))
-        .or_else(|| personal_restored.as_ref().map(|opener| (opener.tab, opener.scroll)));
+        .or_else(|| personal_restored.as_ref().map(|opener| {
+            let available = match &opener.target {
+                PersonalReturnTarget::Catalog(item) => exact_catalog_index(&picker.selection.items,item).is_some(),
+                _ => true,
+            };
+            (opener.tab,if available {opener.scroll} else {0.0})
+        }));
     let top = if let Some((tab, position)) = restore_scroll {
         picker.choose_tab = tab;
         let scroll = bp.scroller("page");
@@ -8159,7 +8215,7 @@ fn draw_steam_choose_config(
                 active_tab, community_browse::choice_key(&item.choice)));
             if (restored_row == Some(idx)
                 || personal_restored.as_ref().is_some_and(|opener|
-                    opener.target == PersonalReturnTarget::Catalog(item.choice.clone())))
+                    opener.target == PersonalReturnTarget::Catalog(item.clone())))
                 && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1
             { restore_template_focus(bp, cid); }
             let focused = if editing || search_transition { false } else {
@@ -8326,6 +8382,9 @@ fn draw_steam_choose_config(
             if active_tab == 3 {
                 // This tab has no save/apply/import/download controls; resolve the selected
                 // managed record for this exact account and game, never the Workshop network.
+                // Retire the previous layout/action-set selection before assigning
+                // the exact chosen cached source. Metadata-only rows stay inert.
+                picker.summary_set = 0;
                 picker.document = picker.selection.preview.as_ref().and_then(|it|
                     client::binding_document(&it.choice, &f.app.local.steam_root, model::account_id(scope.owner), id)
                         .filter(|d| it.matches_header(d.title(), d.mappings().str("controller_type"))))
@@ -10297,6 +10356,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let mut ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
+    // A pointer held across a reviewed set/record transition must drain
+    // through its release, including frames beyond the first-view fence.
+    if picker.review_contact_retired {
+        let (blocked,retired)=ui.input(|i|community_browse::review_contact_fence(
+            picker.review_contact_retired,i.pointer.primary_down(),i.pointer.primary_pressed(),i.pointer.primary_released()));
+        picker.review_contact_retired=retired;
+        if blocked {
+            ready=false;
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
+    }
     // An author return is focus-only until the real current row has been
     // resolved and the old face/keyboard/contact input has drained. A fresh
     // B still follows Picker::back, independently of this confirm gate.
@@ -11416,6 +11487,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.settings.layout = picker;
         return Some(height);
     }
+    if picker.refresh_managed_preview(ui,f,scope) {
+        picker.review_contact_retired |= ui.input(|i|i.pointer.primary_down());
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.moved=true;
+        bp.settings.layout=picker;
+        return Some(0.0);
+    }
     if f.is_steam_skin() && matches!(picker.view, View::Preview | View::Confirm) {
         let height = draw_steam_summary_preview(bp, ui, f, &mut picker, scope, id, top, ready, &saved);
         picker.poll();
@@ -11453,14 +11532,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             View::CachedCommunity => {
                 let retired = picker.refresh_cached_preview(ui, f, scope);
-                if retired { bp.focus.take_press(); }
+                if retired {
+                    picker.review_contact_retired |= ui.input(|i|i.pointer.primary_down());
+                    bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                }
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
                 if let Some((_, preview)) = picker.cached_community_preview(scope, catalog_login(f)) {
                     let column = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
                     y = paint_cached_community_provenance(ui, &mut bp.focus, preview, column, f.s,
                         f.t.text_dim, |index| key(19_700 + index));
-                    show_document(preview, bp, ui, f, &mut y, |index| key(20_000 + index), ready, key(0));
-                    if preview.rows.is_empty() { note(ui, f, &mut y, t!("No legacy button mappings in this layout.")); }
+                    let selector=key(19_699);
+                    let (selected_set,change)=community_browse::review_set_control(
+                        bp,ui,f,preview,&mut y,selector,picker.summary_set,ready && !retired);
+                    let changing=change.is_some() || (!preview.action_sets.is_empty() && (f.lb || f.rb));
+                    if selected_set==0 {
+                        show_document(preview,bp,ui,f,&mut y,|index|key(20_000+index),ready&&!changing,key(0));
+                        if preview.rows.is_empty() {note(ui,f,&mut y,t!("No legacy button mappings in this layout."));}
+                    } else {
+                        personal_save::paint_selected_review(preview,selected_set,bp,ui,f,&mut y,key(20_001));
+                    }
                     let action_current = picker.community_action_current(scope, f);
                     if !action_current { note(ui, f, &mut y, t!("Controller unavailable")); }
                     let compatible = action_current && picker.personal_proof.as_ref().is_some_and(|source|
@@ -11471,7 +11562,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         let hit = layout_action_row(bp, ui, f, key(40), row, icons::CHECK,
                             t!("Save a local copy"), t!("Current layout stays active"));
                         y += step;
-                        if personal_action_ready(ui, f, ready, &hit, row) {
+                        if personal_action_ready(ui, f, ready && !changing, &hit, row) {
                             let result = personal_guard(input.as_ref(), wake, || {
                                 let proof = picker.personal_proof.as_ref()?;
                                 if !proof.current(bp, f, picker.native_endpoint.as_ref()) || !picker.community_action_current(scope, f) { return None; }
@@ -11488,7 +11579,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if let Some(record) = result {
                                 if let Some(opener) = picker.catalog_opener.take() {
                                     picker.personal_catalog_opener = Some(PersonalCatalogOpener {
-                                        target: PersonalReturnTarget::Catalog(opener.item.choice), visit: opener.visit,
+                                        target: PersonalReturnTarget::Catalog(opener.item), visit: opener.visit,
                                         login: opener.login, tab: opener.tab, search_revision: picker.catalog_search.revision,
                                         scroll: opener.scroll,
                                     });
@@ -11499,6 +11590,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             } else { picker.notice = Some(Notice::ControllerSaveFailed); }
                             ui.ctx().request_repaint();
                         }
+                    }
+                    if let Some(next)=change {
+                        community_browse::settle_review_set(bp,ui,&mut picker,selector,next);
                     }
                 } else {
                     note(ui, f, &mut y, t!("Cached layout unavailable or changed."));
@@ -12839,7 +12933,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         restore_template_focus(bp, key(1));
                                         ui.ctx().request_repaint();
                                     }
+                                    let mut review_transition=false;
                                     if let Some(doc) = game_input::personal_template_document(&proof.scope, &record, &proof.document) {
+                                        let preview=Preview::new(doc);
+                                        let selector=key(89);
+                                        let (selected_set,change)=community_browse::review_set_control(
+                                            bp,ui,f,&preview,&mut y,selector,picker.summary_set,ready);
+                                        review_transition=change.is_some() || (!preview.action_sets.is_empty() && (f.lb || f.rb));
+                                        let ready=ready && !review_transition;
                                         let row = rect(y);
                                         let hit = layout_action_row(bp, ui, f, key(1), row, icons::CHECK, t!("Apply"), "");
                                         y += step;
@@ -12858,7 +12959,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         // A real edit of this saved copy, never replacement by the
                                         // active layout. Legacy overrides preserve all other VDF keys.
                                         // Native actions are kept opaque and can only be copied whole.
-                                        if doc.native_actions().is_empty() {
+                                        if preview.native==0 {
                                             for (i, &control) in BUTTON_KEYS[..4].iter().enumerate() {
                                                 let row = rect(y);
                                                 let hit = layout_action_row(bp, ui, f, key(i+10), row, icons::CONTROLLER,
@@ -12869,7 +12970,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                                 }
                                             }
                                         }
+                                        // Actual parsed record, independent of Apply or editor permission.
+                                        // No active-layout fallback when this saved source is unavailable.
+                                        if selected_set==0 {
+                                            show_document(&preview,bp,ui,f,&mut y,|index|key(usize::MAX-6).with(index),ready,key(0));
+                                        } else {
+                                            personal_save::paint_selected_review(&preview,selected_set,bp,ui,f,&mut y,key(usize::MAX-6));
+                                        }
+                                        if let Some(next)=change {
+                                            community_browse::settle_review_set(bp,ui,&mut picker,selector,next);
+                                        }
                                     } else {
+                                        picker.summary_set=0;
                                         note(ui, f, &mut y, t!("Source layout unavailable"));
                                         if let PersonalContent::Preview(layout) = &record.content {
                                             note(ui, f, &mut y, &action_layers_summary(layout));
@@ -12878,7 +12990,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     let row = rect(y);
                                     let hit = layout_action_row(bp, ui, f, key(3), row, icons::RESTORE, t!("Delete"), "");
                                     y += step;
-                                    if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                    if action.is_none() && personal_action_ready(ui, f, ready && !review_transition, &hit, row) {
                                         action = Some(Action::AskDelete);
                                     }
                                 }
@@ -12931,6 +13043,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
                             }else{match action {
                                 Action::Select(record) => {
+                                    picker.summary_set=0;
                                     picker.personal_record_opener = Some(PersonalRecordOpener {
                                         scope: record.scope.clone(), id: record.id, revision: record.revision,
                                         scroll: bp.scroller("page").pos.max(0.0),
@@ -13008,6 +13121,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     }
                                 }
                                 Action::New => {
+                                    picker.summary_set=0;
                                     let result = personal_guard(input.as_ref(), wake, || {
                                         if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
                                         templates::save_personal_template(&proof.scope, None, proof.origin(),
@@ -15366,6 +15480,36 @@ mod tests {
         assert!(!opener.current(visit, (10, 9)));
         assert!(!opener.current(Visit { opened: 4, ..visit }, (8, 9)));
         assert!(p.back() && p.view == View::Browse);
+    }
+
+    #[test]
+    fn w52_template_failure_retires_old_mapping_and_same_name_typed_return_is_exact() {
+        let visit=Visit {owner:7,game:42,opened:3};
+        let old=Item {choice:BindingChoice::Community(21),title:"Twin".into(),kind:"controller_neptune".into()};
+        let changed=Item {kind:"controller_xbox".into(),..old.clone()};
+        let other=Item {choice:BindingChoice::Community(22),..old.clone()};
+        let local=Item {choice:BindingChoice::Template(client::TemplateChoice::Installed(
+            "twin.vdf".to_owned().try_into().unwrap())),..old.clone()};
+        let mut p=Picker {view:View::Preview,document:Some(Preview::new(LayoutDocument::automatic())),summary_set:2,
+            catalog_opener:Some(CatalogOpener {item:old.clone(),visit,login:(8,9),tab:3,scroll:73.0}),
+            ..Default::default()};
+        p.switch(View::Failed);
+        assert!(p.document.is_none() && p.summary_set==0);
+        assert!(p.back() && p.view==View::Templates);
+        let ret=p.return_catalog.as_ref().unwrap();
+        assert_eq!(ret.return_position(&[other.clone(),local.clone(),old.clone()]),(Some(2),73.0));
+        assert_eq!(ret.return_position(&[other,local,changed]),(None,0.0));
+        let target=PersonalReturnTarget::Catalog(old.clone());
+        assert!(target==PersonalReturnTarget::Catalog(old.clone()));
+        assert!(target!=PersonalReturnTarget::Catalog(Item {title:"New title".into(),..old.clone()}));
+        let mut personal=Picker {view:View::PersonalTemplates,
+            personal_catalog_opener:Some(PersonalCatalogOpener {target,visit,login:(8,9),tab:3,
+                search_revision:0,scroll:73.0}),..Default::default()};
+        assert!(personal.back() && personal.view==View::Templates && personal.catalog_refresh_pending);
+        let saved=personal.return_personal_catalog.as_ref().unwrap();
+        assert!(saved.current(visit,(8,9),0) && !saved.current(visit,(8,10),0));
+        assert!(saved.target==PersonalReturnTarget::Catalog(old));
+        assert_eq!((saved.tab,saved.scroll),(3,73.0));
     }
 
     #[test]
