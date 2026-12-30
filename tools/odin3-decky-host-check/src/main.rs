@@ -1,5 +1,5 @@
-//! No real host discovery or inventory. The same fixture is reused for all
-//! runs. The renderer, its Python bridge, WebKit, runtime, and standard RPC
+//! No real host discovery or inventory. Only fixed synthetic modules are loaded.
+//! The renderer, its Python bridge, WebKit, runtime, and standard RPC
 //! dispatcher are unmodified. The WebSocket terminates in process memory.
 #![allow(dead_code)]
 use serde_json::{Value, json};
@@ -17,6 +17,14 @@ const CLOSED: &str = "pending_shutdown";
 const NORMAL: &str = "deny_then_allow";
 const CALL: &str = "replayed_call";
 const SERVICE: &str = "replayed_service";
+const INPUT_RELOAD: &str = "input_reload";
+const INPUT_RETIRE: &str = "input_reload_retire";
+const INPUT_REOPEN: &str = "input_reload_reopen";
+const INPUT_PROBE: &str = include_str!("input_reload.mjs");
+
+fn input_phase(case: &str) -> bool {
+    matches!(case, INPUT_RETIRE | INPUT_REOPEN)
+}
 
 mod host;
 mod loader;
@@ -26,6 +34,11 @@ include!(concat!(env!("OUT_DIR"), "/real_renderer_module.rs"));
 include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
 
 mod bigpicture {
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) mod quick_access {
+        include!(concat!(env!("OUT_DIR"), "/framegen_status_module.rs"));
+    }
+
     pub(crate) mod system {
         include!(concat!(env!("OUT_DIR"), "/process_guard_module.rs"));
     }
@@ -660,7 +673,16 @@ mod grants {
 }
 
 mod bundle {
-    use super::{NAME, PROBE, inventory::Plugin};
+    use super::{INPUT_PROBE, NAME, PROBE, input_phase, inventory::Plugin};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // exercise() selects exactly one of two compiled-in modules before
+    // starting the real runtime. The harness is serial, as is loader::reset.
+    static INPUT_SELECTED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn select(case: &str) {
+        INPUT_SELECTED.store(input_phase(case), Ordering::SeqCst);
+    }
     pub(super) struct Bundle {
         pub source: String,
         pub sha256: String,
@@ -670,7 +692,7 @@ mod bundle {
             return Err(());
         }
         Ok(Bundle {
-            source: PROBE.into(),
+            source: (if INPUT_SELECTED.load(Ordering::SeqCst) { INPUT_PROBE } else { PROBE }).into(),
             sha256: String::new(),
         })
     }
@@ -871,13 +893,19 @@ async fn tests(png: bool) -> Result<Value> {
     observer::verify()?;
     let mut stale = None;
     let mut cases = Vec::new();
-    for case in [CLOSED, NORMAL, CALL, SERVICE, CANCEL] {
+    for case in [CLOSED, NORMAL, CALL, SERVICE, CANCEL, INPUT_RELOAD] {
         eprintln!("running-case={case}");
         let from = Instant::now();
         let ((mut trace, old), timing) = bounded(
-            24,
+            if case == INPUT_RELOAD { 48 } else { 24 },
             "controller watchdog",
-            host::exercise(case, stale.take(), png),
+            async {
+                if case == INPUT_RELOAD {
+                    host::input_reload().await
+                } else {
+                    host::exercise(case, stale.take(), png).await
+                }
+            },
         )
         .await
         .inspect_err(|reason| eprintln!("case={case}, failure={reason}"))?;

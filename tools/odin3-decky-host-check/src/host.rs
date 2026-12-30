@@ -1,7 +1,7 @@
 //! Trusted synthetic controller. Use actual declarations and the unedited
 //! runtime::run (and therefore serve/Queue/rpc/reply) for every scenario.
 use super::{
-    CALL, CANCEL, CLOSED, H, NAME, NORMAL, Result, SERVICE, VERSION, W,
+    CALL, CANCEL, CLOSED, H, INPUT_REOPEN, INPUT_RETIRE, NAME, NORMAL, Result, SERVICE, VERSION, W,
     inventory::{Plugin, Status},
     loader, local_bridge::BridgeStatus, pixels, renderer, services,
 };
@@ -91,7 +91,11 @@ include!(concat!(env!("OUT_DIR"), "/runtime_module.rs"));
 use runtime::Fault;
 include!(concat!(env!("OUT_DIR"), "/parent.rs"));
 
-pub(super) struct Stale(Sender<Action>, u64);
+enum Owner {
+    Approval,
+    Keyboard,
+}
+pub(super) struct Stale(Owner, Sender<Action>, u64);
 type ControllerResult = Result<(Value, Option<Stale>)>;
 
 fn send(actions: &Sender<Action>, action: Action) -> Result<()> {
@@ -119,6 +123,60 @@ fn obsolete(tx: &Sender<Action>, id: u64) -> Result<()> {
     }
 }
 
+fn input_action(id: u64, value: &str) -> Action {
+    Action::Page(json!({"action":"input","data":{
+        "id":id,"value":value,"caret":value.encode_utf16().count(),"submit":false
+    }}))
+}
+
+async fn drive_input(
+    case: &str, actions: Sender<Action>, mut events: Receiver<Notice>, stale: Option<Stale>,
+) -> ControllerResult {
+    // Only the input fixture opts into alwaysRender. This notice comes from
+    // an actual mounted document, never from a timer or a guessed first frame.
+    if !matches!(events.recv().await, Some(Notice::AlwaysRender(true))) {
+        return Err("input fixture not mounted");
+    }
+    send(&actions, Action::Page(json!({"action":"key","data":"accept"})))?;
+    let Some(Notice::Keyboard(request)) = events.recv().await else {
+        return Err("input request missing");
+    };
+    let id = request["id"].as_u64().ok_or("input request missing")?;
+    if id != 1 {
+        return Err("unexpected input id");
+    }
+    if case == INPUT_RETIRE {
+        // Retire the native view, leaving an actual JS keyboard outstanding.
+        // The drain-only disposed packet carries the revoked keyboard id.
+        drop(events);
+        actions.closed().await;
+        return Ok((json!({"phase":"retired","id":id,"revoked":id,"writes":0}),
+                   Some(Stale(Owner::Keyboard, actions, id))));
+    }
+    let Some(Stale(Owner::Keyboard, old, old_id)) = stale else {
+        return Err("missing retired input");
+    };
+    // Both documents allocated their first number. The retained native
+    // sender, not just the number, determines the owner of a late response.
+    if id != old_id || !matches!(old.try_send(input_action(old_id, "stale")),
+                                 Err(TrySendError::Closed(_))) {
+        return Err("retired input still reachable");
+    }
+    let inspect = |point: &str| Action::Page(json!({
+        "action":"emit","data":{"name":"inspect_input","args":[point]}
+    }));
+    send(&actions, inspect("pristine"))?;
+    send(&actions, input_action(id, "fresh"))?;
+    send(&actions, input_action(id, "repeat"))?;
+    send(&actions, inspect("finished"))?;
+    if !matches!(events.recv().await, Some(Notice::Back)) {
+        return Err("input fixture did not finish");
+    }
+    actions.closed().await;
+    Ok((json!({"phase":"reopened","id":id,"revoked":null,"writes":1,
+               "stale_rejected":true,"replay_ignored":true}), None))
+}
+
 async fn drive(
     case: &str,
     actions: Sender<Action>,
@@ -128,6 +186,9 @@ async fn drive(
     png: bool,
 ) -> ControllerResult {
     let started = Instant::now();
+    if crate::input_phase(case) {
+        return drive_input(case, actions, events, stale).await;
+    }
     let review_until = review(&mut events, 1, "拒绝").await?;
     if crate::tcg() {
         eprintln!("first-review-ms={}", started.elapsed().as_millis());
@@ -142,10 +203,12 @@ async fn drive(
             let _ = actions.try_send(Action::Decide(1, true));
             actions.closed().await;
             obsolete(&actions, 1)?;
-            Ok((json!({"pending_revoked":true}), Some(Stale(actions, 1))))
+            Ok((json!({"pending_revoked":true}), Some(Stale(Owner::Approval, actions, 1))))
         }
         NORMAL => {
-            let Stale(old, id) = stale.ok_or("missing stale sender")?;
+            let Some(Stale(Owner::Approval, old, id)) = stale else {
+                return Err("missing stale sender");
+            };
             obsolete(&old, id)?;
             send(&actions, Action::Decide(1, false))?;
             send(&actions, Action::Decide(1, true))?; // already rejected
@@ -252,6 +315,7 @@ async fn drive(
 pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> ControllerResult {
     // Isolate each synthetic case from intentional faults provoked by an earlier
     // case against the same fixture plugin name and reset any lingering mock server.
+    super::bundle::select(case);
     runtime::clear_plugin_recovery(NAME);
     loader::reset();
     let plugin = Plugin {
@@ -336,7 +400,7 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     }
     if !matches!(
         (case, result),
-        (NORMAL | CLOSED | CANCEL, Ok(())) | (CALL | SERVICE, Err(Fault::Renderer))
+        (NORMAL | CLOSED | CANCEL | INPUT_RETIRE | INPUT_REOPEN, Ok(())) | (CALL | SERVICE, Err(Fault::Renderer))
     ) {
         eprintln!("runtime status: {result:?}");
         return Err("runtime lifecycle");
@@ -345,4 +409,20 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     trace["wire"] = verified;
     trace["dismounted"] = Value::Bool(true);
     Ok((trace, old))
+}
+
+// Each load has its own WebKit process, runtime channels, mock Loader and
+// observer receipt. Only the old native action sender crosses this boundary.
+pub(super) async fn input_reload() -> ControllerResult {
+    eprintln!("input-load=retired");
+    let ((mut retired, old), timing) = crate::bounded(
+        24, "controller watchdog", exercise(INPUT_RETIRE, None, false),
+    ).await?;
+    if let Some(timing) = timing { retired["tcg"] = timing; }
+    eprintln!("input-load=reopened");
+    let ((mut reopened, next), timing) = crate::bounded(
+        24, "controller watchdog", exercise(INPUT_REOPEN, old, false),
+    ).await?;
+    if let Some(timing) = timing { reopened["tcg"] = timing; }
+    Ok((json!({"dismounted":true,"loads":[retired,reopened]}), next))
 }

@@ -409,7 +409,7 @@ def stage(exe, payload, dest):
 
 def failed_case(result):
     """Only expose known test fixture stages, never raw stdout, stderr or packets."""
-    names = ("pending_shutdown", "deny_then_allow", "replayed_call", "replayed_service", "watchdog_cancel")
+    names = ("pending_shutdown", "deny_then_allow", "replayed_call", "replayed_service", "watchdog_cancel", "input_reload")
     stages = {b"running-case=" + name.encode(): name for name in names}
     stage, tail = "before-controller", []
     for line in result.stderr.splitlines():
@@ -432,9 +432,15 @@ def failed_case(result):
         "replay closed before frame", "unexpected notice before replay",
         "failed wire accounting", "missing mock connection", "mock stopped",
         "directory mismatch", "fixture bytes mismatch", "wire length", "missing exact ACK",
+        "input fixture not mounted", "input request missing", "unexpected input id",
+        "missing retired input", "retired input still reachable", "input fixture did not finish",
     ):
         message = data["failure"]
     report = {"status": "failed", "stage": stage, "failure": message, "code": result.returncode}
+    if stage == "input_reload":
+        for line in tail:
+            if line in (b"input-load=retired", b"input-load=reopened"):
+                report["input_load"] = line.partition(b"=")[2].decode()
     replay = stage in ("replayed_call", "replayed_service")
     if replay:
         for key, allowed in (
@@ -474,6 +480,42 @@ def failed_case(result):
     return report
 
 
+def verify_web_wire(wire, calls):
+    # These are real per-session receipts from loader::finish(), not the
+    # combined count from both loads. bool is not an acceptable integer.
+    expected = {
+        "connections": 1,
+        "inventories": 1 + calls,
+        "disabled_checks": 1 + calls,
+        "calls": calls,
+        "acknowledgements": 2 + 3 * calls,
+        "emitted": 2 * calls,
+        "closed": True,
+    }
+    if wire != expected or any(type(wire[k]) is not type(v) for k, v in expected.items()):
+        raise ValueError("unexpected Loader activity")
+
+
+def verify_input_reload(item):
+    loads = item.get("loads")
+    if not isinstance(loads, list) or len(loads) != 2:
+        raise ValueError("missing input reload generation")
+    retired, reopened = loads
+    for load, phase, revoked, writes in (
+        (retired, "retired", 1, 0), (reopened, "reopened", None, 1)
+    ):
+        if (not isinstance(load, dict) or load.get("phase") != phase
+                or load.get("dismounted") is not True
+                or type(load.get("id")) is not int or load["id"] != 1
+                or "revoked" not in load or type(load["revoked"]) is not type(revoked)
+                or load["revoked"] != revoked
+                or type(load.get("writes")) is not int or load["writes"] != writes):
+            raise ValueError("unexpected input reload lifecycle")
+        verify_web_wire(load.get("wire"), 0)
+    if reopened.get("stale_rejected") is not True or reopened.get("replay_ignored") is not True:
+        raise ValueError("input ownership or replay not verified")
+
+
 def verify_result(web):
     names = (
         "pending_shutdown",
@@ -481,6 +523,7 @@ def verify_result(web):
         "replayed_call",
         "replayed_service",
         "watchdog_cancel",
+        "input_reload",
     )
     if not isinstance(web, dict) or web.get("passed") is not True:
         raise ValueError("WebKit failure")
@@ -494,20 +537,11 @@ def verify_result(web):
             or item.get("dismounted") is not True
         ):
             raise ValueError("wrong case or dismount")
+        if name == "input_reload":
+            verify_input_reload(item)
+            continue
         calls = int(name == "deny_then_allow")
-        expected = {
-            "inventories": 1 + calls,
-            "disabled_checks": 1 + calls,
-            "calls": calls,
-            "acknowledgements": 2 + 3 * calls,
-            "emitted": 2 * calls,
-            "closed": True,
-        }
-        wire = item.get("wire")
-        if wire != expected or any(
-            type(wire[k]) is not type(v) for k, v in expected.items()
-        ):
-            raise ValueError("unexpected Loader activity")
+        verify_web_wire(item.get("wire"), calls)
         if not calls and item.get("pending_revoked") is not True:
             raise ValueError("authorization remained active")
     pending = cases[3].get("pending_frame")
@@ -557,7 +591,7 @@ def main():
     parser.add_argument(
         "--run",
         action="store_true",
-        help="also require all five isolated WebKit cases on this machine",
+        help="also require all six isolated WebKit cases on this machine",
     )
     args = parser.parse_args()
     if args.local_only and (args.out or args.host or args.run):
@@ -593,7 +627,7 @@ def main():
                 env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=110,
+                timeout=158,  # two extra isolated loads, same per-load allowance
                 check=False,
             )
             if result.returncode != 0:
