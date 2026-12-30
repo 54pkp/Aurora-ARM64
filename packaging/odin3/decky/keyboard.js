@@ -36,10 +36,10 @@ function eligible(node) {
   return style.visibility === "visible";
 }
 
-function detach() {
+function detach(keepObserver = false) {
   const edit = pending;
   pending = null;
-  edit.observer.disconnect();
+  if (!keepObserver) edit.observer.disconnect();
   edit.events.abort();
   return edit;
 }
@@ -75,7 +75,9 @@ export function requestWebKeyboard(node) {
     if (isInvalidatedMutationBatch(records, edit.identity) || !eligible(node) || isSecret(node) !== secret ||
         (!secret && !edit.applying && node.value !== edit.value)) revoke();
   });
+  const router = globalThis.Router;
   const edit = {id, node, secret, identity, value: secret ? null : value, events, observer,
+    router, route: router?.currentPath, form: formFor(node),
     lastAttempt: 0, applying: null, invalidated: false, appliedCaret: null};
   // Native/user input, extra synthetic events, blur and owner changes still
   // revoke. Only the one input/change emitted by this synchronous write is
@@ -164,37 +166,33 @@ function canImplicitSubmit(node, form) {
   return !fields || fields.length <= 1;
 }
 
-function submitForm(form) {
+function submitForm(form, owned) {
+  if (!owned()) return;
   if (typeof form.requestSubmit === "function") {
     try {
       form.requestSubmit();
       return;
     } catch {}
   }
-  if (typeof form.dispatchEvent === "function") {
+  if (owned() && typeof form.dispatchEvent === "function") {
     form.dispatchEvent(new Event("submit", {bubbles: true, cancelable: true}));
   }
 }
 
-function dispatchEnterSubmit(node) {
-  if (pending || !eligible(node)) return;
+function dispatchEnterSubmit(node, form, owned) {
+  if (!owned()) return;
   const downOk = node.dispatchEvent(enterEvent("keydown", 0));
   let pressOk = false;
-  if (downOk && !pending && eligible(node)) {
+  if (downOk && owned()) {
     pressOk = node.dispatchEvent(enterEvent("keypress", 13));
   }
-  if (downOk && pressOk && !pending && eligible(node)) {
+  if (downOk && pressOk && owned()) {
     if (node instanceof HTMLInputElement && !(node instanceof HTMLTextAreaElement) && node.type === "search") {
       try { node.dispatchEvent(new Event("search", {bubbles: false, cancelable: false})); } catch {}
     }
-    if (!pending && eligible(node)) {
-      const form = formFor(node);
-      if (canImplicitSubmit(node, form)) submitForm(form);
-    }
+    if (owned() && canImplicitSubmit(node, form)) submitForm(form, owned);
   }
-  if (!pending && node.isConnected && visible && !readOnly) {
-    node.dispatchEvent(enterEvent("keyup", 0));
-  }
+  if (owned()) node.dispatchEvent(enterEvent("keyup", 0));
 }
 
 // Only real, non-secret, still-owned DOM can accept a compound write.
@@ -293,21 +291,37 @@ export function finishWebKeyboard(reply, change) {
   // Once a compound transaction was attempted, only another same-owner
   // acknowledged transaction or explicit cancel may touch it.
   if (pending.lastAttempt > 0 && reply.cancel !== true) return;
-  // Consume before firing any event. A React callback can open a new editor.
-  const stale = isInvalidatedMutationBatch(pending.observer.takeRecords(), pending.identity);
-  const {node, secret, value: original} = detach();
+  // Consume before any callback, but keep the owner observer alive through this
+  // synchronous transaction so a detach/reinsert cannot restore an old grant.
+  const {id, node, secret, value: original, observer, identity, router, route, form} = detach(true);
   const {value, caret} = reply;
-  if ("cancel" in reply || stale || !eligible(node) || isSecret(node) !== secret ||
-      (!secret && node.value !== original) || !isSafeSingleLineText(value) ||
-      (node.maxLength >= 0 && value.length > node.maxLength) || !isUtf16Boundary(value, caret)) {
-    change(null, node, {caret: null, secret});
-    return;
-  }
-  change(value, node, {caret, secret});
-  if (!secret && !pending && eligible(node) && node.value === value) {
-    try { node.setSelectionRange(caret, caret); } catch {}
-  }
-  if (reply.submit !== false) {
-    dispatchEnterSubmit(node);
+  try {
+    let invalidated = false;
+    const stillOwned = () => {
+      if (invalidated || pending || serial !== id || router !== globalThis.Router ||
+          route !== router?.currentPath || isInvalidatedMutationBatch(observer.takeRecords(), identity) ||
+          !eligible(node) || isSecret(node) !== secret || formFor(node) !== form) {
+        invalidated = true;
+      }
+      return !invalidated;
+    };
+    if ("cancel" in reply || !stillOwned() || (!secret && node.value !== original) ||
+        !isSafeSingleLineText(value) || (node.maxLength >= 0 && value.length > node.maxLength) ||
+        !isUtf16Boundary(value, caret)) {
+      change(null, node, {caret: null, secret});
+      return;
+    }
+    const result = change(value, node, {caret, secret, stillOwned});
+    if (result?.committed !== true || result.domMatched !== true || result.ownerMatched !== true ||
+        typeof result.stillOwned !== "function") return;
+    const owned = () => stillOwned() && result.stillOwned();
+    if (!owned()) return;
+    if (!secret) {
+      if (node.value !== value) return;
+      try { node.setSelectionRange(caret, caret); } catch {}
+    }
+    if (reply.submit !== false) dispatchEnterSubmit(node, form, owned);
+  } finally {
+    observer.disconnect();
   }
 }

@@ -93,6 +93,11 @@ function open(node) {
   return packet.id;
 }
 
+// Synthetic acknowledgements only for tests that isolate the bridge from
+// focus.js; the legacy owner regressions below exercise the real focus.change.
+const confirmedWrite = () => ({committed: true, domMatched: true, ownerMatched: true,
+  stillOwned: () => true});
+
 test("posts a UTF-16 selection and applies the matching Rust reply once", () => {
   const field = new Field();
   const id = open(field);
@@ -100,7 +105,12 @@ test("posts a UTF-16 selection and applies the matching Rust reply once", () => 
     selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: "text", domAckVersion: 1}]);
   const reply = {id, value: "A游戏中", caret: 3};
   const changes = [];
-  const apply = value => { changes.push(value); field.value = value; field.dispatchEvent(new Event("input")); };
+  const apply = value => {
+    changes.push(value);
+    field.value = value;
+    field.dispatchEvent(new Event("input"));
+    return confirmedWrite();
+  };
   finishWebKeyboard(reply, apply);
   finishWebKeyboard(reply, apply);
   assert.deepEqual(changes, ["A游戏中"]);
@@ -228,7 +238,7 @@ test("unchanged Store-style renders leave the same OSK request open", () => {
         selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: type === "search" ? "search" : "text", domAckVersion: 1,
       });
     }
-    finishWebKeyboard({id, value: "result", caret: 6}, text => { field.value = text; });
+    finishWebKeyboard({id, value: "result", caret: 6}, text => { field.value = text; return confirmedWrite(); });
     assert.equal(field.value, "result");
     assert.equal(field.selectionStart, 6);
   }
@@ -447,6 +457,7 @@ test("Enter/Done dispatches keydown/keypress/keyup with key/code/keyCode/which a
       events.push({type: "change", value});
       field.value = value;
       field.dispatchEvent(new Event("input", {bubbles: true}));
+      return confirmedWrite();
     });
   } finally {
     if (prevKb) Object.defineProperty(globalThis, "KeyboardEvent", prevKb);
@@ -485,7 +496,7 @@ test("preventDefault on keydown or keypress suppresses duplicate form submit whi
       });
     }
     const id = open(field);
-    finishWebKeyboard({id, value: "retro", caret: 5}, value => { field.value = value; });
+    finishWebKeyboard({id, value: "retro", caret: 5}, value => { field.value = value; return confirmedWrite(); });
     assert.deepEqual(
       log,
       cancelOn === "keydown" ? ["keydown", "keyup"] : ["keydown", "keypress", "keyup"],
@@ -515,7 +526,7 @@ test("cancel, explicit submit=false, textarea, and multi-field forms without sub
     const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
     for (const type of ["keydown", "keypress", "search", "keyup"]) field.addEventListener(type, () => log.push(type));
     const id = open(field);
-    finishWebKeyboard({id, value: "draft", caret: 5, submit: false}, value => { field.value = value; });
+    finishWebKeyboard({id, value: "draft", caret: 5, submit: false}, value => { field.value = value; return confirmedWrite(); });
     assert.equal(field.value, "draft");
     assert.deepEqual([field.selectionStart, field.selectionEnd], [5, 5]);
     assert.deepEqual(log, []);
@@ -529,7 +540,7 @@ test("cancel, explicit submit=false, textarea, and multi-field forms without sub
     const area = Object.assign(new HTMLTextAreaElement(), {type: "textarea", value: "", selectionStart: 0, selectionEnd: 0, form});
     for (const type of ["keydown", "keypress", "keyup"]) area.addEventListener(type, () => log.push(type));
     const id = open(area);
-    finishWebKeyboard({id, value: "note", caret: 4}, value => { area.value = value; });
+    finishWebKeyboard({id, value: "note", caret: 4}, value => { area.value = value; return confirmedWrite(); });
     assert.deepEqual(log, ["keydown", "keypress", "keyup"]);
   }
 
@@ -548,7 +559,7 @@ test("cancel, explicit submit=false, textarea, and multi-field forms without sub
     form.addEventListener("submit", () => submitted++);
     const field = Object.assign(new Field(), {type: "text", value: "", selectionStart: 0, selectionEnd: 0, form});
     const id = open(field);
-    finishWebKeyboard({id, value: "hello", caret: 5}, value => { field.value = value; });
+    finishWebKeyboard({id, value: "hello", caret: 5}, value => { field.value = value; return confirmedWrite(); });
     assert.equal(submitted, expectSubmit ? 1 : 0, `submitter=${hasSubmitter},fields=${fieldCount}`);
   }
 });
@@ -567,9 +578,82 @@ test("reopening the keyboard or detaching the input during keydown aborts follow
     });
     for (const type of ["keypress", "search", "keyup"]) field.addEventListener(type, () => log.push(type));
     const id = open(field);
-    finishWebKeyboard({id, value: "go", caret: 2}, value => { field.value = value; });
+    finishWebKeyboard({id, value: "go", caret: 2}, value => { field.value = value; return confirmedWrite(); });
     assert.deepEqual(log, ["keydown"], action);
     cancelWebKeyboard();
+  }
+});
+
+test("legacy_done_requires_confirmed_write", () => {
+  for (const state of ["accepted", "denied", "normalized", "change-rejected", "old-route", "route", "scope", "focus", "readonly", "masked"]) {
+    configure({context: {}});
+    const form = Object.assign(new EventTarget(), {isConnected: true});
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    const root = {contains: node => node === field};
+    document.querySelector = () => root;
+    document.activeElement = field;
+    const priorRouter = Object.getOwnPropertyDescriptor(globalThis, "Router");
+    const router = {currentPath: "/old"};
+    Object.defineProperty(globalThis, "Router", {configurable: true, value: router});
+    const events = [];
+    let forbiddenReads = 0;
+    form.requestSubmit = () => events.push("submit");
+    for (const type of ["keydown", "keypress", "search", "keyup", "change"]) {
+      field.addEventListener(type, () => events.push(type));
+    }
+    field.addEventListener("change", () => {
+      if (state === "change-rejected") field.value = "";
+    });
+    field.addEventListener("input", () => {
+      events.push("input");
+      if (state === "normalized") field.value = "normalized";
+      if (state === "route") router.currentPath = "/new";
+      if (state === "scope") document.querySelector = () => ({contains: () => true});
+      if (state === "focus") document.activeElement = new Field();
+      if (state === "readonly") field.readOnly = true;
+      if (state === "masked") {
+        field.type = "password";
+        Object.defineProperty(field, "value", {get() { forbiddenReads++; throw new Error("private"); }});
+      }
+    });
+    try {
+      const id = open(field);
+      const posted = packets.length;
+      if (state === "denied") document.activeElement = new Field();
+      if (state === "old-route") router.currentPath = "/new";
+      finishWebKeyboard({id, value: "go", caret: 2}, focusChange);
+      finishWebKeyboard({id, value: "go", caret: 2}, () => assert.fail("replayed Done"));
+      assert.equal(forbiddenReads, 0);
+      assert.deepEqual(events, state === "accepted"
+        ? ["input", "change", "keydown", "keypress", "search", "submit", "keyup"]
+        : ["denied", "old-route"].includes(state) ? []
+          : ["normalized", "change-rejected"].includes(state) ? ["input", "change"] : ["input"], state);
+      assert.equal(packets.length, posted, state); // No scalar receipt, including the masked case.
+    } finally {
+      if (priorRouter) Object.defineProperty(globalThis, "Router", priorRouter);
+      else delete globalThis.Router;
+    }
+  }
+});
+
+test("legacy Done rechecks the owner after change and during Enter delivery", () => {
+  for (const revokeOn of ["change", "keypress", "search"]) {
+    const form = Object.assign(new EventTarget(), {isConnected: true});
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    const root = {contains: node => node === field};
+    document.querySelector = () => root;
+    document.activeElement = field;
+    const events = [];
+    form.requestSubmit = () => events.push("submit");
+    for (const type of ["input", "change", "keydown", "keypress", "search", "keyup"]) {
+      field.addEventListener(type, () => {
+        events.push(type);
+        if (type === revokeOn) document.querySelector = () => ({contains: () => true});
+      });
+    }
+    finishWebKeyboard({id: open(field), value: "go", caret: 2}, focusChange);
+    const expected = ["input", "change", "keydown", "keypress", "search"];
+    assert.deepEqual(events, expected.slice(0, expected.indexOf(revokeOn) + 1));
   }
 });
 
