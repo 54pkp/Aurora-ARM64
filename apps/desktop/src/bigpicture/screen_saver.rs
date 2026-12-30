@@ -268,6 +268,9 @@ struct Saver {
     eligible_since: Option<Instant>,
     last_auto_sample: Option<(Instant, u64)>,
     started: Option<Instant>,
+    // An actual, undiscarded fullscreen automatic paint, independent of
+    // armed/loading/preview/start timers and input ownership.
+    settled_draw_frame: Option<u64>,
     slides: Option<slideshow::Slideshow>,
     exhausted: bool,
     preview_armed: Option<Instant>,
@@ -328,8 +331,25 @@ impl Saver {
                 && !automatic_due(minutes, idle, self.stable_for(now)))
     }
 
+    fn full_cover(rect:egui::Rect,clip:egui::Rect)->bool {
+        // The art painter can return true for a partial intersection. Only
+        // the actual whole root paint region permits a quiet link sample.
+        slideshow::paint_clip(rect,clip)==Some(rect)
+    }
+
+    fn can_sample_power_only(&self, frame:u64, now:Instant, idle:u64, kind:Kind, wake_epoch:u64,
+        ordinary_clear:bool, live_root:bool) -> bool
+    {
+        ordinary_clear && live_root && !self.fence.active && self.started.is_some()
+            && self.settled_draw_frame.is_some_and(|previous|previous.checked_add(1)==Some(frame))
+            && kind==Kind::Automatic
+            && self.scope.is_some_and(|scope|scope.kind==kind && scope.wake_epoch==wake_epoch
+                && !self.automatic_interval_lost(now,idle,scope.minutes))
+    }
+
     fn retire_cover(&mut self, now: Instant) {
         self.started = None;
+        self.settled_draw_frame = None;
         self.slides = None;
         self.eligible_since = Some(now);
         self.last_auto_sample = None;
@@ -662,13 +682,24 @@ pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         });
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { return intercept_native(app, ui); }
+    {
+        let mut sampled_quiet = false;
+        let painted = intercept_native(app, ui,&mut sampled_quiet);
+        if !painted && sampled_quiet {
+            // An art or authority loss after a power-only poll returns to
+            // normal sampling before any next visible page can use it.
+            if let Some(status)=app.bigpicture.system.finish_saver_power_snapshot(ui.ctx()) {
+                app.bigpicture.sys_status=status;
+            }
+        }
+        return painted;
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = (app, ui); false }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
+fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&mut bool) -> bool {
     let ctx = ui.ctx().clone();
     if ctx.viewport_id() != ViewportId::ROOT { return false; }
     let now = Instant::now();
@@ -692,10 +723,26 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 
     // Preserve original launcher PIN wake bookkeeping before we can skip
     // normal drawing. The existing monitor cache owns power observations.
-    if was_active || saver.slides.is_some() || preview.is_some() {
-        app.bigpicture.poll_resume_pin_lock();
-        app.bigpicture.sys_status = app.bigpicture.system.snapshot(false, Some(&ctx));
+    let needs_sample = was_active || saver.slides.is_some() || preview.is_some();
+    if needs_sample { app.bigpicture.poll_resume_pin_lock(); }
+    let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
+    let interaction = edge || held || queued || saver.wake;
+    if needs_sample {
+        let hud_time=ctx.input(|i|i.time);
+        let visible_hud=app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(hud_time));
+        let quiet = saver.can_sample_power_only(frame,now,idle,kind,wake_epoch,
+            !interaction && preview.is_none() && !visible_hud,
+            ui.is_enabled() && !ctx.will_discard() && Saver::full_cover(ui.max_rect(),ui.clip_rect()))
+            && !saver.scope_lost(scope(app,&ctx,kind));
+        app.bigpicture.sys_status = if quiet {
+            *sampled_quiet=true;
+            app.bigpicture.system.snapshot_saver_power(&ctx).into_status()
+        } else {
+            app.bigpicture.system.snapshot(false,Some(&ctx))
+        };
     }
+    // Recheck all authority, including the newly projected power state,
+    // before painting. Suppressing link polls never changes cover policy.
     let current = if ui.is_enabled() {
         scope(app, &ctx, kind).filter(|s| s.wake_epoch == wake_epoch
             && (s.kind != Kind::Preview || preview.or(saver.preview_ticket)
@@ -704,8 +751,6 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         super::system::SystemStatus::retire_saver_power_origin(&ctx);
         None
     };
-    let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
-    let interaction = edge || held || queued || saver.wake;
     let timeout = saver.started.is_some_and(|t| kind == Kind::Preview
         && now.checked_duration_since(t).is_none_or(|elapsed| elapsed >= PREVIEW_LIMIT));
     let scope_lost = saver.scope_lost(current);
@@ -836,6 +881,8 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
             saver.started.get_or_insert(now);
         }
         if !ctx.will_discard() {
+            saver.settled_draw_frame = (current.kind==Kind::Automatic
+                && Saver::full_cover(rect,ui.clip_rect())).then_some(frame);
             if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Started); }
         }
         // A caller skipping normal drawing must not postpone security/power
@@ -843,6 +890,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         ctx.request_repaint_after(SAFETY_RECHECK);
     } else {
         saver.started = None;
+        saver.settled_draw_frame = None;
         if saver.slides.as_ref().is_some_and(|s| s.exhausted_without_art()) {
             saver.exhausted = true;
             saver.slides = None;
@@ -943,6 +991,43 @@ mod tests {
         assert_ne!(a, Scope { recent_art:None, ..a });
         assert_ne!(a, Scope { recent_revision:2, ..a });
         assert_ne!(a, Scope { kind: Kind::Preview, ..a });
+    }
+
+    #[test]
+    fn w52_saver_power_lite_requires_prior_settled_automatic_paint_and_live_scope() {
+        let now=Instant::now()+Duration::from_secs(301);
+        let scope=Scope{owner:42,login:1,playing_revision:10,wake_epoch:4,visit:1,
+            apps:1,local:1,library:1,on_ac:true,power_generation:1,minutes:5,
+            recent_art:Some(true),recent_revision:1,kind:Kind::Automatic};
+        let full=egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(960.,540.));
+        assert!(Saver::full_cover(full,full));
+        assert!(!Saver::full_cover(full,full.shrink(1.)));
+        assert!(!Saver::full_cover(full,egui::Rect::NOTHING));
+        let mut saver=Saver::default();
+        saver.start_scope(Some(scope),now-Duration::from_secs(301));
+        saver.last_auto_sample=Some((now-Duration::from_secs(1),301));
+        saver.started=Some(now-Duration::from_secs(1));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true),
+            "a timer alone or discarded/loading pass is not a painted cover");
+        saver.settled_draw_frame=Some(10);
+        assert!(saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(10,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(12,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Preview,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,5,true,true));
+        assert!(!saver.can_sample_power_only(11,now,2,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,false,true),
+            "wake input or visible HUD");
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,false),
+            "disabled or discarded pass");
+        assert!(saver.scope_lost(None));
+        assert!(saver.scope_lost(Some(Scope{on_ac:false,power_generation:2,..scope})));
+        assert!(saver.scope_lost(Some(Scope{login:2,..scope})));
+        saver.fence.begin();
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
+        saver.retire_cover(now);
+        assert!(saver.settled_draw_frame.is_none());
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
     }
 
     #[test]
