@@ -5675,39 +5675,92 @@ impl Picker {
         false
     }
 
+    fn prune_browse_undo(&mut self, saved: &BindingChoice) -> bool {
+        if self.selection.prune_stale_undo(saved) {
+            self.return_from_undo = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn managed_preview_allowed(&self, visit: Visit, login: (u64, u64), item: &Item) -> bool {
+        self.preview_origin
+            .as_ref()
+            .is_some_and(|origin| origin.current(visit, login, Some(item)))
+            && (exact_catalog_index(&self.selection.items, item).is_some()
+                || self.selection.restoring_uncataloged_preview(item))
+    }
+
+    fn preview_header_matches(&self, item: &Item, doc: &LayoutDocument) -> bool {
+        let uncataloged_undo = self.selection.restoring_uncataloged_preview(item)
+            && item.title.is_empty()
+            && item.kind.is_empty();
+        uncataloged_undo || item.matches_header(doc.title(), doc.mappings().str("controller_type"))
+    }
+
+    fn refresh_managed_preview_with(
+        &mut self,
+        visit: Visit,
+        login: (u64, u64),
+        now: std::time::Instant,
+        read_doc: impl FnOnce(&BindingChoice) -> Option<LayoutDocument>,
+    ) -> (bool, bool) {
+        if !matches!(self.view, View::Preview | View::Confirm) {
+            return (false, false);
+        }
+        let item = self.selection.preview.as_ref();
+        let valid = item.is_some_and(|item| self.managed_preview_allowed(visit, login, item));
+        let automatic = item.is_some_and(|item| item.choice == BindingChoice::Auto);
+        if valid && automatic && self.document.is_none() {
+            return (false, false);
+        }
+        let interval = std::time::Duration::from_secs(1);
+        let due = self.cached_source_checked.is_none_or(|checked| now.saturating_duration_since(checked) >= interval);
+        let current = valid && !automatic && self.document.is_some() && (!due || {
+            self.cached_source_checked = Some(now);
+            let actual = item.and_then(|item| read_doc(&item.choice));
+            community_browse::reviewed_document_current(self.document.as_ref().map(|p| &p.document), actual.as_ref())
+        });
+        if current {
+            return (false, true);
+        }
+        self.document = None;
+        self.preview_origin = None;
+        self.selection.preview = None;
+        self.verified_preview_document = None;
+        self.community_review = None;
+        self.displayed = None;
+        self.switch(View::Failed);
+        (true, false)
+    }
+
     /// A failed/replaced managed document must stop painting immediately,
     /// not merely reject the later Apply. Keep the original card ticket for
     /// Back/Refresh and never import a new, unseen body in its place.
     fn refresh_managed_preview(&mut self, ui: &Ui, f: &Frame, visit: Visit) -> bool {
-        if !matches!(self.view, View::Preview | View::Confirm) { return false; }
-        let item = self.selection.preview.as_ref();
-        let valid = item.is_some_and(|item|
-            self.preview_origin.as_ref().is_some_and(|origin|origin.current(visit,catalog_login(f),Some(item)))
-                && exact_catalog_index(&self.selection.items,item).is_some());
-        let automatic = item.is_some_and(|item|item.choice==BindingChoice::Auto);
-        if valid && automatic && self.document.is_none() { return false; }
-        let now=std::time::Instant::now();
-        let interval=std::time::Duration::from_secs(1);
-        let due=self.cached_source_checked.is_none_or(|checked|now.saturating_duration_since(checked)>=interval);
-        let current = valid && !automatic && self.document.is_some() && (!due || {
-            self.cached_source_checked=Some(now);
-            let actual=item.and_then(|item|client::binding_document(&item.choice,&f.app.local.steam_root,
-                model::account_id(visit.owner),visit.game));
-            community_browse::reviewed_document_current(self.document.as_ref().map(|p|&p.document),actual.as_ref())
-        });
-        if current {
-            ui.ctx().request_repaint_after(interval);
-            return false;
+        let (retired, recheck) = self.refresh_managed_preview_with(
+            visit,
+            catalog_login(f),
+            std::time::Instant::now(),
+            |choice| {
+                client::binding_document(
+                    choice,
+                    &f.app.local.steam_root,
+                    model::account_id(visit.owner),
+                    visit.game,
+                )
+            },
+        );
+        if retired {
+            ui.ctx().request_repaint();
+            true
+        } else {
+            if recheck {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            false
         }
-        self.document=None;
-        self.preview_origin=None;
-        self.selection.preview=None;
-        self.verified_preview_document=None;
-        self.community_review=None;
-        self.displayed=None;
-        self.switch(View::Failed);
-        ui.ctx().request_repaint();
-        true
     }
 
     fn retire_changed_cached_preview(&mut self, actual: Option<&LayoutDocument>) -> bool {
@@ -5729,7 +5782,7 @@ impl Picker {
         let Some(item) = self.selection.preview.as_ref() else { return false };
         if item.choice == BindingChoice::Auto { return actual.is_none(); }
         let same_document = self.verified_preview_document.as_ref().is_some_and(|expected|
-            actual == Some(expected) && item.matches_header(expected.title(), expected.mappings().str("controller_type")));
+            actual == Some(expected) && self.preview_header_matches(item, expected));
         same_document && (!matches!(&item.choice, BindingChoice::Community(_))
             || self.community_review.as_ref().is_some_and(|review| review.version_matches(actual)))
     }
@@ -5771,6 +5824,9 @@ impl Picker {
         } else {
             let root = f.app.local.steam_root.clone();
             let selected = entry.clone();
+            let uncataloged_undo = self.selection.restoring_uncataloged_preview(entry)
+                && entry.title.is_empty()
+                && entry.kind.is_empty();
             let previous = self.document.take();
             if verifying {
                 self.verified_preview_document = previous.as_ref().map(|preview| preview.document.clone());
@@ -5784,7 +5840,7 @@ impl Picker {
                     Reply::Checked(previous.zip(read).is_some_and(|(preview, doc)| preview.document == doc))
                 } else {
                     Reply::Document(read.filter(|doc| {
-                        selected.matches_header(doc.title(), doc.mappings().str("controller_type"))
+                        uncataloged_undo || selected.matches_header(doc.title(), doc.mappings().str("controller_type"))
                     }).map(Preview::new))
                 }
             });
@@ -11185,8 +11241,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             let original = private_startup_label(&edit.source, edit.source.document.custom_legacy_startup_set());
             note(ui, f, &mut y, &format!("{}: {}", t!("Saved"), original));
             if let Some(error) = edit.failure { note(ui, f, &mut y, error); }
-            let can_confirm = ready && ui.ctx().cumulative_frame_nr() > edit.confirm_after
-                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+            let can_confirm = action_set_editor::edit_can_confirm(ui, ready, edit.confirm_after);
             let mut intent = gap9::FrameChoice::Empty;
             for (choice, caption) in private_startup_options(&edit.source).unwrap_or_default() {
                 let selected = choice == edit.startup_choice;
@@ -11223,7 +11278,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 intent.offer(Intent::Cancel);
             }
             y += step;
-            let action = if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let action = if action_set_editor::escape_cancel_pressed(ui, can_confirm) {
                 Some(Intent::Cancel)
             } else { intent.unique() };
             let acted = action.is_some();
@@ -11263,8 +11318,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document);
             note(ui,f,&mut y,t!("Changes only the saved layout, not the running action set."));
             if let Some(error)=edit.failure{note(ui,f,&mut y,error);}
-            let can_confirm=ready && ui.ctx().cumulative_frame_nr()>edit.confirm_after
-                && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+            let can_confirm=action_set_editor::edit_can_confirm(ui, ready, edit.confirm_after);
             let mut intent=gap9::FrameChoice::Empty;
             if matches!(author,action_set_editor::Operation::Ordinary{..}){
                 for (i,(choice,caption)) in action_set_editor::choices().into_iter().enumerate(){
@@ -11288,7 +11342,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }else{note(ui,f,&mut y,if matches!(author,action_set_editor::Operation::DeleteLayer{..}){
                 t!("Layer is referenced or contains unsupported data.")
             }else{t!("Unavailable")});}
-            let action=if ui.input(|i|i.key_pressed(egui::Key::Escape)){Some(Intent::Cancel)}else{intent.unique()};
+            let action=if action_set_editor::escape_cancel_pressed(ui, can_confirm){Some(Intent::Cancel)}else{intent.unique()};
             let acted=action.is_some();
             let mut finish=false;
             match action{
@@ -11327,9 +11381,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         note(ui, f, &mut y, &edit.draft);
         let field = rect(y);
         y += step;
-        let can_confirm = ready && ui.ctx().cumulative_frame_nr() > edit.confirm_after
-            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
-        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let can_confirm = action_set_editor::edit_can_confirm(ui, ready, edit.confirm_after);
+        let cancelled = action_set_editor::escape_cancel_pressed(ui, can_confirm);
         let mut finish = None;
         if cancelled {
             finish = Some(false);
@@ -11431,12 +11484,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let source=match review.kind{ReviewKind::Native(source,_)=>source,_=>unreachable!()};
                 let live=!draft.changed() && review.native_scope.as_ref()
                     .is_some_and(|id_scope|client::pads::native_binding_written(id,id_scope,source));
-                let status=if draft.changed(){t!("Not saved")}
-                    else if live{t!("Virtual pad write observed; game consumption unverified.")}
-                    else{t!("Saved layout does not confirm output. No current virtual pad write observed.")};
-                let label=format!("{} · {}",draft.mode_label(),status);
-                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),&label,
-                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+                let label=draft.status_label(live);
+                let banner=command_editor::layout_status_banner(ui.painter(),f.view,f.pad,s,&label,f.t.text);
                 let (title,rows,selected_row)=draft.options();
                 let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
                 let actual_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
@@ -11448,7 +11497,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let action_allowed=draft.allow_pass(actual_pass,neutral,pass) && live_input;
                 let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
                 if !action_allowed { bp.focus.take_press(); }
-                match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,
+                match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,banner.overlay_screen,title,&refs,
                     selected_row,s,owner,review.origin.id(scope,epoch),false){
                     SpDropdownOutcome::Cancelled if action_allowed=>{close=!draft.back();}
                     SpDropdownOutcome::Selected(i) if action_allowed && ready
@@ -11474,6 +11523,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                     _=>{}
                 }
+                command_editor::paint_status_banner(ui,&banner,f.t.text);
             }else{close=true;bp.focus.take_press();bp.focus.moved=true;}
             if close{picker.back();}else{picker.command_draft=Some(draft);}
             ui.ctx().request_repaint();
@@ -13436,6 +13486,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     hit.activated && ready && picker.displayed_request == Some(*request)
                 });
                 picker.displayed_request = request;
+                picker.prune_browse_undo(&saved);
                 let undo = picker.selection.undo.is_some() && {
                     let hit = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Undo layout change"), "");
                     y += step;
@@ -16932,6 +16983,163 @@ mod tests {
             client::pads::emulation::EmulatedDevice::from_target_id(&forbidden),
             None
         );
+    }
+
+    #[test]
+    fn m29r_stale_browse_undo_matching_saved_is_hidden_and_cleared() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let saved = BindingChoice::Template(client::TemplateChoice::Installed(
+            "current.vdf".to_owned().try_into().unwrap(),
+        ));
+        let other = BindingChoice::Template(client::TemplateChoice::Installed(
+            "previous.vdf".to_owned().try_into().unwrap(),
+        ));
+        let mut picker = Picker {
+            view: View::Browse,
+            return_from_undo: true,
+            ..Default::default()
+        };
+        picker.selection.bind(visit, &saved);
+        picker.selection.items = vec![
+            Item { choice: BindingChoice::Auto, title: String::new(), kind: String::new() },
+            Item { choice: saved.clone(), title: "Current".into(), kind: "Xbox".into() },
+        ];
+        // External switch left undo == Some(saved): Browse hides and clears it.
+        picker.selection.undo = Some(saved.clone());
+        assert!(picker.prune_browse_undo(&saved));
+        assert!(picker.selection.undo.is_none());
+        assert!(!picker.return_from_undo);
+        assert!(!picker.selection.select_previous());
+        assert_eq!(
+            browse_return_slot(&picker.selection.items, picker.selection.undo.as_ref(), &saved, false),
+            Some(3),
+        );
+
+        // External LocalFile/Workshop undo is also cleared.
+        picker.selection.undo = Some(BindingChoice::LocalFile("external.vdf".into()));
+        picker.return_from_undo = true;
+        assert!(picker.prune_browse_undo(&saved));
+        assert!(picker.selection.undo.is_none() && !picker.return_from_undo);
+
+        // Legitimate distinct undo target remains available.
+        picker.selection.undo = Some(other.clone());
+        assert!(!picker.prune_browse_undo(&saved));
+        assert_eq!(picker.selection.undo, Some(other));
+    }
+
+    #[test]
+    fn m29r_uncataloged_undo_preview_survives_refresh_and_commits_with_exact_doc_check() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (8, 9);
+        let old = BindingChoice::Template(client::TemplateChoice::Installed(
+            "uncataloged-old.vdf".to_owned().try_into().unwrap(),
+        ));
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "preset" { "id" "0" "name" "Default" }
+        }"#).unwrap();
+        doc.set_title("Custom Shooter");
+
+        let mut picker = Picker { view: View::Browse, ..Default::default() };
+        picker.selection.bind(visit, &old);
+        // Current catalog lists only Auto; `old` is absent from items.
+        picker.selection.items = game_input::catalog(Vec::new());
+        assert!(picker.selection.select(0));
+        assert!(picker.selection.commit(visit, &old, |c| *c == BindingChoice::Auto));
+        assert_eq!(picker.selection.undo, Some(old.clone()));
+
+        assert!(picker.selection.select_previous());
+        let item = picker.selection.preview.as_ref().unwrap().clone();
+        assert_eq!(item.choice, old);
+        assert!(item.title.is_empty() && item.kind.is_empty());
+        assert!(exact_catalog_index(&picker.selection.items, &item).is_none());
+        assert!(picker.preview_header_matches(&item, &doc));
+
+        picker.preview_origin = Some(CatalogPreviewOrigin { visit, login, item: item.clone() });
+        picker.document = Some(Preview::new(doc.clone()));
+        picker.view = View::Preview;
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(picker.refresh_managed_preview_with(visit, login, t0, |c| {
+            assert_eq!(c, &old);
+            Some(doc.clone())
+        }), (false, true));
+        assert!(picker.view == View::Preview && picker.document.is_some());
+
+        picker.view = View::Confirm;
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert_eq!(picker.refresh_managed_preview_with(visit, login, t1, |_| Some(doc.clone())), (false, true));
+        assert!(picker.view == View::Confirm);
+
+        // Negative controls: changed document, missing document, wrong login,
+        // cleared undo, or conflicting catalog entry must still retire to Failed.
+        let mut mutated = doc.clone();
+        mutated.set_binding(client::Control::A, &client::Output::Key(0x20));
+        let make_confirm = || {
+            let mut p = Picker {
+                view: View::Confirm,
+                preview_origin: Some(CatalogPreviewOrigin { visit, login, item: item.clone() }),
+                document: Some(Preview::new(doc.clone())),
+                ..Default::default()
+            };
+            p.selection.bind(visit, &BindingChoice::Auto);
+            p.selection.items = game_input::catalog(Vec::new());
+            p.selection.undo = Some(old.clone());
+            assert!(p.selection.select_previous());
+            p
+        };
+        let mut changed_doc = make_confirm();
+        assert_eq!(changed_doc.refresh_managed_preview_with(visit, login, t0, |_| Some(mutated.clone())), (true, false));
+        assert!(changed_doc.view == View::Failed && changed_doc.selection.preview.is_none());
+
+        let mut missing_doc = make_confirm();
+        assert_eq!(missing_doc.refresh_managed_preview_with(visit, login, t0, |_| None), (true, false));
+        assert!(missing_doc.view == View::Failed);
+
+        let mut wrong_login = make_confirm();
+        assert_eq!(wrong_login.refresh_managed_preview_with(visit, (8, 10), t0, |_| Some(doc.clone())), (true, false));
+        assert!(wrong_login.view == View::Failed);
+
+        let mut cleared_undo = make_confirm();
+        cleared_undo.selection.undo = None;
+        assert_eq!(cleared_undo.refresh_managed_preview_with(visit, login, t0, |_| Some(doc.clone())), (true, false));
+        assert!(cleared_undo.view == View::Failed);
+
+        let mut conflicting_catalog = make_confirm();
+        conflicting_catalog.selection.items.push(Item {
+            choice: old.clone(),
+            title: "Tampered".into(),
+            kind: "controller_neptune".into(),
+        });
+        assert_eq!(conflicting_catalog.refresh_managed_preview_with(visit, login, t0, |_| Some(doc.clone())), (true, false));
+        assert!(conflicting_catalog.view == View::Failed);
+
+        // Final verification boundary matches exact document and rejects mutation, then commits.
+        picker.view = View::Verified;
+        picker.verified_preview_document = Some(doc.clone());
+        assert!(picker.verified_target_matches(Some(&doc)));
+        assert!(!picker.verified_target_matches(Some(&mutated)));
+        assert!(!picker.verified_target_matches(None));
+        let mut written = None;
+        assert!(picker.selection.commit(visit, &BindingChoice::Auto, |choice| {
+            written = Some(choice.clone());
+            true
+        }));
+        assert_eq!(written, Some(old.clone()));
+        assert!(picker.selection.undo.is_none() && picker.selection.preview.is_none());
+
+        // Uncataloged Automatic undo (empty items, no document) also survives refresh and commits.
+        let mut auto_picker = Picker { view: View::Preview, ..Default::default() };
+        auto_picker.selection.bind(visit, &old);
+        auto_picker.selection.undo = Some(BindingChoice::Auto);
+        assert!(auto_picker.selection.select_previous());
+        let auto_item = auto_picker.selection.preview.as_ref().unwrap().clone();
+        auto_picker.preview_origin = Some(CatalogPreviewOrigin { visit, login, item: auto_item });
+        assert_eq!(auto_picker.refresh_managed_preview_with(visit, login, t0, |_| panic!("Auto reads no file")), (false, false));
+        assert!(auto_picker.view == View::Preview);
+        assert!(auto_picker.verified_target_matches(None));
+        assert!(auto_picker.selection.commit(visit, &old, |c| *c == BindingChoice::Auto));
+        assert!(auto_picker.selection.undo.is_none());
     }
 }
 
