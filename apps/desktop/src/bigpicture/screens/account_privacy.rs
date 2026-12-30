@@ -464,4 +464,84 @@ mod tests {
             assert!(!matches!(error_status(error), Status::Ready { .. }));
         }
     }
+
+    #[test]
+    fn m28z_account_privacy_offline_recovery_and_account_switch_retire_stale_state() {
+        use client::{CurrentCatalogLicense, Event, Link};
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "owner_a".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+            model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+            model::OwnedApp { app_id: 101, kind: "tool".into(), ..Default::default() },
+        ]));
+        let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
+            CurrentCatalogLicense {
+                owner, epoch, turn,
+                apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
+            },
+        );
+        state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+
+        let live_a = scope(7, 9, 42, 1);
+        assert!(live_a.current(&state));
+        assert!(!scope(7, 9, 100, 1).current(&state)); // DLC row is not a top-level game
+        assert!(!scope(7, 9, 101, 1).current(&state)); // tool row is not a game
+
+        // Network failure -> offline retires panel -> online re-entry starts clean at Unread.
+        let mut panel = Panel::default();
+        panel.enter(Some(live_a), 10);
+        panel.fail(Status::TimedOut);
+        assert_eq!(panel.status(&state), Status::TimedOut);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(panel.status(&state), Status::Unavailable);
+        assert!(panel.scope.is_none() && panel.fault.is_none() && panel.review_return.is_none());
+        state.apply(&Event::Link(Link::Online));
+        panel.enter(Some(live_a), 11);
+        assert_eq!(panel.status(&state), Status::Unread);
+
+        // Tab/page exit retires stale fault and review_return, bumping revision.
+        panel.fail(Status::Interrupted);
+        panel.review_return = Some(live_a);
+        let rev_before_exit = panel.revision();
+        panel.enter(None, 12);
+        assert_ne!(panel.revision(), rev_before_exit);
+        assert!(panel.fault.is_none() && panel.review_return.is_none());
+
+        // Account switch retires previous owner's fault and review return.
+        panel.enter(Some(live_a), 13);
+        panel.fail(Status::Unconfirmed);
+        panel.review_return = Some(live_a);
+        let rev_before_switch = panel.revision();
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "owner_b".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+        ]));
+        state.apply(&receipt(8, 10, 1, &[42]));
+        assert!(!live_a.current(&state));
+        let live_b = scope(8, 10, 42, 1);
+        assert!(live_b.current(&state));
+        panel.enter(Some(live_b), 14);
+        assert_ne!(panel.revision(), rev_before_switch);
+        assert_eq!(panel.status(&state), Status::Unread);
+        assert!(!panel.take_review_return(Some(live_b)));
+
+        // Complete network/permission/account-switch error status coverage.
+        assert_eq!(error_status(PrivateAppActorError::Read(R::Transport)), Status::Interrupted);
+        assert_eq!(error_status(PrivateAppActorError::Read(R::MissingList)), Status::MissingProof);
+        assert_eq!(error_status(PrivateAppActorError::Read(R::Malformed)), Status::MissingProof);
+        assert_eq!(error_status(PrivateAppActorError::Read(R::WrongOwner)), Status::Expired);
+        assert_eq!(error_status(PrivateAppActorError::Read(R::ScopeChanged)), Status::Expired);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::NotIssued(R::WrongOwner))), Status::Expired);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::NotIssued(R::ScopeChanged))), Status::Expired);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::NotIssued(R::Offline))), Status::Unavailable);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::ToggleUnconfirmed(R::Transport))), Status::Unconfirmed);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::ReadbackUnconfirmed(R::Transport))), Status::Unconfirmed);
+    }
 }

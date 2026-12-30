@@ -546,4 +546,84 @@ mod tests {
         assert!(gate.flight.is_none());
         assert!(gate.current.is_none());
     }
+
+    #[test]
+    fn m28z_private_app_actor_view_close_network_failure_and_account_switch_recovery() {
+        // 1. Tab/page switch cancellation while in-flight drains flight without leaking result.
+        let (mut gate, watch, scope) = read_fixture();
+        gate.complete(Next::ViewClosed, Some(&scope));
+        assert!(gate.scope.is_none());
+        assert!(gate.flight.is_some()); // keeps draining in-flight job
+        assert!(matches!(watch.state(), PrivateAppViewState::Unavailable(PrivateAppActorError::NotCurrent)));
+        gate.complete(
+            Next::Finished(WorkerResult::Read(Ok(rpc::fixture_snapshot(scope.clone(), &[42, 100])))),
+            Some(&scope),
+        );
+        assert!(gate.flight.is_none());
+        assert!(gate.current.is_none());
+
+        // 2. Network failure (Timeout / Transport) clears flight/current and allows fresh explicit recovery.
+        let (mut gate, watch, scope) = read_fixture();
+        gate.complete(Next::Finished(WorkerResult::Read(Err(PrivateAppError::Timeout))), Some(&scope));
+        assert!(gate.flight.is_none() && gate.current.is_none() && gate.scope.is_none());
+        assert!(matches!(
+            watch.state(),
+            PrivateAppViewState::Unavailable(PrivateAppActorError::Read(PrivateAppError::Timeout))
+        ));
+        let (req, watch2) = PrivateAppRequest::watch(selection(7, 10, 12));
+        let Intent::Read { view, .. } = req.take().unwrap() else { panic!("read expected") };
+        gate.scope = Some(scope.clone());
+        gate.view = Some(view);
+        gate.flight = Some(pending(None));
+        gate.complete(
+            Next::Finished(WorkerResult::Read(Ok(rpc::fixture_snapshot(scope.clone(), &[42])))),
+            Some(&scope),
+        );
+        let PrivateAppViewState::Ready(recovered) = watch2.state() else { panic!("recovered Ready expected") };
+        assert_eq!(recovered.is_private(42), Some(true));
+        assert_eq!(recovered.is_private(100), Some(false));
+
+        // 3. Toggle transport failure revokes old readback and leaves gate clean for refresh.
+        let (mut gate, watch, scope, old) = ready_fixture();
+        let (reply, mut rx) = Reply::new();
+        gate.current = None;
+        gate.flight = Some(pending(Some(reply)));
+        gate.complete(
+            Next::Finished(WorkerResult::Change(Err(PrivateAppChangeError::ToggleUnconfirmed(PrivateAppError::Transport)))),
+            Some(&scope),
+        );
+        assert!(gate.flight.is_none() && gate.current.is_none());
+        assert_eq!(old.is_private(42), None);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Err(PrivateAppActorError::Change(PrivateAppChangeError::ToggleUnconfirmed(PrivateAppError::Transport)))
+        ));
+        assert!(matches!(
+            watch.state(),
+            PrivateAppViewState::Unavailable(PrivateAppActorError::Change(PrivateAppChangeError::ToggleUnconfirmed(PrivateAppError::Transport)))
+        ));
+
+        // 4. Account switch and permission/ownership revision change revoke old list and block cross-account leak.
+        let (mut gate, watch, _scope_a, old_a) = ready_fixture();
+        let scope_b = selection(8, 10, 12).scope(11).unwrap();
+        gate.reconcile(Some(&scope_b));
+        assert_eq!(old_a.is_private(42), None);
+        assert!(old_a.confirm_change(false).is_none());
+        assert!(matches!(watch.state(), PrivateAppViewState::Unavailable(PrivateAppActorError::NotCurrent)));
+
+        let (mut gate, watch, _scope_turn12, old_turn12) = ready_fixture();
+        let scope_turn13 = selection(7, 10, 13).scope(11).unwrap();
+        gate.reconcile(Some(&scope_turn13));
+        assert_eq!(old_turn12.is_private(42), None);
+        assert!(old_turn12.confirm_change(true).is_none());
+        assert!(matches!(watch.state(), PrivateAppViewState::Unavailable(PrivateAppActorError::NotCurrent)));
+
+        let (mut gate, watch, scope_a) = read_fixture();
+        gate.complete(
+            Next::Finished(WorkerResult::Read(Ok(rpc::fixture_snapshot(scope_a, &[42, 100])))),
+            Some(&scope_b),
+        );
+        assert!(gate.current.is_none() && gate.scope.is_none());
+        assert!(matches!(watch.state(), PrivateAppViewState::Unavailable(PrivateAppActorError::NotCurrent)));
+    }
 }
