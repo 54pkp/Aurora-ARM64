@@ -118,7 +118,10 @@ pub fn choices(app: &OwnedApp) -> Vec<String> {
     list.retain(|id| platform_key(id));
     if list.is_empty() {
         for d in &app.depots {
-            if d.dlc_app.is_none() && !d.shared_install && d.is_global_realm() && !d.low_violence && !d.manifests.is_empty() {
+            // An inferred option needs an actual main-game depot and a
+            // published manifest. Declared choices above need no mounted
+            // content yet, but placeholder depot records prove no choice.
+            if base_depot(d) && d.manifests.iter().any(|(_, gid, _)| *gid != 0) {
                 insert(&mut list, &d.language);
             }
         }
@@ -606,6 +609,7 @@ mod tests {
     #[test]
     fn game_language_depot_fallback_excludes_other_products() {
         let d = |language: &str| DepotInfo {
+            id: 7,
             language: language.into(),
             manifests: vec![("public".into(), 1, 1)],
             ..Default::default()
@@ -615,6 +619,9 @@ mod tests {
             d("german"),
             d("german"),
             d(""),
+            DepotInfo { id: 0, ..d("ukrainian") },
+            DepotInfo { manifests: vec![("public".into(), 0, 1)], ..d("thai") },
+            DepotInfo { low_violence: true, ..d("tchinese") },
             DepotInfo {
                 dlc_app: Some(100),
                 ..d("italian")
@@ -629,8 +636,10 @@ mod tests {
             },
         ];
         assert_eq!(choices(&app), ["german"]);
-        app.supported_languages = vec!["japanese".into(), "english".into()];
-        assert_eq!(choices(&app), ["japanese", "english"]);
+        // An explicit current catalog is a preference choice, not a
+        // promise about the matching content having been mounted.
+        app.supported_languages = vec!["thai".into(), "japanese".into(), "english".into()];
+        assert_eq!(choices(&app), ["thai", "japanese", "english"]);
     }
 
     #[test]

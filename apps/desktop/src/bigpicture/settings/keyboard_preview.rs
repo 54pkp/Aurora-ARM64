@@ -305,10 +305,16 @@ fn finish(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit, restore: bool)
     }
 }
 
+struct PreviewChrome {
+    board: Rect,
+    close: Rect,
+    sample_bounds: Rect,
+}
+
 /// Keep a fixed band for the real keyboard and a separate return button.
 fn preview_chrome(
     painter: &Painter, card: Rect, scale: f32, title: &str, sample: &str,
-) -> (Rect, Rect) {
+) -> PreviewChrome {
     let pad = (18.0 * scale).min(card.width() * 0.06).min(card.height() * 0.055);
     let footer_h = (44.0 * scale).min(card.height() * 0.15);
     let close = Rect::from_min_size(
@@ -323,18 +329,22 @@ fn preview_chrome(
     let chrome = board_bottom - top;
     let title_room = chrome * 0.20;
     let sample_room = chrome * 0.17;
-    let title = super::option_sheet::fitted_label(painter, title,
+    let title = super::dropdowns::fitted_option_label(painter, title,
         w::font_bold((24.0 * scale).min(card.height() * 0.055)), Color32::WHITE, width, title_room);
-    let label = super::option_sheet::fitted_label(painter, sample,
+    let label = super::dropdowns::fitted_option_label(painter, sample,
         w::font((16.0 * scale).min(card.height() * 0.035)), Color32::LIGHT_GRAY, width, sample_room);
     let desc_y = top + title.size().y.min(title_room) + pad * 0.5;
     painter.with_clip_rect(Rect::from_min_max(pos2(left, top), pos2(right, top + title_room)))
         .galley(pos2(left, top), title, Color32::WHITE);
     let desc_h = label.size().y.min(sample_room);
-    painter.with_clip_rect(Rect::from_min_max(pos2(left, desc_y), pos2(right, desc_y + desc_h)))
-        .galley(pos2(left, desc_y), label, Color32::LIGHT_GRAY);
+    let desc_origin = pos2(left, desc_y);
+    let desc_clip = Rect::from_min_max(desc_origin, pos2(right, desc_y + desc_h));
+    let sample_bounds = Rect::from_min_size(desc_origin, label.size())
+        .intersect(desc_clip)
+        .intersect(painter.clip_rect());
+    painter.with_clip_rect(desc_clip).galley(desc_origin, label, Color32::LIGHT_GRAY);
     let board = Rect::from_min_max(pos2(left, desc_y + desc_h + pad * 0.5), pos2(right, board_bottom));
-    (board, close)
+    PreviewChrome { board, close, sample_bounds }
 }
 
 pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
@@ -372,13 +382,13 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
         sample.push_str(": ");
         sample.push_str(keyboard.sample());
     }
-    let (board, close) = preview_chrome(&p, card, s, &title, &sample);
+    let PreviewChrome { board, close, sample_bounds } = preview_chrome(&p, card, s, &title, &sample);
     let painted = keyboard.paint(ui, &f.t, board, s);
     // Only dimensions, never labels/sample text or key IDs, enter shell.
     let keys_notice = painted.as_ref().and_then(|painted| preview_notice_keys(painted, board, p.clip_rect()));
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
     p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
-    let back_label = super::option_sheet::fitted_label(&p, t!("Back"),
+    let back_label = super::dropdowns::fitted_option_label(&p, t!("Back"),
         w::font((16.0*s).min(close.height()*0.5)), Color32::WHITE, close.width()*0.86, close.height()*0.90);
     p.with_clip_rect(close).galley(close.center() - back_label.size()*0.5, back_label, Color32::WHITE);
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
@@ -447,8 +457,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
         let clip = p.clip_rect().intersect(screen);
         set_keyboard_notice_region(&ctx, R::PreviewKeys, keys_notice);
         set_keyboard_notice_region(&ctx, R::PreviewBack, Some(close.intersect(clip)));
-        let sample = Rect::from_min_size(desc_rect.min, desc.size()).intersect(desc_rect).intersect(clip);
-        set_keyboard_notice_region(&ctx, R::PreviewSample, Some(sample));
+        set_keyboard_notice_region(&ctx, R::PreviewSample, Some(sample_bounds.intersect(clip)));
     }
     bp.settings.keyboard_preview.visit=Some(visit);
 }
@@ -724,12 +733,16 @@ mod tests {
                     "Русская клавиатура · Длинное название раскладки для предварительного просмотра",
                     "当前键盘主题 · 中文拼音及多种已启用键盘布局",
                 ] {
-                    let (board, back) = preview_chrome(&painter, card, scale, label, label);
+                    let PreviewChrome { board, close: back, sample_bounds } =
+                        preview_chrome(&painter, card, scale, label, label);
                     assert!(card.contains_rect(board) && card.contains_rect(back));
+                    assert!(sample_bounds.is_positive() && painter.clip_rect().contains_rect(sample_bounds));
+                    assert!(sample_bounds.bottom() < board.top());
                     assert!(board.bottom() < back.top() && board.height() > card.height() * 0.40);
                     let mut sample = osk::ThemePreviewState::new(&OskPreferences::default());
                     let paint = sample.paint(ui, &ui::Theme::default(), board, scale).unwrap();
-                    assert!(paint.panel.is_positive() && board.contains_rect(paint.panel));
+                    let panel = paint.panel_rect();
+                    assert!(panel.is_positive() && board.contains_rect(panel));
                     assert!(!paint.hits.is_empty());
                     assert!(paint.hits.iter().all(|hit| board.contains_rect(hit.rect) && !back.intersects(hit.rect)));
                 }
