@@ -763,14 +763,16 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     })
 }
 
-fn direct_microphone_fault(call: &Call) -> bool {
-    matches!(call.target, CallTarget::Friend(_)) && call.mic_problem.is_some()
+// The production actor publishes these independent directional failures for
+// both friend calls and group rooms. A group route is not a mic permission.
+fn microphone_fault(call: &Call) -> bool {
+    call.mic_problem.is_some()
 }
 
 fn microphone_permission_current(state: &State, scope: VoiceCallScope) -> bool {
     call_scope(state) == Some(scope) && target_allowed(state, scope.target)
         && state.voice.call.as_ref().is_some_and(|call|
-            call.phase == CallPhase::InCall && !call.muted && !direct_microphone_fault(call))
+            call.phase == CallPhase::InCall && !call.muted && !microphone_fault(call))
         && state.voice_settings.readback.session == Some(scope.session)
         && !call_device_change_pending(state, scope, true)
         // Zero is a valid initial capture revision; this is permission, not
@@ -2372,6 +2374,16 @@ impl DevicePicker {
             && state.voice.call.as_ref().is_none_or(|call| call.phase == CallPhase::InCall)
     }
 
+    // Losing the inventory, route or phase cancels the old device choice,
+    // but the same direction row may still exist as a disabled readout.
+    // This deliberately proves navigation only, never a settings ticket.
+    fn endpoint_return_current(self, state: &State) -> bool {
+        self.gate.is_none() && session_scope(state) == Some(self.session)
+            && call_scope(state) == self.call && call_settings_in_view(state, self.view)
+            && (self.call.is_some() || call_slot_empty(state))
+            && self.origin == device_row_id(self.session, endpoint_scope(state, self.view), self.visit, self.input)
+    }
+
     fn can_apply(self, frame: u64, state: &State) -> bool {
         frame > self.armed && frame == self.seen && self.current(state)
     }
@@ -2446,7 +2458,8 @@ impl DismissedReview {
             Self::Confirmation(p) => p.valid(view, session, visit, frame)
                 && requests.allows_confirm(p.action) && confirm_allowed(state, p.action, live_room),
             Self::Picker(p) => p.same_visit(view, session, visit, frame)
-                && requests.device_ready(p.input) && call_settings_in_view(state, view) && p.current(state),
+                && if p.gate.is_none() { p.endpoint_return_current(state) }
+                    else { requests.device_ready(p.input) && call_settings_in_view(state, view) && p.current(state) },
         }
     }
 }
@@ -2629,7 +2642,14 @@ impl Controls {
             && call_settings_in_view(&f.app.state, view) && p.current(&f.app.state));
         if let Some(p) = device_picker.as_mut() { p.seen = frame; }
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
-            if p.current(&f.app.state) && call_settings_in_view(&f.app.state, view) {
+            if pending.is_none() && p.endpoint_return_current(&f.app.state) {
+                // Keep the exact direction as a navigation bookmark even
+                // when a hotplug/reconnect made the old inventory unusable.
+                ui.ctx().data_mut(|d| d.insert_temp(voice_id("dismissed-review-origin"),
+                    (frame, DismissedReview::Picker(p).dismissed_at(frame))));
+                return_to_row(bp, p.origin);
+                ui.ctx().request_repaint();
+            } else if p.gate.is_some() && p.current(&f.app.state) && call_settings_in_view(&f.app.state, view) {
                 return_to_row(bp, p.origin);
             } else {
                 clear_old_origin(bp, p.origin);
@@ -2898,13 +2918,20 @@ pub(super) fn call_phase_label(phase: CallPhase) -> &'static str {
     }
 }
 
+fn scoped_phase_label(state: &State, scope: VoiceCallScope, phase: CallPhase) -> &'static str {
+    if call_scope(state) != Some(scope) || (phase == CallPhase::InCall
+        && (state.voice_settings.readback.session != Some(scope.session) || !target_allowed(state, scope.target))) {
+        t!("Not confirmed")
+    } else { call_phase_label(phase) }
+}
+
 // These two scoped safety actions remain available during connection loss,
 // roster removal, and while the ordinary group management editor is expanded.
 // They are still subject to the same full-visibility and UI input gates.
 fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
-    let phase = call_phase_label(call.phase);
+    let phase = scoped_phase_label(state, scope, call.phase);
     let name = target_name(state, call.target);
     let current = call.phase == CallPhase::InCall && target_allowed(state, scope.target);
     let mic_problem = current && call.mic_problem.is_some();
@@ -2985,7 +3012,10 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
 pub(super) fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> bool {
     let settings = &state.voice_settings;
     let readback = &settings.readback;
-    if call_scope(state) != Some(scope) || readback.session != Some(scope.session) {
+    if call_scope(state) != Some(scope) || readback.session != Some(scope.session)
+        || state.voice.call.as_ref().is_none_or(|call| call.phase != CallPhase::InCall
+            || if input { call.muted || microphone_fault(call) } else { call.speaker_problem.is_some() })
+    {
         return false;
     }
     let device = readback.device(input);
@@ -3038,6 +3068,9 @@ pub(super) fn call_playback_readout(state: &State, scope: VoiceCallScope) -> Opt
     Some(if call.deaf { Off }
         else if call_device_change_pending(state, scope, false) { Pending }
         else if call.speaker_problem.is_some() { Unavailable }
+        // Volume/preferences can arrive independently from a retired login.
+        // They cannot describe this call before the current session readback.
+        else if state.voice_settings.readback.session != Some(scope.session) { Unverified }
         else if state.voice_settings.output_volume == 0.0 { ZeroGain }
         else if audible_gain(state.voice_settings.output_volume)
             && activity_route_current(state, scope, false) { Ready }
@@ -3105,7 +3138,7 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
             if call.deaf { t!("Turn sound back on") } else { t!("Deafen") },
         _ => return None,
     };
-    let mut result = format!("{action}. {}.", call_phase_label(call.phase));
+    let mut result = format!("{action}. {}.", scoped_phase_label(state, scope, call.phase));
     if current_media {
         if call.muted {
             result.push(' ');
@@ -3147,19 +3180,23 @@ fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ParticipantActivity { InCall, Muted, NoMic, Talking }
+enum ParticipantActivity { InCall, Muted, NoMic, Talking, Unverified, Reconnecting }
 
 fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> ParticipantActivity {
     use ParticipantActivity::*;
-    if call.phase != CallPhase::InCall || call_scope(state) != Some(scope) {
-        return InCall;
+    if call_scope(state) != Some(scope) { return Unverified; }
+    if call.phase == CallPhase::InCall && state.voice_settings.readback.session != Some(scope.session) {
+        return Unverified;
+    }
+    if call.phase != CallPhase::InCall {
+        return if call.phase == CallPhase::Reconnecting { Reconnecting } else { Unverified };
     }
     let own = person.steam_id == state.steam_id;
     // Listening and emitting audio are independent. Remote playback mute
     // is a local preference; it never becomes the remote microphone state.
     if if own { call.muted } else { person.muted } { Muted }
-    else if (own && direct_microphone_fault(call)) || (!own && person.no_mic) { NoMic }
+    else if (own && microphone_fault(call)) || (!own && person.no_mic) { NoMic }
     else if person.talking
         && if own { speaking_input(state, scope, call) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
@@ -3177,6 +3214,8 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
         ParticipantActivity::Muted => t!("Muted"),
         ParticipantActivity::NoMic => t!("Microphone unavailable"),
         ParticipantActivity::Talking => t!("Talking"),
+        ParticipantActivity::Unverified => t!("Not confirmed"),
+        ParticipantActivity::Reconnecting => call_phase_label(CallPhase::Reconnecting),
     }
 }
 
@@ -3299,7 +3338,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if let Some(readiness) = microphone_readiness(state, scope) {
             let revision = readiness.revision();
             let mic_id = microphone_row_id(scope, revision);
-            let fault = direct_microphone_fault(call).then(|| t!("Microphone unavailable"));
+            let fault = microphone_fault(call).then(|| t!("Microphone unavailable"));
             if panel.card_with_voice_reader(bp, ui, mic_id, t!("Microphone off"),
                 fault, revision.map(|_| t!("Allow microphone")), false,
                 enabled && controls.requests.ptt_ready() && !controls.ptt_transition && revision.is_some(),
@@ -3311,7 +3350,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             }
         } else if call.muted {
             panel.text(ui, t!("Microphone off"), false);
-        } else if direct_microphone_fault(call) {
+        } else if microphone_fault(call) {
             // State, provider faults and Settings can reach the page in
             // different passes. Never present an old grant as current.
             panel.text(ui, t!("Microphone unavailable"), false);
@@ -3343,6 +3382,12 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         }
     }
     if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
+    if live && state.voice_settings.readback.session != Some(scope.session) {
+        // A lagging old Settings snapshot must not accompany a new call's
+        // participant records with a current activity or a member operation.
+        panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
+        return;
+    }
     panel.text(ui, t!("People in voice chat"), true);
     let request = ui.ctx().data(|d| d.get_temp::<(View, u64, VoiceSettingsTicket)>(voice_id("settings-request")));
     let member_receipt = request.filter(|(view, visit, ticket)|
@@ -3545,8 +3590,8 @@ fn device_route_feedback<'a>(state: &State, session: VoiceSessionScope, input: b
     let ticket_current = |ticket: VoiceSettingsTicket| scoped
         && ticket.session == session && ticket.call == call;
     let selected = if input { &settings.input } else { &settings.output };
-    let selection = device_label(options, selected);
-    let selection_available = settings.readback.inventory_revision.is_some()
+    let selection = if scoped { device_label(options, selected) } else { t!("Not confirmed") };
+    let selection_available = scoped && settings.readback.inventory_revision.is_some()
         && options.iter().any(|(id, _)| id.is_some())
         && options.iter().any(|(id, _)| id == selected);
     let problem = current_call.is_some_and(|c|
@@ -3590,17 +3635,20 @@ fn persistence_label(state: &State, session: VoiceSessionScope, field: VoicePers
     })
 }
 
-fn direct_endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
+fn endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
     call_in_view(state, view).map(|(_, scope)| scope)
-        .filter(|scope| matches!(scope.target, CallTarget::Friend(_))
-            && target_allowed(state, scope.target))
+        .filter(|scope| target_allowed(state, scope.target))
 }
 
-fn device_row_id(session: VoiceSessionScope, direct: Option<VoiceCallScope>, visit: u64, input: bool) -> Id {
-    if let Some(scope) = direct {
+fn direct_endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
+    endpoint_scope(state, view).filter(|scope| matches!(scope.target, CallTarget::Friend(_)))
+}
+
+fn device_row_id(session: VoiceSessionScope, live: Option<VoiceCallScope>, visit: u64, input: bool) -> Id {
+    if let Some(scope) = live {
         voice_id((scope, visit, "call-device", input))
     } else {
-        voice_id((session, if input { "input" } else { "output" }))
+        voice_id((session, visit, "idle-device", input))
     }
 }
 
@@ -3620,19 +3668,19 @@ fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mu
         DeviceRouteStatus::Confirmed(name) => format!("{}: {name}", t!("Confirmed device")),
         DeviceRouteStatus::SelectedUnverified => t!("Selected, not yet verified").to_owned(),
     };
-    let direct = direct_endpoint_scope(state, controls.view);
-    let origin = device_row_id(session, direct, controls.visit, input);
+    let live = endpoint_scope(state, controls.view);
+    let origin = device_row_id(session, live, controls.visit, input);
     let row_enabled = enabled && !matches!(feedback.status, DeviceRouteStatus::Pending(_))
         && !list.is_empty();
     // Retry opens the existing scoped selector. Even reselecting the same
     // preference is a new explicit operation, not a replay of the old request.
-    let detail = if direct.is_some() && direct_device_retry(&feedback, row_enabled) {
+    let detail = if live.is_some() && direct_device_retry(&feedback, row_enabled) {
         format!("{}: {detail}", t!("Try again"))
     } else { detail };
     // Keep only the current selector's focus through a loss/pending pass;
     // its disabled paint never provides an activation witness.
     if panel.card_with_readout_focus(bp, ui, origin, title, Some(&detail), Some(feedback.selection),
-        false, row_enabled, direct.is_some()) {
+        false, row_enabled, true) {
         controls.open_devices(ui, state, input, origin);
     }
     if feedback.problem {
@@ -3842,6 +3890,10 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
         controls.device_picker = None;
         controls.intent = Some(Intent::Device { input: picker.input, selected,
             inventory: picker.inventory, call: picker.call });
+        // Restore only the real, same-direction opener on the receiving
+        // paint. Pending or a failed receipt never replays the choice.
+        ui.ctx().data_mut(|d| d.insert_temp(voice_id("dismissed-review-origin"),
+            (controls.frame, DismissedReview::Picker(picker).dismissed_at(controls.frame))));
         return_to_row(bp, picker.origin);
     } else {
         controls.device_picker = Some(picker);
@@ -4067,7 +4119,7 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
     }
     let observed = ui.ctx().data(|d| d.get_temp::<(View, u64, VoiceSettingsTicket)>(voice_id("settings-request")));
     if let Some((_, _, ticket)) = observed.filter(|(view, visit, ticket)|
-        *view == controls.view && *visit == controls.visit && ticket.session == session && ticket.call == call_scope(state))
+        scope_ready && *view == controls.view && *visit == controls.visit && ticket.session == session && ticket.call == call_scope(state))
         && let Some(receipt) = s.readback.receipt.as_ref().filter(|r| r.ticket == ticket
             && !matches!(&r.change, VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_)
                 | VoiceSettingsChange::PersonGain { .. } | VoiceSettingsChange::PersonMute { .. }))
@@ -4099,6 +4151,26 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         // preferences/route failures even during an inventory refresh.
         device_row(bp, ui, panel, controls, state, true, &[], false);
         device_row(bp, ui, panel, controls, state, false, &[], false);
+    }
+    if !scope_ready {
+        // Preserve M24H's fail-closed local monitor retirement even though
+        // the previous account's local test section is no longer painted.
+        client::voice::local_monitor::revoke_all();
+        let old = ui.ctx().data_mut(|d| {
+            let key=voice_id("local-mic-test-presented-rows");
+            let rows=d.get_temp::<[Id; 3]>(key);
+            d.remove::<[Id; 3]>(key);
+            rows
+        });
+        if old.is_some_and(|rows| bp.focus.current.is_some_and(|focus| rows.contains(&focus))) {
+            bp.focus.take_press();
+            let refresh=voice_id((session, "devices"));
+            if bp.focus.exists(refresh) { restore_dismissed_origin(bp,refresh); }
+        }
+        // Keep the current selector origins visible for navigation, but
+        // don't show an old account's volume, PTT, DSP or local test values.
+        panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
+        return;
     }
     local_mic_test_rows(bp, ui, f, panel, controls, enabled && scope_ready);
     for (key, label, target) in [
@@ -4739,7 +4811,7 @@ mod tests {
         old.deaf = true;
         assert_eq!(read(&state, &old), t!("Muted"));
         state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
-        assert_eq!(read(&state, &old), t!("In voice chat"));
+        assert_eq!(read(&state, &old), call_phase_label(CallPhase::Reconnecting));
         assert_eq!(participant_sound_status(&state, state.voice.call.as_ref().unwrap(), &old), None);
     }
 
@@ -5230,7 +5302,7 @@ mod tests {
         remote.stream_revision = 4;
         assert_eq!(label(&state, &remote), t!("Talking"));
         state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
-        assert_eq!(label(&state, &remote), t!("In voice chat"));
+        assert_eq!(label(&state, &remote), call_phase_label(CallPhase::Reconnecting));
 
         let view = View::Group(22);
         assert!(call_in_view(&state, View::Group(23)).is_none());
@@ -5314,14 +5386,14 @@ mod tests {
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
             state.voice_settings.output = Some("a".into());
             state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
-            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
-            assert_eq!(label(&state, next, &own), t!("In voice chat"));
+            assert_eq!(label(&state, next, &remote), call_phase_label(CallPhase::Reconnecting));
+            assert_eq!(label(&state, next, &own), call_phase_label(CallPhase::Reconnecting));
             state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
             state.voice_settings.readback.session = Some(VoiceSessionScope {
                 epoch: session.epoch + 1, ..session
             });
-            assert_eq!(label(&state, next, &remote), t!("In voice chat"));
-            assert_eq!(label(&state, next, &own), t!("In voice chat"));
+            assert_eq!(label(&state, next, &remote), t!("Not confirmed"));
+            assert_eq!(label(&state, next, &own), t!("Not confirmed"));
         }
     }
 
@@ -6521,6 +6593,112 @@ mod tests {
         state.voice_settings.readback.revision = 5;
         state.voice_settings.readback.inventory_revision = Some(5);
         (state, session, call)
+    }
+
+    #[test]
+    fn m24k_friend_and_group_direction_events_revoke_old_media_and_navigation() {
+        use client::Event;
+        use model::voice::VoiceEvent;
+        use CallPlaybackReadout::*;
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, call, view)=w40_mic_state(target);
+            state.phase=client::state::Phase::LoggedIn;
+            state.account="synthetic".into();
+            let mut settings=state.voice_settings.clone();
+            settings.input_volume=1.0;
+            settings.output_volume=1.0;
+            settings.readback.capture=Some((call,9));
+            settings.readback.input_device.verified_route=Some((call,"a".into()));
+            settings.readback.output_device.verified_route=Some((call,"a".into()));
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            let mut raw=state.voice.clone();
+            raw.call.as_mut().unwrap().muted=false;
+            raw.call.as_mut().unwrap().people=vec![
+                model::voice::Participant{steam_id:session.account,talking:true,..Default::default()},
+                model::voice::Participant{steam_id:9,stream_revision:4,talking:true,..Default::default()},
+            ];
+            state.apply(&Event::Voice(VoiceEvent::State(raw.clone())));
+            assert_eq!(call_playback_readout(&state,call),Some(Ready));
+            assert!(microphone_permission_current(&state,call));
+            assert!(self_speaking(&state,call,state.voice.call.as_ref().unwrap()));
+            let other=match view{View::Friend(_)=>View::Group(987),View::Group(_)=>View::Friend(Some(9))};
+            assert!(call_in_view(&state,other).is_none());
+
+            // Provider output switch/failure does not change the input grant.
+            let ticket=VoiceSettingsTicket{session,call:Some(call),revision:5,request:8};
+            settings.readback.output_device.pending=Some((ticket,Some("b".into())));
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            assert_eq!(call_playback_readout(&state,call),Some(Pending));
+            assert!(Pending.label().contains(t!("Pending")));
+            assert!(microphone_permission_current(&state,call));
+            assert!(activity_route_current(&state,call,true));
+            settings.readback.output_device.pending=None;
+            raw.call.as_mut().unwrap().speaker_problem=Some("synthetic output loss".into());
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            state.apply(&Event::Voice(VoiceEvent::State(raw.clone())));
+            assert_eq!(call_playback_readout(&state,call),Some(Unavailable));
+            assert!(microphone_permission_current(&state,call));
+
+            // Independent input fault, while playback recovers.
+            raw.call.as_mut().unwrap().speaker_problem=None;
+            raw.call.as_mut().unwrap().mic_problem=Some("synthetic mic loss".into());
+            settings.output=Some("b".into());
+            settings.readback.output_device.verified_route=Some((call,"b".into()));
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            state.apply(&Event::Voice(VoiceEvent::State(raw.clone())));
+            assert_eq!(call_playback_readout(&state,call),Some(Ready));
+            assert!(!microphone_permission_current(&state,call));
+            assert!(!activity_route_current(&state,call,true));
+            assert_eq!(participant_label(&state,call,state.voice.call.as_ref().unwrap(),
+                &raw.call.as_ref().unwrap().people[0]),t!("Microphone unavailable"));
+
+            let visit=10;
+            let origin=device_row_id(session,endpoint_scope(&state,view),visit,false);
+            assert_ne!(origin,device_row_id(session,Some(call),visit,true));
+            let picker=DevicePicker{view,visit,session,call:Some(call),input:false,inventory:5,origin,
+                gate:None,opened:1,armed:1,seen:2,page:None};
+            settings.readback.inventory_revision=None;
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            assert!(!picker.can_apply(2,&state));
+            assert!(picker.endpoint_return_current(&state));
+            let bookmark=DismissedReview::Picker(picker).dismissed_at(2);
+            assert!(bookmark.current(view,Some(session),visit,3,&state,&VoiceRequests::default(),|_|false));
+            assert!(!bookmark.current(other,Some(session),visit,3,&state,&VoiceRequests::default(),|_|false));
+
+            raw.call.as_mut().unwrap().phase=CallPhase::Reconnecting;
+            raw.call.as_mut().unwrap().muted=true;
+            state.apply(&Event::Voice(VoiceEvent::State(raw.clone())));
+            assert!(!activity_route_current(&state,call,true)&&!activity_route_current(&state,call,false));
+            assert!(call_playback_readout(&state,call).is_none());
+            assert!(!microphone_permission_current(&state,call));
+            assert!(picker.endpoint_return_current(&state),"same call can restore only the disabled row");
+            assert!(!picker.can_apply(2,&state));
+
+            // New authenticated session + late old Settings/participant state.
+            let replacement_session=VoiceSessionScope{epoch:session.epoch+1,..session};
+            state.apply(&Event::VoiceSessionScope(Some(replacement_session)));
+            let replacement=VoiceCallScope{session:replacement_session,generation:call.generation+1,..call};
+            raw.call.as_mut().unwrap().phase=CallPhase::InCall;
+            raw.call.as_mut().unwrap().muted=false;
+            raw.call.as_mut().unwrap().mic_problem=None;
+            state.apply(&Event::Voice(VoiceEvent::State(raw.clone())));
+            state.apply(&Event::VoiceScope(Some(replacement)));
+            settings.output_volume=0.0;
+            state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+            assert_ne!(origin,device_row_id(replacement_session,Some(replacement),visit,false));
+            assert_eq!(call_playback_readout(&state,replacement),Some(Unverified));
+            assert_eq!(scoped_phase_label(&state,replacement,CallPhase::InCall),t!("Not confirmed"));
+            assert_eq!(participant_label(&state,replacement,state.voice.call.as_ref().unwrap(),
+                &raw.call.as_ref().unwrap().people[1]),t!("Not confirmed"));
+            assert!(!picker.endpoint_return_current(&state));
+            let endpoints=devices(&[AudioDevice{id:"a".into(),name:"synthetic endpoint".into()}]);
+            let feedback=device_route_feedback(&state,replacement_session,false,&endpoints);
+            assert_eq!(feedback.status,DeviceRouteStatus::SelectedUnverified);
+            assert_eq!(feedback.selection,t!("Not confirmed"));
+            assert!(!feedback.selection_available);
+            state.apply(&Event::Link(client::Link::Offline));
+            assert!(call_playback_readout(&state,replacement).is_none());
+        }
     }
 
     #[test]
