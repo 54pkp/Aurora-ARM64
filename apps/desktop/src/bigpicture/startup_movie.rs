@@ -93,6 +93,43 @@ impl Preview {
 }
 fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
 
+// Pad A/B arrive as edges from the native input bridge. Some keyboard
+// backends keep emitting confirm/back repeats after the ROOT cover closes.
+// Suppress just those already-held repeats, for this settings visit only.
+const PREVIEW_RETURN_KEYS: [egui::Key; 3] = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
+
+struct PreviewReturn {
+    scope: Scope,
+    visit: u64,
+    held: [bool; 3],
+}
+
+impl PreviewReturn {
+    fn capture(ctx: &Context, scope: Scope, visit: u64) -> Option<Self> {
+        let held = ctx.input(|input| PREVIEW_RETURN_KEYS.map(|key| input.key_down(key)));
+        held.into_iter().any(|down| down).then_some(Self { scope, visit, held })
+    }
+
+    fn filter(&mut self, ctx: &Context, scope: Option<Scope>, visit: Option<u64>) -> bool {
+        if scope != Some(self.scope) || visit != Some(self.visit) { return false; }
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key { key, pressed, repeat, .. } = event else { return true; };
+                let Some(slot) = PREVIEW_RETURN_KEYS.iter().position(|wanted| wanted == key) else { return true; };
+                if !*pressed || !*repeat {
+                    self.held[slot] = false;
+                    return true;
+                }
+                !self.held[slot]
+            });
+            for (held, key) in self.held.iter_mut().zip(PREVIEW_RETURN_KEYS) {
+                *held &= input.key_down(key);
+            }
+        });
+        self.held.into_iter().any(|down| down)
+    }
+}
+
 /// Bind the originating authenticated settings view and its exact admitted
 /// catalog row. The captured URL is only a comparison witness; the player
 /// always selects a fresh validated resource from the current owned list.
@@ -181,8 +218,16 @@ impl Attempt {
             } else { true }
     }
 
+    fn retire_decoder(&mut self) {
+        if let Some(mut player) = self.player.take() {
+            // The old worker may still be waking up. Close its audio gate
+            // before dropping its independently owned decoder and texture.
+            if self.cause.preview() { player.silence_preview(); }
+        }
+    }
+
     fn retain_input_only(&mut self) {
-        self.player = None; // signals the old decoder and its audio worker to stop
+        self.retire_decoder();
         self.preview = None;
         self.selected = None;
         self.retiring = true;
@@ -196,6 +241,10 @@ impl Attempt {
         };
         limit.saturating_sub(elapsed)
     }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) { self.retire_decoder(); }
 }
 
 /// Movie input never reaches Home. The existing launcher level owner alone
@@ -219,6 +268,7 @@ pub(super) enum FrameResult { Pass, Covered, RestartIntro, Completed, PreviewFai
 pub(super) struct Runtime {
     gate:EntryGate,
     active:Option<Attempt>,
+    preview_return: Option<PreviewReturn>,
     suppress_legacy:bool,
 }
 impl Runtime {
@@ -229,11 +279,13 @@ impl Runtime {
 
     pub(super) fn confirmed_wake(&mut self) {
         self.active=None; // an older decoder must never resume automatically
+        self.preview_return=None;
         self.gate.confirmed_wake();
     }
 
     pub(super) fn retire(&mut self,ctx:&Context) {
-        if self.active.take().is_some() {self.suppress_legacy=true;}
+        if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
+        self.preview_return=None;
         self.gate.retire();
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
     }
@@ -242,7 +294,8 @@ impl Runtime {
     /// but a genuine confirmed wake can still be resolved on the next safe
     /// visible frame for the exact previous account/login.
     pub(super) fn hide(&mut self,ctx:&Context) {
-        if self.active.take().is_some(){self.suppress_legacy=true;}
+        if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
+        self.preview_return=None;
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
     }
 
@@ -265,6 +318,7 @@ impl Runtime {
     /// This never starts a player while a PIN, exit or game is in foreground.
     pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
         let scope=Scope::live(app);
+        self.filter_preview_return(ctx, scope.filter(|_| safe), preview_visit);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
                 |choice| app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)));
@@ -284,7 +338,13 @@ impl Runtime {
         self.gate.last_safe=Some(scope);
         let preview=take_preview(ctx,scope,last,preview_visit);
         let wake=self.gate.take_wake(scope);
+        let preview_origin = self.preview_origin();
         if self.owns_existing_frame(scope, prefs, preview_visit) {
+            if let Some((owner, visit)) = preview_origin
+                && self.active.as_ref().is_some_and(|attempt| attempt.retiring)
+            {
+                self.preview_return = PreviewReturn::capture(ctx, owner, visit);
+            }
             return true;
         }
         let cause=if let Some(preview)=&preview {
@@ -312,6 +372,12 @@ impl Runtime {
         true
     }
 
+    fn filter_preview_return(&mut self, ctx: &Context, scope: Option<Scope>, visit: Option<u64>) {
+        if self.preview_return.as_mut().is_some_and(|guard| !guard.filter(ctx, scope, visit)) {
+            self.preview_return = None;
+        }
+    }
+
     fn prepare_replay(&mut self, ctx: &Context, safe_scope: Option<Scope>, prefs: Prefs,
         visit: Option<u64>, owned: impl Fn(&Choice) -> bool) -> bool {
         let Some(a) = self.active.as_mut() else { return false; };
@@ -328,8 +394,11 @@ impl Runtime {
             // Do not replay revoked pixels/audio or hand the movie's same raw
             // input to a settings card. Keep only the shield until the next
             // input-owning ROOT pass drains the skip/confirm exactly once.
+            if let Some(ticket) = &a.preview {
+                self.preview_return = PreviewReturn::capture(ctx, ticket.scope, ticket.visit);
+            }
             a.retain_input_only();
-            self.suppress_legacy = true;
+            if !a.cause.preview() { self.suppress_legacy = true; }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         true
@@ -344,7 +413,7 @@ impl Runtime {
             // path so queued pad/key presses and the pointer edge are retired.
             // Do not start a replacement or poll the retired decoder.
             attempt.retain_input_only();
-            self.suppress_legacy = true;
+            if !attempt.cause.preview() { self.suppress_legacy = true; }
         }
         true
     }
@@ -365,7 +434,9 @@ impl Runtime {
 
     fn finish(&mut self,fallback:bool)->FrameResult {
         let Some(attempt)=self.active.take() else {return FrameResult::Pass;};
-        if fallback && attempt.cause.preview() {return FrameResult::PreviewFailed;}
+        if attempt.cause.preview() {
+            return if fallback { FrameResult::PreviewFailed } else { FrameResult::Completed };
+        }
         // Never restart the logo after a visible movie has already run.
         if fallback && !attempt.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             self.suppress_legacy=false;
@@ -375,7 +446,23 @@ impl Runtime {
         }
     }
 
+    fn preview_origin(&self) -> Option<(Scope, u64)> {
+        self.active.as_ref().and_then(|a| a.preview.as_ref())
+            .map(|ticket| (ticket.scope, ticket.visit))
+    }
+
     pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
+        let preview_origin = self.preview_origin();
+        let result = self.frame_inner(app, ui, screen, cancel, muted, scale);
+        if let Some((scope, visit)) = preview_origin
+            && matches!(result, FrameResult::Completed | FrameResult::PreviewFailed)
+        {
+            self.preview_return = PreviewReturn::capture(ui.ctx(), scope, visit);
+        }
+        result
+    }
+
+    fn frame_inner(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
         let ctx=ui.ctx().clone();
         let Some(attempt) = self.active.as_ref() else {
             return FrameResult::Pass;
@@ -389,10 +476,14 @@ impl Runtime {
         }
         // All skip inputs win over an expiring load or a late decoder result.
         // No catch-up decoder poll or cover paint on a transitioning frame.
+        let is_preview = attempt.cause.preview();
         let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
         if let Some(result) = self.finish_if_due(skip, Instant::now()) {
             return result;
         }
+        // A preview with no visible cover must neither advance a decoder nor
+        // leave a formerly visible attempt audible. Keep launch/wake behavior.
+        if cover.is_none() && is_preview { return self.finish(false); }
         let a=self.active.as_mut().unwrap();
         // The renderer may not use a stale list after logout, reconnect or a
         // changed owned-item response. Never retain or read a user movie URI
@@ -555,6 +646,80 @@ mod tests {
         let mut runtime=Runtime{active:Some(attempt),..Default::default()};
         assert_eq!(runtime.finish(true),FrameResult::PreviewFailed);
         assert_eq!(runtime.finish(true),FrameResult::Pass);
+    }
+
+    #[test]
+    fn w52_preview_return_strips_only_held_keys_in_the_original_visit() {
+        let ctx = Context::default();
+        let scope = Scope { owner: 12, epoch: 4 };
+        let visit = 8;
+        let edge = |key, pressed, repeat| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
+        };
+        let mut runtime = Runtime::default();
+        let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
+            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut runtime, ui.ctx())).textures_delta.clear();
+        };
+        use egui::Key::{ArrowDown, Enter, Escape, Space};
+        key_events(vec![edge(Enter,true,false), edge(Escape,true,false), edge(Space,true,false)], &mut |rt,ctx| {
+            rt.preview_return = PreviewReturn::capture(ctx, scope, visit);
+            assert!(rt.preview_return.is_some());
+        });
+        key_events(vec![edge(Enter,true,true), edge(Escape,true,true), edge(Space,true,true), edge(ArrowDown,true,false)],
+            &mut |rt,ctx| {
+                rt.filter_preview_return(ctx, Some(scope), Some(visit));
+                assert!(ctx.input(|i| i.key_pressed(ArrowDown)));
+                for key in PREVIEW_RETURN_KEYS { assert!(!ctx.input(|i| i.key_pressed(key))); }
+            });
+        key_events(vec![edge(Enter,true,true), edge(Enter,false,false), edge(Enter,true,false)], &mut |rt,ctx| {
+            rt.filter_preview_return(ctx, Some(scope), Some(visit));
+            assert_eq!(ctx.input(|i| i.num_presses(Enter)), 1);
+        });
+        key_events(vec![edge(Escape,true,true)], &mut |rt,ctx| {
+            rt.filter_preview_return(ctx, Some(scope), Some(visit+1));
+            assert!(ctx.input(|i| i.key_pressed(Escape)));
+            assert!(rt.preview_return.is_none());
+        });
+    }
+
+    #[test]
+    fn w52_preview_early_pad_back_and_failed_decode_retire_before_same_url_retry() {
+        let at = Instant::now();
+        let scope = Scope { owner: 12, epoch: 4 };
+        let prefs = Prefs { owner: 12, id: 99, shuffle: true, resume: true };
+        let make = |id, url: &str, frame| {
+            let choice = Choice { id, app_id: 10, url: url.into() };
+            let (player, probe) = playback::Movie::pending_fixture();
+            (Attempt {
+                scope, cause: Cause::Preview(id), prefs, at, requested: false, retiring: false,
+                preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame }),
+                selected: Some(choice), player: Some(player),
+            }, probe)
+        };
+        let (first, late_first) = make(17, "same.fixture.webm", 1);
+        let mut rt = Runtime { active: Some(first), ..Default::default() };
+        // The cover swallows held/queued confirms; same-batch B wins even as
+        // the first decoder times out. No press is passed to the picker.
+        let skip = route_cover_presses(&[(Press::A,false), (Press::A,false), (Press::B,false)], |_| panic!());
+        assert_eq!(rt.finish_if_due(skip, at+LOAD_LIMIT), Some(FrameResult::Completed));
+        assert!(late_first.try_send(true).is_err());
+        assert!(rt.legacy_intro());
+
+        let (mut failed, failure) = make(18, "different.fixture.mp4", 3);
+        assert!(failure.try_send(false).is_ok());
+        assert!(matches!(failed.player.as_mut().unwrap().take_probe(), Some(false)));
+        rt.active = Some(failed);
+        assert_eq!(rt.finish(true), FrameResult::PreviewFailed);
+        let (fresh, late_fresh) = make(17, "same.fixture.webm", 5);
+        rt.active = Some(fresh);
+        let active = rt.active.as_mut().unwrap();
+        assert!(active.current(scope, prefs, Some(8)));
+        assert!(active.player.as_ref().unwrap().texture().is_none());
+        assert!(!active.player.as_ref().unwrap().has_presented_frame());
+        assert!(late_fresh.try_send(true).is_ok());
+        assert!(matches!(active.player.as_mut().unwrap().take_probe(), Some(true)));
+        assert!(rt.legacy_intro());
+        assert_eq!(prefs.id, 99);
     }
 
     fn synthetic_launch(at: Instant, shown: bool) -> Runtime {

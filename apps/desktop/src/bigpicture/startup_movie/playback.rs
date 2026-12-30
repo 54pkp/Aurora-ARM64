@@ -78,6 +78,24 @@ impl Movie {
         movie
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_fixture() -> (Self, SyncSender<bool>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut movie = Self::synthetic(false);
+        movie.probe = Some(rx);
+        (movie, tx)
+    }
+
+    pub(super) fn take_probe(&mut self) -> Option<bool> {
+        match self.probe.as_ref().map(Receiver::try_recv) {
+            Some(Err(TryRecvError::Empty)) => None,
+            result => {
+                self.probe = None;
+                Some(matches!(result, Some(Ok(true))))
+            }
+        }
+    }
+
     pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let repaint=ctx.clone();
@@ -94,6 +112,10 @@ impl Movie {
 
     pub(super) fn has_presented_frame(&self) -> bool { self.output.ever_painted }
 
+    pub(super) fn silence_preview(&mut self) {
+        if let Some(player) = self.player.as_mut() { player.set_muted(true); }
+    }
+
     pub(super) fn stall_remaining(&self, now: Instant) -> Option<Duration> {
         self.clock.remaining(now)
     }
@@ -109,16 +131,13 @@ impl Movie {
 
     pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str)->Progress {
         if self.player.is_none() {
-            let Some(rx)=&self.probe else {return Progress::Failed;};
-            match rx.try_recv() {
-                Ok(true)=>{
-                    self.probe=None;
+            match self.take_probe() {
+                Some(true) => {
                     let Some(source)=source(url) else {return Progress::Failed;};
-                    self.player=Some(video::Player::new(rt,ctx,source,
-                        startup_options()));
+                    self.player=Some(video::Player::new(rt,ctx,source,startup_options()));
                 }
-                Ok(false)|Err(TryRecvError::Disconnected)=>return Progress::Failed,
-                Err(TryRecvError::Empty)=>return Progress::Waiting,
+                Some(false) => return Progress::Failed,
+                None => return Progress::Waiting,
             }
         }
         let p=self.player.as_mut().unwrap();
