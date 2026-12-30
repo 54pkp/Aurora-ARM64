@@ -209,6 +209,42 @@ mod scoped_gyro_tests {
         assert!(!bank.apply(&b, GyroBias { calibrated: true, offset_deg_s: [f32::NAN, 0., 0.] }));
         assert_eq!(bank.read(&b), Some(GyroBias::default()));
     }
+
+    #[test]
+    fn w53_m29e_gyro_endpoint_same_slot_swap_and_reconnect_revoke_prior_bias() {
+        let ep_a = "w53-m29e-slot0-dev-a";
+        let ep_b = "w53-m29e-slot0-dev-b";
+        let bias_a = GyroBias { calibrated: true, offset_deg_s: [0.15, -0.25, 0.05] };
+        let bias_b = GyroBias { calibrated: true, offset_deg_s: [-0.1, 0.2, -0.3] };
+
+        let mut endpoint = GyroEndpoint::default();
+        assert_eq!(endpoint.observe(Some(ep_a), Some(GyroSource::Sdl3)), GyroBias::default());
+        let (scope_a, _) = gyro_calibration_snapshot(ep_a).unwrap();
+        assert!(apply_gyro_calibration(&scope_a, bias_a));
+        assert_eq!(endpoint.observe(Some(ep_a), Some(GyroSource::Sdl3)), bias_a);
+
+        // Same-slot hot-swap to a different device immediately revokes device A's scope and bias.
+        assert_eq!(endpoint.observe(Some(ep_b), Some(GyroSource::Sdl3)), GyroBias::default());
+        assert!(gyro_calibration_snapshot(ep_a).is_none());
+        assert!(!apply_gyro_calibration(&scope_a, bias_a));
+        assert!(!scope_a.clear_if_matches(bias_a));
+
+        let (scope_b1, _) = gyro_calibration_snapshot(ep_b).unwrap();
+        assert!(apply_gyro_calibration(&scope_b1, bias_b));
+        assert_eq!(endpoint.observe(Some(ep_b), Some(GyroSource::Sdl3)), bias_b);
+
+        // Disconnect and reconnect on the same endpoint opens a new generation with clean bias.
+        assert_eq!(endpoint.observe(None, None), GyroBias::default());
+        assert!(gyro_calibration_snapshot(ep_b).is_none());
+        assert_eq!(endpoint.observe(Some(ep_b), Some(GyroSource::Sdl3)), GyroBias::default());
+        let (scope_b2, _) = gyro_calibration_snapshot(ep_b).unwrap();
+        assert_ne!(scope_b1, scope_b2);
+        assert!(!apply_gyro_calibration(&scope_b1, bias_b));
+        assert!(!scope_b1.clear_if_matches(bias_b));
+
+        drop(endpoint);
+        assert!(gyro_calibration_snapshot(ep_b).is_none());
+    }
 }
 
 type Listener = dyn Fn(&DetectionSnapshot) + Send + Sync;
@@ -750,5 +786,42 @@ mod tests {
         assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
         assert!(out.held.is_empty());
         assert_eq!(run(&mut out, &[pad(1, 0x0400)], false), [pad(1, 0x0400)]);
+    }
+
+    #[test]
+    fn w53_m29e_same_slot_device_swap_and_swapped_confirm_exit_isolation() {
+        const GUIDE: u16 = 0x0400;
+        const A: u16 = 0x1000;
+        const B: u16 = 0x2000;
+
+        let mut out = LauncherOutput::default();
+        let dev_a_held = LauncherPadSample {
+            lx: 0.9,
+            lt: 0.8,
+            ..pad(1, GUIDE | B)
+        };
+        assert!(run(&mut out, &[dev_a_held], true).is_empty());
+
+        // Same-slot replacement: pad 1 is replaced by pad 2 across exit.
+        // Pad 1's held guard must drop and must not suppress pad 2's swapped confirm (B) or A.
+        let dev_b_fresh = pad(2, A | B);
+        assert_eq!(run(&mut out, &[dev_b_fresh], false), [dev_b_fresh]);
+        assert!(out.held.is_empty());
+
+        // Swapped confirm (B) + Quick Access (misc) held during inspection must be masked
+        // across exit transitions through Guide | B -> Guide -> neutral.
+        let dev_b_misc = LauncherPadSample { misc: true, ..pad(2, B) };
+        assert!(run(&mut out, &[dev_b_misc], true).is_empty());
+        assert_eq!(run(&mut out, &[pad(2, GUIDE | B)], false), [pad(2, 0)]);
+        assert_eq!(run(&mut out, &[pad(2, GUIDE)], false), [pad(2, 0)]);
+        assert_eq!(run(&mut out, &[pad(2, 0)], false), [pad(2, 0)]);
+        assert!(out.held.is_empty());
+        assert_eq!(run(&mut out, &[pad(2, B)], false), [pad(2, B)]);
+
+        // Disconnect with stale buffered sample drops all guards before pad 3 reconnects.
+        let mut stale_disconnect = LauncherPadFrame { connected: 0, pads: vec![dev_b_misc] };
+        out.filter(&mut stale_disconnect, false);
+        assert!(stale_disconnect.pads.is_empty() && out.held.is_empty());
+        assert_eq!(run(&mut out, &[pad(3, B)], false), [pad(3, B)]);
     }
 }
