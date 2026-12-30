@@ -3254,6 +3254,7 @@ impl Drawer {
                 }
             }
             let mut qam_footer = None;
+            let mut battery_footer = false;
             if let Some(qa) = &mut bp.quick_access {
                 qa.observe_group_native_authority(root, frame.app, ui.ctx(),
                     sound_front && drawer_focus && !shielded && !self.native_decky_input.blocked());
@@ -3283,6 +3284,7 @@ impl Drawer {
                     self.native_decky_input.arm(shield_now);
                 }
                 qam_footer = paint.as_ref().and_then(|paint| paint.footer_for(ui.ctx()));
+                battery_footer = qam_footer.is_some() && paint.as_ref().is_some_and(|paint| paint.battery_child);
                 if color_side == Some(NativeDrawerSide::Qam)
                     && let Some(start) = color_start.take()
                     && paint.as_ref().is_some_and(|paint| paint.can_publish(ui.ctx(), bp))
@@ -3357,7 +3359,7 @@ impl Drawer {
                     paint_ingame_footer_hint_strip(
                         ui, screen, s, bp.device == Device::Keyboard,
                         bp.menu.is_none() && bp.quick_access.is_some(), overlay_status.as_deref(),
-                        qam_footer,
+                        qam_footer, battery_footer,
                     )
                 };
                 let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
@@ -6254,6 +6256,28 @@ fn ingame_keyboard_footer_hints(qam: bool) -> Vec<(&'static str, &'static str)> 
     hints
 }
 
+#[cfg(test)]
+#[test]
+fn native_qam_battery_modal_paints_select_back_only_in_calibrated_strip() {
+    let screen=Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(1920.,1080.));
+    let strip=Rect::from_min_max(egui::pos2(0.,1006.16),screen.max);
+    let ctx=egui::Context::default(); ui::install_fonts(&ctx);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    for keyboard in [true,false] {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
+            assert_eq!(paint_ingame_footer_hint_strip(ui,screen,1.9,keyboard,true,None,
+                Some((strip,1.846)),true),strip.height());
+        });
+        textures.with_frame(&mut out,|_,out| {
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,egui::Shape::Rect(r) if r.rect==strip)));
+            let labels:Vec<_>=out.shapes.iter().filter_map(|entry| match &entry.shape {
+                egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect();
+            for expected in if keyboard { ["Enter","Esc"] } else { ["A","B"] } { assert!(labels.contains(&expected)); }
+            assert!(!labels.iter().any(|t|matches!(*t,"Tab"|"F2"|"STEAM")));
+        });
+    }
+}
+
 fn paint_ingame_footer_hint_strip(
     ui: &egui::Ui,
     screen: Rect,
@@ -6262,6 +6286,7 @@ fn paint_ingame_footer_hint_strip(
     qam: bool,
     overlay_status: Option<&str>,
     native_qam: Option<(Rect, f32)>,
+    battery_child: bool,
 ) -> f32 {
     let native = qam.then_some(native_qam).flatten();
     let (strip, s) = if let Some((strip, scale)) = native {
@@ -6299,7 +6324,9 @@ fn paint_ingame_footer_hint_strip(
         ("STEAM", i18n::t!("Menu")),
     ];
     let keyboard = keyboard_mode.then(|| ingame_keyboard_footer_hints(qam));
-    let hints = keyboard.as_deref().unwrap_or(&pad);
+    let child = [(if keyboard_mode { "Enter" } else { "A" }, i18n::t!("Select")),
+        (if keyboard_mode { "Esc" } else { "B" }, i18n::t!("Back"))];
+    let hints = if battery_child && native.is_some() { &child[..] } else { keyboard.as_deref().unwrap_or(&pad) };
     let font_size = |base: f32, low: f32, high: f32| {
         if native.is_some() { (base * s).min(strip_h * 0.60).max(1.0) }
         else { (base * s).clamp(low, high) }

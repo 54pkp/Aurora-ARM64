@@ -215,6 +215,16 @@ impl RailPresentation {
     }
 }
 
+/// A vertical step uses adjacent physical bands, never skipping a clipped
+/// neighbor or synthesizing a destination from logical availability alone.
+pub(crate) fn presented_neighbor<T: Copy + Eq>(tabs: &[T], current: T, delta: i32,
+    complete: impl Fn(T) -> bool) -> Option<T> {
+    let pos = tabs.iter().position(|&tab| tab == current)?;
+    if !complete(current) || !matches!(delta, -1 | 1) { return None; }
+    let next = tabs[(pos as i32 + delta).rem_euclid(tabs.len() as i32) as usize];
+    (next != current && complete(next)).then_some(next)
+}
+
 /// Virtual rail geometry remains registered for logical focus; the actual
 /// visible whole slot is the only touch or controller-confirm target.
 pub(crate) fn complete_rail_slot(rect:Rect, clip:Rect, paint_clip:Rect)->bool {
