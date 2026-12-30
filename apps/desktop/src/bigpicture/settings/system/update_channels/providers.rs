@@ -218,6 +218,9 @@ struct Source {
     steam_scan: Option<u64>,
     absent: Option<Lookup>,
     scan: Option<(Instant, Receiver<Inspection>)>,
+    // Capture request ownership at launch, not from the result or a
+    // timestamp comparison: two reads can be scheduled in the same tick.
+    scan_request: Option<Ticket>,
     retired_scan: bool,
     due: Option<Instant>,
     request: Option<Ticket>,
@@ -294,6 +297,10 @@ impl Source {
             && self.absent == Some(Lookup::Checking)
     }
 
+    fn scan_predates_request(&self) -> bool {
+        self.request.as_ref().is_some_and(|ticket| self.scan_request.as_ref() != Some(ticket))
+    }
+
     fn refresh(&mut self, target: Target, now: Instant) {
         if self.verified.as_ref().is_some_and(|v| v.expires <= now) {
             self.verified = None;
@@ -302,61 +309,56 @@ impl Source {
         if let Some((start, rx)) = &self.scan {
             match rx.try_recv() {
                 Ok(result) => {
-                    let predated = self.request.as_ref().is_some_and(|ticket| *start < ticket.issued);
                     let started = *start;
+                    let predated = self.scan_predates_request();
                     let expired = !super::fresh(now, started, TIMEOUT);
                     let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
-                    if expired && target == Target::Os && installed_generation == Some(self.installed_generation) {
-                        self.clear_native_cached_hint();
-                    }
+                    self.scan_request = None;
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
-                        // Discovery that predates issuance cannot answer a new ticket.
-                        let delayed = if predated { self.request.take() } else { None };
                         let installed_current = target == Target::Os
                             && installed_generation == Some(self.installed_generation)
                             && self.installed_generation != u64::MAX;
                         if !expired && installed_current {
-                            // Age the passive observation from issue, not from
-                            // the later signed-reader response. A real local
-                            // read failure clears it even if the signed feed works.
+                            // Local observations have their own generation and
+                            // freshness clock, separate from the signed ticket.
                             self.installed_os = result.installed_os.map(|value| Observation { seen: started, value });
+                        } else if expired && installed_current && !predated {
+                            self.clear_native_cached_hint();
                         }
-                        // A timed out/discarded worker is not a new local
-                        // observation. Keep only the previous independent TTL.
                         if target == Target::Client {
                             self.steam.finish(steam_generation, started, now,
                                 if expired { None } else { result.steam_channel });
                         }
-                        self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result.signed }, now);
-                        if target == Target::Os && !installed_current && self.installed_generation != u64::MAX {
-                            // A wake retired the local observation while a
-                            // signed read was in flight; owe a new local read,
-                            // but never start a second concurrent worker.
+                        if predated {
+                            // Neither success nor failure from a worker started
+                            // before the ticket can replace its bound source or
+                            // answer it. Drain once, then read for this ticket.
                             self.due = Some(now);
+                        } else {
+                            self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result.signed }, now);
                         }
-                        if let Some(ticket) = delayed
-                            && self.verified.as_ref().is_some_and(|v| v.peer == ticket.peer)
-                        {
-                            self.request = Some(ticket);
+                        if target == Target::Os && !installed_current && self.installed_generation != u64::MAX {
                             self.due = Some(now);
                         }
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
                     let started = *start;
+                    let predated = self.scan_predates_request();
                     let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
-                    if target == Target::Os && installed_generation == Some(self.installed_generation) {
-                        self.clear_native_cached_hint();
-                    }
-                    if std::mem::take(&mut self.retired_scan) {
+                    self.scan_request = None;
+                    if std::mem::take(&mut self.retired_scan) || predated {
                         self.due = Some(now);
                     } else {
+                        if target == Target::Os && installed_generation == Some(self.installed_generation) {
+                            self.clear_native_cached_hint();
+                        }
                         self.steam.finish(steam_generation, started, now, None);
                         self.finish_scan(Err(Lookup::Refused), now);
                         if target == Target::Os && installed_generation != Some(self.installed_generation)
@@ -367,14 +369,15 @@ impl Source {
                 }
                 Err(TryRecvError::Empty) => {
                     let started = *start;
-                    if now.saturating_duration_since(started) >= TIMEOUT
+                    let active_scan_expired = !self.retired_scan
+                        && !self.scan_predates_request()
+                        && now.saturating_duration_since(started) >= TIMEOUT;
+                    if active_scan_expired
                         && target == Target::Os && self.installed_scan == Some(self.installed_generation)
                     {
                         self.clear_native_cached_hint();
                     }
-                    if !self.retired_scan && now.saturating_duration_since(started) >= TIMEOUT
-                        && self.absent != Some(Lookup::TimedOut)
-                    {
+                    if active_scan_expired && self.absent != Some(Lookup::TimedOut) {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
                         // No current local read returned. The last actual
@@ -411,6 +414,7 @@ impl Source {
             }).is_ok()
         {
             self.scan = Some((now, rx));
+            self.scan_request = self.request.clone();
             self.installed_scan = installed_generation;
             self.steam_scan = steam_generation;
             if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
@@ -637,6 +641,77 @@ mod lifecycle_tests {
         assert_eq!(source.absent, Some(Lookup::Paused));
         assert!(source.verified.is_none() && source.reply.is_none());
         assert!(port.installed_os(now + Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn m25d_predated_scan_cannot_publish_or_revoke_a_newer_ticket() {
+        use super::super::managed::fake_ticket;
+        for target in [Target::Os, Target::Client] {
+            // A background scan may finish with a stale positive, source loss,
+            // disconnect, or remain blocked across its own timeout.
+            for old_outcome in 0..5 {
+                let start = Instant::now();
+                let same_tick = old_outcome == 4;
+                let issued = if same_tick { start } else { start + Duration::from_secs(2) };
+                let drain = if same_tick { issued + Duration::from_millis(10) } else { start + TIMEOUT };
+                let ticket = fake_ticket(target, 2, issued);
+                let verified = |rev, peer: Peer| Verified {
+                    peer, revision: rev, expires: issued + CACHE_MAX_AGE,
+                    current: Channel::Stable, allowed: vec![Channel::Stable],
+                    candidate: Some(format!("1.0.{rev}")),
+                    deployment: "deployment".into(), source: "fixture".into(),
+                };
+                let (old_tx, old_rx) = std::sync::mpsc::channel();
+                let mut source = Source {
+                    scan: Some((start, old_rx)), request: Some(ticket.clone()),
+                    verified: Some(verified(3, ticket.peer.clone())),
+                    ..Source::default()
+                };
+                match old_outcome {
+                    0 | 1 | 4 => {
+                        let signed = if old_outcome == 0 {
+                            Ok(verified(4, super::super::managed::fake_peer(target, 9)))
+                        } else {
+                            Err(Lookup::ProviderGone)
+                        };
+                        old_tx.send(Inspection { signed, installed_os: None, steam_channel: None })
+                            .ok().unwrap();
+                        // Cover a timely older success and an expired older error.
+                        source.refresh(target, if old_outcome == 0 { issued } else { drain });
+                    }
+                    2 => { drop(old_tx); source.refresh(target, drain); }
+                    _ => {
+                        source.refresh(target, drain);
+                        assert!(source.scan.is_some());
+                        assert_eq!(source.request.as_ref(), Some(&ticket));
+                        assert!(source.verified.is_some());
+                        assert!(source.reply.is_none());
+                        drop(old_tx);
+                        source.refresh(target, drain);
+                    }
+                }
+                assert!(source.scan.is_none() && source.reply.is_none());
+                assert_eq!(source.request.as_ref(), Some(&ticket));
+                assert_eq!(source.verified.as_ref().map(|v| (&v.peer, v.revision)), Some((&ticket.peer, 3)));
+                assert!(source.absent.is_none());
+
+                // The next scan, issued for this ticket, is the only one
+                // eligible to publish. No older candidate survives it.
+                let (new_tx, new_rx) = std::sync::mpsc::channel();
+                source.scan = Some((drain, new_rx));
+                source.scan_request = Some(ticket.clone());
+                new_tx.send(Inspection {
+                    signed: Ok(verified(5, ticket.peer.clone())),
+                    installed_os: None, steam_channel: None,
+                }).ok().unwrap();
+                source.refresh(target, drain + Duration::from_millis(10));
+                assert!(source.request.is_none());
+                assert!(matches!(source.reply.take(),
+                    Some(Readback::Snapshot { ticket: reported, status })
+                        if reported == ticket && status.revision == 5
+                            && status.candidate.value.as_deref() == Some("1.0.5")));
+            }
+        }
     }
 
     #[test]

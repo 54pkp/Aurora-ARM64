@@ -47,6 +47,8 @@ pub(crate) mod notif_rules;
 pub(crate) mod accessibility;
 pub(crate) mod armada_power;
 pub(crate) mod bluez_manager;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod clock;
 pub(crate) mod clock_recovery;
 pub(crate) mod panel_refresh;
 pub(crate) mod recording;

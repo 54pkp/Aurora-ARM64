@@ -12,8 +12,8 @@ use super::net_diag::{
     WifiSecurity, is_valid_nmcli_uuid, validate_wifi_ssid,
 };
 pub use super::radio_error::RadioError;
-use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
-use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi, minute};
+use super::{RUNTIME_TOUCHSCREEN, SystemStatus, clock, host_hardware_info};
+use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
@@ -1736,6 +1736,9 @@ struct Report {
     radio_sampled_at: Option<Instant>,
     health_sampled_at: Option<Instant>,
     clock: Option<(u64, String)>,
+    clock_read_at: Option<Instant>,
+    clock_wake: Option<u64>,
+    clock_window: Option<(u64, u64)>,
     mixer_error: Option<bool>,
     mixer_sampled_at: Option<Instant>,
     qam_mixer_receipt: Option<QamMixerReceipt>,
@@ -2812,7 +2815,14 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         report.health_sampled_at = Some(sample_at);
     }
     if job.read_clock {
-        report.clock = minute().map(|(epoch, _)| (epoch, local_clock_hm().0));
+        use crate::odin_resume::recovery::global_wake_epoch;
+        let wake = global_wake_epoch();
+        report.clock_read_at = Some(Instant::now());
+        report.clock_wake = Some(wake);
+        if let Some(read) = clock::read().filter(|_| global_wake_epoch() == wake) {
+            report.clock_window = Some(read.window);
+            report.clock = Some((read.utc_minute, read.label));
+        }
     }
     if job.read_ethernet && running() {
         // Independent, low-priority read on the existing slow worker. A Wi-Fi
@@ -4076,6 +4086,9 @@ impl State {
         }
         if job.read_clock {
             self.report.clock = report.clock;
+            self.report.clock_read_at = report.clock_read_at;
+            self.report.clock_wake = report.clock_wake;
+            self.report.clock_window = report.clock_window;
         }
         let (light, audio) = self.level_fields();
         if (light, audio) != prior_levels {
@@ -4489,16 +4502,27 @@ impl State {
         // A requested ALS completion needs one repaint so its consumer can
         // observe the result and schedule the next fresh read or backoff.
         (job.read_ambient.is_none() && job.passive_read() && !self.wake.is_empty()).then(|| {
-            let wall = minute().map(|(epoch, _)| epoch);
+            let wall = clock::wall_seconds();
             (self.visible_snapshot(wall), wall)
         })
     }
 
     fn visible_snapshot(&self, wall: Option<u64>) -> SystemStatus {
         let mut status = self.cached();
-        status.clock = self.report.clock.as_ref().filter(|(epoch, _)| Some(*epoch) == wall)
-            .map_or_else(|| "--:--".into(), |(_, text)| text.clone());
+        status.clock = self.visible_clock(wall, Instant::now())
+            .map_or_else(|| "--:--".into(), |(text, _)| text.to_owned());
         status
+    }
+
+    fn visible_clock(&self, wall: Option<u64>, now: Instant) -> Option<(&str, u64)> {
+        let utc = wall?;
+        if self.report.clock_wake? != crate::odin_resume::recovery::global_wake_epoch() {
+            return None;
+        }
+        let (stamp, text) = self.report.clock.as_ref()?;
+        let window = self.report.clock_window?;
+        clock::age_remaining(now, self.report.clock_read_at?, clock::MAX_AGE)?;
+        clock::sample_is_current(utc, *stamp, window).then_some((text.as_str(), window.1))
     }
 
     fn completion_wakes(&mut self, before: Option<(SystemStatus, Option<u64>)>) -> Vec<egui::Context> {
@@ -5384,13 +5408,18 @@ impl SystemMonitor {
     }
 
     fn snapshot_for(&mut self, want_audio: bool, ctx: Option<&egui::Context>, demand: SnapshotDemand) -> SaverSnapshot {
-        let wall = minute();
+        let wall = clock::wall_seconds();
         let mut actual = SnapshotDemand::Visible;
         self.update(ctx, |s| {
             let now = Instant::now();
             if !s.active.read_clock
                 && !s.active_fast.read_clock
-                && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0))
+                && wall.is_some_and(|utc| {
+                    s.report.clock_wake != Some(crate::odin_resume::recovery::global_wake_epoch())
+                        || clock::should_read(utc,
+                            s.report.clock.as_ref().map(|c| c.0).zip(s.report.clock_window),
+                            s.report.clock_read_at, now)
+                })
             {
                 s.queued.read_clock = true;
             }
@@ -5439,10 +5468,24 @@ impl SystemMonitor {
             // newer sample must not look future-dated against a pre-poll time.
             let now = Instant::now();
             let mut status = state.cached_at(now);
-            status.clock = state.report.clock.as_ref()
-                .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
-                .map_or_else(|| "--:--".to_owned(), |c| c.1.clone());
-            status.secs_until_next_minute = wall.map_or(60, |(_, wait)| wait);
+            let clock_age = state.report.clock_read_at
+                .and_then(|at| clock::age_remaining(now, at, clock::MAX_AGE));
+            let local = state.visible_clock(wall, now);
+            status.clock = local.map_or_else(|| "--:--".to_owned(), |(text, _)| text.to_owned());
+            status.secs_until_next_minute = wall.map_or(60, |utc| {
+                let wall_wait = 60 - utc % 60;
+                local.map_or(wall_wait, |(_, until)| wall_wait.min(until - utc))
+            });
+            // Do not ask a device/service for anything extra. Refresh only
+            // the clock worker on a bounded cadence and retire a slow sample.
+            let clock_wait = if state.active.read_clock || state.active_fast.read_clock
+                || state.queued.read_clock
+            {
+                clock_age
+            } else {
+                state.report.clock_read_at
+                    .and_then(|at| clock::age_remaining(now, at, clock::RECHECK))
+            };
             let audio_wait = want_audio
                 .then(|| state.audio_retry.and_then(|at| at.checked_duration_since(now)))
                 .flatten();
@@ -5471,7 +5514,7 @@ impl SystemMonitor {
             ].into_iter().flatten().filter_map(|at| at.checked_duration_since(now).filter(|left| !left.is_zero())).min();
             let link_retry = state.snapshot_wifi_wakeup(actual,now);
             let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry,
-                network_expiry, link_retry]
+                network_expiry, link_retry, clock_wait]
                 .into_iter()
                 .flatten()
                 .min();
@@ -6739,17 +6782,37 @@ mod drawer_level_tests {
         let ctx = egui::Context::default();
         let job = Job { read_clock: true, ..Default::default() };
         s.report.clock = Some((7, "12:30".into()));
+        s.report.clock_window = Some((420, 480));
+        s.report.clock_read_at = Some(Instant::now());
+        s.report.clock_wake = Some(crate::odin_resume::recovery::global_wake_epoch());
         for (previous, stamp, text, expected) in [(7, 7, "12:30", false), (7, 7, "12:31", true), (6, 7, "12:31", true)] {
             s.report.clock.as_mut().unwrap().0 = previous;
             s.wake.push(ctx.clone());
             assert!(job.passive_read());
-            let before = Some((s.visible_snapshot(Some(7)), Some(7)));
+            let before = Some((s.visible_snapshot(Some(420)), Some(420)));
             s.report.clock = Some((stamp, text.into()));
             assert_eq!(!s.completion_wakes(before).is_empty(), expected);
             assert!(s.wake.is_empty());
         }
         s.wake.push(ctx);
         assert_eq!(s.completion_wakes(None).len(), 1); // interaction, not a read
+    }
+
+    #[test]
+    fn w52_visible_clock_requires_fresh_same_wake_civil_window() {
+        let t = Instant::now();
+        let mut s = State::default();
+        let epoch = crate::odin_resume::recovery::global_wake_epoch();
+        s.report.clock = Some((7, "12:31".into()));
+        s.report.clock_window = Some((450, 510));
+        s.report.clock_read_at = Some(t);
+        s.report.clock_wake = Some(epoch.wrapping_sub(1));
+        assert_eq!(s.visible_clock(Some(451), t), None);
+        s.report.clock_wake = Some(epoch);
+        assert_eq!(s.visible_clock(Some(449), t), None);
+        assert_eq!(s.visible_clock(Some(451), t), Some(("12:31", 510)));
+        assert_eq!(s.visible_clock(Some(480), t), None); // UTC minute changed
+        assert_eq!(s.visible_clock(Some(451), t + clock::MAX_AGE), None);
     }
 
     #[test]

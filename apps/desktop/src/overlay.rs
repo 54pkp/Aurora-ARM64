@@ -6211,6 +6211,7 @@ fn content(
         return false;
     }
     let mut drawer_resume = false;
+    let mut hud_menu_bounds = [None; 2];
     let fill = if active {
         if steam_skin {
             let scrim = crate::bigpicture::steam_skin_overlay::COLOR_SCRIM_BASE;
@@ -6225,7 +6226,7 @@ fn content(
         if active {
             if !confirming {
                 let before = app.overlay.show_chord_sheet;
-                top_strip(app, ui, chrome_t, steam_skin);
+                hud_menu_bounds[0] = Some(top_strip(app, ui, chrome_t, steam_skin));
                 if before != app.overlay.show_chord_sheet {
                     ctx.data_mut(|d| d.insert_temp(guide_frame, frame));
                 }
@@ -6296,6 +6297,10 @@ fn content(
                     drawer_vp,
                     &spec,
                 );
+                // Protect exactly the controls drawn on this pass, not the
+                // full-screen transparent scrim or a previous menu frame.
+                hud_menu_bounds[1] = Some(layout.panel_rect
+                    .intersect(drawer_vp).intersect(ui.painter().clip_rect()));
                 if clicked && let Some(pos) = hover_pos {
                     if layout.resume_rect.contains(pos) {
                         activate_target = Some(OverlayFocusTarget::ResumeGame);
@@ -6337,7 +6342,7 @@ fn content(
         return confirm_stop_frame(app, &ctx, chrome_t, exit);
     }
     let in_game_renderer = capture.is_some();
-    fps_hud(app, &ctx, chrome_t, capture);
+    fps_hud(app, &ctx, chrome_t, capture, hud_menu_bounds);
     let popups = app.refresh_popups();
     sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
@@ -6542,9 +6547,10 @@ fn apply_chord_sheet_events(events: &mut Vec<egui::Event>, show_chord_sheet: &mu
     *show_chord_sheet != before
 }
 
-fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
+fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) -> Rect {
     let full = ui.max_rect();
     let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP));
+    let drawn = strip.intersect(ui.painter().clip_rect());
     ui.painter().rect_filled(strip, CornerRadius::ZERO, t.chrome);
     ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, t.border));
     let (side, cell) = strip_lanes(strip.width(), app.overlay.game.is_some());
@@ -6657,7 +6663,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
     }
     let min_clock_w = if steam_skin { 172.0 } else { 128.0 };
     if right.width() < min_clock_w {
-        return;
+        return drawn;
     }
     r.add_space(10.0);
     r.vertical(|ui| {
@@ -6669,6 +6675,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
             ui.add(egui::Label::new(w::text(hint, 11.5, t.text_faint)).truncate()).on_hover_text(hint);
         });
     });
+    drawn
 }
 
 fn fallback_banner(app: &mut SteamApp, ui: &mut Ui, t: &Theme, notice: &str) {
@@ -8437,7 +8444,10 @@ fn basic_standalone_report_scope(
         .then_some((key.app_id, key.launch_revision))
 }
 
-fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
+fn fps_hud(
+    app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>,
+    menu_bounds: [Option<Rect>; 2],
+) {
     use crate::bigpicture::perf_hud_layout::{self, HudCorner};
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
@@ -8475,9 +8485,9 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             snapshot, level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures,
         );
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
-            let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
+            let _ = perf_hud_layout::paint_perf_hud_for_managed_game_avoiding_menu(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
-                (key.app_id, key.launch_revision),
+                (key.app_id, key.launch_revision), menu_bounds,
             );
         });
         return;
