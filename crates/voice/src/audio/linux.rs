@@ -3662,4 +3662,97 @@ mod tests {
         assert!(fresh.route().is_some() && fresh.failure().is_none());
     }
 
+    #[test]
+    fn w53_m29d_pause_break_rate_change_reconnect_isolates_tail_and_stabilizes_cadence() {
+        use serde_json::json;
+
+        // 1. Pause / suspend / link-break mid-short-write seals the old stream
+        // and drops the remaining tail of Channel 1 without touching a mic.
+        let mut entries = rebind_fixture(Direction::Output, 13, "sink.usb");
+        let sink = entries.iter().position(|e| number(&e["id"]) == Some(13)).unwrap();
+        let stream = entries.iter().position(|e| number(&e["id"]) == Some(32)).unwrap();
+        let link = entries.iter().position(|e| number(&e["id"]) == Some(33)).unwrap();
+        entries[sink]["info"]["params"]["Format"] = json!([
+            {"mediaType":"audio","mediaSubtype":"raw","rate":48000,"channels":2,"position":["FL","FR"]}
+        ]);
+        let initial = rebind_graph(&entries);
+
+        struct BreakOnWrite<'a> { old: &'a Running, broken: &'a Graph, bytes: Vec<u8>, calls: usize }
+        impl Write for BreakOnWrite<'_> {
+            fn write(&mut self, pcm: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                assert_eq!(self.calls, 1, "sealed stream must not write remaining tail");
+                let n = pcm.len().min(17);
+                self.bytes.extend_from_slice(&pcm[..n]);
+                assert!(self.old.check_live_graph(self.broken, self.old.link.unwrap()).is_err());
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("broken stream must not flush") }
+        }
+
+        let mut bytes = [0u8; PLAYBACK_BYTES];
+        let mut frame = [0.0f32; FRAME];
+        for mode in 0..3 {
+            let old = rebind_pipe(&initial, Direction::Output, Some("sink.usb"));
+            let mut altered = entries.clone();
+            match mode {
+                0 => altered[stream]["info"]["state"] = json!("paused"),
+                1 => altered[sink]["info"]["state"] = json!("suspended"),
+                _ => altered[link]["info"]["state"] = json!("paused"),
+            }
+            let broken = rebind_graph(&altered);
+            let mut writer = BreakOnWrite { old: &old, broken: &broken, bytes: Vec::new(), calls: 0 };
+            let mut ch1: Pull = Box::new(|out| out.fill(0.75));
+            assert!(!playback_one_frame(&mut writer, &mut ch1, &old.signal, &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!((writer.calls, writer.bytes.len()), (1, 17));
+            assert!(old.failure().is_some() && old.route().is_none() && !old.signal.verify());
+        }
+
+        // 2. Real sink sample rate changes (48000 -> 44100 -> 96000 -> 48000)
+        // fence the previous stream and re-prime each fresh stream silently
+        // before emitting only the reconnected channel's PCM.
+        let mut active = rebind_pipe(&initial, Direction::Output, Some("sink.usb"));
+        for next_rate in [44100_u32, 96000, 48000] {
+            entries[sink]["info"]["params"]["Format"][0]["rate"] = json!(next_rate);
+            let changed = rebind_graph(&entries);
+            assert!(active.check_live_graph(&changed, active.link.unwrap()).is_err());
+            assert!(active.failure().is_some() && !active.signal.verify());
+
+            let fresh = Signal::default();
+            let mut out = Vec::new();
+            let mut denied: Pull = Box::new(|_| panic!("unverified replacement pulled mixer"));
+            assert!(playback_one_frame(&mut out, &mut denied, &fresh, &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!(out, vec![0; PLAYBACK_BYTES]);
+            assert_eq!(fresh.pulse.load(Ordering::Relaxed), 0);
+
+            assert!(fresh.check_wiring(&changed, Direction::Output, 32, 13).unwrap() && fresh.verify());
+            out.clear();
+            let mut muted: Pull = Box::new(|_| {});
+            assert!(playback_one_frame(&mut out, &mut muted, &fresh, &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!(out, vec![0; PLAYBACK_BYTES]);
+
+            out.clear();
+            let mut ch2: Pull = Box::new(|pcm| pcm.fill(-0.25));
+            assert!(playback_one_frame(&mut out, &mut ch2, &fresh, &mut bytes, &mut frame, || false).unwrap());
+            assert!(out.chunks_exact(2).all(|s| s == (-8192_i16).to_ne_bytes().as_slice()));
+            assert_eq!(fresh.pulse.load(Ordering::Relaxed), 2);
+            active = rebind_pipe(&changed, Direction::Output, Some("sink.usb"));
+        }
+
+        // 3. Output cadence discards missed ticks after a pause/rate-switch stall
+        // and settles back to steady 20 ms spacing without a catch-up burst.
+        let t0 = Instant::now();
+        let mut cadence = PlayoutClock::default();
+        let due = cadence.next_tick(t0);
+        assert_eq!(due, t0 + PERIOD);
+        let after_stall = due + Duration::from_millis(75);
+        let resumed = cadence.next_tick(after_stall);
+        assert_eq!(resumed, after_stall + PERIOD);
+        let jittered = resumed + Duration::from_millis(5);
+        let damped = cadence.next_tick(jittered);
+        assert_eq!(damped, jittered + (PERIOD - PERIOD / 8));
+        let settled = cadence.next_tick(damped);
+        assert_eq!(settled, damped + PERIOD);
+    }
+
 }
