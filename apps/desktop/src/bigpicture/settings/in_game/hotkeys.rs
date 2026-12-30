@@ -149,6 +149,7 @@ struct ConfirmationFence {
     shown: Option<(u64, ConfirmationView)>,
     blocked: bool,
     retire_pointer: bool,
+    review: ReviewFence,
 }
 
 impl ConfirmationFence {
@@ -175,6 +176,73 @@ impl ConfirmationFence {
 
     fn edited(&mut self, pointer: bool) {
         self.shown = None;
+        self.retire_pointer |= pointer;
+        self.review.retire(pointer);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReviewGeometry {
+    screen: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    candidate: Rect,
+    candidate_clip: Rect,
+    confirm: Rect,
+    cancel: Rect,
+    footer_clip: Rect,
+    offset: egui::Vec2,
+    painted: bool,
+}
+
+impl ReviewGeometry {
+    fn full(&self) -> bool {
+        fn visible(rect: Rect, clip: Rect, screen: Rect) -> bool {
+            rect.is_finite() && rect.is_positive() && clip.is_finite()
+                && clip.contains_rect(rect) && screen.contains_rect(rect)
+        }
+        self.painted && self.screen.is_finite() && self.screen.is_positive()
+            && self.scale.is_finite() && self.pixels_per_point.is_finite()
+            && visible(self.candidate, self.candidate_clip, self.screen)
+            && visible(self.confirm, self.footer_clip, self.screen)
+            && visible(self.cancel, self.footer_clip, self.screen)
+    }
+}
+
+// A second fence binds actual geometry to the already existing semantic
+// witness. An offscreen review, scroll, resize or stale touch never lends
+// its consent to a later layout.
+#[derive(Clone, Debug, Default)]
+struct ReviewFence {
+    shown: Option<(u64, ReviewGeometry)>,
+    blocked: bool,
+    retire_pointer: bool,
+    retire_confirm: bool,
+}
+
+impl ReviewFence {
+    fn observe(&mut self, frame: u64, geometry: ReviewGeometry, scrolling: bool,
+        pointer: bool, confirm: bool, quiet: bool) -> bool
+    {
+        let continuous = self.shown.is_some_and(|(at, old)| {
+            (at == frame || at.checked_add(1) == Some(frame)) && old == geometry && old.full()
+        });
+        let blocked_this_frame = self.blocked && self.shown.is_some_and(|(at, _)| at == frame);
+        let moved = !continuous || !geometry.full() || scrolling || blocked_this_frame;
+        self.retire_pointer |= moved && pointer;
+        self.retire_confirm |= moved && confirm;
+        self.blocked = moved || (self.retire_pointer && pointer)
+            || (self.retire_confirm && confirm);
+        if !pointer { self.retire_pointer = false; }
+        if quiet && !confirm { self.retire_confirm = false; }
+        self.shown = Some((frame, geometry));
+        !self.blocked
+    }
+
+    fn retire(&mut self, pointer: bool) {
+        // Keep the scroll position after an edit, but re-review the new
+        // semantic value on the next complete layout before any confirm.
+        self.blocked = true;
         self.retire_pointer |= pointer;
     }
 }
@@ -376,6 +444,135 @@ fn cancel_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, draft
     close_capture(bp, f, ctx, draft);
 }
 
+struct ReviewPaint {
+    geometry: ReviewGeometry,
+    scrolling: bool,
+    edited: bool,
+    confirm: bool,
+    cancel: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
+    draft: &mut Draft, view: &MenuChordView, shown: &ConfirmationView,
+    admitted_pass: bool, waiting_release: bool, stable: bool, key_batch: CaptureKeys,
+    edge: DraftEdge, first_review: bool,
+) -> egui::containers::modal::ModalResponse<ReviewPaint> {
+    let screen = ctx.content_rect();
+    let scale = scale.max(0.5);
+    let margin = (screen.width().min(screen.height()) * 0.05).clamp(0.0, 24.0).floor();
+    let width = (540.0 * scale).min(screen.width() * 0.86)
+        .min(screen.width() - 2.0 * margin).max(1.0);
+    let height = (screen.height() - 2.0 * margin).max(1.0);
+    let scroll_requested = stick_scroll != 0.0 || ctx.input(|i|
+        i.smooth_scroll_delta != egui::Vec2::ZERO || i.events.iter().any(|e|
+            matches!(e, egui::Event::MouseWheel { .. })));
+    egui::Modal::new(Id::unique(("w50-menu-chord-modal",ctx.viewport_id())))
+        .backdrop_color(Color32::from_black_alpha(170))
+        .frame(egui::Frame::new().fill(Color32::from_rgb(35,38,46))
+            .corner_radius(egui::CornerRadius::same(2))
+            .inner_margin(egui::Margin::same(margin as i8)))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            // Keep the action footer out of the scroll area. On a short
+            // viewport all review text and draft edits still scroll.
+            let gap = ui.spacing().item_spacing.y;
+            let footer_h = (40.0 * scale).min(height * 0.33).max(1.0);
+            let mut scroll = egui::ScrollArea::vertical().id_salt("hotkey-review-body")
+                .max_height((height - footer_h - 2.0 * gap).max(1.0))
+                .auto_shrink([false, true]).animated(false);
+            if first_review { scroll = scroll.vertical_scroll_offset(0.0); }
+            let body = scroll.show(ui, |ui| {
+                if stick_scroll.is_finite() && stick_scroll != 0.0 && admitted_pass {
+                    ui.scroll_with_delta(vec2(0.0, -stick_scroll));
+                }
+                ui.label(egui::RichText::new(t!("Configure shortcut")).size(24.0*scale).strong());
+                ui.label(egui::RichText::new(title(draft.which)).size(16.0*scale));
+                let instruction = if waiting_release {
+                    t!("Release the modifier keys to continue.").to_owned()
+                } else if draft.which.recording() {
+                    format!("Ctrl+Shift + A–Z / 0–9   ·   ← →   ·   Y {}   ·   B {}",
+                        t!("Reset to default"), t!("Cancel"))
+                } else { t!("Press a key combination").to_owned() };
+                ui.label(egui::RichText::new(instruction).size(16.0*scale));
+                if draft.which.recording() {
+                    ui.label(format!("{}: {}", t!("Current binding"), saved_binding_label(&view, draft.which)));
+                }
+                let text = value(draft.value.as_ref());
+                let candidate = ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
+                    egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
+                // The root modal owns pad A (not lower-page navigation). If
+                // the candidate is clipped, A/bare Enter may only reveal
+                // it in this scroll area. A later independent edge is needed.
+                let clip = ui.clip_rect().intersect(screen);
+                let revealing = admitted_pass && !waiting_release && edge == DraftEdge::Confirm
+                    && key_batch != CaptureKeys::Competing
+                    && (candidate.rect.top() < clip.top() || candidate.rect.bottom() > clip.bottom());
+                if revealing { candidate.scroll_to_me(Some(egui::Align::Center)); }
+                let candidate = candidate.rect;
+                if let Some(target)=conflict_target(&draft) {
+                    ui.colored_label(Color32::from_rgb(255,181,100), conflict_caption(target));
+                } else if draft.conflict {
+                    ui.colored_label(Color32::from_rgb(255,181,100), t!("Shortcut already in use"));
+                } else if draft.invalid {
+                    ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
+                }
+                if draft.conflict {
+                    ui.label(t!("Choose a different key combination."));
+                }
+                let edited = ui.horizontal_wrapped(|ui| {
+                    let pointer_edit = admitted_pass && stable && key_batch == CaptureKeys::Quiet && edge != DraftEdge::Confirm;
+                    let unbind = ui.add_enabled(pointer_edit, egui::Button::new(t!("Unbind")))
+                        .clicked_by(egui::PointerButton::Primary);
+                    let reset = ui.add_enabled(pointer_edit, egui::Button::new(t!("Reset to default")))
+                        .clicked_by(egui::PointerButton::Primary);
+                    match (unbind, reset) {
+                        (true, false) => draft.update(None),
+                        (false, true) => draft.reset(),
+                        _ => {}
+                    }
+                    unbind || reset
+                }).inner;
+                (candidate, ui.clip_rect(), edited, revealing)
+            });
+            let (candidate, candidate_clip, edited, revealing) = body.inner;
+            let candidate_clip = candidate_clip.intersect(body.inner_rect).intersect(screen);
+            let candidate_visible = candidate.is_finite() && candidate.is_positive()
+                && candidate_clip.contains_rect(candidate) && screen.contains_rect(candidate);
+            let valid = admitted_pass && !waiting_release && stable && !edited && candidate_visible
+                && !scroll_requested && !revealing && key_batch != CaptureKeys::Competing && shown.pair.is_some();
+            let (confirm, cancel, footer_clip) = ui.horizontal(|ui| {
+                let half = ((ui.available_width()-ui.spacing().item_spacing.x)*0.5).max(1.0);
+                let size = vec2(half, footer_h);
+                let confirm = ui.add_enabled(valid, egui::Button::new(t!("Confirm")).wrap().min_size(size));
+                let cancel = ui.add_enabled(admitted_pass, egui::Button::new(t!("Cancel")).wrap().min_size(size));
+                (confirm, cancel, ui.clip_rect().intersect(screen))
+            }).inner;
+            let geometry = ReviewGeometry {
+                screen, scale, pixels_per_point:ctx.pixels_per_point(),
+                candidate,candidate_clip, confirm:confirm.rect,cancel:cancel.rect,footer_clip,
+                offset:body.state.unclamped_offset(),
+                painted: ui.is_visible() && confirm.interact_rect.contains_rect(confirm.rect)
+                    && cancel.interact_rect.contains_rect(cancel.rect),
+            };
+            let scrolling = scroll_requested || revealing || body.state.velocity() != egui::Vec2::ZERO
+                || body.state.overscroll() != egui::Vec2::ZERO;
+            ReviewPaint { geometry, scrolling, edited,
+                confirm:confirm.clicked_by(egui::PointerButton::Primary),
+                cancel:cancel.clicked() && footer_clip.contains_rect(cancel.rect) }
+        })
+}
+fn review_admission(fence: &mut ReviewFence, ctx: &egui::Context,
+    panel: &egui::containers::modal::ModalResponse<ReviewPaint>, pointer: bool,
+    edge: DraftEdge, keys: CaptureKeys, waiting_release: bool) -> bool
+{
+    let review = &panel.inner;
+    let stable = fence.observe(ctx.cumulative_frame_nr(), review.geometry,
+        review.scrolling || !panel.is_top_modal, pointer, edge == DraftEdge::Confirm,
+        keys == CaptureKeys::Quiet && !pointer && !review.scrolling);
+    stable && !waiting_release && ctx.current_pass_index() == 0 && !ctx.will_discard()
+}
+
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
     let had_draft = menu_chords::draft(ctx).is_some();
     if !menu_chords::retain_draft(ctx,current) {
@@ -444,63 +641,14 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness_key)).unwrap_or_default();
     let stable = fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(), pointer,
         key_batch == CaptureKeys::Competing);
-    let width = (540.0 * f.s).min(ctx.content_rect().width()*0.86).max(1.0);
-    let scale = f.s.max(0.5);
-    let panel = egui::Modal::new(Id::unique(("w50-menu-chord-modal",ctx.viewport_id())))
-        .backdrop_color(Color32::from_black_alpha(170))
-        .frame(egui::Frame::new().fill(Color32::from_rgb(35,38,46))
-            .corner_radius(egui::CornerRadius::same(2)).inner_margin(egui::Margin::same(24)))
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.label(egui::RichText::new(t!("Configure shortcut")).size(24.0*scale).strong());
-            ui.label(egui::RichText::new(title(draft.which)).size(16.0*scale));
-            let instruction = if waiting_release {
-                t!("Release the modifier keys to continue.").to_owned()
-            } else if draft.which.recording() {
-                format!("Ctrl+Shift + A–Z / 0–9   ·   ← →   ·   Y {}   ·   B {}",
-                    t!("Reset to default"), t!("Cancel"))
-            } else { t!("Press a key combination").to_owned() };
-            ui.label(egui::RichText::new(instruction).size(16.0*scale));
-            if draft.which.recording() {
-                ui.label(format!("{}: {}", t!("Current binding"), saved_binding_label(&view, draft.which)));
-            }
-            let text = value(draft.value.as_ref());
-            ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
-                egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
-            if let Some(target)=conflict_target(&draft) {
-                ui.colored_label(Color32::from_rgb(255,181,100), conflict_caption(target));
-            } else if draft.conflict {
-                ui.colored_label(Color32::from_rgb(255,181,100), t!("Shortcut already in use"));
-            } else if draft.invalid {
-                ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
-            }
-            if draft.conflict {
-                ui.label(t!("Choose a different key combination."));
-            }
-            let edited = ui.horizontal_wrapped(|ui| {
-                let pointer_edit = admitted_pass && stable && key_batch == CaptureKeys::Quiet && edge != DraftEdge::Confirm;
-                let unbind = ui.add_enabled(pointer_edit, egui::Button::new(t!("Unbind")))
-                    .clicked_by(egui::PointerButton::Primary);
-                let reset = ui.add_enabled(pointer_edit, egui::Button::new(t!("Reset to default")))
-                    .clicked_by(egui::PointerButton::Primary);
-                match (unbind, reset) {
-                    (true, false) => draft.update(None),
-                    (false, true) => draft.reset(),
-                    _ => {}
-                }
-                unbind || reset
-            }).inner;
-            ui.add_space(12.0*scale);
-            let valid = admitted_pass && !waiting_release && stable && !edited
-                && key_batch != CaptureKeys::Competing && shown.pair.is_some();
-            ui.horizontal_wrapped(|ui| {
-                let confirm = ui.add_enabled(valid, egui::Button::new(t!("Confirm")))
-                    .clicked_by(egui::PointerButton::Primary);
-                let cancel = ui.add_enabled(admitted_pass, egui::Button::new(t!("Cancel"))).clicked();
-                (confirm,cancel,edited)
-            }).inner
-        });
-    let (confirm,cancel,edited)=panel.inner;
+    let panel = paint_capture_review(ctx, f.s, f.stick_scroll, &mut draft, &view, &shown,
+        admitted_pass, waiting_release, stable, key_batch, edge, fence.review.shown.is_none());
+    let review = &panel.inner;
+    let (confirm,cancel,edited) = (review.confirm,review.cancel,review.edited);
+    let geometry = review.geometry;
+    let review_stable = review_admission(&mut fence.review, ctx, &panel,
+        pointer, edge, key_batch, waiting_release);
+    let stable = stable && review_stable;
     if !admitted_pass { return; }
     if ctx.will_discard() {
         menu_chords::store_draft(ctx, Some(captured_draft));
@@ -519,7 +667,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     if edited { fence.edited(pointer); }
     ctx.data_mut(|d| d.insert_temp(witness_key, fence));
     // Paint a quiet frame after a retired release as well as after a key edit.
-    if edited || (!stable && !down) { ctx.request_repaint(); }
+    if edited || (!stable && !down && geometry.full()) { ctx.request_repaint(); }
     // A fresh explicit modal action only; B/Escape never confirms or enters
     // lower settings navigation. A stale owner or visit cannot save.
     if cancel || panel.should_close() {
@@ -952,6 +1100,139 @@ mod tests {
         next.owner = crate::app::ScreenshotUiScope::synthetic(1002,2,Some(3));
         assert!(!owns_capture(&draft,Some(next),Some(opener_id(Which::Guide))));
         assert_eq!(draft.initial,original);
+    }
+
+    #[test]
+    fn w53_hotkey_capture_requires_visible_candidate_and_confirm_after_reflow() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut draft = Draft::new(synthetic_draft().scope, Which::Guide,
+            menu_chords::MenuChords::default(), 0);
+        draft.update(None);
+        let view = MenuChordView { pair: draft.initial.clone(), pending: false, failed: false };
+        let mut fence = ConfirmationFence::default();
+        let large = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0, 720.0));
+        let short = Rect::from_min_size(pos2(0.0,0.0),vec2(700.0, 210.0));
+        let enter = |pressed| egui::Event::Key { key:egui::Key::Enter, physical_key:None,
+            pressed, repeat:false, modifiers:egui::Modifiers::NONE };
+        let test_frame = |textures: &mut FrameTextures, draft: &mut Draft,
+            fence: &mut ConfirmationFence, screen, stick, events:Vec<egui::Event>,
+            pad:Option<DraftEdge>| {
+            let mut seen = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect:Some(screen), events, ..Default::default()
+            }, |ui| {
+                let ctx=ui.ctx();
+                if ctx.current_pass_index()!=0 || ctx.will_discard(){return;}
+                if let Some(edge)=pad {
+                    menu_chords::store_draft(ctx,Some(draft.clone()));
+                    menu_chords::queue_draft_pad(ctx,edge);
+                    *draft=menu_chords::draft(ctx).unwrap();
+                }
+                let (keys,edge,waiting,_)=capture_edge(ctx,draft);
+                if edge==DraftEdge::Cancel {
+                    seen=Some((None,false,true));
+                    return;
+                }
+                let shown=ConfirmationView::from_draft(draft);
+                let pointer=ctx.input(|i| i.pointer.primary_down()
+                    || i.pointer.primary_pressed() || i.pointer.primary_released());
+                let admitted=fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(),
+                    pointer, keys==CaptureKeys::Competing);
+                let panel=paint_capture_review(ctx,1.5,stick,draft,&view,&shown,true,waiting,
+                    admitted,keys,edge,fence.review.shown.is_none());
+                let review=review_admission(&mut fence.review,ctx,&panel,pointer,edge,keys,waiting);
+                if ctx.will_discard(){return;}
+                let painted=&panel.inner;
+                let accepted=shown.confirmed(draft,admitted && review,painted.edited,
+                    confirm_intent(edge,painted.confirm,keys,pointer)).is_some();
+                let cancelled=painted.cancel || panel.should_close();
+                if painted.edited { fence.edited(pointer); }
+                seen=Some((Some(painted.geometry),accepted,cancelled));
+            });
+            textures.finish(&mut out);
+            seen.unwrap_or((None,false,false))
+        };
+        // Actual complete layout: fresh Enter accepts once after quiet review.
+        for _ in 0..5 { assert!(!test_frame(&mut textures,&mut draft,&mut fence,
+            large,0.0,vec![],None).1); }
+        let (geometry,accepted,cancelled)=test_frame(&mut textures,&mut draft,&mut fence,
+            large,0.0,vec![enter(true)],None);
+        let geometry=geometry.unwrap();
+        assert!(geometry.full() && accepted && !cancelled);
+        // A touch begun on the old large footer and released after shrink
+        // belongs to the old layout, even if the new button is under it.
+        let touch=|pos,pressed| egui::Event::PointerButton { pos, button:egui::PointerButton::Primary,
+            pressed, modifiers:egui::Modifiers::NONE };
+        let old=geometry.confirm.center();
+        let _=test_frame(&mut textures,&mut draft,&mut fence,large,0.0,
+            vec![enter(false), egui::Event::PointerMoved(old),touch(old,true)],None);
+        let (geometry,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![egui::Event::PointerMoved(old),touch(old,false)],None);
+        assert!(!accepted);
+        let (mut geometry,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,vec![],None);
+        assert!(!accepted);
+        assert!(!geometry.unwrap().full());
+        // Both independent pad A and Enter cannot commit an unreviewed frame.
+        assert!(!test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![],Some(DraftEdge::Confirm)).1);
+        assert!(!test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![enter(true)],None).1);
+        // Scroll is revealing only, even if combined with pad A. Stop at
+        // the first wholly visible candidate + footer, then require quiet
+        // stable paint and an independent new edge on the same short view.
+        let mut revealed=false;
+        for _ in 0..6 {
+            let (paint,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+                vec![enter(false)],None);
+            assert!(!accepted);
+            if let Some(paint)=paint {
+                if paint.full(){revealed=true;break;}
+            }
+        }
+        if !revealed {
+            for _ in 0..24 {
+                let (paint,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,short,12.0,
+                    vec![],Some(DraftEdge::Confirm));
+                assert!(!accepted);
+                if let Some(paint)=paint {
+                    if paint.full(){revealed=true;break;}
+                }
+            }
+        }
+        assert!(revealed);
+        for _ in 0..6 {
+            let (paint,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,
+                short,0.0,vec![],None);
+            if let Some(paint)=paint { geometry=Some(paint); }
+            assert!(!accepted);
+        }
+        assert!(geometry.unwrap().full());
+        assert!(test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![],Some(DraftEdge::Confirm)).1);
+        // The clipped review still exposes Cancel; explicit Back/Escape only
+        // cancel the draft. The real host's exact opener guard is untouched.
+        let mut short_geometry=None;
+        for _ in 0..4 { let (paint,accepted,_)=test_frame(&mut textures,&mut draft,&mut fence,
+            short,0.0,vec![],None); assert!(!accepted); if paint.is_some(){short_geometry=paint;} }
+        let g=short_geometry.unwrap();
+        assert!(g.footer_clip.contains_rect(g.cancel) && short.contains_rect(g.cancel));
+        let pos=g.cancel.center();
+        let _=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![egui::Event::PointerMoved(pos),touch(pos,true)],None);
+        let (_,accepted,cancelled)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![touch(pos,false)],None);
+        assert!(!accepted && cancelled);
+        let (_,accepted,cancelled)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![],Some(DraftEdge::Cancel));
+        assert!(!accepted && cancelled);
+        let (_,accepted,cancelled)=test_frame(&mut textures,&mut draft,&mut fence,short,0.0,
+            vec![egui::Event::Key { key:egui::Key::Escape, physical_key:None, pressed:true,
+                repeat:false, modifiers:egui::Modifiers::NONE }],None);
+        assert!(!accepted && cancelled);
+        assert!(owns_capture(&draft,Some(draft.scope),Some(opener_id(Which::Guide))));
+        assert!(!owns_capture(&draft,Some(draft.scope),Some(opener_id(Which::Quick))));
+        assert_eq!(draft.initial,view.pair); // no real preference write in harness
     }
 
     #[test]
