@@ -102,18 +102,18 @@ pub(super) fn reserved_root_top(screen: Rect, view: Rect, root: Option<f32>) -> 
 
 /// Single logical CSS scale (`1.42×` at 1920×1080, `ppp = 1.0`) for the
 /// standard uncovered SteamOS launcher (`ui_text_scale_pct == 100`, non-HC).
-/// Prevents `user_scale = 1.3` from double-inflating Detail by `1.315×`, while
-/// keeping `scale` unchanged for accessibility zoom, high-contrast, in-game
-/// overlay, and `AuroraDefault`.
+/// Cap only the Auto/legacy reference path. A committed Manual view already
+/// includes its multiplier in the frame scale, as do the existing nonstandard
+/// paths (text zoom, high contrast, overlays and AuroraDefault).
 pub(super) fn detail_reference_scale(
     screen: Rect,
     view: Rect,
     scale: f32,
     pixels_per_point: f32,
-    standard_launcher: bool,
+    use_css_reference: bool,
 ) -> f32 {
     let s = primitives::sanitize_scale(scale);
-    if !standard_launcher
+    if !use_css_reference
         || !primitives::rect_is_finite(screen)
         || !primitives::rect_is_finite(view)
         || !pixels_per_point.is_finite()
@@ -1921,6 +1921,36 @@ mod detail_material_tests {
                     // the reference rail's physical floor.
                     let generic=detail_hero_layout_scoped(view,view.top(),56.8/ppp,false,running,1.42/ppp,true,false);
                     assert_eq!(generic.action_hit_floor,min);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_manual_detail_floor_and_compact_scrolling_use_the_painted_faces() {
+        for ppp in [1.0, 1.42, 2.0] {
+            let view = Rect::from_min_size(pos2(0.0, 48.0 / ppp), vec2(240.0, 560.0) / ppp);
+            for scale in [0.60, 2.07] {
+                let s = scale / ppp;
+                let golden = |top| detail_hero_layout_golden(view, top, view.top(), false, true, s, ppp);
+                let compact = |top| detail_hero_layout_scoped(view, top, view.top(), false, true, s, false, false);
+                let dy = 31.0 / ppp;
+                for (at_top, scrolled) in [
+                    (golden(view.top()), golden(view.top() - dy)),
+                    (compact(view.top()), compact(view.top() - dy)),
+                ] {
+                    let faces = |l: GameDetailHeroLayout| [
+                        Some(l.play_btn_rect), l.stop_btn_rect, l.icon_btn_rects[0], l.icon_btn_rects[1],
+                    ].map(Option::unwrap);
+                    let before = faces(at_top);
+                    for (i, (face, moved)) in before.into_iter().zip(faces(scrolled)).enumerate() {
+                        assert!(at_top.action_row_rect.expand(0.01).contains_rect(face));
+                        assert!(face.left() >= view.left() && face.right() <= view.right() + 0.01);
+                        assert!(face.width() * ppp >= paint::MIN_HIT_TARGET_PX - 0.01);
+                        assert!(face.height() * ppp >= paint::MIN_HIT_TARGET_PX - 0.01);
+                        assert!(before[i + 1..].iter().all(|r| !face.intersect(*r).is_positive()));
+                        assert!((moved.center() - face.center() + vec2(0.0, dy)).length() < 0.01);
+                    }
                 }
             }
         }
