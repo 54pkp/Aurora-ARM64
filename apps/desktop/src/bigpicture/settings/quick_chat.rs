@@ -971,6 +971,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
 
     #[test]
@@ -1001,6 +1002,7 @@ mod tests {
     fn w52_quick_chat_physical_input_reserves_save_even_during_preedit() {
         for composing in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut state = osk::OskState::local_draft();
             let mut text = "草稿".to_owned();
             state.sync_target(field_id(0), &text);
@@ -1031,7 +1033,7 @@ mod tests {
                 assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(),
                     vec![osk::OverlayAction::Submit]));
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
         }
     }
 
@@ -1041,6 +1043,7 @@ mod tests {
         use egui::{Event, Key, Modifiers};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let scale = 1.42 * 1.5;
@@ -1089,7 +1092,7 @@ mod tests {
                     save = Some(apply_draft_actions(&mut keyboard, &mut text, ui.ctx(), actions));
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             (save.expect("a retained pass must draw the local OSK"), text.clone())
         };
 
@@ -1110,6 +1113,7 @@ mod tests {
     fn w52_quick_chat_clear_requires_fresh_save_after_edit() {
         use osk::OverlayAction::{ForwardDelete, SelectAll, Submit};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut state = osk::OskState::local_draft();
         let mut text = "合成草稿".to_owned();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1118,17 +1122,18 @@ mod tests {
                 vec![SelectAll, ForwardDelete, Submit]));
             assert!(text.is_empty());
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(apply_draft_actions(&mut state, &mut text, ui.ctx(), vec![Submit]));
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
     }
 
     #[test]
     fn w52_quick_chat_submit_before_delete_or_candidate_never_saves_old_draft() {
         use osk::OverlayAction::{Char, ForwardDelete, SelectAll, Submit, CaretLeft, Paste};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for actions in [vec![Submit, SelectAll, ForwardDelete],
             vec![SelectAll, Submit, ForwardDelete], vec![SelectAll, ForwardDelete, Submit]]
         {
@@ -1139,7 +1144,7 @@ mod tests {
                 assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(), actions.clone()));
                 assert!(text.is_empty(), "the actual last numbered slot is cleared locally");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Char('\u{5b57}')]));
                 assert_eq!(text, "\u{5b57}");
@@ -1147,11 +1152,11 @@ mod tests {
                 assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Paste]));
                 assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Submit]));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit]));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1200,6 +1205,7 @@ mod tests {
             let card=draft_card_rect(screen,panel,top,scale).unwrap();
             assert!(!card.intersect(panel).is_positive());
             let ctx=egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
                 let synthetic="\u{5408}\u{6210}".repeat(120);
                 let content=paint_draft_card(ui.painter(),&Theme::default(),1.0,scale,card,
@@ -1209,7 +1215,7 @@ mod tests {
                 let layout=content.unwrap();
                 assert!(card.contains_rect(layout.field) && !layout.field.intersect(panel).is_positive());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -1217,6 +1223,7 @@ mod tests {
     fn w52_quick_chat_rejected_mixed_script_edit_keeps_caret_and_selection() {
         use osk::OverlayAction::{Char, Submit};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let slot = field_id(6);
         let key = Id::unique("synthetic-emoji-key");
         let prefix = "合成👩\u{200d}💻 e\u{301} العربية";
@@ -1238,7 +1245,7 @@ mod tests {
                 assert_eq!((state.caret, state.selected_all), cursor);
                 assert_eq!(state.focus.current, Some(key));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -1306,6 +1313,7 @@ mod tests {
         for position in [OskPositionMode::DockBottom, OskPositionMode::DockTop] {
             let top = position == OskPositionMode::DockTop;
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
             let mut keyboard = osk::OskState::local_draft();
             keyboard.nav_sounds = false;
@@ -1314,7 +1322,7 @@ mod tests {
             keyboard.sync_target(field_id(7), &value);
             keyboard.caret = value.chars().count();
 
-            let render = |now: f64, state: &mut osk::OskState, nav: osk::OskInput, expect_settled: bool, top: bool, scale: f32| {
+            let mut render = |now: f64, state: &mut osk::OskState, nav: osk::OskInput, expect_settled: bool, top: bool, scale: f32| {
                 let mut first = true;
                 let mut boxes = None;
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
@@ -1362,30 +1370,31 @@ mod tests {
                     assert_eq!(state.caret, value.chars().count());
                     boxes = Some(layout);
                 });
-                if let Some(layout) = boxes {
-                    for region in [layout.label, layout.field] {
-                        assert!(output.shapes.iter().any(|shape|
-                            shape.clip_rect == region && matches!(&shape.shape, egui::Shape::Text(_))),
-                            "each actually painted text shape has its own disjoint clip");
+                textures.with_frame(&mut output, |_, output| {
+                    if let Some(layout) = boxes {
+                        for region in [layout.label, layout.field] {
+                            assert!(output.shapes.iter().any(|shape|
+                                shape.clip_rect == region && matches!(&shape.shape, egui::Shape::Text(_))),
+                                "each actually painted text shape has its own disjoint clip");
+                        }
+                        assert!(output.shapes.iter().any(|shape| {
+                            if shape.clip_rect != layout.label { return false; }
+                            let egui::Shape::Text(label) = &shape.shape else { return false; };
+                            if label.galley.job.text != "Synthetic option 8" { return false; }
+                            let color = label.override_text_color.unwrap_or_else(|| {
+                                let color = label.galley.job.sections[0].format.color;
+                                if color == Color32::PLACEHOLDER { label.fallback_color } else { color }
+                            });
+                            color == theme.text_faint
+                        }), "the original shared UI Theme supplies the actual public option label ink");
+                        assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
+                            && matches!(&shape.shape, egui::Shape::Rect(_))), "selection stays within the field clip");
+                        assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
+                            && matches!(&shape.shape, egui::Shape::LineSegment { .. })), "visible tail caret uses the same clip");
+                    } else {
+                        assert!(!expect_settled);
                     }
-                    assert!(output.shapes.iter().any(|shape| {
-                        if shape.clip_rect != layout.label { return false; }
-                        let egui::Shape::Text(label) = &shape.shape else { return false; };
-                        if label.galley.job.text != "Synthetic option 8" { return false; }
-                        let color = label.override_text_color.unwrap_or_else(|| {
-                            let color = label.galley.job.sections[0].format.color;
-                            if color == Color32::PLACEHOLDER { label.fallback_color } else { color }
-                        });
-                        color == theme.text_faint
-                    }), "the original shared UI Theme supplies the actual public option label ink");
-                    assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
-                        && matches!(&shape.shape, egui::Shape::Rect(_))), "selection stays within the field clip");
-                    assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
-                        && matches!(&shape.shape, egui::Shape::LineSegment { .. })), "visible tail caret uses the same clip");
-                } else {
-                    assert!(!expect_settled);
-                }
-                output.textures_delta.clear();
+                });
             };
 
             render(1.0, &mut keyboard, osk::OskInput::default(), false, top, scale);

@@ -539,6 +539,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     #[test]
     fn w52_layout_checklist_one_save_after_multiple_edits_and_last_guard() {
@@ -564,6 +565,7 @@ mod tests {
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1100.0,740.0));
         for scale in [1.0,1.25,1.42,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut bp=BigPicture::default();
             bp.open_settings_at(KEYBOARD,0.0);
             bp.settings.osk_prefs_loaded=true;
@@ -579,7 +581,7 @@ mod tests {
                     let input=capture(draft,&ctx,presses);
                     closed=draw_draft(draft,ui,screen,scale,&input);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 closed
             };
             assert!(!pass(&mut draft,scale,&[(Press::A,false)],vec![])); // opening edge cannot toggle
@@ -627,6 +629,7 @@ mod tests {
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
         for scale in [1.0,1.25,1.42,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut bp=BigPicture::default();
             bp.open_settings_at(KEYBOARD,0.0);
             bp.settings.osk_prefs_loaded=true;
@@ -644,7 +647,7 @@ mod tests {
                     let input=capture(draft,&ctx,presses);
                     closed=draw_draft(draft,ui,screen,scale,&input);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 closed
             };
             assert!(!pass(&mut draft,scale,&[],vec![]));
@@ -705,6 +708,7 @@ mod tests {
         use OskInputLanguage::*;
         for scale in [0.75,1.5] {
             let ctx=egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
             let mut bp=BigPicture::default();
             bp.open_settings_at(KEYBOARD,0.0);
@@ -722,7 +726,7 @@ mod tests {
                     let input=capture(draft,&ctx,presses);
                     closed=draw_draft(draft,ui,screen,scale,&input);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 closed
             };
             let pointer=|pos,pressed|vec![egui::Event::PointerMoved(pos),
@@ -781,6 +785,7 @@ mod tests {
     #[test]
     fn w52_layout_checklist_short_long_label_and_empty_draft_are_visible_without_fake_layouts() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(250.0,140.0));
         let s=option_sheet::checklist_fit_scale(screen,1.5);
         assert!(s<1.5 && s>0.0);
@@ -795,7 +800,7 @@ mod tests {
             assert!(g.size().y<=45.5);
             assert!(g.size().x<=130.5);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let before=OskPreferences{enabled_languages:Vec::new(),current_layout:None,..Default::default()};
         let mut actual=before.clone();
         let mut draft=LayoutValues::new(before.clone());
@@ -877,6 +882,7 @@ mod tests {
     fn w52_live_layout_refresh_real_picker_retires_touch_and_same_frame_done_at_150_percent() {
         use OskInputLanguage::*;
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1100.,740.));
         let mut bp=BigPicture::default();
         bp.open_settings_at(KEYBOARD,0.);
@@ -900,7 +906,7 @@ mod tests {
                 draft.refresh_snapshot(ctx.cumulative_frame_nr(),published_prefs(bp,&ctx));
                 closed=draw_draft(draft,ui,screen,1.5,&input);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
         assert!(!pass(&bp,&mut draft,&[],vec![]));
