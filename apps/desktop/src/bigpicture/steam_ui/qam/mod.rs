@@ -84,6 +84,7 @@ mod w194_gap12_tests {
         let id = egui::Id::unique(("bp-qa", "browse-soundtracks"));
         for active in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let theme = Theme::daylight();
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
@@ -96,7 +97,7 @@ mod w194_gap12_tests {
                 assert_eq!(rows.y, 327.0);
                 assert!(rows.focus.exists(id));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -111,6 +112,7 @@ mod w194_gap12_tests {
         let row = Rect::from_min_max(pos2(1382.0, 213.0), pos2(1891.0, 289.0));
         for (focused, contrast) in [(false, false), (false, true), (true, false)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), contrast));
             let mut focus = Focus::default();
@@ -127,7 +129,7 @@ mod w194_gap12_tests {
                 assert_eq!(rows.y, 327.0);
                 assert!(rows.focus.exists(id));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let (text, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == "Browse" => Some((t, shape.clip_rect)),
                 _ => None,
@@ -151,6 +153,7 @@ mod w194_gap12_tests {
         for (zoom, dpr) in [(1.0, 1.42), (1.25, 1.0), (1.5, 1.0)] {
             let scale = 1.495 * zoom;
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let theme = Theme::daylight();
@@ -182,7 +185,7 @@ mod w194_gap12_tests {
                         ),
                     ));
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 (result.unwrap(), output.shapes)
             };
             let ((idle, registered, _, row), shapes) = frame(screen, id, false, vec![]);
