@@ -63,7 +63,12 @@ pub(super) fn entry(args: &[OsString]) -> Option<i32> {
                 "lepton app=3029110 mode={} existing={existing} added={added} missing={missing}",
                 if apply { "apply" } else { "check" }
             );
-            if missing == 0 { 0 } else { 3 }
+            if missing == 0 {
+                0
+            } else {
+                eprintln!("Lepton repair check found missing links in the reviewed installation. The read-only check did not apply a repair.");
+                3
+            }
         }
         Err(err) => {
             eprintln!("Lepton maintenance refused or failed: {err}");
@@ -235,7 +240,7 @@ mod arm {
                 Err(e) => return Err(e),
             }
         }
-        result.ok_or_else(|| invalid("no installed Lepton 3029110 library"))
+        result.ok_or_else(|| invalid("no installed Lepton 3029110 library record; install or resume the current version in Downloads before checking repair"))
     }
 
     // Per-UID process-lifetime guard. Unlike a lockfile, check mode creates

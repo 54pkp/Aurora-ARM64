@@ -126,10 +126,51 @@ impl<'a> Tree<'a> {
     }
 }
 
+#[derive(Debug)]
+struct LinkFailure {
+    detail: String,
+    // Preserve a witnessed capacity/interruption reason for the ordinary
+    // download worker, without treating an identity refusal as retryable I/O.
+    io: Option<io::Error>,
+}
+
+impl From<String> for LinkFailure {
+    fn from(detail: String) -> Self {
+        Self { detail, io: None }
+    }
+}
+
+impl From<&str> for LinkFailure {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
+}
+
+impl LinkFailure {
+    fn creation(errno: i32) -> Self {
+        let error = io::Error::from_raw_os_error(errno);
+        let detail = match errno {
+            libc::ENOSPC | libc::EDQUOT =>
+                "Lepton link creation stopped because the target library is full or over quota. Free capacity and check again.".into(),
+            libc::EINTR =>
+                "Lepton link creation was interrupted. Check the current version again before retrying.".into(),
+            _ => return format!("Lepton link creation refused ({error})").into(),
+        };
+        Self { detail, io: Some(error) }
+    }
+
+    fn into_install_error(self) -> depot::Error {
+        match self.io {
+            Some(error) => depot::Error::Io(error),
+            None => depot::Error::Format(self.detail),
+        }
+    }
+}
+
 // Authorized, quiescent user library. The same exclusive writer lock as install
 // stays held throughout. Recheck the named anchors around every no-replace
 // operation. Never unlink, replace, chmod, or try to roll back on failure.
-fn execute(apps: &File, items: &[Link], apply: bool, check: impl Fn() -> Checked<()>) -> Checked<(usize,usize,usize)> {
+fn execute(apps: &File, items: &[Link], apply: bool, check: impl Fn() -> Checked<()>) -> Result<(usize,usize,usize), LinkFailure> {
     check()?;
     let tree = Tree::new(apps, items)?;
     let root = tree.dirs.get(ROOT).ok_or(DENY)?;
@@ -149,14 +190,14 @@ fn execute(apps: &File, items: &[Link], apply: bool, check: impl Fn() -> Checked
     let present = plan.iter().filter(|p| p.2.is_some()).count();
     check()?;
     let mut created = 0;
-    let result = (|| -> Checked<()> {
+    let result = (|| -> Result<(), LinkFailure> {
         for (l, leaf, status, target) in &mut plan {
             check()?;
             let parent = tree.parent(l)?;
             require(existing(parent, leaf, &l.value)? == *status && endpoint(root, &l.target)? == *target)?;
             if apply && status.is_none() {
                 symlinkat(l.value.as_str(), parent, *leaf)
-                    .map_err(|e| format!("Lepton link creation refused ({e})"))?;
+                    .map_err(|e| LinkFailure::creation(e.raw_os_error()))?;
                 created += 1;
                 check()?;
                 *status = existing(tree.parent(l)?, leaf, &l.value)?;
@@ -167,9 +208,14 @@ fn execute(apps: &File, items: &[Link], apply: bool, check: impl Fn() -> Checked
             require(existing(tree.parent(l)?, leaf, &l.value)? == *status && endpoint(root, &l.target)? == *target)?;
         }
         tree.reject_aliases(items)?;
-        check()
+        check()?;
+        Ok(())
     })();
-    result.map_err(|e| format!("{e} Created {created} of {} missing links; stopped.", items.len()-present))?;
+    result.map_err(|mut error| {
+        error.detail = format!("{} Created {created} of {} missing links before stopping; not a readiness result.",
+            error.detail, items.len()-present);
+        error
+    })?;
     Ok((present, created, items.len()-present-created))
 }
 
@@ -196,7 +242,7 @@ pub fn repair_lepton_rootfs(steam_root: &Path, library: &Path, apply: bool) -> C
         require(stamp(&acf)? == acf_id && stamp(&manifest)? == manifest_id
             && stamp(&lookup(&apps, ACF).map_err(|_| DENY)?)? == acf_id
             && stamp(&lookup(&root(steam_root)?, CACHE).map_err(|_| DENY)?)? == manifest_id)
-    })
+    }).map_err(|error| error.detail)
 }
 
 
@@ -230,7 +276,7 @@ pub(in crate::download) fn install_plan(
     let active = req.clone();
     let apps = writer.clone();
     Ok(Some(Box::new(move || {
-        let run = || -> Checked<()> {
+        let run = || -> Result<(), LinkFailure> {
             let placement = odin::open(&active).map_err(|_| DENY)?;
             let game = placement.game.ok_or(DENY)?;
             let root = active.library.canonicalize().map_err(|_| DENY)?;
@@ -240,7 +286,7 @@ pub(in crate::download) fn install_plan(
             })?;
             Ok(())
         };
-        run().map_err(depot::Error::Format)
+        run().map_err(LinkFailure::into_install_error)
     })))
 }
 
@@ -248,6 +294,21 @@ pub(in crate::download) fn install_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_lepton_link_creation_keeps_capacity_and_interruption_typed() {
+        for errno in [libc::ENOSPC, libc::EDQUOT, libc::EINTR] {
+            let failure = LinkFailure::creation(errno);
+            let expected = if errno == libc::EINTR { "interrupted" } else { "full or over quota" };
+            assert!(failure.detail.contains(expected));
+            assert!(matches!(failure.into_install_error(),
+                depot::Error::Io(error) if error.raw_os_error() == Some(errno)));
+        }
+        for errno in [libc::EEXIST, libc::EACCES, libc::EIO] {
+            assert!(matches!(LinkFailure::creation(errno).into_install_error(),
+                depot::Error::Format(detail) if detail.contains("creation refused")));
+        }
+    }
     use super::super::link;
     use std::{cell::Cell, fs, os::unix::fs::symlink};
 
@@ -271,7 +332,7 @@ mod tests {
         assert_eq!(execute(&apps, &links, false, || Ok(())).unwrap(), (0,0,2));
         assert!(guest.join("entry").symlink_metadata().is_err());
         let err = execute(&apps, &links, true, || require(!guest.join("entry").is_symlink())).unwrap_err();
-        assert!(err.contains("Created 1 of 2"));
+        assert!(err.detail.contains("Created 1 of 2") && err.io.is_none());
         assert_eq!(fs::read_link(guest.join("entry")).unwrap(), Path::new("system/bin/tool"));
         assert_eq!(execute(&apps, &links, true, || Ok(())).unwrap(), (1,1,0));
         assert_eq!(execute(&apps, &links, true, || Ok(())).unwrap(), (2,0,0));
