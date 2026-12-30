@@ -11886,9 +11886,9 @@ impl BigPicture {
                 if let Some(gear) = &mut self.game_gear_menu {
                     for (p, _) in &presses {
                         match p {
-                            Press::Move(_) => {
-                                nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
-                            }
+                            // Move is only staged by handle_press. The Gear
+                            // renderer owns its real accepted focus transition.
+                            Press::Move(_) => {}
                             // A is only a request: the drawn row owns acceptance.
                             Press::B | Press::Start => {
                                 nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
@@ -12453,6 +12453,7 @@ impl BigPicture {
             ctx.request_repaint();
         }
         let before = self.focus.current;
+        let mut navigation_target = None;
         self.recording_fresh_a = raw_recording_a && press && dir.is_none()
             && !overlay_blocks_bg && !top_input.pointer && self.page_focus_epoch == input_page_epoch
             && self.page() == page;
@@ -12470,10 +12471,12 @@ impl BigPicture {
             {
                 self.focus.current = Some(tab_id(self.tab));
             }
-            if self.focus.moved && self.focus.current != before {
+            if nav_sound::verified_focus_move(dir.is_some(), self.focus.moved, before, self.focus.current) {
                 let switching_tabs = before.is_some_and(is_tab_id) && self.focus.current.is_some_and(is_tab_id);
                 if !switching_tabs {
-                    nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
+                    // Retain the exact input-selected target; the final grid
+                    // may discard/re-anchor it during the actual paint.
+                    navigation_target = self.focus.current;
                 }
             }
         }
@@ -12994,6 +12997,11 @@ impl BigPicture {
                 tab_id(self.tab)
             };
             let assigned = self.focus.end(&first, bar_fallback);
+            if let Some(id) = navigation_target
+                && self.focus.current == Some(id) && self.focus.exists(id) && !ctx.will_discard()
+            {
+                nav_sound::play_input_cue(&ctx, nav_sound::Cue::FocusMove, nav_sounds.allows_playback());
+            }
             if assigned && !self.news_body_unavailable
                 && let Some((r, Place::Page)) = self.focus.focused()
             {
