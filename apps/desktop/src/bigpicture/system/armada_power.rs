@@ -5119,6 +5119,25 @@ mod tests {
     }
 
     #[test]
+    fn w52_root_tdp_method_name_is_not_a_verified_write_contract() {
+        // UIW81 exposes this method name, not a typed legal range or
+        // readback. A discovered name alone must never become an allowed
+        // argv operation. No target/value is guessed and nothing is run.
+        let candidate = ArgvCommand::new(BUSCTL_PROGRAM,
+            ["--system", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
+                "com.steampowered.SteamOSManager1.RootManager", "SetTdpLimit"]
+                .into_iter().map(str::to_owned).collect());
+        assert!(!candidate.has_known_dbus_contract());
+        assert!(candidate.to_std_command().is_err());
+        for domain in [managed_limit::PowerDomain::Cpu, managed_limit::PowerDomain::Gpu,
+            managed_limit::PowerDomain::System] {
+            let limit = managed_limit::power_limit_readout(domain);
+            assert!(!limit.writable && limit.legal_range_mw.is_none()
+                && limit.readback_mw.is_none() && limit.discrete_targets_mw.is_empty());
+        }
+    }
+
+    #[test]
     fn npu_write_forbid_invariant() {
         assert_eq!(FORBIDDEN_NPU_PREFIX, "/run/vela-npu/power");
 
