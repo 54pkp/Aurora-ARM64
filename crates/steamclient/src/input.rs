@@ -1933,10 +1933,30 @@ extern "C" fn origin_name(_t: This, o: i32) -> *const c_char {
     lock().intern(origin_text(o))
 }
 
+fn rumble_seats(pads: &[Option<SteamInputPad>; 4], handle: u64) -> Vec<LegacySeat> {
+    let mut seats = Vec::new();
+    for (index, pad) in pads.iter().enumerate().filter_map(|(i, p)| p.map(|pad| (i, pad))) {
+        if (handle == ALL || pad_handle(index, pad) == handle)
+            && let Some(seat) = pad.legacy_seat
+            && !seats.contains(&seat)
+        {
+            seats.push(seat);
+        }
+    }
+    // A duplicated public handle is ambiguous, not permission to vibrate
+    // multiple physical controllers. Explicit broadcast remains supported.
+    if handle != ALL && seats.len() != 1 { seats.clear(); }
+    seats
+}
+
 extern "C" fn vibrate(_t: This, handle: u64, left: u16, right: u16) {
-    let slots: Vec<usize> = if handle == ALL { (0..4).collect() } else { current_slot(handle).into_iter().collect() };
-    for i in slots {
-        crate::pads::rumble(i, left, right);
+    let seats = {
+        let mut state = st();
+        if !poll(&mut state) { return; }
+        rumble_seats(&state.pads, handle)
+    };
+    for seat in seats {
+        crate::pads::rumble(seat, left, right);
     }
 }
 
@@ -2032,6 +2052,24 @@ mod identity_tests {
         assert_eq!(slot_for(&[Some(fallback), None, Some(p), None], handle), Some(2));
         assert_eq!(slot_for(&[Some(p), None, None, None], handle), Some(0));
         assert_eq!(slot_for(&[Some(fallback), None, None, None], handle), None);
+    }
+
+    #[test]
+    fn w53_vibration_uses_observed_connection_not_refreshed_index() {
+        let shared = |id, slot, connection| SteamInputPad { device_id: id,
+            legacy_seat: Some(LegacySeat::Shared { slot, device_id: id, connection }),
+            ..Default::default() };
+        let original = shared(7, 0, 11);
+        let replacement = shared(8, 0, 12);
+        let handle = pad_handle(2, original);
+        let expected = original.legacy_seat.unwrap();
+        let seats = rumble_seats(&[None, None, Some(original), None], handle);
+        assert_eq!(seats, [expected]);
+        assert_eq!(rumble_seats(&[Some(original), None, None, None], handle), [expected]);
+        assert!(rumble_seats(&[None, None, Some(replacement), None], handle).is_empty());
+        assert!(rumble_seats(&[Some(original), None, Some(shared(7, 1, 13)), None], handle).is_empty());
+        assert_eq!(rumble_seats(&[Some(original), None, Some(replacement), None], ALL),
+            [expected, replacement.legacy_seat.unwrap()]);
     }
 
     #[test]

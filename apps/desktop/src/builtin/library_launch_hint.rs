@@ -5,10 +5,11 @@ use i18n::t;
 pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     match mode {
         Some(LaunchMode::OfficialSteam { anti_cheat }) => {
-            if anti_cheat.is_empty() || anti_cheat == "Steam for Linux" {
+            let name = anti_cheat.trim();
+            if name.is_empty() || name == "Steam for Linux" {
                 t!("Opening the official Steam client requires confirmation each time.").to_owned()
             } else {
-                t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = anti_cheat)
+                t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = name)
             }
         }
         Some(LaunchMode::Aurora) => t!("Aurora game interface requested. In-game features are not confirmed.").to_owned(),
@@ -194,5 +195,42 @@ mod tests {
         for mode in [None, Some(&LaunchMode::Aurora), Some(&LaunchMode::HeadlessHost { steam_drm: true })] {
             assert!(!preview(mode).contains("TestSystem-42"));
         }
+    }
+
+    #[test]
+    fn w53_launch_preview_trims_anticheat_and_isolates_game_switch_pending() {
+        let blank_ac = LaunchMode::OfficialSteam { anti_cheat: "   ".into() };
+        assert_eq!(
+            preview(Some(&blank_ac)),
+            t!("Opening the official Steam client requires confirmation each time.")
+        );
+        let padded_ac = LaunchMode::OfficialSteam { anti_cheat: "  EAC-Fixture  ".into() };
+        assert!(preview(Some(&padded_ac)).contains("EAC-Fixture"));
+        assert!(!preview(Some(&padded_ac)).contains("  EAC-Fixture  "));
+
+        // Switching from a game with a named missing tool to a pending/native game
+        // must never retain the previous game's tool name.
+        let missing = LaunchMode::NoSteam { reason: client::format_missing_compat_tool("Proton-Fixture-9") };
+        assert!(preview(Some(&missing)).contains("Proton-Fixture-9"));
+        assert!(!preview(None).contains("Proton-Fixture-9"));
+        assert!(preview(None).contains(t!("Checking…")));
+        let native = LaunchMode::NoSteam { reason: "Native Linux version".into() };
+        assert!(!preview(Some(&native)).contains("Proton-Fixture-9"));
+
+        // Absent-card/toast callers (allow_named = false) must not surface dynamic tool names.
+        let canonical = client::format_missing_compat_tool("Proton-Fixture-9");
+        assert!(compatibility_recovery(&canonical, false).is_none());
+        let (dest, copy) = compatibility_recovery(&canonical, true).expect("named recovery allowed");
+        assert_eq!(dest, CompatibilityRecovery::Tools);
+        assert!(!copy.contains("Proton-Fixture-9"));
+
+        let snapshot = "The selected Proton version 'Proton-Fixture-9' is unavailable. Reconnect its library drive or select another version in Compatibility.";
+        assert_eq!(compatibility_missing_tool_name(snapshot), Some("Proton-Fixture-9"));
+        assert!(compatibility_recovery(snapshot, false).is_none());
+        assert_eq!(compatibility_recovery(snapshot, true).map(|(d, _)| d), Some(CompatibilityRecovery::Tools));
+
+        let invalid_snapshot = "The selected Proton version '../evil' is unavailable. Reconnect its library drive or select another version in Compatibility.";
+        assert!(compatibility_missing_tool_name(invalid_snapshot).is_none());
+        assert!(compatibility_recovery(invalid_snapshot, true).is_none());
     }
 }

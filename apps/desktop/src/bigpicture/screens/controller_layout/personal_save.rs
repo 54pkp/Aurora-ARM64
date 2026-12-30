@@ -596,6 +596,129 @@ impl TemplateCopySource {
             }
         }
     }
+
+    fn overwrite_payload(self, proof: &PersonalProof, title: &str) -> Option<(PersonalOrigin, PersonalContent)> {
+        if !templates::personal_template_name_valid(title) {
+            return None;
+        }
+        match self {
+            Self::Official(template) => (title == template.name_en()).then(|| (
+                proof.origin(),
+                PersonalContent::Preview(GameControllerLayout::for_app(proof.visit.game, template)),
+            )),
+            Self::Community(item, mut doc) => {
+                if !matches!(&item.choice, BindingChoice::Community(id) if *id != 0) {
+                    return None;
+                }
+                let raw = doc.write();
+                doc.set_title(title);
+                if doc.title() != Some(title) {
+                    return None;
+                }
+                Some((
+                    PersonalOrigin { choice: item.choice, revision: proof.revision, document: raw },
+                    PersonalContent::Document(doc.write()),
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DuplicateMatch {
+    None,
+    Unique(PersonalTemplate),
+    Ambiguous,
+}
+
+fn personal_record_title_matches(record: &PersonalTemplate, folded: &str) -> bool {
+    match &record.content {
+        PersonalContent::Document(_) => record.document().is_some_and(|doc|
+            doc.title().is_some_and(|name| name.to_lowercase() == folded)),
+        PersonalContent::Preview(layout) => layout.template_id.name_en().to_lowercase() == folded,
+    }
+}
+
+pub(super) fn find_duplicate_target(
+    rows: &[PersonalTemplate],
+    scope: &PersonalScope,
+    title: &str,
+) -> DuplicateMatch {
+    if !templates::personal_template_name_valid(title) {
+        return DuplicateMatch::None;
+    }
+    let folded = title.to_lowercase();
+    let mut matches = rows
+        .iter()
+        .filter(|record| &record.scope == scope && personal_record_title_matches(record, &folded));
+    let Some(first) = matches.next() else {
+        return DuplicateMatch::None;
+    };
+    if matches.next().is_some() {
+        DuplicateMatch::Ambiguous
+    } else {
+        DuplicateMatch::Unique(first.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverwriteConfirm {
+    existing: PersonalTemplate,
+    title: String,
+    confirm_after: u64,
+}
+
+impl OverwriteConfirm {
+    fn matches(&self, scope: &PersonalScope, title: &str) -> bool {
+        self.existing.scope == *scope && self.title == title
+    }
+    fn deliberate(&self, frame: u64) -> bool {
+        frame > self.confirm_after
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopyReply {
+    Saved(PersonalTemplate),
+    Duplicate(Option<PersonalTemplate>),
+    Failure(templates::PersonalCopyFailure),
+}
+
+fn overwrite_copy_with(
+    scope: &PersonalScope,
+    existing: &PersonalTemplate,
+    title: &str,
+    current: impl Fn() -> bool,
+    read_rows: impl Fn() -> Result<Vec<PersonalTemplate>, templates::PersonalFailure>,
+    write: impl FnOnce() -> Result<PersonalTemplate, templates::PersonalFailure>,
+) -> CopyReply {
+    use templates::PersonalCopyFailure::{Invalid, Retry, Stale, Unconfirmed};
+    if !current() {
+        return CopyReply::Failure(Stale);
+    }
+    match read_rows() {
+        Ok(rows) if find_duplicate_target(&rows, scope, title) == DuplicateMatch::Unique(existing.clone()) => {}
+        Ok(_) => return CopyReply::Failure(Stale),
+        Err(_) => return CopyReply::Failure(if current() { Retry } else { Stale }),
+    }
+    if !current() {
+        return CopyReply::Failure(Stale);
+    }
+    match write() {
+        Ok(saved) if current() => CopyReply::Saved(saved),
+        Ok(_) => CopyReply::Failure(Unconfirmed),
+        Err(templates::PersonalFailure::Invalid) => CopyReply::Failure(Invalid),
+        Err(templates::PersonalFailure::Conflict) => CopyReply::Failure(Stale),
+        Err(templates::PersonalFailure::Unavailable) => {
+            if !current() {
+                CopyReply::Failure(Stale)
+            } else if read_rows().is_ok_and(|rows| rows.contains(existing)) {
+                CopyReply::Failure(Retry)
+            } else {
+                CopyReply::Failure(Unconfirmed)
+            }
+        }
+    }
 }
 
 pub(super) struct TemplateCopyReturn {
@@ -619,6 +742,7 @@ pub(super) struct TemplateCopy {
     keyboard: Option<crate::bigpicture::osk::OskState>,
     after: u64,
     failure: Option<templates::PersonalCopyFailure>,
+    overwrite: Option<OverwriteConfirm>,
     pending: Option<TemplateCopyPending>,
 }
 
@@ -636,7 +760,7 @@ pub(super) fn open_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
         opener: TemplateCopyReturn { source, proof, epoch: picker.epoch,
             scroll: bp.scroller("page").pos.max(0.0) },
         title, keyboard: None, after: ui.ctx().cumulative_frame_nr(),
-        failure: None, pending: None,
+        failure: None, overwrite: None, pending: None,
     });
     picker.template_copy_return = None;
     picker.review_contact_retired |= ui.input(|i| i.pointer.primary_down());
@@ -669,11 +793,13 @@ impl TemplateCopyReturn {
 
 struct TemplateCopyPending {
     gate: Gate,
-    reply: mpsc::Receiver<Result<PersonalTemplate, templates::PersonalCopyFailure>>,
+    reply: mpsc::Receiver<CopyReply>,
 }
 
 impl TemplateCopyPending {
-    fn begin(ui: &Ui, f: &Frame, edit: &TemplateCopy, input: Option<&Input>, stamp: Option<InputStamp>) -> Option<Self> {
+    fn begin(ui: &Ui, f: &Frame, edit: &TemplateCopy, overwrite: Option<PersonalTemplate>,
+        input: Option<&Input>, stamp: Option<InputStamp>,
+    ) -> Option<Self> {
         let pair = match (input, stamp) {
             (Some(input), Some(stamp)) if input.accepts(stamp) => Some((input.clone(), stamp)),
             (None, None) => None,
@@ -690,36 +816,70 @@ impl TemplateCopyPending {
         let (send, reply) = mpsc::sync_channel(1);
         let (authorize, gate) = mpsc::sync_channel(1);
         let _worker = f.app._rt.spawn_blocking(move || {
-            use templates::PersonalCopyFailure::{Stale, Unconfirmed};
+            use templates::PersonalCopyFailure::{Duplicate, Invalid, Stale, Unconfirmed};
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err() {
-                    return Err(Stale);
+                    return CopyReply::Failure(Stale);
                 }
                 let current = || check.current() && client::preferences_revision() == proof.preferences
                     && client::ActionSetSummary::personal_copy_selection_current(
                         proof.visit.owner, proof.actor_login, proof.visit.game, proof.revision, &proof.choice)
                     && source.managed_current(&proof) && check.current();
-                if !current() { return Err(Stale); }
-                let (origin, content) = source.clone().payload(&proof);
-                templates::create_personal_template_copy(&proof.scope, origin, content, &title, current)
-            })).unwrap_or(Err(Unconfirmed));
+                if !current() { return CopyReply::Failure(Stale); }
+                if let Some(existing) = overwrite {
+                    if existing.scope != proof.scope {
+                        return CopyReply::Failure(Stale);
+                    }
+                    let Some((origin, content)) = source.clone().overwrite_payload(&proof, &title) else {
+                        return CopyReply::Failure(Invalid);
+                    };
+                    overwrite_copy_with(
+                        &proof.scope,
+                        &existing,
+                        &title,
+                        &current,
+                        || templates::personal_templates(&proof.scope),
+                        || templates::save_personal_template(&proof.scope, Some(&existing), origin, content),
+                    )
+                } else {
+                    let (origin, content) = source.clone().payload(&proof);
+                    match templates::create_personal_template_copy(&proof.scope, origin, content, &title, &current) {
+                        Ok(saved) => CopyReply::Saved(saved),
+                        Err(Duplicate) => {
+                            if !current() {
+                                CopyReply::Failure(Stale)
+                            } else {
+                                match templates::personal_templates(&proof.scope) {
+                                    Ok(rows) if current() => match find_duplicate_target(&rows, &proof.scope, &title) {
+                                        DuplicateMatch::Unique(existing) => CopyReply::Duplicate(Some(existing)),
+                                        DuplicateMatch::None | DuplicateMatch::Ambiguous => CopyReply::Duplicate(None),
+                                    },
+                                    Ok(_) => CopyReply::Failure(Stale),
+                                    Err(_) => CopyReply::Duplicate(None),
+                                }
+                            }
+                        }
+                        Err(other) => CopyReply::Failure(other),
+                    }
+                }
+            })).unwrap_or(CopyReply::Failure(Unconfirmed));
             let _ = send.try_send(result);
             drop(worker);
         });
         Some(Self { gate: Gate::new(ui.ctx(), lease, authorize), reply })
     }
 
-    fn poll(&self, ctx: &egui::Context) -> Option<Result<PersonalTemplate, templates::PersonalCopyFailure>> {
+    fn poll(&self, ctx: &egui::Context) -> Option<CopyReply> {
         if self.gate.retired() || self.gate.viewport != ctx.viewport_id() {
             self.gate.lease.retire();
-            return Some(Err(templates::PersonalCopyFailure::Unconfirmed));
+            return Some(CopyReply::Failure(templates::PersonalCopyFailure::Unconfirmed));
         }
         self.gate.observe(ctx);
         if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
         match self.reply.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(templates::PersonalCopyFailure::Unconfirmed)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(CopyReply::Failure(templates::PersonalCopyFailure::Unconfirmed)),
         }
     }
 }
@@ -733,11 +893,16 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
 
     let Some(mut edit) = picker.template_copy.take() else { return; };
     if !edit.opener.current(picker, f, visit) || !personal_template_surface(bp, ui, f, visit) {
-        picker.notice = Some(Notice::ControllerSaveFailed);
+        if edit.opener.proof.visit == visit {
+            picker.notice = Some(Notice::ControllerSaveFailed);
+        }
         bp.focus.take_press();
         bp.focus.moved = true;
         ui.ctx().request_repaint();
         return;
+    }
+    if edit.overwrite.as_ref().is_some_and(|confirm| !confirm.matches(&edit.opener.proof.scope, &edit.title)) {
+        edit.overwrite = None;
     }
 
     let frame = ui.ctx().cumulative_frame_nr();
@@ -758,6 +923,7 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
     let mut close = escape;
     let field = key(97_001);
     let save_id = key(97_002);
+    let overwrite_id = key(97_003);
     if edit.keyboard.is_none() { bp.preferred = Some(key(97_000)); }
     let editable = matches!(&edit.opener.source, TemplateCopySource::Community(..));
     if !close && let Some(mut keyboard) = edit.keyboard.take() {
@@ -806,7 +972,7 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                 edit.pending = None;
                 edit.after = frame;
                 match receipt {
-                    Ok(record) if edit.opener.opener_source_current(bp, f, picker) => {
+                    CopyReply::Saved(record) if edit.opener.opener_source_current(bp, f, picker) => {
                         match &edit.opener.source {
                             TemplateCopySource::Community(..) => if let Some(opener) = picker.catalog_opener.take() {
                                 picker.personal_catalog_opener = Some(PersonalCatalogOpener {
@@ -834,8 +1000,31 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                         ui.ctx().request_repaint();
                         return;
                     }
-                    Ok(_) => edit.failure = Some(Unconfirmed),
-                    Err(failure) => edit.failure = Some(failure),
+                    CopyReply::Saved(_) => {
+                        edit.overwrite = None;
+                        edit.failure = Some(Unconfirmed);
+                    }
+                    CopyReply::Duplicate(Some(existing))
+                        if edit.opener.opener_source_current(bp, f, picker)
+                            && existing.scope == edit.opener.proof.scope =>
+                    {
+                        edit.overwrite = Some(OverwriteConfirm {
+                            existing,
+                            title: edit.title.clone(),
+                            confirm_after: frame,
+                        });
+                        edit.failure = Some(Duplicate);
+                    }
+                    CopyReply::Duplicate(_) => {
+                        edit.overwrite = None;
+                        edit.failure = Some(Duplicate);
+                    }
+                    CopyReply::Failure(failure) => {
+                        if matches!(failure, Stale | Unconfirmed | Invalid) {
+                            edit.overwrite = None;
+                        }
+                        edit.failure = Some(failure);
+                    }
                 }
                 bp.focus.take_press();
                 bp.focus.moved = true;
@@ -857,9 +1046,39 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                 edit.keyboard = Some(keyboard);
                 edit.after = frame;
                 edit.failure = None;
+                edit.overwrite = None;
                 bp.focus.take_press();
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
+            } else if let Some(confirm) = edit.overwrite.clone()
+                .filter(|confirm| confirm.matches(&edit.opener.proof.scope, &edit.title))
+            {
+                let existing_label = personal_title(&confirm.existing);
+                note(ui, f, y, &format!("{} · {} {}", existing_label, t!("Version"), confirm.existing.revision));
+                let target = rect(*y);
+                let overwrite = layout_action_row(bp, ui, f, overwrite_id, target, icons::CHECK,
+                    t!("Confirm"), &existing_label);
+                *y += step;
+                if confirm.deliberate(frame) && personal_action_ready(ui, f, can_press, &overwrite, target) {
+                    edit.after = frame;
+                    if !templates::personal_template_name_valid(&edit.title) {
+                        edit.overwrite = None;
+                        edit.failure = Some(Invalid);
+                    } else if !edit.opener.opener_source_current(bp, f, picker) {
+                        edit.overwrite = None;
+                        edit.failure = Some(Stale);
+                    } else if let Some(job) = TemplateCopyPending::begin(ui, f, &edit,
+                        Some(confirm.existing), input, stamp)
+                    {
+                        edit.pending = Some(job);
+                        edit.failure = None;
+                    } else {
+                        edit.failure = Some(Retry);
+                    }
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                }
             } else if edit.failure != Some(Duplicate) {
                 let target = rect(*y);
                 let save = layout_action_row(bp, ui, f, save_id, target, icons::CHECK, t!("Save"), "");
@@ -870,7 +1089,7 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                         edit.failure = Some(Invalid);
                     } else if !edit.opener.opener_source_current(bp, f, picker) {
                         edit.failure = Some(Stale);
-                    } else if let Some(job) = TemplateCopyPending::begin(ui, f, &edit, input, stamp) {
+                    } else if let Some(job) = TemplateCopyPending::begin(ui, f, &edit, None, input, stamp) {
                         edit.pending = Some(job);
                         edit.failure = None;
                     } else {
@@ -932,7 +1151,11 @@ pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalPr
 
     let Some(mut edit) = picker.personal_rename.take() else { return; };
     if edit.proof != *proof || picker.personal_record.as_ref() != Some(&edit.record) {
-        picker.notice = Some(Notice::ControllerSaveFailed);
+        if edit.proof.visit == proof.visit {
+            picker.notice = Some(Notice::ControllerSaveFailed);
+        }
+        bp.focus.take_press();
+        bp.focus.moved = true;
         ui.ctx().request_repaint();
         return;
     }
@@ -940,6 +1163,7 @@ pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalPr
     let can_press = ready && frame > edit.confirm_after;
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let mut close = escape;
+    if edit.keyboard.is_none() { bp.preferred = Some(key(92)); }
     heading(ui, f, y, t!("Rename"));
     note(ui, f, y, &edit.title);
     if let Some(failure) = edit.failure { note(ui, f, y, failure); }
@@ -1158,6 +1382,205 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m28u_duplicate_target_isolates_game_owner_device_and_rejects_ambiguous() {
+        let scope_a = PersonalScope {
+            owner: 7, app: 42,
+            device: PersonalDevice { id: "pad-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 },
+        };
+        let mut other_game = scope_a.clone();
+        other_game.app = 43;
+        let mut other_owner = scope_a.clone();
+        other_owner.owner = 8;
+        let mut other_device = scope_a.clone();
+        other_device.device.id = "pad-b".into();
+
+        let make_doc = |id: u64, scope: &PersonalScope, title: &str| {
+            let mut doc = LayoutDocument::automatic();
+            doc.set_title(title);
+            let raw = doc.write();
+            PersonalTemplate {
+                id, revision: 2, scope: scope.clone(),
+                origin: PersonalOrigin { choice: BindingChoice::Community(99), revision: 1, document: raw.clone() },
+                content: PersonalContent::Document(raw),
+            }
+        };
+
+        let target = make_doc(1, &scope_a, "Straße");
+        let foreign_game = make_doc(2, &other_game, "Straße");
+        let foreign_owner = make_doc(3, &other_owner, "Straße");
+        let foreign_device = make_doc(4, &other_device, "Straße");
+        let builtin = ControllerTemplateId::ALL.into_iter().find(|id| snapshot_template_supported(*id)).unwrap();
+        let preview = PersonalTemplate {
+            id: 5, revision: 1, scope: scope_a.clone(),
+            origin: PersonalOrigin { choice: BindingChoice::Auto, revision: 1, document: LayoutDocument::automatic().write() },
+            content: PersonalContent::Preview(GameControllerLayout::for_app(scope_a.app, builtin)),
+        };
+
+        let rows = vec![target.clone(), foreign_game, foreign_owner, foreign_device, preview.clone()];
+        assert_eq!(find_duplicate_target(&rows, &scope_a, "STRAßE"), DuplicateMatch::Unique(target.clone()));
+        assert_eq!(find_duplicate_target(&rows, &scope_a, builtin.name_en()), DuplicateMatch::Unique(preview));
+        assert_eq!(find_duplicate_target(&rows, &scope_a, "Unrelated"), DuplicateMatch::None);
+        assert_eq!(find_duplicate_target(&rows, &scope_a, " invalid"), DuplicateMatch::None);
+        assert_eq!(find_duplicate_target(&rows, &other_game, "STRAßE"), DuplicateMatch::Unique(rows[1].clone()));
+
+        let mut ambiguous = rows;
+        ambiguous.push(make_doc(6, &scope_a, "STRAßE"));
+        assert_eq!(find_duplicate_target(&ambiguous, &scope_a, "straße"), DuplicateMatch::Ambiguous);
+    }
+
+    #[test]
+    fn m28u_overwrite_copy_checks_unique_target_read_failure_and_stale_lease() {
+        use templates::PersonalCopyFailure::{Invalid, Retry, Stale, Unconfirmed};
+        use templates::PersonalFailure;
+
+        let scope = PersonalScope {
+            owner: 7, app: 42,
+            device: PersonalDevice { id: "pad-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 },
+        };
+        let mut doc = LayoutDocument::automatic();
+        doc.set_title("Arena");
+        let raw = doc.write();
+        let existing = PersonalTemplate {
+            id: 11, revision: 2, scope: scope.clone(),
+            origin: PersonalOrigin { choice: BindingChoice::Community(99), revision: 1, document: raw.clone() },
+            content: PersonalContent::Document(raw),
+        };
+        let mut updated = existing.clone();
+        updated.revision = 3;
+
+        // Happy path CAS overwrite
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(vec![existing.clone()]), || Ok(updated.clone())),
+            CopyReply::Saved(updated.clone()),
+        );
+
+        // Pre-check read failure must never invoke write
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Err(PersonalFailure::Unavailable),
+                || panic!("read failure must not attempt overwrite")),
+            CopyReply::Failure(Retry),
+        );
+
+        // Target vanished or became ambiguous before write -> Stale, never writes
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(Vec::new()),
+                || panic!("missing target must not attempt overwrite")),
+            CopyReply::Failure(Stale),
+        );
+        let mut second = existing.clone();
+        second.id = 12;
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(vec![existing.clone(), second]),
+                || panic!("ambiguous duplicate must not attempt overwrite")),
+            CopyReply::Failure(Stale),
+        );
+
+        // Write failure with exact old record still readable -> Retry
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(vec![existing.clone()]),
+                || Err(PersonalFailure::Unavailable)),
+            CopyReply::Failure(Retry),
+        );
+
+        // Write failure when post-failure readback fails or sees changed record -> Unconfirmed
+        let read_calls = Cell::new(0);
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || {
+                    read_calls.set(read_calls.get() + 1);
+                    if read_calls.get() == 1 { Ok(vec![existing.clone()]) } else { Err(PersonalFailure::Unavailable) }
+                },
+                || Err(PersonalFailure::Unavailable)),
+            CopyReply::Failure(Unconfirmed),
+        );
+
+        // Conflict / Invalid map cleanly
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(vec![existing.clone()]), || Err(PersonalFailure::Conflict)),
+            CopyReply::Failure(Stale),
+        );
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || true,
+                || Ok(vec![existing.clone()]), || Err(PersonalFailure::Invalid)),
+            CopyReply::Failure(Invalid),
+        );
+
+        // Revoked lease before start never reads or writes
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || false,
+                || panic!("revoked lease must not read"),
+                || panic!("revoked lease must not write")),
+            CopyReply::Failure(Stale),
+        );
+
+        // Lease revoked right after write returns Unconfirmed, never Saved
+        let alive = Cell::new(true);
+        assert_eq!(
+            overwrite_copy_with(&scope, &existing, "ARENA", || alive.get(),
+                || Ok(vec![existing.clone()]),
+                || { alive.set(false); Ok(updated.clone()) }),
+            CopyReply::Failure(Unconfirmed),
+        );
+    }
+
+    #[test]
+    fn m28u_overwrite_confirm_frame_guard_scope_isolation_and_cancel_return() {
+        let visit = Visit { owner: 7, game: 42, opened: 91 };
+        let template = ControllerTemplateId::ALL.into_iter().find(|id| snapshot_template_supported(*id)).unwrap();
+        let scope = PersonalScope {
+            owner: visit.owner, app: visit.game,
+            device: PersonalDevice { id: "fixture".into(), backend: "SDL3".into(), vendor: 1, product: 2 },
+        };
+        let mut other_game = scope.clone();
+        other_game.app = 43;
+        let existing = PersonalTemplate {
+            id: 5, revision: 1, scope: scope.clone(),
+            origin: PersonalOrigin { choice: BindingChoice::Auto, revision: 4, document: LayoutDocument::automatic().write() },
+            content: PersonalContent::Preview(GameControllerLayout::for_app(scope.app, template)),
+        };
+        let confirm = OverwriteConfirm {
+            existing,
+            title: template.name_en().to_owned(),
+            confirm_after: 10,
+        };
+        assert!(!confirm.deliberate(10));
+        assert!(confirm.deliberate(11));
+        assert!(confirm.matches(&scope, template.name_en()));
+        assert!(!confirm.matches(&other_game, template.name_en()));
+        assert!(!confirm.matches(&scope, "Edited Title"));
+
+        let proof = Arc::new(PersonalProof {
+            visit, scope, choice: BindingChoice::Auto, revision: 4,
+            document: LayoutDocument::automatic(), endpoint: None, live_scope: serde_json::json!({}),
+            actor_login: 11, ui_login: 12, preferences: 3, root: PathBuf::new(),
+        });
+        let mut picker = Picker {
+            view: View::TemplatePreview(template), epoch: 9, displayed: Some(9),
+            template_copy: Some(TemplateCopy {
+                opener: TemplateCopyReturn { source: TemplateCopySource::Official(template), proof, epoch: 9, scroll: 220.0 },
+                title: template.name_en().to_owned(), keyboard: None, after: 4,
+                failure: Some(templates::PersonalCopyFailure::Duplicate),
+                overwrite: Some(confirm), pending: None,
+            }),
+            ..Picker::default()
+        };
+        assert!(picker.back());
+        assert!(picker.template_copy.is_none());
+        assert!(picker.view == View::TemplatePreview(template));
+        assert_eq!(picker.template_copy_return.as_ref().unwrap().scroll, 220.0);
+        assert!(picker.back()); // duplicate Back before preview repaints
+        assert!(picker.view == View::TemplatePreview(template));
+        picker.switch(View::Templates);
+        assert!(picker.template_copy_return.is_none());
+    }
+
+    #[test]
     fn w52_template_copy_b_consumes_draft_before_leaving_the_original_preview() {
         let visit = Visit { owner: 7, game: 42, opened: 91 };
         let template = ControllerTemplateId::ALL.into_iter().find(|id| snapshot_template_supported(*id)).unwrap();
@@ -1171,7 +1594,7 @@ mod tests {
             template_copy: Some(TemplateCopy {
                 opener: TemplateCopyReturn { source: TemplateCopySource::Official(template), proof, epoch: 9, scroll: 135.0 },
                 title: "fixture".into(), keyboard: None, after: 4,
-                failure: Some(templates::PersonalCopyFailure::Retry), pending: None,
+                failure: Some(templates::PersonalCopyFailure::Retry), overwrite: None, pending: None,
             }), ..Picker::default() };
         assert!(picker.back());
         assert!(picker.template_copy.is_none());

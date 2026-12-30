@@ -339,9 +339,11 @@ pub(crate) fn runtime_mounted_language<'a>(
     install_dir: &std::path::Path,
     mounted: &'a crate::ipc::LanguageContent,
 ) -> Option<&'a str> {
-    if owner == 0 || login == 0 || app == 0 || mounted.owner != Some(owner)
+    if owner == 0 || login == 0 || app == 0 || install_dir.as_os_str().is_empty()
+        || mounted.owner != Some(owner)
         || mounted.app_id != app || mounted.install_dir.as_path() != install_dir
         || mounted.build == 0 || mounted.depots.is_empty()
+        || mounted.depots.iter().any(|&(id, gid)| id == 0 || gid == 0)
     {
         return None;
     }
@@ -808,5 +810,61 @@ mod tests {
         assert_eq!(resolve(Some(&app), "", Some("custom_pack"), Some("schinese")).current, "custom_pack");
         assert_eq!(for_runtime(Some(&app), Some("custom_pack"), Some("schinese")).current, "english");
         assert_eq!(for_runtime(None, Some("german"), Some("schinese")).available, ["german"]);
+    }
+
+    #[test]
+    fn m28u_launch_readback_survives_missing_content_locale_switch_and_relogin() {
+        let app = title(&["english", "schinese", "japanese"]);
+        let copy_a = std::path::Path::new("card-a/steamapps/common/title");
+        let copy_b = std::path::Path::new("card-b/steamapps/common/title");
+        let mounted_a = crate::ipc::LanguageContent {
+            app_id: 42,
+            owner: Some(11),
+            install_dir: copy_a.to_path_buf(),
+            branch: "public".into(),
+            build: 10,
+            mounted: Some("japanese".into()),
+            platform: Some("linux".into()),
+            depots: vec![(3, 30)],
+        };
+
+        // Re-login for the same owner preserves exact-copy mount readback;
+        // another owner, another copy, empty path, or zero depot/manifest
+        // never supplies a mounted language.
+        for login in [21_u64, 22, 99] {
+            let lang = runtime_mounted_language(11, login, 42, copy_a, &mounted_a);
+            assert_eq!(lang, Some("japanese"));
+            for ui in ["en-US", "english", "zh-CN", "schinese", "zh-TW"] {
+                assert_eq!(for_runtime(Some(&app), lang, Some(ui)).current, "japanese");
+                assert_eq!(for_runtime(None, lang, Some(ui)).current, "japanese");
+                assert_eq!(resolve(None, "schinese", lang, Some(ui)).current, "schinese");
+            }
+        }
+        assert_eq!(runtime_mounted_language(12, 22, 42, copy_a, &mounted_a), None);
+        assert_eq!(runtime_mounted_language(11, 22, 42, copy_b, &mounted_a), None);
+        assert_eq!(runtime_mounted_language(11, 0, 42, copy_a, &mounted_a), None);
+        let empty_path = crate::ipc::LanguageContent { install_dir: std::path::PathBuf::new(), ..mounted_a.clone() };
+        assert_eq!(runtime_mounted_language(11, 22, 42, std::path::Path::new(""), &empty_path), None);
+        for bad_depots in [vec![(0, 30)], vec![(3, 0)], vec![]] {
+            let corrupt = crate::ipc::LanguageContent { depots: bad_depots, ..mounted_a.clone() };
+            assert_eq!(runtime_mounted_language(11, 22, 42, copy_a, &corrupt), None);
+        }
+
+        // When mounted content is missing, explicit override still wins and
+        // otherwise falls back cleanly through UI locale -> main language.
+        let no_zh = title(&["english", "french"]);
+        for (ui, expected_app, expected_no_zh) in [
+            ("zh-CN", "schinese", "english"),
+            ("zh-TW", "schinese", "english"),
+            ("en-US", "english", "english"),
+            ("english", "english", "english"),
+        ] {
+            assert_eq!(for_runtime(Some(&app), None, Some(ui)).current, expected_app);
+            assert_eq!(for_runtime(Some(&no_zh), None, Some(ui)).current, expected_no_zh);
+            assert_eq!(resolve(Some(&no_zh), "japanese", None, Some(ui)).current, "japanese");
+        }
+        let no_en = title(&["koreana", "french"]);
+        assert_eq!(for_runtime(Some(&no_en), None, Some("zh-CN")).current, "koreana");
+        assert_eq!(for_runtime(Some(&no_en), None, Some("en-US")).current, "koreana");
     }
 }

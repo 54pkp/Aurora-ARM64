@@ -102,9 +102,16 @@ pub enum GyroActivation {
     StickTouch,
     BackPaddle,
     ButtonHold,
+    /// The assigned physical button must be observed released, not merely
+    /// absent from an unavailable or stale sample.
+    ButtonNotHeld,
 }
 
 impl GyroActivation {
+    pub const fn requires_button(self) -> bool {
+        matches!(self, Self::ButtonHold | Self::ButtonNotHeld)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::AlwaysOn => "Always On",
@@ -113,6 +120,7 @@ impl GyroActivation {
             Self::StickTouch => "Thumbstick Touch",
             Self::BackPaddle => "Back Grip Paddle",
             Self::ButtonHold => "Button Hold",
+            Self::ButtonNotHeld => "Released",
         }
     }
 }
@@ -228,7 +236,9 @@ impl Default for GyroConfig {
 
 impl GyroConfig {
     pub(super) fn activation_active(self, trigger: GyroTriggerState) -> bool {
-        (self.activation != GyroActivation::ButtonHold || valid_activation_button(self.activation_button_mask))
+        (!self.activation.requires_button() || valid_activation_button(self.activation_button_mask))
+            && (self.activation != GyroActivation::ButtonNotHeld
+                || trigger.observed_button_mask == self.activation_button_mask)
             && trigger.is_active(self.activation, self.trigger_threshold)
     }
 
@@ -329,6 +339,9 @@ pub struct GyroTriggerState {
     pub back_paddle: bool,
     /// Assigned activation button held.
     pub button_hold: bool,
+    /// Exact physical bit sampled for the configured activation. Zero is no
+    /// observation; a default or another button is never a release proof.
+    pub observed_button_mask: u16,
 }
 
 impl GyroTriggerState {
@@ -338,13 +351,17 @@ impl GyroTriggerState {
         stick_touch: bool,
         activation_button_mask: u16,
     ) -> Self {
+        let observed_button_mask = if valid_activation_button(activation_button_mask) {
+            activation_button_mask
+        } else { 0 };
         Self {
             left_trigger: sanitize_clamp(live.lt, 0.0, 1.0),
             right_trigger: sanitize_clamp(live.rt, 0.0, 1.0),
             stick_touch,
             back_paddle: live.paddles.iter().any(|&p| p),
-            button_hold: valid_activation_button(activation_button_mask)
-                && (live.raw_buttons & activation_button_mask) == activation_button_mask,
+            button_hold: observed_button_mask != 0
+                && (live.raw_buttons & observed_button_mask) == observed_button_mask,
+            observed_button_mask,
         }
     }
 
@@ -362,6 +379,8 @@ impl GyroTriggerState {
             GyroActivation::StickTouch => self.stick_touch,
             GyroActivation::BackPaddle => self.back_paddle,
             GyroActivation::ButtonHold => self.button_hold,
+            GyroActivation::ButtonNotHeld =>
+                valid_activation_button(self.observed_button_mask) && !self.button_hold,
         }
     }
 }
@@ -2851,6 +2870,52 @@ mod tests {
             assert_eq!(GyroConfig { activation_button_mask: mask, ..Default::default() }.clamped().activation_button_mask, 0);
             assert!(!GyroTriggerState::from_live_input(&live, false, mask).button_hold);
         }
+    }
+
+    #[test]
+    fn w53_m28u_reverse_hold_requires_exact_observed_raw_button_and_waits_fresh() {
+        let mask = 0x0200;
+        let other = 0x0100;
+        let released = GyroTriggerState::from_live_input(
+            &super::super::LiveInput { raw_buttons: 0, buttons: mask, ..Default::default() }, false, mask);
+        let held = GyroTriggerState::from_live_input(
+            &super::super::LiveInput { raw_buttons: mask, buttons: 0, ..Default::default() }, false, mask);
+        let wrong = GyroTriggerState::from_live_input(
+            &super::super::LiveInput::default(), false, other);
+        let unavailable = GyroTriggerState::default();
+        assert_eq!(released.observed_button_mask, mask);
+        assert!(held.button_hold && !released.button_hold);
+        for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsRightStick] {
+            let cfg = GyroConfig { behavior, activation: GyroActivation::ButtonNotHeld,
+                activation_button_mask: mask, deadzone_deg_s: 0., ..Default::default() };
+            assert!(cfg.activation_active(released));
+            for invalid in [held, wrong, unavailable] {
+                assert!(!cfg.activation_active(invalid));
+            }
+            for mask in [0, 0x0300, 0x0800] {
+                assert!(!GyroConfig { activation_button_mask: mask, ..cfg }.activation_active(released));
+            }
+            let mut aim = AimStream::default();
+            assert!(aim.configure(42, Some(cfg), GyroBias::default()));
+            assert!(!aim.admit_scoped_live(true,false,true,released));
+            assert!(!aim.admit_scoped_live(true,true,false,released));
+            assert!(aim.admit_scoped_live(true,true,true,released));
+            assert!(!aim.admit_scoped_live(true,true,true,held));
+            if behavior == GyroBehavior::AsRightStick {
+                assert_eq!(aim.gamepad(Some([0.,90.,0.]),held),Some(GyroOutput::Inactive));
+            }
+            assert!(!aim.admit_scoped_live(true,true,true,released));
+            assert!(aim.admit_scoped_live(true,true,true,released));
+            assert!(!aim.admit_scoped_live(false,true,true,released));
+            assert!(!aim.admit_scoped_live(true,true,true,unavailable));
+            assert_eq!(serde_json::from_str::<GyroConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(),cfg);
+            let forward = GyroConfig{activation:GyroActivation::ButtonHold,..cfg};
+            assert!(!forward.activation_active(released));
+            assert!(forward.activation_active(held));
+        }
+        let old:GyroConfig=serde_json::from_str(r#"{"activation":"ButtonHold"}"#).unwrap();
+        assert_eq!(old.activation, GyroActivation::ButtonHold);
+        assert_eq!(old.activation_button_mask,0);
     }
 
     #[test]

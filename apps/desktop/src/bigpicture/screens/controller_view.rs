@@ -55,9 +55,9 @@ fn activation_caption_key(activation: GyroActivation) -> &'static str {
 pub(super) fn activation_label(gate:Option<ScopedGyroGate>)->String {
     match gate {
         None=>t!("Inherit").into(),
-        Some(g) if g.activation==GyroActivation::ButtonHold=>{
+        Some(g) if g.activation.requires_button()=>{
             let button=activation_buttons().iter().find(|(_,mask)|*mask==g.button_mask).map(|(label,_)|i18n::tr(label)).unwrap_or(t!("Unknown"));
-            format!("{}: {}",t!("Button Hold"),button)
+            format!("{}: {}",i18n::tr(activation_caption_key(g.activation)),button)
         }
         Some(g)=>i18n::tr(activation_caption_key(g.activation)).into(),
     }
@@ -1379,6 +1379,7 @@ mod tests {
             GyroActivation::RightTriggerPull,
             GyroActivation::BackPaddle,
             GyroActivation::ButtonHold,
+            GyroActivation::ButtonNotHeld,
         ] {
             assert_eq!(activation_caption_key(activation), activation.label());
         }

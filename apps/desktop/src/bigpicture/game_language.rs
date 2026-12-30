@@ -566,7 +566,7 @@ pub(super) fn choice_epoch(bp: &BigPicture, f: &Frame<'_>, id: AppId) -> Id {
     let build = choice_epoch_build(&bp.manage, id);
     Id::new((
         preference_scope(f, id), f.app.state.online(), f.app.state.has_current_catalog_license(id),
-        copy.map(|g| (g.app_id, &g.library, &g.install_dir)),
+        copy.map(|g| (g.app_id, &g.library, &g.install_dir, std::mem::discriminant(&g.state))),
         build,
         receipt.map(|(r, platform)| (&r.mounted, &r.depots, &r.platform, platform)),
     ))
@@ -661,6 +661,10 @@ fn readiness(bp: &BigPicture, ui: &Ui, visit: Id, rows: Id, empty: bool) -> (boo
     result
 }
 
+fn ui_presentation_stamp(lang: i18n::Lang, text_pct: u8) -> (u8, u8) {
+    (lang as u8, text_pct)
+}
+
 fn deliberate_activate(ready: bool, activated: bool, moved: bool, already_focused: bool, clicked: bool) -> bool {
     ready && activated && !moved && (already_focused || clicked)
 }
@@ -734,7 +738,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let readbacks: Vec<_> = std::iter::once("").chain(options.iter().map(String::as_str))
         .map(|code| choice_readback(bp, f, id, code, mounted.as_deref())).collect();
     let epoch = choice_epoch(bp, f, id);
-    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status, epoch, &readbacks));
+    let ui_stamp = ui_presentation_stamp(
+        i18n::language(),
+        super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
+    );
+    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry, job.status, epoch, &readbacks, ui_stamp));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -1343,9 +1351,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let eligible = !retired && f.app.state.has_current_catalog_license(update.id)
         && update.can_download(online, scope, current.as_ref().ok());
     let hold = current.err().and_then(ReviewChange::hold);
-    // A catalog title refresh is visible immediately; never accept input left
-    // over from the preceding title or a no-longer-applicable review.
-    let rows = review.with((&title, eligible));
+    // A catalog title refresh or UI locale/text-scale switch is visible
+    // immediately; never accept input left over from the preceding layout.
+    let ui_stamp = ui_presentation_stamp(
+        i18n::language(),
+        super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
+    );
+    let rows = review.with((&title, eligible, ui_stamp));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
@@ -2225,5 +2237,33 @@ mod tests {
             Some(&(1002, "public".to_owned()))
         );
         assert_eq!(choice_epoch_build(&manage, 43), None);
+    }
+
+    #[test]
+    fn m28u_locale_switch_and_text_scale_invalidate_staged_review_and_readiness() {
+        let visit = Id::unique(("language-list-locale-switch", 42_u32));
+        let base = visit.with(("schinese", "public"));
+        let en_100 = base.with(ui_presentation_stamp(i18n::Lang::English, 100));
+        let zh_100 = base.with(ui_presentation_stamp(i18n::Lang::SimplifiedChinese, 100));
+        let zh_125 = base.with(ui_presentation_stamp(i18n::Lang::SimplifiedChinese, 125));
+        assert_ne!(en_100, zh_100);
+        assert_ne!(zh_100, zh_125);
+
+        let before = Shown { frame: 20, visit, rows: en_100, empty: false };
+        let steady = Shown { frame: 21, visit, rows: en_100, empty: false };
+        assert_eq!(steady.follows(Some(before)), (true, false));
+
+        // Switching UI language between English and Simplified Chinese or
+        // changing text scale resets readiness and drops any staged review.
+        let staged = PreferenceReview::stage(en_100, 2, 21);
+        assert_eq!(staged.confirmed(en_100, 22), Some(2));
+        let switched = Shown { frame: 22, visit, rows: zh_100, empty: false };
+        assert_eq!(switched.follows(Some(steady)), (false, false));
+        assert_eq!(staged.index(zh_100), None);
+        assert_eq!(staged.confirmed(zh_100, 22), None);
+
+        let scaled = Shown { frame: 23, visit, rows: zh_125, empty: false };
+        assert_eq!(scaled.follows(Some(switched)), (false, false));
+        assert_eq!(PreferenceReview::stage(zh_100, 2, 22).confirmed(zh_125, 23), None);
     }
 }

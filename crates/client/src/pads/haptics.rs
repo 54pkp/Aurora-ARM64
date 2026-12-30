@@ -327,6 +327,48 @@ struct DiagnosticPulseScope {
     transport: super::ConnectionKind,
     ids: (u16, u16),
     generation: Option<(u32, Instant)>,
+    permit: DiagnosticGainPermit,
+}
+
+/// The diagnostic is bound to the actual admitted motor gain, not just a
+/// boolean "on". A policy transition retires its receipt even if settings
+/// return to their previous value before the reader's next poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiagnosticGainPermit {
+    revision: u64,
+    motors: (u16, u16),
+}
+
+static DIAGNOSTIC_GAIN_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn advance_gain_revision(revision: &std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering;
+    let _ = revision.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+}
+
+/// Called under the actual configuration writer's lock, before publication.
+pub(super) fn diagnostic_gain_changed() {
+    advance_gain_revision(&DIAGNOSTIC_GAIN_REVISION);
+}
+
+/// Only actual policy changes revoke a scoped diagnostic. Editing another
+/// calibration field (stick/gyro/layout) must not invent a motor transition.
+pub(super) fn diagnostic_calibration_policy_changed(
+    old: &super::ControllerSettings, new: &super::ControllerSettings,
+) -> bool {
+    if old.calibration.rumble_enabled != new.calibration.rumble_enabled { return true; }
+    if !old.calibration.rumble_enabled { return false; }
+    old.device_calibrations.keys().chain(new.device_calibrations.keys()).any(|key|
+        old.calibration_for(key).rumble_enabled != new.calibration_for(key).rumble_enabled)
+}
+
+impl DiagnosticGainPermit {
+    fn capture(before: u64, after: u64, enabled: bool, rumble: RumbleConfig) -> Option<Self> {
+        let motors = rumble.test_motors(enabled);
+        (before == after && after != u64::MAX && motors != (0, 0))
+            .then_some(Self { revision: after, motors })
+    }
 }
 
 fn live_pulse_generation(id: &str) -> Option<(u32, Instant)> {
@@ -345,16 +387,25 @@ pub fn diagnostic_pulse_allowed(pad: &super::DetectedController) -> bool {
 
 /// Read the saved permissions and intensity; this does not probe hardware.
 pub fn diagnostic_rumble_enabled(vendor: u16, product: u16, name: &str) -> bool {
+    diagnostic_gain_permit(vendor, product, name).is_some()
+}
+
+fn diagnostic_gain_permit(vendor: u16, product: u16, name: &str) -> Option<DiagnosticGainPermit> {
+    use std::sync::atomic::Ordering;
+    let before = DIAGNOSTIC_GAIN_REVISION.load(Ordering::Acquire);
     let key = super::device_calibration_key(vendor, product, name);
     let enabled = {
         let settings = super::settings_lock().lock().unwrap_or_else(|e| e.into_inner());
         settings.calibration.rumble_enabled && settings.calibration_for(&key).rumble_enabled
     };
-    diagnostic_gain_allowed(enabled, super::ergonomics().rumble)
+    let rumble = super::ergonomics().rumble;
+    let after = DIAGNOSTIC_GAIN_REVISION.load(Ordering::Acquire);
+    DiagnosticGainPermit::capture(before, after, enabled, rumble)
 }
 
+#[cfg(test)]
 fn diagnostic_gain_allowed(enabled: bool, rumble: RumbleConfig) -> bool {
-    enabled && rumble.test_motors(enabled) != (0, 0)
+    DiagnosticGainPermit::capture(1, 1, enabled, rumble).is_some()
 }
 
 impl DiagnosticPulseScope {
@@ -369,6 +420,7 @@ impl DiagnosticPulseScope {
             transport: pad.connection,
             ids: (pad.vendor_id, pad.product_id),
             generation,
+            permit: diagnostic_gain_permit(pad.vendor_id, pad.product_id, &pad.name)?,
         })
     }
 
@@ -389,7 +441,7 @@ impl DiagnosticPulseScope {
         // The portable fallback still carries the producer's per-open ID;
         // a published route must also retain its actual continuous generation.
         live_pulse_generation(id) == self.generation
-            && diagnostic_rumble_enabled(self.ids.0, self.ids.1, &self.name)
+            && diagnostic_gain_permit(self.ids.0, self.ids.1, &self.name) == Some(self.permit)
     }
 }
 
@@ -400,13 +452,13 @@ pub fn request_diagnostic_pulse(
     observed_generation: Option<u32>,
 ) -> Option<DiagnosticPulseTicket> {
     let scope = DiagnosticPulseScope::from_observation(pad, observed_generation)?;
-    if !scope.is_current(&pad.id) {
-        return None;
-    }
     let stamp;
     let requested_at;
     {
         let mut pulses = super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner());
+        if !scope.is_current(&pad.id) {
+            return None;
+        }
         requested_at = Instant::now();
         stamp = pulses.request_inner(&pad.id, requested_at, Some(scope))?;
     }
@@ -480,6 +532,15 @@ impl InstancePulses {
 
     fn request_inner(&mut self, id: &str, now: Instant, scope: Option<DiagnosticPulseScope>) -> Option<PulseStamp> {
         self.entries.retain(|_, entry| entry.age(now).is_some_and(|age| age.as_secs() < 8));
+        // An explicit new scoped request may replace a retired policy or
+        // connection, but never shorten the original 350ms physical cooldown.
+        // Keep legacy Identify requests independent of scoped cancellation.
+        if let Some(new) = scope.as_ref()
+            && let Some(entry) = self.entries.get_mut(id)
+            && entry.scope.as_ref().is_some_and(|old| old != new)
+        {
+            entry.cancel();
+        }
         if self.entries.get(id).is_some_and(|entry| {
             entry.age(now).is_some_and(|elapsed| elapsed.as_millis() < 350)
                 || entry.pending(now)
@@ -552,6 +613,18 @@ impl InstancePulses {
 
     pub(super) fn source(&self, stamp: PulseStamp, now: Instant) -> Option<MotorSource> {
         let (id, _) = self.entries.iter().find(|(_, entry)| entry.stamp == stamp)?;
+        self.source_for(id, stamp, now)
+    }
+
+    /// The reader's frame may have cached an older gain before admission.
+    /// Recheck the payload as well as the exact stamp at driver submission.
+    pub(super) fn source_with_motors(&self, stamp: PulseStamp, now: Instant,
+        motors: (u16, u16),
+    ) -> Option<MotorSource> {
+        let (id, entry) = self.entries.iter().find(|(_, entry)| entry.stamp == stamp)?;
+        if entry.scope.as_ref().is_some_and(|scope| scope.permit.motors != motors) {
+            return None;
+        }
         self.source_for(id, stamp, now)
     }
 
@@ -717,7 +790,8 @@ fn w52_motor_receipt_requires_exact_accepted_scoped_stamp_not_pending_or_legacy(
     use std::time::Duration;
     let start = Instant::now();
     let scope = || DiagnosticPulseScope { name: "Twin".into(), backend: "SDL3",
-        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, start)) };
+        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, start)),
+        permit: DiagnosticGainPermit { revision: 1, motors: (0x4000, 0x4000) } };
     let mut queue = InstancePulses::default();
     let stamp = queue.request_inner("route", start, Some(scope())).unwrap();
     let ticket = DiagnosticPulseTicket { id: "route".into(), stamp, requested_at: start };
@@ -743,6 +817,7 @@ fn w52_retired_diagnostic_ticket_cannot_cancel_or_read_a_replacement() {
     let scope = |generation, since| DiagnosticPulseScope {
         name: "Twin".to_owned(), backend: "SDL3", transport: super::ConnectionKind::Wired,
         ids: (1, 2), generation: Some((generation, since)),
+        permit: DiagnosticGainPermit { revision: 1, motors: (0x4000, 0x4000) },
     };
     let mut queue = InstancePulses::default();
     let id = "same-input-id".to_owned();
@@ -775,7 +850,8 @@ fn w52_retired_diagnostic_ticket_cannot_cancel_or_read_a_replacement() {
 fn w52_sleep_retires_scoped_queue_claims_and_receipts_without_touching_identify_or_game() {
     let now = Instant::now();
     let scope = || DiagnosticPulseScope { name: "Twin".into(), backend: "SDL3",
-        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, now)) };
+        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, now)),
+        permit: DiagnosticGainPermit { revision: 1, motors: (0x4000, 0x4000) } };
     let mut queue = InstancePulses::default();
     let accepted = queue.request_inner("accepted", now, Some(scope())).unwrap();
     let claimed = queue.request_inner("claimed", now, Some(scope())).unwrap();
@@ -836,6 +912,82 @@ fn w52_sleep_retires_scoped_queue_claims_and_receipts_without_touching_identify_
     queue.record(pending, true, later);
     assert!(queue.ticket_entry(&DiagnosticPulseTicket { id: "pending".into(), stamp: fresh, requested_at: later })
         .unwrap().pending(later));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_new_gain_permission_retires_a_claim_but_preserves_cooldown() {
+    let at = Instant::now();
+    let scope = |revision| DiagnosticPulseScope { name: "Twin".into(), backend: "SDL3",
+        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, at)),
+        permit: DiagnosticGainPermit { revision, motors: (164, 164) } };
+    let mut queue = InstancePulses::default();
+    let old = queue.request_inner("route", at, Some(scope(1))).unwrap();
+    assert_eq!(queue.take(at)["route"], old);
+    let later = at + Duration::from_millis(349);
+    assert!(queue.request_inner("route", later, Some(scope(3))).is_none());
+    queue.record(old, true, later);
+    assert!(queue.accepted_entry(old, later).is_none());
+    assert_eq!(queue.feedback("route", later), Some(PulseFeedback::NotDelivered));
+    let ready = at + Duration::from_millis(350);
+    let new = queue.request_inner("route", ready, Some(scope(3))).unwrap();
+    assert_ne!(new, old);
+    queue.record(old, true, ready);
+    assert_eq!(queue.take(ready)["route"], new);
+    assert_eq!(queue.feedback("route", ready), Some(PulseFeedback::Requested));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_diagnostic_gain_revision_changes_only_for_effective_motor_policy() {
+    let base = super::ControllerSettings::default();
+    let mut next = base.clone();
+    next.calibration.left_deadzone = 0.3;
+    next.set_device_calibration("twin", super::PadCalibration { gyro_sensitivity: 0.5,
+        ..base.calibration });
+    assert!(!diagnostic_calibration_policy_changed(&base, &next));
+    next.set_device_calibration("twin", super::PadCalibration { rumble_enabled: false,
+        ..base.calibration });
+    assert!(diagnostic_calibration_policy_changed(&base, &next));
+    assert!(diagnostic_calibration_policy_changed(&next, &base));
+    let mut disabled = next.clone();
+    disabled.calibration.rumble_enabled = false;
+    assert!(diagnostic_calibration_policy_changed(&next, &disabled));
+    let mut disabled_removed = disabled.clone();
+    disabled_removed.device_calibrations.clear();
+    assert!(!diagnostic_calibration_policy_changed(&disabled, &disabled_removed));
+    assert!(diagnostic_calibration_policy_changed(&disabled_removed, &base));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_diagnostic_gain_permit_distinguishes_low_off_and_policy_aba() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let revision = AtomicU64::new(1);
+    let cfg = RumbleConfig { intensity_pct: 1, ui_haptics: HapticUiStrength::Off,
+        ..RumbleConfig::default() };
+    let take = |enabled, rumble| {
+        let stamp = revision.load(Ordering::Acquire);
+        DiagnosticGainPermit::capture(stamp, stamp, enabled, rumble)
+    };
+    let low = take(true, cfg).unwrap();
+    assert_eq!(low.motors, (164, 164));
+    assert_eq!(take(true, RumbleConfig { ui_haptics: HapticUiStrength::High, ..cfg }), Some(low));
+    assert!(take(false, cfg).is_none());
+    assert!(take(true, RumbleConfig { enabled: false, ..cfg }).is_none());
+    assert!(take(true, RumbleConfig { intensity_pct: 0, ..cfg }).is_none());
+    advance_gain_revision(&revision);
+    assert!(take(false, cfg).is_none());
+    advance_gain_revision(&revision);
+    let restored = take(true, cfg).unwrap();
+    assert_ne!(low, restored);
+    assert_eq!(low.motors, restored.motors);
+    assert!(DiagnosticGainPermit::capture(1, 3, true, cfg).is_none());
+    revision.store(u64::MAX - 1, Ordering::Release);
+    advance_gain_revision(&revision);
+    advance_gain_revision(&revision);
+    assert_eq!(revision.load(Ordering::Acquire), u64::MAX);
+    assert!(take(true, cfg).is_none());
 }
 
 #[cfg(test)]
