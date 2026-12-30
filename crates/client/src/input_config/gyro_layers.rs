@@ -158,7 +158,14 @@ impl Lease {
         current: &CurrentAction, generation: u64) -> Option<&'a RuntimeActionReceipt> {
         let (device, since) = crate::pads::gyro_action_generation(source)?;
         let now = Instant::now();
-        let fg = foreground_current(runtime, current.proof.app, now)?;
+        // Read-side consumers must not wait for the selector while holding the
+        // runtime (or native output) guard. Match the same foreground checks.
+        let selected = APP_BINDINGS.get()?.try_lock().ok()?;
+        let app = current.proof.app;
+        let selection = (selected.revisions.get(&app).copied().unwrap_or(0),
+            selected.choices.get(&app).cloned().unwrap_or_default());
+        let fg = checked_foreground(runtime, app, active_game_app_id(),
+            ACTIVE_ACTIVATION.load(Acquire), &selection, now)?;
         if !same_publication(&fg, current) { return None; }
         let receipt = runtime.native.get(&device)?;
         (receipt.at >= since && receipt.native_matches(current, device, generation, index, now))
@@ -167,7 +174,41 @@ impl Lease {
 
     pub(super) fn current(&self, runtime: &ActionRuntime, current: &CurrentAction, generation: u64) -> bool {
         Self::read(&self.source, self.index, runtime, current, generation)
-            .is_some_and(|r| r.layer_epoch == self.epoch && r.observation.layers == self.stack)
+            .is_some_and(|r| self.matches_observation(r.layer_epoch, &r.observation.layers))
+    }
+
+    fn matches_observation(&self, epoch: u64, layers: &[String]) -> bool {
+        epoch == self.epoch && layers == self.stack.as_slice()
+    }
+}
+
+impl NativeRoute {
+    /// Keep the already admitted layer's exact source and epoch, not an
+    /// independently resolved replacement. Weak publication ownership cannot
+    /// extend the lifetime of a retiring foreground/layout.
+    pub(crate) fn native_gyro_layer_witness(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let lease = self.gyro_layer_lease.clone()?;
+        let launch = Arc::downgrade(&self.current.launch);
+        let proof = Arc::downgrade(&self.current.proof);
+        let active_epoch = self.current.active_epoch;
+        let generation = self.generation.3;
+        Some(Arc::new(move || {
+            let (Some(launch), Some(proof)) = (launch.upgrade(), proof.upgrade()) else { return false; };
+            let current = CurrentAction { launch, proof, active_epoch };
+            ACTION_RUNTIME.get().and_then(|lock| lock.try_lock().ok())
+                .is_some_and(|runtime| lease.current(&runtime, &current, generation))
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_native_gyro_layer_witness(
+        epoch: u64, stack: Vec<String>, observed: Arc<Mutex<Option<(u64, Vec<String>)>>>,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        // Synthetic observation only; deliberately not a source, foreground,
+        // config or device grant. Exercise the production epoch/stack matcher.
+        let lease = Lease { source: Value::Null, index: 0, stack, epoch };
+        Arc::new(move || observed.try_lock().ok().is_some_and(|runtime|
+            runtime.as_ref().is_some_and(|(epoch, stack)| lease.matches_observation(*epoch, stack))))
     }
 }
 

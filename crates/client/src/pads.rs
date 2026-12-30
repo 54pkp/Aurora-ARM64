@@ -2700,8 +2700,81 @@ struct NativeReadGate {
     owner:u64, login:u64, pid:u32, born:u64, epoch:u64,
     current:std::sync::Arc<dyn Fn()->bool + Send + Sync>,
 }
-#[derive(Clone,Copy)]
-struct NativeRightSample {epoch:u64,device:u32,settings:(u64,u64),physical:[i16;2],axes:[i16;2],at:std::time::Instant}
+struct NativeRightSample {
+    epoch:u64,device:u32,settings:(u64,u64),physical:[i16;2],axes:[i16;2],at:std::time::Instant,
+    layer_current: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// Final projection of an already authenticated sample. The native IPC reader
+/// must revalidate the exact layer witnessed by the producer, even if the
+/// settings revision and the report's original 20ms lifetime have not changed.
+fn native_right_sample_frame(
+    sample: &NativeRightSample,
+    settings: impl FnOnce() -> Option<(u64,u64)>,
+    now: impl FnOnce() -> std::time::Instant,
+    expires: std::time::Instant,
+) -> Option<(u64,u32,[i16;2],[i16;2],u32)> {
+    if !odin_gyro::analog_consumer::native_settings_match(sample.settings, settings())
+        || sample.layer_current.as_ref().is_some_and(|current| !current()) { return None; }
+    let now = now();
+    if now >= expires { return None; }
+    let left = std::time::Duration::from_millis(20).checked_sub(now.checked_duration_since(sample.at)?)?;
+    let us = u32::try_from(left.as_micros()).ok()?;
+    let axes = if sample.physical == [0,0] { sample.axes } else { sample.physical };
+    (us > 0).then_some((sample.epoch,sample.device,sample.physical,axes,us))
+}
+
+#[cfg(test)]
+#[path = "../../steamclient/src/native_right_wire.rs"]
+mod native_layer_test_wire;
+
+#[cfg(test)]
+#[test]
+fn native_right_sample_rechecks_exact_layer_before_wire_read_even_within_report_ttl() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use native_layer_test_wire as wire;
+    let at = Instant::now();
+    let expires = at + Duration::from_millis(100);
+    let time = |ms| at + Duration::from_millis(ms);
+    let stack = |layer: &str| vec![layer.to_owned()];
+    let observed = Arc::new(Mutex::new(Some((1,stack("Aim")))));
+    let witness = |epoch, name| crate::input_config::NativeRoute::synthetic_native_gyro_layer_witness(
+        epoch,stack(name),Arc::clone(&observed));
+    let sample = NativeRightSample {
+        epoch:9, device:7, settings:(3,4), physical:[0,0], axes:[900,-700], at,
+        layer_current:Some(witness(1,"Aim")),
+    };
+    let read = |sample: &NativeRightSample, ms, revision| {
+        wire::selected([("right_joystick","joystick_move",1)].into_iter(), || {
+            let response = wire::make_response(wire::READ,(9,7),||true,||
+                native_right_sample_frame(sample,||revision,||time(ms),expires))?;
+            Some(wire::Axes::decode(&response,(9,7),Duration::ZERO)?.output)
+        })
+    };
+    assert_eq!(read(&sample,1,Some((3,4))),Some([900,-700]));
+    *observed.lock().unwrap()=Some((1,stack("Aim"))); // same-layer heartbeat retains proof
+    assert_eq!(read(&sample,2,Some((3,4))),Some([900,-700]));
+    {
+        let _busy = observed.lock().unwrap();
+        assert_eq!(read(&sample,3,Some((3,4))),None,"contended witness never blocks or sends cached aim");
+    }
+    *observed.lock().unwrap()=Some((2,stack("Off")));
+    assert_eq!(read(&sample,4,Some((3,4))),None,"layer retired before next SDL sample");
+    *observed.lock().unwrap()=Some((3,stack("Aim")));
+    assert_eq!(read(&sample,5,Some((3,4))),None,"returning stack must not resurrect epoch 1");
+    let mut next = NativeRightSample {
+        layer_current:Some(witness(3,"Aim")), at:time(6), ..sample
+    };
+    assert_eq!(read(&next,7,Some((3,4))),Some([900,-700]));
+    next.physical=[42,-17];
+    assert_eq!(read(&next,8,Some((3,4))),Some([42,-17]),"manual pair wins");
+    assert_eq!(read(&next,8,Some((3,5))),None,"settings still checked");
+    assert_eq!(read(&next,26,Some((3,4))),None,"original report TTL is exclusive");
+    *observed.lock().unwrap()=None;
+    assert_eq!(read(&next,9,Some((3,4))),None,"lost witness supplies no sample");
+}
+
 impl GyroForegroundLease {
     pub fn bind_native_right_reader(&self, owner:u64, login:u64, pid:u32, born:u64,
         current:std::sync::Arc<dyn Fn()->bool + Send + Sync>) {
@@ -2721,15 +2794,13 @@ pub(crate) fn native_right_frame(owner:u64,login:u64,app:u32,pid:u32)
     };
     if !gate() || !crate::verify_managed_launch_process(owner,login,app,session,pid,born) {return None;}
     let s=gyro_output_state().try_lock().ok()?;
-    let x=s.native_right?;let t=s.target.as_ref()?;let (d,_)=s.endpoint.as_ref()?;
+    let x=s.native_right.as_ref()?;let t=s.target.as_ref()?;let (d,_)=s.endpoint.as_ref()?;
     let now=std::time::Instant::now();
     if !gate() || t.expires<=now || x.epoch!=epoch || t.epoch!=epoch || t.session!=session
         || t.app!=app || t.device!=x.device || d.device_generation!=x.device || d.id!=t.id
-        || d.app!=app || active_game_app_id()!=app || inspection::active()
-        || !odin_gyro::analog_consumer::native_settings_match(x.settings,crate::input_config::native_gyro_read_revision(app)){return None;}
-    let left=std::time::Duration::from_millis(20).checked_sub(now.checked_duration_since(x.at)?)?;
-    let us=u32::try_from(left.as_micros()).ok()?;
-    (us>0).then_some((epoch,x.device,x.physical,x.axes,us))
+        || d.app!=app || active_game_app_id()!=app || inspection::active(){return None;}
+    native_right_sample_frame(x,||crate::input_config::native_gyro_read_revision(app),
+        std::time::Instant::now,t.expires)
 }
 impl Drop for GyroForegroundLease {
     fn drop(&mut self){
@@ -9506,7 +9577,8 @@ mod platform {
                                 let physical=[base.rx,base.ry];
                                 scope_guard.native_right=Some(super::NativeRightSample{epoch:t.epoch,device:o.launcher_id,settings,
                                     physical,axes:if physical==[0,0] && allow_right {[vstate.rx,vstate.ry]}else{physical},
-                                    at:stamp.received_at});
+                                    at:stamp.received_at,
+                                    layer_current:scoped_gyro.as_ref().and_then(|r|r.native_gyro_layer_witness())});
                             }
                             if target.is_some() && projected && *did_write {
                                 scope_guard.ack_virtual();
