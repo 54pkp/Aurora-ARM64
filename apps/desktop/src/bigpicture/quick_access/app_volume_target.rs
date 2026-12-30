@@ -1422,10 +1422,41 @@ const MISSING_TRACK_FOCUS_MAX:Duration=Duration::from_secs(8);
 struct MissingTrackFocus {
     id:Id,
     track:PulseTrackFocus,
+    receipt:PulseStreamReceipt,
     numeric_id:u32,
     owner:AudioScope,
     kind:BindingKind,
     deadline:Instant,
+}
+
+impl MissingTrackFocus {
+    fn conflicts_with(&self, stream: &AppAudioStream) -> bool {
+        if numeric_id(&stream.stream_id) != Some(self.numeric_id) {
+            return false;
+        }
+        fn differs<T: PartialEq>(old: Option<T>, new: Option<T>) -> bool {
+            matches!((old, new), (Some(old), Some(new)) if old != new)
+        }
+        // A torn sample cannot prove the old track, but known incompatible
+        // fields can disprove its logical anchor before full proof returns.
+        // Missing evidence itself is still a temporary unavailable sample.
+        let old = self.receipt;
+        if differs(old.game, stream.app_id)
+            || differs(old.process_pid, stream.secure_pid.filter(|pid| *pid > 1))
+        {
+            return true;
+        }
+        let Some(new) = stream.pulse_receipt else { return false; };
+        new.serial != self.track.serial
+            || new.focus_identity().is_some_and(|key| key != self.track)
+            || differs(old.process_pid, new.process_pid)
+            || differs(old.process_pid, new.secure_pid.filter(|pid| *pid > 1))
+            || differs(old.game, new.game)
+            || old.track_owner.zip(new.track_owner).is_some_and(|(old, new)| {
+                (new.daemon_cookie != 0 && old.daemon_cookie != new.daemon_cookie)
+                    || (new.process_start != 0 && old.process_start != new.process_start)
+            })
+    }
 }
 
 #[derive(Default)]
@@ -1443,7 +1474,7 @@ impl TrackFocusHold {
         if id!=row && (!matches!(&binding.kind,BindingKind::Mixer)
             || id!=qa_id(&format!("{}:mute",binding.row_key()))){return;}
         let Some(deadline)=now.checked_add(MISSING_TRACK_FOCUS_MAX)else{return;};
-        self.0=Some(MissingTrackFocus{id,track,numeric_id:binding.numeric_id,owner,kind:binding.kind.clone(),deadline});
+        self.0=Some(MissingTrackFocus{id,track,receipt:binding.receipt,numeric_id:binding.numeric_id,owner,kind:binding.kind.clone(),deadline});
     }
     fn remember_gate(&mut self,gate:&Gate,current:Option<Id>,now:Instant){
         let Some(b)=gate.displayed.as_ref()else{return;};
@@ -1457,9 +1488,7 @@ impl TrackFocusHold {
         self.prepare(current,now);
         let hold=self.0.as_ref()?;
         if latest.is_some_and(|p|p.owner!=Some(hold.owner) || (p.backend==StreamBackend::ObservedPulseSinkInput
-            && p.streams.iter().any(|s|numeric_id(&s.stream_id)==Some(hold.numeric_id)
-                && s.pulse_receipt.is_some_and(|r|r.serial!=hold.track.serial
-                    || r.focus_identity().is_some_and(|key|key!=hold.track))))){
+            && p.streams.iter().any(|s|hold.conflicts_with(s)))){
             self.0=None;
             return None;
         }
@@ -4143,6 +4172,107 @@ mod tests {
         hold.remember_gate(&gate,Some(mute_id),now+Duration::from_secs(7));
         assert!(hold.valid_missing(Some(mute_id),None,now+MISSING_TRACK_FOCUS_MAX).is_none(),
             "the sibling gain must not extend missing mute focus");
+    }
+
+    #[test]
+    fn m26s_missing_dedicated_focus_rejects_known_reuse_before_full_track_proof_returns() {
+        let raw = w37_secure_game_track(41, 74, 19, 38);
+        let streams = hotplug_tracks(&raw);
+        let live = w37_live_game(&streams);
+        let binding = select(Some(42), live).unwrap();
+        let id = binding.row_id();
+        let now = Instant::now();
+        let next = now + Duration::from_secs(1);
+        let mut hold = TrackFocusHold::default();
+        let moved = hotplug_tracks(&raw.replace("Sink: 9\n", "Sink: 11\n"));
+        hold.remember(&binding, Some(id), now);
+        assert_eq!(hold.valid_missing(Some(id), Some(w37_live_game(&moved)), next), Some(id));
+        assert_eq!(select(Some(42), w37_live_game(&moved)).unwrap().row_id(), id);
+
+        let mut incomplete = streams[0].clone();
+        incomplete.pulse_receipt.as_mut().unwrap().track_owner = None;
+        let same_name = hotplug_tracks(&w37_secure_game_track(55, 91, 20, 77)
+            .replace("steam.app_id = \"42\"", "steam.app_id = \"99\""));
+        assert_eq!(incomplete.app_name, same_name[0].app_name);
+        let interim = [same_name[0].clone(), incomplete.clone()];
+        assert_eq!(hold.valid_missing(Some(id), Some(w37_live_game(&interim)), next), Some(id));
+        assert!(select(Some(42), w37_live_game(&interim)).is_none(), "focus cannot arm a torn sample");
+
+        // Keep the reused numeric ID and serial, but vary independently
+        // reported identities while none can prove the old exact route.
+        for replacement in [
+            {
+                let mut row = incomplete.clone();
+                row.pulse_receipt.as_mut().unwrap().process_pid = Some(20);
+                row
+            },
+            {
+                let mut row = incomplete.clone();
+                row.secure_pid = Some(20);
+                row.pulse_receipt = None;
+                row
+            },
+            {
+                let mut row = incomplete.clone();
+                row.app_id = Some(99);
+                row
+            },
+            {
+                let mut row = streams[0].clone();
+                let proof = row.pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap();
+                proof.process_start += 1;
+                proof.sink_serial = 0;
+                row
+            },
+        ] {
+            hold.remember(&binding, Some(id), now);
+            let current = [replacement];
+            assert!(hold.valid_missing(Some(id), Some(w37_live_game(&current)), next).is_none());
+            assert!(hold.valid_missing(Some(id), Some(live), next).is_none(),
+                "recovery must not restore a retired unavailable anchor");
+        }
+    }
+
+    #[test]
+    fn m26s_game_handoff_retires_held_input_and_rebases_a_fresh_step_on_observed_gain() {
+        let a = hotplug_tracks(&w37_secure_game_track(41, 74, 19, 38));
+        let a = w37_live_game(&a);
+        let b_tracks = hotplug_tracks(&w37_secure_game_track(43, 75, 20, 51)
+            .replace("steam.app_id = \"42\"", "steam.app_id = \"99\""));
+        let b_new = hotplug_tracks(&w37_secure_game_track(43, 75, 20, 61)
+            .replace("steam.app_id = \"42\"", "steam.app_id = \"99\""));
+        let b_owner = AudioScope { playing: Some(99), playing_revision: 9, ..w15_owner() };
+        let b = Publication { owner: Some(b_owner), streams: &b_tracks, ..a };
+        let later = Publication { streams: &b_new, ..b };
+        assert_eq!(a.streams[0].app_name, b.streams[0].app_name);
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let a_id = select(Some(42), a).unwrap().row_id();
+        let b_id = select(Some(99), b).unwrap().row_id();
+        assert_ne!(a_id, b_id);
+        focus.current = Some(a_id);
+        let _a = SyntheticLaunch::new(w52_observed_launch());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), a, 0, vec![]).is_none());
+        let old = draw(&ctx, &mut focus, &mut gate, Some(42), a, 0, pointer(true))
+            .expect("fresh A press");
+        assert!(gate.pointer_owner && old.active());
+        assert_eq!(old.authorize(a).map(|(id, _)| id), Some("41"));
+
+        let _b = SyntheticLaunch::new(SteamLaunch { scope: b_owner, app: 99, process: (20, 733) });
+        focus.current = Some(b_id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(99), b, 0, pointer(false)).is_none());
+        assert!(!old.active() && !gate.pointer_owner);
+        assert!(!execute_pulse(&old, 100, || true, |_, _| panic!("old game reached the provider")));
+        let fresh = draw(&ctx, &mut focus, &mut gate, Some(99), b, 1, vec![])
+            .expect("fresh explicit nudge on current B");
+        assert_eq!(fresh.authorize(b), Some(("43", TrackChange::Volume(56))));
+        assert!(fresh.authorize(later).is_none(), "51% paint is not the later 61% readback");
+        let next = draw(&ctx, &mut focus, &mut gate, Some(99), later, 1, vec![])
+            .expect("fresh nudge is based on current observed gain");
+        assert_eq!(next.authorize(later), Some(("43", TrackChange::Volume(66))));
     }
 
     #[test]

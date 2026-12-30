@@ -35,6 +35,58 @@ pub(super) fn side_panels(
     Some((parent, child))
 }
 
+/// Row edges are derived from counts, just like the panel height and scroll
+/// extent. A fitted edge uses the exact aperture boundary, not an epsilon
+/// that could make an actually clipped row actionable.
+#[derive(Clone, Copy)]
+pub(super) struct FlatGearRows {
+    origin: f32,
+    row_h: f32,
+    gap: f32,
+    anchor: Option<(usize, usize, f32)>,
+}
+
+impl FlatGearRows {
+    pub(super) fn new(
+        viewport: (f32, f32),
+        whole_viewport: bool,
+        scroll: f32,
+        metrics: (f32, f32),
+        total: (usize, usize),
+        side_core: Option<(usize, usize)>,
+    ) -> Self {
+        let (top, bottom) = viewport;
+        let (row_h, gap) = metrics;
+        let extent = row_h * total.0 as f32 + gap * total.1 as f32;
+        let max_scroll = (extent - (bottom - top).max(0.0)).max(0.0);
+        let fitted = if !whole_viewport || bottom <= top {
+            None
+        } else if scroll > 0.0 && scroll == max_scroll && top + extent != bottom {
+            Some(total)
+        } else if scroll == 0.0 {
+            side_core.or_else(|| (top + extent == bottom).then_some(total))
+        } else {
+            None
+        };
+        Self {
+            origin: top - scroll,
+            row_h,
+            gap,
+            anchor: fitted.map(|(rows, gaps)| (rows, gaps, bottom)),
+        }
+    }
+
+    pub(super) fn edge(self, rows: usize, gaps: usize) -> f32 {
+        let height = |rows, gaps| self.row_h * rows as f32 + self.gap * gaps as f32;
+        match self.anchor {
+            _ if rows == 0 && gaps == 0 => self.origin,
+            Some((r, g, y)) if rows <= r && gaps <= g => y - height(r - rows, g - gaps),
+            Some((r, g, y)) if rows >= r && gaps >= g => y + height(rows - r, gaps - g),
+            _ => self.origin + height(rows, gaps),
+        }
+    }
+}
+
 pub(super) struct ParentRow<'a> {
     pub label: &'a str,
     pub manage: bool,
@@ -351,4 +403,35 @@ fn w52_manage_low_anchor_keeps_first_and_last_core_rows_inside_the_drawer() {
         assert!(child.expand(0.01).contains_rect(last));
         assert!(!first.intersect(last).is_positive());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_gear_flat_edge_matches_core_and_scrolled_tail_without_widening_clip() {
+    // A real three-row Manage core includes the gap before Uninstall.
+    // This exact native origin and fractional scale used to step past the
+    // measured aperture by one f32 ULP, losing the last row's strict witness.
+    let top = 443.0999755859375_f32;
+    let row = 48.0 * 1.9;
+    let gap = 2.0 * 1.9;
+    let bottom = top + (3.0 * row + gap);
+    let old_edge = ((top + row) + (row + gap)) + row;
+    assert!(old_edge > bottom);
+
+    let whole = FlatGearRows::new((top, bottom), true, 0.0, (row, gap), (9, 3), Some((3, 1)));
+    assert_eq!(whole.edge(0, 0), top);
+    assert_eq!(whole.edge(3, 1), bottom);
+    assert!(whole.edge(2, 1) < bottom);
+    assert!(whole.edge(3, 2) > bottom, "next action remains offscreen");
+    assert!(whole.edge(4, 2) > whole.edge(3, 2));
+
+    let max = (9.0 * row + 3.0 * gap) - (bottom - top);
+    let tail = FlatGearRows::new((top, bottom), true, max, (row, gap), (9, 3), Some((3, 1)));
+    assert_eq!(tail.edge(9, 3), bottom);
+    assert!(tail.edge(8, 3) < bottom);
+
+    let clipped = FlatGearRows::new((top, bottom), false, 0.0, (row, gap), (9, 3), Some((3, 1)));
+    assert!(clipped.edge(3, 1) > bottom - 1.0);
+    let incomplete = FlatGearRows::new((top, bottom - 1.0), true, 0.0, (row, gap), (3, 1), None);
+    assert!(incomplete.edge(3, 1) > bottom - 1.0, "a genuine crop is not anchored as a fit");
 }

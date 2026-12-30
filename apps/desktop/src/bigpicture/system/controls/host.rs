@@ -2322,11 +2322,12 @@ impl<E: Executor> Host<E> {
         let witness = owner.as_deref().zip(before.as_ref())
             .filter(|_| port.is_some())
             .and_then(|(owner, link)| self.wifi_route_witness(owner, link));
-        let raw = self.exec.command("/usr/bin/nmcli", &[
+        const ROUTES: &[&str] = &[
             "--wait", "2", "--colors", "no", "-t", "-f",
             "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS",
             "device", "show",
-        ]);
+        ];
+        let raw = self.exec.command("/usr/bin/nmcli", ROUTES);
         // Picker/write confirmation has its own established legacy input.
         let detail = raw.as_deref().and_then(parse_nmcli_device_detail);
         let mut disconnect = None;
@@ -2379,17 +2380,24 @@ impl<E: Executor> Host<E> {
                     group.reachability = net_diag::WifiReachability::Unknown;
                 }
             }
-            if self.read_kernel_link_port(&before.device).as_ref() != Some(port)
-                || self.exec.command("/usr/bin/nmcli", IDENTITY).as_deref()
-                    .and_then(net_diag::active_wifi_identity).as_ref() != Some(before)
-                || self.nm_service_owner().as_deref() != Some(owner)
-            {
+            if self.read_kernel_link_port(&before.device).as_ref() != Some(port) {
+                return None;
+            }
+            // Same command slot as the former identity-only final read. A
+            // lease can change inside the very same NM IP config object.
+            let latest = self.exec.command("/usr/bin/nmcli", ROUTES)?;
+            let (closing_link, closing_routes, closing_ipv6) =
+                net_diag::scoped_wifi_lease(&latest)?;
+            if &closing_link != before || self.nm_service_owner().as_deref() != Some(owner) {
                 return None;
             }
             disconnect = witness.ap.as_ref().map(|ap| WifiDisconnectTarget {
                 owner: owner.to_owned(), link: before.clone(), ap: ap.clone(),
             });
-            Some((group, observed_at))
+            // A changing address withdraws the display group, but cannot
+            // authorize or retire the independently exact disconnect target.
+            witness.same_lease_payload(&group, closing_routes, closing_ipv6)
+                .then_some((group, observed_at))
         })();
         (detail, readback, disconnect)
     }
@@ -3709,9 +3717,10 @@ mod w41_bound_wifi_tests {
         script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
         script.push(ACTIVE_AP, AP6);
         script.push(DEFAULTS, "b false\nb true\n");
-        script.push(ROUTES, format!(
+        let routes = format!(
             "{LINK}GENERAL.CONNECTION:profile alias\nIP6.ADDRESS[1]:fe80::1234/64\nIP6.ADDRESS[2]:2001:db8::17/64\nIP6.GATEWAY:fe80::1\nIP6.DNS[1]:2001:db8::53\n"
-        ));
+        );
+        script.push(ROUTES, routes.clone());
         script.push(AP, "ay 4 65 58 92 66\ny 0\n");
         script.push(BITRATE, "u 866700");
         script.0.push_back((UUID, None)); // Exact mode may independently be unknown.
@@ -3730,7 +3739,7 @@ mod w41_bound_wifi_tests {
                 script.push(ACTIVE_AP, AP6);
                 script.push(DEFAULTS, "b false\nb true\n");
                 script.push(PORT, LINK_PORT);
-                script.push(IDENTITY, LINK);
+                script.push(ROUTES, routes);
                 script.push(OWNER, "s \":1.22\"");
             }
         }
@@ -3873,12 +3882,38 @@ mod w41_bound_wifi_tests {
             assert!(host.exec.0.is_empty());
         }
         let mut local_only = fixture(AP6, true, Some("s \":1.22\""));
-        let routes = local_only.exec.0.iter_mut().find(|(command, _)| *command == ROUTES).unwrap();
-        routes.1 = routes.1.take().map(|raw| raw.replace("2001:db8::17/64", "fd00::17/64"));
+        for (_, raw) in local_only.exec.0.iter_mut().filter(|(command, _)| *command == ROUTES) {
+            *raw = raw.take().map(|raw| raw.replace("2001:db8::17/64", "fd00::17/64"));
+        }
         let group = local_only.read_bound_wifi_details().1.expect("local association remains real").0;
         assert_eq!(group.reachability, net_diag::WifiReachability::Unknown);
         assert_eq!(group.ipv6.address.unwrap().0.to_string(), "fd00::17");
         assert!(group.ap.is_some() && local_only.exec.0.is_empty());
+    }
+
+    #[test]
+    fn w52_wifi_same_activation_dhcp_change_withdraws_old_group_until_next_read() {
+        for (old, new) in [
+            ("2001:db8::17/64", "2001:db8::27/64"),
+            ("IP6.GATEWAY:fe80::1", "IP6.GATEWAY:fe80::2"),
+            ("2001:db8::53", "2001:db8::54"),
+        ] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            let (_, raw) = host.exec.0.iter_mut().rfind(|(command, _)| *command == ROUTES).unwrap();
+            *raw = raw.take().map(|text| text.replace(old, new));
+            let (legacy, scoped, target) = host.read_bound_wifi_details_and_target();
+            assert!(legacy.is_some(), "the legacy path is unchanged");
+            assert!(scoped.is_none(), "old AP, signal and routes must all withdraw");
+            assert!(target.is_some(), "the exact same owner/AP remains independently proved");
+            assert!(host.exec.0.is_empty());
+
+            let mut next = fixture(AP6, true, Some("s \":1.22\""));
+            for (_, raw) in next.exec.0.iter_mut().filter(|(command, _)| *command == ROUTES) {
+                *raw = raw.take().map(|text| text.replace(old, new));
+            }
+            assert!(next.read_bound_wifi_details().1.is_some(), "stable replacement is admitted");
+            assert!(next.exec.0.is_empty());
+        }
     }
 
     #[test]

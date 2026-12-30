@@ -965,6 +965,17 @@ impl PinLockModal {
         self.reset_entry_focus();
     }
 
+    /// A different input mode has a different painted keypad. Keep the
+    /// legitimate editable draft, but never carry a held gesture or another
+    /// dispatch from the old surface into the replacement.
+    fn fence_mode_switch(&mut self, before: PinInputMode, frame: u64, primary_down: bool) -> bool {
+        if before == self.input_mode {
+            return false;
+        }
+        self.fence_entry_after_action(frame, primary_down);
+        true
+    }
+
     // A generic IME/paste transaction belongs to a text surface, not this
     // private keypad. Keep the existing attempt and verification rules, but
     // retire the mixed action batch and any gesture already held on the card.
@@ -1838,7 +1849,13 @@ impl PinLockModal {
             && steam_view.as_ref().map_or(native_layout.is_some(), |(_, ready)| *ready);
         let reviewed = layout_reviewed(self);
         let raw_edit = ctx.input(|i| pin_keyboard_edits_draft(&i.events));
-        let other_edit = raw_edit || presses.iter().any(|&(press, _)| {
+        // Retire a painted focus action on the first real navigation away,
+        // even if the input batch would return to the same cell. Ordinary
+        // navigation still preserves the draft and moves the focus.
+        let pad_retargeted = pin_pad_retargets(
+            painted_layout.0, painted_focus, self.digits.len(), input_locked, &presses,
+        );
+        let other_edit = raw_edit || pad_retargeted || presses.iter().any(|&(press, _)| {
             pin_pad_edits_draft(painted_layout.0, painted_focus, press)
         });
         let pointer_confirm_reviewed = self.held_confirm.reviewed(frame_nr, primary_down, armed && other_edit);
@@ -1848,7 +1865,7 @@ impl PinLockModal {
         });
         let mut confirm = PinConfirmOnPaint::new(
             !input_locked && self.digits.len() >= MIN_PIN_LEN,
-            painted_layout.0, painted_focus, &presses, raw_edit || pointer_edit,
+            painted_layout.0, painted_focus, &presses, raw_edit || pointer_edit || pad_retargeted,
         );
         // The native view reports pointer intents after pad dispatch. It
         // cannot prove a simultaneous contact is not editing/cancelling the
@@ -1870,7 +1887,8 @@ impl PinLockModal {
             if !armed { break; }
             // In Numeric mode A acts on the displayed focused cell, not a
             // different one reached earlier in this drained input batch.
-            let focus_reviewed = pin_focus_reviewed(press, self.input_mode, painted_focus, self.focus);
+            let focus_reviewed = pin_focus_reviewed(press, self.input_mode, painted_focus, self.focus)
+                && !(pad_retargeted && matches!((press, self.input_mode), (Press::A, PinInputMode::Numeric)));
             let reviewed = entry_ready && layout_reviewed(self) && focus_reviewed;
             if self.quick_pad_back(press) || (!steam && reviewed
                 && matches!((press, self.input_mode, self.focus),
@@ -1887,6 +1905,7 @@ impl PinLockModal {
                 armed = false;
                 break;
             }
+            let before_mode = self.input_mode;
             let (outcome, cue) =
                 self.apply_reviewed_pin_press(press, reviewed, &mut confirm, ctrl, now_secs);
             if steam || cue.is_some() { ctx.request_repaint(); }
@@ -1900,7 +1919,9 @@ impl PinLockModal {
             // A reviewed confirmation may leave the modal open (wrong PIN,
             // cooldown or setup step one). Do not let held/repeated controls
             // from that attempt start filling the next draft.
-            if self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
+            if self.fence_mode_switch(before_mode, frame_nr, primary_down)
+                || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down)
+            {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
                 ctx.request_repaint();
@@ -1913,7 +1934,14 @@ impl PinLockModal {
         // repeat and preserve standalone Backspace even while unreviewed.
         if armed {
             let reviewed = entry_ready && layout_reviewed(self);
+            let before_mode = self.input_mode;
             let cues = ctx.input(|i| self.apply_keyboard_edits(&i.events, reviewed, ctrl, now_secs));
+            if self.fence_mode_switch(before_mode, frame_nr, primary_down) {
+                bp.retire_pin_input();
+                ctx.stop_dragging();
+                ctx.request_repaint();
+                armed = false;
+            }
             for cue in cues {
                 nav_sound::play_with_policy(cue, nav_policy);
                 ctx.request_repaint();
@@ -1956,8 +1984,11 @@ impl PinLockModal {
             confirm.filter_pointer(
                 &mut events, armed && entry_ready && layout_reviewed(self) && pointer_confirm_reviewed,
             );
+            let before_mode = self.input_mode;
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
-            if armed && self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
+            if armed && (self.fence_mode_switch(before_mode, frame_nr, primary_down)
+                || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down))
+            {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
                 ctx.request_repaint();
@@ -2322,8 +2353,11 @@ impl PinLockModal {
             ) {
                 return PinModalOutcome::Pending;
             }
+            let before_mode = self.input_mode;
             let (outcome, cue) = self.activate_cell(cell, ctrl, now_secs);
-            if self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
+            if self.fence_mode_switch(before_mode, frame_nr, primary_down)
+                || self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down)
+            {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
             }
@@ -2413,6 +2447,15 @@ fn pin_pad_edits_draft(mode: PinInputMode, focus: KeypadCell, press: Press) -> b
 fn pin_keyboard_edits_draft(events: &[egui::Event]) -> bool {
     events.iter().filter_map(pin_keyboard_key).any(|key| {
         matches!(key, egui::Key::Backspace | egui::Key::Tab) || pin_keyboard_digit(key).is_some()
+    })
+}
+
+fn pin_pad_retargets(
+    mode: PinInputMode, painted: KeypadCell, entered: usize, input_locked: bool,
+    presses: &[(Press, bool)],
+) -> bool {
+    mode == PinInputMode::Numeric && presses.iter().any(|&(press, _)| {
+        matches!(press, Press::Move(dir) if painted.move_to_focusable(dir, entered, input_locked) != painted)
     })
 }
 
@@ -5129,6 +5172,67 @@ mod tests {
         assert!(pin_focus_reviewed(Press::A, PinInputMode::Numeric, moved, moved));
         assert!(pin_focus_reviewed(Press::B, PinInputMode::Numeric, shown, moved));
         assert!(pin_focus_reviewed(Press::A, PinInputMode::QuickPin, shown, moved));
+    }
+
+    #[test]
+    fn m26s_pin_focus_round_trip_cannot_use_the_old_confirm() {
+        let mut ctrl = configured_controller("1234"); // anonymous local fixture
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 100);
+        for _ in 0..MIN_PIN_LEN { assert!(modal.push_digit(9, &ctrl, 100)); }
+        modal.focus = KeypadCell::Confirm;
+        let painted = modal.focus;
+        for presses in [
+            [(Press::Move(Dir::Up), false), (Press::Move(Dir::Down), false), (Press::A, false)],
+            [(Press::Y, false), (Press::Move(Dir::Up), false), (Press::Move(Dir::Down), false)],
+        ] {
+            let moved = pin_pad_retargets(modal.input_mode, painted, modal.digits.len(), false, &presses);
+            assert!(moved);
+            let mut permit = PinConfirmOnPaint::new(true, modal.input_mode, painted, &presses, moved);
+            for (press, _) in presses {
+                modal.apply_reviewed_pin_press(press, true, &mut permit, &mut ctrl, 100);
+            }
+            assert_eq!(modal.focus, painted);
+            assert_eq!(modal.entered_len(), MIN_PIN_LEN);
+            assert_eq!(ctrl.failed_attempts(), 0);
+            assert!(!permit.claim(true), "pointer Confirm from this paint was retired too");
+        }
+        assert!(!pin_pad_retargets(modal.input_mode, painted, modal.digits.len(), false,
+            &[(Press::Move(Dir::Down), false)]), "no-op movement is not a focus change");
+        assert!(!pin_pad_retargets(PinInputMode::QuickPin, painted, modal.digits.len(), false,
+            &[(Press::Move(Dir::Right), false)]), "Quick-PIN Right is the original B token");
+        let mut fresh = PinConfirmOnPaint::new(true, modal.input_mode, painted, &[(Press::Y, false)], false);
+        modal.apply_reviewed_pin_press(Press::Y, true, &mut fresh, &mut ctrl, 101);
+        assert_eq!(ctrl.failed_attempts(), 1, "a fresh attempt still verifies normally");
+    }
+
+    #[test]
+    fn m26s_pin_mode_edit_and_cancel_retire_old_gestures_without_resetting_cooldown() {
+        let mut ctrl = configured_controller("1234"); // anonymous local fixture
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 100);
+        for now in 100..103 {
+            for _ in 0..MIN_PIN_LEN { assert!(modal.push_digit(9, &ctrl, now)); }
+            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+        }
+        assert_eq!(ctrl.failed_attempts(), 3);
+        assert_eq!(ctrl.remaining_cooldown_secs(103), 4);
+        modal.feed_presses(&[], 10);
+        assert_eq!(modal.mandatory_frame_armed(11, true, true), (false, true));
+        let old_mode = modal.input_mode;
+        modal.apply_press(Press::Select, &mut ctrl, 103);
+        assert!(modal.fence_mode_switch(old_mode, 12, true));
+        modal.feed_presses(&[(Press::Start, false)], 13);
+        assert!(modal.pending_presses.is_empty());
+        assert!(modal.clear_batch.blocks_pointer(13, false), "the old release cannot enter the new mode");
+        assert_eq!(modal.mandatory_frame_armed(13, true, modal.entry_neutral(13, true)), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(14, true, true), (false, true));
+        assert_eq!(modal.back_batch(15, false), PinModalOutcome::Cancelled);
+        assert_eq!(modal.entered_len(), 0);
+        let mut reopened = PinLockModal::open(PinModalPurpose::Unlock, 104);
+        reopened.feed_presses(&[(Press::Y, false), (Press::A, false)], 16);
+        assert!(reopened.pending_presses.is_empty() && reopened.digits.is_empty());
+        assert_eq!(ctrl.failed_attempts(), 3);
+        assert_eq!(ctrl.remaining_cooldown_secs(104), 3);
+        assert!(ctrl.is_configured());
     }
 
     #[test]
