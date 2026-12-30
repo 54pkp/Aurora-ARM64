@@ -2816,6 +2816,27 @@ mod w40_library_filter_tests {
         }
     }
 
+    fn filter_paint_at_rest(painted_pos: f32, scroll: &Scroller) -> bool {
+        painted_pos.is_finite() && painted_pos == scroll.pos && scroll.pos == scroll.target
+    }
+
+    #[test]
+    fn w52_filter_post_step_snap_is_not_the_settled_paint() {
+        let mut scroll = Scroller::default();
+        scroll.pos = 79.125;
+        scroll.target = 80.0;
+        let animated_paint = scroll.pos;
+        assert!(!filter_paint_at_rest(animated_paint, &scroll));
+
+        // The animated frame was already drawn when its trailing step snapped
+        // to target. The old post-step-only check would accept the stale paint.
+        scroll.pos = scroll.target;
+        assert_eq!(scroll.pos, scroll.target);
+        assert!(!filter_paint_at_rest(animated_paint, &scroll));
+        assert!(filter_paint_at_rest(scroll.pos, &scroll));
+        assert!(!filter_paint_at_rest(f32::NAN, &scroll));
+    }
+
     #[test]
     fn w52_filter_150_percent_continuous_down_reveals_status_and_long_final_tag() {
         let ctx = egui::Context::default();
@@ -2830,24 +2851,37 @@ mod w40_library_filter_tests {
         let frame = |drawer: &mut LibraryFilterDrawerState, input: Option<Press>| {
             now.set(now.get() + 0.1);
             if let Some(input) = input { assert!(!drawer.handle_press(input, now.get())); }
+            let mut drawn = None;
+            let mut staged_only = true;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, time: Some(now.get()), ..Default::default()
-            }, |ui| assert_eq!(draw_centered_live(drawer, ui, drawer_screen, 1.5, &m), (None, false)));
+            }, |ui| {
+                if ui.ctx().current_pass_index() == 0 {
+                    // In this already-open, no-pointer fixture the body uses
+                    // this offset; follow/clamp/step happen after its paint.
+                    drawn = Some((ui.ctx().cumulative_frame_nr(), drawer.scroll.pos));
+                }
+                staged_only &= draw_centered_live(drawer, ui, drawer_screen, 1.5, &m) == (None, false);
+            });
             out.textures_delta.clear();
+            assert!(staged_only, "the navigation fixture must not emit a host write");
+            drawn.expect("a first pass must be drawn")
         };
-        let down = |drawer: &mut LibraryFilterDrawerState| frame(drawer, Some(Press::Move(Dir::Down)));
+        let down = |drawer: &mut LibraryFilterDrawerState| {
+            frame(drawer, Some(Press::Move(Dir::Down)));
+        };
         let settled = |drawer: &mut LibraryFilterDrawerState, id: Id| {
             for _ in 0..96 {
-                frame(drawer, None);
+                let (frame_nr, painted_pos) = frame(drawer, None);
                 if drawer.focus.current == Some(id)
-                    && (drawer.scroll.pos - drawer.scroll.target).abs() <= 0.5
-                    && let Some((receipt, _, _)) = drawer.gap16.live_input.painted.get(&id)
+                    && filter_paint_at_rest(painted_pos, &drawer.scroll)
+                    && let Some((rect, clip)) = drawer.gap16.test_current_control_paint(id, frame_nr)
                 {
-                    assert!(receipt.clip.bottom() < drawer_screen.bottom());
-                    return *receipt;
+                    assert!(clip.bottom() < drawer_screen.bottom());
+                    return FilterControlPaint { rect, clip };
                 }
             }
-            panic!("actual focus target must settle in a painted band above the footer");
+            panic!("actual focus target needs a complete settled paint above the footer");
         };
         frame(&mut drawer, None);
         assert_eq!(drawer.focus.current, Some(steamos_filter_id(SteamOsFilter::All)));
