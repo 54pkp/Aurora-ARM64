@@ -209,6 +209,15 @@ fn measured_breakdown(
     }
 }
 
+fn parse_app_dir_name(folder: &std::ffi::OsStr) -> Option<(&str, AppId)> {
+    let name = folder.to_str()?;
+    if !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let app_id = name.parse::<AppId>().ok()?;
+    (app_id != 0).then_some((name, app_id))
+}
+
 // Attribute the same file observations that produce the category total. Do
 // not start another walk at an App directory: that would not only resample
 // files, but also reset the depth limit and the directory-identity guard.
@@ -218,33 +227,51 @@ fn measure_auxiliary_category(root: &Path, app_dirs: Option<&mut AppDirectorySiz
         return measure_accounted_files(root, category, ledger, |_, _| {});
     };
     // Keep separate physical directories with the same numeric ID (e.g. 2 and
-    // 0002), preserving orphan directory counts and summing installed rows.
+    // 0002), preserving real empty/zero-byte orphan directory counts and
+    // summing installed rows.
     let mut folders = std::collections::BTreeMap::<String, (AppId, u64)>::new();
-    let total = measure_accounted_files(root, category, ledger, |path, bytes| {
-        if bytes == 0 {
-            // Empty or zero-byte-only directories did not produce an App row.
-            return;
+    let total = measure_accounted_tree(root, category, ledger, |observation| match observation {
+        AccountObservation::ChildDir(dir) => {
+            if !matches!(category, 2 | 3) {
+                return;
+            }
+            let Ok(relative) = dir.strip_prefix(root) else {
+                return;
+            };
+            let mut components = relative.components();
+            let (Some(std::path::Component::Normal(folder)), None) =
+                (components.next(), components.next())
+            else {
+                return;
+            };
+            if let Some((name, app_id)) = parse_app_dir_name(folder) {
+                folders.entry(name.to_owned()).or_insert((app_id, 0));
+            }
         }
-        let Ok(relative) = path.strip_prefix(root) else {
-            return;
-        };
-        let mut components = relative.components();
-        let (Some(std::path::Component::Normal(folder)), Some(std::path::Component::Normal(_))) =
-            (components.next(), components.next())
-        else {
-            // A file directly under the category belongs only to its total.
-            return;
-        };
-        let Some(name) = folder.to_str() else {
-            return;
-        };
-        if let Some((_, sum)) = folders.get_mut(name) {
-            *sum = sum.saturating_add(bytes);
-        } else if name.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(app_id) = name.parse::<AppId>()
-            && app_id != 0
-        {
-            folders.insert(name.to_owned(), (app_id, bytes));
+        AccountObservation::File(path, bytes) => {
+            if bytes == 0 {
+                // Zero-byte files still leave empty/zero-byte orphan dirs
+                // registered via ChildDir without inflating installed rows.
+                return;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                return;
+            };
+            let mut components = relative.components();
+            let (Some(std::path::Component::Normal(folder)), Some(std::path::Component::Normal(_))) =
+                (components.next(), components.next())
+            else {
+                // A file directly under the category belongs only to its total.
+                return;
+            };
+            let Some((name, app_id)) = parse_app_dir_name(folder) else {
+                return;
+            };
+            if let Some((_, sum)) = folders.get_mut(name) {
+                *sum = sum.saturating_add(bytes);
+            } else {
+                folders.insert(name.to_owned(), (app_id, bytes));
+            }
         }
     });
     *app_dirs = folders.into_values().collect();
@@ -479,6 +506,17 @@ pub struct PerGameStorageBreakdown {
     pub workshop_bytes: u64,
 }
 
+/// Evidence status for orphaned `shadercache`/`compatdata` residue.
+/// Distinguishes an incomplete/aliased/unavailable scan from confirmed zero
+/// residue and conservatively confirmed residue (including zero-byte dirs).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OrphanedStorageEvidence {
+    #[default]
+    Unverified,
+    ConfirmedEmpty,
+    Confirmed,
+}
+
 /// Orphaned `shadercache/<app_id>` and `compatdata/<app_id>` directories whose
 /// `app_id` is no longer present in the library's installed games list.
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -487,6 +525,8 @@ pub struct OrphanedStorageSummary {
     pub orphaned_shader_bytes: u64,
     pub orphaned_compat_apps: Vec<AppId>,
     pub orphaned_compat_bytes: u64,
+    #[serde(default)]
+    pub evidence: OrphanedStorageEvidence,
 }
 
 impl OrphanedStorageSummary {
@@ -499,6 +539,10 @@ impl OrphanedStorageSummary {
     /// Total count of distinct orphaned directories across shadercache and compatdata.
     pub fn total_dirs(&self) -> usize {
         self.orphaned_shader_apps.len().saturating_add(self.orphaned_compat_apps.len())
+    }
+
+    pub fn evidence(&self) -> OrphanedStorageEvidence {
+        self.evidence
     }
 }
 
@@ -535,11 +579,13 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId],
 
     for (app_id, bytes) in app_dirs.shader_cache {
         if installed_set.contains(&app_id) {
-            let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
-                app_id,
-                ..Default::default()
-            });
-            entry.shader_cache_bytes = entry.shader_cache_bytes.saturating_add(bytes);
+            if bytes > 0 {
+                let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
+                    app_id,
+                    ..Default::default()
+                });
+                entry.shader_cache_bytes = entry.shader_cache_bytes.saturating_add(bytes);
+            }
         } else {
             orphaned.orphaned_shader_apps.push(app_id);
             orphaned.orphaned_shader_bytes = orphaned.orphaned_shader_bytes.saturating_add(bytes);
@@ -548,11 +594,13 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId],
 
     for (app_id, bytes) in app_dirs.compatdata {
         if installed_set.contains(&app_id) {
-            let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
-                app_id,
-                ..Default::default()
-            });
-            entry.compatdata_bytes = entry.compatdata_bytes.saturating_add(bytes);
+            if bytes > 0 {
+                let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
+                    app_id,
+                    ..Default::default()
+                });
+                entry.compatdata_bytes = entry.compatdata_bytes.saturating_add(bytes);
+            }
         } else {
             orphaned.orphaned_compat_apps.push(app_id);
             orphaned.orphaned_compat_bytes = orphaned.orphaned_compat_bytes.saturating_add(bytes);
@@ -626,12 +674,15 @@ struct AccountingLedger {
     // Retain the stricter pre-existing DLC evidence boundary even when
     // excluded links/staging are intentionally omitted from category counts.
     game_scope_complete: bool,
+    // Residue (shadercache/compatdata) stays unverified if an excluded link,
+    // staging entry, or walk error prevented inspecting either residue tree.
+    residue_complete: bool,
 }
 
 impl AccountingLedger {
     fn new(device: u64) -> Self {
         Self { device, files: Default::default(), totals: [0; 5], complete: true,
-            duplicate: false, game_scope_complete: true }
+            duplicate: false, game_scope_complete: true, residue_complete: true }
     }
 
     // Returns true only for the first accounted occurrence. A changed object
@@ -660,6 +711,7 @@ impl AccountingLedger {
         self.complete &= other.complete;
         self.duplicate |= other.duplicate;
         self.game_scope_complete &= other.game_scope_complete;
+        self.residue_complete &= other.residue_complete;
         for (&id, &(category, bytes)) in &other.files {
             self.add(id, category, bytes);
         }
@@ -707,13 +759,35 @@ fn accounting_stage_name(name: &std::ffi::OsStr) -> bool {
         || lower.starts_with(".aurora-restore-")
 }
 
+enum AccountObservation<'a> {
+    File(&'a Path, u64),
+    ChildDir(&'a Path),
+}
+
 // Classification observes logical completed payload sizes. Staging and
 // excluded links remain in physical used space, not another game charge.
 // The copy-preflight walk below keeps its stricter independent contract.
 fn measure_accounted_files(root: &Path, category: usize, ledger: &mut AccountingLedger,
     mut observe: impl FnMut(&Path, u64)) -> u64 {
+    measure_accounted_tree(root, category, ledger, |observation| {
+        if let AccountObservation::File(path, bytes) = observation {
+            observe(path, bytes);
+        }
+    })
+}
+
+fn measure_accounted_tree(root: &Path, category: usize, ledger: &mut AccountingLedger,
+    mut observe: impl FnMut(AccountObservation<'_>)) -> u64 {
+    let residue_category = matches!(category, 2 | 3);
     if !is_real_dir(root) {
-        if !excluded_or_absent(root) { ledger.complete = false; }
+        if !excluded_or_absent(root) {
+            ledger.complete = false;
+            if residue_category { ledger.residue_complete = false; }
+        } else if residue_category && fs::symlink_metadata(root).is_ok() {
+            // A symlink/reparse root at shadercache/compatdata is excluded from
+            // byte totals, so residue under it cannot be confirmed empty.
+            ledger.residue_complete = false;
+        }
         if category == 0 { ledger.game_scope_complete = false; }
         return 0;
     }
@@ -721,31 +795,69 @@ fn measure_accounted_files(root: &Path, category: usize, ledger: &mut Accounting
     let mut dirs = std::collections::HashSet::new();
     let mut stack = vec![(root.to_owned(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if !is_real_dir(&dir) { ledger.complete = false; continue; }
+        if !is_real_dir(&dir) {
+            ledger.complete = false;
+            if residue_category { ledger.residue_complete = false; }
+            continue;
+        }
         let Some(id) = fs::symlink_metadata(&dir).ok().and_then(|m| account_identity(&dir, &m)) else {
-            ledger.complete = false; continue;
+            ledger.complete = false;
+            if residue_category { ledger.residue_complete = false; }
+            continue;
         };
         if id.0 != ledger.device || !dirs.insert(id) {
-            ledger.complete = false; continue;
+            ledger.complete = false;
+            if residue_category { ledger.residue_complete = false; }
+            continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else { ledger.complete = false; continue; };
+        if depth == 1 {
+            observe(AccountObservation::ChildDir(&dir));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            ledger.complete = false;
+            if residue_category { ledger.residue_complete = false; }
+            continue;
+        };
         for entry in entries {
-            let Ok(entry) = entry else { ledger.complete = false; continue; };
+            let Ok(entry) = entry else {
+                ledger.complete = false;
+                if residue_category { ledger.residue_complete = false; }
+                continue;
+            };
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else { ledger.complete = false; continue; };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                ledger.complete = false;
+                if residue_category { ledger.residue_complete = false; }
+                continue;
+            };
             if crate::is_symlink_or_reparse(&meta) || accounting_stage_name(&entry.file_name()) {
                 if category == 0 { ledger.game_scope_complete = false; }
+                if residue_category { ledger.residue_complete = false; }
                 continue;
             }
             if meta.is_file() {
-                let Some(id) = account_identity(&path, &meta) else { ledger.complete = false; continue; };
-                if id.0 != ledger.device { ledger.complete = false; continue; }
-                if allocation_is_ambiguous(&meta) { ledger.complete = false; }
-                if ledger.add(id, category, meta.len()) { observe(&path, meta.len()); }
+                let Some(id) = account_identity(&path, &meta) else {
+                    ledger.complete = false;
+                    if residue_category { ledger.residue_complete = false; }
+                    continue;
+                };
+                if id.0 != ledger.device {
+                    ledger.complete = false;
+                    if residue_category { ledger.residue_complete = false; }
+                    continue;
+                }
+                if allocation_is_ambiguous(&meta) {
+                    ledger.complete = false;
+                    if residue_category { ledger.residue_complete = false; }
+                }
+                if ledger.add(id, category, meta.len()) {
+                    observe(AccountObservation::File(&path, meta.len()));
+                }
             } else if meta.is_dir() && depth < MAX_DIR_WALK_DEPTH {
                 stack.push((path, depth + 1));
             } else {
                 ledger.complete = false;
+                if residue_category { ledger.residue_complete = false; }
             }
         }
     }
@@ -856,6 +968,10 @@ pub fn libraries_accounted_storage(requests: &[(PathBuf, Vec<AppId>)]) -> Storag
             *scan = None;
         }
     }
+    let mut root_id_counts = std::collections::HashMap::<AccountFileId, usize>::new();
+    for scan in scans.iter().flatten() {
+        *root_id_counts.entry(scan.root_id).or_insert(0) += 1;
+    }
     let mut groups = std::collections::HashMap::<AccountVolume, Vec<usize>>::new();
     for (i, scan) in scans.iter().enumerate() {
         if let Some(scan) = scan { groups.entry(scan.volume.clone()).or_default().push(i); }
@@ -882,6 +998,18 @@ pub fn libraries_accounted_storage(requests: &[(PathBuf, Vec<AppId>)]) -> Storag
             let scan = scans[i].as_mut().unwrap();
             scan.detail.breakdown.free_space_bytes =
                 if position == 0 && app_usage_complete { usage.capacity.map(|c| c.available) } else { None };
+            let residue_verified = app_usage_complete
+                && scan.ledger.complete
+                && scan.ledger.residue_complete
+                && !scan.ledger.duplicate
+                && root_id_counts.get(&scan.root_id) == Some(&1);
+            scan.detail.orphaned.evidence = if !residue_verified {
+                OrphanedStorageEvidence::Unverified
+            } else if scan.detail.orphaned.total_dirs() == 0 {
+                OrphanedStorageEvidence::ConfirmedEmpty
+            } else {
+                OrphanedStorageEvidence::Confirmed
+            };
         }
         volumes.push(VolumeAccountSnapshot { roots, usage, app_usage_complete });
     }
@@ -2005,6 +2133,90 @@ mod tests {
         assert_eq!(detailed.orphaned.orphaned_compat_bytes, 700);
         assert_eq!(detailed.orphaned.total_bytes(), 1000);
         assert_eq!(detailed.orphaned.total_dirs(), 2);
+        assert_eq!(detailed.orphaned.evidence(), OrphanedStorageEvidence::Confirmed);
+
+        // Confirmed empty residue is distinct from unverified/unavailable scans.
+        let clean = tmp.path().join("LibClean");
+        write_bytes(&clean.join("steamapps/common/GameA/main.bin"), 64);
+        write_bytes(&clean.join("steamapps/shadercache/100/live.foz"), 32);
+        let clean_detailed = library_detailed_storage(&clean, &[100]);
+        assert_eq!(clean_detailed.orphaned.total_dirs(), 0);
+        assert_eq!(clean_detailed.orphaned.total_bytes(), 0);
+        assert_eq!(clean_detailed.orphaned.evidence(), OrphanedStorageEvidence::ConfirmedEmpty);
+
+        // Empty and zero-byte orphaned shader/compat directories still preserve
+        // real directory counts and per-source classification.
+        let zero_lib = tmp.path().join("LibZeroOrphans");
+        let zero_apps = zero_lib.join("steamapps");
+        fs::create_dir_all(zero_apps.join("shadercache/501")).unwrap();
+        write_bytes(&zero_apps.join("shadercache/502/empty.foz"), 0);
+        fs::create_dir_all(zero_apps.join("compatdata/601/pfx")).unwrap();
+        write_bytes(&zero_apps.join("compatdata/100/pfx/zero.reg"), 0);
+        let zero_detailed = library_detailed_storage(&zero_lib, &[100]);
+        assert!(zero_detailed.per_game.is_empty());
+        assert_eq!(zero_detailed.orphaned.orphaned_shader_apps, vec![501, 502]);
+        assert_eq!(zero_detailed.orphaned.orphaned_shader_bytes, 0);
+        assert_eq!(zero_detailed.orphaned.orphaned_compat_apps, vec![601]);
+        assert_eq!(zero_detailed.orphaned.orphaned_compat_bytes, 0);
+        assert_eq!(zero_detailed.orphaned.total_bytes(), 0);
+        assert_eq!(zero_detailed.orphaned.total_dirs(), 3);
+        assert_eq!(zero_detailed.orphaned.evidence(), OrphanedStorageEvidence::Confirmed);
+
+        // Missing/unmounted library and depth-exceeded incomplete scans stay Unverified.
+        let missing = library_detailed_storage(&tmp.path().join("MissingLib"), &[100]);
+        assert_eq!(missing.orphaned.evidence(), OrphanedStorageEvidence::Unverified);
+        let incomplete = tmp.path().join("LibIncomplete");
+        let mut deep = incomplete.join("steamapps/shadercache/777");
+        for _ in 0..=MAX_DIR_WALK_DEPTH {
+            deep.push("d");
+        }
+        write_bytes(&deep.join("truncated.foz"), 16);
+        let incomplete_detailed = library_detailed_storage(&incomplete, &[100]);
+        assert_eq!(incomplete_detailed.orphaned.evidence(), OrphanedStorageEvidence::Unverified);
+
+        // Aliased library requests targeting the same steamapps root cannot
+        // certify residue as confirmed empty or confirmed residue.
+        let aliased = libraries_accounted_storage(&[
+            (zero_lib.clone(), vec![100]),
+            (zero_lib.clone(), vec![501, 502, 601]),
+        ]);
+        assert_eq!(aliased.libraries.len(), 2);
+        assert!(aliased
+            .libraries
+            .iter()
+            .all(|item| item.orphaned.evidence() == OrphanedStorageEvidence::Unverified));
+
+        // Hard-linked duplicate payload across roots marks residue Unverified
+        // rather than reporting an ambiguous partial count as confirmed.
+        let dup_a = tmp.path().join("LibHardlinkA");
+        let dup_b = tmp.path().join("LibHardlinkB");
+        let src_file = dup_a.join("steamapps/shadercache/801/shared.foz");
+        let dst_file = dup_b.join("steamapps/shadercache/802/shared.foz");
+        write_bytes(&src_file, 64);
+        fs::create_dir_all(dst_file.parent().unwrap()).unwrap();
+        if fs::hard_link(&src_file, &dst_file).is_ok() {
+            let shared = libraries_accounted_storage(&[
+                (dup_a.clone(), vec![100]),
+                (dup_b.clone(), vec![100]),
+            ]);
+            assert_eq!(shared.libraries.len(), 2);
+            assert!(shared
+                .libraries
+                .iter()
+                .all(|item| item.orphaned.evidence() == OrphanedStorageEvidence::Unverified));
+        }
+
+        // Distinct non-aliased libraries in one batch keep their residue
+        // evidence strictly per-root without borrowing sibling entries.
+        let separated = libraries_accounted_storage(&[
+            (clean.clone(), vec![100]),
+            (zero_lib.clone(), vec![100]),
+        ]);
+        assert_eq!(separated.libraries.len(), 2);
+        assert_eq!(separated.libraries[0].orphaned.evidence(), OrphanedStorageEvidence::ConfirmedEmpty);
+        assert_eq!(separated.libraries[0].orphaned.total_dirs(), 0);
+        assert_eq!(separated.libraries[1].orphaned.evidence(), OrphanedStorageEvidence::Confirmed);
+        assert_eq!(separated.libraries[1].orphaned.total_dirs(), 3);
     }
 
     #[test]

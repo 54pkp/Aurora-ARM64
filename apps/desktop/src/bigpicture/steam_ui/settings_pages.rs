@@ -247,19 +247,23 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
     use host::storage_details::{MountInstance,VolumeKey,VolumeTab};
     let receipt=Instant::now();
     let long=format!("{} · External USB","VeryLong无断点卷名".repeat(48));
-    let make=|i:u64,title:String,preferred:bool|VolumeTab{
+    let make=|i:u64,title:String,preferred:bool,read_only:bool|VolumeTab{
         key:VolumeKey{root:PathBuf::from(format!("/synthetic/library{i}")),
             mount:MountInstance{canonical:PathBuf::from(format!("/synthetic/library{i}")),dev:i,inode:i,
                 mount:format!("fixture-{i}")},receipt},title,capacity:"50 GiB free / 100 GiB".into(),
-        preferred,kind:if i==3{StorageKind::InternalStorage}else{StorageKind::ExternalUsb},
+        preferred,read_only,kind:if i==3{StorageKind::InternalStorage}else{StorageKind::ExternalUsb},
     };
-    let tabs=[make(1,long.clone(),true),make(2,long.clone(),false),make(3,"Short · Internal Storage".into(),false)];
+    let tabs=[make(1,long.clone(),true,false),make(2,long.clone(),false,true),make(3,"Short · Internal Storage".into(),false,false)];
     let ids=tabs.each_ref().map(|tab|tab.key.tab_id());
     assert_ne!(ids[0],ids[1]);
     assert!(storage_tab_full_readout(0,&tabs[0]).contains(long.as_str()));
     assert!(storage_tab_full_readout(0,&tabs[0]).contains(t!("Default install drive")));
+    assert!(!storage_tab_full_readout(0,&tabs[0]).contains(t!("Read-only")));
     assert!(storage_tab_full_readout(1,&tabs[1]).contains(long.as_str()));
     assert!(storage_tab_full_readout(1,&tabs[1]).contains(tabs[1].capacity.as_str()));
+    assert!(storage_tab_full_readout(1,&tabs[1]).contains(t!("Read-only")));
+    assert!(tabs[1].subtitle().contains(t!("Read-only")));
+    assert!(!tabs[2].subtitle().contains(t!("Read-only")));
     assert!(storage_tab_full_readout(1,&tabs[1]).starts_with("#2 · "));
     assert_eq!(storage_tab_neighbor(0,ids.len(),false),None);
     assert_eq!(storage_tab_neighbor(0,ids.len(),true),Some(1));
@@ -6136,7 +6140,8 @@ mod row_renderer {
                             let badge = if tab.preferred { 18.0 * scale } else { 0.0 };
                             let title = storage_details::storage_text_galley(&q, &tab.title,
                                 field_label_font.clone(), (available - badge).max(1.0));
-                            let capacity = storage_details::storage_text_galley(&q, &tab.capacity,
+                            let subtitle = tab.subtitle();
+                            let capacity = storage_details::storage_text_galley(&q, &subtitle,
                                 field_note_font.clone(), available);
                             (title, capacity)
                         }).collect();
@@ -6156,7 +6161,8 @@ mod row_renderer {
                                 let badge=if tab.preferred{18.0 * compact_badge_scale}else{0.0};
                                 let title=storage_tab_compact_galley(&q,i,tab,field_label_font.clone(),
                                     (compact_available-badge).max(1.0),(h-4.0*scale).max(1.0));
-                                let capacity=storage_tab_one_line(&q,&tab.capacity,field_note_font.clone(),compact_available);
+                                let subtitle=tab.subtitle();
+                                let capacity=storage_tab_one_line(&q,&subtitle,field_note_font.clone(),compact_available);
                                 (title,capacity)
                             }).collect::<Vec<_>>()
                         }else{labels};
@@ -8695,8 +8701,10 @@ mod categories {
                     open_storage_top_app(bp, id, f.now);
                 }
                 (Some(Act::EnterStorageDetails(selected)), _) => {
-                    if downloads::storage_selection_is_live(bp, f, &ctx, &selected)
-                        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
+                    if downloads::storage_details_selection_is_live(bp, f, &ctx, &selected)
+                        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected)
+                    {
+                        downloads::stamp_storage_detail_session(bp, f);
                         ctx.request_repaint();
                     }
                 }
@@ -9891,7 +9899,7 @@ mod columns {
                         login: f.app.state.launch_epoch,
                         connection: f.app.state.connection_attempt, viewport: ctx.viewport_id(),
                     };
-                    let restored = downloads::restore_storage_copy_anchor(bp, f, ctx, &projected);
+                    let restored = downloads::restore_storage_copy_anchor(bp, f, ctx, &projected, &list_rows);
                     let key = storage_details::StorageRootFocusVisit::key(ctx);
                     let prior = ctx.data(|d| d.get_temp::<storage_details::StorageRootFocusVisit>(key));
                     let frame = ctx.cumulative_frame_nr();
@@ -9952,6 +9960,15 @@ mod columns {
                     ctx.data_mut(|d| d.insert_temp(key, next));
                 }
                 storage_focus = Some(projected);
+            } else if bp.settings.section == STORAGE
+                && bp.settings.storage_detail_parent.is_none() && matches!(bp.page(), Page::Settings)
+                && root_owns_input && !mixed_section && !skin_overlay && ui.is_enabled()
+                && crate::bigpicture::handoff::focused(ctx)
+            {
+                if downloads::restore_storage_detail_return_compat(bp, f, ctx, &list_rows) {
+                    storage_block_input = true;
+                    storage_retargeted = true;
+                }
             }
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
@@ -10605,10 +10622,10 @@ mod page_session {
                 display::draw_color_editor(bp, ui, f);
                 return f.view.height();
             }
+            apply_storage_transition_focus(bp);
             if steam_skin {
                 steam_theme_nav::apply_transition_focus(bp);
                 apply_network_transition_focus(bp);
-                apply_storage_transition_focus(bp);
                 apply_bluetooth_transition_focus(bp);
                 apply_controller_calibration_transition(bp);
                 // The published Bluetooth overview must never enter the Bluetooth
@@ -10638,7 +10655,27 @@ mod page_session {
                     bp.settings.network_details.clear();
                 }
             } else {
+                let compat_detail = storage_details_open(bp)
+                    .then(|| bp.settings.storage_detail_parent.take())
+                    .flatten();
+                let compat_return = (bp.settings.section == STORAGE)
+                    .then(|| bp.settings.storage_return_expected.take())
+                    .flatten();
+                let compat_anchor = (bp.settings.section == STORAGE)
+                    .then(|| bp.settings.storage_copy_return.take())
+                    .flatten()
+                    .filter(|origin| origin.is_compat_detail_return());
                 bp.settings.reset_themes_navigation();
+                bp.settings.storage_detail_parent = compat_detail;
+                bp.settings.storage_return_expected = compat_return;
+                bp.settings.storage_copy_return = compat_anchor;
+                if storage_details_open(bp) {
+                    downloads::draw_live_storage_details(bp, ui, f);
+                    return f.view.height();
+                }
+                if bp.settings.storage_detail_parent.is_some() {
+                    bp.settings.storage_detail_parent = None;
+                }
             }
             if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
                 bp.settings.bt_scan = None;
