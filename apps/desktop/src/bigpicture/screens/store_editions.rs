@@ -23,6 +23,23 @@ struct Scope {
     language: &'static str,
 }
 
+fn browse_market(state: &client::State, app: AppId, demo: bool, login: u64) -> Option<String> {
+    if demo || login == 0 || app == 0 || state.steam_id == 0
+        || state.account == "demo" || state.phase != client::state::Phase::LoggedIn
+    {
+        return None;
+    }
+    let market = model::store_country(state.wallet.map(|w| w.1), state.country.trim())?;
+    (market.len() == 2 && market.bytes().all(|c| c.is_ascii_alphabetic()))
+        .then(|| market.to_ascii_uppercase())
+}
+
+fn reload_domain(app: AppId, owner: model::SteamId, launch: u64, login: u64,
+    market: &str, language: &str) -> Id
+{
+    Id::unique(("bp-store-edition-reload", app, owner, launch, login, market, language))
+}
+
 impl Scope {
     // The same country function as Store::sync_locale; the currency is
     // confirmed by the successful, same-market AppDetails response. A known
@@ -31,24 +48,20 @@ impl Scope {
     fn current(state: &client::State, details: &Details, app: AppId, demo: bool,
         login: u64, visit: u64, language: &'static str) -> Option<Self>
     {
-        if demo || login == 0 || app == 0 || details.app_id != app || state.steam_id == 0
-            || state.account == "demo" || state.phase != client::state::Phase::LoggedIn
-            || !state.online()
-        {
+        if details.app_id != app || !state.online() {
             return None;
         }
         let wallet = state.wallet.map(|w| w.1);
-        let market = model::store_country(wallet, state.country.trim())?;
+        let market = browse_market(state, app, demo, login)?;
         let currency = details.price.as_ref()?.currency.trim();
-        if market.len() != 2 || !market.bytes().all(|c| c.is_ascii_alphabetic())
-            || currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_alphabetic())
+        if currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_alphabetic())
             || wallet.is_some_and(|code| !model::currency(code).0.eq_ignore_ascii_case(currency))
         {
             return None;
         }
         Some(Self {
             app, owner: state.steam_id, launch: state.launch_epoch, login, visit,
-            market: market.to_ascii_uppercase(), currency: currency.to_ascii_uppercase(), language,
+            market, currency: currency.to_ascii_uppercase(), language,
         })
     }
 
@@ -56,11 +69,14 @@ impl Scope {
         Id::unique(("bp-store-edition-read", self, package))
     }
 
-    fn return_domain(&self)->Id {
-        // Logical identity excludes presentation visit, but never owner,
-        // login, market, currency, product or language.
-        Id::unique(("bp-store-edition-return",self.app,self.owner,self.launch,self.login,
-            &self.market,&self.currency,self.language))
+    fn reload_domain(&self) -> Id {
+        reload_domain(self.app, self.owner, self.launch, self.login, &self.market, self.language)
+    }
+
+    fn return_domain(&self) -> Id {
+        // The parkable identity never grants access to a quote. Restoring a
+        // row also requires the denomination of the newly accepted details.
+        self.reload_domain().with(&self.currency)
     }
 }
 
@@ -159,6 +175,7 @@ struct FocusMemo {
     clip: Rect,
     height: f32,
     retired_contact: bool,
+    interrupted: bool,
 }
 
 // A single visit-scoped row may disclose its full provider name. It never
@@ -224,10 +241,16 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     let route_changed = previous.is_some_and(|old|
         old.app != app || old.visit != bp.page_focus_epoch);
     let strip_moved = previous.is_some_and(|old| (old.height - height).abs() > 0.5);
-    if route_changed || strip_moved {
+    let interrupted = previous.is_some_and(|old| old.interrupted);
+    if interrupted {
+        // No live strip or version row owned the edge during the outage.
+        // This also covers a different action strip ID after the refresh.
+        let _ = bp.focus.take_press();
+    }
+    if route_changed || strip_moved || interrupted {
         retire_strip_input(bp, fallback);
     }
-    let changed = route_changed || strip_moved
+    let changed = route_changed || strip_moved || interrupted
         || previous.is_some_and(|old| projection_changed(old, &ids, &rects, clip));
     let (blocked, retired_contact) = ui.input(|i| pointer_fence(
         previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
@@ -236,7 +259,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         bp.focus.retire_drawer_pointer_for_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
-        app, visit: bp.page_focus_epoch, ids, rects, clip, height, retired_contact,
+        app, visit: bp.page_focus_epoch, ids, rects, clip, height, retired_contact, interrupted: false,
     }));
 }
 
@@ -260,19 +283,47 @@ pub(super) fn fresh_browse_input(bp:&BigPicture,ui:&Ui)->bool {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct EditionReturn {
-    domain:Id,
-    package:u32,
-    row:Id,
-    visit:u64,
-    waiting:bool,
+    reload_domain: Id,
+    domain: Id,
+    package: u32,
+    row: Id,
+    visit: u64,
+    waiting: bool,
 }
-fn edition_return_key()->Id{focus_memo_key().with("logical-edition-return")}
+
+impl EditionReturn {
+    fn focused(scope: &Scope, package: u32, row: Id) -> Self {
+        Self { reload_domain: scope.reload_domain(), domain: scope.return_domain(),
+            package, row, visit: scope.visit, waiting: false }
+    }
+
+    fn park(self, domain: Id, visit: u64, current: Option<Id>, deliberate: bool) -> Option<Self> {
+        // Only maintain intent from a row that was actually focused in this
+        // visit. A subsequent intentional move or visit gives up the anchor.
+        (self.reload_domain == domain && self.visit == visit && !deliberate
+            && (self.waiting || current == Some(self.row)))
+            .then_some(Self { waiting: true, ..self })
+    }
+}
+
+fn edition_return_key() -> Id { focus_memo_key().with("logical-edition-return") }
+
+fn save_edition_return(ui: &Ui, next: Option<EditionReturn>) {
+    let key = edition_return_key();
+    ui.ctx().data_mut(|d| {
+        if let Some(next) = next {
+            d.insert_temp(key, next);
+        } else {
+            d.remove::<EditionReturn>(key);
+        }
+    });
+}
 
 fn resolve_edition_return(anchor:EditionReturn,domain:Id,visit:u64,current:Option<Id>,
     deliberate:bool,rows:&[(u32,Id)])->(Option<EditionReturn>,Option<Id>)
 {
     if anchor.domain!=domain {return(None,None);}
-    let exact=current==Some(anchor.row)&&(!anchor.waiting||anchor.visit!=visit);
+    let exact = !anchor.waiting && current == Some(anchor.row);
     let pending=anchor.waiting&&anchor.visit==visit&&!deliberate;
     if !exact&&!pending {return(None,None);}
     if let Some((_,row))=rows.iter().find(|(package,_)|*package==anchor.package){
@@ -292,13 +343,7 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
             bp.focus.current,fresh_browse_input(bp,ui),choices),
         _=>(None,None),
     };
-    ui.ctx().data_mut(|d| {
-        if let Some(next) = next {
-            d.insert_temp(key, next);
-        } else {
-            d.remove::<EditionReturn>(key);
-        }
-    });
+    save_edition_return(ui, next);
     if let Some(focus)=focus{reveal_browse_focus(bp,ui,focus);}
     next
 }
@@ -350,6 +395,54 @@ fn owns_input(bp: &BigPicture, ui: &Ui, app: AppId) -> bool {
         && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
+fn edition_permitted(bp: &BigPicture, f: &Frame) -> bool {
+    !f.app.exiting
+        && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store)
+}
+
+fn interrupt_layout(bp: &mut BigPicture, ui: &Ui, app: AppId) {
+    let key = focus_memo_key();
+    let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(key));
+    if let Some(mut old) = old.filter(|old| old.app == app && old.visit == bp.page_focus_epoch) {
+        // Fence the first replacement frame, including any remaining main
+        // action (e.g. Open in library). Keep a replaced touch retired until
+        // release while still allowing an independent tap on the new page.
+        let first = !old.interrupted;
+        let (blocked, retired) = ui.input(|i| pointer_fence(old.retired_contact, first,
+            i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released()));
+        if first { let _ = bp.focus.take_press(); }
+        if blocked { bp.focus.retire_drawer_pointer_for_repaint(); }
+        old.retired_contact = retired;
+        // Even identically measured rows belong to a new hit-test projection
+        // when the version cards reappear.
+        old.interrupted = true;
+        ui.ctx().data_mut(|d| d.insert_temp(key, old));
+    }
+    ui.ctx().data_mut(|d| d.remove::<Id>(key.with("disclosed-name")));
+}
+
+/// The page is temporarily showing offline/loading copy, or now has a
+/// definite access/detail failure. Do not display or cache terms here.
+pub(super) fn suspend(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, can_resume: bool) {
+    if !owns_input(bp, ui, app) {
+        return;
+    }
+    let state = &f.app.state;
+    let login = f.app.qam_identity_epochs().0;
+    let domain = if can_resume && edition_permitted(bp, f) {
+        browse_market(state, app, f.app.demo, login).map(|market|
+            reload_domain(app, state.steam_id, state.launch_epoch, login, &market,
+                i18n::language().steam_name()))
+    } else {
+        None
+    };
+    let anchor = ui.ctx().data(|d| d.get_temp::<EditionReturn>(edition_return_key()));
+    let parked = anchor.zip(domain).and_then(|(anchor, domain)|
+        anchor.park(domain, bp.page_focus_epoch, bp.focus.current, fresh_browse_input(bp, ui)));
+    save_edition_return(ui, parked);
+    interrupt_layout(bp, ui, app);
+}
+
 /// Draw the comparison before the unchanged action strip. The caller has
 /// already admitted this exact product through Store::big_picture_access.
 /// Focus/touch rows are informational; activation discloses a name and may
@@ -357,8 +450,11 @@ fn owns_input(bp: &BigPicture, ui: &Ui, app: AppId) -> bool {
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     app: AppId, details: Option<&Details>, fallback: Id)
 {
-    let permitted = !f.app.exiting
-        && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store);
+    let permitted = edition_permitted(bp, f);
+    if permitted && details.is_none() {
+        suspend(bp, ui, f, app, true);
+        return;
+    }
     let mut comparison=permitted.then(||details.and_then(|details|Comparison::current(
         &f.app.state,details,app,f.app.demo,f.app.qam_identity_epochs().0,
         bp.page_focus_epoch,i18n::language().steam_name()))).flatten();
@@ -443,9 +539,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     if input_owner&&!anchor.is_some_and(|a|a.waiting)
         && let Some(scope)=scope.as_ref()
         && let Some((package,row))=choices.iter().find(|(_,row)|Some(*row)==bp.focus.current) {
-        ui.ctx().data_mut(|d|d.insert_temp(edition_return_key(),EditionReturn{
-            domain:scope.return_domain(),package:*package,row:*row,visit:bp.page_focus_epoch,waiting:false,
-        }));
+        save_edition_return(ui, Some(EditionReturn::focused(scope, *package, *row)));
     }
     if let (Some(package), Some(comparison), Some(details)) = (inspect, comparison.as_ref(), details) {
         let scope = &comparison.scope;
@@ -579,8 +673,7 @@ mod tests {
             before[0].packages[1].clone(),
         ] }];
         let wanted = scope.row_id(2);
-        let anchor = EditionReturn { domain: scope.return_domain(), package: 2, row: wanted,
-            visit: scope.visit, waiting: false };
+        let anchor = EditionReturn::focused(&scope, 2, wanted);
         for (view, text_factor, groups) in [(1.0, 1.0, &before), (1.0, 1.5, &after), (1.5, 1.5, &after)] {
             let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
                 Some(groups.as_slice())).unwrap();
@@ -624,7 +717,7 @@ mod tests {
         bp.focus.current = Some(fallback);
         let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,400.0));
         let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![],
-            rects: vec![], clip, height: 0.0, retired_contact: false };
+            rects: vec![], clip, height: 0.0, retired_contact: false, interrupted: false };
         for (first,activated) in [(true,false),(false,true)] {
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,true);
@@ -678,7 +771,7 @@ mod tests {
         let moved = Id::unique("new edition fixture");
         bp.focus.current = Some(old);
         let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], rects: vec![],
-            clip: Rect::NOTHING, height: 52.0, retired_contact: false };
+            clip: Rect::NOTHING, height: 52.0, retired_contact: false, interrupted: false };
         let out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
             reconcile_focus(&mut bp, ui, Some(&previous), &[moved], 42, fallback);
@@ -696,7 +789,7 @@ mod tests {
         let clip = row(80.0, 450.0);
         let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(),
             rects: vec![row(96.0, 192.0), row(200.0, 264.0)], clip,
-            height: 176.0, retired_contact: false };
+            height: 176.0, retired_contact: false, interrupted: false };
         let after = [row(96.0, 160.0), row(168.0, 264.0)];
         assert!(!projection_changed(&before, &ids, &before.rects, clip));
         assert!(projection_changed(&before, &ids, &after, clip));
@@ -779,7 +872,7 @@ mod tests {
         let old=Scope::current(&state,&details,42,false,9,1,"english").unwrap();
         let fresh=Scope::current(&state,&details,42,false,9,2,"english").unwrap();
         assert_eq!(old.return_domain(),fresh.return_domain());
-        let anchor=EditionReturn{domain:old.return_domain(),package:2,row:old.row_id(2),visit:1,waiting:false};
+        let anchor=EditionReturn::focused(&old,2,old.row_id(2));
         let unrelated=fresh.row_id(1);
         let wanted=fresh.row_id(2);
         assert_ne!(anchor.row,wanted);
@@ -800,6 +893,132 @@ mod tests {
             &[(2,language.row_id(2))]),(None,None));
         assert_eq!(resolve_edition_return(wait,fresh.return_domain(),3,Some(unrelated),false,
             &[(2,wanted)]),(None,None));
+    }
+
+    #[test]
+    fn m28k_edition_offline_resume_waits_for_matching_sku_not_first_visible_row() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(510.0, 1200.0));
+        let mut bp = BigPicture::default();
+        let visit = bp.page_focus_epoch;
+        let fallback = Id::unique("offline detail fallback");
+        let mut state = state();
+        // No default package on the reload: comparison is still browse-only.
+        let mut details = details(42, "USD");
+        details.package_id = None;
+        let scope = Scope::current(&state, &details, 42, false, 9, visit, "english").unwrap();
+        let sku = scope.row_id(2);
+        let anchor = EditionReturn::focused(&scope, 2, sku);
+        bp.focus.current = Some(sku);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(Scope::current(&state, &details, 42, false, 9, visit, "english").is_none());
+        let market = browse_market(&state, 42, false, 9).unwrap();
+        let offline_domain = reload_domain(42, state.steam_id, state.launch_epoch, 9, &market, "english");
+        let parked = anchor.park(offline_domain, visit, bp.focus.current, false).unwrap();
+
+        // The offline/initial loading screen no longer registers this SKU.
+        // Real navigation, login or visit changes discard the waiting intent.
+        bp.focus.current = Some(fallback);
+        assert_eq!(parked.park(offline_domain, visit, bp.focus.current, false), Some(parked));
+        assert_eq!(parked.park(offline_domain, visit, bp.focus.current, true), None);
+        assert_eq!(parked.park(offline_domain, visit + 1, bp.focus.current, false), None);
+        let other_login = reload_domain(42, state.steam_id, state.launch_epoch, 10, &market, "english");
+        assert_eq!(parked.park(other_login, visit, bp.focus.current, false), None);
+        state.apply(&client::Event::Link(client::Link::Online));
+        let sku_free = package(3, Some("Free version"), Some((0, "USD")));
+        let sku_paid = package(2, Some("Scoped edition"), Some((2499, "USD")));
+        let sku_unknown = package(1, Some("Availability not confirmed"), Some((1500, "EUR")));
+        let mut series = [EditionGroup { key: None, title: None,
+            packages: vec![sku_free.clone(), sku_unknown.clone()] }];
+        let first = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            save_edition_return(ui, Some(parked));
+            let waiting = recover_edition(&mut bp, ui, Some(&scope),
+                &[(sku_free.package_id, scope.row_id(3)), (sku_unknown.package_id, scope.row_id(1))]);
+            assert_eq!(waiting, Some(parked));
+            assert_eq!(bp.focus.current, Some(fallback));
+        });
+        first.drop_without_applying_deltas();
+        // Reconnect plus SKU reorder. No amount is inferred from the main
+        // package, an unknown quote, the zero quote or the former position.
+        series[0].packages = vec![sku_unknown, sku_paid, sku_free];
+        let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _| Some(&series[..])).unwrap();
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let p = ui.painter().with_clip_rect(clip);
+            let mut y = 22.0;
+            let (rows, _) = layout_rows(&p, &comparison, None, 20.0, 440.0, 1.0, 1.5, &mut y);
+            let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
+            assert_eq!(choices, [(1, scope.row_id(1)), (2, sku), (3, scope.row_id(3))]);
+            assert_eq!(recover_edition(&mut bp, ui, Some(&scope), &choices), Some(anchor));
+            assert_eq!(bp.focus.current, Some(sku));
+            for (id, _, row, _, known) in rows {
+                let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
+                assert!(!hit.activated);
+                assert_eq!(hit.focused, id == sku);
+                card::paint(&p, &row, hit.focused, known, 1.0);
+            }
+        });
+        let lines: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(lines.iter().any(|text| text.contains("24.99 USD")));
+        assert!(lines.iter().any(|text| text.contains("0.00 USD")));
+        assert!(!lines.iter().any(|text| text.contains("15.00 EUR") || text.contains("99.99 USD")));
+        output.drop_without_applying_deltas();
+
+        // No row restoration on B/new visit or against a changed currency
+        // even if the package number still exists.
+        assert_eq!(resolve_edition_return(parked, scope.return_domain(), visit + 1, Some(sku),
+            false, &[(2, sku)]), (None, None));
+        let mut repriced = scope.clone();
+        repriced.currency = "EUR".into();
+        assert_eq!(resolve_edition_return(parked, repriced.return_domain(), visit, Some(fallback),
+            false, &[(2, repriced.row_id(2))]), (None, None));
+    }
+
+    #[test]
+    fn m28k_edition_interrupt_retires_touch_and_a_even_when_layout_returns_unchanged() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let sku = Id::unique("edition before outage");
+        let fallback = Id::unique("open to library");
+        bp.focus.current = Some(fallback);
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(520.0, 440.0));
+        let edition = Rect::from_min_max(pos2(24.0, 40.0), pos2(380.0, 130.0));
+        let action = Rect::from_min_max(pos2(24.0, 150.0), pos2(380.0, 200.0));
+        let point = action.center();
+        let edge = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let touch = |id, phase| Event::Touch { device_id: egui::TouchDeviceId(97),
+            id: egui::TouchId(id), phase, pos: point, force: None };
+        let mut frame = |offline, events, press, expect| {
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                if offline {
+                    interrupt_layout(&mut bp, ui, 42);
+                } else {
+                    let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
+                    remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![edition], clip, 42,
+                        120.0, fallback);
+                    assert!(!bp.focus.item(ui, sku, edition, clip, Place::Page).activated);
+                }
+                assert_eq!(bp.focus.item(ui, fallback, action, clip, Place::Page).activated, expect);
+            });
+            output.drop_without_applying_deltas();
+        };
+        frame(false, vec![], false, false);
+        frame(false, vec![], false, false);
+        frame(false, vec![touch(1, TouchPhase::Start), Event::PointerMoved(point), edge(true)], false, false);
+        frame(true, vec![], true, false);
+        frame(false, vec![touch(1, TouchPhase::End), edge(false)], true, false);
+        frame(false, vec![touch(2, TouchPhase::Start), Event::PointerMoved(point), edge(true)], false, false);
+        frame(false, vec![touch(2, TouchPhase::End), edge(false)], false, true);
+        frame(false, vec![], true, true);
     }
 
     #[test]

@@ -982,4 +982,43 @@ mod tests {
         assert_eq!(st.active_game_for_focus_restore(), Some(553420));
         assert_eq!(st.intercept_desired(), InterceptDesired::Passthrough0);
     }
+
+    #[test]
+    fn w52_m28j_modal_cancel_over_osk_or_ingame_menu_restores_exact_parent_without_leaking() {
+        // 1. Launch-failure / risk-confirm modal covering an active OSK in launcher:
+        //    modal owns AuroraUi; dismissing restores OskCapture cleanly.
+        let mut launcher = FocusArbitratorState::new();
+        launcher.apply_event(FocusEvent::OpenOsk);
+        launcher.reconcile_modal_owner(true, false);
+        assert_eq!(launcher.active_layer(), ForegroundLayer::ModalDialog);
+        assert_eq!(launcher.routing_target(), InputRoutingTarget::AuroraUi);
+        assert_eq!(launcher.intercept_desired(), InterceptDesired::Passthrough0);
+
+        launcher.reconcile_modal_owner(false, true);
+        assert_eq!(launcher.active_layer(), ForegroundLayer::OnScreenKeyboard);
+        assert_eq!(launcher.routing_target(), InputRoutingTarget::OskCapture);
+
+        // 2. Risk-confirm modal over LeftSteamMenu in-game:
+        //    B/cancel pops only ModalDialog (game remains fenced under LeftSteamMenu),
+        //    then closing LeftSteamMenu restores RunningGame + Passthrough0.
+        let mut in_game = FocusArbitratorState::new();
+        in_game.apply_event(FocusEvent::GameStarted { app_id: 730 });
+        in_game.apply_event(FocusEvent::OpenLeftMenu);
+        in_game.reconcile_modal_owner(true, false);
+        assert_eq!(in_game.active_layer(), ForegroundLayer::ModalDialog);
+        assert_eq!(in_game.routing_target(), InputRoutingTarget::AuroraUi);
+        assert_eq!(in_game.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        let after_cancel = in_game.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(after_cancel.active_layer, ForegroundLayer::LeftSteamMenu);
+        assert_eq!(after_cancel.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(after_cancel.intercept_desired, InterceptDesired::InterceptUi2);
+        assert_eq!(in_game.overlay_active_for_game(), Some(730));
+
+        let after_menu = in_game.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(after_menu.active_layer, ForegroundLayer::InGameActive { app_id: 730 });
+        assert_eq!(after_menu.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(after_menu.intercept_desired, InterceptDesired::Passthrough0);
+        assert_eq!(in_game.active_game_for_focus_restore(), Some(730));
+    }
 }

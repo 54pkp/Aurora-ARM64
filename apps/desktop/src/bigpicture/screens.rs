@@ -2599,7 +2599,8 @@ fn soundtrack_rect_bits(r:Rect)->[u32;4]{
     [r.left().to_bits(),r.top().to_bits(),r.right().to_bits(),r.bottom().to_bits()]
 }
 fn soundtrack_input_projection(
-    key: SoundtrackDetailKey, source: (u64, Id), playback: Option<(u64, bool)>, clip: Rect, row: Rect, row_height: f32,
+    key: SoundtrackDetailKey, source: (u64, Id), playback: Option<(u64, bool, bool, bool)>,
+    clip: Rect, row: Rect, row_height: f32,
 ) -> Id {
     Id::new((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
 }
@@ -2710,9 +2711,11 @@ fn draw_soundtrack_tracks(
         && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
         && real;
     let input=soundtrack_contact(ui);
-    // Position ticks never invalidate the target. A transport generation or
-    // pause-state change does, so a held gesture cannot act on a new player.
-    let playback_guard = readback.map(|(snapshot, _)| (snapshot.generation, snapshot.paused));
+    // Position ticks never invalidate the target. A transport generation,
+    // pause state or skip availability change retires an in-flight gesture.
+    let playback_guard = readback.map(|(snapshot, _)| (
+        snapshot.generation, snapshot.paused, snapshot.can_previous, snapshot.can_next,
+    ));
     let mut lease=if interactive{
         source.map(|source|SoundtrackLease::observe(prior,
             soundtrack_input_projection(key, source, playback_guard, clip, rect_at(y), row_h),
@@ -2721,7 +2724,7 @@ fn draw_soundtrack_tracks(
     let clock = readback.map(|(_, clock)| clock);
     let mut play_album=false;
     let mut seek=None;
-    let mut toggle = None;
+    let mut transport_control = None;
     if player_available{
         let progress = clock.and_then(|clock| soundtrack_progress(clock.position_ms, clock.duration_ms));
         let elapsed = match (clock.and_then(|clock| clock.position_ms), progress) {
@@ -2744,34 +2747,43 @@ fn draw_soundtrack_tracks(
             }
         }
 
-        let row = rect_at(y);
-        y += row_h;
-        let target_id = Id::new(("bp-soundtrack-toggle", key));
-        if interactive && let Some((snapshot, _)) = readback {
-            let (action, label) = if snapshot.paused {
-                (Transport::Resume, t!("Resume"))
-            } else {
-                (Transport::Pause, t!("Pause"))
-            };
-            let controller = bp.focus.controller_press_on(target_id);
-            let hit = sp_row_action(ui, &mut bp.focus, target_id, row,
-                if clip.contains_rect(row) { clip } else { Rect::NOTHING }, label, None, None, false, s);
-            let (down, up) = soundtrack_row_witness(&hit, target_id, input);
-            if lease.as_mut().is_some_and(|lease| lease.accept(input, target_id, row, clip.contains_rect(row),
-                down, up, controller && hit.focused, hit.activated, bp.focus.moved || bp.focus.last_dir.is_some()))
-            {
-                toggle = Some((snapshot.generation, action));
-            }
+        let (toggle, toggle_label) = if readback.is_some_and(|(snapshot, _)| snapshot.paused) {
+            (Transport::Resume, t!("Resume"))
         } else {
-            // While waiting for this exact control, retain existing logical
-            // focus (no pointer hit and no command). An unavailable control
-            // on another album or after EOF must not keep a stale focus.
-            let waiting = matches!(&detail, Some(DetailReadback::Awaiting(Transport::Pause | Transport::Resume)));
-            if interactive && waiting && bp.focus.current == Some(target_id) {
-                let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
-            }
-            if row.intersects(clip) {
-                sp_row_info(ui.painter(), row, t!("Playback"), if waiting { "" } else { t!("Unavailable") }, s);
+            (Transport::Pause, t!("Pause"))
+        };
+        for (tag, label, unavailable_label, action) in [
+            ("bp-soundtrack-toggle", toggle_label, t!("Playback"), toggle),
+            ("bp-soundtrack-previous", t!("Previous"), t!("Previous"), Transport::Previous),
+            ("bp-soundtrack-next", t!("Next"), t!("Next"), Transport::Next),
+        ] {
+            let row = rect_at(y);
+            y += row_h;
+            let target_id = Id::new((tag, key));
+            if interactive && let Some((snapshot, _)) = readback
+                && snapshot.allows_detail_control(action)
+            {
+                let controller = bp.focus.controller_press_on(target_id);
+                let hit = sp_row_action(ui, &mut bp.focus, target_id, row,
+                    if clip.contains_rect(row) { clip } else { Rect::NOTHING }, label, None, None, false, s);
+                let (down, up) = soundtrack_row_witness(&hit, target_id, input);
+                if lease.as_mut().is_some_and(|lease| lease.accept(input, target_id, row, clip.contains_rect(row),
+                    down, up, controller && hit.focused, hit.activated, bp.focus.moved || bp.focus.last_dir.is_some()))
+                {
+                    transport_control = Some((snapshot, action));
+                }
+            } else {
+                // Retain focus only on the exact waiting action, without an
+                // active hit or stale capability from the old track.
+                let waiting = matches!(&detail, Some(DetailReadback::Awaiting(pending))
+                    if *pending == action || (action == toggle
+                        && matches!(*pending, Transport::Pause | Transport::Resume)));
+                if interactive && waiting && bp.focus.current == Some(target_id) {
+                    let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
+                }
+                if row.intersects(clip) {
+                    sp_row_info(ui.painter(), row, unavailable_label, if waiting { "" } else { t!("Unavailable") }, s);
+                }
             }
         }
         let row=rect_at(y);
@@ -2853,7 +2865,7 @@ fn draw_soundtrack_tracks(
         lease.finish(input);
         if real{ui.ctx().data_mut(|d|d.insert_temp(lease_key,lease));}
     }
-    if interactive && (selected.is_some() || play_album || seek.is_some() || toggle.is_some()) {
+    if interactive && (selected.is_some() || play_album || seek.is_some() || transport_control.is_some()) {
         // Recheck live binding and exact playback generation before dispatch.
         // A successful queued request is not a playback/position receipt.
         let live_rows=soundtrack_detail_rows(f.app,id);
@@ -2861,11 +2873,8 @@ fn draw_soundtrack_tracks(
             &&bp.active&&bp.menu.is_none()&&bp.quick_access.is_none()&&!bp.pin_modal_open()
             &&!bp.is_lock_screen_active()&&!f.app.overlay.is_visible()&&super::handoff::focused(ui.ctx())
             &&soundtrack_album_still_visible(ui.ctx(),key,&album){
-            let accepted = if let Some((generation, action)) = toggle {
-                matches!(detail_readback(f.app, id, &album),
-                    Some(DetailReadback::Ready(live, _)) if live.generation == generation
-                        && live.paused == (action == Transport::Resume))
-                    && super::soundtrack::transport(f.app, generation, action)
+            let accepted = if let Some((shown, action)) = transport_control {
+                super::soundtrack::transport_detail_control(f.app, id, &album, shown, action)
             } else if let Some((generation, duration, forward)) = seek {
                 match detail_readback(f.app, id, &album) {
                     Some(DetailReadback::Ready(_, live)) if live.generation == generation
@@ -2934,23 +2943,25 @@ fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
     let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
     let at = row.center();
     let focus_id = Id::new(("bp-soundtrack-toggle", key));
-    let playing = soundtrack_input_projection(key, source, Some((6, false)), row, row, row.height());
-    let paused = soundtrack_input_projection(key, source, Some((6, true)), row, row, row.height());
-    let next = soundtrack_input_projection(key, source, Some((7, false)), row, row, row.height());
+    let playing = soundtrack_input_projection(key, source, Some((6, false, false, true)), row, row, row.height());
+    let paused = soundtrack_input_projection(key, source, Some((6, true, false, true)), row, row, row.height());
+    let next = soundtrack_input_projection(key, source, Some((7, false, true, false)), row, row, row.height());
     assert_ne!(playing, paused);
     assert_ne!(playing, next);
-    let renewed_license = soundtrack_input_projection(key, (5, source.1), Some((6, false)), row, row, row.height());
+    let reordered = soundtrack_input_projection(key, source, Some((6, false, true, false)), row, row, row.height());
+    assert_ne!(playing, reordered);
+    let renewed_license = soundtrack_input_projection(key, (5, source.1), Some((6, false, false, true)), row, row, row.height());
     assert_ne!(playing, renewed_license);
     let other_app = SoundtrackDetailKey { app: 9, ..key };
-    assert_ne!(playing, soundtrack_input_projection(other_app, source, Some((6, false)), row, row, row.height()));
+    assert_ne!(playing, soundtrack_input_projection(other_app, source, Some((6, false, false, true)), row, row, row.height()));
     let returned = SoundtrackDetailKey { visit: 14, ..key };
     assert_ne!(focus_id, Id::new(("bp-soundtrack-toggle", returned)));
-    assert_ne!(next, soundtrack_input_projection(returned, source, Some((7, false)), row, row, row.height()));
+    assert_ne!(next, soundtrack_input_projection(returned, source, Some((7, false, true, false)), row, row, row.height()));
 
     let neutral = SoundtrackContact::default();
     let down = SoundtrackContact { press: Some(at), contact: true, ..neutral };
     let up = SoundtrackContact { release: Some(at), contact: true, ..neutral };
-    for replacement in [paused, next, renewed_license] {
+    for replacement in [paused, next, reordered, renewed_license] {
         let mut gate = SoundtrackLease::observe(None, playing, 1, neutral);
         gate = SoundtrackLease::observe(Some(gate), playing, 2, down);
         assert!(!gate.accept(down, focus_id, row, true, true, false, false, false, false));
@@ -9799,6 +9810,12 @@ pub(crate) fn apply_library_action(
     match action {
         LibraryAction::SelectTab(tab) => {
             if bp.steam_library_tab != tab || bp.steam_library_collection.is_some() {
+                // Never carry the old category's sort focus/held action into
+                // the next tab even if the Library visit itself didn't change.
+                if bp.library_filter_drawer.as_ref().is_some_and(
+                    super::steam_ui::library::LibraryFilterDrawerState::is_sort_menu) {
+                    bp.close_library_filter_drawer();
+                }
                 let slot = collection_return_slot(bp);
                 ui.ctx().data_mut(|d| d.remove::<CollectionReturn>(slot));
                 bp.steam_library_tab = tab;
@@ -9955,16 +9972,20 @@ pub(crate) fn apply_library_action(
             if !nonsteam || view.shortcut_view!=expected {return;}
             let current=cached_library_model(bp,ui,f,false);
             if current.shortcut_revision!=revision || current.shortcut_view!=expected {return;}
-            if scoped && expected.sort != next.sort {
-                library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::NonSteam(next.sort));
+            if scoped && expected.sort != next.sort && !f.app.demo
+                && !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::NonSteam(next.sort)) {
+                f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
             }
             view.shortcut_view=next;dirty_view=true;
         }
         LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
             let Some(scope) = library_search_sort_scope(bp, f) else { return; };
-            if scoped && !bp.library_search_open && bp.library_query.trim().is_empty()
-                && library_sort_prefs::owner(bp,f).is_some() {
+            let persistent = scoped && !bp.library_search_open
+                && bp.library_query.trim().is_empty() && !f.app.demo;
+            if persistent {
+                if !library_search::LibrarySortMode::ALL.contains(&mode) { return; }
                 let tab=bp.steam_library_tab;
                 let collection=bp.steam_library_collection.as_ref().map(|(key,_)|key.clone());
                 let expected=library_sort_prefs::steam_view_key(tab,collection.as_ref(),scope.visit.owner);
@@ -9975,11 +9996,12 @@ pub(crate) fn apply_library_action(
                     || model.active_tab!=tab
                     || model.drilled_collection.as_ref().map(|(key,_)|key)!=collection.as_ref()
                     || library_sort_prefs::owner(bp,f)!=Some(scope.visit.owner) {return;}
+                if !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode)) {
+                    f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                    bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+                }
             }
             if !bp.library_search_open && view.set_sort(mode, scope, &bp.library_query) {
-                if scoped && bp.library_query.trim().is_empty() {
-                    library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode));
-                }
                 sync_bp_sort_from_steam(bp, mode);
                 dirty_view = true;
             }
@@ -9988,7 +10010,10 @@ pub(crate) fn apply_library_action(
             if !scoped || bp.steam_library_tab != LibraryTab::Collections
                 || bp.steam_library_collection.is_some() || bp.library_search_open { return; }
             let Some(owner) = library_sort_prefs::owner(bp, f) else { return; };
-            library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Collections(sort));
+            if !library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Collections(sort)) {
+                f.actions.push(extensions::Action::Toast(t!("Could not save settings.").into()));
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             super::steam_ui::library::set_root_collection_sort(ui.ctx(), owner, sort);
             dirty_view = true;
         }
@@ -18078,6 +18103,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             let visible = store.big_picture_access(cx, id).and_then(Result::ok);
             offline_store_detail(visible, || store.big_picture_details(cx, id).and_then(Result::ok))
         }).unwrap_or(OfflineStoreDetail::Unavailable);
+        if steam_skin {
+            store_editions::suspend(bp, ui, f, id, !matches!(&detail, OfflineStoreDetail::Hidden));
+        }
         if let OfflineStoreDetail::Hidden = detail {
             store_status_readout(ui, f, top, icons::LOCK, t!("Mature content"),
                 t!("This game contains content you chose to hide in your store preferences."));
@@ -18103,13 +18131,18 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
             if empty(bp, ui, f, top, icons::WARNING, t!("Mature content"), t!("This game contains content you chose to hide in your store preferences."), Some((icons::STORE, t!("View page")))) == Some(true) {
                 with_store(f.app, f.actions, |store, _| store.allow_big_picture_page(id));
             }
             return 500.0 * s;
         }
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        Some(Err(error)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
         None => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, true); }
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
         }
@@ -18136,7 +18169,10 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     bp.bg_want = Some(id);
     let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
         Some(Ok(details)) => Some(details),
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        Some(Err(error)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
         None => None,
     };
     let mut y = top + 20.0 * s;

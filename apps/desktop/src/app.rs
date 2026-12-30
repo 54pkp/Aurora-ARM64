@@ -1085,6 +1085,12 @@ pub(crate) struct LibrarySortReadback {
     pub(crate) collections: Option<u8>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LibrarySortSnapshot {
+    category: Option<LibrarySortReadback>,
+    views: Option<std::collections::BTreeMap<String,u8>>,
+}
+
 /// Local native chat typography. Retain Steam's stable 1/2/3 values;
 /// malformed, absent and future values keep the previous default density.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1316,6 +1322,8 @@ pub struct Prefs {
     /// identity. Legacy owner-wide Steam mode is still the read-only default.
     #[serde(default)]
     bp_library_view_sorts: std::collections::BTreeMap<model::SteamId, std::collections::BTreeMap<String,u8>>,
+    #[serde(skip)]
+    bp_library_sort_pending: std::collections::BTreeMap<model::SteamId, LibrarySortSnapshot>,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -2193,6 +2201,7 @@ impl Prefs {
         if next.steam.is_some_and(|v|v>9) || next.nonsteam.is_some_and(|v|v>2)
             || next.collections.is_some_and(|v|v>3) { return false; }
         if self.bp_library_sort_readback(owner).unwrap_or_default() == next { return false; }
+        self.remember_library_sort_before(owner);
         self.bp_library_sort_readback_by_owner.insert(owner,next);
         true
     }
@@ -2205,8 +2214,54 @@ impl Prefs {
     pub(crate) fn set_bp_library_view_sort(&mut self, owner: model::SteamId, view: String, mode: u8) -> bool {
         if self.bp_library_sort_demo || owner == 0 || view.is_empty() || mode > 9
             || self.bp_library_view_sort(owner,&view)==Some(mode) { return false; }
+        self.remember_library_sort_before(owner);
         self.bp_library_view_sorts.entry(owner).or_default().insert(view,mode);
         true
+    }
+
+    fn library_sort_snapshot(&self, owner: model::SteamId) -> LibrarySortSnapshot {
+        LibrarySortSnapshot {
+            category: self.bp_library_sort_readback_by_owner.get(&owner).copied(),
+            views: self.bp_library_view_sorts.get(&owner).cloned(),
+        }
+    }
+
+    fn remember_library_sort_before(&mut self, owner: model::SteamId) {
+        let before = self.library_sort_snapshot(owner);
+        self.bp_library_sort_pending.entry(owner).or_insert(before);
+    }
+
+    fn restore_library_sort_snapshot(&mut self, owner: model::SteamId, before: LibrarySortSnapshot) {
+        if let Some(category) = before.category {
+            self.bp_library_sort_readback_by_owner.insert(owner, category);
+        } else {
+            self.bp_library_sort_readback_by_owner.remove(&owner);
+        }
+        if let Some(views) = before.views {
+            self.bp_library_view_sorts.insert(owner, views);
+        } else {
+            self.bp_library_view_sorts.remove(&owner);
+        }
+    }
+
+    fn save_library_sort_transaction(
+        &mut self,
+        current: Option<model::SteamId>,
+        mut write_read: impl FnMut(&mut Self, model::SteamId) -> Option<LibrarySortSnapshot>,
+    ) {
+        let mut pending = std::mem::take(&mut self.bp_library_sort_pending);
+        let current = current.filter(|owner| *owner != 0 && !self.bp_library_sort_demo);
+        let active = current.and_then(|owner| pending.remove(&owner).map(|before| (owner, before)));
+        for (owner, before) in pending {
+            self.restore_library_sort_snapshot(owner, before);
+        }
+        if let Some((owner, before)) = active {
+            let expected = self.library_sort_snapshot(owner);
+            if write_read(self, owner).as_ref() != Some(&expected) {
+                self.restore_library_sort_snapshot(owner, before);
+                let _ = write_read(self, owner);
+            }
+        }
     }
 
     /// Owner-local revision, paired with the caller's actual session identity.
@@ -2402,6 +2457,7 @@ impl Default for Prefs {
             bp_library_sort_demo: false,
             bp_library_sort_readback_by_owner: Default::default(),
             bp_library_view_sorts: Default::default(),
+            bp_library_sort_pending: Default::default(),
             bp_manage_screenshots_after_game: false,
             bp_screenshot_include_ui: false,
             bp_screenshot_include_ui_owner: 0,
@@ -12391,6 +12447,16 @@ impl eframe::App for SteamApp {
         let flags = *self.flags.lock().unwrap();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let precompile = client::shaders::precompile();
+        let sort_owner = (!self.demo).then(|| client::family::viewer(&self.state)).flatten();
+        self.prefs.save_library_sort_transaction(sort_owner, |prefs, owner| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            eframe::get_value::<Prefs>(storage, "prefs").map(|observed| observed.library_sort_snapshot(owner))
+        });
         let screenshot_before = (self.prefs.bp_screenshot_include_ui, self.prefs.bp_screenshot_include_ui_owner);
         let screenshot_edit = self.prefs.screenshot_ui_pending.is_some();
         if screenshot_edit { crate::overlay::revoke_pending_screenshot(); }
@@ -12966,6 +13032,48 @@ mod tests {
         assert!(prefs.set_bp_library_view_sort(other,key.into(),2));
         assert_eq!(prefs.bp_library_view_sort(other,key),Some(2));
         assert_eq!(prefs.bp_library_view_sort(owner,key),Some(3));
+    }
+
+    #[test]
+    fn m28g_library_sort_storage_readback_failure_restores_exact_owner_and_view() {
+        let mut prefs = Prefs::default();
+        let (owner, other) = (1001, 1002);
+        let key = "fixture/view";
+        let original = LibrarySortReadback { nonsteam: Some(1), ..Default::default() };
+        assert!(prefs.set_bp_library_sort_readback(owner, original));
+        assert!(prefs.set_bp_library_view_sort(owner, key.into(), 3));
+        prefs.save_library_sort_transaction(Some(owner), |p, id| {
+            let saved: Prefs = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
+            Some(saved.library_sort_snapshot(id))
+        });
+        assert!(prefs.set_bp_library_view_sort(other, key.into(), 2));
+        prefs.save_library_sort_transaction(Some(other), |p, id| Some(p.library_sort_snapshot(id)));
+        let first = prefs.library_sort_snapshot(owner);
+        let second = prefs.library_sort_snapshot(other);
+        assert!(prefs.set_bp_library_sort_readback(owner, LibrarySortReadback { nonsteam: Some(2), ..Default::default() }));
+        assert!(prefs.set_bp_library_view_sort(owner, key.into(), 8));
+        assert!(prefs.set_bp_library_view_sort(owner, "fixture/another".into(), 1));
+        assert!(prefs.set_bp_library_view_sort(other, key.into(), 6));
+        let mut writes = 0;
+        prefs.save_library_sort_transaction(Some(owner), |p, id| {
+            assert_eq!(id, owner);
+            assert_eq!(p.library_sort_snapshot(other), second);
+            writes += 1;
+            if writes == 1 {
+                assert_ne!(p.library_sort_snapshot(id), first);
+                None
+            } else {
+                assert_eq!(p.library_sort_snapshot(id), first);
+                Some(p.library_sort_snapshot(id))
+            }
+        });
+        assert_eq!(writes, 2);
+        assert_eq!(prefs.library_sort_snapshot(owner), first);
+        assert_eq!(prefs.library_sort_snapshot(other), second);
+        assert!(prefs.bp_library_sort_pending.is_empty());
+        assert!(prefs.set_bp_library_view_sort(owner, key.into(), 6));
+        prefs.save_library_sort_transaction(Some(other), |_, _| panic!("stale owner must not write"));
+        assert_eq!(prefs.library_sort_snapshot(owner), first);
     }
 
     #[test]
