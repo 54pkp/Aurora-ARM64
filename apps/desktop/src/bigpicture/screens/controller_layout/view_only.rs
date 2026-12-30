@@ -2612,6 +2612,8 @@ Details"}else{"Ready"};
                         let mut tabs=None;
                         let mut shoulders=[None;5];
                         let mut selected_focus=None;
+                        let mut toast_shapes:Vec<egui::epaint::ClippedShape>=Vec::new();
+                        let mut last_width=None;
                         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|ui|{
                             let ctx=ui.ctx();
                             assert!(crate::shell::painted_controller_view_tabs(ctx).is_none());
@@ -2630,7 +2632,14 @@ Details"}else{"Ready"};
                             }
                             crate::shell::set_steam_chrome_footprint(ui.ctx(),footer,1.0,selected_focus,false);
                             let before=ui.ctx().memory(|m|m.focused());
+                            let toast_id=Id::unique("toasts");
+                            last_width=ui.ctx().memory(|m|m.area_rect(toast_id)).map(|r|r.width());
                             crate::shell::render_controller_view_toasts_for_test(cards,ui.ctx(),scale,true,now);
+                            // Inspect the real foreground painter, not a page panel behind
+                            // the same text bounds. A shadow has no stroke; the card does.
+                            let layer=egui::LayerId::new(egui::Order::Foreground,toast_id);
+                            toast_shapes=ui.ctx().graphics(|g|g.get(layer)
+                                .map(|list|list.all_entries().cloned().collect()).unwrap_or_default());
                             assert_eq!(ui.ctx().memory(|m|m.focused()),before);
                             if paint_view{assert_eq!(focus.current,Some(scope.surface_id(focused)));}
                         });
@@ -2654,7 +2663,7 @@ Details"}else{"Ready"};
                                 "the receipt is exactly both actual tab paint clips");
                             assert!(left.height()>=56.0*scale-0.02&&right.height()>=56.0*scale-0.02);
                         }
-                        let text=|wanted:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
+                        let text=|wanted:&str|toast_shapes.iter().find_map(|shape|match &shape.shape{
                             egui::Shape::Text(t) if t.galley.job.text==wanted=>{
                                 assert!(!t.galley.elided);
                                 if wanted==body&&two_lines{assert!(t.galley.rows.len()>=2);}
@@ -2666,10 +2675,15 @@ Details"}else{"Ready"};
                         let card=match(text(title),text(body)){
                             (Some(a),Some(b))=>{
                                 let ink=a.union(b);
-                                let(card,card_clip)=out.shapes.iter().find_map(|shape|
-                                    frame_card(&shape.shape,ink).map(|rect|(rect,shape.clip_rect)))
-                                    .expect("actual complete framed toast");
-                                assert!(card_clip.expand(0.01).contains_rect(card));
+                                let mut frames=toast_shapes.iter().filter_map(|shape|
+                                    frame_card(&shape.shape,ink).map(|rect|(rect,shape.clip_rect)));
+                                let(card,card_clip)=frames.next().expect("actual complete framed toast");
+                                assert!(frames.next().is_none(),"ambiguous toast frames");
+                                assert!(card_clip.expand(0.01).contains_rect(card),
+                                    "scale={scale} time={now} view={paint_view} two_lines={two_lines} card={card:?} clip={card_clip:?} previous_width={last_width:?}");
+                                if !paint_view && scale == 2.07 && !two_lines {
+                                    eprintln!("View 150% first restored frame: previous_area_width={last_width:?}, card={card:?}, clip={card_clip:?}");
+                                }
                                 if let Some(r)=tabs{
                                     assert!(!card.shrink(0.01).intersects(r));
                                     if card_clip.width()<screen.width()-1.0||card_clip.height()<screen.height()-1.0{
@@ -2701,8 +2715,14 @@ Details"}else{"Ready"};
                     let(c,switched)=frame(&mut cards,3.0,ViewSurface::Desktop,ViewSurface::Desktop,true);
                     assert_eq!(a,c,"neither selection may hide the opposite tab");
                     assert!(switched.is_some());
-                    let(retired,_)=frame(&mut cards,4.0,ViewSurface::Desktop,ViewSurface::Desktop,false);
+                    let(retired,restored)=frame(&mut cards,4.0,ViewSurface::Desktop,ViewSurface::Desktop,false);
                     assert!(retired.is_none());
+                    let restored=restored.expect("feedback stays visible in the first unscoped frame");
+                    let full_width=320.0*scale+(22.0*scale).round()+(16.0*scale).round()
+                        +2.0*scale.clamp(1.0,2.0);
+                    assert!((restored.width()-full_width).abs()<1.0,"full preferred card width");
+                    assert!((restored.right()-(screen.right()-20.0*scale)).abs()<1.0,
+                        "right inset must not depend on the previous slot width: {restored:?}");
                     assert!(frame(&mut cards,5.0,ViewSurface::Desktop,ViewSurface::Desktop,false).1.is_none());
                     assert!(cards.is_empty(),"no extension of original expiry");
                 }

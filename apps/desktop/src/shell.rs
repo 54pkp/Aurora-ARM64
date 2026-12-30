@@ -3178,7 +3178,9 @@ fn render_toasts(
     }
     // Keep foreground rendering passive: put a collided stack in the
     // nearest real clear region, without adding a focus or mouse target.
-    let area = egui::Area::new(egui::Id::unique("toasts"))
+    let toast_id = egui::Id::unique("toasts");
+    let stroke_width = v.scale.clamp(1.0, 2.0);
+    let area = egui::Area::new(toast_id)
         .fade_in(!steam_skin)
         .interactable(false)
         .order(egui::Order::Foreground);
@@ -3188,7 +3190,20 @@ fn render_toasts(
         // back across its clip when the card width or count changes.
         area.fixed_pos(clear.min + vec2(area_rounding, area_rounding))
             .constrain(false)
-    } else { area.anchor(v.anchor, v.anchor_offset) };
+    } else {
+        let mut offset = v.anchor_offset;
+        if steam_skin && v.anchor.x() == egui::Align::Max {
+            // Area::anchor uses last frame's width. On the first frame after
+            // a narrow protected slot retires, paint is already full width.
+            // Keep its right border at the configured inset on that frame.
+            if let Some(last) = ctx.memory(|m| m.area_rect(toast_id)) {
+                let outer_width = v.width + f32::from(v.margin.left)
+                    + f32::from(v.margin.right) + 2.0 * stroke_width;
+                offset.x -= (outer_width - last.width()).max(0.0);
+            }
+        }
+        area.anchor(v.anchor, offset)
+    };
     area.show(ctx, |ui| {
             if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
             for toast in toasts.iter().rev().take(count) {
@@ -3197,7 +3212,7 @@ fn render_toasts(
                 let paint_card = |ui: &mut egui::Ui| {
                     let card = egui::Frame::new()
                         .fill(v.fill)
-                        .stroke(Stroke::new((1.0 * v.scale).clamp(1.0, 2.0), v.border))
+                        .stroke(Stroke::new(stroke_width, v.border))
                         .corner_radius(v.corner_radius)
                         .shadow(egui::Shadow {
                             offset: [0, (8.0 * v.scale).round().clamp(1.0, 120.0) as i8],
