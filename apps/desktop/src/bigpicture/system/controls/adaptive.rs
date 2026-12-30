@@ -161,6 +161,7 @@ pub(super) struct Adaptive {
 
 #[derive(Clone, Copy)]
 pub(in crate::bigpicture) struct View {
+    pub(in crate::bigpicture) mode_token: (u64, bool),
     pub(in crate::bigpicture) on: bool,
     pub(in crate::bigpicture) enabled: bool,
     pub(in crate::bigpicture) pending: bool,
@@ -181,6 +182,9 @@ impl Adaptive {
     }
     pub(super) fn has_session(&self) -> bool {
         self.session.is_some()
+    }
+    pub(super) fn mode_token(&self) -> (u64, bool) {
+        (self.serial, self.has_session())
     }
     pub(super) fn owner(&self) -> Option<AmbientOwner> {
         self.owner.map(|(owner, _)| owner)
@@ -283,6 +287,7 @@ impl Adaptive {
             AmbientLightView::Unavailable(AmbientIssue::Stale)
         };
         View {
+            mode_token: self.mode_token(),
             on,
             enabled: on || self.ready(s, owner, output, now),
             pending: on && s.has_light_work(),
@@ -740,6 +745,57 @@ mod tests {
                 && s.queued.audio.is_some()
         );
         assert!(s.active_fast.audio.is_some());
+    }
+
+    #[test]
+    fn m26g_stale_and_noop_gestures_preserve_queued_adaptive_write() {
+        use crate::bigpicture::system::display_ergonomics::BacklightReadback;
+        let (shared, t0, panel) = fixture();
+        let (ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        let seen = BacklightReadback {
+            key: &panel.key,
+            raw: panel.raw,
+            percent: 50,
+            revision: s.light_observation_revision,
+        };
+        let route = s.light_route_revision;
+        s.invalidate_light_input();
+        assert_eq!(s.light_route_revision, route);
+        assert!(!s.admit_manual_light_readback(seen, 80), "an old render cannot write the current route");
+        assert!(s.adaptive.has_session());
+
+        let seen = BacklightReadback { revision: s.light_observation_revision, ..seen };
+        queue(&mut s, &ticket, now);
+        assert!(!s.admit_manual_light_readback(seen, 50), "already at this hardware step");
+        assert!(s.adaptive.has_session());
+        assert!(s.queued.adaptive_light.is_some());
+        assert!(s.admit_manual_light_readback(seen, 80));
+        assert!(!s.adaptive.has_session());
+        assert!(s.queued.adaptive_light.is_none());
+        assert_eq!(s.queued.light_seen_raw, Some(panel.raw));
+        assert_eq!(s.queued.light, Some((panel.key.clone(), 80)));
+    }
+
+    #[test]
+    fn m26g_manual_gesture_cannot_replace_in_flight_adaptive_write() {
+        use crate::bigpicture::system::display_ergonomics::BacklightReadback;
+        let (shared, t0, panel) = fixture();
+        let (ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &ticket, now);
+        let _job = s.next_fast();
+        let seen = BacklightReadback {
+            key: &panel.key,
+            raw: panel.raw,
+            percent: 50,
+            revision: s.light_observation_revision,
+        };
+        assert!(s.active_fast.light.is_some());
+        assert!(!s.admit_manual_light_readback(seen, 80));
+        assert!(s.adaptive.has_session());
+        assert!(s.queued.light.is_none());
+        assert_eq!(s.report.light.as_ref().unwrap().raw, panel.raw);
     }
 
     #[test]
