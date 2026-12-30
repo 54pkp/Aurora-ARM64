@@ -55,7 +55,14 @@ struct SubscriptionCheck {
     verdict: Option<Result<(), hub::WorkshopItemFailure>>,
 }
 
-static NEXT_SUBSCRIPTION_CHECK: AtomicU64 = AtomicU64::new(1);
+static NEXT_WORKSHOP_ITEM_READ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_workshop_item_attempt() -> Option<u64> {
+    // Both desktop consumers share this low-bit range. Native Big Picture
+    // reserves the high bit. A reply must not match two local readers.
+    NEXT_WORKSHOP_ITEM_READ.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |next| (next < crate::app::NATIVE_WORKSHOP_REQUEST_BASE).then(|| next + 1)).ok()
+}
 
 #[derive(Default)]
 pub struct Workshop {
@@ -119,11 +126,15 @@ impl Workshop {
     }
 
     fn bind_language(&mut self, language: &'static str) -> bool {
-        if self.language == language && self.tags_requested.is_some() { return false; }
-        if self.language != language {
-            self.request = self.request.wrapping_add(1);
-            self.loading = false;
+        if self.language == language {
+            if self.tags_requested.is_some() { return false; }
+            // A same-language reconnect needs fresh results/tags, not page 1.
+            self.categories = None;
+            self.tag_search = Default::default();
+            return true;
         }
+        self.request = self.request.wrapping_add(1);
+        self.loading = false;
         self.retire_catalog_actions();
         self.language = language;
         self.items.clear();
@@ -167,6 +178,11 @@ impl Workshop {
             .then_some(scope)
     }
 
+    fn can_open_item(&self, scope: Option<CatalogScope>, file_id: u64) -> bool {
+        file_id != 0 && self.actionable_catalog(scope).is_some()
+            && self.items.iter().any(|item| item.id == file_id)
+    }
+
     fn observe_page_frame(&mut self, frame: u64) {
         if !self.last_page_frame.replace(frame).is_some_and(|last|
             frame.checked_sub(last).is_some_and(|gap| gap <= 1))
@@ -185,10 +201,7 @@ impl Workshop {
         {
             return None;
         }
-        // Native Workshop detail uses the high-bit range. Keep this independent
-        // selection's ticket distinct from both native detail and earlier cards.
-        let attempt = NEXT_SUBSCRIPTION_CHECK.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-            |next| (next < crate::app::NATIVE_WORKSHOP_REQUEST_BASE).then(|| next + 1)).ok()?;
+        let attempt = next_workshop_item_attempt()?;
         let ticket = hub::WorkshopItemTicket {
             owner: catalog.owner,
             launch_epoch: catalog.launch_epoch,
@@ -247,6 +260,8 @@ impl Workshop {
         self.retire_catalog_actions();
         self.request += 1;
         self.loading = true;
+        // Never relabel the old cards as the newly requested filter/page.
+        self.items.clear();
         self.issued_catalog = self.catalog_scope(ctx.state, i18n::language().steam_name());
         let (q, days) = self.tab.query();
         let days = if self.tab == Tab::Trending && self.period > 0 { self.period } else { days };
@@ -310,7 +325,14 @@ impl Extension for Workshop {
             Event::WorkshopResults { request_id, total, items } if self.accepts_results(*request_id, current_language) => {
                 let scope = self.catalog_scope(ctx.state, current_language);
                 self.result_catalog = self.issued_catalog.take().filter(|sent| Some(*sent) == scope);
-                self.items = items.clone();
+                if self.result_catalog.is_none() {
+                    self.loading = false;
+                    return;
+                }
+                let mut seen = std::collections::HashSet::new();
+                self.items = items.iter()
+                    .filter(|item| item.id != 0 && seen.insert(item.id))
+                    .cloned().collect();
                 self.total = *total;
 
                 self.loading = false;
@@ -357,7 +379,8 @@ impl Extension for Workshop {
         }
         let name = ctx.state.app_name(app).map(String::from).unwrap_or_default();
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = ("workshop-catalog", self.owner, app, self.language, self.page, self.request);
+        egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
             let full = ui.available_width();
             let (banner, _) = ui.allocate_exact_size(vec2(full, 180.0), Sense::hover());
             let banner_urls = banner_art_candidates(app, self.language);
@@ -373,8 +396,10 @@ impl Extension for Workshop {
                 // One compact toolbar: sort, the game's own tag groups as
                 // dropdowns, "hide what I have", search. Picked tags show
                 // underneath as removable chips.
+                let can_query = !self.disconnected && ctx.state.online();
                 let mut changed = false;
                 ui.horizontal_top(|ui| {
+                    if !can_query { ui.disable(); }
                     let search_w = 280.0;
                     let left_w = (ui.available_width() - search_w - 16.0).max(240.0);
                     ui.allocate_ui_with_layout(vec2(left_w, 30.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
@@ -389,7 +414,7 @@ impl Extension for Workshop {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         let r = w::search(ui, &t, &mut self.search, t!("Search the Workshop"), search_w);
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if can_query && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             self.submitted = self.search.trim().to_string();
                             self.page = 1;
                             changed = true;
@@ -399,6 +424,7 @@ impl Extension for Workshop {
                 if !self.tags.is_empty() || !self.submitted.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
+                        if !can_query { ui.disable(); }
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         if !self.submitted.is_empty() && small_chip(ui, &t, &format!("{}  \u{201C}{}\u{201D}", icons::SEARCH, self.submitted)).clicked() {
                             self.submitted.clear();
@@ -447,12 +473,15 @@ impl Extension for Workshop {
                 let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                 let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
                 let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::scoped_subscription(ctx.state.steam_id, app, i.id) != Some(true)).cloned().collect();
-                for (row_index, row) in items.chunks(cols).enumerate() {
+                let card_namespace = ui.make_persistent_id(("workshop-list-card", app, self.result_catalog));
+                for row in items.chunks(cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for (column, it) in row.iter().enumerate() {
-                            let identity = (app, self.result_catalog, it.id, row_index * cols + column);
-                            ui.push_id(identity, |ui| self.card(ui, &t, ctx, app, it, cw));
+                        for it in row {
+                            // Seed the open target above the row layout; the
+                            // item's preview and row number are not identity.
+                            let identity = card_namespace.with(it.id);
+                            ui.push_id(identity, |ui| self.card(ui, &t, ctx, app, it, cw, identity));
                         }
                     });
                     ui.add_space(gap);
@@ -460,14 +489,14 @@ impl Extension for Workshop {
                 // Paging.
                 let pages = self.total.div_ceil(30).max(1) as u32;
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(self.page > 1, |ui| {
+                    ui.add_enabled_ui(can_query && self.page > 1, |ui| {
                         if w::button(ui, &t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             self.page -= 1;
                             self.query(ctx);
                         }
                     });
                     ui.label(w::text(t!("Page {page} of {pages}", page = self.page, pages = pages), 13.0, t.text_dim));
-                    ui.add_enabled_ui(self.page < pages, |ui| {
+                    ui.add_enabled_ui(can_query && self.page < pages, |ui| {
                         if w::button(ui, &t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             self.page += 1;
                             self.query(ctx);
@@ -505,10 +534,11 @@ impl Extension for Workshop {
 }
 
 impl Workshop {
-    fn card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, it: &WorkshopEntry, width: f32) {
+    fn card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, it: &WorkshopEntry, width: f32, identity: egui::Id) {
         ui.vertical(|ui| {
             ui.set_width(width);
-            let (img, resp) = ui.allocate_exact_size(vec2(width, width), Sense::click());
+            let (img, _) = ui.allocate_exact_size(vec2(width, width), Sense::hover());
+            let resp = ui.interact(img, identity, Sense::click());
             if ui.is_rect_visible(img) {
                 let candidates = item_art_candidates(app, it.preview.as_deref(), self.language);
                 let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
@@ -552,9 +582,10 @@ impl Workshop {
                 });
             });
             let r = resp.on_hover_text(&it.description);
-            if r.clicked() && it.id != 0 && !ui.ctx().will_discard() {
+            let scope = self.catalog_scope(ctx.state, i18n::language().steam_name());
+            if r.clicked() && self.can_open_item(scope, it.id) && !ui.ctx().will_discard() {
                 self.subscription_check = None;
-                ctx.navigate("workshop_item", Some(it.id.to_string()));
+                ctx.navigate("workshop_item", Some(format!("{app}/{}", it.id)));
             }
             let _ = Rect::NOTHING;
         });
@@ -827,6 +858,39 @@ fn subscription_fixture() -> (Workshop, CatalogScope) {
 #[cfg(test)]
 fn subscription_item(app: AppId, id: u64) -> Result<hub::Item, hub::WorkshopItemFailure> {
     Ok(hub::Item { entry: hub::FileEntry { app_id: app, id, ..Default::default() }, ..Default::default() })
+}
+
+#[test]
+fn m26l_retired_workshop_page_cannot_open_the_old_card() {
+    let (mut ws, scope) = subscription_fixture();
+    let id = ws.items[0].id;
+    assert!(ws.can_open_item(Some(scope), id));
+    assert!(!ws.can_open_item(Some(scope), 0));
+    assert!(!ws.can_open_item(Some(scope), id + 1000));
+    ws.page = 3;
+    ws.submitted = "maps".into();
+    ws.tags.insert("Solo".into());
+    // The existing app history returns to this same extension and app.
+    ws.on_navigate("workshop", Some(&scope.app.to_string()));
+    assert_eq!(ws.page, 3);
+    assert_eq!(ws.submitted, "maps");
+    assert!(ws.tags.contains("Solo"));
+    assert!(ws.can_open_item(Some(scope), id));
+    ws.observe_link(&client::Link::Offline);
+    ws.observe_link(&client::Link::Online);
+    assert!(ws.bind_language(scope.language));
+    assert_eq!(ws.page, 3);
+    assert_eq!(ws.submitted, "maps");
+    assert!(ws.tags.contains("Solo"));
+    assert!(!ws.can_open_item(Some(scope), id));
+    ws.request = scope.request;
+    ws.result_catalog = Some(scope);
+    ws.loading = true;
+    assert!(!ws.can_open_item(Some(scope), id));
+    ws.loading = false;
+    assert!(!ws.can_open_item(Some(CatalogScope { request: scope.request + 1, ..scope }), id));
+    ws.retire_catalog_actions();
+    assert!(!ws.can_open_item(Some(scope), id));
 }
 
 #[test]

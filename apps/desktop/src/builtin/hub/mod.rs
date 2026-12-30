@@ -85,6 +85,8 @@ pub enum View {
     Hub { app: AppId, tab: HubTab },
     /// A Workshop item, screenshot, artwork or guide (guides show as guides).
     Item(u64),
+    /// Detail reached from an exact desktop Workshop catalog.
+    WorkshopFile { app: AppId, id: u64 },
     Guides(AppId),
     Forum { app: AppId, forum: String },
     /// A discussion thread by its Steam link.
@@ -115,6 +117,18 @@ fn kind_from_slug(s: &str) -> FileKind {
     [FileKind::Screenshots, FileKind::Art, FileKind::Videos, FileKind::Guides, FileKind::Collections, FileKind::Items].into_iter().find(|k| kind_slug(*k) == s).unwrap_or(FileKind::Screenshots)
 }
 
+#[test]
+fn m26l_workshop_catalog_route_requires_both_app_and_file() {
+    let target = View::WorkshopFile { app: 11, id: 7 };
+    let (p, args) = target.to_page();
+    assert_eq!(View::from_page(&p, args.as_deref()), Some(target));
+    assert_eq!(View::from_page("workshop_item", Some("7")), Some(View::Item(7)));
+    assert_eq!(View::from_page("guide", Some("7")), Some(View::Item(7)));
+    for arg in ["0/7", "11/0", "11/7/2", "11/", "/7"] {
+        assert_eq!(View::from_page("workshop_item", Some(arg)), None);
+    }
+}
+
 impl View {
     pub fn to_page(&self) -> (String, Option<String>) {
         let p = |s: &str| s.to_string();
@@ -122,6 +136,7 @@ impl View {
             View::Hub { app, tab: HubTab::All } => (p("hub"), Some(app.to_string())),
             View::Hub { app, tab } => (p("hub"), Some(format!("{app}/{}", tab.slug()))),
             View::Item(id) => (p("workshop_item"), Some(id.to_string())),
+            View::WorkshopFile { app, id } => (p("workshop_item"), Some(format!("{app}/{id}"))),
             View::Guides(app) => (p("guides"), Some(app.to_string())),
             View::Forum { app, forum } if forum.is_empty() => (p("discussions"), Some(app.to_string())),
             View::Forum { app, forum } => (p("discussions"), Some(format!("{app}/{forum}"))),
@@ -139,6 +154,11 @@ impl View {
         let app = first.parse::<AppId>().ok();
         Some(match page {
             "hub" => View::Hub { app: app?, tab: HubTab::from_slug(rest) },
+            "workshop_item" if !rest.is_empty() => {
+                let app = app.filter(|app| *app != 0)?;
+                let id = rest.parse::<u64>().ok().filter(|id| *id != 0)?;
+                View::WorkshopFile { app, id }
+            }
             "workshop_item" | "guide" => View::Item(arg.parse().ok()?),
             "guides" => View::Guides(app?),
             "discussions" => View::Forum { app: app?, forum: rest.to_string() },
@@ -171,6 +191,7 @@ impl View {
         match self {
             View::Hub { app, tab: HubTab::All } => format!("{} · {}", game(app), t!("Community hub")),
             View::Hub { app, tab } => format!("{} · {}", game(app), tab.label()),
+            View::WorkshopFile { .. } => t!("Workshop").to_string(),
             View::Item(id) => match state.hub.items.get(id) {
                 Some(Ok(i)) => i.entry.title.clone(),
                 _ => t!("Workshop").to_string(),
@@ -647,6 +668,7 @@ pub struct HubView {
     pages: HashMap<String, u32>,
     // Only the last explicit topic click, scoped to this view and account.
     thread_origin: Option<(String, View)>,
+    scoped_workshop_item: Option<files::ScopedWorkshopPage>,
     /// Which picture of an item is large.
     media: HashMap<u64, usize>,
     /// Mature items the user chose to see.
@@ -687,6 +709,13 @@ impl HubView {
             self.thread_origin = None;
         }
         if reset {
+            if matches!(&v, View::WorkshopFile { .. })
+                || matches!(self.current(), Some(View::WorkshopFile { .. }))
+            {
+                self.media.clear();
+                self.lightbox = None;
+            }
+            self.scoped_workshop_item = None;
             self.stack.clear();
             self.native_returns.clear();
             self.native_guide = None;
@@ -1160,6 +1189,9 @@ impl HubView {
                         files::item(self, ui, t, io, *id)
                     }
                 }),
+                View::WorkshopFile { app, id } if !io.native() && !io.overlay =>
+                    w::centered(ui, 1240.0, pad, |ui| files::scoped_workshop_item(self, ui, t, io, *app, *id)),
+                View::WorkshopFile { .. } => {}
                 View::Forum { app, forum } => {
                     self.hub_header(ui, t, io, *app, HubTab::Discussions);
                     w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, forum));
@@ -1424,6 +1456,9 @@ impl Extension for Hub {
     fn on_navigate(&mut self, page: &str, arg: Option<&str>) {
         if let Some(v) = View::from_page(page, arg) {
             self.view.open(v, true);
+        } else if page == "workshop_item" {
+            // An invalid item route is not another visit to the last item.
+            self.view = HubView::default();
         }
     }
 
@@ -1439,6 +1474,13 @@ impl Extension for Hub {
                 | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
         ) {
             clear_subscribed();
+            if self.view.scoped_workshop_item.take().is_some() {
+                // Even an offline/online transition between draw passes
+                // retires the detail and every projection derived from it.
+                self.view.media.clear();
+                self.view.lightbox = None;
+                self.view.reader_slots.clear();
+            }
         }
         if matches!(event, Event::LoginCancelled) || matches!(event, Event::LoggedIn { account, .. } if account == "demo") {
             self.owner = None;
@@ -1449,6 +1491,11 @@ impl Extension for Hub {
             self.view = HubView::default();
         }
         match event {
+            Event::Hub(hub::Response::WorkshopItem { ticket, result }) => {
+                if let Some(page) = self.view.scoped_workshop_item.as_mut() {
+                    page.accept(ctx.state, ticket, result, std::time::Instant::now());
+                }
+            }
             Event::WorkshopMutationResult { ticket, result } => {
                 let Some(owner) = active_workshop_owner(self.owner, ctx.state) else { return };
                 let accepted = SUBSCRIBED.lock().ok().is_some_and(|mut book| book.as_mut()
