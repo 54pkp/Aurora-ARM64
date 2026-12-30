@@ -4,33 +4,11 @@ use super::*;
 impl ActionSetSummary {
     /// Duplicate precisely one base set in the selected writable private document.
     /// No alternative writer or broad document callback is exposed to the UI.
+    /// All layer and ordinary private edits run exclusively through the guarded
+    /// `ActionSetSummary::guarded_private_*` boundaries.
     pub fn guarded_private_set_copy(scope:(u64,u64,AppId,u64,u64),choice:&BindingChoice,
         digest:&str,parent:&str,title:&str,live:impl Fn()->bool)->Result<(u64,String,String),String>{
         Self::guarded_private_edit(scope,choice,digest,live,|doc|doc.copy_action_set(parent,title))
-    }
-
-    pub fn add_custom_layer(account:u32,app:AppId,rev:u64,choice:&BindingChoice,digest:&str,
-        parent:&str,title:&str)->Result<(u64,String,String),String>{
-        Self::edit_custom_set(account,app,rev,choice,digest,|doc|doc.add_authored_layer(parent,title))
-    }
-    pub fn rename_custom_layer(account:u32,app:AppId,rev:u64,choice:&BindingChoice,digest:&str,
-        parent:&str,key:&str,title:&str)->Result<(u64,String,String),String>{
-        Self::edit_custom_set(account,app,rev,choice,digest,|doc|{
-            doc.rename_authored_layer(parent,key,title)?;Ok(key.to_owned())
-        })
-    }
-    pub fn remove_custom_layer(account:u32,app:AppId,rev:u64,choice:&BindingChoice,digest:&str,
-        parent:&str,key:&str)->Result<(u64,String,String),String>{
-        Self::edit_custom_set(account,app,rev,choice,digest,|doc|{
-            doc.remove_authored_layer(parent,key)?;Ok(key.to_owned())
-        })
-    }
-    pub fn set_custom_ordinary_binding(account:u32,app:AppId,rev:u64,choice:&BindingChoice,digest:&str,
-        parent:&str,layer:Option<&str>,control:Control,output:Option<&Output>)->Result<(u64,String,String),String>{
-        Self::edit_custom_set(account,app,rev,choice,digest,|doc|{
-            doc.set_authored_ordinary_binding(parent,layer,control,output)?;
-            Ok(layer.unwrap_or(parent).to_owned())
-        })
     }
 }
 
@@ -227,6 +205,56 @@ mod tests {
         let restored: GameControllerRuntimeConfig = serde_json::from_slice(&serde_json::to_vec(&loaded).unwrap()).unwrap();
         assert_eq!(live(&restored, &old_foot), defaults);
         assert_eq!(live(&restored, &old_wheel), defaults);
+    }
+
+    #[test]
+    fn m29r_guarded_private_writers_reject_missing_scope_or_retired_lease_before_disk() {
+        let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
+        let digest = "a".repeat(64);
+        let prefs = crate::preferences_revision();
+        let owner = 76561197960265735u64;
+        for bad_scope in [
+            (0, 1, 42, 0, prefs),
+            (owner, 0, 42, 0, prefs),
+            (owner, 1, 0, 0, prefs),
+        ] {
+            let err = ActionSetSummary::guarded_private_set_copy(
+                bad_scope, &choice, &digest, "Walk", "Copy", || panic!("scope check runs first"),
+            ).unwrap_err();
+            assert_eq!(err, "private action edit scope unavailable");
+            let err = ActionSetSummary::guarded_private_layer(
+                bad_scope, &choice, &digest, "Walk", None, Some("Overlay"), || panic!("scope check runs first"),
+            ).unwrap_err();
+            assert_eq!(err, "private action edit scope unavailable");
+            let err = ActionSetSummary::guarded_private_ordinary(
+                bad_scope, &choice, &digest, "Walk", None, Control::A, Some(&Output::Pad(Control::Y)),
+                || panic!("scope check runs first"),
+            ).unwrap_err();
+            assert_eq!(err, "private action edit scope unavailable");
+        }
+        let valid_scope = (owner, 1, 42, 0, prefs);
+        assert_eq!(
+            ActionSetSummary::guarded_private_set_copy(valid_scope, &choice, &digest, "Walk", "Copy", || false).unwrap_err(),
+            "private action edit retired",
+        );
+        assert_eq!(
+            ActionSetSummary::guarded_private_layer(valid_scope, &choice, &digest, "Walk", None, Some("Overlay"), || false).unwrap_err(),
+            "private action edit retired",
+        );
+        assert_eq!(
+            ActionSetSummary::guarded_private_layer(valid_scope, &choice, &digest, "Walk", Some("AuroraLayer_1"), Some("Renamed"), || false).unwrap_err(),
+            "private action edit retired",
+        );
+        assert_eq!(
+            ActionSetSummary::guarded_private_layer(valid_scope, &choice, &digest, "Walk", Some("AuroraLayer_1"), None, || false).unwrap_err(),
+            "private action edit retired",
+        );
+        assert_eq!(
+            ActionSetSummary::guarded_private_ordinary(
+                valid_scope, &choice, &digest, "Walk", None, Control::A, Some(&Output::Pad(Control::Y)), || false,
+            ).unwrap_err(),
+            "private action edit retired",
+        );
     }
 
 }
