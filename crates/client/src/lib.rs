@@ -2555,6 +2555,13 @@ pub enum NativeLauncherReason {
     Signal(i32),
 }
 
+/// A validated first selectable directory, or the original final probe result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionProbeStage {
+    Catalog,
+    Final,
+}
+
 /// The actual result of a region probe, retaining its original account,
 /// launch epoch and request identity even if the requesting view changes.
 #[derive(Debug, Clone)]
@@ -2562,6 +2569,7 @@ pub struct RegionProbeReceipt {
     pub owner: SteamId,
     pub epoch: u64,
     pub request_id: u64,
+    pub stage: RegionProbeStage,
     pub regions: Vec<model::DownloadRegion>,
 }
 

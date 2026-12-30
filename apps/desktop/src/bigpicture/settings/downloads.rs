@@ -24,8 +24,8 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
         if read_queue {
             queue_rows = Some(queue_readout::read(d, cx.state, demo));
         }
-        let (regions, status) = d.tv_regions(cx);
-        DownloadSnapshot { settings: d.tv_settings(), regions, status, view }
+        let (regions, status, catalog_request) = d.tv_regions(cx);
+        DownloadSnapshot { settings: d.tv_settings(), regions, status, view, catalog_request }
     });
     // Advance the reviewed settings origin even when the provider vanishes.
     // A returned value identical to an earlier snapshot must not revive a
@@ -71,6 +71,7 @@ struct DownloadSnapshot {
     regions: Vec<(String, String)>,
     status: RegionProbeStatus,
     view: DownloadScope,
+    catalog_request: Option<u64>,
 }
 
 // UI-only state. No account identifier is included in exposed menu keys, and
@@ -407,7 +408,7 @@ fn unavailable_download_choice(key: &str, label: &str, note: &str, value: String
     })
 }
 
-fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: DownloadScope, status: RegionProbeStatus) -> Row {
+fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: DownloadScope, status: RegionProbeStatus, catalog_request: Option<u64>) -> Row {
     let catalog = native_region_catalog(regions);
     let selected = catalog.iter().position(|(id, _)| *id == saved);
     let label = t!("Download region");
@@ -416,7 +417,10 @@ fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: Downl
         return unavailable_download_choice("dl-region", label, status.label(), value);
     }
 
-    let entries = catalog.iter().map(|(id, name)| (scope.key(id), name.clone())).collect::<Vec<_>>();
+    let entries = catalog.iter().map(|(id, name)| {
+        let key = catalog_request.map_or_else(|| scope.key(id), |request| scope.key(&format!("region-request:{request}:{id}")));
+        (key, name.clone())
+    }).collect::<Vec<_>>();
     choice(
         "dl-region", label, status.label(),
         value, selected == Some(0), selected == Some(catalog.len() - 1),
@@ -425,7 +429,7 @@ fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: Downl
             if !scope.owns_region_row(bp, f) { return; }
             let chosen = &catalog[index].0;
             with_downloads(f, |d, cx| {
-                if d.tv_select_region(cx, scope.owner, scope.login_epoch, &saved, chosen) {
+                if d.tv_select_region(cx, scope.owner, scope.login_epoch, &saved, chosen, catalog_request) {
                     ctx.request_repaint();
                 }
             });
@@ -943,7 +947,7 @@ fn scoped_download_edit(scope: Option<DownloadScope>, edit: DownloadEdit) -> Act
 }
 
 fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot, scope: Option<DownloadScope>, cap_editor: bool) {
-    let DownloadSnapshot { settings: s, regions, status, view } = snapshot;
+    let DownloadSnapshot { settings: s, regions, status, view, catalog_request } = snapshot;
     out.extend([
         toggle(
             "dl-while-playing",
@@ -952,7 +956,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             s.while_playing,
             scoped_download_edit(scope, DownloadEdit::WhilePlaying(s.while_playing)),
         ),
-        native_region_row(s.region.clone(), regions, view, status),
+        native_region_row(s.region.clone(), regions, view, status, catalog_request),
         toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, scoped_download_edit(scope, DownloadEdit::LimitEnabled { enabled: s.limit_bandwidth, kib: s.limit_kbps })),
     ]);
     if s.limit_bandwidth && let Some(scope) = scope.filter(|_| cap_editor) {
@@ -1217,7 +1221,7 @@ mod extension_availability_tests {
         let view = DownloadScope::next(None, 17, true, 9)
             .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(settings)));
         let rows = download_settings_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot {
-            settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view,
+            settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view, catalog_request: None,
         }), Some(view), None);
         rows.into_iter().find_map(|row| match row {
             Row::Button { key, act: Act::OpenDownloadCap(offer), .. } if key == DOWNLOAD_CAP_ROW =>
@@ -1403,7 +1407,7 @@ mod extension_availability_tests {
             let scope = DownloadScope::next(None, 17, true, 9)
                 .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(&settings)));
             let rows = download_settings_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot {
-                settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
+                settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope, catalog_request: None,
             }), Some(scope), None);
             let mut choice = rows.into_iter().find_map(|row| match row {
                 Row::Choice { key: name, label, value, step, .. } if name == key => Some((label, value, step)),
@@ -1474,7 +1478,7 @@ mod extension_availability_tests {
         let original = DownloadSettings { schedule: true, schedule_from: 23, schedule_to: 7,
             limit_bandwidth: true, limit_kbps: 712, ..Default::default() };
         let rows = |settings: DownloadSettings, view: DownloadScope| {
-            assemble_download_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view }),
+            assemble_download_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view, catalog_request: None }),
                 Some(view), None, false, |_, _| {})
         };
         let menu = |rows: &[Row], name: &str| rows.iter().find_map(|r| match r {
@@ -1534,7 +1538,7 @@ mod extension_availability_tests {
         let choices = |scope| {
             let mut rows = Vec::new();
             append_extension_download_rows(&mut rows, DownloadSnapshot {
-                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
+                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope, catalog_request: None,
             }, Some(scope), false);
             ["dl-speed", "dl-from", "dl-to"].map(|name| rows.iter().find_map(|row| match row {
                 Row::Choice { key, step, .. } if key == name => step.menu.clone(),
@@ -1544,7 +1548,7 @@ mod extension_availability_tests {
         let focus_keys = |scope| {
             let mut rows = Vec::new();
             append_extension_download_rows(&mut rows, DownloadSnapshot {
-                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
+                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope, catalog_request: None,
             }, Some(scope), false);
             rows.into_iter().filter_map(|row| match row {
                 Row::Choice { key, .. } if key == "dl-speed" || key == "dl-from" || key == "dl-to" => Some(key),
@@ -1620,9 +1624,34 @@ mod extension_availability_tests {
             assert_eq!(new_pick(action, catalog.len(), Some(1)), None);
         }
         let scope = DownloadScope::next(None, 17, true, 1);
-        let row = native_region_row("old".into(), catalog, scope, RegionProbeStatus::Measured);
+        let row = native_region_row("old".into(), catalog, scope, RegionProbeStatus::Measured, None);
         assert!(matches!(row, Row::Choice { step, .. } if step.menu.as_ref().is_some_and(|menu|
             menu.selected.is_none() && menu.entries.len() == 3)));
+    }
+
+    #[test]
+    fn w52_region_catalog_native_row_remains_selectable_and_keyed_across_final_reorder() {
+        let scope = DownloadScope::next(None, 17, true, 1);
+        let early = native_region_row("41".into(), vec![("41".into(), "Same name".into())],
+            scope, RegionProbeStatus::CatalogChecking, Some(91));
+        let final_row = native_region_row("41".into(), vec![
+            ("42".into(), "Same name".into()), ("41".into(), "Same name".into())],
+            scope, RegionProbeStatus::Measured, Some(91));
+        let Row::Choice { step: early, .. } = early else { panic!("native region row"); };
+        let Row::Choice { step: final_step, .. } = final_row else { panic!("native region row"); };
+        let early = early.menu.unwrap();
+        let final_menu = final_step.menu.unwrap();
+        assert_eq!(early.selected, Some(1));
+        assert_eq!(final_menu.selected, Some(2));
+        assert_eq!(early.entries[1].0, final_menu.entries[2].0, "same stable cell identity across reorder");
+        assert_ne!(early.entries[1].0, final_menu.entries[1].0, "same caption cannot retarget");
+        let next = native_region_row("41".into(), vec![("41".into(), "Same name".into())],
+            scope, RegionProbeStatus::CatalogChecking, Some(92));
+        let Row::Choice { step, .. } = next else { panic!("native region row"); };
+        assert_ne!(step.menu.unwrap().entries[1].0, early.entries[1].0, "new identical catalog has new request key");
+        let empty = native_region_row("auto".into(), vec![("auto".into(), "Automatic".into())],
+            scope, RegionProbeStatus::CatalogChecking, Some(91));
+        assert!(matches!(empty, Row::Choice { step, .. } if step.menu.is_some_and(|menu| menu.entries.is_empty())));
     }
 
     #[test]
@@ -1663,7 +1692,7 @@ mod extension_availability_tests {
         let current = DownloadScope::next(None, 17, true, 1);
         for saved in ["41", "host:cdn.example", "auto"] {
             let settings = DownloadSettings { region: saved.into(), ..Default::default() };
-            let snapshot = DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view: current };
+            let snapshot = DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view: current, catalog_request: None };
             let rows = assemble_download_rows(true, None, Some(snapshot), None, None, false, |_, _| {});
             assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, value, step, .. }
                 if key == "dl-region" && step.menu.as_ref().is_some_and(|menu| {
@@ -1677,7 +1706,7 @@ mod extension_availability_tests {
             assert!(rows.iter().any(|r| matches!(r, Row::Toggle { key, enabled: true, .. } if key == "dl-limit-bw")));
         }
         let offline = DownloadScope::next(Some(current), 17, false, 1);
-        let row = native_region_row("41".into(), vec![("41".into(), "Known".into())], offline, RegionProbeStatus::Offline);
+        let row = native_region_row("41".into(), vec![("41".into(), "Known".into())], offline, RegionProbeStatus::Offline, None);
         assert!(matches!(row, Row::Choice { value, note, step, .. } if value == "Known" && note == t!("Offline")
             && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
     }
