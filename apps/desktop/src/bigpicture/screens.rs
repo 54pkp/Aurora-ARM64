@@ -55,6 +55,8 @@ mod store_shelf;
 mod friends_voice;
 mod group_voice;
 pub(super) use friends_voice::{qam_party_media, qam_party_name};
+#[cfg(target_os = "linux")]
+pub(super) use friends_voice::voice_review_blocks_ptt;
 pub(super) use group_voice::{current_call_media, live_voice_room};
 pub(super) mod account_privacy;
 
@@ -21374,9 +21376,10 @@ fn re5_download_observed_bars(
         return re5_download_active_bars(d);
     };
     // The legacy phase projection is Preparing for Waiting/Offline. This is
-    // not a real preallocation operation. Keep exact known counters and the
-    // explicit state, without an invented indeterminate sweep/percentage.
+    // not preallocation or completion. Show only measured incomplete axes;
+    // a full counter belongs to the prior phase until publication is known.
     let net = download_rate::measured_transfer_progress(d.downloaded, d.download_total)
+        .filter(|&(_, percent)| percent < 100)
         .map(|(fraction, _)| {
             let bytes_text = i18n::steam_loc_args(
                 "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
@@ -21385,6 +21388,7 @@ fn re5_download_observed_bars(
             ActiveNetBarData { label: status.to_owned(), bytes_text, fraction }
         });
     let disk = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+        .filter(|&(_, percent)| percent < 100)
         .map(|(fraction, percent)| {
             // If the network lane already shows the wait reason, the disk can
             // independently display actual local work. Never claim a pause.
@@ -24081,6 +24085,48 @@ mod re5_download_tests {
         });
         output.textures_delta.clear();
     }
+
+    #[test]
+    fn w52_waiting_and_offline_hero_hide_full_unpublished_axes() {
+        use client::download::TransferActivity;
+        use model::{DownloadPhase as Phase, DownloadStatus};
+
+        for activity in [TransferActivity::Waiting, TransferActivity::Offline] {
+            let mut d = DownloadStatus {
+                phase: Phase::Preparing,
+                downloaded: 40,
+                download_total: 40,
+                disk_done: 40,
+                disk_total: 40,
+                ..Default::default()
+            };
+            let expected = re5_download_wait_status(Some(activity)).unwrap();
+            let (wire, disk, status) = re5_download_observed_bars(&d, Some(activity));
+            assert!(wire.is_none() && disk.is_none());
+            assert_eq!(status.as_deref(), Some(expected));
+
+            d.disk_done = 10;
+            let (wire, disk, status) = re5_download_observed_bars(&d, Some(activity));
+            let disk = disk.unwrap();
+            assert!(wire.is_none() && status.is_none());
+            assert_eq!((disk.fraction, disk.percent, disk.label.as_str()), (0.25, 25, expected));
+
+            d.downloaded = 35;
+            d.disk_done = 40;
+            let (wire, disk, status) = re5_download_observed_bars(&d, Some(activity));
+            let wire = wire.unwrap();
+            assert!(disk.is_none() && status.is_none());
+            assert_eq!((wire.fraction, wire.label.as_str()), (0.875, expected));
+
+            d.phase = Phase::Downloading;
+            d.downloaded = 40;
+            d.disk_done = 10;
+            let (wire, disk, _) = re5_download_observed_bars(&d, None);
+            assert_eq!(wire.unwrap().fraction, 1.0);
+            assert_eq!(disk.unwrap().fraction, 0.25);
+        }
+    }
+
 
     #[test]
     fn w52_verify_transition_hero_follows_verify_repair_check_and_pause() {

@@ -1487,6 +1487,9 @@ pub struct BigPicture {
     preferred: Option<Id>,
     // Identity of a page visit, even when reopening the same route.
     page_focus_epoch: u64,
+    // The destination has already been installed when arrive() runs.
+    // Retain whether its preceding actual visit owned the voice navigation.
+    voice_navigation_visit: bool,
     // Inactive bookmarks are separate from page stack, drafts and history.
     chat_tab_restore_view: Option<crate::app::chat_tab_restore::View>,
     chat_tab_restore_request: u64,
@@ -3939,6 +3942,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        let voice_destination = matches!(self.page(), Page::Voice(..));
+        input::retire_voice_visit(&mut self.voice_navigation_visit, voice_destination);
         self.chat_tab_restore_view = None;
         self.chat_tab_restore_open = None;
         self.settings.retire_chat_filter_visit();
@@ -22121,13 +22126,17 @@ mod w08_voice_navigation_tests {
         assert_eq!(bp.stack.len(), 1);
         assert!(bp.open_voice(&state, VoiceRoute::Friends(None), 1.1, true));
         assert_eq!(bp.stack.len(), 1);
+        assert!(bp.voice_navigation_visit);
         bp.back(2.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert!(!bp.voice_navigation_visit);
         assert_eq!(bp.focus.current, Some(header));
         assert!(bp.open_voice(&state, VoiceRoute::Friends(None), 3.0, true));
+        assert!(bp.voice_navigation_visit);
         state.voice_session_scope.as_mut().unwrap().epoch += 1;
         bp.sync_voice_routes(&state, 4.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert!(!bp.voice_navigation_visit);
         assert_eq!(bp.focus.current, Some(header));
         state.voice_session_scope = None;
         assert!(!bp.open_voice(&state, VoiceRoute::Friends(None), 5.0, true));

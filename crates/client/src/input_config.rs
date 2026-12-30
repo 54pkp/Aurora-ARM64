@@ -546,14 +546,7 @@ fn independently_scoped_identity(proof: &ActionProof, device: &serde_json::Value
     // The presentation summary is bounded and may not expose repeated VDF
     // layer objects. The actual document is the authority for uniqueness
     // and exclusion of every declared layer, not an editor preview row.
-    let mappings=proof.document.mappings();
-    let presets:Vec<_>=mappings.iter().filter(|(key,_)|*key=="preset")
-        .filter_map(|(_,value)|value.as_obj()).collect();
-    if presets.iter().filter(|preset|preset.str("name")==Some(set.name.as_str())).count()!=1
-        || presets.get(index).and_then(|preset|preset.str("name"))!=Some(set.name.as_str())
-        || mappings.iter().filter(|(key,_)|key.eq_ignore_ascii_case("action_layers"))
-            .filter_map(|(_,value)|value.as_obj())
-            .any(|layers|layers.iter().any(|(name,_)|name==set.name.as_str())){return None;}
+    if !native_commands::unique_program_preset_at(&proof.document, &set.name, index) { return None; }
     Some(serde_json::json!({
         "account": proof.account, "game": proof.app, "choice": proof.choice,
         "layout_sha256": proof.digest, "device": device,
