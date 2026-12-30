@@ -1,4 +1,4 @@
-//! Ready-only frame-local data index. Never caches authorization or a Play
+//! Ready-only revision-scoped raw data index. Never caches authorization or a Play
 //! verdict. Row indices preserve the original game's first AppID match and
 //! the exact selected copy in the folder worker's own index space.
 use model::{AppId,InstalledGame};
@@ -6,7 +6,6 @@ use std::collections::{HashMap,HashSet};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) struct Stamp {
-    pub frame:u64,
     pub owner:u64,
     pub login:u64,
     pub local_rev:u64,
@@ -16,8 +15,18 @@ pub(super) struct Stamp {
 }
 #[derive(Clone)]
 pub(super) struct Cached {
-    pub stamp:Stamp,
-    pub index:std::sync::Arc<Index>,
+    stamp: Stamp,
+    index: std::sync::Arc<Index>,
+}
+
+impl Cached {
+    pub(super) fn new(stamp: Stamp, index: std::sync::Arc<Index>) -> Self {
+        Self { stamp, index }
+    }
+
+    pub(super) fn into_matching_index(self, stamp: Stamp) -> Option<std::sync::Arc<Index>> {
+        (self.stamp == stamp).then_some(self.index)
+    }
 }
 
 pub(super) struct Index {
@@ -125,5 +134,51 @@ mod tests {
         assert!(index.matches_row(1,&b,Some(&b)));
         assert!(!index.matches_row(0,&a,Some(&b)));
         assert!(!index.matches_row(1,&b,None));
+    }
+
+    #[test]
+    fn w52_ready_raw_index_reuses_steady_generations_and_accepts_same_size_batch_updates() {
+        use std::sync::Arc;
+
+        let a = game(43, "/physical-a", "steamapps/common/game");
+        let b = game(43, "/physical-b", "steamapps/common/game");
+        let c = game(44, "/physical-a", "steamapps/common/another");
+        let old_rows = [a.clone(), c.clone()];
+        let new_rows = [c.clone(), b.clone()];
+        let stamp = Stamp { owner: 71, login: 19, local_rev: 3, apps_rev: 8, games: 2, rows: 2 };
+        let original = Arc::new(Index::new(&old_rows, &old_rows, &old_rows, |id| id == 44));
+        let cache = Cached::new(stamp, original.clone());
+
+        for _ in 0..120 {
+            assert!(Arc::ptr_eq(&cache.clone().into_matching_index(stamp).unwrap(), &original));
+        }
+        assert!(original.is_music(44));
+        assert!(original.matches_row(0, &a, original.default_copy(&old_rows, 43)));
+
+        for revised in [
+            Stamp { owner: 72, ..stamp },
+            Stamp { login: 20, ..stamp },
+            Stamp { local_rev: 4, ..stamp },
+            Stamp { apps_rev: 9, ..stamp },
+            Stamp { games: 3, ..stamp },
+            Stamp { rows: 3, ..stamp },
+        ] {
+            assert!(cache.clone().into_matching_index(revised).is_none());
+        }
+        let refreshed = Stamp { local_rev: 4, apps_rev: 9, ..stamp };
+        let next = Cached::new(
+            refreshed,
+            Arc::new(Index::new(&new_rows, &new_rows, &new_rows, |_| false)),
+        ).into_matching_index(refreshed).unwrap();
+        assert!(!next.is_music(44));
+        assert!(next.matches_row(1, &b, next.default_copy(&new_rows, 43)));
+        assert!(!next.matches_row(0, &a, next.default_copy(&new_rows, 43)));
+
+        // Even the cached raw index does not grant readiness when the live
+        // selected copy or its current install state no longer qualifies.
+        let mut not_installed = b.clone();
+        not_installed.state = model::InstallState::UpdateRequired;
+        assert!(!next.matches_row(1, &b, Some(&not_installed)));
+        assert!(!next.matches_row(1, &b, None));
     }
 }
