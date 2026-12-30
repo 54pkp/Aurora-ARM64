@@ -1101,7 +1101,7 @@ pub(crate) enum LibraryAction {
     ApplyFilters(FilterDraft),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     SaveDynamic { draft: FilterDraft },
-    ScopedFilter { scope:FilterScope, change:Box<LibraryAction> },
+    ScopedFilter { scope:FilterScope, collection:Option<CollectionKey>, change:Box<LibraryAction> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1275,6 +1275,8 @@ pub(crate) struct LibraryFilterDrawerState {
     accepts_filter_batch: bool,
     filter_batch: Vec<LibraryAction>,
     filter_scope: Option<FilterScope>,
+    // Outer None = not yet bound; Some(None) = explicitly opened at root.
+    filter_collection: Option<Option<CollectionKey>>,
     filter_draft: Option<FilterSession>,
     shortcut_draft: Option<(FilterScope,u64,ShortcutView,ShortcutView)>,
     shortcut_options_anchor: Option<(Id, Option<ShortcutStop>)>,
@@ -1307,6 +1309,7 @@ impl LibraryFilterDrawerState {
             accepts_filter_batch: false,
             filter_batch: Vec::new(),
             filter_scope: None,
+            filter_collection: None,
             filter_draft: None,
             shortcut_draft: None,
             shortcut_options_anchor: None,
@@ -1394,7 +1397,8 @@ impl LibraryFilterDrawerState {
     }
 
     pub(crate) fn bind_scope(&mut self,scope:FilterScope){
-        self.filter_scope=Some(scope);self.dir=None;self.press=false;self.focus=Focus::default();
+        self.filter_scope=Some(scope);self.filter_collection=None;
+        self.dir=None;self.press=false;self.focus=Focus::default();
         self.sort_cancel_pointer = None;
         self.sort_cancel_painted = None;
         self.reset_sort_choice();
@@ -1402,6 +1406,17 @@ impl LibraryFilterDrawerState {
         self.shortcut_draft=None;
         self.shortcut_options_anchor=None;
         self.batch_filter_draft=None; self.filter_batch.clear(); self.w08_touch=W08Touch::default();
+    }
+
+    pub(crate) fn bind_collection_scope(&mut self, collection: Option<&CollectionKey>) {
+        self.filter_collection=Some(collection.cloned());
+    }
+
+    fn collection_scope_matches(&mut self, collection: Option<&CollectionKey>) -> bool {
+        match self.filter_collection.as_ref() {
+            Some(saved) => saved.as_ref()==collection,
+            None => { self.bind_collection_scope(collection); true }
+        }
     }
 
     fn draft_for(&mut self, model: &LibraryModel) -> Option<FilterDraft> {
@@ -2812,7 +2827,7 @@ pub(crate) fn draw(
             } else {
                 LibraryAction::ClearFilters
             };
-            Some(LibraryAction::ScopedFilter { scope, change: Box::new(change) })
+            Some(LibraryAction::ScopedFilter { scope, collection:model.drilled_collection.as_ref().map(|(key,_)|key.clone()), change: Box::new(change) })
         });
     }
     if let Some(mut view) = w08
@@ -3733,6 +3748,7 @@ enum EmptyClearSelection {
 impl EmptyClearSelection {
     fn from_model(model: &LibraryModel) -> Option<Self> {
         model.filter_scope.filter(|scope| scope.owner != 0)?;
+        if loading_local_collection(model) { return None; }
         if model.active_tab == LibraryTab::NonSteam {
             (model.shortcut_view.active_count() > 0)
                 .then_some(Self::Shortcut(model.shortcut_view, model.shortcut_revision))
@@ -4047,6 +4063,22 @@ impl LibraryGridFocusObservation {
     }
 }
 
+fn loading_local_collection(model: &LibraryModel) -> bool {
+    model.loading_library && !model.offline_library_empty && model.active_tab==LibraryTab::Collections
+        && matches!(model.drilled_collection.as_ref(), Some((CollectionKey::LocalGroup {..}, _)))
+}
+
+// A verified surviving LocalGroup can have a temporarily unavailable current
+// catalog. Preserve only the old identity position, not any row or action.
+fn retain_loading_local_identity(model: &LibraryModel, scope: Option<LibraryGridFocusScope>,
+    old: &LibraryGridFocusObservation, current: Option<Id>) -> bool {
+    let Some((key,_))=model.drilled_collection.as_ref() else { return false; };
+    loading_local_collection(model)
+        && scope.is_some_and(|s|s.parent.owner==key.owner() && s.login!=0)
+        && (old.matches(scope,model.active_tab,Some(key))
+            || old.is_detail_return(scope,model.active_tab,Some(key),current))
+}
+
 /// Preserve a real, scoped row across an empty projection. Transfer its
 /// outstanding input only on the boundary, never on later empty frames:
 /// Clear and Back must accept a fresh press once their paint is settled.
@@ -4055,7 +4087,8 @@ fn observe_empty_grid(
     observation_key: Id, old: Option<LibraryGridFocusObservation>,
 ) {
     let Some(mut old) = old.filter(|old| scope.is_some() && old.focused.is_some()
-        && !model.loading_library && !model.offline_library_empty) else {
+        && !model.offline_library_empty
+        && (!model.loading_library || retain_loading_local_identity(model,scope,old,bp.focus.current))) else {
         ui.data_mut(|d| d.remove::<LibraryGridFocusObservation>(observation_key));
         return;
     };
@@ -8276,6 +8309,10 @@ pub(crate) fn draw_library_overlay(
     if state.filter_scope.is_none() {
         state.bind_scope(scope);
     }
+    let collection = model.drilled_collection.as_ref().map(|(key,_)|key);
+    if !state.collection_scope_matches(collection) {
+        return state.finish_filter(false);
+    }
     state.w08_controls = w08_native_path();
     state.stage_filters = false;
     let steam_facets = uses_steam_facets(model.active_tab);
@@ -8313,7 +8350,7 @@ pub(crate) fn draw_library_overlay(
         // Single centered host-owned editor; touch/cancel/focus stay on the same shared route.
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
     };
-    (action.map(|change| LibraryAction::ScopedFilter { scope, change: Box::new(change) }), close)
+    (action.map(|change| LibraryAction::ScopedFilter { scope, collection:collection.cloned(), change: Box::new(change) }), close)
 }
 
 /// Compatibility with the old split consumer. The single explicitly applied
@@ -10842,7 +10879,7 @@ mod tests {
         apply.focus.current = Some(key.with(3usize));
         assert!(!apply.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut apply, &model), (Some(LibraryAction::ScopedFilter {
-            scope, change: Box::new(LibraryAction::SetShortcutView {
+            scope, collection:None, change: Box::new(LibraryAction::SetShortcutView {
                 expected: model.shortcut_view, revision: model.shortcut_revision,
                 next: ShortcutView { scope: ShortcutScope::Added, ..model.shortcut_view },
             }),
@@ -11453,6 +11490,91 @@ mod tests {
             Some(LibraryAction::OpenCollectionMember {collection:collection.clone(),member:member.clone()}));
         model.typed_members.insert(route,Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-two".into()});
         assert_ne!(collection_member_action(&model,route,fallback),Some(LibraryAction::OpenCollectionMember {collection,member}));
+    }
+
+    #[test]
+    fn w52_loading_local_collection_retains_only_exact_identity_order() {
+        let mut model=sample_model(LibraryTab::Collections);
+        let key=CollectionKey::LocalGroup {owner:7,id:42};
+        let scope=LibraryGridFocusScope{parent:model.filter_scope.unwrap(),login:9};
+        let id=Id::unique("old member");
+        model.drilled_collection=Some((key.clone(),"old name".into()));
+        model.loading_library=true;
+        model.active_filter_count=1;
+        let old=LibraryGridFocusObservation {scope:Some(scope),tab:LibraryTab::Collections,
+            collection:Some(key.clone()),focused:Some((id,0.0)),geometry:None,anchor:None,
+            revealing:None,opened_detail:false,manual_owner:None,empty:false};
+        assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        assert!(EmptyClearSelection::from_model(&model).is_none(),"loading cannot dispatch stale clear");
+        model.drilled_collection=Some((key.clone(),"renamed".into()));
+        assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        assert!(!retain_loading_local_identity(&model,Some(LibraryGridFocusScope{login:10,..scope}),&old,Some(id)));
+        assert!(!retain_loading_local_identity(&model,None,&old,Some(id)));
+        model.offline_library_empty=true;
+        assert!(!retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        model.offline_library_empty=false;
+        model.drilled_collection=Some((CollectionKey::LocalGroup {owner:7,id:43},"renamed".into()));
+        assert!(!retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+    }
+
+    #[test]
+    fn w52_collection_filter_drawer_retires_on_exact_key_change_not_rename() {
+        let mut model=sample_model(LibraryTab::Collections);
+        let source=CollectionKey::LocalGroup {owner:7,id:42};
+        let renamed=CollectionKey::LocalGroup {owner:7,id:42};
+        let different=CollectionKey::LocalGroup {owner:7,id:43};
+        let other_owner=CollectionKey::LocalGroup {owner:8,id:42};
+        let ctx=egui::Context::default();
+        model.drilled_collection=Some((source.clone(),"same name".into()));
+        for target in [None,Some(different),Some(other_owner)] {
+            let mut drawer=LibraryFilterDrawerState::new(0.0);
+            drawer.bind_scope(model.filter_scope.unwrap());
+            drawer.bind_collection_scope(Some(&source));
+            assert!(drawer.collection_scope_matches(Some(&renamed)));
+            let mut changed=model.clone();
+            changed.drilled_collection=target.map(|key|(key,"same name".into()));
+            let mut result=None;
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1000.0,600.0));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                result=Some(draw_library_overlay(&mut drawer,ui,screen,1.0,1.0,&changed,true));
+            });
+            out.textures_delta.clear();
+            assert_eq!(result,Some((None,true)));
+        }
+        let mut root=LibraryFilterDrawerState::new(0.0);
+        root.bind_collection_scope(None);
+        assert!(!root.collection_scope_matches(Some(&source)));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_current_mixed_plan_only_accepts_visible_exact_identity_and_route() {
+        use client::collections::local::{Member,ShortcutSource};
+        use crate::bigpicture::collections::CollectionMemberRoute as Route;
+        let mut model=sample_model(LibraryTab::Collections);
+        let steam=Member::Steam(model.games[0].app_id);
+        let shortcut=Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-one".into()};
+        let sf=Id::unique("steam focus"); let nf=Id::unique("shortcut focus");
+        let raw=model.shortcuts[0].focus_id;
+        let steam_route=Route::Steam(model.games[0].app_id);
+        let s=MixedCollectionCandidate {key:steam.clone(),source:MixedCollectionSource::Steam(0),focus:sf,
+            return_route:None,sort_name:"same name".into(),rank:MixedCollectionRank::Title};
+        let n=MixedCollectionCandidate {key:shortcut.clone(),source:MixedCollectionSource::Shortcut(0),focus:nf,
+            return_route:Some(raw),sort_name:"same name".into(),rank:MixedCollectionRank::Title};
+        model.typed_members.set_plan(vec![s.clone(),n.clone()]);
+        let visible=|model:&LibraryModel,focus,member:&Member,owner,route|model.typed_members
+            .contains_visible_member(focus,member,owner,route,&model.games,&model.shortcuts);
+        assert!(visible(&model,sf,&steam,7,steam_route));
+        assert!(visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
+        assert!(!visible(&model,nf,&shortcut,8,Route::Shortcut(raw)));
+        assert!(!visible(&model,sf,&steam,7,Route::Steam(0)));
+        model.typed_members.set_plan(vec![n.clone()]); // hidden/filtered Steam game
+        assert!(!visible(&model,sf,&steam,7,steam_route));
+        assert!(visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
+        model.typed_members.set_plan(vec![MixedCollectionCandidate {focus:sf,..n}]);
+        assert!(!visible(&model,sf,&steam,7,steam_route)); // same position, other identity
+        model.typed_members.set_plan(vec![]);
+        assert!(!visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
     }
 
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
@@ -12210,7 +12332,7 @@ mod tests {
         drawer.focus.current = Some(import_row);
         assert!(!drawer.handle_press(Press::A, 1.0));
         assert_eq!(render(&mut drawer, &model), (Some(LibraryAction::ScopedFilter {
-            scope: parent, change: Box::new(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+            scope: parent, collection:None, change: Box::new(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
                 scope, revision: model.shortcut_revision, source: ImportOrigin::Toolbar,
             })),
         }), true));
@@ -12528,7 +12650,7 @@ mod tests {
         assert_eq!(draw(&mut drawer, &model, Some(key)), (None, false));
         assert!(!drawer.handle_press(Press::A, 1.0));
         assert_eq!(draw(&mut drawer, &model, None), (Some(LibraryAction::ScopedFilter {
-            scope, change: Box::new(LibraryAction::StopShortcut { key, owner: 7, launch_id: 42 }),
+            scope, collection:None, change: Box::new(LibraryAction::StopShortcut { key, owner: 7, launch_id: 42 }),
         }), true));
 
         let mut stale = LibraryFilterDrawerState::options_menu(0.0);
@@ -13235,7 +13357,7 @@ mod tests {
         });
         out.textures_delta.clear();
         let action=result.0.map(|action|match action{
-            LibraryAction::ScopedFilter{scope,change}=>{assert_eq!(Some(scope),model.filter_scope);*change}
+            LibraryAction::ScopedFilter{scope,collection,change}=>{assert_eq!(Some(scope),model.filter_scope);assert_eq!(collection.as_ref(),model.drilled_collection.as_ref().map(|(key,_)|key));*change}
             _=>panic!("unscoped overlay action"),
         });
         (action,result.1,flatten_clipped_shapes(&out.shapes))
@@ -15191,7 +15313,7 @@ mod tests {
         assert!(!drawer.handle_press(Press::A, 2.0));
         let (action, close, batch) = frame(&mut drawer);
         assert!(close && batch.is_empty());
-        let Some(LibraryAction::ScopedFilter { scope, change }) = action else {
+        let Some(LibraryAction::ScopedFilter { scope, change, .. }) = action else {
             panic!("one scoped Apply expected");
         };
         assert_eq!(Some(scope), model.filter_scope);
@@ -16053,7 +16175,7 @@ mod tests {
         menu.focus.current = Some(desired.id());
         assert!(!menu.handle_press(Press::A, 0.2));
         assert_eq!(paint(&mut menu, &root), (Some(LibraryAction::ScopedFilter {
-            scope: root.filter_scope.unwrap(), change: Box::new(LibraryAction::SetCollectionSort(CollectionSort::CountDescending)),
+            scope: root.filter_scope.unwrap(), collection:None, change: Box::new(LibraryAction::SetCollectionSort(CollectionSort::CountDescending)),
         }), true));
         // The real host consumes this scoped action, never the painter.
         assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::NameAscending);
@@ -16075,7 +16197,7 @@ mod tests {
         assert!(!child.focus.exists(desired.id()));
         assert!(!child.handle_press(Press::A, 2.2));
         assert_eq!(paint(&mut child, &root), (Some(LibraryAction::ScopedFilter {
-            scope: root.filter_scope.unwrap(), change: Box::new(LibraryAction::SetSort(LibrarySortMode::Recent)),
+            scope: root.filter_scope.unwrap(), collection:root.drilled_collection.as_ref().map(|(key,_)|key.clone()), change: Box::new(LibraryAction::SetSort(LibrarySortMode::Recent)),
         }), true));
         assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
     }
@@ -16386,7 +16508,7 @@ mod tests {
         assert!(!drawer.handle_press(Press::A, clock.get()));
         let (action, close, batch) = frame(&mut drawer, &model, 0.05);
         assert!(close && batch.is_empty());
-        let Some(LibraryAction::ScopedFilter { scope: accepted_scope, change }) = action else {
+        let Some(LibraryAction::ScopedFilter { scope: accepted_scope, change, .. }) = action else {
             panic!("one scoped Apply expected even on an empty grid");
         };
         assert_eq!(accepted_scope, scope);

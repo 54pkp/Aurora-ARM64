@@ -1823,11 +1823,11 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
 
 // OwnedApp can also come from saved snapshots, not just the validated PICS decoder.
 // enums.proto: Steam Deck is 0..=3; SteamOS is 0..=2. Unrecognized is untested.
-fn library_deck_rating(category: u8) -> Option<u8> {
+pub(super) fn library_deck_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=3).then_some(category)
 }
 
-fn library_steamos_rating(category: u8) -> Option<u8> {
+pub(super) fn library_steamos_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=2).then_some(category)
 }
 
@@ -1891,7 +1891,7 @@ fn matches_steam_library_filter(
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
         steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
-        controller_full: app.is_some_and(|o| o.categories.contains(&28)),
+        controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::local::FULL_CONTROLLER_CATEGORY)),
         installed_local,
         installed_remote,
         genres_and_tags: &tags,
@@ -7699,15 +7699,10 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
             f.app.local.installations.len()).hash(&mut h);
         for (account, dc) in &sources.dynamic { (account, &dc.id, &dc.name, &dc.games).hash(&mut h); }
         sources.collection_catalog.is_some().hash(&mut h);
-        if let Some(rows) = &sources.collection_catalog {
-            for row in rows {
-                (row.owner, &row.member, &row.title).hash(&mut h);
-                match row.route {
-                    super::collections::CollectionMemberRoute::Steam(id) => (0u8,id).hash(&mut h),
-                    super::collections::CollectionMemberRoute::Shortcut(id) => (1u8,id).hash(&mut h),
-                }
-            }
-        }
+        // A current rule can change membership without any title, AppID,
+        // length or catalogue revision change (async Deck/SteamOS/install
+        // evidence). Include the exact transient row facts and login.
+        sources.collection_catalog.hash(&mut h);
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
@@ -8069,14 +8064,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         collection_rev: _ } = sources;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
+    let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
     insert_authorized_static_collections(&mut collection_index, owner, steam_collections, &hidden);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
             let key = CollectionKey::LocalGroup { owner, id };
-            if let Some(catalog) = collection_catalog.as_ref() {
-                let Some(current) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog) else { continue; };
+            let current = collection_catalog.as_ref().and_then(|catalog|
+                bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog));
+            if let Some(current) = current {
                 let rows = current.rows;
                 let steam = rows.iter().filter_map(|r| match r.route {
                     super::collections::CollectionMemberRoute::Steam(app) => Some(app),
@@ -8087,6 +8084,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                     card.typed_missing = current.missing;
                 }
                 typed_groups.insert(key, rows);
+            } else if super::identity::viewer(&f.app.state) == Some(owner)
+                && f.app.state.launch_epoch != 0 && bp.steam_library_tab == LibraryTab::Collections
+                && bp.steam_library_collection.as_ref().is_some_and(|(active, _)| active == &key) {
+                // The stable Shelf identity still exists; current member
+                // evidence is not available yet. Keep only the exact drill
+                // header and a safe Back, never its cached members or count.
+                collection_index.insert(key, name, BTreeSet::new(), true);
+                local_drill_pending = true;
             } else if bp.steam_library_tab != LibraryTab::Collections {
                 // Other tab headers count groups, not unresolved members.
                 collection_index.insert(key, name, BTreeSet::new(), true);
@@ -8559,11 +8564,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         can_manage_local_collections,
         remote_play_notice: (active_tab == LibraryTab::RemotePlay)
             .then(super::remote_play::filter_notice_text),
-        offline_library_empty: !f.app.state.online() && f.app.state.apps.is_none()
+        offline_library_empty: !f.app.state.online() && (local_drill_pending || f.app.state.apps.is_none())
             && active_tab != LibraryTab::Installed && active_tab != LibraryTab::NonSteam,
-        loading_library: f.app.state.online() && f.app.state.apps.is_none()
+        loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
-            && active_tab != LibraryTab::NonSteam,
+            && active_tab != LibraryTab::NonSteam),
     }
 }
 
@@ -9002,12 +9007,28 @@ mod dynamic_filter_editor {
             }
         }
         #[test]
-        fn w35_dynamic_missing_facet_support_rejects_the_whole_draft() {
+        fn w52_dynamic_compat_facets_save_without_dropping_unsupported_draft_conditions() {
             let mut d=FilterDraft::default();
             d.gap16_facets.categories=vec![1];d.controller_full_only=true;
+            d.deck_filter=DeckFilter::PlayableOrVerified;
+            d.steamos_filter=library_search::SteamOsFilter::CompatibleOrUntested;
             let actual=filter(d);
             assert_eq!(actual.extra.categories,vec![1]);assert!(actual.controller_full);
-            assert!(groups::dynamic_rule(&actual).is_err());
+            assert!(actual.deck_playable_or_verified);
+            assert_eq!(actual.steamos,library_search::SteamOsFilter::CompatibleOrUntested);
+            assert!(groups::dynamic_rule(&actual).is_ok());
+            let mut unsupported=actual.clone();
+            unsupported.ready_only=true;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.ready_only=false;
+            unsupported.genre_tag=Some("Action".into());
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.genre_tag=None;
+            unsupported.extra.played=Some(true);
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.extra.played=None;
+            unsupported.install_scope=library_search::LibraryInstallScope::InstalledRemote;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
         }
         #[test]
         fn w35_dynamic_confirm_requires_a_later_neutral_foreground_edge() {
@@ -9044,8 +9065,11 @@ pub(crate) fn apply_library_action(
                 &&f.app.request_store_os_resume(offer){ui.ctx().request_repaint();}
             return;
         }
-        LibraryAction::ScopedFilter{scope,change}=>{
-            if library_filter_scope(bp,f)!=Some(scope){return;}
+        LibraryAction::ScopedFilter{scope,collection,change}=>{
+            if library_filter_scope(bp,f)!=Some(scope)
+                || bp.steam_library_collection.as_ref().map(|(key,_)|key)!=collection.as_ref() {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { match *change {
                 LibraryAction::SaveDynamic { draft } => { dynamic_filter_editor::open(bp,ui,f,scope,draft);return; }
@@ -9104,6 +9128,16 @@ pub(crate) fn apply_library_action(
             let Some(group) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{group}",char::from(0u8)), &catalog) else { return; };
             let Some(row) = resolve_collection_member(owner, &member, &catalog) else { return; };
             if !group.rows.iter().any(|current| current.member == row.member && current.route == row.route) { return; }
+            // The saved rule alone does not prove visibility under the
+            // current Deck/SteamOS/search/hidden filters. Re-read the current
+            // model and immutable typed plan before allowing any detail hop.
+            let current = cached_library_model(bp, ui, f, false);
+            let focus = Id::unique(("bp-lib-mixed-catalog-card", &collection, &row.member));
+            if current.filter_scope.is_none() || current.filter_scope != library_filter_scope(bp,f)
+                || current.drilled_collection.as_ref().map(|(key,_)|key)!=Some(&collection)
+                || !current.typed_members.contains_visible_member(focus, &row.member, owner, row.route, &current.games, &current.shortcuts) {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             match row.route {
                 CollectionMemberRoute::Steam(id) => {
                     bp.steam_detail_tab = super::steam_ui::detail::DetailTab::Activity;
@@ -9182,7 +9216,10 @@ pub(crate) fn apply_library_action(
         LibraryAction::ToggleFilterDrawer => {
             let Some(scope)=library_filter_scope(bp,f) else{return;};
             bp.toggle_library_filter_drawer(f.now);
-            if let Some(drawer)=bp.library_filter_drawer.as_mut(){drawer.bind_scope(scope);}
+            if let Some(drawer)=bp.library_filter_drawer.as_mut(){
+                drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
+            }
         }
         LibraryAction::OpenSort | LibraryAction::LibraryOptions => {
             if bp.page() == Page::Tab(Tab::Library) && bp.should_route_start_to_page(&bp.page()) && !bp.library_search_open {
@@ -9192,6 +9229,7 @@ pub(crate) fn apply_library_action(
                     LibraryFilterDrawerState::sort_menu(f.now)
                 } else { LibraryFilterDrawerState::options_menu(f.now) };
                 drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
                 bp.library_filter_drawer=Some(drawer);
                 bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
             }
@@ -30634,6 +30672,45 @@ mod steam_skin_screens_tests {
         assert!(!matches(&deck_playable, None));
     }
 
+    #[test]
+    fn w52_saved_compat_rule_matches_live_library_for_each_rating_category_and_install() {
+        use library_search::{LibraryFilterState,LibraryInstallScope,SteamOsFilter};
+        use client::collections::local::Member;
+        use crate::bigpicture::collections::{dynamic_rule,catalog_facet_facts};
+        let member=Member::Steam(7);
+        for verified in [false,true] {
+            for playable in [false,true] {
+                for steamos in SteamOsFilter::MODES {
+                    for controller in [false,true] {
+                        for install in [LibraryInstallScope::All,LibraryInstallScope::InstalledLocal,LibraryInstallScope::NotInstalled] {
+                            let mut filter=LibraryFilterState{deck_verified_only:verified,deck_playable_or_verified:playable,
+                                steamos,controller_full:controller,install_scope:install,..Default::default()};
+                            filter.extra.categories=vec![2,29];
+                            filter.extra.language=Some("schinese".into());
+                            let rule=dynamic_rule(&filter).unwrap();
+                            for deck in [0,1,2,3,255] {
+                                for os in [0,1,2,255] {
+                                    for cats in [vec![2],vec![2,29],vec![2,29,28]] {
+                                        let app=model::OwnedApp{app_id:7,categories:cats,deck,steamos_compat:os,
+                                            supported_languages:vec![" SCHINESE ".into()],..Default::default()};
+                                        for local in [false,true] {
+                                            for remote in [false,true] {
+                                                let mut facts=catalog_facet_facts(&app);
+                                                facts.installed_local=Some(local);facts.installed_remote=Some(remote);
+                                                let saved=rule.project(41,[(&member,&facts)]).unwrap().contains(&member);
+                                                let live=matches_steam_library_filter(&filter,false,Some(&app),local,remote);
+                                                assert_eq!(saved,live,"deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn w52_library_compat_same_app_updates_and_same_title_collection_counts() {
         use library_search::{LibraryFilterState, SteamOsFilter};
