@@ -2816,3 +2816,192 @@ fn w52_qam_apply_admission_does_not_rebind_a_cached_preview() {
     assert!(report.audio_error);
     assert!(host.exec.writes.is_empty());
 }
+
+#[test]
+fn m28c_late_slow_light_sample_during_drag_never_jumps_or_revokes_manual_write() {
+    use super::super::display_ergonomics::BacklightReadback;
+    use super::super::telemetry::Wifi;
+
+    let key = Backlight { path: "synthetic-dsi".into(), max: 100 };
+    let mut state = State::default();
+    state.publish_light(Some(Light { id: key.clone(), raw: 50, writable: true }));
+    let initial_rev = state.light_observation_revision;
+
+    // Slow telemetry/sysfs poll starts before the user begins dragging.
+    state.queued.read_sysfs = true;
+    let (slow_job, slow_ag, slow_lg) = state.next_slow();
+    assert!(slow_job.read_sysfs);
+
+    // User drags brightness to 80%: manual write is queued on the fast lane.
+    let seen = BacklightReadback { key: &key, raw: 50, percent: 50, revision: initial_rev };
+    assert!(state.admit_manual_light_readback(seen, 80));
+    assert!(state.queued.light.is_some());
+
+    // Case 1: Late slow readback with an older raw level (35) arrives while
+    // the manual drag write is still queued. It must NOT overwrite the shown
+    // measured backlight, revoke the queued write, or set light_error, while
+    // unrelated health telemetry still merges.
+    state.complete_slow(
+        Report {
+            light: Some(Light { id: key.clone(), raw: 35, writable: true }),
+            health: Health { wifi: Wifi::Connected, ..Default::default() },
+            ..Default::default()
+        },
+        slow_ag,
+        slow_lg,
+    );
+    let mid = state.cached();
+    assert_eq!(mid.brightness_percent, Some(50));
+    assert_eq!(mid.controls.light_raw, Some(50));
+    assert_eq!(mid.controls.light_observation_revision, initial_rev);
+    assert!(mid.controls.pending_light);
+    assert!(!mid.controls.light_error);
+    assert_eq!(state.queued.light, Some((key.clone(), 80)));
+
+    // Case 2: Another slow poll starts, then fast worker dispatches the drag
+    // write (active_fast.light = Some), and the slow poll finishes before
+    // complete_fast with stale pre-drag raw (40). Still ignored!
+    state.queued.read_sysfs = true;
+    let (_slow_job2, slow_ag2, slow_lg2) = state.next_slow();
+    let fast_job = state.next_fast();
+    assert_eq!(fast_job.light, Some((key.clone(), 80)));
+    assert!(state.active_fast.light.is_some());
+    state.complete_slow(
+        Report {
+            light: Some(Light { id: key.clone(), raw: 40, writable: true }),
+            ..Default::default()
+        },
+        slow_ag2,
+        slow_lg2,
+    );
+    assert_eq!(state.cached().brightness_percent, Some(50));
+    assert!(!state.cached().controls.light_error);
+
+    // Fast lane completes with the confirmed 80% hardware readback.
+    state.complete_fast(Report {
+        light: Some(Light { id: key, raw: 80, writable: true }),
+        ..Default::default()
+    });
+    let done = state.cached();
+    assert_eq!(done.brightness_percent, Some(80));
+    assert!(!done.controls.pending_light);
+    assert!(!done.controls.light_error);
+}
+
+#[test]
+fn m28c_late_ambient_probe_during_manual_drag_does_not_install_stale_panel() {
+    use super::super::display_ergonomics::BacklightReadback;
+
+    let key = Backlight { path: "synthetic-dsi".into(), max: 100 };
+    let source = ambient_light::Source { directory: (2, 3), attribute: (2, 4), calibration: None };
+    let panel = adaptive::Panel {
+        key: key.clone(),
+        raw: 50,
+        identity: adaptive::PanelIdentity([(1, 2), (1, 3), (1, 4), (1, 5)]),
+        native: None,
+    };
+    let now = Instant::now();
+    let mut state = State::default();
+    state.publish_light(Some(Light { id: key.clone(), raw: 50, writable: true }));
+
+    // An ambient probe starts on the slow lane before the manual drag.
+    let ticket = state.ambient.request(now).unwrap();
+    state.queued.read_ambient = Some(ticket);
+    let (_slow_job, slow_ag, slow_lg) = state.next_slow();
+
+    // User starts dragging brightness to 75%.
+    let seen = BacklightReadback {
+        key: &key,
+        raw: 50,
+        percent: 50,
+        revision: state.light_observation_revision,
+    };
+    assert!(state.admit_manual_light_readback(seen, 75));
+    assert!(state.manual_light_blocked());
+
+    // The pre-drag ambient probe completes while the manual write is pending.
+    // Lux observation completes, but stale pre-drag panel probe is not installed.
+    state.complete_slow(
+        Report {
+            ambient: Some((ticket, now, Ok(ambient_light::Sample { source, lux: 120.0 }))),
+            adaptive_panel: Some(panel),
+            ..Default::default()
+        },
+        slow_ag,
+        slow_lg,
+    );
+    assert!(state.adaptive.probe.is_none());
+    assert_eq!(state.cached().brightness_percent, Some(50));
+    assert_eq!(state.queued.light, Some((key, 75)));
+}
+
+#[test]
+fn m28c_low_power_saver_suppresses_light_poll_and_retires_dimmed_sample_on_return() {
+    use super::super::telemetry::{Battery, Charge};
+
+    let key = Backlight { path: "synthetic-dsi".into(), max: 100 };
+    let now = Instant::now();
+    let mut state = State {
+        health_live_enabled: true,
+        wifi_live_enabled: true,
+        ..Default::default()
+    };
+    state.refresh.finish(now, true);
+    state.publish_light(Some(Light { id: key.clone(), raw: 72, writable: true }));
+    state.report.health.battery = Battery::Present {
+        percent: Some(70),
+        charge: Charge::Discharging,
+        details: Default::default(),
+    };
+    state.battery_observation = Some(NetworkObservation { generation: 1, at: now });
+
+    // Enter low-power saver mode and advance past the normal 15s refresh window:
+    // periodic sysfs backlight polling is suppressed while covered.
+    let later = now + Duration::from_secs(20);
+    state.battery_observation = Some(NetworkObservation { generation: 2, at: later });
+    let was_saver = state.saver_link_cached;
+    let actual = state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver, later);
+    assert_eq!(actual, SnapshotDemand::PaintedSaver);
+    state.queue_snapshot_sysfs(false, was_saver, actual, later);
+    assert!(!state.queued.read_sysfs, "no meaningless periodic light poll during low-power saver");
+
+    // Suppose a slow sysfs read was already in flight during low-power and
+    // captured a dimmed level (15%).
+    state.queued.read_sysfs = true;
+    let (_dim_job, dim_ag, dim_lg) = state.next_slow();
+
+    // Switch back from low-power saver to normal visible mode.
+    let wake = later + Duration::from_secs(1);
+    let was_saver = state.saver_link_cached;
+    assert!(was_saver);
+    let actual = state.queue_snapshot_wifi(SnapshotDemand::Visible, wake);
+    assert_eq!(actual, SnapshotDemand::Visible);
+    state.queue_snapshot_sysfs(false, was_saver, actual, wake);
+    assert!(state.queued.read_sysfs, "one fresh post-saver light readback is scheduled");
+
+    // The late dimmed sample from low-power completes after switch-back:
+    // it must be rejected as stale so the displayed value does not jump to 15%.
+    state.complete_slow(
+        Report {
+            light: Some(Light { id: key.clone(), raw: 15, writable: true }),
+            ..Default::default()
+        },
+        dim_ag,
+        dim_lg,
+    );
+    assert_eq!(state.cached_at(wake).brightness_percent, Some(72));
+
+    // The fresh post-saver readback completes and publishes the real restored level.
+    let (fresh_job, fresh_ag, fresh_lg) = state.next_slow();
+    assert!(fresh_job.read_sysfs);
+    state.complete_slow(
+        Report {
+            light: Some(Light { id: key, raw: 68, writable: true }),
+            ..Default::default()
+        },
+        fresh_ag,
+        fresh_lg,
+    );
+    assert_eq!(state.cached_at(wake).brightness_percent, Some(68));
+    assert!(!state.cached_at(wake).controls.light_error);
+}
