@@ -2769,6 +2769,41 @@ fn w49_friends_settings_rows_project_distinct_controls_and_a_synthetic_name() {
 }
 
 #[test]
+fn w52_friend_category_two_independent_choices_keep_owner_scope() {
+    let mut prefs=crate::app::Prefs::default();
+    let off=crate::app::FriendCategoryPrefs::default();
+    assert_eq!(prefs.friend_category_prefs(None),off);
+    assert_eq!(prefs.friend_category_prefs(Some(7)),off);
+    assert!(!prefs.set_friend_category_pref(0,true,false,true));
+    assert!(prefs.set_friend_category_pref(7,true,false,true));
+    assert!(prefs.set_friend_category_pref(7,false,false,true));
+    assert!(!prefs.set_friend_category_pref(7,true,false,true));
+    assert_eq!(prefs.friend_category_prefs(Some(8)),off);
+    assert_eq!(prefs.friend_category_prefs(Some(7)),crate::app::FriendCategoryPrefs {
+        hide_offline_in_categories:true,hide_categorized_in_main:true
+    });
+    assert!(prefs.set_friend_category_pref(7,true,true,false));
+    let saved=serde_json::to_string(&prefs).unwrap();
+    let restored:crate::app::Prefs=serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.friend_category_prefs(Some(7)),crate::app::FriendCategoryPrefs {
+        hide_offline_in_categories:false,hide_categorized_in_main:true
+    });
+    let first=account::friend_category_preference_rows(&restored,Some((7,11,2)));
+    let other=account::friend_category_preference_rows(&restored,Some((8,11,2)));
+    let missing=account::friend_category_preference_rows(&restored,None);
+    let shape=|rows:&[Row]| rows.iter().map(|row|match row {
+        Row::Toggle{key,on,enabled,..}=>(key.clone(),*on,*enabled),
+        _=>panic!("category choices must be actual toggle rows"),
+    }).collect::<Vec<_>>();
+    let a=shape(&first);let b=shape(&other);let c=shape(&missing);
+    assert_eq!(a.iter().map(|r|(r.1,r.2)).collect::<Vec<_>>(),[(false,true),(true,true)]);
+    assert_eq!(b.iter().map(|r|(r.1,r.2)).collect::<Vec<_>>(),[(false,true),(false,true)]);
+    assert_eq!(c.iter().map(|r|(r.1,r.2)).collect::<Vec<_>>(),[(false,false),(false,false)]);
+    assert_ne!(a[0].0,b[0].0);
+    assert_ne!(a[0].0,a[1].0);
+}
+
+#[test]
 fn w52_friends_chat_master_readback_preserves_independent_categories_mute_and_preview() {
     use crate::app::{Prefs, PopupPolicy};
     use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationCategory as Category, NotificationPolicy};

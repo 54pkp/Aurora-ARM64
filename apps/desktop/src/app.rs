@@ -1068,6 +1068,15 @@ pub(crate) struct ChatInlinePolicy {
     pub(crate) revision: u64,
 }
 
+/// Local account-scoped friend-list presentation choices. These are not
+/// Steam friend/group mutations and never carry a roster or category name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FriendCategoryPrefs {
+    pub(crate) hide_offline_in_categories: bool,
+    pub(crate) hide_categorized_in_main: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -1084,6 +1093,8 @@ pub struct Prefs {
     /// Older preferences retain their original status ordering.
     pub friends_ignore_away_sort: bool,
     pub friends_group_by_game: bool,
+    #[serde(default)]
+    friend_category_prefs: std::collections::BTreeMap<u64, FriendCategoryPrefs>,
     pub friends_nickname_parens: bool,
     // Missing older fields keep the original static avatar behavior.
     friends_animated_avatars: bool,
@@ -2126,6 +2137,25 @@ impl Prefs {
         self.bp_library_sort_revisions.get(&owner).copied().unwrap_or(0)
     }
 
+    /// No global migration/fallback: another or unknown account starts Off.
+    pub(crate) fn friend_category_prefs(&self, owner: Option<u64>) -> FriendCategoryPrefs {
+        owner.filter(|&id| id != 0).and_then(|id| self.friend_category_prefs.get(&id).copied())
+            .unwrap_or_default()
+    }
+
+    /// Compare the displayed individual choice before updating just that field.
+    /// The settings presenter separately revalidates owner/login/visit.
+    pub(crate) fn set_friend_category_pref(&mut self, owner:u64, offline:bool, before:bool, next:bool) -> bool {
+        if owner == 0 || before == next { return false; }
+        let mut prefs = self.friend_category_prefs(Some(owner));
+        let value = if offline { &mut prefs.hide_offline_in_categories } else { &mut prefs.hide_categorized_in_main };
+        if *value != before { return false; }
+        *value = next;
+        if prefs == FriendCategoryPrefs::default() { self.friend_category_prefs.remove(&owner); }
+        else { self.friend_category_prefs.insert(owner,prefs); }
+        true
+    }
+
     /// Migrate any legacy global `favorite_friends` entries into the signed-in account's
     /// scoped bucket once so other accounts never inherit them.
     pub fn migrate_legacy_favorite_friends(&mut self, account: u64) {
@@ -2206,6 +2236,7 @@ impl Default for Prefs {
             friends_sort_status: true,
             friends_ignore_away_sort: false,
             friends_group_by_game: false,
+            friend_category_prefs: Default::default(),
             friends_nickname_parens: false,
             friends_animated_avatars: false,
             friends_avatar_motion_pending: None,

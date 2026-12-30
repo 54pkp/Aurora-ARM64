@@ -24215,6 +24215,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Friends ----------
 
+#[path = "screens/friend_categories.rs"]
+mod friend_categories;
+
 /// Steam Game Mode friend sections on `Tab::Friends`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -24302,6 +24305,8 @@ fn group_friends<'a>(friends: &'a [model::Persona]) -> Vec<FriendSection<'a>> {
 struct FriendSectionOrder {
     // A flat name-sorted list has no status header, even with game headings.
     group: Option<FriendGroup>,
+    category: Option<(i32,String)>,
+    revision: Option<friend_categories::Revision>,
     members: Vec<model::SteamId>,
     row_by_focus: std::collections::HashMap<Id, usize>,
     game_headings: Vec<(usize, String)>,
@@ -24312,7 +24317,35 @@ impl FriendSectionOrder {
     fn from_members(group: Option<FriendGroup>, members: Vec<model::SteamId>,
                     game_headings: Vec<(usize, String)>, headings_before: Vec<usize>) -> Self {
         let row_by_focus = members.iter().enumerate().map(|(i, &id)| (friend_row_id(id), i)).collect();
-        Self { group, members, row_by_focus, game_headings, headings_before }
+        Self { group, category:None, revision:None, members, row_by_focus, game_headings, headings_before }
+    }
+
+    fn partition(&self)->friend_categories::Partition {
+        self.category.as_ref().map_or(friend_categories::Partition::Ordinary(self.group.map(FriendGroup::key)),
+            |(id,_)|friend_categories::Partition::Category(*id))
+    }
+    fn row_id(&self,sid:model::SteamId)->Id {
+        self.revision.map_or_else(||friend_row_id(sid),|revision|
+            friend_categories::row_id(revision,self.partition(),sid))
+    }
+    fn header_id(&self)->Option<Id>{
+        if let Some((id,_))=self.category.as_ref(){self.revision.map(|r|friend_categories::header_id(r,*id))}
+        else{self.group.map(FriendGroup::header_id)}
+    }
+    fn bind_revision(&mut self,revision:friend_categories::Revision) {
+        self.revision=Some(revision);
+        self.row_by_focus=self.members.iter().enumerate().map(|(i,&sid)|(self.row_id(sid),i)).collect();
+    }
+    fn collapsed(&self,ordinary:&std::collections::BTreeSet<u8>,custom:&friend_categories::Collapse)->bool{
+        if let Some((id,_))=self.category.as_ref(){custom.ids.contains(id)}
+        else{self.group.is_some_and(|group|ordinary.contains(&group.key()))}
+    }
+    fn still_live(&self,state:&client::State,sid:model::SteamId)->bool {
+        if sid==0||state.friends.get(&sid)!=Some(&model::Relationship::Friend){return false;}
+        let Some(revision)=self.revision else{return true;};
+        state.friend_groups_snapshot().is_some_and(|snapshot|snapshot.revision_key()==revision
+            && self.category.as_ref().is_none_or(|(id,_)|snapshot.groups().iter()
+                .any(|g|g.id()==*id&&g.members().contains(&sid))))
     }
 
     fn row_y(&self, row: usize, start: f32, pitch: f32, game_pitch: f32) -> f32 {
@@ -24458,6 +24491,9 @@ fn native_friend_sections(
 
 struct FriendRoster {
     stamp: u64,
+    owner_login:(u64,u64),
+    revision:Option<friend_categories::Revision>,
+    category_prefs:crate::app::FriendCategoryPrefs,
     sections: Vec<FriendSectionOrder>,
     online: usize,
     total: usize,
@@ -24468,11 +24504,30 @@ fn friend_row_id(sid: model::SteamId) -> Id {
     Id::unique(("bp-friend", sid))
 }
 
+#[cfg(test)]
 fn friend_roster(
     ctx: &egui::Context, state: &client::State, drafts: &super::chat_drafts::Drafts,
     collapsed: &std::collections::BTreeSet<u8>, native: Option<NativeFriendOrder>,
 ) -> std::sync::Arc<FriendRoster> {
+    friend_roster_with_categories(ctx,state,drafts,collapsed,native,None,Default::default(),&Default::default())
+}
+
+fn current_friend_category_snapshot(state:&client::State,owner:Option<u64>)->Option<&client::FriendGroupsSnapshot>{
+    let owner=owner.filter(|id|*id!=0)?;
+    let snapshot=state.friend_groups_snapshot()?;
+    let (current,login,connection,revision)=snapshot.revision_key();
+    (owner==current&&state.steam_id==owner&&state.launch_epoch==login&&login!=0&&connection!=0&&revision!=0)
+        .then_some(snapshot)
+}
+
+fn friend_roster_with_categories(
+    ctx: &egui::Context, state: &client::State, drafts: &super::chat_drafts::Drafts,
+    collapsed: &std::collections::BTreeSet<u8>, native: Option<NativeFriendOrder>,
+    category_owner:Option<u64>, category_prefs:crate::app::FriendCategoryPrefs,custom:&friend_categories::Collapse,
+) -> std::sync::Arc<FriendRoster> {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let snapshot=native.and_then(|_|current_friend_category_snapshot(state,category_owner));
+    let revision=snapshot.map(|s|s.revision_key());
     let mut h = DefaultHasher::new();
     state.steam_id.hash(&mut h);
     state.launch_epoch.hash(&mut h);
@@ -24480,6 +24535,9 @@ fn friend_roster(
     i18n::language().code().hash(&mut h);
     collapsed.hash(&mut h);
     native.hash(&mut h);
+    revision.hash(&mut h);
+    category_prefs.hash(&mut h);
+    custom.ids.hash(&mut h);
     let mut total = 0usize;
     for (&id, rel) in &state.friends {
         if *rel != model::Relationship::Friend { continue; }
@@ -24503,11 +24561,51 @@ fn friend_roster(
     // friend_list clones and sorts; never call it on a cache hit.
     let list = state.friend_list();
     let (first, online, sections) = if let Some(options) = native {
-        let sections = native_friend_sections(state, &list, options);
         let online = list.iter().filter(|p| native_friend_status(p) != FriendGroup::Offline).count();
-        let first = sections.iter().filter(|section| {
-            section.group.is_none_or(|group| !collapsed.contains(&group.key()))
-        }).find_map(|section| section.members.first().copied()).map(friend_row_id);
+        let sections=if let Some(snapshot)=snapshot {
+            let groups:Vec<_>=snapshot.groups().iter().map(|g|friend_categories::Group{
+                id:g.id(),name:g.name().to_owned(),members:g.members().to_vec(),
+            }).collect();
+            let members:Vec<_>=list.iter().filter(|p|state.friends.get(&p.steam_id)==Some(&model::Relationship::Friend))
+                .map(|p|{
+                    let real=state.personas.get(&p.steam_id).filter(|q|q.steam_id==p.steam_id);
+                    let offline=real.and_then(|q|match q.state {
+                        PersonaState::Offline|PersonaState::Invisible=>Some(true),
+                        _ if (1..=6).contains(&q.state.as_u32())=>Some(false),
+                        _=>None,
+                    });
+                    let game_block=options.group_by_game&&real.and_then(native_friend_app).is_some_and(|id|
+                        state.app_name(id).is_some_and(|n|!n.trim().is_empty())
+                        ||real.is_some_and(|q|q.game_name.as_deref().is_some_and(|n|!n.trim().is_empty())));
+                    friend_categories::Member{sid:p.steam_id,offline,game_block}
+                }).collect();
+            let plan=friend_categories::project(revision,&groups,&members,category_prefs,options.sort_status,false);
+            let ordinary:Vec<_>=list.iter().filter(|p|plan.ordinary.contains(&p.steam_id)).cloned().collect();
+            let mut sections=native_friend_sections(state,&ordinary,options);
+            // Category membership never depends on expansion or display names.
+            let people:std::collections::BTreeMap<_,_>=list.iter().map(|p|(p.steam_id,p)).collect();
+            let mut custom_sections=Vec::new();
+            for mut group in plan.groups {
+                group.members.sort_by_cached_key(|id| {
+                    let p=people[id];
+                    let rank=if !options.sort_status {0} else {match native_friend_status(p) {
+                        FriendGroup::InGame=>0,FriendGroup::Offline=>3,
+                        FriendGroup::Online if !options.ignore_away_sort
+                            &&matches!(p.state,PersonaState::Away|PersonaState::Snooze|PersonaState::Busy)=>2,
+                        FriendGroup::Online=>1,
+                    }};
+                    (rank,super::steam_skin_views::friend_display_name(p,true,options.nickname_parens).to_lowercase(),*id)
+                });
+                let mut section=FriendSectionOrder::from_members(None,group.members,Vec::new(),Vec::new());
+                section.category=Some((group.id,group.name));
+                custom_sections.push(section);
+            }
+            custom_sections.append(&mut sections);
+            for section in &mut custom_sections{section.bind_revision(snapshot.revision_key());}
+            custom_sections
+        }else{native_friend_sections(state,&list,options)};
+        let first=sections.iter().filter(|section|!section.collapsed(collapsed,custom))
+            .find_map(|section|section.members.first().map(|&sid|section.row_id(sid)));
         (first, online, sections)
     } else {
         let first = chat_history::default_friend_focus_target(&list, collapsed).map(friend_row_id);
@@ -24519,7 +24617,7 @@ fn friend_roster(
         }).collect();
         (first, online, sections)
     };
-    let roster = std::sync::Arc::new(FriendRoster { stamp, sections, online, total, first });
+    let roster = std::sync::Arc::new(FriendRoster { stamp, owner_login:(state.steam_id,state.launch_epoch), revision, category_prefs, sections, online, total, first });
     ctx.data_mut(|d| d.insert_temp(key, roster.clone()));
     roster
 }
@@ -24774,7 +24872,22 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         group_by_game: f.app.prefs.friends_group_by_game,
         nickname_parens: f.app.prefs.friends_nickname_parens,
     });
-    let roster = friend_roster(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed, native_order);
+    let category_owner=(!f.app.demo&&!f.app.exiting).then(||crate::offline_ui::session_owner(&f.app.state)).flatten();
+    let prefs=f.app.prefs.friend_category_prefs(category_owner);
+    let snapshot=native_order.and_then(|_|current_friend_category_snapshot(&f.app.state,category_owner));
+    let revision=snapshot.map(|s|s.revision_key());
+    let collapse_key=Id::unique(("bp-friend-category-collapse",ui.ctx().viewport_id()));
+    let mut custom=ui.data(|d|d.get_temp::<friend_categories::Collapse>(collapse_key)).unwrap_or_default();
+    if custom.scope!=revision {
+        let ids=snapshot.map(|s|s.groups().iter().map(|g|friend_categories::Group{
+            id:g.id(),name:String::new(),members:Vec::new()
+        }).collect::<Vec<_>>()).unwrap_or_default();
+        custom.observe(revision,&ids);
+    }
+    ui.data_mut(|d|d.insert_temp(collapse_key,custom.clone()));
+    let previous=ui.data(|d|d.get_temp::<std::sync::Arc<FriendRoster>>(Id::unique("bp-friends-roster-order")));
+    let roster = friend_roster_with_categories(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed,
+        native_order,category_owner,prefs,&custom);
     // mod.rs pairs focus.pause_frame() with content.disable() for QAM, menus and OSK.
     let active = ui.is_enabled();
     let clip = ui.clip_rect();
@@ -24912,23 +25025,67 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             return (sy - top + 300.0 * vs).max(f.view.height());
         }
 
-        // `X` toggles the focused collapsible friend group (or collapses/expands all groups).
-        if f.app.prefs.friends_sort_status && active && f.x && !bp.focus.moved {
-            let focused_group = bp.focus.current.and_then(|cur| {
-                roster.sections.iter().find_map(|sec| {
-                    let group = sec.group?;
-                    (group.header_id() == cur || sec.row_by_focus.contains_key(&cur)).then_some(group)
+        // A changed revision/settings projection retires the original painted
+        // action. Restore only the same live category/ordinary partition and
+        // friend, never a different row at the old coordinate or ordinal.
+        let retired=active&&previous.as_ref().is_some_and(|old|
+            (old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
+            && (old.revision.is_some()||roster.revision.is_some()));
+        if retired {
+            let current=bp.focus.current;
+            let original=previous.as_ref().and_then(|old|{
+                let same=old.owner_login==roster.owner_login&&old.revision.zip(roster.revision)
+                    .is_some_and(|(a,b)|friend_categories::same_session(a,b));
+                if !same{return None;}
+                let key=current?;
+                old.sections.iter().find_map(|section|{
+                    if section.header_id()==Some(key){Some((section.partition(),None))}
+                    else{section.row_by_focus.get(&key).and_then(|&i|section.members.get(i).copied())
+                        .map(|sid|(section.partition(),Some(sid)))}
                 })
             });
-            if let Some(group) = focused_group {
-                toggle_friend_group(bp, group);
-            } else {
-                let groups = roster.sections.iter().filter_map(|sec| sec.group);
-                let all_collapsed = groups.clone().all(|group| bp.friends_collapsed.contains(&group.key()));
-                if all_collapsed {
-                    bp.friends_collapsed.clear();
-                } else {
-                    bp.friends_collapsed.extend(groups.map(FriendGroup::key));
+            let belonged=previous.as_ref().is_some_and(|old|current.is_some_and(|key|old.sections.iter()
+                .any(|sec|sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key))));
+            if belonged{
+                bp.focus.current=original.and_then(|(partition,sid)|roster.sections.iter()
+                    .find(|sec|sec.partition()==partition).and_then(|sec|{
+                        if let Some(sid)=sid.filter(|sid|sec.members.contains(sid)&&sec.still_live(&f.app.state,*sid)){
+                            if !sec.collapsed(&bp.friends_collapsed,&custom){return Some(sec.row_id(sid));}
+                        }
+                        sec.header_id()
+                    }));
+                bp.focus.by_pointer=false;bp.focus.moved=false;
+            }
+            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+        }
+
+        let input_scope=Id::new(("native-friends-category-visit",category_owner,f.app.state.launch_epoch,
+            revision,prefs,bp.page_focus_epoch,active_tab));
+        let mut gate=(revision.is_some()).then(||friend_categories::InputGate::begin(ui,input_scope,
+            active&&super::handoff::focused(ui.ctx())&&!ui.ctx().will_discard(),!retired));
+
+        // X toggles the focused collapsible section, maintaining separate
+        // full i32 custom category identity and ordinary u8 status collapses.
+        if active && f.x && !bp.focus.moved && !retired
+            && roster.sections.iter().any(|sec|sec.header_id().is_some())
+        {
+            let focused=bp.focus.current.and_then(|cur|roster.sections.iter()
+                .find(|sec|sec.header_id().is_some()&&(sec.header_id()==Some(cur)||sec.row_by_focus.contains_key(&cur))));
+            if let Some(section)=focused{
+                if let Some((id,_))=section.category.as_ref(){
+                    custom.toggle(*id);bp.focus.current=section.header_id();
+                }else if let Some(group)=section.group{
+                    toggle_friend_group(bp,group);
+                }
+            }else{
+                let all_collapsed=roster.sections.iter().filter(|sec|sec.header_id().is_some())
+                    .all(|sec|sec.collapsed(&bp.friends_collapsed,&custom));
+                for sec in &roster.sections{
+                    if let Some((id,_))=sec.category.as_ref(){
+                        if all_collapsed{custom.ids.remove(id);}else{custom.ids.insert(*id);}
+                    }else if let Some(group)=sec.group{
+                        if all_collapsed{bp.friends_collapsed.remove(&group.key());}else{bp.friends_collapsed.insert(group.key());}
+                    }
                 }
             }
             ui.ctx().request_repaint();
@@ -24941,9 +25098,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let pitch = row_h + row_gap;
         let game_pitch = 30.0 * vs;
         for section in &roster.sections {
-            let mut collapsed = section.group.is_some_and(|group| bp.friends_collapsed.contains(&group.key()));
-            if let Some(group) = section.group {
-                let header_id = group.header_id();
+            let mut collapsed = section.collapsed(&bp.friends_collapsed,&custom);
+            if let Some(header_id) = section.header_id() {
                 first_header = first_header.or(Some(header_id));
                 let header_h = (44.0 * vs).max(paint::MIN_HIT_TARGET_PX);
                 let header_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, header_h));
@@ -24953,20 +25109,54 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     Hit { focused: bp.focus.current == Some(header_id), activated: false, glow: 0.0, response: None }
                 };
                 if header_hit.focused { bp.focus.hide_ring(); }
-                if header_hit.activated {
-                    collapsed = toggle_friend_group(bp, group);
+                let permitted=if let Some(gate)=gate.as_mut(){
+                    gate.allow(header_id,header_rect,clip,&header_hit)
+                }else{header_hit.activated};
+                if permitted && !retired {
+                    if let Some((id,_))=section.category.as_ref(){
+                        if f.app.state.friend_groups_snapshot().is_some_and(|s|Some(s.revision_key())==section.revision
+                            && s.groups().iter().any(|g|g.id()==*id)){
+                            collapsed=custom.toggle(*id);bp.focus.current=Some(header_id);
+                        }
+                    }else if let Some(group)=section.group{
+                        collapsed=toggle_friend_group(bp,group);
+                    }
                     ui.ctx().request_repaint();
                 }
                 if header_rect.intersect(clip).is_positive() {
-                    ssv::paint_collapsable_friend_group_row(
-                        ui.painter(), header_rect, group.steam_status(), section.members.len(),
-                        collapsed, header_hit.focused, vs,
-                    );
+                    if let Some((_,name))=section.category.as_ref(){
+                        let p=ui.painter().with_clip_rect(header_rect.intersect(clip));
+                        let ink=if header_hit.focused{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
+                        if header_hit.focused{p.rect_filled(header_rect,egui::CornerRadius::ZERO,SpPalette::FOCUS_BG);}
+                        let glyph=pos2(header_rect.left()+14.0*vs,header_rect.center().y);
+                        let d=4.5*vs;
+                        let (a,b,c)=if collapsed{
+                            (glyph+vec2(-d,-d),glyph+vec2(d,0.0),glyph+vec2(-d,d))
+                        }else{(glyph+vec2(-d,-d),glyph+vec2(0.0,d),glyph+vec2(d,-d))};
+                        let stroke=egui::Stroke::new((1.7*vs).max(1.0),ink);
+                        p.line_segment([a,b],stroke);p.line_segment([b,c],stroke);
+                        let count=format!("({})",section.members.len());
+                        let font=w::font_semibold(17.0*vs);
+                        let count_width=paint::text_width(&p,&count,font.clone());
+                        let (label_rect,count_rect)=friend_categories::header_text_rects(header_rect,vs,count_width);
+                        paint::line(&p,label_rect.left_center(),Align2::LEFT_CENTER,
+                            name,font.clone(),ink,label_rect.width().max(1.0));
+                        paint::line(&p,count_rect.right_center(),Align2::RIGHT_CENTER,
+                            &count,font,ink,count_rect.width().max(1.0));
+                        if let Some(response)=&header_hit.response{
+                            response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,active,name));
+                        }
+                    }else if let Some(group)=section.group{
+                        ssv::paint_collapsable_friend_group_row(
+                            ui.painter(), header_rect, group.steam_status(), section.members.len(),
+                            collapsed, header_hit.focused, vs,
+                        );
+                    }
                 }
                 sy += header_h + 4.0 * vs;
             }
             if !collapsed {
-                first_row = first_row.or_else(|| section.members.first().copied().map(friend_row_id));
+                first_row = first_row.or_else(|| section.members.first().map(|&sid|section.row_id(sid)));
                 for (i, (member, title)) in section.game_headings.iter().enumerate() {
                     let y = sy + *member as f32 * pitch + i as f32 * game_pitch;
                     let rect = Rect::from_min_size(pos2(f_left, y), vec2(f_width, game_pitch));
@@ -24993,11 +25183,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let sid = section.members[k];
                     let ry = section.row_y(k, sy, pitch, game_pitch);
                     let container = Rect::from_min_size(pos2(f_left, ry), vec2(f_width, row_h));
-                    let card_id = friend_row_id(sid);
+                    let card_id = section.row_id(sid);
                     let on_screen = container.intersect(clip).is_positive();
                     let focused = if active {
                         let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
-                        if hit.activated { bp.open(Page::Friend(sid), f.now); }
+                        let permitted=if let Some(gate)=gate.as_mut(){gate.allow(card_id,container,clip,&hit)}
+                            else{hit.activated};
+                        if permitted && !retired && on_screen && section.still_live(&f.app.state,sid) {
+                            // The existing parent Page::Friend return remembers
+                            // the exact typed focus key; no alternate contact.
+                            bp.open(Page::Friend(sid), f.now);
+                        }
                         if hit.focused {
                             bp.focus.hide_ring();
                             if let Some(g) = f.app.state.personas.get(&sid).and_then(native_friend_app) {
@@ -25069,6 +25265,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 sy += 6.0 * vs;
             }
         }
+        if let Some(gate)=gate{gate.finish(ui);}
+        ui.data_mut(|d|d.insert_temp(collapse_key,custom));
         if let Some(first) = first_row.or(first_header) {
             bp.preferred = Some(first);
         }
