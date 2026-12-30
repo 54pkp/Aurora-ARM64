@@ -58,6 +58,85 @@
         fn installed_known_bytes(state: InstalledDiskState, bytes: u64) -> Option<u64> {
             (state == InstalledDiskState::Ready && bytes > 0).then_some(bytes)
         }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum InstalledWorkState {
+            Idle,
+            Uninstalling,
+            Moving(Option<(u64, u64)>),
+            Updating(Option<(u64, u64)>),
+            Verifying(Option<(u64, u64)>),
+            BackingUp(Option<(u64, u64)>),
+            Restoring(Option<(u64, u64)>),
+            Launching,
+            Busy,
+        }
+        impl InstalledWorkState {
+            fn active(self) -> bool { self != Self::Idle }
+            fn conflicting(self) -> bool { !matches!(self, Self::Idle | Self::Launching) }
+            fn reason(self, online: bool) -> Option<&'static str> {
+                match self {
+                    Self::Idle => None,
+                    Self::Uninstalling => Some(t!("Uninstalling…")),
+                    Self::Moving(_) => Some(t!("Moving game…")),
+                    Self::Updating(_) => Some(if online { t!("Downloading") } else { t!("Offline") }),
+                    Self::Verifying(_) => Some(t!("Verifying files…")),
+                    Self::BackingUp(_) | Self::Restoring(_) | Self::Launching | Self::Busy => Some(t!("Busy")),
+                }
+            }
+            #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            fn progress_readout(self, online: bool) -> Option<(String, Option<f32>)> {
+                let format_bytes = |label: &str, bytes: Option<(u64, u64)>| match bytes {
+                    Some((done, total)) if total > 0 => {
+                        let done = done.min(total);
+                        let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        (format!("{label} · {} / {} · {:.0}%", ui::bytes(done), ui::bytes(total), f64::from(fraction) * 100.0), Some(fraction))
+                    }
+                    _ => (label.to_owned(), None),
+                };
+                match self {
+                    Self::Uninstalling => Some((t!("Uninstalling…").to_owned(), None)),
+                    Self::Moving(bytes) => Some(format_bytes(t!("Moving game…"), bytes)),
+                    Self::Updating(bytes) => Some(format_bytes(if online { t!("Downloading") } else { t!("Offline") }, bytes)),
+                    Self::Verifying(bytes) => Some(format_bytes(t!("Verifying files…"), bytes)),
+                    Self::BackingUp(bytes) | Self::Restoring(bytes) => Some(format_bytes(t!("Busy"), bytes)),
+                    Self::Idle | Self::Launching | Self::Busy => None,
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn installed_work_state(
+            uninstalling: bool,
+            moving: Option<&client::state::TransferProgress>,
+            download: Option<&model::DownloadStatus>,
+            queued: bool,
+            held: bool,
+            verifying_scoped: bool,
+            backing_up: Option<&client::state::TransferProgress>,
+            restoring: Option<&client::state::RestoreProgress>,
+            launching: bool,
+            op_busy: bool,
+        ) -> InstalledWorkState {
+            let bytes = |done: u64, total: u64| (total > 0).then_some((done.min(total), total));
+            if uninstalling { return InstalledWorkState::Uninstalling; }
+            if let Some(m) = moving { return InstalledWorkState::Moving(bytes(m.done_bytes, m.total_bytes)); }
+            if verifying_scoped { return InstalledWorkState::Verifying(None); }
+            if let Some(d) = download {
+                if d.phase == model::DownloadPhase::Verifying {
+                    let (done, total) = d.shown();
+                    return InstalledWorkState::Verifying(bytes(done, total));
+                }
+                if !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Done | model::DownloadPhase::Failed) {
+                    let (done, total) = d.shown();
+                    return InstalledWorkState::Updating(bytes(done, total));
+                }
+            }
+            if queued || held { return InstalledWorkState::Updating(None); }
+            if let Some(b) = backing_up { return InstalledWorkState::BackingUp(bytes(b.done_bytes, b.total_bytes)); }
+            if let Some(r) = restoring { return InstalledWorkState::Restoring(bytes(r.done_bytes, r.total_bytes)); }
+            if launching { return InstalledWorkState::Launching; }
+            if op_busy { return InstalledWorkState::Busy; }
+            InstalledWorkState::Idle
+        }
         fn absence_confirmed(received: bool, incomplete: bool, another_copy: bool) -> bool {
             received && !incomplete && !another_copy
         }
@@ -320,8 +399,15 @@
         }
         #[allow(clippy::too_many_arguments)]
         fn installed_review_button(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
-            icon: &str, label: &str, kind: SpButtonKind, wrapped: Option<&std::sync::Arc<egui::Galley>>, s: f32) -> bool {
+            icon: &str, label: &str, kind: SpButtonKind, wrapped: Option<&std::sync::Arc<egui::Galley>>,
+            scope: Option<Id>, s: f32) -> bool {
             let neutral = kind == SpButtonKind::Neutral;
+            // Use the stock button's complete expanded hit target, not just
+            // its visual bounds. Clipped input may only reveal the control.
+            let target = Rect::from_center_size(rect.center(), vec2(
+                rect.width().max(paint::MIN_HIT_TARGET_PX),
+                rect.height().max(paint::MIN_HIT_TARGET_PX)));
+            let gesture = begin_complete_property_row(ui, focus, id, target, clip, scope);
             let hit = primitives::sp_button(ui, focus, id, rect, clip,
                 wrapped.is_none().then_some(icon), if wrapped.is_some() { "" } else { label },
                 kind, None, s);
@@ -332,12 +418,7 @@
                 paint::qa_record_control(&p, rect.intersect(clip), label);
                 record_qa_focus_label(id, rect, clip, hit.focused, label);
             }
-            // Use the stock button's complete expanded hit target, not just
-            // its visual bounds. Clipped input may only reveal the control.
-            let target = Rect::from_center_size(rect.center(), vec2(
-                rect.width().max(paint::MIN_HIT_TARGET_PX),
-                rect.height().max(paint::MIN_HIT_TARGET_PX)));
-            hit.activated && complete_row_clip(target, clip)
+            gesture.accept(ui, id, hit.activated) && complete_row_clip(target, clip)
                 && complete_row_clip(target, ui.clip_rect())
         }
         fn installed_move_input(copy: Id, viewing_picker: bool, locale: &str, game_language: &str) -> Id {
@@ -960,6 +1041,124 @@
             assert!(ctx.data(|d| d.get_temp::<BrowseJob>(Id::new("fake-browse"))).is_none());
         }
 
+        #[cfg(test)]
+        #[test]
+        fn w52_installed_local_state_fallbacks_and_duplicate_action_guard() {
+            let move_half = client::state::TransferProgress { done_bytes: 512, total_bytes: 1024 };
+            let move_unknown = client::state::TransferProgress { done_bytes: 0, total_bytes: 0 };
+            let restore = client::state::RestoreProgress {
+                app_id: 42, name: "Synthetic".into(), done_bytes: 250, total_bytes: 1000,
+            };
+            let mut dl = model::DownloadStatus::default();
+            dl.phase = model::DownloadPhase::Downloading;
+            dl.downloaded = 300;
+            dl.download_total = 1000;
+            let mut verifying = model::DownloadStatus::default();
+            verifying.phase = model::DownloadPhase::Verifying;
+            verifying.disk_done = 400;
+            verifying.disk_total = 800;
+
+            let uninst = installed_work_state(true, Some(&move_half), Some(&dl), true, true, true, None, None, true, true);
+            assert_eq!(uninst, InstalledWorkState::Uninstalling);
+            assert!(uninst.active() && uninst.conflicting());
+            assert_eq!(uninst.reason(true), Some(t!("Uninstalling…")));
+
+            let moving = installed_work_state(false, Some(&move_half), Some(&dl), false, false, false, None, None, false, true);
+            assert_eq!(moving, InstalledWorkState::Moving(Some((512, 1024))));
+            assert!(moving.conflicting());
+            assert_eq!(moving.reason(true), Some(t!("Moving game…")));
+            let (msg, frac) = moving.progress_readout(true).unwrap();
+            assert!(msg.contains(t!("Moving game…")) && msg.contains("50%"));
+            assert!((frac.unwrap() - 0.5).abs() < 0.01);
+
+            let moving_unknown = installed_work_state(false, Some(&move_unknown), None, false, false, false, None, None, false, false);
+            assert_eq!(moving_unknown, InstalledWorkState::Moving(None));
+            let (msg, frac) = moving_unknown.progress_readout(true).unwrap();
+            assert_eq!(msg, t!("Moving game…"));
+            assert!(frac.is_none());
+
+            let updating = installed_work_state(false, None, Some(&dl), false, false, false, None, None, false, false);
+            assert_eq!(updating, InstalledWorkState::Updating(Some((300, 1000))));
+            assert_eq!(updating.reason(true), Some(t!("Downloading")));
+            assert_eq!(updating.reason(false), Some(t!("Offline")));
+            let (offline_msg, offline_frac) = updating.progress_readout(false).unwrap();
+            assert!(offline_msg.contains(t!("Offline")) && offline_frac.is_some());
+
+            let queued = installed_work_state(false, None, None, true, false, false, None, None, false, false);
+            assert_eq!(queued, InstalledWorkState::Updating(None));
+            assert_eq!(queued.reason(false), Some(t!("Offline")));
+
+            let verify = installed_work_state(false, None, Some(&verifying), false, false, false, None, None, false, false);
+            assert_eq!(verify, InstalledWorkState::Verifying(Some((400, 800))));
+            assert_eq!(verify.reason(false), Some(t!("Verifying files…")));
+            assert!((verify.progress_readout(false).unwrap().1.unwrap() - 0.5).abs() < 0.01);
+
+            let restoring = installed_work_state(false, None, None, false, false, false, None, Some(&restore), false, false);
+            assert_eq!(restoring, InstalledWorkState::Restoring(Some((250, 1000))));
+            assert!(restoring.conflicting());
+
+            let launching = installed_work_state(false, None, None, false, false, false, None, None, true, false);
+            assert_eq!(launching, InstalledWorkState::Launching);
+            assert!(launching.active() && !launching.conflicting());
+
+            let idle = installed_work_state(false, None, None, false, false, false, None, None, false, false);
+            assert_eq!(idle, InstalledWorkState::Idle);
+            assert!(!idle.active() && idle.reason(true).is_none() && idle.progress_readout(true).is_none());
+
+            // Multi-frame & scaling duplicate-action guard on review button:
+            // first visible frame arms neutral state, fresh press activates once,
+            // held/same-frame or scope-changed press cannot re-trigger.
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0) * scale);
+                let rect = Rect::from_min_size(pos2(40.0, 40.0) * scale, vec2(220.0, 48.0) * scale);
+                let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), rect.center().y));
+                let row = Id::new(("w52-review-guard", scale.to_bits()));
+                let scope_a = Id::new("plan-a");
+                let scope_b = Id::new("plan-b");
+                let mut focus = Focus::default();
+                focus.current = Some(row);
+                let mut tick = |press: bool, scope: Option<Id>, clip: Rect| {
+                    let mut fired = false;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.by_pointer = false;
+                        focus.begin(ui, None, press);
+                        fired = installed_review_button(ui, &mut focus, row, rect, clip,
+                            icons::TRASH, "Confirm", SpButtonKind::Danger, None, scope, scale);
+                        focus.end(&[row], row);
+                    }).textures_delta.clear();
+                    fired
+                };
+                assert!(!tick(true, Some(scope_a), screen), "first-frame held press must not activate");
+                assert!(!tick(false, Some(scope_a), screen), "neutral visible frame arms input");
+                assert!(!tick(true, Some(scope_a), clipped), "clipped target must not activate");
+                assert!(!tick(false, Some(scope_a), screen), "re-arm on full visibility");
+                assert!(!tick(true, Some(scope_b), screen), "changed plan scope must not activate");
+                assert!(!tick(false, Some(scope_b), screen), "arm new plan scope");
+                assert!(tick(true, Some(scope_b), screen), "fresh visible press activates once");
+                assert!(!tick(true, None, screen), "retired review scope must not re-fire");
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let verifying_scoped = scoped_blocking;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let verifying_scoped = false;
+        let work_state = installed_work_state(
+            snap.uninstalling,
+            f.app.state.moving.get(&id),
+            f.app.state.downloads.get(&id),
+            f.app.state.download_queue.contains(&id),
+            f.app.state.download_held(id),
+            verifying_scoped,
+            f.app.state.backing_up.get(&id),
+            f.app.state.restoring.as_ref().filter(|job| job.app_id == id),
+            launch_pending || f.app.state.launching == Some(id),
+            op_busy,
+        );
+        let work_reason = work_state.reason(f.app.state.online());
+
         #[derive(Clone)]
         enum FilePanel {
             Move,
@@ -1045,12 +1244,8 @@
             // The same actual worker state used by Verify/Retry must also
             // retire Move/Manage. Keep browsing while a game merely runs
             // distinct from a conflicting file operation.
-            let conflicting_work = op_busy || f.app.state.moving.contains_key(&id)
-                || f.app.state.backing_up.contains_key(&id)
-                || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let conflicting_work = conflicting_work || scoped_blocking;
-            let busy = !language_write_ready || conflicting_work || scan_pending;
+            let conflicting_work = work_state.conflicting();
+            let busy = !language_write_ready || work_state.active() || scan_pending;
             let move_libraries: Vec<_> = f.app.local.libraries.iter()
                 .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
@@ -1210,6 +1405,20 @@
                 y = paint_installed_info_row(ui, left, y, width, row_h, clip,
                     t!("Size of installation"), &storage, s);
             }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if let Some((status, fraction)) = work_state.progress_readout(f.app.state.online()) {
+                let p = ui.painter().with_clip_rect(clip);
+                let galley = installed_verify_status_galley(&p, &status, width, s);
+                y = paint::line_galley(&p, pos2(left, y + 2.0 * s), Align2::LEFT_TOP,
+                    &status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 6.0 * s;
+                if let Some(fraction) = fraction {
+                    let track = Rect::from_min_size(pos2(left, y), vec2(width, 6.0 * s));
+                    p.rect_filled(track, paint::radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+                    let fill = Rect::from_min_size(track.min, vec2(track.width() * fraction.clamp(0.0, 1.0), track.height()));
+                    if fill.is_positive() { p.rect_filled(fill, paint::radius(2.0 * s), SpPalette::PLAY_GREEN); }
+                    y = track.bottom() + 12.0 * s;
+                }
+            }
 
             // The registered rectangle is the actual painted card or well.
             // Never expand a hit rectangle outside a smaller painted button.
@@ -1228,15 +1437,15 @@
                     copy_key, row == move_back, locale, &snap.language,
                 ))
             };
-            let is_scoped_move_action = |row| row == browse_id || odin_body && (row == move_id || row == move_back
-                || row == scan_id || row == manage_id || row == manage_back);
             let verify_id = Id::unique(("bp-manage-verify", id));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let is_scoped_action = |row| row != verify_id || qa_legacy;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let is_scoped_action = |_row| true;
             let reveal_root_action = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
                 // A displaced action well can be registered for scroll reveal,
                 // but the first clipped controller edge never opens a child.
-                if (row == verify_id || row == move_id || row == manage_id || row == scan_id
-                    || row == move_back || row == manage_back || row == browse_id)
-                    && fresh && ui.is_enabled() && ui.is_visible()
+                if fresh && ui.is_enabled() && ui.is_visible()
                     && !ui.ctx().will_discard() && focus.last_dir.is_none() && !focus.moved
                     && focus.controller_press_on(row)
                     && installed_action_needs_reveal(target, clip.intersect(ui.clip_rect()))
@@ -1246,8 +1455,8 @@
                     ui.ctx().request_repaint();
                 }
             };
-            let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
-                               title: &str, caption: &str, disabled: Option<&str>| {
+            let draw_action_styled = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
+                               title: &str, caption: &str, disabled: Option<&str>, danger: bool| {
                 let clip = clip.intersect(ui.clip_rect());
                 let base_h = (if odin_body { card_detail_h } else { row_h }).max(paint::MIN_HIT_TARGET_PX);
                 let font = w::font(SpTypography::FIELD_LABEL * s);
@@ -1282,14 +1491,14 @@
                         return (false, target);
                     }
                     reveal_root_action(ui, focus, row, target);
-                    let move_gesture = is_scoped_move_action(row).then(||
+                    let move_gesture = is_scoped_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = if odin_body {
                         paint_properties_card_action(ui, focus, row, rect, clip, title,
-                            None, Some(caption), false, s)
+                            None, Some(caption), danger, s)
                     } else {
                         primitives::sp_row_action(ui, focus, row, rect, clip, title,
-                            None, Some(caption), false, s).activated
+                            None, Some(caption), danger, s).activated
                     };
                     let hit = move_gesture.map_or(hit, |witness| witness.accept(ui,row,hit));
                     return (hit && installed_action_visible(target, clip), target);
@@ -1329,7 +1538,7 @@
                 }
                 let (focus_here, pressed) = if disabled.is_none() {
                     reveal_root_action(ui, focus, row, target);
-                    let move_gesture = is_scoped_move_action(row).then(||
+                    let move_gesture = is_scoped_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = focus.item(ui, row, target, clip, Place::Page);
                     record_qa_focus_label(row, target, clip, hit.focused, title);
@@ -1361,19 +1570,23 @@
                     } else { SpPalette::GREYNEUTRAL_6 });
                     let x = rect.left() + pad;
                     let y0 = rect.top() + inset_y;
-                    let ink = if focus_here { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+                    let ink = if danger && !focus_here && disabled.is_none() {
+                        SpPalette::DESTRUCTIVE_RED
+                    } else if focus_here {
+                        SpPalette::HIGH_EMPHASIS
+                    } else { SpPalette::FIELD_LABEL };
                     let title_h = title_g.size().y;
                     paint::line_galley(&p, pos2(x, y0), Align2::LEFT_TOP, title, title_g, ink);
                     if let (Some(reason), Some(g)) = (disabled, reason_g) {
                         paint::line_galley(&p, pos2(x, y0 + title_h + line_gap), Align2::LEFT_TOP,
                             reason, g, SpPalette::GREYNEUTRAL_12);
                     }
-                    let (fill, ink) = if focus_here {
-                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-                    } else if disabled.is_none() {
-                        (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL)
-                    } else {
-                        (Color32::from_rgb(0x3b, 0x3e, 0x43), SpPalette::GREYNEUTRAL_12)
+                    let (fill, ink) = match (disabled.is_none(), danger, focus_here) {
+                        (false, _, _) => (Color32::from_rgb(0x3b, 0x3e, 0x43), SpPalette::GREYNEUTRAL_12),
+                        (true, true, true) => (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS),
+                        (true, true, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::DESTRUCTIVE_RED),
+                        (true, false, true) => (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK),
+                        (true, false, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL),
                     };
                     p.rect_filled(button_rect, radius, fill);
                     paint::line_galley(&p, button_rect.center(), Align2::CENTER_CENTER,
@@ -1381,11 +1594,16 @@
                 }
                 (pressed, target)
             };
+            let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
+                               title: &str, caption: &str, disabled: Option<&str>| {
+                draw_action_styled(ui, focus, y, row, title, caption, disabled, false)
+            };
             let action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id, title: &str,
                           caption: &str, disabled: Option<&str>| {
-                draw_action(ui, focus, y, row, title, caption, disabled).0
+                draw_action_styled(ui, focus, y, row, title, caption, disabled, false).0
             };
 
+            let signed_in = copy.account != 0 && f.app.state.phase == client::state::Phase::LoggedIn;
             let live_target = !move_libraries.is_empty();
             let move_block = if !copy_live {
                 disk_reason
@@ -1394,8 +1612,8 @@
             } else if running {
                 Some(t!("Available when no game is running"))
             } else if busy {
-                Some(t!("Busy"))
-            } else if copy.account == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+                Some(work_reason.unwrap_or_else(|| t!("Busy")))
+            } else if !signed_in {
                 Some(t!("Sign in"))
             } else if secondary || !has_manage_snapshot || !base_enabled {
                 Some(t!("Unavailable"))
@@ -1514,8 +1732,8 @@
                     if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
                     else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
-                    else if scoped_blocking || op_busy { t!("Busy") }
-                    else if copy.account == 0 { t!("Sign in") }
+                    else if scoped_blocking || op_busy || conflicting_work { work_reason.unwrap_or_else(|| t!("Busy")) }
+                    else if !signed_in { t!("Sign in") }
                     else { t!("Unavailable") }
                 });
                 let (activated, target) = draw_action(ui, &mut bp.focus, &mut y, verify_id,
@@ -1542,8 +1760,8 @@
                     if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
                     else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
-                    else if busy { t!("Busy") }
-                    else if copy.account == 0 { t!("Sign in") }
+                    else if busy { work_reason.unwrap_or_else(|| t!("Busy")) }
+                    else if !signed_in { t!("Sign in") }
                     else { t!("Unavailable") }
                 });
                 let verify_act = action(ui, &mut bp.focus, &mut y, verify_id,
@@ -1627,7 +1845,7 @@
                         clip.intersect(ui.clip_rect()), galley, scope.filter(|_| fully_visible(rect)), s)
                 } else {
                     action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
-                           t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
+                           t!("Manage"), (!manage_ready).then(|| if conflicting_work { work_reason.unwrap_or_else(|| t!("Busy")) }
                                else if scan_pending { t!("Scan requested") }
                                else if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) } else { t!("Unavailable") }))
                 };
@@ -1793,107 +2011,78 @@
                     t!("Location"), &path, s);
                     let cleanup_locked =
                         busy || !base_enabled || !copy_live;
+                    let cleanup_block = if bp.manage.cleanup_plan.is_some() {
+                        Some(t!("Busy"))
+                    } else if cleanup_locked {
+                        Some(if !copy_live {
+                            disk_reason.unwrap_or_else(|| t!("Unknown"))
+                        } else if running {
+                            t!("Close the game first.")
+                        } else if scan_pending {
+                            t!("Scan requested")
+                        } else if busy {
+                            work_reason.unwrap_or_else(|| t!("Busy"))
+                        } else {
+                            t!("Unavailable")
+                        })
+                    } else {
+                        None
+                    };
                     let shader_id = Id::unique(("bp-manage-clean-shader", id));
                     let compat_id = Id::unique(("bp-manage-clean-compat", id));
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        shader_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
+                    if cleanup_block.is_none() {
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            shader_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                    }
+                    let shader_act = action(
+                        ui, &mut bp.focus, &mut y, shader_id,
+                        t!("Clear shader cache (this game only)"),
+                        t!("Clear"), cleanup_block,
                     );
-                    let shader_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, shader_id, r, clip,
-                            t!("Clear shader cache (this game only)"), None,
-                            Some(if cleanup_locked { t!("Busy") } else { t!("Clear") }), false, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, shader_id, r, clip,
-                            t!("Clear shader cache (this game only)"), None,
-                            if cleanup_locked { Some(t!("Busy")) } else { None }, false, s,
-                        ).activated
-                    };
-                    if shader_act && fresh && bp.manage.cleanup_plan.is_none()
-                    {
-                        if cleanup_locked {
-                            manage::notify_locked(
-                                bp,
-                                f,
-                                if running {
-                                    t!("Close the game first.")
-                                } else {
-                                    manage::busy_message()
-                                },
-                            );
-                        } else {
-                            match local::manage::plan_cleanup(
-                                g,
-                                local::manage::CleanupScope::ShaderCache,
-                            ) {
-                                Ok(plan) => {
-                                    bp.manage.cleanup_plan = Some(plan);
-                                    pending_focus =
-                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
-                                    ui.ctx().request_repaint();
-                                }
-                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                    if shader_act && fresh && bp.manage.cleanup_plan.is_none() {
+                        match local::manage::plan_cleanup(
+                            g,
+                            local::manage::CleanupScope::ShaderCache,
+                        ) {
+                            Ok(plan) => {
+                                bp.manage.cleanup_plan = Some(plan);
+                                pending_focus =
+                                    Some(Id::unique(("bp-manage-clean-cancel", id)));
+                                ui.ctx().request_repaint();
                             }
+                            Err(e) => f.actions.push(extensions::Action::Toast(e)),
                         }
                     }
 
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        compat_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
+                    if cleanup_block.is_none() {
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            compat_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                    }
+                    let compat_clean_act = action(
+                        ui, &mut bp.focus, &mut y, compat_id,
+                        t!("Clean compatibility prefix (preserves saves)"),
+                        t!("Clear"), cleanup_block,
                     );
-                    let compat_clean_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, compat_id, r, clip,
-                            t!("Clean compatibility prefix (preserves saves)"), None,
-                            Some(if cleanup_locked { t!("Busy") } else { t!("Clear") }), false, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, compat_id, r, clip,
-                            t!("Clean compatibility prefix (preserves saves)"), None,
-                            if cleanup_locked { Some(t!("Busy")) } else { None }, false, s,
-                        ).activated
-                    };
-                    if compat_clean_act && fresh && bp.manage.cleanup_plan.is_none()
-                    {
-                        if cleanup_locked {
-                            manage::notify_locked(
-                                bp,
-                                f,
-                                if running {
-                                    t!("Close the game first.")
-                                } else {
-                                    manage::busy_message()
-                                },
-                            );
-                        } else {
-                            match local::manage::plan_cleanup(
-                                g,
-                                local::manage::CleanupScope::CompatPrefix,
-                            ) {
-                                Ok(plan) => {
-                                    bp.manage.cleanup_plan = Some(plan);
-                                    pending_focus =
-                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
-                                    ui.ctx().request_repaint();
-                                }
-                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                    if compat_clean_act && fresh && bp.manage.cleanup_plan.is_none() {
+                        match local::manage::plan_cleanup(
+                            g,
+                            local::manage::CleanupScope::CompatPrefix,
+                        ) {
+                            Ok(plan) => {
+                                bp.manage.cleanup_plan = Some(plan);
+                                pending_focus =
+                                    Some(Id::unique(("bp-manage-clean-cancel", id)));
+                                ui.ctx().request_repaint();
                             }
+                            Err(e) => f.actions.push(extensions::Action::Toast(e)),
                         }
                     }
 
@@ -1951,16 +2140,23 @@
                         let confirm_label = t!("Confirm cleanup");
                         let (cancel_rect, confirm_rect, cancel_text, confirm_text) =
                             installed_review_controls(ui.painter(), left, y, width, s, cancel_label, confirm_label);
+                        let cleanup_scope_tag = match plan.scope {
+                            local::manage::CleanupScope::ShaderCache => 0u8,
+                            local::manage::CleanupScope::CompatPrefix => 1u8,
+                        };
+                        let review_scope = (fresh && i18n::language().code() == locale).then(|| {
+                            copy_key.with(("cleanup-review", cleanup_scope_tag, plan.total_bytes, plan.total_files, &plan.root, locale))
+                        });
                         let cancel_hit = installed_review_button(ui, &mut bp.focus, cancel_id,
                             cancel_rect, clip, icons::X, cancel_label, SpButtonKind::Neutral,
-                            cancel_text.as_ref(), s);
+                            cancel_text.as_ref(), review_scope, s);
                         let confirm_hit = installed_review_button(ui, &mut bp.focus,
                             Id::unique(("bp-manage-clean-confirm", id)), confirm_rect, clip,
                             icons::TRASH, confirm_label, if cleanup_locked || plan.targets.is_empty() {
                                 SpButtonKind::Neutral
                             } else {
                                 SpButtonKind::Danger
-                            }, confirm_text.as_ref(), s);
+                            }, confirm_text.as_ref(), review_scope, s);
                         if cancel_hit && fresh {
                             bp.manage.cancel_inline_confirm(&mut bp.focus);
                             pending_focus = Some(match plan.scope {
@@ -2011,51 +2207,47 @@
                     let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
                     let uninst_id = Id::unique(("bp-manage-uninst", id));
                     let uninstall_locked = busy || snap.uninstalling || !copy_live || !base_enabled;
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        uninst_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
-                    );
-                    let label = if running {
-                        t!("Close the game first.")
-                    } else if snap.uninstalling {
+                    let uninstall_block = if bp.manage.cleanup_plan.is_some() {
+                        Some(t!("Busy"))
+                    } else if uninstall_locked {
+                        Some(if !copy_live {
+                            disk_reason.unwrap_or_else(|| t!("Unknown"))
+                        } else if running {
+                            t!("Close the game first.")
+                        } else if snap.uninstalling {
+                            t!("Uninstalling…")
+                        } else if scan_pending {
+                            t!("Scan requested")
+                        } else if busy {
+                            work_reason.unwrap_or_else(|| t!("Busy"))
+                        } else {
+                            t!("Unavailable")
+                        })
+                    } else {
+                        None
+                    };
+                    if uninstall_block.is_none() {
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            uninst_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                    }
+                    let caption = if snap.uninstalling {
                         t!("Uninstalling…")
                     } else {
                         t!("Uninstall")
                     };
-                    let uninst_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, uninst_id, r, clip,
-                            label, None, Some(label), true, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, uninst_id, r, clip,
-                            label, None, None, true, s,
-                        ).activated
-                    };
-                    if uninst_act && fresh && bp.manage.cleanup_plan.is_none()
-                    {
-                        if uninstall_locked {
-                            let msg = if running {
-                                t!("Close the game first.")
-                            } else if snap.uninstalling {
-                                t!("Uninstalling…")
-                            } else {
-                                manage::busy_message()
-                            };
-                            manage::notify_locked(bp, f, msg);
-                        } else {
-                            manage::remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
-                            bp.manage.confirm_uninstall = true;
-                            pending_focus = Some(cancel_id);
-                            ui.ctx().request_repaint();
-                        }
+                    let uninst_act = draw_action_styled(
+                        ui, &mut bp.focus, &mut y, uninst_id,
+                        t!("Uninstall"), caption, uninstall_block, true,
+                    ).0;
+                    if uninst_act && fresh && bp.manage.cleanup_plan.is_none() {
+                        manage::remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
+                        bp.manage.confirm_uninstall = true;
+                        pending_focus = Some(cancel_id);
+                        ui.ctx().request_repaint();
                     }
                 }
             if ui.ctx().current_pass_index() == 0 {
@@ -2142,9 +2334,18 @@
                     let scan_title = if scan_state == InstalledScanState::Unconfirmed {
                         t!("Not confirmed")
                     } else { t!("Rescan libraries") };
+                    let rescan_block = if running {
+                        t!("Available when no game is running")
+                    } else if let Some(reason) = work_reason {
+                        reason
+                    } else if f.app.state.steam_id == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+                        t!("Sign in")
+                    } else {
+                        t!("Unavailable")
+                    };
                     let activated = if !allowed {
                         paint_locked_property_button(ui,&mut bp.focus,row,rect,clip,scan_title,
-                            scan_caption,t!("Unavailable"),odin_body,s);
+                            scan_caption,rescan_block,odin_body,s);
                         false
                     } else if odin_body {
                         paint_properties_card_action(ui,&mut bp.focus,row,rect,clip,scan_title,
