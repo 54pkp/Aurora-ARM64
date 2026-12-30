@@ -139,7 +139,8 @@ impl Capture {
     }
     pub(super) fn audio_expected(&self)->bool{self.expects_audio}
     pub(super) fn ready(&self)->bool{
-        self.ready.load(Ordering::Acquire) && self.wake.ensure_current().is_ok()
+        !self.stop.load(Ordering::Acquire) && self.ready.load(Ordering::Acquire)
+            && self.running()
     }
     pub(super) fn encoder_readback(&self) -> Option<RecordingEncoderReadback> {
         if !self.ready() || !self.running() { return None; }
@@ -1912,6 +1913,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         }
         Ok(())
     })();
+    // Retire presentation immediately upon leaving the source loop. The
+    // already observed first-frame witness is private to finalization;
+    // flushing a previous source must not keep its live ready bit visible.
+    let first_frame = ready.swap(false, Ordering::AcqRel);
     // Unexpected transport death while authorization is still live is not
     // ordinary Stop. Do not publish a purported successful final replay.
     // Previously authorized ordinary fence/user stop remains separate.
@@ -1922,7 +1927,6 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let initial_wake_failed = initial_wake.is_err();
     let result = initial_wake.and(result);
     let ledger = target.replay().map(Arc::as_ref);
-    let first_frame = ready.load(Ordering::Acquire);
     let initial_fault = partial || !first_frame || !clean_capture_stop(&result, expected);
     latch_capture_fault(ledger, ready, initial_fault, if initial_wake_failed {
         "Replay source crossed suspend or wake generation"
