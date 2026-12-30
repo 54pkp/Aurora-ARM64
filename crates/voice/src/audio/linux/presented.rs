@@ -84,11 +84,17 @@ impl PresentedQueue {
     }
     /// A bad clock on the currently armed ticket invalidates that ticket,
     /// never a newer origin installed after it.
+    pub(crate) fn discard_ticket(&self,ticket:WindowTicket) { self.cut_ticket(ticket.epoch); }
     fn cut_ticket(&self,epoch:u64) {
         let Some(next)=epoch.checked_add(1) else {self.closed.store(true,Ordering::Release);return;};
         if self.epoch.compare_exchange(epoch,next,Ordering::AcqRel,Ordering::Acquire).is_ok() {
-            if let Ok(mut s)=self.slot.try_lock(){s.reset(next);}
+            self.clear_before(next);
         }
+    }
+    // An arm can finish between atomic invalidation and this best-effort
+    // wipe. Never clear a later activation or move its observed epoch back.
+    fn clear_before(&self,next:u64) {
+        if let Ok(mut s)=self.slot.try_lock() && s.epoch<next { s.reset(next); }
     }
     fn current(&self,epoch:u64)->bool {
         self.attached.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
@@ -163,10 +169,8 @@ impl PresentedReference for PresentedQueue {
         true
     }
     fn discard(&self) {
-        let epoch=self.bump();
-        if let Ok(mut s)=self.slot.try_lock() {
-            if let Some(epoch)=epoch {s.reset(epoch);}else{s.clear();s.origin=None;}
-        }
+        if let Some(next)=self.bump() { self.clear_before(next); }
+        else if let Ok(mut s)=self.slot.try_lock() { s.clear();s.origin=None; }
     }
     fn retire_source(&self) {self.closed.store(true,Ordering::Release);self.discard();}
     fn receipt_current(&self,origin:PresentedScope,sequence:u64)->bool{
@@ -203,6 +207,31 @@ mod tests {
     fn window(base:PcmTime,first:u64,offset:Duration)->ClockedWindow{
         let started=at(base,offset);let ended=at(started,WINDOW_LENGTH);
         ClockedWindow{first_sample:first,started,ended,observed:at(ended,Duration::from_millis(1))}
+    }
+    #[test]
+    fn w52_m26a_late_discard_cleanup_preserves_rearmed_receipt() {
+        let q=PresentedQueue::new();
+        let old=scope(14);
+        let new=scope(15);
+        assert!(q.attach_once() && q.arm_scope(old));
+        let stale=q.begin_window().unwrap();
+        // Invalidation succeeded but its nonblocking slot cleanup was delayed.
+        let delayed=q.bump().unwrap();
+        assert!(q.arm_scope(new));
+        let current=q.begin_window().unwrap();
+        let now=PcmTime::now();
+        let win=window(now,0,Duration::ZERO);
+        let pcm=[-0.125;PLAYED_WINDOW];
+        assert!(q.publish_clocked(current,win,&pcm));
+        q.clear_before(delayed);
+        q.discard_ticket(stale);
+        assert!(q.begin_window().unwrap().same_scope(current));
+        let mut out=[f32::NAN;PLAYED_WINDOW];
+        assert!(q.try_copy(old,win.observed,&mut out).is_none());
+        assert!(q.try_copy(new,win.observed,&mut out).is_some());
+        assert_eq!(out,pcm);
+        q.discard_ticket(current);
+        assert!(q.begin_window().is_none());
     }
     #[test]
     fn w52_clocked_reference_consumes_exact_current_contiguous_window_once() {

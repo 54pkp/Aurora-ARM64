@@ -3627,6 +3627,9 @@ fn w52_qam_audio_recall_keeps_direction_and_exact_identity() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn ambient_qam_frame_key() -> Id { Id::unique("ambient-qam-settings-presented") }
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -4005,6 +4008,29 @@ impl QuickAccess {
         }
         self.close(now);
         true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn ambient_settings_presented(&self, ctx: &egui::Context, allow_previous: bool) -> bool {
+        let (current_frame, current_pass) = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+        self.section == Section::System && self.steam_mode && self.closing.is_none() && !self.help_active
+            && ctx.data(|d| d.get_temp::<(u64, u64, u64, u64)>(ambient_qam_frame_key()))
+                .is_some_and(|(frame, pass, instance, visit)| {
+                    instance == self.instance && visit == self.visit
+                        && if allow_previous {
+                            current_frame.checked_sub(frame).is_some_and(|age| age <= 1)
+                        } else {
+                            frame == current_frame && pass == current_pass
+                        }
+                })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn ambient_settings_in_motion(&self, ctx: &egui::Context) -> bool {
+        let begin = self.closing.unwrap_or(self.opened);
+        let elapsed = ctx.input(|i| i.time) - begin;
+        self.section == Section::System && !self.help_active
+            && (0.0..=f64::from(OPEN_SECS) + 0.05).contains(&elapsed)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6824,7 +6850,7 @@ fn group_local_access(bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context,
         kiosk: normal, remote_lock: LocalGate::Unknown }, revision)
 }
 
-fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
+pub(super) fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
     !bp.osk_open() && super::osk::painted_keyboard_rect(ctx).is_none()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
@@ -13666,6 +13692,18 @@ fn steam_quick_settings_rows(
     let _ = bp.settings.ensure_accessibility_loaded();
     let accepts_quick_writes = rows.active && input_clear && !f.app.demo && !f.app.exiting
         && super::handoff::focused(&ctx) && !ctx.will_discard();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let ambient = (accepts_quick_writes && !navigation_only && ctx.current_pass_index() == 0
+        && rows.ui.is_visible() && rows.ui.is_enabled() && viewport.intersect(rows.ui.clip_rect()).is_positive()
+        && native_qam_uncovered(bp, &ctx))
+        .then(|| bp.ambient_owner(f.app, &ctx)).flatten().map(|owner| {
+            // This evidence is consumed only by the normal retained ROOT pass.
+            // The drawer never starts a sensor probe or a hardware writer.
+            let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), drawer_instance, drawer_visit);
+            ctx.data_mut(|d| d.insert_temp(ambient_qam_frame_key(), stamp));
+            let output = bp.ambient_output_generation(&ctx);
+            (owner, output, bp.system.ambient_view(owner, output))
+        });
     #[cfg(target_os = "linux")]
     let view_scale_visit = (drawer_instance, drawer_visit);
     #[cfg(target_os = "linux")]
@@ -13898,6 +13936,21 @@ fn steam_quick_settings_rows(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         microphone_muted: None,
         night_mode_disabled, night_interaction, auto_scale_disabled,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        adaptive: ambient.map(|(_, output, view)| quick_settings::AdaptiveBrightnessControl {
+            on: (view.on || view.enabled).then_some(view.on),
+            token: view.mode_token,
+            output,
+            disabled: (!view.enabled).then_some(if sys.controls.pending_light {
+                t!("Brightness change pending.")
+            } else if matches!(view.sample, super::system::display_ergonomics::AmbientLightView::Pending) {
+                t!("Checking ambient light…")
+            } else {
+                t!("Readback unavailable")
+            }),
+        }),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        adaptive: None,
     };
     let model = QuickSettingsSectionsModel {
         brightness_pct,
@@ -13936,7 +13989,8 @@ fn steam_quick_settings_rows(
     let drag = QuickSettingsDragTargets {
         scope: drag_scope,
         brightness: observe_qam_endpoint(&ctx, "backlight",
-            super::system::display_ergonomics::handheld_backlight_endpoint(sys).as_ref()),
+            super::system::display_ergonomics::handheld_backlight_endpoint(sys)
+                .map(|key| (key, ambient.map(|(_, _, view)| view.mode_token))).as_ref()),
         volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
         microphone: observe_qam_endpoint(&ctx, "microphone", mic_drag_endpoint.as_ref()),
     };
@@ -13961,8 +14015,12 @@ fn steam_quick_settings_rows(
     rows.y = end_y;
     // The authoritative model above is the one actually painted. Require
     // that registration, not a reconstructed row or provider/plug-in text.
+    let adaptive_reader = |id| availability.adaptive
+        .filter(|_| id == qa_id("adaptive-brightness"))
+        .and_then(|view| view.on)
+        .map(|on| format!("{}, {}", t!("Enable Adaptive Brightness"), toggle_value(on)));
     if let Some(id) = rows.focus.current
-        && let Some(label) = [AudioDirection::Output, AudioDirection::Input].into_iter()
+        && let Some(label) = adaptive_reader(id).or_else(|| [AudioDirection::Output, AudioDirection::Input].into_iter()
             .find(|direction| audio_navigation_available && direction.row_id() == id)
             .map(|direction| {
                 let readback = reader_quick_settings_label(id, &model).unwrap_or_else(||
@@ -13973,7 +14031,7 @@ fn steam_quick_settings_rows(
                     format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
                 }
             })
-            .or_else(|| reader_quick_settings_label(id, &model)).or_else(||
+            .or_else(|| reader_quick_settings_label(id, &model))).or_else(||
             quick_settings::bluetooth_navigation_visible(&model, availability)
                 .then(|| BluetoothSettingsEntry::from_id(id).map(|entry| entry.label().to_owned())).flatten())
     {
@@ -14297,6 +14355,22 @@ fn steam_quick_settings_rows(
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = entry;
+        }
+        QuickSettingsSectionIntent::ToggleAdaptiveBrightness => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((owner, shown_output, view)) = ambient
+                && view.enabled && !revealing && native_qam_uncovered(bp, &ctx)
+                && ctx.current_pass_index() == 0 && bp.ambient_owner(f.app, &ctx) == Some(owner)
+            {
+                let output = bp.ambient_output_generation(&ctx);
+                if (view.on || output.is_some() && output == shown_output)
+                    && bp.system.set_qam_ambient_session(owner, output, view.mode_token, &ctx)
+                {
+                    play_sound(&ctx, bp, f, Cue::Confirm);
+                } else {
+                    ctx.request_repaint();
+                }
+            }
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
             let live = bp.settings.color_edit_witness();
