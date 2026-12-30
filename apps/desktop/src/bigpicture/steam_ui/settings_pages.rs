@@ -3257,7 +3257,7 @@ mod row_renderer {
     }
     use super::host::notification_provider;
     use super::{host::*, settings_paint::{self, RowColumn}};
-    use super::{storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
+    use super::{nickname_example_geometry, storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
         storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
     use crate::bigpicture::steam_skin::SpPalette;
 
@@ -6406,7 +6406,7 @@ mod row_renderer {
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
                         if steam_skin && steam_launcher
-                            && let Some((note, caption))=host::theme_points_card_copy(section,&key)
+                            && let Some((note, caption))=super::host::theme_points_card_copy(section,&key)
                         {
                             // The two native theme entry rows are one official
                             // card: title/optional description and actual CTA.

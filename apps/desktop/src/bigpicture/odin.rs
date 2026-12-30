@@ -2827,7 +2827,7 @@ impl Drawer {
                     match root.settings.commit_globe_layout(main, ui.ctx(), globe_owner.as_ref(), current.as_ref(), &receipt) {
                         Ok(Some(prefs)) => editor.accept_globe_confirmation(prefs),
                         Ok(None) => {},
-                        Err(_) => actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+                        Err(_) => actions.push(Action::Toast(i18n::t!("Keyboard setting save could not be confirmed.").into())),
                     }
                 }
                 root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),

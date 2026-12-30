@@ -446,20 +446,110 @@ mod tests {
         let labels = [
             ("Advanced settings", "高级设置"),
             ("Add a controller", "添加新控制器"),
+            ("Add Controller", "添加控制器"),
             ("Confirm Bluetooth pairing", "确认蓝牙配对"),
             ("Show advanced settings", "显示高级设置"),
             ("Back to Controller", "返回控制器"),
         ];
-        // Both inventory projections must keep the actual Add action label.
-        // An unrelated translation or a test-only use is not a route match.
+        // The two official fields have distinct tokens and localized Aurora
+        // fallbacks. Check the owning production functions, not an obsolete
+        // catalog entry or an arbitrary occurrence in the module/tests.
+        fn production_between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+            let (_, suffix) = source.split_once(start).unwrap_or_else(|| panic!("missing production origin: {start}"));
+            let (body, _) = suffix.split_once(end).unwrap_or_else(|| panic!("missing production boundary: {end}"));
+            body
+        }
+
         let source = include_str!("../../../apps/desktop/src/bigpicture/settings/gap3.rs");
-        let (_, inventory) = source.split_once("pub(super) mod inventory {").expect("inventory module");
-        let (inventory, _) = inventory.split_once("#[cfg(test)]").expect("inventory test boundary");
+        let inventory = production_between(source, "pub(super) mod inventory {", "#[cfg(test)]");
+        let title = production_between(inventory, "fn add_title() -> String {", "fn add_button_label()");
         assert!(
-            inventory.contains(r#"action_row(ADD, "", t!("Add a controller"),"#)
-                && inventory.contains(r#"ADD => Some(("", t!("Add a controller"))),"#),
-            "the real inventory Add control must use the localized action"
+            title.contains(r##"i18n::steam_loc_or("#Settings_Controller_AddANewController", t!("Add a controller"))"##),
+            "the inventory field title must resolve the exact title token and its localized fallback"
         );
+        let short = production_between(inventory, "fn add_button_label() -> String {", "fn root_actions()");
+        assert!(
+            short.contains(r##"i18n::steam_loc_or("#Settings_Controller_AddANewController_Button", t!("Add Controller"))"##),
+            "the separate short action must resolve its own official token and localized fallback"
+        );
+
+        // The same actual semantic Add row supplies the field title and its
+        // action, then enters the normal scoped Bluetooth page, not a label
+        // detached from navigation. The advanced projection must not retain
+        // an extra root Add action.
+        let root_actions = production_between(inventory, "fn root_actions() -> [Row; 2] {", "fn project(");
+        assert!(
+            root_actions.contains(r#"action_row(ADD, "", &add_title(), act(|bp, f, ctx| {"#)
+                && root_actions.contains("open_add(bp, AddControllerScope::current(bp, f, ctx));")
+                && root_actions.contains(r#"action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp)))"#),
+            "the real root actions must join their localized labels to the Add/Advanced navigation"
+        );
+        let open_add = production_between(inventory, "fn open_add(", "fn add_focus_target(");
+        assert!(
+            open_add.contains("!scope.same_page(bp)")
+                && open_add.contains("bp.focus.current != Some(controller_calibration_row_id(ADD))")
+                && open_add.contains("bp.settings.open_at(BLUETOOTH);")
+                && open_add.contains("bp.settings.add_controller_visit = Some(AddControllerVisit { scope, parent, focus_pending: true });"),
+            "the Add action must still route through the scoped Bluetooth visit"
+        );
+        let project = production_between(inventory, "fn project(rows: Vec<Row>, advanced: bool)", "fn action<'a>(");
+        assert!(
+            project.contains("key == ADD || key == ADVANCED")
+                && project.contains("if !entry && device != advanced")
+                && project.contains("if !advanced {")
+                && project.contains("visible.extend(root_actions());")
+                && project.contains(r#"action_row(BACK, icons::CARET_LEFT, t!("Back to Controller"),"#),
+            "the actual root/advanced projection must retain one localized navigation path"
+        );
+        let (_, action) = inventory.split_once("fn action<'a>(").expect("inventory action presentation");
+        assert!(
+            action.contains(r#"ADD => Some((label, t!("Add Controller"))),"#)
+                && action.contains(r#"ADVANCED => Some((label, t!("Show advanced settings"))),"#),
+            "the auxiliary action projection must retain the row title and short localized caption"
+        );
+
+        // Prove that the controller root provider and reference projection
+        // both consume this row, then that the real native renderer uses
+        // the short token resolver on its existing one action/hit target.
+        // Each search is bounded to the relevant production function.
+        let controller = include_str!("../../../apps/desktop/src/bigpicture/settings/controller.rs");
+        let root_provider = production_between(controller, "fn controller_root_rows(", "const ALIAS_EDIT:");
+        assert!(
+            root_provider.contains(".chain(gap18_inventory::root_actions());")
+                && root_provider.contains("out.splice(2..2, cards);"),
+            "the real controller root provider must consume the localized inventory actions"
+        );
+        let pages = include_str!("../../../apps/desktop/src/bigpicture/steam_ui/settings_pages.rs");
+        let columns = production_between(pages, "fn draw_columns(", "mod page_session {");
+        assert!(
+            columns.contains("let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };")
+                && columns.contains("}.render(bp, ui, f, list_rows, &body_input);"),
+            "the native columns route must feed projected inventory rows into the body renderer"
+        );
+        let renderer = production_between(pages, "impl SettingsRowPass {", "mod categories {");
+        let add_field = production_between(renderer, "let add_controller_field=gap18_inventory && key==gap18_inventory::ADD;", "if internet_scan_empty && key ==");
+        assert!(
+            add_field.contains("let add_button=add_controller_field.then(gap18_inventory::add_button_label);")
+                && add_field.contains("gap18_inventory::action(&key, &label)")
+                && add_field.contains(".map(|(title,button)|(title,add_button.as_deref().unwrap_or(button)))")
+                && add_field.contains("let primary = field.as_ref().map(|(field, _)| field.button);")
+                && add_field.contains("SettingsPageLayout::paint_add_controller_field(&q,field,&label_g,title_col,button,hit.focused,control_scale);")
+                && add_field.contains("dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true, None, act);"),
+            "the actual painted title and official short button must retain the existing single Add action"
+        );
+        let add_painter = production_between(pages, "fn paint_add_controller_field(", "fn paint_settings_action_title(");
+        assert!(
+            add_painter.contains("Self::paint_settings_action_title(p,field,SettingsActionLead::Text(\"\"),title,title_color,s);")
+                && add_painter.contains("Self::layout_wrapped(&p,button,")
+                && add_painter.contains("p.galley(pos,galley,ink);"),
+            "both labels must reach the actual Add field painter"
+        );
+
+        // They are different English fallback keys; some languages
+        // legitimately translate them the same, so do not require all
+        // localized text pairs to be artificially different.
+        assert_eq!(tr_for_language(Lang::English, "Add a controller"), "Add a controller");
+        assert_eq!(tr_for_language(Lang::English, "Add Controller"), "Add Controller");
 
         let source = include_str!("../../../apps/desktop/src/bigpicture/settings/system.rs");
         let (_, review) = source.split_once("fn show_bt_pair_modal(").expect("Bluetooth review");

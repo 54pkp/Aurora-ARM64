@@ -8427,7 +8427,7 @@ mod tests {
         outcome
     }
 
-    fn m5_steam_context() -> egui::Context {
+    pub(super) fn m5_steam_context() -> egui::Context {
         let ctx = egui::Context::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
             super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -8596,7 +8596,7 @@ mod tests {
         assert!(m5_run_real_overlay(&ctx, &mut state, 2.2, OskInput::default(), true).is_empty());
     }
 
-    fn preedit(state: &mut OskState, raw: &str) {
+    pub(super) fn preedit(state: &mut OskState, raw: &str) {
         state.allow_pinyin(true);
         let mut actions = Vec::new();
         for c in raw.chars() {
@@ -13406,7 +13406,7 @@ mod tests {
         pills[index].center()
     }
 
-    fn w18_osk_pointer_edge(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+    pub(super) fn w18_osk_pointer_edge(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
         vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -15130,11 +15130,11 @@ mod tests {
         (actions, out.shapes)
     }
 
-    fn w41_steam_fixture() -> OskState {
+    pub(super) fn w41_steam_fixture() -> OskState {
         OskState { instant_menus: true, nav_sounds: false, ..OskState::local_draft() }
     }
 
-    fn w41_cap_rect(state: &OskState, id: Id) -> Rect {
+    pub(super) fn w41_cap_rect(state: &OskState, id: Id) -> Rect {
         state.last_caps.iter().find(|&&(key, _)| key == id).expect("published cap").1
     }
 
@@ -16780,6 +16780,7 @@ fn w19_nav_policy_osk_same_frame_and_local_silence() {
 #[cfg(test)]
 mod w52_osk_position_visit_tests {
     use super::*;
+    use super::tests::{m5_steam_context, preedit, w18_osk_pointer_edge, w41_cap_rect, w41_steam_fixture};
 
     fn w52_globe_receipt_frame(ctx: &egui::Context, state: &mut OskState, now: f64,
         input: OskInput, events: Vec<egui::Event>, replace_target: bool) -> (Vec<OverlayAction>, Option<GlobeLayoutSwitch>) {

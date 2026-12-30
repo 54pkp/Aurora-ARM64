@@ -46,9 +46,7 @@ use client::perf_profile::{RuntimeEnvBaseline, load_from_path, save_to_path, tra
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
 use client::perf_profile::{PluginConflictSeverity, PluginOverlapInput, evaluate_plugin_overlaps, read_armada_tweaks_active};
-use egui::{Align2, pos2, vec2};
-#[cfg(target_os = "linux")]
-use egui::Rect;
+use egui::{Align2, Rect, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;

@@ -152,6 +152,8 @@ pub(crate) struct GameDetailHeroLayout {
     pub logo_rect: Rect,
     pub logo_band: Rect,
     pub action_row_rect: Rect,
+    /// Floor in the same logical points as these faces, consumed by input.
+    pub action_hit_floor: f32,
     pub play_btn_rect: Rect,
     pub stop_btn_rect: Option<Rect>,
     pub stats_rect: Rect,
@@ -160,12 +162,23 @@ pub(crate) struct GameDetailHeroLayout {
     pub icon_btn_rects: [Option<Rect>; 3],
 }
 
+/// The golden rail owns physical pixels: convert the shared 44px target
+/// exactly once to the points used by both its geometry and input presenter.
+/// Unknown/invalid density retains the previous conservative 44-point floor.
+pub(super) fn golden_action_hit_floor(pixels_per_point: f32) -> f32 {
+    if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        let points = paint::MIN_HIT_TARGET_PX / pixels_per_point;
+        if points.is_finite() && points > 0.0 { return points; }
+    }
+    paint::MIN_HIT_TARGET_PX
+}
+
 /// Reserve the auxiliary controls before capping the main face. A runtime
 /// Stop square is a real extra control, not part of the metadata column.
 fn detail_action_lane_widths(
     inner: f32, desired_play: f32, desired_icon: f32, desired_gap: f32, stop: bool,
+    min: f32,
 ) -> (f32, f32, f32) {
-    let min = paint::MIN_HIT_TARGET_PX;
     let squares = if stop { 3.0 } else { 2.0 };
     if inner < (1.0 + squares) * min {
         // There is no room for separate minimum targets. Paint non-overlapping
@@ -185,9 +198,8 @@ fn detail_action_lane_widths(
 // below the dimensions the input presenter accepts. Vertical scrolling can
 // then reveal the same canonical action IDs without an overlapping hit area.
 fn detail_stack_narrow_actions(
-    mut layout: GameDetailHeroLayout, left: f32, right: f32, scale: f32,
+    mut layout: GameDetailHeroLayout, left: f32, right: f32, scale: f32, min: f32,
 ) -> GameDetailHeroLayout {
-    let min = paint::MIN_HIT_TARGET_PX;
     let controls = 2 + usize::from(layout.stop_btn_rect.is_some());
     let width = right - left;
     if width < min || width >= (controls + 1) as f32 * min {
@@ -324,6 +336,7 @@ pub(super) fn detail_hero_layout_scoped(
     let show_stop = show_stop_square && !is_soundtrack;
     let (play_w, icon_side, icon_gap) = detail_action_lane_widths(
         inner_w, play_w * s, (icon_side * s).max(paint::MIN_HIT_TARGET_PX), icon_gap * s, show_stop,
+        paint::MIN_HIT_TARGET_PX,
     );
     let row_h = play_h.max(icon_side);
     let action_row_rect = Rect::from_min_size(
@@ -382,11 +395,12 @@ pub(super) fn detail_hero_layout_scoped(
         logo_rect,
         logo_band,
         action_row_rect,
+        action_hit_floor: paint::MIN_HIT_TARGET_PX,
         play_btn_rect,
         stop_btn_rect,
         stats_rect,
         icon_btn_rects,
-    }, inner_left, inner_right, s)
+    }, inner_left, inner_right, s, paint::MIN_HIT_TARGET_PX)
 }
 
 /// 1:1 SteamOS 1080p (`1353.5×761.5 @ DPR 1.42`) Hero + Action Row geometry
@@ -401,8 +415,10 @@ pub(super) fn detail_hero_layout_golden(
     is_soundtrack: bool,
     show_stop_square: bool,
     scale: f32,
+    pixels_per_point: f32,
 ) -> GameDetailHeroLayout {
     let s = primitives::sanitize_scale(scale);
+    let min_hit_points = golden_action_hit_floor(pixels_per_point);
     let safe_vp = if primitives::rect_is_finite(viewport) {
         viewport
     } else {
@@ -444,10 +460,11 @@ pub(super) fn detail_hero_layout_golden(
         .clamp(logo_top_bound, (logo_bottom - logo_h).max(logo_top_bound));
     let logo_rect = Rect::from_min_size(pos2(logo_left, logo_top), vec2(logo_w, logo_h));
 
-    let play_h = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let play_h = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(min_hit_points);
     let show_stop = show_stop_square && !is_soundtrack;
     let (play_w, icon_side, icon_gap) = detail_action_lane_widths(
         inner_w, DETAIL_GOLDEN_PLAY_WIDTH_CSS * s, play_h, DETAIL_GOLDEN_ICON_GAP_CSS * s, show_stop,
+        min_hit_points,
     );
     let row_h = play_h.max(icon_side);
     let lead = DETAIL_GOLDEN_ROW_LEADING_PAD_CSS * s;
@@ -500,11 +517,12 @@ pub(super) fn detail_hero_layout_golden(
         logo_rect,
         logo_band,
         action_row_rect,
+        action_hit_floor: min_hit_points,
         play_btn_rect,
         stop_btn_rect,
         stats_rect,
         icon_btn_rects,
-    }, inner_left, inner_right, s)
+    }, inner_left, inner_right, s, min_hit_points)
 }
 
 /// The BasicUI Detail glass belongs to the stationary viewport, not the
@@ -1787,7 +1805,7 @@ mod detail_material_tests {
         for width in [128.0_f32, 245.0, 320.0, 400.0, 520.0, 1920.0] {
             for scale in [1.0_f32, 1.42, 1.5, 1.8] {
                 let vp = Rect::from_min_size(Pos2::ZERO, vec2(width, 740.0));
-                let golden = detail_hero_layout_golden(vp, 40.0, 40.0, false, true, scale);
+                let golden = detail_hero_layout_golden(vp, 40.0, 40.0, false, true, scale, 1.0);
                 let compact = detail_hero_layout_scoped(vp, 40.0, 40.0, false, true, scale, false, false);
                 let native = detail_hero_layout_scoped(vp, 40.0, 40.0, false, true, scale, true, false);
                 for (variant, layout) in [("golden", golden), ("compact", compact), ("native", native)] {
@@ -1847,13 +1865,13 @@ mod detail_material_tests {
             let selected=standard_auto_root_scale(screen,view,ppp,true,true,Some(root)).unwrap();
             assert!((selected-root).abs()<0.001 && selected>old);
             let header=reserved_root_top(screen,view,Some(selected)).unwrap();
-            let layout=detail_hero_layout_golden(view,view.top(),header,false,false,selected);
+            let layout=detail_hero_layout_golden(view,view.top(),header,false,false,selected,ppp);
             assert!(((layout.hero_rect.bottom()-screen.top())*ppp-497.71).abs()<0.05);
             assert!((layout.play_btn_rect.height()*ppp-68.16).abs()<0.05);
             let gear=layout.icon_btn_rects[1].unwrap();
             assert!((gear.width()*ppp-68.16).abs()<0.05);
             assert!(gear.contains(gear.center()) && !gear.contains(gear.right_center()+vec2(1.0/ppp,0.0)));
-            let scrolled=detail_hero_layout_golden(view,view.top()-23.0/ppp,header,false,false,selected);
+            let scrolled=detail_hero_layout_golden(view,view.top()-23.0/ppp,header,false,false,selected,ppp);
             assert!(((layout.play_btn_rect.top()-scrolled.play_btn_rect.top())*ppp-23.0).abs()<0.05);
             for (standard,auto,stamp) in [(true,false,Some(root)),(false,true,Some(root)),
                 (true,true,None),(true,true,Some(old)),(true,true,Some(f32::NAN))] {
@@ -1867,6 +1885,44 @@ mod detail_material_tests {
             }
             assert!((detail_reference_scale(screen,view,old,ppp,true)-old).abs()<0.001);
             assert!(reserved_root_top(screen,view,None).is_none());
+        }
+    }
+
+
+    #[test]
+    fn w52_golden_detail_physical_floor_and_narrow_wrap_are_density_invariant() {
+        let min=paint::MIN_HIT_TARGET_PX;
+        for invalid in [0.0,-1.0,f32::NAN,f32::INFINITY,f32::MIN_POSITIVE] {
+            assert_eq!(golden_action_hit_floor(invalid),min);
+        }
+        assert_eq!(golden_action_hit_floor(1.0),min);
+        assert_eq!(golden_action_hit_floor(2.0),min/2.0);
+        for width in [104.0,136.0,172.0,192.0,320.0,1920.0] {
+            for running in [false,true] {
+                let base_view=Rect::from_min_size(pos2(0.0,56.8),vec2(width,680.0));
+                let base=detail_hero_layout_golden(base_view,base_view.top(),56.8,false,running,1.42,1.0);
+                let base_targets=[Some(base.play_btn_rect),base.stop_btn_rect,base.icon_btn_rects[0],base.icon_btn_rects[1]];
+                for ppp in [1.0,1.42,2.0] {
+                    let view=Rect::from_min_size(pos2(0.0,56.8/ppp),vec2(width/ppp,680.0/ppp));
+                    let layout=detail_hero_layout_golden(view,view.top(),56.8/ppp,false,running,1.42/ppp,ppp);
+                    assert!((layout.action_hit_floor*ppp-min).abs()<0.01);
+                    let targets=[Some(layout.play_btn_rect),layout.stop_btn_rect,layout.icon_btn_rects[0],layout.icon_btn_rects[1]];
+                    for (i,(target,reference)) in targets.into_iter().flatten().zip(base_targets.into_iter().flatten()).enumerate() {
+                        for (a,b) in [(target.left()*ppp,reference.left()),(target.top()*ppp,reference.top()),
+                            (target.width()*ppp,reference.width()),(target.height()*ppp,reference.height())] {
+                            assert!((a-b).abs()<0.05, "width={width} ppp={ppp} target={i}, {a} != {b}");
+                        }
+                        assert!(target.width()*ppp>=min-0.01 && target.height()*ppp>=min-0.01);
+                        assert!(layout.action_row_rect.expand(0.01).contains_rect(target));
+                        assert!(!target.intersect(layout.stats_rect).is_positive());
+                        assert!(targets.into_iter().flatten().skip(i+1).all(|other| !target.intersect(other).is_positive()));
+                    }
+                    // The independent compact/Aurora geometry never borrows
+                    // the reference rail's physical floor.
+                    let generic=detail_hero_layout_scoped(view,view.top(),56.8/ppp,false,running,1.42/ppp,true,false);
+                    assert_eq!(generic.action_hit_floor,min);
+                }
+            }
         }
     }
 
@@ -1884,7 +1940,7 @@ mod detail_material_tests {
         assert_eq!(detail_reference_scale(css_screen, css_screen, 1.0, 1.42, true), 1.0);
 
         let header = 40.0 * s;
-        let layout = detail_hero_layout_golden(view, header, header, false, false, s);
+        let layout = detail_hero_layout_golden(view, header, header, false, false, s, 1.0);
         // Hero bottom seam hits y=498px (350.5 * 1.42 = 497.71), not inflated y=536px.
         assert!((layout.hero_rect.bottom() - 497.71).abs() < 0.5);
         // Play CTA hits 298x68px at y=520..589 (not 392x89 at y=566).
