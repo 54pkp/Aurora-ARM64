@@ -1841,6 +1841,20 @@ fn compact_move_target_galley(p: &egui::Painter, text: &str, font: egui::FontId,
     p.layout_job(job)
 }
 
+// Compacting an oversized label must not discard the actual reason just
+// because the original short-row height was smaller than the available clip.
+// Keep the same reveal limit so a controller can still show the entire row.
+fn compact_move_target_height(base_h: f32, limit: f32, title_h: f32,
+    reason_h: f32, gap: f32, pad_y: f32) -> f32 {
+    if limit <= 0.0 { return base_h; }
+    let content = title_h + if reason_h > 0.0 { gap + reason_h } else { 0.0 };
+    (content + 2.0 * pad_y).max(base_h).min(limit)
+}
+
+fn compact_move_reason_fits(limit: f32, title_h: f32, reason_h: f32, gap: f32) -> bool {
+    limit > 0.0 && title_h + gap + reason_h <= limit
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     left: f32, y: f32, width: f32, min_h: f32, clip: Rect, ordinal: usize, label: &str, status: &str)
@@ -1881,10 +1895,19 @@ fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     let label: &str = if compact {
         compact_label = compact_move_target_caption(ordinal, label);
         title = compact_move_target_galley(painter, &compact_label, label_font, text_width);
-        reason = compact_move_target_galley(painter, status, status_font, text_width);
+        // Keep a fully wrapped failure reason whenever the compact
+        // destination leaves room. Only elide the reason if it really
+        // cannot fit in the revealable viewport.
+        if !status.is_empty() && !compact_move_reason_fits(limit, title.size().y, reason.size().y, gap) {
+            reason = compact_move_target_galley(painter, status, status_font, text_width);
+        }
         &compact_label
     } else { label };
-    let rect = Rect::from_min_size(pos2(left, y), vec2(width, if compact { base_h } else { natural_h }));
+    let height = if compact {
+        compact_move_target_height(base_h, limit, title.size().y,
+            if status.is_empty() { 0.0 } else { reason.size().y }, gap, pad_y)
+    } else { natural_h };
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
     let show_reason = !status.is_empty() && title.size().y + gap + reason.size().y <= rect.height();
     let content_h = title.size().y + if show_reason { gap + reason.size().y } else { 0.0 };
     // Same stable ID, original Steam card/icon/focus inversion, one hit
@@ -3511,6 +3534,90 @@ fn w52_move_target_150_percent_long_duplicate_caption_can_reveal_one_row() {
         assert!(move_footer_target_visible(visible, clip));
         assert!(!move_footer_target_visible(visible.translate(vec2(0.0, 80.0)), clip));
         assert_eq!(move_target_height_limit(Rect::NOTHING, min_h, scale), 0.0);
+    });
+    out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_compact_reason_and_second_library_touch_keep_exact_return() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let scale = 1.5;
+        let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(280.0, 180.0));
+        let base = move_row_metrics(true, scale).0;
+        let limit = move_target_height_limit(clip, base, scale);
+        let font = w::font(16.0 * scale);
+        let label = "Repeated long synthetic volume and nested folder ".repeat(20);
+        let title = compact_move_target_galley(ui.painter(),
+            &compact_move_target_caption(2, &label), font.clone(), 170.0);
+        let reason = compact_move_target_galley(ui.painter(), t!("Drive unavailable"),
+            font, 170.0);
+        let gap = 4.0 * scale;
+        let pad = 8.0 * scale;
+        let min_content = title.size().y + gap + reason.size().y;
+        let height = compact_move_target_height(base, limit, title.size().y, reason.size().y, gap, pad);
+        assert!(height >= base && height <= limit && height >= min_content);
+        // A larger font or long fallback reason needs a taller compact row;
+        // the available clip can fit it without making the target unrevealable.
+        let tall = compact_move_target_height(60.0, 140.0, 40.0, 35.0, 6.0, 12.0);
+        assert_eq!(tall, 105.0);
+        assert_eq!(compact_move_target_height(60.0, 70.0, 40.0, 35.0, 6.0, 12.0), 70.0);
+        assert!(compact_move_reason_fits(140.0, 40.0, 35.0, 6.0));
+        assert!(!compact_move_reason_fits(70.0, 40.0, 35.0, 6.0));
+        let wrapped_failure = move_row_galley(ui.painter(),
+            "Original game library unavailable; reconnect and rescan", w::font(15.0 * scale), 170.0);
+        assert!(wrapped_failure.rows.len() > 1 && !wrapped_failure.elided);
+        let needed = title.size().y + gap + wrapped_failure.size().y;
+        assert!(compact_move_reason_fits(needed + 1.0, title.size().y, wrapped_failure.size().y, gap));
+        assert!(!compact_move_reason_fits(needed - 1.0, title.size().y, wrapped_failure.size().y, gap));
+
+        // Synthetic physical volume identities and a second destination
+        // fully shown after the first row scrolls away. No filesystem access.
+        let volume = |path: &str, mount: u64| -> LibraryId {
+            serde_json::from_value(serde_json::json!({
+                "root": path, "canonical": path, "boot": "fixture-boot",
+                "mount": mount, "unique_mount": mount, "mount_point": path,
+                "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+            })).unwrap()
+        };
+        let first = PathBuf::from("/fixture/long-prefix-a");
+        let second = PathBuf::from("/fixture/long-prefix-b");
+        let select = |mount| Selection::selected(
+            volume("/fixture/source", 10), volume("/fixture/long-prefix-b", mount),
+        ).unwrap();
+        let chosen = select(21);
+        let copy = w39_example_copy();
+        let visit = w39_example_visit();
+        let next = Visit { frame: visit.frame + 1, ..visit };
+        let rect = Rect::from_min_size(clip.min, vec2(clip.width(), height));
+        assert!(move_footer_target_visible(rect, clip));
+        let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(2), phase, pos: rect.center(), force: None };
+        let (down, released) = super::super::recording_contact_edges(
+            &[touch(egui::TouchPhase::Start)], rect, None, true);
+        assert!(down.is_some() && !released);
+        let list = TargetListStamp { inventory: 27, scale_bits: scale.to_bits(),
+            displayed: vec![first.clone(), second.clone()], scanned: vec![first.clone(), second.clone()] };
+        let old = TargetReadiness { copy: copy.clone(), visit, list: list.clone(), ready: vec![
+            ReadyTarget { destination: second.clone(), selection: chosen.clone(), rect,
+                fully_visible: true, contact: down }
+        ]};
+        let prior = continuous_target(readiness_for_list(Some(&old), &list), &copy, next, &second, &chosen);
+        let release = |prior: Option<&ReadyTarget<Selection>>| super::super::recording_contact_edges(
+            &[touch(egui::TouchPhase::End)], rect, prior.and_then(|row| row.contact), prior.is_some()).1;
+        assert!(release(prior));
+        assert!(!release(continuous_target(Some(&old), &copy, next, &first, &chosen)));
+        assert!(!release(continuous_target(Some(&old), &copy, next, &second, &select(22))));
+        let origin = move_origin(visit, &copy, &second);
+        let anchor = MoveReturn { origin, selection: chosen.clone(), wake: visit.wake, inventory: 27 };
+        let key = move_return_key(&ctx);
+        ctx.data_mut(|d| d.insert_temp(key, anchor));
+        let returned = take_move_return(&ctx).unwrap();
+        assert!(returned.matches(origin, visit.wake, 27, true, Some(&chosen)));
+        assert!(!returned.matches(move_origin(visit, &copy, &first), visit.wake, 27, true, Some(&chosen)));
+        assert!(!returned.matches(origin, visit.wake, 27, true, Some(&select(22))));
+        assert!(take_move_return(&ctx).is_none());
     });
     out.textures_delta.clear();
 }
