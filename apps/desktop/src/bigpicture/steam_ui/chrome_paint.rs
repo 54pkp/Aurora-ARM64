@@ -1532,11 +1532,12 @@ fn search_query_ink(
 ) -> (std::sync::Arc<egui::Galley>, Pos2, f32) {
     let galley = p.layout_no_wrap(query.to_owned(), w::font_medium(SpTypography::HEADER_SEARCH * text),
         SpPalette::FOCUS_INK);
-    let cursor = egui::text::CCursor::new(caret.min(query.chars().count()));
+    let cursor = egui::text::CCursor::new(launcher_caret::osk_snap_caret(query, caret));
     let prefix_w = galley.pos_from_cursor(cursor).min.x;
-    let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
-    let scroll_x = (prefix_w - max_w + 4.0 * s).max(0.0);
-    let origin = pos2(text_x - scroll_x, rect.center().y - galley.size().y * 0.5);
+    let clip = search_text_clip(p, rect, text_x, s);
+    let origin_x = launcher_caret::visible_single_line_origin(text_x, prefix_w, clip,
+        (2.0 * s).clamp(1.0, 3.0), 6.0 * s);
+    let origin = pos2(origin_x, rect.center().y - galley.size().y * 0.5);
     (galley, origin, prefix_w)
 }
 
@@ -1631,7 +1632,7 @@ fn paint_search_bar_with_text(
                 }
                 tp.galley(text_pos, galley, SpPalette::FOCUS_INK);
                 if appearance.search_show_caret && !appearance.search_selected_all {
-                    let cx = (text_pos.x + prefix_w).clamp(text_x, (text_clip.right() - 1.0).max(text_x));
+                    let cx = text_pos.x + prefix_w;
                     tp.vline(
                         cx,
                         (cy - font_size * 0.65)..=(cy + font_size * 0.65),
@@ -1649,8 +1650,10 @@ fn paint_search_bar_with_text(
                     );
                 }
                 if appearance.search_show_caret {
+                    let x = launcher_caret::visible_single_line_origin(text_x, 0.0, text_clip,
+                        (2.0 * s).clamp(1.0, 3.0), 6.0 * s);
                     tp.vline(
-                        text_x,
+                        x,
                         (cy - font_size * 0.65)..=(cy + font_size * 0.65),
                         Stroke::new((2.0 * s).clamp(1.0, 3.0), SpPalette::FOCUS_INK),
                     );

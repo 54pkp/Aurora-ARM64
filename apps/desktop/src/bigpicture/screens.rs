@@ -19491,6 +19491,14 @@ impl SearchX {
                 bp.query.clear();
                 bp.submitted.clear();
                 bp.query_changed = now;
+                bp.osk.reset_focus();
+                bp.osk.cancel_confirm();
+                bp.osk.caret = 0;
+                let field = super::steam_ui::chrome::top_search_id();
+                bp.preferred = Some(field);
+                bp.focus.redirect_direction(field);
+                let _ = bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
             }
         }
     }
@@ -19608,13 +19616,22 @@ mod w108_search_tests {
     #[test]
     fn search_x_uses_same_query_for_footer_and_action() {
         let mut bp = BigPicture::default();
-        bp.query = " tunic ".into(); bp.submitted = "tunic".into();
+        bp.query = format!("{}\u{1f469}\u{200d}\u{1f680}", "\u{4f60}\u{597d}".repeat(32));
+        bp.submitted = bp.query.clone();
+        bp.osk.caret = bp.query.chars().count();
+        bp.osk.selected_all = true;
+        bp.focus.current = Some(Id::new("synthetic-search-result-before-clear"));
         let action = SearchX::for_query(&bp.query);
         assert_eq!(action, SearchX::Clear);
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || assert_eq!(action.hint(), "清除"));
         action.apply(&mut bp, 9.25);
         assert!(bp.query.is_empty() && bp.submitted.is_empty() && !bp.search_osk_open);
         assert_eq!(bp.query_changed, 9.25);
+        assert_eq!(bp.osk.caret, 0);
+        assert!(!bp.osk.selected_all);
+        let field = super::super::steam_ui::chrome::top_search_id();
+        assert_eq!(bp.focus.current, Some(field));
+        assert_eq!(bp.preferred, Some(field));
         let action = SearchX::for_query("   ");
         assert_eq!(action, SearchX::Keyboard);
         assert_eq!(action.hint(), t!("Keyboard"));
@@ -19645,6 +19662,9 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let mut entry = library_search_entry::Entry::prepare(bp, ui, f);
         if !bp.search_osk_open && ui.is_enabled() && f.x && entry.accepts_inputs() {
             let action = SearchX::for_query(&bp.query);
+            if action == SearchX::Clear {
+                entry.fence_clear(ui.ctx());
+            }
             action.apply(bp, f.now);
             if action == SearchX::Clear {
                 // Invalidate this visit's issued flag/counts before painting the idle frame.
