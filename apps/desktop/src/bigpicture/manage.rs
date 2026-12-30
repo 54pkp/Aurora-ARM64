@@ -1272,8 +1272,11 @@ pub struct ManageState {
     next_focus: Option<Id>,
     pub(crate) launch: Option<LaunchEdit>,
     pub app_id: Option<AppId>,
-    cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Vec<PathBuf>, bool)>,
+    cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Option<model::InstallState>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
+    local_scan_rev: Option<u64>,
+    #[cfg(test)]
+    probe_count: u64,
     pub installed_build: (u64, String),
     installed_build_source: Option<(AppId, PathBuf, PathBuf)>,
     manifest_stamp: Option<ManifestStamp>,
@@ -1478,6 +1481,32 @@ impl ManageState {
         self.betas_probe_visit = Some((app_id, visit, frame));
     }
 
+    /// Immediately invalidate the 10-second disk probe cache (e.g. when a
+    /// download/update/verify/move/restore finishes) so `installed_depots` and
+    /// `installed_build` refresh on the very next frame without waiting 10s.
+    pub fn invalidate_probe_cache(&mut self, app_id: Option<AppId>) {
+        if app_id.is_none() || self.app_id == app_id {
+            self.invalidate_manifest_cache();
+        }
+    }
+
+    /// Track the desktop local-library scan revision and immediately expire the
+    /// probe cache whenever a new scan lands, even if `size_on_disk` or
+    /// `last_updated` did not change.
+    pub fn observe_local_scan_rev(&mut self, scan_rev: u64) {
+        if self.local_scan_rev != Some(scan_rev) {
+            if self.local_scan_rev.is_some() {
+                self.invalidate_probe_cache(None);
+            }
+            self.local_scan_rev = Some(scan_rev);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_count(&self) -> u64 {
+        self.probe_count
+    }
+
     pub fn refresh_if_needed(
         &mut self,
         app_id: AppId,
@@ -1494,10 +1523,11 @@ impl ManageState {
             && self.probed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
             && self.installed_build_source == copy_source
             && self.manifest_stamp == manifest_stamp
-            && self.cache_key.as_ref().is_some_and(|(app, paths, size, stamp, roots, was_busy)| {
+            && self.cache_key.as_ref().is_some_and(|(app, paths, size, stamp, install_state, roots, was_busy)| {
                 *app == app_id && *was_busy == busy && roots.as_slice() == libraries
                     && *size == installed.map_or(0, |g| g.size_on_disk)
                     && *stamp == installed.and_then(|g| g.last_updated)
+                    && *install_state == installed.map(|g| g.state)
                     && paths.as_ref().map(|(root, dir)| (root, dir)) == installed.map(|g| (&g.library, &g.install_dir))
             })
         {
@@ -1508,6 +1538,7 @@ impl ManageState {
             installed.map(|g| (g.library.clone(), g.install_dir.clone())),
             installed.map_or(0, |g| g.size_on_disk),
             installed.and_then(|g| g.last_updated),
+            installed.map(|g| g.state),
             libraries.to_vec(),
             busy,
         );
@@ -1547,6 +1578,10 @@ impl ManageState {
         }
         self.cache_key = Some(key);
         self.probed_at = Some(Instant::now());
+        #[cfg(test)]
+        {
+            self.probe_count = self.probe_count.saturating_add(1);
+        }
         if let Some(g) = installed {
             self.installed_build = manifest_probe.map_or_else(|| (0, "public".into()), |(_, build)| build);
             self.installed_build_source = copy_source;
@@ -2617,6 +2652,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let defer_copy = false;
     let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
+    bp.manage.observe_local_scan_rev(f.app.local_rev);
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     if bp.manage.arm_gear_uninstall_review(f.app.state.steam_id, id, installed.as_ref().filter(|_| !secondary)) {
         bp.manage.uninstall_focus = Some(Id::unique(("bp-manage-uninst-cancel", id)));
@@ -4601,5 +4637,102 @@ mod dlc_tests {
         state.refresh_if_needed(42, Some(&copy_b), &libs, false);
         assert_eq!(state.installed_build, (0, "public".into()));
         assert_eq!(state.installed_build_for_copy(42, Some(&copy_b)), None);
+    }
+
+    #[test]
+    fn m29yd_download_finished_and_local_scan_rev_invalidate_installed_depots_without_10s_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().to_path_buf();
+        let steamapps = lib.join("steamapps");
+        std::fs::create_dir_all(&steamapps).unwrap();
+        let manifest_path = steamapps.join("appmanifest_4242.acf");
+        let write_manifest = |depots: &[(u32, u64, u64, Option<u32>)]| {
+            let mut body = String::from("\"AppState\"\n{\n\t\"appid\"\t\"4242\"\n\t\"buildid\"\t\"1001\"\n\t\"InstalledDepots\"\n\t{\n");
+            for &(depot, manifest, size, dlc) in depots {
+                body.push_str(&format!("\t\t\"{depot}\"\n\t\t{{\n\t\t\t\"manifest\"\t\"{manifest}\"\n\t\t\t\"size\"\t\"{size}\"\n"));
+                if let Some(dlc_id) = dlc {
+                    body.push_str(&format!("\t\t\t\"dlcappid\"\t\"{dlc_id}\"\n"));
+                }
+                body.push_str("\t\t}\n");
+            }
+            body.push_str("\t}\n}\n");
+            std::fs::write(&manifest_path, body).unwrap();
+        };
+        let game = model::InstalledGame {
+            app_id: 4242,
+            name: "FixtureGame".into(),
+            library: lib.clone(),
+            install_dir: steamapps.join("common").join("FixtureGame"),
+            size_on_disk: 9_216,
+            last_updated: Some(1_700_000_000),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 1_024, Some(5001))]);
+
+        let mut bp = super::super::BigPicture::default();
+        let libraries = vec![lib.clone()];
+        bp.manage.observe_local_scan_rev(1);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 1_024));
+        assert!(!bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002)));
+
+        // Truly unchanged manifest and metadata still use the existing 10s cache.
+        bp.manage.observe_local_scan_rev(1);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1, "steady frames stay cached inside 10s window");
+
+        // Unrelated app DownloadFinished must not invalidate app 4242's cache.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 9999, result: Ok(String::new()) },
+            &client,
+            7,
+            &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1);
+
+        // DownloadFinished for app 4242 invalidates immediately without waiting 10s.
+        write_manifest(&[
+            (100, 11, 8_192, None),
+            (101, 21, 1_024, Some(5001)),
+            (102, 22, 4_096, Some(5002)),
+        ]);
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client,
+            7,
+            &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 2);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002) && d.size == 4_096));
+
+        // Local scan revision bump also invalidates immediately even with unchanged metadata.
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 2_048, Some(5001))]);
+        bp.manage.observe_local_scan_rev(2);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 3);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 2_048));
+        assert!(!bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002)));
+
+        // Beta's byte fingerprint must also refresh DLC rows without an event.
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 3_072, Some(5001))]);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 4);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 3_072));
+        // Same bytes, explicit completion for this app: invalidate and re-probe.
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client, 7, &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 5);
     }
 }
