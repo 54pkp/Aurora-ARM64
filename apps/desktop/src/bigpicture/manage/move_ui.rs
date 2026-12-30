@@ -1508,7 +1508,7 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     assert_eq!(stop_observation_return(&review, Visit { frame: 7, ..next }, egui::ViewportId::ROOT,
         Some(&ticket), None, || panic!("old visit")), (false, None));
 
-    fn frame(ctx: &egui::Context, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
+    fn frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
         let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
         if viewport != egui::ViewportId::ROOT {
             raw.viewports.insert(viewport, egui::ViewportInfo {
@@ -1520,14 +1520,15 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
             assert_eq!(ui.ctx().viewport_id(), viewport);
             if let Some(draw) = draw.take() { draw(ui.ctx()); }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let root = egui::ViewportId::ROOT;
     let other = egui::ViewportId::from_hash_of("stop-receipt-second-viewport");
     let mut requests = Vec::new();
-    frame(&ctx, root, |ctx| {
+    frame(&ctx, &mut textures, root, |ctx| {
         assert!(!stop_already_sent(ctx, &ticket, Copying));
         assert!(!send_stop_once(ctx, &ticket, Copying, || false));
         assert!(!stop_already_sent(ctx, &ticket, Copying), "rejected input is not a sent receipt");
@@ -1542,11 +1543,11 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
         assert!(!stop_already_sent(ctx, &ticket, CopiedSourceRetained));
     });
     // A different real egui viewport in the same Context has its own key.
-    frame(&ctx, other, |ctx| {
+    frame(&ctx, &mut textures, other, |ctx| {
         assert!(!stop_already_sent(ctx, &ticket, Copying));
     });
     // A subsequent frame in the original viewport still suppresses that ticket.
-    frame(&ctx, root, |ctx| {
+    frame(&ctx, &mut textures, root, |ctx| {
         assert!(stop_already_sent(ctx, &ticket, Copying));
         assert!(!send_stop_once(ctx, &ticket, Copying, || panic!("replayed cancel")));
     });
@@ -3689,6 +3690,7 @@ fn ui_w09_move_missing_unselected_and_configured_paths_remain_stable() {
 #[test]
 fn w44_move_long_destination_and_reason_measure_without_second_hit() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let p = ui.painter();
         for scale in [1.0, 1.5] {
@@ -3711,12 +3713,13 @@ fn w44_move_long_destination_and_reason_measure_without_second_hit() {
             assert!(content_h > min_h);
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 #[cfg(test)]
 #[test]
 fn w52_move_target_150_percent_long_duplicate_caption_can_reveal_one_row() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5;
         // Both available and unavailable-source rows use the intersection of
@@ -3747,13 +3750,14 @@ fn w52_move_target_150_percent_long_duplicate_caption_can_reveal_one_row() {
         assert!(!move_footer_target_visible(visible.translate(vec2(0.0, 80.0)), clip));
         assert_eq!(move_target_height_limit(Rect::NOTHING, min_h, scale), 0.0);
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
 #[test]
 fn w52_move_compact_reason_and_second_library_touch_keep_exact_return() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5;
         let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(280.0, 180.0));
@@ -3846,13 +3850,14 @@ fn w52_move_compact_reason_and_second_library_touch_keep_exact_return() {
         assert!(!move_space_action_readable(None, true));
         assert!(take_move_return(&ctx).is_none());
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
 #[test]
 fn w52_move_capacity_pair_is_pinned_at_150_percent_and_needs_actual_paint() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5;
         let view = Rect::from_min_size(ui.clip_rect().min + vec2(10.0, 10.0), vec2(322.0, 310.0));
@@ -3881,7 +3886,7 @@ fn w52_move_capacity_pair_is_pinned_at_150_percent_and_needs_actual_paint() {
         assert!(move_footer_target_visible(cancel, card));
         assert!(!move_footer_target_visible(confirm, card));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -4001,6 +4006,7 @@ fn ui_w09_move_rescan_not_first_frame_duplicate_or_wrong_visit() {
 fn every_move_review_explains_save_protection_independently_of_capacity_probe() {
     assert!(format_preflight_space_line(0, true).is_some());
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0))), ..Default::default()
     }, |ui| {
@@ -4009,7 +4015,7 @@ fn every_move_review_explains_save_protection_independently_of_capacity_probe() 
     });
     let painted = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
         if text.galley.job.text == move_save_protection_note()));
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(painted);
 }
 
@@ -4491,6 +4497,7 @@ fn w52_move_optional_shader_has_its_own_bounded_permits() {
 #[test]
 fn w52_move_optional_shader_late_body_keeps_footer_and_review_target_rects() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut checks = Vec::new();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let p = ui.painter();
@@ -4524,7 +4531,7 @@ fn w52_move_optional_shader_late_body_keeps_footer_and_review_target_rects() {
             }
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(!checks.is_empty());
     assert!(checks.into_iter().all(|(footer, body, legacy)| footer && body && legacy));
 }
@@ -4903,6 +4910,7 @@ fn w45_move_modal_uses_each_measured_action_width_and_keeps_a_safe_exit() {
 #[test]
 fn w52_m27y_move_modal_150_percent_wrapped_actions_and_readonly_insufficient_identity() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5_f32;
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 560.0));
@@ -4920,7 +4928,7 @@ fn w52_m27y_move_modal_150_percent_wrapped_actions_and_readonly_insufficient_ide
         assert!(move_footer_label_visible(ui, cancel_rect, card, icons::X, cancel, scale));
         assert!(move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, long_action, scale));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 
     // Multi-frame SpaceProbe transitions keep action identity distinct across Ready / ReadOnly / Insufficient / Expired.
     let now = std::time::Instant::now();
@@ -5017,6 +5025,7 @@ fn w52_m16l_compacted_or_cropped_unverified_source_cannot_open_review() {
     assert_eq!(missing, MoveTargetState::Storage(StorageError::Unavailable));
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5;
         let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(180.0, 128.0));
@@ -5049,5 +5058,5 @@ fn w52_m16l_compacted_or_cropped_unverified_source_cannot_open_review() {
             }
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
