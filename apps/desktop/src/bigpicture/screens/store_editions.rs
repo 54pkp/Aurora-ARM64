@@ -169,7 +169,7 @@ fn reconcile_focus(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
 // Apply the new projection *before* registering any hits, not after paint.
 // A contact which already spans a reflow stays retired through its release;
 // an independent next down can use the freshly registered rectangles.
-fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: bool, released: bool) -> (bool, bool) {
+pub(super) fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: bool, released: bool) -> (bool, bool) {
     let old = retired && (!pressed || released);
     let blocked = changed || old;
     (blocked, (changed && down) || (old && (!released || down)))
@@ -183,12 +183,16 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     ids: Vec<Id>, rects: Vec<Rect>, clip: Rect, app: AppId, height: f32, fallback: Id)
 {
     reconcile_focus(bp, ui, previous, &ids, app, fallback);
-    let strip_moved = previous.is_some_and(|old| old.app == app && old.visit == bp.page_focus_epoch
-        && (old.height - height).abs() > 0.5);
-    if strip_moved {
+    // Even identical empty projections may belong to another AppID or visit.
+    // Fence the old edge before the new page's action strip is registered.
+    let route_changed = previous.is_some_and(|old|
+        old.app != app || old.visit != bp.page_focus_epoch);
+    let strip_moved = previous.is_some_and(|old| (old.height - height).abs() > 0.5);
+    if route_changed || strip_moved {
         retire_strip_input(bp, fallback);
     }
-    let changed = strip_moved || previous.is_some_and(|old| projection_changed(old, &ids, &rects, clip));
+    let changed = route_changed || strip_moved
+        || previous.is_some_and(|old| projection_changed(old, &ids, &rects, clip));
     let (blocked, retired_contact) = ui.input(|i| pointer_fence(
         previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
         i.pointer.primary_pressed(), i.pointer.primary_released()));
@@ -198,6 +202,51 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
         app, visit: bp.page_focus_epoch, ids, rects, clip, height, retired_contact,
     }));
+}
+
+type EditionRow<'a> = (Id, skin::EditionRowLayout, &'a str, bool);
+
+fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
+    left: f32, width: f32, s: f32, y: &mut f32) -> (Vec<EditionRow<'a>>, Option<Id>)
+{
+    let mut rows = Vec::new();
+    let mut shown = None;
+    let context = format!("{} · {}", comparison.scope.market, comparison.scope.currency);
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, &context, false) + 5.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, quote_note(), false) + 10.0 * s;
+    for group in comparison.groups {
+        // A missing group title is not an inferred default edition.
+        if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
+            *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, title, true) + 5.0 * s;
+        }
+        for package in &group.packages {
+            let name = package.name.as_deref().filter(|x| !x.trim().is_empty())
+                .unwrap_or_else(|| t!("Unknown"));
+            let quote = row_price(package, &comparison.scope.currency);
+            let amount = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
+            if let Some(row) = skin::layout_edition_row(p, pos2(left, *y), width, s, name, &amount) {
+                let id = comparison.scope.row_id(package.package_id);
+                *y = row.rect.bottom() + 5.0 * s;
+                if selected == Some(id) && row.name_elided() {
+                    // Only on request, below the unchanged compact hit and its quote.
+                    *y += skin::paint_edition_caption(p, pos2(left, *y), width, s, name, false) + 5.0 * s;
+                    shown = Some(id);
+                }
+                rows.push((id, row, name, quote.is_some()));
+            }
+        }
+        *y += 10.0 * s;
+    }
+    (rows, shown)
+}
+
+fn owns_input(bp: &BigPicture, ui: &Ui, app: AppId) -> bool {
+    bp.page() == super::super::Page::StoreApp(app)
+        && bp.active && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
 /// Draw the comparison before the unchanged action strip. The caller has
@@ -217,6 +266,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
     let clip = ui.clip_rect().intersect(f.view);
     let disclosure_key = focus_memo_key().with("disclosed-name");
+    let input_owner = owns_input(bp, ui, app);
     let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
     let selected = stored.filter(|id| Some(*id) == bp.focus.current);
     let mut shown = None;
@@ -225,48 +275,27 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     // An unavailable AppDetails is still handled by the existing page. An
     // explicitly free app without options has no comparison to advertise.
     if !permitted || (comparison.is_none() && details.is_none_or(|d| d.is_free)) {
-        remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
-        if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
+        if input_owner {
+            remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+            if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
+        }
         return;
     }
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
     if let Some(comparison) = comparison {
-        let context = format!("{} · {}", comparison.scope.market, comparison.scope.currency);
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, &context, false) + 5.0 * s;
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, quote_note(), false) + 10.0 * s;
-        for group in comparison.groups {
-            // A missing group title is not an inferred default edition.
-            if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
-                *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, title, true) + 5.0 * s;
-            }
-            for package in &group.packages {
-                let name = package.name.as_deref().filter(|x| !x.trim().is_empty())
-                    .unwrap_or_else(|| t!("Unknown"));
-                let quote = row_price(package, &comparison.scope.currency);
-                let amount = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
-                if let Some(row) = skin::layout_edition_row(&p, pos2(left, *y), width, s, name, &amount) {
-                    let id = comparison.scope.row_id(package.package_id);
-                    *y = row.rect.bottom() + 5.0 * s;
-                    if selected == Some(id) && row.name_elided() {
-                        // Only on request, below the unchanged compact hit and its quote.
-                        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, name, false) + 5.0 * s;
-                        shown = Some(id);
-                    }
-                    rows.push((id, row, name, quote.is_some()));
-                }
-            }
-            *y += 10.0 * s;
-        }
+        (rows, shown) = layout_rows(&p, &comparison, selected, left, width, s, y);
     } else {
         let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, &unavailable, false) + 8.0 * s;
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, quote_note(), false) + 12.0 * s;
     }
     *y += 12.0 * s;
-    let ids = rows.iter().map(|(id, _, _, _)| *id).collect();
-    let rects = rows.iter().map(|(_, row, _, _)| row.rect).collect();
-    remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
+    if input_owner {
+        let ids = rows.iter().map(|(id, _, _, _)| *id).collect();
+        let rects = rows.iter().map(|(_, row, _, _)| row.rect).collect();
+        remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
+    }
     let mut toggled = None;
     for (id, row, name, known) in rows {
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
@@ -274,7 +303,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
             bp.focus.hide_ring();
         }
         if row.name_elided() {
-            if hit.activated { toggled = Some(id); }
+            if input_owner && hit.activated { toggled = Some(id); }
             if let Some(response) = hit.response { response.on_hover_text(name); }
         }
         // No package selection or checkout. The same measured rectangle
@@ -282,7 +311,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         skin::paint_edition_row(&p, &row, hit.focused, known, s);
     }
     let next = name_disclosure(shown, bp.focus.current, toggled);
-    if next != stored {
+    if input_owner && next != stored {
         ui.ctx().data_mut(|d| {
             if let Some(id) = next { d.insert_temp(disclosure_key, id); }
             else { d.remove::<Id>(disclosure_key); }
@@ -315,6 +344,76 @@ mod tests {
         EditionPackage { package_id: id, name: name.map(str::to_owned),
             price: price.map(|(amount, currency)| EditionPrice { final_in_minor_units: amount,
                 currency: currency.into() }) }
+    }
+
+    #[test]
+    fn w52_edition_actual_rows_paint_clipped_independent_quotes_and_full_name() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,900.0));
+        let clip = Rect::from_min_max(pos2(20.0,20.0),pos2(330.0,880.0));
+        let name = "Deluxe Edition very long provider option caption repeated several times 独立版本名称很长";
+        let groups = [EditionGroup { key: None, title: Some("Synthetic Editions".into()),
+            packages: vec![
+                package(1,Some(name),Some((9223372036854775807,"USD"))),
+                package(2,Some("Standard Edition"),Some((1201,"USD"))),
+                package(3,Some("Unavailable"),None),
+            ] }];
+        let state = state();
+        let d = details(42,"USD");
+        let scope = Scope::current(&state,&d,42,false,9,1,"english").unwrap();
+        let id = scope.row_id(1);
+        let comparison = Comparison::from_scoped_reader(scope,|_,_,_| Some(groups.as_slice())).unwrap();
+        for selected in [None,Some(id)] {
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let mut y = 24.0;
+                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,&mut y);
+                assert_eq!(rows.len(),3);
+                assert_eq!(rows[0].0,id);
+                assert!(rows[0].1.name_elided());
+                assert_eq!(shown,selected);
+                assert!(rows.windows(2).all(|pair| pair[0].1.rect.bottom() < pair[1].1.rect.top()));
+                assert_eq!(rows.iter().map(|r| r.3).collect::<Vec<_>>(),[true,true,false]);
+                for (row_id,row,_,known) in rows {
+                    skin::paint_edition_row(&p,&row,row_id==id,known,1.0);
+                }
+            });
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Text(t)=&shape.shape { Some((shape.clip_rect,t)) } else { None }
+            }).collect();
+            let unknown = format!("{}: {}",t!("Price"),t!("Unknown"));
+            for value in ["92233720368547758.07 USD","12.01 USD",unknown.as_str()] {
+                assert!(texts.iter().any(|(c,t)| clip.contains_rect(*c)
+                    && t.galley.job.text.contains(value) && !t.galley.elided),"missing quote {value}");
+            }
+            assert_eq!(texts.iter().any(|(c,t)| clip.contains_rect(*c)
+                && t.galley.job.text == name && !t.galley.elided), selected.is_some());
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn w52_edition_empty_projection_app_switch_drains_pending_a_before_new_strip() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let fallback = Id::unique("new app action strip");
+        bp.focus.current = Some(fallback);
+        let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,400.0));
+        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![],
+            rects: vec![], clip, height: 0.0, retired_contact: false };
+        for (first,activated) in [(true,false),(false,true)] {
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.begin(ui,None,true);
+                let old = if first { before.clone() } else {
+                    ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
+                };
+                remember_layout(&mut bp,ui,Some(&old),vec![],vec![],clip,43,0.0,fallback);
+                let r = Rect::from_min_max(pos2(40.0,60.0),pos2(320.0,120.0));
+                assert_eq!(bp.focus.item(ui,fallback,r,clip,Place::Page).activated,activated);
+            });
+            output.drop_without_applying_deltas();
+        }
     }
 
     #[test]
@@ -480,6 +579,10 @@ mod tests {
         let first = Scope::current(&state, &d, 42, false, 9, 1, "english").unwrap();
         let old = first.row_id(1);
         assert!(Scope::current(&state, &d, 43, false, 9, 1, "english").is_none());
+        let switched_language = Scope::current(&state,&d,42,false,9,1,"schinese").unwrap();
+        assert_ne!(switched_language.row_id(1),old);
+        assert!(focus_lost(Some(old),&[old],&[switched_language.row_id(1)]));
+        assert!(name_disclosure(Some(old),Some(switched_language.row_id(1)),None).is_none());
         assert!(Scope::current(&state, &d, 42, true, 9, 1, "english").is_none());
         assert!(Scope::current(&state, &d, 42, false, 0, 1, "english").is_none());
         assert!(Scope::current(&state, &details(42, "EUR"), 42, false, 9, 1, "english").is_none());
