@@ -406,6 +406,8 @@ pub struct State {
     pub personas: HashMap<SteamId, Persona>,
     /// Conversations by friend, oldest message first.
     pub chats: crate::read_cache::ReadCache<SteamId, Vec<ChatMessage>, 128>,
+    direct_history: crate::friend_history_cursor::Window,
+    direct_history_rows: crate::read_cache::ReadCache<SteamId,DirectServerRows,128>,
     /// Unread message counts by friend.
     pub unread: HashMap<SteamId, usize>,
     /// When each friend last sent a typing notice (unix seconds).
@@ -743,6 +745,47 @@ impl State {
         self.online() && self.phase==Phase::LoggedIn && owner!=0 && self.steam_id==owner && self.account!="demo" && app_id!=0
     }
 
+    fn may_show_direct_history(&self, owner:SteamId, epoch:u64, friend:SteamId)->bool {
+        owner!=0 && epoch!=0 && friend!=0 && friend!=owner && self.steam_id==owner
+            && self.launch_epoch==epoch && self.online() && self.phase==Phase::LoggedIn
+            && self.account!="demo" && self.friends.get(&friend)==Some(&Relationship::Friend)
+    }
+    /// Only a successful server response for this still-authorized current
+    /// peer may expose a cursor, even when another conversation is cached.
+    pub fn friend_history_page(&self,friend:SteamId)->(Option<(u32,u32)>,bool,Option<u64>) {
+        if self.may_show_direct_history(self.steam_id,self.launch_epoch,friend)
+            && self.direct_history.identity()==Some((self.steam_id,self.launch_epoch,friend))
+        {
+            let (cursor,more,failure)=self.direct_history.view();
+            if self.chats.contains_key(&friend) {(cursor,more,failure)} else {(None,false,failure)}
+        } else { (None,false,None) }
+    }
+    /// In-memory anchor ordinals, in the exact projected row order. Confirmed
+    /// same-second twins stay distinct. Unknown/local rows get no invented ID.
+    pub fn friend_history_anchor_ordinals(&self, friend:SteamId)->Option<Vec<Option<u32>>> {
+        if !self.may_show_direct_history(self.steam_id,self.launch_epoch,friend) {return None}
+        let known=self.direct_history_rows.get(&friend)?;
+        let messages=self.chats.get(&friend)?;
+        let mut by_row:BTreeMap<(u64,SteamId),Vec<(u32,&ChatMessage)>>=BTreeMap::new();
+        for (&((t,ord),from),m) in known {
+            by_row.entry((t.into(),from)).or_default().push((ord,m));
+        }
+        Some(messages.iter().map(|m| {
+            let candidates=by_row.get_mut(&(m.time,m.from))?;
+            let i=candidates.iter().position(|(_,r)|same_direct_payload(r,m))?;
+            Some(candidates.remove(i).0)
+        }).collect())
+    }
+    pub fn friend_history_revision(&self,friend:SteamId)->Option<u64>{
+        let (cursor,more,_)=self.friend_history_page(friend);
+        if !more || cursor.is_none() {return None} self.direct_history.revision()
+    }
+    pub fn older_friend_history(&self,friend:SteamId,key:(u32,u32))->Option<crate::Command>{
+        let (current,more,_)=self.friend_history_page(friend);
+        if !more || current!=Some(key) {return None}
+        Some(crate::Command::ReadOlderDirectHistory(self.direct_history.at(key)?))
+    }
+
     fn retire_private_social(&mut self) {
         self.retire_detail_social();
         self.family = None;
@@ -766,6 +809,8 @@ impl State {
         self.badges.clear();
         self.reviews.clear();
         self.card_sets.clear();
+        self.direct_history=Default::default();
+        self.direct_history_rows.clear();
         self.chats.clear();
         self.unread.clear();
         self.typing.clear();
@@ -1314,6 +1359,8 @@ impl State {
             self.retire_store_recs();
             self.retire_startup_movies();
             self.friend_groups.retire();
+            self.direct_history=Default::default();
+            self.direct_history_rows.clear();
             self.retire_avatar_motion();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
@@ -1964,6 +2011,9 @@ impl State {
             }
             Event::Friends(list) => {
                 let next: HashMap<_,_> = list.iter().copied().collect();
+                if self.direct_history.identity().is_some_and(|(_,_,f)| next.get(&f)!=Some(&Relationship::Friend)) {self.direct_history=Default::default();}
+                let chats=&mut self.chats;
+                self.direct_history_rows.retain(|id,_| {let permitted=next.get(id)==Some(&Relationship::Friend);if !permitted {chats.remove(id);} permitted});
                 let first = self.friend_request_roster_revision == 0;
                 let before = self.library_friend_presence.len();
                 // Before the first full roster, CM presence can precede the
@@ -2047,7 +2097,28 @@ impl State {
             Event::Typing { from } => {
                 self.typing.insert(*from, now());
             }
+            Event::DirectHistoryStarted(read) => {
+                if self.may_show_direct_history(read.owner,read.epoch,read.friend) {
+                    self.direct_history.observe(*read);
+                }
+            }
+            Event::DirectHistoryPage {read, rows, more} => {
+                if !self.may_show_direct_history(read.owner,read.epoch,read.friend) {return}
+                let oldest = rows.as_ref().and_then(|v|v.iter().map(|(k,_)|*k).min());
+                let valid=rows.as_ref().is_some_and(|v|v.iter().all(|(key,m)|
+                    key.0!=0 && u64::from(key.0)==m.time && m.friend==read.friend
+                    && (m.from==read.owner || m.from==read.friend) && read.before.is_none_or(|b|*key<b)));
+                if self.direct_history.finish(*read,oldest,*more,valid)!=Some(true) {return}
+                if let Some(rows)=rows {
+                    if !self.chats.contains_key(&read.friend) {self.direct_history_rows.remove(&read.friend);}
+                    let chat=self.chats.get_or_default(read.friend);
+                    let server=self.direct_history_rows.get_or_default(read.friend);
+                    merge_direct_page(chat,server,rows,read.before,*more,read.owner);
+                }
+            }
             Event::History { friend, messages } => {
+                if self.direct_history.identity().is_some_and(|(_,_,f)|f==*friend) {return} // never mix a late legacy result into this ticketed reader
+                self.direct_history_rows.remove(friend);
                 let chat = self.chats.get_or_default(*friend);
                 let mut merged = messages.clone();
                 merged.sort_by_key(|m| m.time);
@@ -2601,7 +2672,7 @@ impl State {
             }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
-            Event::NativeLauncherExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
+            Event::NativeLauncherExit { .. } | Event::RequestedGameExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
             Event::GameStopped { app_id } => {
                 if self.stop_review_outcome.is_some_and(|(ticket, _, _)| ticket.app_id == *app_id) {
                     self.stop_review_outcome = None;
@@ -4340,8 +4411,61 @@ fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
     }
 }
 
+type DirectServerRows = BTreeMap<((u32,u32), SteamId), ChatMessage>;
+
+// Project confirmed server ordinals and concurrent, unnumbered live messages
+// separately. Never infer a server cursor from UI order, a local echo or text.
+fn merge_direct_page(chat: &mut Vec<ChatMessage>, server: &mut DirectServerRows,
+    rows: &[((u32,u32), ChatMessage)], before: Option<(u32,u32)>, more:bool, owner:SteamId) {
+    // Remove exactly one copy of each previous authoritative row from the UI;
+    // the rest are live arrivals (including local sends awaiting an echo).
+    let mut old: BTreeMap<(u64, SteamId),Vec<&ChatMessage>> = BTreeMap::new();
+    for m in server.values() {old.entry((m.time,m.from)).or_default().push(m);}
+    let mut live = Vec::new();
+    for m in std::mem::take(chat) {
+        if let Some(list)=old.get_mut(&(m.time,m.from)) && let Some(i)=list.iter().position(|r| same_direct_payload(r,&m)) {
+            list.swap_remove(i);
+        } else {live.push(m);}
+    }
+    drop(old);
+    let lo = rows.iter().map(|(key,_)| *key).min();
+    // The returned interval is authoritative; a row no longer present here
+    // must not reappear from the previous projection. Unread flags are not touched.
+    server.retain(|(key,_),_| !(before.is_none_or(|upper| *key < upper)
+        && (!more || lo.is_some_and(|lower| *key >= lower))));
+    for (key,m) in rows {server.insert((*key,m.from),m.clone());}
+    let mut echoes:BTreeMap<(u64,SteamId),Vec<&ChatMessage>>=BTreeMap::new();
+    for m in server.values() {
+        chat.push(m.clone());
+        echoes.entry((m.time,m.from)).or_default().push(m);
+    }
+    for m in live {
+        if let Some(list)=echoes.get_mut(&(m.time,m.from)) && let Some(i)=list.iter().position(|r| same_direct_payload(r,&m)) {
+            list.swap_remove(i);
+            continue;
+        }
+        if m.from==owner {
+            // A local send can precede its server timestamp. Reconcile a
+            // unique bounded candidate; never guess between repeated sends.
+            let mut matched=None;
+            let mut count=0;
+            for t in m.time.saturating_sub(4)..=m.time.saturating_add(4) {
+                if let Some(list)=echoes.get(&(t,m.from)) {
+                    for (i,r) in list.iter().enumerate().filter(|(_,r)|same_direct_payload(r,&m)) {
+                        let _=r;matched=Some((t,i));count+=1;
+                    }
+                }
+            }
+            if let Some((t,i))=matched.filter(|_|count==1)
+                && let Some(list)=echoes.get_mut(&(t,m.from)) {list.swap_remove(i);continue}
+        }
+        chat.push(m);
+    }
+    chat.sort_by_key(|m|m.time); // stable: same-second server ordinal order survives
+}
+
 /// Each caller enforces its own time window before comparing the payload.
-fn same_direct_payload(a: &ChatMessage, b: &ChatMessage) -> bool {
+pub(crate) fn same_direct_payload(a: &ChatMessage, b: &ChatMessage) -> bool {
     a.from == b.from && a.friend == b.friend && a.text == b.text
         && a.invite == b.invite && a.group_invite == b.group_invite && a.media == b.media
 }
@@ -4378,8 +4502,13 @@ fn w24_native_launcher_exit_marker_is_not_a_state_transition() {
     s.game_connect = Some("fixture".into());
     s.last_error = Some("fixture error".into());
     let download_revision = s.download_consent_generation;
-    for reason in [crate::NativeLauncherReason::Code(137), crate::NativeLauncherReason::Signal(15)] {
-        s.apply(&Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason });
+    for marker in [
+        Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason: crate::NativeLauncherReason::Code(137) },
+        Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason: crate::NativeLauncherReason::Signal(15) },
+        Event::RequestedGameExit { owner: 8, app_id: 42 },
+        Event::RequestedGameExit { owner: 9, app_id: 42 },
+    ] {
+        s.apply(&marker);
         assert_eq!(s.phase, Phase::LoggedIn);
         assert_eq!(s.steam_id, 8);
         assert_eq!(s.launch_epoch, 3);
@@ -7822,4 +7951,61 @@ fn w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss(
     assert!(state.avatar_motion_identity.is_none());
     assert!(state.avatar_motion_profiles.is_empty());
     assert!(state.current_profile_avatar_motion(22).is_none());
+}
+
+#[cfg(test)]
+mod m27b_direct_history_tests {
+    use super::*;
+    use crate::{friend_history_cursor::Window, Command, Event, Link};
+    fn state() -> State {
+        let mut s=State::default();
+        s.phase=Phase::LoggedIn; s.account="fixture".into(); s.steam_id=11;
+        s.launch_epoch=4; s.link=Link::Online; s.friends.insert(12,Relationship::Friend); s
+    }
+    fn msg(from:SteamId,t:u32,text:&str)->ChatMessage {
+        ChatMessage{friend:12,from,time:t.into(),text:text.into(),invite:None,group_invite:None,media:vec![]}
+    }
+    fn event(r:crate::friend_history_cursor::Read, input:&[(u32,u32,SteamId,&str)],more:bool)->Event {
+        Event::DirectHistoryPage{read:r,more,rows:Some(input.iter().map(|&(t,o,f,s)|((t,o),msg(f,t,s))).collect())}
+    }
+    #[test]
+    fn m27b_real_reducer_to_older_command_and_same_second_prepend() {
+        let mut ui=state();let mut actor=Window::default();let first=actor.recent(11,4,12,1).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(first));
+        ui.apply(&Event::Message(msg(11,22,"out")));
+        ui.apply(&event(first,&[(20,2,12,"two"),(24,0,11,"out")],true));
+        assert_eq!(actor.finish(first,Some((20,2)),true,true),Some(true));
+        assert!(ui.older_friend_history(13,(20,2)).is_none());
+        assert!(ui.older_friend_history(12,(20,1)).is_none());
+        let Some(Command::ReadOlderDirectHistory(front))=ui.older_friend_history(12,(20,2)) else {panic!("missing real entry")};
+        let next=actor.older(front,2).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(next));
+        ui.apply(&event(next,&[(18,0,12,"old"),(20,0,12,"same"),(20,1,12,"same")],false));
+        assert_eq!(ui.friend_history_page(12),(Some((18,0)),false,None));
+        assert_eq!(ui.chats.get(&12).unwrap().iter().map(|m|m.text.as_str()).collect::<Vec<_>>(),["old","same","same","two","out"]);
+        assert_eq!(ui.unread.get(&12),None);
+        ui.apply(&event(first,&[(18,0,12,"obsolete")],false)); // late recent cannot resurrect/replace
+        assert_eq!(ui.chats.get(&12).unwrap().len(),5);
+        let refresh=actor.recent(11,4,12,3).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(refresh));
+        ui.apply(&event(refresh,&[(20,0,12,"same"),(24,0,11,"out")],false));
+        assert_eq!(ui.chats.get(&12).unwrap().iter().map(|m|m.text.as_str()).collect::<Vec<_>>(),["same","out"]);
+    }
+    #[test]
+    fn m27b_failed_page_retry_then_revoke_blocks_old_response_after_readd() {
+        let mut ui=state();let mut actor=Window::default();let first=actor.recent(11,4,12,1).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(first));ui.apply(&event(first,&[(17,1,12,"recent")],true));
+        assert_eq!(actor.finish(first,Some((17,1)),true,true),Some(true));
+        let Some(Command::ReadOlderDirectHistory(f))=ui.older_friend_history(12,(17,1)) else {panic!("no page")};
+        let next=actor.older(f,2).unwrap();ui.apply(&Event::DirectHistoryStarted(next));
+        ui.apply(&Event::DirectHistoryPage{read:next,rows:None,more:false});
+        assert_eq!(ui.friend_history_page(12),(Some((17,1)),true,Some(2)));
+        let Some(Command::ReadOlderDirectHistory(retry))=ui.older_friend_history(12,(17,1)) else {panic!("no retry")};
+        let next=actor.older(retry,3).unwrap();ui.apply(&Event::DirectHistoryStarted(next));
+        ui.apply(&Event::Friends(vec![(12,Relationship::Blocked)]));
+        ui.apply(&Event::Friends(vec![(12,Relationship::Friend)]));
+        ui.apply(&event(next,&[(1,0,12,"stale")],false));
+        assert!(ui.older_friend_history(12,(17,1)).is_none());
+        assert!(ui.chats.get(&12).is_none());assert_eq!(ui.unread.get(&12),None);
+    }
 }

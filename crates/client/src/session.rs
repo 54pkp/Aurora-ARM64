@@ -3206,6 +3206,35 @@ fn social_transport(link: Link, me: SteamId, connection_owner: SteamId, authenti
     link == Link::Online && authenticated && me != 0 && me == connection_owner
 }
 
+// time_last/ordinal_last are the upper cut, not the lower start time.
+// Allow one overlapping row without starving a full page at the same second.
+fn direct_history_request(owner: u64, friend: u64, before: Option<(u32,u32)>) -> CFriendMessagesGetRecentMessagesRequest {
+    CFriendMessagesGetRecentMessagesRequest {
+        steamid1: Some(owner), steamid2: Some(friend), count: Some(if before.is_some() {51} else {50}),
+        most_recent_conversation: Some(false), bbcode_format: Some(true),
+        time_last: before.map(|k| k.0), ordinal_last: before.map(|k| k.1), ..Default::default()
+    }
+}
+
+fn direct_history_rows(owner:u64, friend:u64, before:Option<(u32,u32)>,
+    reply: CFriendMessagesGetRecentMessagesResponse,
+) -> Option<Vec<((u32,u32), model::ChatMessage)>> {
+    let base = owner & 0xFFFF_FFFF_0000_0000;
+    let mut rows = std::collections::BTreeMap::new();
+    for m in reply.messages {
+        let from = base | u64::from(m.accountid?);
+        let key = (m.timestamp?, m.ordinal()); // protobuf default zero is a valid first ordinal
+        if key.0 == 0 || (from != owner && from != friend) || before.is_some_and(|b| key>b) {return None}
+        if before == Some(key) {continue} // inclusive servers repeat the boundary
+        let parsed = model::chat::parse_message(m.message());
+        let msg = model::ChatMessage {friend,from,time:u64::from(key.0),text:parsed.text,
+            invite:parsed.invite,group_invite:parsed.group_invite,media:parsed.media};
+        if let Some(old) = rows.insert((key,from),msg.clone())
+            && !crate::state::same_direct_payload(&old,&msg) {return None}
+    }
+    Some(rows.into_iter().map(|((key,_),msg)| (key,msg)).collect())
+}
+
 fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relationship>) -> bool {
     match recipient {
         crate::ChatRecipient::Friend(to) =>
@@ -3248,7 +3277,7 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: (community_target(&command).is_some()
-                || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. })).then(community_order),
+                || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. } | Command::ReadOlderDirectHistory(_))).then(community_order),
             voice_leave: None,
             voice_join: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
@@ -3613,6 +3642,7 @@ struct NativeLauncherTerminal {
 
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 enum LaunchUpdate {
+    Worker(WorkerLaunchReceipt),
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     TransferGameStarted,
     LeaderExited(u32),
@@ -3640,6 +3670,69 @@ enum LaunchUpdate {
     },
     Exited(Option<std::path::PathBuf>),
 }
+// Legacy launch workers must use the admission identity, just as the native
+// observer does. A delayed same-app exit is not a receipt for its successor.
+struct WorkerLaunchReceipt {
+    app: AppId,
+    run: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    update: WorkerLaunchUpdate,
+}
+
+enum WorkerLaunchUpdate {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    Started,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    OfficialExited(Option<(u32, u64)>),
+    Exited(Option<std::path::PathBuf>),
+}
+
+impl WorkerLaunchReceipt {
+    fn new(app: AppId, run: std::sync::Weak<std::sync::atomic::AtomicBool>, update: WorkerLaunchUpdate) -> LaunchUpdate {
+        LaunchUpdate::Worker(Self { app, run, update })
+    }
+
+    fn take_for(self, app: AppId, current: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<LaunchUpdate> {
+        if self.app != app || !current.is_some_and(|flag| self.run.ptr_eq(&std::sync::Arc::downgrade(flag))) {
+            return None;
+        }
+        Some(match self.update {
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            WorkerLaunchUpdate::Started => LaunchUpdate::TransferGameStarted,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            WorkerLaunchUpdate::OfficialExited(owner) => LaunchUpdate::OfficialExited(owner),
+            WorkerLaunchUpdate::Exited(dir) => LaunchUpdate::Exited(dir),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m26s_legacy_worker_receipt_cannot_retire_same_app_relaunch() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let old = Arc::new(AtomicBool::new(false));
+    let new = Arc::new(AtomicBool::new(false));
+    let app = 42;
+    let receipt = |flag: &Arc<AtomicBool>| WorkerLaunchReceipt {
+        app, run: Arc::downgrade(flag), update: WorkerLaunchUpdate::Exited(None),
+    };
+    assert!(receipt(&old).take_for(app, Some(&new)).is_none());
+    assert!(receipt(&new).take_for(app + 1, Some(&new)).is_none());
+    assert!(receipt(&old).take_for(app, None).is_none());
+    assert!(matches!(receipt(&new).take_for(app, Some(&new)), Some(LaunchUpdate::Exited(None))));
+    assert!(receipt(&new).take_for(app, None).is_none());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let normal = WorkerLaunchReceipt {app, run: Arc::downgrade(&old),
+            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)))};
+        assert!(normal.take_for(app, Some(&new)).is_none());
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let started = WorkerLaunchReceipt {app, run: Arc::downgrade(&old), update: WorkerLaunchUpdate::Started};
+        assert!(started.take_for(app, Some(&new)).is_none());
+    }
+}
+
 // The observer's Arc identifies a physical waiter, not the current UI turn.
 // Save its original Spawn scope at admission, then consume it only after that
 // same private worker's update was accepted. A reconnect or newer Play cannot
@@ -10144,6 +10237,8 @@ async fn online(
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
+    let mut direct_reader = crate::friend_history_cursor::Window::default();
+    let (direct_page_tx, mut direct_page_rx) = mpsc::channel::<(crate::friend_history_cursor::Read, Option<Vec<((u32,u32), model::ChatMessage)>>, bool)>(8);
     let (player_games_tx, mut player_games_rx) = mpsc::channel::<PlayerGamesReceipt>(16);
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
         crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, crate::cloud::PropertiesQuotaOutcome
@@ -10930,6 +11025,7 @@ async fn online(
         let mut voice_join = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
+        if direct_reader.identity().is_some_and(|(owner,epoch,friend)| owner!=st.me || epoch!=st.launch_epoch || !st.may_page_friend(friend)) { direct_reader=Default::default(); }
         let transport_events = st.profile_events.chat.clone();
         let chat_sink = &transport_events;
         let mut cloud_review = None;
@@ -10993,6 +11089,14 @@ async fn online(
                 {
                     let scope = st.properties_quota_scope(&ticket);
                     sink(properties_quota_readout_event(ticket, result, scope, &st.auto_cloud, &permit));
+                }
+            }
+            Some((read, rows, more)) = direct_page_rx.recv() => {
+                if read.owner == st.me && read.epoch == st.launch_epoch && st.may_page_friend(read.friend) {
+                    let oldest = rows.as_ref().and_then(|page| page.first().map(|(k,_)| *k));
+                    if let Some(ok) = direct_reader.finish(read,oldest,more,rows.is_some()) {
+                        chat_sink(Event::DirectHistoryPage {read,rows:if ok {rows} else {None},more});
+                    }
                 }
             }
             Some(receipt) = player_games_rx.recv() => {
@@ -12390,10 +12494,12 @@ async fn online(
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => {
+                    if community_stamp.is_some_and(|order| order>community_floor) { direct_reader=Default::default(); }
                     if let Some(order) = community_stamp { st.active_groups.history_left(Some(group_id), order); }
                     crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone());
                 }
                 Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
+                    if community_stamp.is_some_and(|order| order>community_floor) { direct_reader=Default::default(); }
                     if let Some(order) = community_stamp
                         && current_community_request(order, community_floor, st.live_social(),
                             Some(CommunityTarget::Room(group_id, chat_id)))
@@ -12489,8 +12595,30 @@ async fn online(
                     }
                 }
                 Some(Command::LoadHistory { friend }) => {
-                    if let Some(order) = community_stamp { st.active_groups.history_left(None, order); }
-                    st.load_history(friend, chat_sink);
+                    if let Some(order) = community_stamp {
+                        st.active_groups.history_left(None, order);
+                        if order <= community_floor {continue}
+                        if st.may_page_friend(friend) {
+                            if let Some(read) = direct_reader.recent(st.me,st.launch_epoch,friend,order) {
+                                chat_sink(Event::DirectHistoryStarted(read));
+                                st.load_direct_history_page(read, direct_page_tx.clone());
+                            }
+                        } else {
+                            direct_reader = Default::default();
+                            // Preserve legacy recent display without granting a paging capability.
+                            if friend != 0 && st.may_deliver(crate::ChatRecipient::Friend(friend)) {st.load_history(friend, chat_sink);}
+                        }
+                    }
+                }
+                Some(Command::ReadOlderDirectHistory(frontier)) => {
+                    if let Some(order) = community_stamp && order > community_floor
+                        && direct_reader.identity().is_some_and(|(owner,epoch,peer)|
+                            owner==st.me && epoch==st.launch_epoch && st.may_page_friend(peer))
+                        && let Some(read) = direct_reader.older(frontier,order)
+                    {
+                        chat_sink(Event::DirectHistoryStarted(read));
+                        st.load_direct_history_page(read,direct_page_tx.clone());
+                    }
                 }
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
                 Some(Command::DecideFriendRequest(action)) => {
@@ -14272,6 +14400,13 @@ async fn online(
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
             Some((app_id, update)) = exit_rx.recv() => {
+                let update = match update {
+                    LaunchUpdate::Worker(receipt) => {
+                        let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id)) else { continue; };
+                        update
+                    }
+                    other => other,
+                };
                 let mut external_busy = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut native_exit: Option<NativeLauncherTerminal> = None;
@@ -14314,12 +14449,16 @@ async fn online(
                     other => other,
                 };
                 let (host_cloud_dir, _legacy_failure) = match update {
+                    LaunchUpdate::Worker(_) => unreachable!("worker receipt resolved above"),
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Scoped(_) => unreachable!("scoped receipt resolved above"),
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     LaunchUpdate::TransferGameStarted => {
-                        if st.running.contains_key(&app_id) && st.download_games.insert(app_id) {
-                            st.refresh_active_throttle(sink);
+                        if st.running.contains_key(&app_id) {
+                            if st.download_games.insert(app_id) {
+                                st.refresh_active_throttle(sink);
+                            }
+                            sink(Event::GameStarted { app_id });
                         }
                         continue;
                     }
@@ -14375,6 +14514,9 @@ async fn online(
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
                             stopping.remove(&app_id);
+                            // A known failed request must not classify a
+                            // subsequent unrelated termination as requested.
+                            native_stop_intents.remove(&app_id);
                             if let Some((_, ticket)) = normal_stop_receipts.remove(&app_id)
                                 .filter(|(original, _)| *original == serial) {
                                 sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Failed });
@@ -14463,17 +14605,22 @@ async fn online(
                     st.native_pending_launches.take_terminal(app_id, st.stop_flags.get(&app_id), live,
                         preparations.turn(app_id), st.pending_play.contains(&app_id), scoped_observer)
                 };
+                let requested_exit = st.stop_flags.get(&app_id)
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                {
+                let requested_exit = {
                     let requested = abort.take_if(|a| a.app == app_id)
                         .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id)));
                     let observed = stopping.remove(&app_id)
                         .is_some_and(|serial| st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)));
                     let stop_intent = native_stop_intents.remove(&app_id).is_some_and(|worker|
                         st.stop_flags.get(&app_id).is_some_and(|current| worker.ptr_eq(&std::sync::Arc::downgrade(current))));
-                    if stop_intent || observed || requested.is_some() || st.stop_flags.get(&app_id)
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    let requested_exit = requested_exit || stop_intent || observed || requested.is_some();
+                    if requested_exit {
                         native_exit = None;
+                        // An explicitly requested stop is not a spontaneous
+                        // normal-exit invitation to close the Steam client.
+                        review = None;
                     }
                     if (observed || requested.is_some()) && !st.pending_play.contains(&app_id) {
                         // Existing, verified game Stop receipt. A pre-window
@@ -14486,7 +14633,8 @@ async fn online(
                             flag.store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
-                }
+                    requested_exit
+                };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     normal_stop_receipts.remove(&app_id);
@@ -14567,7 +14715,7 @@ async fn online(
                     offline::record_play(st.me, offline::PlaySession { app_id, start, seconds: unix_now().saturating_sub(start), offline: offline_mode, reported: false });
                     // Read back this owner's durable totals. Publish them adjacent to
                     // the stop notification, before cloud staging can suspend this turn.
-                    publish_offline_stop(app_id, &offline::play_sessions(st.me), |ev| sink(ev));
+                    publish_offline_stop(app_id, &offline::play_sessions(st.me), st.me, requested_exit, |ev| sink(ev));
                     st.send_pending_saves(sink);
                     true
                 } else { false };
@@ -14609,7 +14757,7 @@ async fn online(
                 st.download_games.remove(&app_id);
                 st.refresh_active_throttle(sink);
                 if !offline_stop_published {
-                    publish_game_stopped(app_id, native_exit, st.me, st.launch_epoch, playing_before_stop, |event| sink(event));
+                    publish_game_stopped(app_id, native_exit, st.me, st.launch_epoch, playing_before_stop, requested_exit, |event| sink(event));
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(owner) = review
@@ -17416,6 +17564,36 @@ impl Online {
         });
     }
 
+    // Historical reads are strictly read-only: the authenticated current CM and
+    // its actual friend roster, not the displayed cache or a read receipt.
+    fn may_page_friend(&self, friend: SteamId) -> bool {
+        self.live_social() && self.account != "demo" && self.launch_epoch != 0
+            && self.voice.friends_ready && friend != 0 && friend != self.me
+            && self.friends.get(&friend) == Some(&Relationship::Friend)
+    }
+
+    fn load_direct_history_page(&self, read: crate::friend_history_cursor::Read,
+        replies: mpsc::Sender<(crate::friend_history_cursor::Read, Option<Vec<((u32,u32), model::ChatMessage)>>, bool)>,
+    ) {
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            if !conn.is_logged_on() || conn.is_closed() || conn.steam_id() != read.owner {
+                let _ = replies.send((read, None, false)).await;
+                return;
+            }
+            let request = direct_history_request(read.owner, read.friend, read.before);
+            let reply = conn.call::<_,CFriendMessagesGetRecentMessagesResponse>("FriendMessages.GetRecentMessages#1", &request).await;
+            let (rows, more) = match reply {
+                Ok(r) => {
+                    let more = r.more_available();
+                    (direct_history_rows(read.owner, read.friend, read.before, r), more)
+                }
+                Err(_) => (None, false),
+            };
+            let _ = replies.send((read, rows, more)).await;
+        });
+    }
+
     fn load_history(&self, friend: SteamId, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
@@ -17750,7 +17928,8 @@ impl Online {
                 tokio::task::spawn_blocking(move || {
                     let started = || {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        let _ = tx.send((app_id, WorkerLaunchReceipt::new(app_id, run.clone(), WorkerLaunchUpdate::Started)));
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
                     let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
@@ -17758,9 +17937,9 @@ impl Online {
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy { scope, run },
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        Ok(result) => LaunchUpdate::OfficialExited(result.flatten()),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten())),
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        Ok(_) => LaunchUpdate::Exited(None),
+                        Ok(_) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(None)),
                     };
                     let _ = tx.send((app_id, update));
                 });
@@ -17823,11 +18002,13 @@ impl Online {
                 sink(Event::ControllerLayoutRoute { app_id, enabled: false });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
+                let run = std::sync::Arc::downgrade(&stop_flag);
                 let (tx, sink, args, dir2) = (exit_tx.clone(), sink.clone(), args.clone(), dir.to_path_buf());
                 tokio::task::spawn_blocking(move || {
                     let started = || {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        let _ = tx.send((app_id, WorkerLaunchReceipt::new(app_id, run.clone(), WorkerLaunchUpdate::Started)));
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
@@ -17837,9 +18018,9 @@ impl Online {
                         || launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile))
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy {
-                            scope, run: std::sync::Arc::downgrade(&stop_flag),
+                            scope, run,
                         },
-                        Ok(result) => LaunchUpdate::Exited(result.filter(|_| !steam_drm).map(|_| dir2)),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(result.filter(|_| !steam_drm).map(|_| dir2))),
                     };
                     let _ = tx.send((app_id, update));
                 });
@@ -18019,7 +18200,7 @@ impl Online {
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let id = launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag));
-            let _ = tx.send((id, LaunchUpdate::Exited(None)));
+            let _ = tx.send((id, WorkerLaunchReceipt::new(app_id, std::sync::Arc::downgrade(&stop_flag), WorkerLaunchUpdate::Exited(None))));
         });
         Ok(())
     }
@@ -20255,10 +20436,10 @@ fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc:
 // The optional fact is not a game crash diagnosis. Deliver it immediately
 // before the existing GameStopped on the same sink, and only for the original
 // accepted run's still-current owner/login/foreground. Offline stop retains
-// its existing independent pair and never goes through this publisher.
+// its existing independent publisher.
 fn publish_game_stopped(app_id: AppId, native: Option<NativeLauncherTerminal>,
-    owner: SteamId, epoch: u64, playing: Option<AppId>, mut emit: impl FnMut(Event)) {
-    if let Some(terminal) = native.filter(|terminal| owner != 0 && epoch != 0 && app_id != 0
+    owner: SteamId, epoch: u64, playing: Option<AppId>, requested: bool, mut emit: impl FnMut(Event)) {
+    if let Some(terminal) = native.filter(|terminal| !requested && owner != 0 && epoch != 0 && app_id != 0
         && terminal.owner == owner && terminal.epoch == epoch && terminal.app_id == app_id
         && playing == Some(app_id) && match terminal.reason {
             crate::NativeLauncherReason::Code(code) => code != 0,
@@ -20266,7 +20447,38 @@ fn publish_game_stopped(app_id: AppId, native: Option<NativeLauncherTerminal>,
         }) {
         emit(Event::NativeLauncherExit { owner, epoch, app_id, reason: terminal.reason });
     }
+    emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
+}
+
+fn emit_requested_game_exit(app_id: AppId, owner: SteamId, requested: bool, emit: &mut impl FnMut(Event)) {
+    if requested && owner != 0 && app_id != 0 {
+        emit(Event::RequestedGameExit { owner, app_id });
+    }
+}
+
+#[test]
+fn w52_m26s_requested_terminal_is_adjacent_not_abnormal() {
+    let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: crate::NativeLauncherReason::Signal(15) };
+    let mut events = Vec::new();
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), true, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::RequestedGameExit { owner: 7, app_id: 41 },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    events.clear();
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), false, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, .. },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    events.clear();
+    publish_offline_stop(41, &[], 7, true, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::OfflinePlaytime(_),
+        Event::RequestedGameExit { owner: 7, app_id: 41 },
+        Event::GameStopped { app_id: 41 },
+    ]));
 }
 
 #[test]
@@ -20274,13 +20486,13 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
     use crate::NativeLauncherReason::{Code, Signal};
     let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: Code(137) };
     let mut events = Vec::new();
-    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), |event| events.push(event));
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), false, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
         Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Code(137) },
         Event::GameStopped { app_id: 41 },
     ]));
     events.clear();
-    publish_game_stopped(41, Some(NativeLauncherTerminal { reason: Signal(15), ..terminal }), 7, 19, Some(41), |event| events.push(event));
+    publish_game_stopped(41, Some(NativeLauncherTerminal { reason: Signal(15), ..terminal }), 7, 19, Some(41), false, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
         Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Signal(15) },
         Event::GameStopped { app_id: 41 },
@@ -20296,15 +20508,16 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
         (Some(NativeLauncherTerminal { reason: Signal(0), ..terminal }), 7, 19, 41, Some(41)),
     ] {
         events.clear();
-        publish_game_stopped(app, fact, owner, epoch, playing, |event| events.push(event));
+        publish_game_stopped(app, fact, owner, epoch, playing, false, |event| events.push(event));
         assert!(matches!(events.as_slice(), [Event::GameStopped { app_id }] if *app_id == app));
     }
 }
 
 /// Deliver a matched local-stop pair in order; no intervening cloud I/O and no
 /// derived totals from a different owner's account or an unpersisted duration.
-fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], mut emit: impl FnMut(Event)) {
+fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], owner: SteamId, requested: bool, mut emit: impl FnMut(Event)) {
     emit(Event::OfflinePlaytime(offline::playtime_totals(sessions)));
+    emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
 }
 
@@ -20312,7 +20525,7 @@ fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], mut em
 fn local_stop_notifies_current_totals_once_before_stopped() {
     let session = offline::PlaySession { app_id: 41, start: 100, seconds: 65, offline: true, reported: false };
     let mut events = Vec::new();
-    publish_offline_stop(41, &[session.clone(), session], |event| events.push(event));
+    publish_offline_stop(41, &[session.clone(), session], 7, false, |event| events.push(event));
     let mut received = events.into_iter();
     assert!(matches!(received.next(), Some(Event::OfflinePlaytime(rows)) if rows == [(41, 65, 65)]));
     assert!(matches!(received.next(), Some(Event::GameStopped { app_id: 41 })));
@@ -20983,5 +21196,31 @@ mod w15_frozen_dlc_admission_tests {
         actor.report(false,&sink); actor.report(true,&sink);
         assert!(matches!(rx.try_recv(),Ok(Event::DlcPlanReceipt{owner:7,login_epoch:9,app_id:42,ticket:10,accepted:false})));
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod m27b_direct_wire_tests {
+    use super::*;
+    #[test]
+    fn actual_wire_keeps_zero_ordinal_and_rejects_foreign_or_forward_rows() {
+        let me=0x0110_0001_0000_000bu64; let peer=me+1;
+        let req=direct_history_request(me,peer,Some((30,0)));
+        assert_eq!((req.steamid1,req.steamid2,req.count,req.time_last,req.ordinal_last),(Some(me),Some(peer),Some(51),Some(30),Some(0)));
+        assert!(req.rtime32_start_time.is_none() && req.start_ordinal.is_none());
+        let recent=direct_history_request(me,peer,None);
+        assert_eq!((recent.time_last,recent.ordinal_last,recent.count),(None,None,Some(50)));
+        let response=|items:&[(u32,u32,u32,&str)]| {
+            let mut r=CFriendMessagesGetRecentMessagesResponse::default();
+            for &(t,o,who,text) in items {
+                r.messages.push(Default::default());
+                let m=r.messages.last_mut().unwrap();m.timestamp=Some(t);m.ordinal=Some(o);m.accountid=Some(who);m.message=Some(text.into());
+            }r
+        };
+        let page=direct_history_rows(me,peer,Some((30,2)),response(&[(30,2,12,"overlap"),(30,1,12,"same"),(30,0,12,"same"),(30,0,12,"same")])).unwrap();
+        assert_eq!(page.iter().map(|(k,_)|*k).collect::<Vec<_>>(),[(30,0),(30,1)]);
+        assert!(direct_history_rows(me,peer,Some((30,2)),response(&[(30,3,12,"forward")])).is_none());
+        assert!(direct_history_rows(me,peer,None,response(&[(12,0,13,"foreign")])).is_none());
+        assert!(direct_history_rows(me,peer,None,response(&[(12,0,12,"other"),(12,0,12,"conflict")])).is_none());
     }
 }
