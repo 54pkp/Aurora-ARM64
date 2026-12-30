@@ -264,6 +264,7 @@ pub struct FocusRectSpring {
     target: Option<Rect>,
     elapsed: f64,
     animating: bool,
+    entrance_sample: bool,
 }
 
 impl Default for FocusRectSpring {
@@ -282,6 +283,7 @@ impl FocusRectSpring {
             target: None,
             elapsed: 0.0,
             animating: false,
+            entrance_sample: false,
         }
     }
 
@@ -312,6 +314,7 @@ impl FocusRectSpring {
         self.target = None;
         self.elapsed = 0.0;
         self.animating = false;
+        self.entrance_sample = false;
     }
 
     /// Immediately snap the focus rectangle to `rect` with zero animation frames.
@@ -324,6 +327,7 @@ impl FocusRectSpring {
         self.target = Some(rect);
         self.elapsed = 0.0;
         self.animating = false;
+        self.entrance_sample = false;
     }
 
     /// Set a new target focus rectangle.
@@ -370,6 +374,22 @@ impl FocusRectSpring {
         self.target = Some(target);
         self.elapsed = 0.0;
         self.animating = true;
+        self.entrance_sample = true;
+    }
+
+    /// On a new target use the stable/predicted frame delta: time before the
+    /// input or reversal belongs to the previous focus, not this new glide.
+    /// Once in flight, use the actual frame delta even after a delayed
+    /// repaint (egui can substitute predicted_dt for stable_dt in that pass).
+    /// The existing bounded advance still caps a suspend/stall at 50 ms.
+    pub(super) fn advance_frame(
+        &mut self,
+        stable_dt: f32,
+        unstable_dt: f32,
+        reduced_motion: bool,
+    ) -> Option<Rect> {
+        let dt = if self.entrance_sample { stable_dt } else { unstable_dt };
+        self.advance(dt, reduced_motion)
     }
 
     /// Advance the focus rectangle glide by `dt` seconds (clamped to `0.0..=0.05` s).
@@ -389,6 +409,7 @@ impl FocusRectSpring {
         if !self.animating {
             return self.current;
         }
+        self.entrance_sample = false;
         let (Some(start), Some(target)) = (self.start, self.target) else {
             self.animating = false;
             return self.current;
@@ -836,6 +857,60 @@ mod tests {
             assert_eq!(spring.advance(0.000001, false), Some(latest));
             assert!(!spring.is_animating());
             assert_eq!(spring.advance(0.008, false), Some(latest));
+        }
+    }
+
+    #[test]
+    fn w52_focus_glide_uses_real_short_pause_without_charging_old_focus_time() {
+        for (hz, late_steps) in [(60.0_f32, 3usize), (120.0, 5)] {
+            let dt = 1.0 / hz;
+            let start = Rect::from_min_size(pos2(10.0, 20.0), vec2(40.0, 20.0));
+            let target = start.translate(vec2(120.0, 0.0));
+            let mut old = FocusRectSpring::new();
+            old.set_target(start, false);
+            old.set_target(target, false);
+            let mut actual = old;
+
+            // Opening/reversing after idle must charge just one entrance step.
+            assert_eq!(old.advance(dt, false), actual.advance_frame(dt, 100.0, false));
+            let interrupted = actual.rect().unwrap();
+            assert!(interrupted.min.x > start.min.x && interrupted.min.x < target.min.x);
+            old.set_target(start, false);
+            actual.set_target(start, false);
+            assert_eq!(old.advance(dt, false), actual.advance_frame(dt, 0.041, false));
+
+            // A retained target after a short pause is different: egui may
+            // report predicted_dt as stable while actual time has advanced.
+            old.advance(dt, false);
+            actual.advance_frame(dt, dt * late_steps as f32, false);
+            let mut old_count = 2;
+            let mut actual_count = 2;
+            while old.is_animating() {
+                old.advance(dt, false);
+                old_count += 1;
+                assert!(old_count <= 20);
+            }
+            while actual.is_animating() {
+                actual.advance_frame(dt, dt, false);
+                actual_count += 1;
+                assert!(actual_count <= 20);
+            }
+            assert_eq!(old_count - actual_count, late_steps - 1);
+            assert_eq!(actual.rect(), Some(start));
+            assert!(!actual.is_animating());
+            assert_eq!(actual.advance_frame(dt, 0.04, false), Some(start));
+
+            // A genuine suspension remains bounded; invalid elapsed time
+            // cannot manufacture movement or extend the settled state.
+            actual.set_target(target, false);
+            actual.advance_frame(dt, 3600.0, false);
+            let before_bad = actual.rect();
+            assert_eq!(actual.advance_frame(dt, f32::NAN, false), before_bad);
+            let mut capped = actual;
+            assert_eq!(actual.advance_frame(dt, 3600.0, false), capped.advance(MAX_DT_SECS, false));
+            assert!(actual.is_animating());
+            assert_eq!(actual.advance_frame(dt, dt, true), Some(target));
+            assert!(!actual.is_animating());
         }
     }
 
