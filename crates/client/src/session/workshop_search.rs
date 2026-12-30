@@ -50,13 +50,24 @@ pub(super) async fn read(
     publish(request.request_id, result, current, &output);
 }
 
+fn valid_subscribed_page(request_id: u64, page: &SubscribedSearchPage) -> bool {
+    if page.request_id != request_id
+        || page.items.len() > 30
+        || (page.items.len() as u64) > page.total
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    page.items.iter().all(|item| item.id != 0 && seen.insert(item.id))
+}
+
 fn publish(
     request_id: u64, result: Result<SubscribedSearchPage, SubscribedSearchError>,
     current: impl FnOnce() -> bool, output: &Sink,
 ) {
     if !current() { return; }
     let event = match result {
-        Ok(page) if page.request_id == request_id => Event::WorkshopResults {
+        Ok(page) if valid_subscribed_page(request_id, &page) => Event::WorkshopResults {
             request_id, total: page.total, items: page.items,
         },
         Ok(_) => WorkshopQueryCaller::Native.failure(
@@ -185,5 +196,41 @@ mod tests {
         // A late failure carrying the old source cannot overwrite the fresh visit.
         publish(r.request_id, Err(SubscribedSearchError::ReadFailed), || true, &gated);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m27u_workshop_session_paging_rejects_duplicate_zero_and_oversized_items() {
+        let r = request();
+        let (out, rx) = sink();
+        let live = LoginEvents::new(&out);
+        let entry = |id| WorkshopEntry { id, title: format!("needle {id}"), ..Default::default() };
+
+        // Duplicate workshop IDs on a page fail closed as Incomplete.
+        publish(r.request_id, Ok(SubscribedSearchPage {
+            request_id: r.request_id, total: 2, items: vec![entry(7), entry(7)],
+        }), || true, &live.chat);
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, .. }
+            if request_id == r.request_id));
+
+        // Zero ID fails closed.
+        publish(r.request_id, Ok(SubscribedSearchPage {
+            request_id: r.request_id, total: 1, items: vec![entry(0)],
+        }), || true, &live.chat);
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, .. }
+            if request_id == r.request_id));
+
+        // Slice exceeding reported total or page cap fails closed.
+        publish(r.request_id, Ok(SubscribedSearchPage {
+            request_id: r.request_id, total: 1, items: vec![entry(7), entry(8)],
+        }), || true, &live.chat);
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, .. }
+            if request_id == r.request_id));
+
+        let oversized: Vec<_> = (1u64..=31).map(entry).collect();
+        publish(r.request_id, Ok(SubscribedSearchPage {
+            request_id: r.request_id, total: 31, items: oversized,
+        }), || true, &live.chat);
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, .. }
+            if request_id == r.request_id));
     }
 }
