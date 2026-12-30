@@ -3746,16 +3746,11 @@ fn build_home_model(
     let recent_activity = home_recent_activity(&f.app.state);
     let carousel: Vec<HomeCarouselCard> = raw_carousel
         .into_iter()
-        .enumerate()
-        .map(|(i, (app_id, title, last_played, running))| {
+        .map(|(app_id, title, last_played, running)| {
             let is_inst = installed.is_some_and(|rows| rows.contains_key(&app_id));
             let owned_game = f.app.state.apps.as_ref().and_then(|apps| apps.get(&app_id))
                 .map_or(is_inst, |app| !app.is_dlc());
-            let focus_id = if i == 0 {
-                Id::unique(("bp-home-main", app_id))
-            } else {
-                Id::unique(("bp-recent", app_id))
-            };
+            let focus_id = super::steam_ui::home::recent_game_focus_id(app_id);
             let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, app_id);
             let copy = installed.and_then(|rows| rows.get(&app_id))
                 .and_then(|i| folder_rows(f.app).get(*i)).cloned();

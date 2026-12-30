@@ -1887,6 +1887,12 @@ pub(crate) fn home_header_bg_opacity(scroll_y: f32, scale: f32) -> f32 {
     (scroll_y.max(0.0) / threshold).clamp(0.0, 1.0) * DEFAULT_HEADER_BG_OPACITY
 }
 
+/// The featured and portrait slots are presentations, not different controls. The game ID
+/// also keys the host's saved focus across details, downloads and in-game visits.
+pub(crate) fn recent_game_focus_id(app: AppId) -> Id {
+    Id::unique(("bp-recent", app))
+}
+
 /// Canonical focus ID for the tail `GoToLibrary` tile.
 pub(crate) fn go_to_library_id() -> Id {
     Id::unique("bp-steam-home-go-to-library")
@@ -2406,6 +2412,7 @@ fn draw_inner_with_open_scope(
             .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     }
 
+    let anchor_key = Id::unique(("steam-home-recent-view-anchor", ui.ctx().viewport_id()));
     let carousel_pos = bp.scroller("steam-home-carousel").pos;
     let calibrated_layout = calibrated_css.filter(|_| input.odin_recents);
     let layout = if let Some(css) = calibrated_layout {
@@ -2424,6 +2431,7 @@ fn draw_inner_with_open_scope(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
+        ui.ctx().data_mut(|d| d.remove::<RecentRailAnchor>(anchor_key));
         ui.ctx().data_mut(|data| data.remove::<RecentsTouch>(recents_touch_id()));
         ui.ctx().data_mut(|data| data.insert_temp(Id::unique("steam-home-carousel-caption-motion"),
             HomeLabelMotion { page_epoch: bp.page_since.to_bits(), focus: None, started: None }));
@@ -2517,6 +2525,32 @@ fn draw_inner_with_open_scope(
         ui.ctx().request_repaint();
     }
 
+    let sample = |index: usize| {
+        let card = &model.carousel[index];
+        let rect = layout.cards[index].rect;
+        RecentRailAnchor {
+            owner: account, app: card.app_id, head: model.carousel[0].app_id, rank: index,
+            left: rect.left() - card_view.left(), width: rect.width(), view: card_view.width(),
+        }
+    };
+    let real_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let manual_rail = wheel_x != 0.0 || touch.block_click || touch.repaint;
+    let can_anchor = enabled && real_pass && rail.is_positive() && !manual_rail && !bp.focus.by_pointer;
+    let restore_x = if can_anchor && bp.focus.last_dir.is_none()
+        && bp.scroller("steam-home-carousel").target == carousel_scroll_x
+    {
+        let saved = ui.ctx().data(|d| d.get_temp::<RecentRailAnchor>(anchor_key));
+        bp.focus.current.and_then(|id| model.carousel.iter().position(|card| card.focus_id == id))
+            .and_then(|index| saved?.restore(sample(index), carousel_scroll_x,
+                layout.content_width - strip_avail_w))
+    } else { None };
+    if let Some(target) = restore_x {
+        // Keep the current draw's true geometry. Existing motion/presentation gates consume
+        // any simultaneous A or stale pointer release; no reveal synthesizes an activation.
+        bp.scroller("steam-home-carousel").target = target;
+        ui.ctx().request_repaint();
+    }
+
     // Registration pass in reading order (`0..=game_count`).
     let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
         Vec::with_capacity(layout.cards.len());
@@ -2554,11 +2588,11 @@ fn draw_inner_with_open_scope(
         // A viewport or UI-scale change can hide a still-selected card
         // without producing a D-pad move. Follow only the non-pointer focus
         // and leave a manual wheel scroll on this frame alone.
-        if checked.reveal_x {
+        if checked.reveal_x && restore_x.is_none() {
             let start = card_layout.rect.left() - card_view.left() + carousel_scroll_x;
             bp.scroller("steam-home-carousel").reveal(start, start + card_layout.rect.width(), card_view.width(), 0.0);
             ui.ctx().request_repaint();
-        } else if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer
+        } else if hit.focused && restore_x.is_none() && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer
             && wheel_x == 0.0 && touch.x == 0.0 && !touch.block_click)) {
             let start_x =
                 card_layout.rect.left() - (view.left() + layout.gutter) + carousel_scroll_x;
@@ -2874,6 +2908,20 @@ fn draw_inner_with_open_scope(
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
         model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
+    if real_pass && enabled {
+        let sc = bp.scroller("steam-home-carousel");
+        let settled = sc.pos == carousel_scroll_x && sc.target == sc.pos;
+        if can_anchor && settled {
+            let seen = focused_index.map(sample).filter(|a| a.fully_visible());
+            ui.ctx().data_mut(|d| {
+                if let Some(seen) = seen { d.insert_temp(anchor_key, seen); }
+                else { d.remove::<RecentRailAnchor>(anchor_key); }
+            });
+        } else if manual_rail || bp.focus.by_pointer || focused_index.is_none() {
+            // A manual scroll owns the viewport, even after its wheel/touch comes to rest.
+            ui.ctx().data_mut(|d| d.remove::<RecentRailAnchor>(anchor_key));
+        }
+    }
     let art_interactive = home_art_interaction_allowed(bp, ui);
     if art_interactive && primitives::rect_is_finite(rail) {
         // The rail was laid out at carousel_scroll_x. Translate that exact
@@ -6633,8 +6681,7 @@ mod tests {
         assert_eq!(draw(&mut bp, &model, 2.0, true, true, vec![]),
             Some(HomeAction::OpenGame(replacement)));
 
-        // Two ordinary portrait entries keep their actual production IDs
-        // (unlike a promotion to the featured slot). Focus the original,
+        // Both entries keep their actual production game IDs. Focus the original,
         // observe it in place, then move it under a same-frame A.
         model.carousel[0].app_id = original;
         let moved = model.carousel[1].focus_id;
@@ -6674,6 +6721,85 @@ mod tests {
             Some(HomeAction::OpenGame(moved_app)));
         assert_eq!(draw(&mut bp, &model, 2.6, true, false, vec![]), None,
             "holding the new A must not open the scrolled card again");
+    }
+
+    #[test]
+    fn w52_recent_return_reflows_the_same_app_not_the_new_head() {
+        use crate::bigpicture::{Page, Tab, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let original = model.carousel[0].app_id;
+        let key = recent_game_focus_id(original);
+        bp.focus.current = Some(key);
+        let draw = |bp: &mut BigPicture, model: &HomeModel, time, scale, press, fresh, options, events| {
+            let mut intent = None;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let top = view.top() - bp.scroller("page").pos;
+                (_, intent) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
+                    view, top, scale, now: time, lb: false, rb: false, start: options,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
+                }, model, HomeBackdropStyle::Off, None, None, None, &[], false,
+                   Some((7, 3)), fresh, false, None, FavoriteRailView::default());
+                bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
+            }).textures_delta.clear();
+            intent
+        };
+        for app in 41..50 {
+            let mut item = model.carousel[1].clone();
+            item.app_id = app;
+            item.focus_id = recent_game_focus_id(app);
+            model.carousel.push(item);
+        }
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(&mut bp, &model, 1.0, 1.0, false, false, false, vec![]), None);
+        let first = bp.focus.focused().unwrap().0;
+        let touch = first.center();
+        assert_eq!(draw(&mut bp, &model, 1.1, 1.0, false, false, false,
+            vec![Event::PointerMoved(touch), pointer(touch, true)]), None);
+
+        // Real page stack saves the opener. While away, a new running game takes its wide
+        // presentation. This models the production builder's keys, not retained object addresses.
+        bp.open(Page::Game(original), 1.2);
+        let mut head = model.carousel.pop().unwrap();
+        head.running = true;
+        let head_app = head.app_id;
+        model.carousel.insert(0, head);
+        model.carousel[1].running = false;
+        for row in &mut model.carousel { row.focus_id = recent_game_focus_id(row.app_id); }
+        bp.back(1.3);
+        assert_ne!(original, head_app);
+        assert_eq!(bp.focus.current, Some(key));
+        assert_eq!(draw(&mut bp, &model, 1.4, 1.5, true, false, false,
+            vec![pointer(touch, false)]), None, "old release or held A must not open the new head");
+        for t in [1.5, 1.6, 1.7] {
+            assert_eq!(draw(&mut bp, &model, t, 1.5, false, false, false, vec![]), None);
+        }
+        assert_eq!(bp.focus.current, Some(key));
+        let pos = bp.scroller("steam-home-carousel").pos;
+        let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), pos, 1.5);
+        let current = bp.focus.focused().unwrap().0;
+        assert_eq!(current, layout.cards[1].rect, "actual registered card is the original AppID");
+        assert!(layout.strip_rect.expand(0.005).contains_rect(current), "{current:?}");
+        assert!(pos > 0.0, "inserting a new first card did not leave the old viewport stranded");
+        assert_eq!(draw(&mut bp, &model, 1.8, 1.5, true, true, false, vec![]),
+            Some(HomeAction::OpenGame(original)));
+        model.carousel[1].status_label = "Refreshed status".into();
+        assert_eq!(draw(&mut bp, &model, 1.9, 1.5, false, false, true, vec![]),
+            Some(HomeAction::OpenOptions(original)));
+        assert_eq!(bp.scroller("steam-home-carousel").pos, pos);
+        model.carousel[1].options_available = false;
+        assert_eq!(draw(&mut bp, &model, 2.0, 1.5, false, false, true, vec![]), None);
     }
 
     #[test]
@@ -7903,7 +8029,7 @@ mod tests {
             carousel: vec![
                 HomeCarouselCard {
                     app_id: 1091500,
-                    focus_id: Id::unique(("bp-home-main", 1091500_u32)),
+                    focus_id: recent_game_focus_id(1091500),
                     title: "Cyberpunk 2077".into(),
                     status_label: "Played today".into(),
                     action: Some(crate::builtin::library::MainAction::Running),
@@ -7916,7 +8042,7 @@ mod tests {
                 },
                 HomeCarouselCard {
                     app_id: 1145360,
-                    focus_id: Id::unique(("bp-recent", 1145360_u32)),
+                    focus_id: recent_game_focus_id(1145360),
                     title: "Hades".into(),
                     status_label: "2 days ago".into(),
                     action: Some(crate::builtin::library::MainAction::Play),
@@ -7929,7 +8055,7 @@ mod tests {
                 },
                 HomeCarouselCard {
                     app_id: 367520,
-                    focus_id: Id::unique(("bp-recent", 367520_u32)),
+                    focus_id: recent_game_focus_id(367520),
                     title: "Hollow Knight OST".into(),
                     status_label: "Soundtrack ready".into(),
                     action: Some(crate::builtin::library::MainAction::StorePage),
