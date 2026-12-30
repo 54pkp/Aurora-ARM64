@@ -399,7 +399,7 @@ pub(super) mod tests {
         let mut input = DraftTextInput::default();
         let mut batch = |events: Vec<Event>, accept| {
             let mut out = None;
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 if out.is_none() {
                     let (edits, reserved) = input.take_edits(ui.ctx(), accept);
                     let ops = edits.into_iter().map(|e| match e {
@@ -411,7 +411,8 @@ pub(super) mod tests {
                     )));
                     out = Some((ops, reserved, enter_left));
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame_output);
             out.unwrap()
         };
         let txt = |s: &str| Event::Text(s.into());

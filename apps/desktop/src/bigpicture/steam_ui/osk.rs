@@ -1682,7 +1682,7 @@ mod tests {
                 paint_host_cap(&p, rect, cap, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.5);
             }
         });
-        clipped_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut clipped_out);
         assert!(!clipped_out.shapes.is_empty());
         assert!(clipped_out.shapes.iter().all(|s| panel_clip.expand(1e-3).contains_rect(s.clip_rect)));
 
@@ -1706,7 +1706,7 @@ mod tests {
                 }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.5);
             }
         });
-        narrow_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut narrow_out);
         for (label, rect, placement) in [
             ("Caps", r_caps, SteamOskActionPlacement::LeftModifier),
             ("Backspace", r_bksp, SteamOskActionPlacement::RightModifier),
@@ -1744,7 +1744,7 @@ mod tests {
                         ui.painter(), screen, anchor, &variants, 7, s, first_key_row, &colors,
                     ));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let (row, cells) = layout.expect("extended row layout");
                 assert_eq!(cells.len(), variants.len());
                 assert!(screen.contains_rect(row));

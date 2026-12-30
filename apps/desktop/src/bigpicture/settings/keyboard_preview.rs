@@ -922,7 +922,7 @@ mod tests {
                     draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                     bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(actions.is_empty());
                 out.shapes
             };
