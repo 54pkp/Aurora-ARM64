@@ -1,7 +1,7 @@
 //! One explicit screenshot request, bound to the last live ROOT authority.
 //! Neither a renderer payload nor a compositor observation grants consent.
 use std::sync::{Mutex, OnceLock, MutexGuard};
-use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bigpicture::system::recording::RecordingScope;
@@ -26,6 +26,7 @@ pub(crate) struct Identity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ticket {
     pub(super) identity: Identity,
+    pub(super) launch: Instant,
     generation: u64,
     serial: u64,
     requested: Instant,
@@ -87,6 +88,7 @@ struct Route {
     serial: u64,
     admitted_serial: u64,
     current: Option<(Identity, Instant)>,
+    launch: Option<Instant>,
     pending: Option<Ticket>,
     active: Option<(Ticket, RecordingScope, Instant, ActivePath)>,
 }
@@ -95,17 +97,27 @@ impl Route {
     fn revoke(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.current = None;
+        self.launch = None;
         self.pending = None;
         self.active = None;
     }
 
+    #[cfg(test)]
     fn publish(&mut self, next: Option<Identity>, now: Instant) {
-        if self.current.map(|(identity, _)| identity) != next
+        let original = self.launch.filter(|_| self.current.map(|p| p.0) == next).unwrap_or(now);
+        self.publish_witnessed(next.map(|id| (id, original)), now);
+    }
+
+    fn publish_witnessed(&mut self, witness: Option<(Identity, Instant)>, now: Instant) {
+        let next = witness.map(|w| w.0);
+        let launch = witness.map(|w| w.1);
+        if self.launch != launch || self.current.map(|(identity, _)| identity) != next
             || self.current.is_some_and(|(_, seen)| now.saturating_duration_since(seen) >= ROOT_TTL)
         {
             self.revoke();
         }
         self.current = next.map(|identity| (identity, now));
+        self.launch = launch;
     }
 
     fn current_at(&self, now: Instant) -> Option<Identity> {
@@ -116,7 +128,12 @@ impl Route {
     fn stamp(&mut self, now: Instant) -> Option<PadStamp> {
         let identity = self.current_at(now)?;
         self.serial = self.serial.checked_add(1)?;
-        Some(PadStamp(Ticket { identity, generation: self.generation, serial: self.serial, requested: now }))
+        // A pad message can outlive a genuinely busy worker. Consume that
+        // physical press at its producer rather than replaying it when ROOT
+        // eventually dequeues it after completion.
+        if self.pending.is_some() || self.active.is_some() { self.admitted_serial = self.serial; }
+        Some(PadStamp(Ticket { identity, launch: self.launch?, generation: self.generation,
+            serial: self.serial, requested: now }))
     }
 
     #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
@@ -222,12 +239,12 @@ impl Route {
         true
     }
 
-    /// Retire expired authority. True means ROOT must show "unavailable"
-    /// rather than relying on the ordinary save worker to report the result.
-    fn expire(&mut self, now: Instant) -> bool {
+    /// Only the original expired ticket can supply ROOT's terminal. Native
+    /// workers report their own outcome (including an already committed save).
+    fn expire(&mut self, now: Instant) -> Option<Ticket> {
         if let Some(ticket) = self.pending && self.pending(now).is_none() {
             self.finish(ticket);
-            return true;
+            return Some(ticket);
         }
         if let Some((ticket, _, expires, path)) = self.active.as_ref() && now >= *expires {
             let (ticket, path) = (*ticket, *path);
@@ -235,9 +252,13 @@ impl Route {
             // Native jobs already have a scoped CaptureWorker. Its receipt
             // drain reports success, failure or timeout once even after route
             // expiry. Public receipts instead require a still-live Route.
-            return !matches!(path, ActivePath::Native);
+            return (!matches!(path, ActivePath::Native)).then_some(ticket);
         }
-        false
+        None
+    }
+
+    fn revoke_app(&mut self, stopped: u32) {
+        if self.current.is_some_and(|(id, _)| id.app == stopped) { self.revoke(); }
     }
 
     fn finish(&mut self, ticket: Ticket) {
@@ -305,9 +326,23 @@ pub(super) fn revoke() {
     if let Some(mut r)=try_route(){r.revoke();}
     else{DEFERRED_REVOKE.store(true,Ordering::Release);}
 }
-pub(super) fn publish(identity: Option<Identity>, now: Instant) {
-    if let Some(mut r)=try_route(){r.publish(identity,now);}
-    else if !publication_snapshot(now).is_some_and(|p|Some(p.ticket.identity)==identity){
+// Only ROOT publishes authority and retires game events. This mirror cannot
+// grant access: it distinguishes a sealed old writer from a sealed *other*
+// game's writer when ROOT is unable to take the nonblocking Route lock.
+static PUBLISHED_APP: AtomicU32 = AtomicU32::new(0);
+pub(super) fn revoke_stopped_game(stopped: u32) {
+    if let Some(mut r) = try_route() {
+        r.revoke_app(stopped);
+    } else if stopped != 0 && PUBLISHED_APP.load(Ordering::Acquire) == stopped {
+        DEFERRED_REVOKE.store(true, Ordering::Release);
+    }
+}
+pub(super) fn publish(witness: Option<(Identity, Instant)>, now: Instant) {
+    if let Some(mut r)=try_route(){
+        r.publish_witnessed(witness,now);
+        PUBLISHED_APP.store(witness.map_or(0, |(id,_)| id.app), Ordering::Release);
+    }
+    else if !publication_snapshot(now).is_some_and(|p|Some((p.ticket.identity,p.ticket.launch))==witness){
         // Unknown or changed ROOT while busy is revocation, never permission.
         DEFERRED_REVOKE.store(true,Ordering::Release);
     }
@@ -334,8 +369,8 @@ pub(crate) fn capture_guard_pad_stamp(hold: GuardHold) -> Option<PadStamp> {
 pub(super) fn admit_pad_stamp(stamp: PadStamp, now: Instant) -> bool {
     try_route().is_some_and(|mut r|r.admit(stamp,now))
 }
-pub(super) fn expire(now: Instant) -> bool {
-    try_route().is_some_and(|mut r| r.expire(now))
+pub(super) fn expire(now: Instant) -> Option<Ticket> {
+    try_route()?.expire(now)
 }
 pub(super) fn pending(now: Instant) -> Option<Ticket> {
     try_route()?.pending(now)
@@ -614,6 +649,170 @@ mod tests {
         assert!(route.allowed(next, &restarted_scope, later));
     }
 
+    #[test]
+    fn w53_shot_handoff_keeps_admitted_second_ticket() {
+        use crate::overlay::{claim_admitted_shot, drain_shot_workers, ShotClaim, ShotOrigin};
+        use crate::overlay::screenshot_receipts::{CaptureGate, CaptureKey, CaptureWorker};
+        let t = Instant::now();
+        let later = t + Duration::from_millis(375);
+        let id = identity();
+        let key = CaptureKey::for_game(id.app, model::account_id(id.owner), Some((id.app,t))).unwrap();
+        let mut route = Route::default();
+        let mut gate = CaptureGate::default();
+        let ctx = egui::Context::default();
+        let mut jobs = Vec::new();
+        route.publish_witnessed(Some((id,t)), t);
+        assert!(route.request(t));
+        let a = route.pending(t).unwrap();
+        assert_eq!(claim_admitted_shot(&mut gate,&jobs,a,key,t), ShotClaim::Ready);
+        assert!(route.begin(a,scope(),t));
+        let busy_press = route.stamp(t).unwrap(); // delivered to ROOT only after A sends
+        let (first, send_a) = CaptureWorker::new(key,t);
+        jobs.push((first,ShotOrigin::NativeGameFrame { ticket:a }));
+        assert!(drain_shot_workers(&mut jobs,&ctx,false,t,|old| route.finish(old)).is_empty());
+        assert_eq!(jobs.len(),1);
+        // No file is created, opened or persisted. The actual ROOT oneshot
+        // polled empty above, then the publisher produced its result.
+        let a_path = std::path::PathBuf::from("fixture-A.png");
+        send_a.send(Ok(a_path.clone())).unwrap();
+        route.finish(a);
+        assert!(!route.admit(busy_press,later)); // a delayed busy key is not a queue
+        let fresh = route.stamp(later).unwrap();
+        assert!(route.admit(fresh,later));
+        let b = route.pending(later).unwrap();
+        assert_ne!(b.request_id(),a.request_id());
+        assert_eq!(claim_admitted_shot(&mut gate,&jobs,b,key,later), ShotClaim::AwaitReceipt);
+        assert_eq!(route.pending(later),Some(b)); // original time/serial unchanged
+        let received = drain_shot_workers(&mut jobs,&ctx,false,later,|old| route.finish(old));
+        assert_eq!(received,vec![(key,ShotOrigin::NativeGameFrame { ticket:a },Ok(a_path))]);
+        assert_eq!(route.pending(later),Some(b));
+        assert_eq!(claim_admitted_shot(&mut gate,&jobs,b,key,later), ShotClaim::Ready);
+        assert!(route.begin(b,scope(),later));
+        let (second,send_b) = CaptureWorker::new(key,later);
+        jobs.push((second,ShotOrigin::NativeGameFrame { ticket:b }));
+        let b_path = std::path::PathBuf::from("fixture-B.png");
+        send_b.send(Ok(b_path.clone())).unwrap();
+        let received = drain_shot_workers(&mut jobs,&ctx,false,later,|old| route.finish(old));
+        assert_eq!(received,vec![(key,ShotOrigin::NativeGameFrame { ticket:b },Ok(b_path))]);
+        assert!(jobs.is_empty() && route.active.is_none());
+        assert!(!route.admit(fresh,later));
+        assert!(drain_shot_workers(&mut jobs,&ctx,false,later,|old| route.finish(old)).is_empty());
+        assert!(route.request(later));
+        let limited = route.pending(later).unwrap();
+        assert_eq!(claim_admitted_shot(&mut gate,&jobs,limited,key,later), ShotClaim::Unavailable);
+        for i in 1..=12 { route.publish_witnessed(Some((id,t)),later+ROOT_TICK*i); }
+        assert_eq!(route.expire(later+REQUEST_TTL), Some(limited)); // exactly once, not a new B
+        assert_eq!(route.expire(later+REQUEST_TTL), None);
+    }
+
+    #[test]
+    fn w53_shot_late_stop_and_terminal_notice_keep_original_scope() {
+        use crate::app::{ScreenshotFailureScope, Toast};
+        use crate::overlay::{HudQuiet, RootShotFeedback, ToastPlacement, accepts_stop, render_toasts_hud_view};
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        let start = Instant::now();
+        let id = identity();
+        let mut route = Route::default();
+        route.publish_witnessed(Some((id,start)),start);
+        assert!(route.request(start));
+        let a = route.pending(start).unwrap();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = id.owner;
+        state.launch_epoch = id.login;
+        state.playing = Some(id.app);
+        state.playing_revision = id.revision;
+        let game_a = Some((id.app,start));
+        let epochs = (id.login_generation,id.game_instance);
+        let proof = ScreenshotFailureScope::from_ticket(a.identity,a.request_id(),a.launch,&state,game_a,epochs).unwrap();
+        assert!(ScreenshotFailureScope::from_ticket(a.identity,0,a.launch,&state,game_a,epochs).is_none());
+        let next_start = start+Duration::from_millis(100);
+        assert!(ScreenshotFailureScope::from_ticket(a.identity,a.request_id(),a.launch,&state,Some((id.app,next_start)),epochs).is_none());
+        let b_app = id.app+1;
+        let id_b = Identity {app:b_app,revision:id.revision+1,game_instance:id.game_instance+1,..id};
+        let game_b = Some((b_app,next_start));
+        let b_epochs = (epochs.0,epochs.1+1);
+        fn has_text(s:&egui::Shape,title:&str)->bool {
+            match s {
+                egui::Shape::Text(t) => t.galley.job.text.contains(title),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s,title)),
+                _=>false,
+            }
+        }
+        for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::English] {
+            for zoom in [1.0,1.5] { for root in [true,false] {
+                state.playing=Some(id.app); state.playing_revision=id.revision;
+                let ctx = egui::Context::default();
+                ui::theme::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1400.0,840.0));
+                let make = |time| Toast::scoped_root_shot_for_test(proof,RootShotFeedback::CancelledAfterDispatch,lang,time);
+                let mut cards=vec![make(1.0),make(1.1)];
+                let title=cards[0].title.clone();
+                crate::shell::coalesce_feedback(&mut cards,2.0);
+                assert_eq!(cards.len(),1); assert_eq!(cards[0].until,6.0);
+                assert!(cards[0].display_parts(true).1.is_empty());
+                let paint = |cards:&mut Vec<Toast>,time| {
+                    let mut out=ctx.run_ui(egui::RawInput { time:Some(time), screen_rect:Some(screen), focused:true,..Default::default() }, |ui| {
+                        if root {
+                            crate::shell::render_controller_view_toasts_for_test(cards,ui.ctx(),1.0,true,time);
+                        } else {
+                            let hud=ToastPlacement::from_policy(ui.ctx().content_rect(),ToastCorner::TopRight,false);
+                            render_toasts_hud_view(HudQuiet::default().allowed(cards),true,true,ui.ctx(),
+                                &crate::overlay::Theme::default(),time,true,hud,true,false);
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    assert!(ctx.memory(|m| m.focused()).is_none());
+                    out.shapes.iter().any(|s| has_text(&s.shape,&title))
+                };
+                cards.retain(|c| c.screenshot_scope_current(&state,game_a,epochs));
+                let _=paint(&mut cards,2.0); // actual Area measurement
+                assert!(paint(&mut cards,2.1));
+                state.playing=Some(b_app);state.playing_revision=id_b.revision;
+                state.apply(&client::Event::GameStopped {app_id:id.app});
+                assert_eq!(state.playing,Some(b_app));
+                assert!(!accepts_stop(Some(b_app),Some(id.app),id.app));
+                cards.retain(|c| c.screenshot_scope_current(&state,game_b,b_epochs));
+                assert!(cards.is_empty()); // before deadline, neither surface can select its image/card
+                assert!(!paint(&mut cards,2.2));
+                // Neither a same-ID new launch nor a new login can adopt the
+                // old card, even when every other witness still looks right.
+                state.playing=Some(id.app);state.playing_revision=id.revision;
+                for (game,ep) in [(Some((id.app,next_start)),epochs),(game_a,(epochs.0+1,epochs.1)),
+                    (game_a,(epochs.0,epochs.1+1)),(None,epochs)] {
+                    assert!(!make(1.0).screenshot_scope_current(&state,game,ep));
+                }
+                state.steam_id = id.owner+1;
+                assert!(!make(1.0).screenshot_scope_current(&state,game_a,epochs));
+                state.steam_id = id.owner;
+                assert!(!paint(&mut cards,2.3));
+            }}
+        }
+        for public in [false,true] {
+            let b = Identity {include_ui:public,..id_b};
+            route.publish_witnessed(Some((b,next_start)),next_start);
+            assert!(route.request(next_start));
+            let ticket = route.pending(next_start).unwrap();
+            let s = RecordingScope {account:b.owner,app_id:b.app,session:b.revision,output:"fixture".into()};
+            let mut p=self::proof();
+            p.scope.app_id=b.app;p.scope.playing_revision=b.revision;
+            if public {assert!(route.begin_public(ticket,s,p,next_start));}
+            else {assert!(route.begin(ticket,s.clone(),next_start));}
+            route.revoke_app(id.app);
+            route.finish(a);
+            assert_eq!(route.active.as_ref().map(|a|a.0),Some(ticket));
+            if public {
+                assert!(route.accept_public(ticket,&RecordingScope {account:b.owner,app_id:b.app,session:b.revision,output:"fixture".into()},p,next_start));
+                assert!(route.consume_public_receipt(ticket,p,next_start));
+            } else {
+                assert!(route.allowed(ticket,&RecordingScope {account:b.owner,app_id:b.app,session:b.revision,output:"fixture".into()},next_start));
+            }
+            route.revoke_app(b.app);
+            assert!(route.active.is_none() && route.pending.is_none());
+        }
+    }
+
     fn public_identity() -> Identity { Identity { include_ui:true, ..identity() } }
     fn proof() -> PublicProof {
         PublicProof {
@@ -779,10 +978,10 @@ mod tests {
             now += ROOT_TICK;
         }
         let before = expires - Duration::from_millis(1);
-        assert!(!route.expire(before));
+        assert!(route.expire(before).is_none());
         assert!(route.allowed(ticket, &scope(), before));
 
-        assert!(!route.expire(expires)); // No competing ROOT failure toast.
+        assert!(route.expire(expires).is_none()); // No competing ROOT failure toast.
         assert!(route.active.is_none());
         assert!(!route.allowed(ticket, &scope(), expires));
         assert!(route.request(expires));
@@ -802,8 +1001,8 @@ mod tests {
             pending.publish(Some(identity()), now);
             now += ROOT_TICK;
         }
-        assert!(pending.expire(t + REQUEST_TTL));
-        assert!(!pending.expire(t + REQUEST_TTL));
+        assert!(pending.expire(t + REQUEST_TTL).is_some());
+        assert!(pending.expire(t + REQUEST_TTL).is_none());
 
         for saving in [false, true] {
             let mut public = Route::default();
@@ -820,8 +1019,8 @@ mod tests {
                 assert!(public.refresh_public(ticket, &scope(), proof(), now));
                 now += ROOT_TICK;
             }
-            assert!(public.expire(t + CAPTURE_TTL));
-            assert!(!public.expire(t + CAPTURE_TTL));
+            assert!(public.expire(t + CAPTURE_TTL).is_some());
+            assert!(public.expire(t + CAPTURE_TTL).is_none());
         }
     }
 
