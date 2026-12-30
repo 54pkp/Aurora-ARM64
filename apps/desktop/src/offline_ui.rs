@@ -1307,65 +1307,185 @@ pub(crate) fn connection_recovery_label(login: &LoginForm, current_owner: bool) 
     }
 }
 
+struct DesktopRecoveryControls {
+    actions: ConnectionActions,
+    auto: bool,
+    #[cfg(test)]
+    rows: Vec<egui::Rect>,
+}
+
+fn recovery_desktop_contents(
+    ui: &mut Ui,
+    t: &Theme,
+    factor: f32,
+    owner: bool,
+    offline_ready: bool,
+    auto: bool,
+    heading: &str,
+    subtitle: &str,
+    name: Option<&str>,
+    labels: [&str; 4],
+    unavailable: &str,
+) -> DesktopRecoveryControls {
+    let mut out = DesktopRecoveryControls {
+        actions: ConnectionActions::default(), auto,
+        #[cfg(test)]
+        rows: Vec::new(),
+    };
+    ui.label(w::text(icons::PLUGS, 32.0, t.away));
+    ui.add(egui::Label::new(w::text_bold(heading, 22.0 * factor, t.text)).wrap());
+    ui.add(egui::Label::new(w::text(subtitle, 13.5 * factor, t.text_dim)).wrap());
+    if let Some(name) = name {
+        ui.add(egui::Label::new(w::text_semibold(name, 14.0 * factor, t.text)).wrap());
+    }
+    ui.add_space(10.0);
+
+    for (choice, icon, label, primary) in [
+        (ConnectionChoice::Retry, Some(icons::REFRESH), labels[0], !offline_ready),
+        (ConnectionChoice::Offline, Some(icons::PLUGS), labels[1], true),
+        (ConnectionChoice::Back, None, labels[2], false),
+    ] {
+        if choice == ConnectionChoice::Offline && !offline_ready { continue; }
+        let label = icon.map_or_else(|| label.to_owned(), |icon| format!("{icon}  {label}"));
+        let fg = if primary { t.on_accent } else { t.text };
+        let bg = if primary { t.accent } else { t.raised };
+        let width = ui.available_width().max(1.0);
+        let response = ui.add_enabled(
+            owner || choice == ConnectionChoice::Back,
+            egui::Button::new(w::text_semibold(&label, 14.0 * factor, fg))
+                .wrap().fill(bg).min_size(vec2(width, 44.0)),
+        );
+        #[cfg(test)]
+        out.rows.push(response.rect);
+        if response.clicked() && ui.clip_rect().contains_rect(response.rect) {
+            out.actions.record(choice);
+        }
+    }
+
+    ui.add_space(8.0);
+    if offline_ready {
+        // Allocate the entire wrapped label/switch row as one exact hitbox.
+        // There is no overlapping, tiny nested switch action.
+        let label = labels[3];
+        let width = ui.available_width().max(1.0);
+        let ink = if owner { t.text_dim } else { t.text_faint };
+        let mut job = egui::text::LayoutJob::simple(
+            label.to_owned(), w::font(13.0 * factor), ink, (width - 68.0).max(1.0),
+        );
+        job.wrap.break_anywhere = true;
+        let galley = ui.painter().layout_job(job);
+        let height = (galley.size().y + 16.0).max(44.0);
+        let response = ui.add_enabled_ui(owner, |ui| {
+            ui.allocate_exact_size(vec2(width, height), Sense::click()).1
+        }).inner;
+        let rect = response.rect;
+        let switch = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 30.0, rect.center().y), vec2(40.0, 22.0),
+        );
+        if response.clicked() && ui.clip_rect().contains_rect(rect) {
+            out.auto = !out.auto;
+        }
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        if response.hovered() && owner {
+            p.rect_filled(rect, t.corner_small(), t.surface_hover);
+        }
+        if response.has_focus() && owner {
+            p.rect_stroke(rect, t.corner_small(), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        }
+        let fill = if out.auto { t.accent } else { t.raised };
+        p.rect_filled(switch, CornerRadius::same(11), if owner { fill } else { fill.gamma_multiply(0.5) });
+        let x = if out.auto { switch.right() - 11.0 } else { switch.left() + 11.0 };
+        p.circle_filled(egui::pos2(x, switch.center().y), 8.0, Color32::WHITE);
+        p.galley(egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        #[cfg(test)]
+        out.rows.push(rect);
+    } else {
+        ui.add(egui::Label::new(w::text(unavailable, 12.5 * factor, t.text_dim)).wrap());
+    }
+    out
+}
+
 /// Steam's "Connection error" window, in the sign-in window.
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
-    // The desktop dialog has only 472 logical points for the translated
-    // controls. Wrap the actions; do not expose actor/transport diagnostics.
     let Some(visit) = app.login.connection_visit() else { return };
+    let factor = crate::bigpicture::login::desktop_recovery_text_scale(&mut app.bigpicture);
     let who = recovery_account(app, &err.account);
     let owner = who.map(|a| a.steam_id);
-    let id = ("connection-recovery", visit, owner, err.offline_ready);
+    let name = who.map(|a| if a.persona_name.is_empty() { a.account_name.as_str() } else { a.persona_name.as_str() });
+    let subtitle = connection_recovery_label(&app.login, owner.is_some());
+    let id = ("connection-recovery", visit, owner, err.offline_ready, factor.to_bits());
     // login::show owns Escape, including repeat, IME, popup and focus guards.
-    let mut actions = ConnectionActions::default();
     let old_auto = app.prefs.auto_offline;
-    let mut auto = old_auto;
-    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+    let out = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(w::text(icons::PLUGS, 32.0, t.away));
-            ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
-            let subtitle = connection_recovery_label(&app.login, owner.is_some());
-            ui.add(egui::Label::new(w::text(subtitle, 13.5, t.text_dim)).wrap());
-            // Only a current local account may supply presentation text.
-            if let Some(account) = who {
-                let name = if account.persona_name.is_empty() { &account.account_name } else { &account.persona_name };
-                ui.add(egui::Label::new(w::text_semibold(name, 14.0, t.text)).truncate());
-            }
-            ui.add_space(10.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                let retry = if err.offline_ready { w::Kind::Secondary } else { w::Kind::Primary };
-                if ui.add_enabled_ui(owner.is_some(), |ui| w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), retry, w::Size::Md)).inner.clicked() {
-                    actions.record(ConnectionChoice::Retry);
-                }
-                if err.offline_ready
-                    && ui.add_enabled_ui(owner.is_some(), |ui| w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md)).inner.clicked()
-                {
-                    actions.record(ConnectionChoice::Offline);
-                }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    actions.record(ConnectionChoice::Back);
-                }
-            });
-            ui.add_space(12.0);
-            if err.offline_ready {
-                ui.horizontal(|ui| {
-                    ui.add_enabled(owner.is_some(), crate::builtin::settings::toggle(&mut auto));
-                    let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
-                    ui.add(egui::Label::new(w::text(label, 12.5, t.text_dim)).wrap());
-                });
-            } else {
-                ui.add(egui::Label::new(w::text(t!("Offline mode needs one online sign-in on this PC first."), 12.5, t.text_dim)).wrap());
-            }
-
-        });
-    });
-    if let Some(choice) = actions.choice() {
+            recovery_desktop_contents(
+                ui, t, factor, owner.is_some(), err.offline_ready, old_auto,
+                t!("Connection error"), subtitle, name,
+                [
+                    t!("Retry connection"), t!("Start in offline mode"), t!("Cancel"),
+                    t!("Next time, start in offline mode by itself when Steam can't be reached"),
+                ],
+                t!("Offline mode needs one online sign-in on this PC first."),
+            )
+        }).inner
+    }).inner;
+    if let Some(choice) = out.actions.choice() {
         choose_connection(app, err, visit, choice);
         ui.ctx().request_repaint();
-    } else if actions.is_empty() && auto != old_auto {
-        set_auto_offline_for_card(app, err, visit, auto);
+    } else if out.actions.is_empty() && out.auto != old_auto {
+        set_auto_offline_for_card(app, err, visit, out.auto);
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29h_desktop_offline_modal_scale_scroll_hit() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2};
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(472.0, 212.0));
+    let long = [
+        "Verbindung erneut versuchen und die bereits gespeicherten Einstellungen verwenden",
+        "接続を確認し、設定を変更せずオフラインモードで起動してください",
+        "取消并返回上一页",
+        "无法连接到 Steam 时，下次自动使用已验证的本地状态启动离线模式。请保留当前设置并返回。",
+    ];
+    for factor in [1.0, 1.25, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut point = None;
+        let mut initial_top = None;
+        let mut content = |events: Vec<Event>, requested_offset: Option<f32>, expected_auto: bool| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(viewport), events, ..Default::default() }, |ui| {
+                let mut scroll = egui::ScrollArea::vertical().id_salt("m29h-recovery-viewport").auto_shrink([false, false]);
+                if let Some(offset) = requested_offset { scroll = scroll.vertical_scroll_offset(offset); }
+                let rendered = scroll.show(ui, |ui| {
+                    let x = recovery_desktop_contents(ui, &Theme::default(), factor, true, true, false,
+                        "Verbindungsfehler", long[0], None, long, long[1]);
+                    assert_eq!(x.rows.len(), 4);
+                    assert!(x.rows.iter().all(|r| r.height() >= 44.0 && r.width() <= viewport.width()));
+                    assert!(x.actions.is_empty());
+                    assert_eq!(x.auto, expected_auto);
+                    let last = x.rows[3];
+                    if let Some(y) = initial_top {
+                        assert!(last.top() < y, "second paint must use the real scrolled geometry");
+                    } else {
+                        initial_top = Some(last.top());
+                    }
+                    point = ui.clip_rect().contains_rect(last).then(|| last.center());
+                });
+                assert!(rendered.content_size.y > viewport.height());
+            });
+            out.textures_delta.clear();
+            point
+        };
+        assert!(content(Vec::new(), None, false).is_none());
+        // ScrollArea clamps an explicit jump to its content bounds after
+        // measuring this pass. Assert the following paint, not the jump pass.
+        content(Vec::new(), Some(1000.0), false);
+        let p = content(Vec::new(), None, false).expect("auto row visible after scroll");
+        let edge = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        assert_eq!(content(vec![Event::PointerMoved(p), edge(true)], None, false), Some(p));
+        assert_eq!(content(vec![edge(false)], None, true), Some(p));
     }
 }
 
