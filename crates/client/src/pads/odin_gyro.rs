@@ -478,7 +478,7 @@ pub(super) mod evidence {
             // Conservative display-only acceptance: near 1 g, low angular
             // speed and bounded excursions from the initial resting pose.
             if (distance(g, [0.; 3]) - 1.).abs() > 0.05
-                || distance(rate, [0.; 3]) > 1.5
+                || distance(rate, [0.; 3]) > crate::pads::gyro::MAX_ZERO_RATE_DEG_S
                 || self.window.as_ref().is_some_and(|w| {
                     distance(w.first_rate, rate) > 0.5 || distance(w.first_g, g) > 0.02
                 })
@@ -528,6 +528,9 @@ pub(super) mod evidence {
     #[derive(Default)]
     pub(super) struct HostEvents {
         estimate: Estimate,
+        // Reader wakeups, empty polls and neutral placeholders cannot keep an
+        // activity-test calibration alive across a break in sensor reports.
+        test_last_source: Option<Instant>,
         generation: Option<u64>,
         last: Option<(Instant, u64)>,
         sample: Option<(OdinGyroSample, Instant)>, // sample and its exclusive deadline
@@ -540,7 +543,23 @@ pub(super) mod evidence {
             self.estimate.started.is_some()
         }
 
+        fn expire_test_source(&mut self, now: Instant) {
+            if self.test_last_source.is_some_and(|last|
+                now.checked_duration_since(last).is_none_or(|age| age >= GYRO_REPORT_MAX_AGE))
+            {
+                let requested = self.estimate.started;
+                self.estimate = Estimate::default();
+                if requested.is_some() {
+                    self.estimate.started = Some(now);
+                    self.estimate.interrupt(State::Waiting);
+                }
+                self.sample = None;
+                self.test_last_source = None;
+            }
+        }
+
         pub(super) fn control(&mut self, action: Action, now: Instant) -> State {
+            self.expire_test_source(now);
             let e = &mut self.estimate;
             e.expire(now);
             match action {
@@ -666,6 +685,12 @@ pub(super) mod evidence {
                     reports.discard_game_motion();
                 }
             } else {
+                self.expire_test_source(ready);
+                // A counter-only repeat proves the Deck target is still alive,
+                // not that its physical gyro is still producing new data.
+                if reports.single_source() && reports.event.is_some() {
+                    self.test_last_source = Some(ready);
+                }
                 self.estimate.observe(reports, since, ready);
             }
             if game && reports.single_source() && reports.game_trigger.is_some()
@@ -1762,6 +1787,29 @@ mod tests {
             Waiting
         );
         assert_eq!(t.action(Cancel), Idle);
+    }
+
+    #[test]
+    fn m27a_odin_activity_repeated_transport_cannot_keep_an_interrupted_bias() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        for neutral in [false, true] {
+            let mut t = Trial::new();
+            t.action(Start);
+            t.rest(121, 16);
+            assert!(matches!(t.action(Inspect), Applied { .. }));
+            // Hold the LAST raw gyro unchanged, advancing only the Deck sequence.
+            let last = if t.seq % 2 == 1 { [4, 4, 5] } else { [2, 4, 5] };
+            let held = if neutral { [0; 3] } else { last };
+            for _ in 0..14 { t.next(held, [0; 3], 10); }
+            assert!(matches!(t.action(Inspect), Applied { .. }));
+            t.next(held, [0; 3], 10);
+            assert_eq!(t.action(Inspect), Idle, "150 ms without new gyro data");
+            t.next([9, 4, 5], [0; 3], 10);
+            t.next([8, 4, 5], [0; 3], 10);
+            let raw = t.events.take(7, t.now).unwrap();
+            let scale = 2000. / 32768.;
+            assert_eq!(raw.degrees_per_second, [8. * scale, 5. * scale, -4. * scale]);
+        }
     }
 
     #[test]
