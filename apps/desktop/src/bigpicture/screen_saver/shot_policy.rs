@@ -73,7 +73,7 @@ impl Cache {
     }
     fn view(&self,scope:Option<ShotOwner>,now:Instant)->ShotView {
         if scope.is_none() || self.scope!=scope || self.revision==u64::MAX { return ShotView::default(); }
-        let fresh=self.sampled.is_some_and(|at|now.saturating_duration_since(at)<MAX_AGE);
+        let fresh=self.sampled.is_some_and(|at|now.checked_duration_since(at).is_some_and(|age|age<MAX_AGE));
         let saving=self.pending.is_some_and(|t|Some(t.scope)==scope && t.revision==self.revision && t.saving);
         let mode=self.observed.filter(|_|fresh || self.failed || saving).map(|p|p.mode);
         ShotView { mode, busy:self.pending.is_some(), saving, failed:self.failed, revision:self.revision,
@@ -82,7 +82,7 @@ impl Cache {
     fn begin_read(&mut self,now:Instant)->Option<(Ticket,Work)> {
         let scope=self.scope?;
         if self.revision==u64::MAX || self.pending.is_some()
-            || self.last_attempt.is_some_and(|at|now.saturating_duration_since(at)<POLL) {return None;}
+            || self.last_attempt.is_some_and(|at|now.checked_duration_since(at).is_some_and(|age|age<POLL)) {return None;}
         let ticket=Ticket{scope,revision:self.revision,saving:false,wanted:None};
         self.pending=Some(ticket);self.last_attempt=Some(now);Some((ticket,Work::Read))
     }
@@ -288,5 +288,23 @@ mod tests{
         assert_eq!(disk.get(),Some(before));
         assert!(commit_with(before,after,||disk.get(),||Some(after)).is_none());
         assert_eq!(commit_with(before,after,||disk.get(),||{disk.set(Some(after));Some(after)}),Some(after));
+    }
+    #[test]
+    fn m27y_saver_shot_policy_rejects_future_witness_and_stale_confirmation(){
+        let now=Instant::now();
+        let future=now+Duration::from_secs(1);
+        let a=ShotOwner::synthetic(11,1);
+        let mut cache=Cache::default();
+        cache.bind(Some(a));
+        let (read,_)=cache.begin_read(future).unwrap();
+        let general=Policy{mode:ShotMode::General,..Policy::initial(a.owner)};
+        cache.finish(read,Some(general),future);
+        // Future witness relative to `now` must never be treated as fresh/confirmed.
+        let view=cache.view(Some(a),now);
+        assert_eq!(view.confirmed,None);
+        assert_eq!(view.mode,None);
+        // At `future`, the confirmation is valid until MAX_AGE elapses.
+        assert_eq!(cache.view(Some(a),future).confirmed,Some(ShotMode::General));
+        assert_eq!(cache.view(Some(a),future+MAX_AGE).confirmed,None);
     }
 }
