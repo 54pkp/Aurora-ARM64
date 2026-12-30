@@ -16,9 +16,11 @@ pub(in crate::bigpicture) struct Editor {
     input: Option<(u64, osk::OskInput)>,
     opened: u64,
     target: Id,
+    viewport: egui::ViewportId,
     // Local to this exact editor. Retained across keyboard reflow, not visits.
     scroll_y: f32,
     blurred: Option<BlurCursor>,
+    concealed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +37,23 @@ pub(in crate::bigpicture) fn focus_only_blur(ctx: &Context) -> bool {
         && ctx.input(|i| i.viewport().minimized != Some(true))
 }
 
+fn drain_reply_events(ctx: &Context) {
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+        egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut
+        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete | egui::Key::Home | egui::Key::End
+            | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown, .. }
+    )));
+}
+
 impl Editor {
+    fn retire_occluded_input(&mut self, draft: &str, cursor: Option<osk::ActivityCursor>) {
+        self.keyboard.retire_occluded_activity_input();
+        self.keyboard.sync_target(self.target, draft);
+        if let Some(cursor) = cursor {
+            self.keyboard.restore_activity_cursor(draft, cursor);
+        }
+    }
+
     fn pause_focus(&mut self, ctx: &Context, draft: &str) {
         if self.blurred.is_none() {
             self.blurred = Some(BlurCursor { target: self.target, viewport: ctx.viewport_id(),
@@ -183,7 +201,7 @@ impl Actions {
         keyboard.discard_presses();
         ctx.data_mut(|d| d.insert_temp(context_witness(target), true));
         self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target,
-            scroll_y: 0.0, blurred: None });
+            viewport: ctx.viewport_id(), scroll_y: 0.0, blurred: None, concealed: false });
     }
     pub(in crate::bigpicture) fn pause_editor_focus(&mut self, ctx: &Context) {
         if let Some(editor) = self.editor.as_mut() {
@@ -223,134 +241,175 @@ impl Actions {
     }
 
     fn draw_editor_inner(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id, detail: bool) {
+        self.draw_reply_frame(bp, ui, f.view, f.s, &f.t, f.now, scope, detail);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_reply_frame(
+        &mut self, bp: &mut BigPicture, ui: &mut Ui, view: Rect, scale: f32,
+        theme: &ui::Theme, now: f64, scope: Id, detail: bool,
+    ) {
         let Some(ed) = self.editor.as_mut() else { return; };
-        // Keep the same context without retaining a borrow of the parent UI
-        // across new_child's mutable access.
         let ctx = &ui.ctx().clone();
-        let frame = ctx.cumulative_frame_nr();
-        let bounds = f.view.intersect(ui.clip_rect());
-        let stable = ctx.current_pass_index() == 0 && !ctx.will_discard();
-        // Home keeps its scoped field and caret. Detail is positioned from
-        // the actual current keyboard paint below, never the predicted dock.
-        let home_field = (!detail).then(|| editor_field(ctx,bounds,f.s,&ed.keyboard)).flatten();
-        if !bounds.is_finite() || !bounds.is_positive() || !f.s.is_finite() || f.s <= 0.0
-            || (!detail && home_field.is_none())
+        if ed.viewport != ctx.viewport_id()
+            || ctx.data(|d| d.get_temp::<bool>(context_witness(ed.target))) != Some(true)
         {
-            if stable {
-                self.editor=None;
-                self.advance();
-                ctx.input_mut(|i| i.events.retain(|e| !matches!(e,egui::Event::Text(_)
-                    | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
-                bp.focus.current=Some(scope.with(("thread-action-card","reply")));
-                bp.focus.take_press();
-                bp.recording_fresh_a=false;
-                ctx.request_repaint();
-            }
+            ed.input = None;
             return;
         }
-        let input = ed.input.take().filter(|(n, _)| *n == frame).map(|(_, e)| e);
+        let frame = ctx.cumulative_frame_nr();
+        let bounds = view.intersect(ui.clip_rect());
+        let stable = ctx.current_pass_index() == 0 && !ctx.will_discard();
         let presented = ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99;
+        let input = ed.input.take().filter(|(n, _)| *n == frame).map(|(_, e)| e);
         if stable && focus_only_blur(ctx) {
             ed.pause_focus(ctx, &self.draft);
         }
         let focused = ed.keyboard.accepts_input(ctx);
-        let owned = stable && presented && frame > ed.opened && input.is_some()
+        let routed = stable && presented && frame > ed.opened && input.is_some()
             && focused && ed.blurred.is_none();
         let input = input.unwrap_or_default();
-        let before = self.draft.clone();
-        let before_edit = ed.keyboard.activity_cursor(ed.target,&self.draft);
-        // This visit-local field does not issue a launcher clipboard request
-        // or accept a delayed provider reply. Physical Text/IME uses the local
-        // editor only. A Paste event has no current scoped provider proof here.
+        let before_edit = ed.keyboard.activity_cursor(ed.target, &self.draft);
+        if !bounds.is_finite() || !bounds.is_positive() || !scale.is_finite() || scale <= 0.0 {
+            drain_reply_events(ctx);
+            if stable {
+                ed.concealed = true;
+                ed.retire_occluded_input(&self.draft, before_edit);
+                if routed && input.back {
+                    self.close_reply_editor(bp, ctx, scope, before_edit, false);
+                }
+            }
+            bp.focus.take_press();
+            return;
+        }
+
+        // Home keeps its single-line geometry; Detail uses this pass's real
+        // dock, including the current candidate strip and popup footprint.
+        let home_field = (!detail).then(|| editor_field(ctx, bounds, scale, &ed.keyboard)).flatten();
+        let owned = routed && !ed.concealed;
+        let mut draft = self.draft.clone();
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
         if owned {
-            // Even on Back, let the IME owner see the frame before stripping
-            // text. A coalesced preedit/cancel belongs to the composition,
-            // not the editor below it. The overlay owns that cancellation.
-            ed.keyboard.route_activity_ime(ctx,ed.target);
+            // The spelling strip can change the *same* pass's dock. Stage
+            // physical changes without publishing them to the editor draft.
+            ed.keyboard.route_activity_ime(ctx, ed.target);
         }
         if owned && !input.back && !input.toggle {
-            osk::edit_template_search_physical(&mut ed.keyboard, &mut self.draft, ctx,
+            osk::edit_template_search_physical(&mut ed.keyboard, &mut draft, ctx,
                 i18n::language() == i18n::Lang::SimplifiedChinese);
         } else {
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Ime(_))));
+            drain_reply_events(ctx);
         }
-        let p=ui.painter().with_clip_rect(bounds);
-        p.rect_filled(bounds, 0.0, Color32::from_rgb(21,28,38));
-        // Home retains its field geometry. Detail uses the actual painted
-        // keyboard and a wrapped galley after applying this frame's edits.
-        if let Some((field,inner)) = home_field {
-            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-            if stable && presented && focused && bounds.contains_rect(inner) {
-                ed.keyboard.observe_activity_selection(ctx,ed.target);
-                ed.resume_focus(ctx,&self.draft);
-            }
-            osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
-                f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
-        }
-        ed.keyboard.field_rect=home_field.map(|(field,_)| field);
-        ed.keyboard.sync_target(ed.target,&self.draft);
-        let composing=ed.keyboard.composing();
-        let before_overlay = ed.keyboard.activity_cursor(ed.target,&self.draft);
-        let mut child=ui.new_child(egui::UiBuilder::new().id_salt(ed.target).max_rect(bounds));
+
+        let p = ui.painter().with_clip_rect(bounds);
+        p.rect_filled(bounds, 0.0, Color32::from_rgb(21, 28, 38));
+        ed.keyboard.field_rect = home_field.map(|(field, _)| field);
+        ed.keyboard.sync_target(ed.target, &draft);
+        let composing = ed.keyboard.composing();
+        let before_overlay = ed.keyboard.activity_cursor(ed.target, &draft);
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(ed.target).max_rect(bounds));
         child.set_clip_rect(bounds);
-        let ops=osk::draw_overlay(&mut ed.keyboard, &child, &f.t, f.s, bounds, f.now,
-            t!("Done"), if owned { input } else { Default::default() });
-        // Detail owns the actual painted keyboard region, not an estimated
-        // field that can change the auto-dock decision on the next pass.
-        let detail_field = detail.then(|| osk::painted_keyboard_rect(ctx))
-            .flatten().and_then(|keyboard| super::activity_compose_rects(bounds, keyboard, f.s, false));
-        if stable && presented && focused && detail_field.is_some_and(|(_, inner, _)| bounds.contains_rect(inner)) {
-            ed.keyboard.observe_activity_selection(ctx,ed.target);
-            ed.resume_focus(ctx,&self.draft);
-        }
-        let single=ops.len()==1;
-        let mut close=false;
-        let mut apply=false;
-        if owned {
-            for op in ops {
-                let out=osk::apply_overlay_action(&mut ed.keyboard,&mut self.draft,op,Some(LIMIT),false);
-                if out.hide { close=true; break; }
-                let field_painted = reply_field_painted(detail, home_field.is_some(), detail_field.is_some());
-                let review = field_painted && reply_review_allowed(out.submitted, single, composing,
-                    ed.keyboard.composing(), before == self.draft, ed.keyboard.physical_draft_frame(ctx));
-                if review { apply=true; break; }
-                // Never use out.request_paste/copy/cut: no current provider receipt.
+        let overlay_input = if owned { input } else {
+            osk::OskInput { back: routed && input.back, ..Default::default() }
+        };
+        let previous_keyboard = osk::painted_keyboard_rect(ctx);
+        let ops = osk::draw_overlay(&mut ed.keyboard, &child, theme, scale, bounds, now, t!("Done"), overlay_input);
+        // This context's keyboard receipt is scoped by viewport and paint
+        // pass. Never borrow a last-frame estimate or the other layout.
+        let keyboard = osk::painted_keyboard_rect(ctx).filter(|_| previous_keyboard.is_none());
+        let detail_field = if detail {
+            keyboard.and_then(|dock| super::activity_compose_rects(bounds, dock, scale, false))
+                .map(|(field, inner, _)| (field, inner))
+        } else { None };
+        let contains_ink = |(_, inner): (Rect, Rect)| inner.width() >= 4.0 && inner.height() >= 4.0 && bounds.contains_rect(inner)
+            && ctx.content_rect().contains_rect(inner)
+            && keyboard.is_some_and(|dock| !dock.intersect(inner).is_positive());
+        let home_field = home_field.filter(|field| contains_ink(*field));
+        let detail_field = detail_field.filter(|field| contains_ink(*field));
+        let field_painted = reply_field_painted(detail, home_field.is_some(), detail_field.is_some());
+        let committed_pass = stable && !ctx.will_discard();
+        let visible = committed_pass && presented && focused && field_painted;
+        // Back never borrows a field witness. On an occluded frame only this
+        // exact Back can dismiss; the overlay still handles its own layers.
+        let mut close = committed_pass && routed && (input.back || (owned && input.toggle))
+            && ops.contains(&osk::OverlayAction::Hide);
+        let mut apply = false;
+        if visible {
+            let reappeared = std::mem::replace(&mut ed.concealed, false);
+            ed.keyboard.observe_activity_selection(ctx, ed.target);
+            if reappeared {
+                ed.keyboard.discard_presses();
+                ed.keyboard.cancel_confirm();
+                // Observe may replace an expired selection-surface stamp.
+                if let Some(saved) = before_edit { ed.keyboard.restore_activity_cursor(&self.draft, saved); }
             }
-        } else { ed.keyboard.discard_presses(); }
-        if self.draft.chars().count()>LIMIT || self.draft.len()>4000 {
-            self.draft=before.clone();
-            ed.keyboard.sync_target(ed.target,&self.draft);
-            if let Some(saved)=before_edit { ed.keyboard.restore_activity_cursor(&self.draft,saved); }
-            ed.keyboard.discard_presses();
-            self.feedback=Some("Reply is too long.");
+            ed.resume_focus(ctx, &self.draft);
+            if owned && !close {
+                let single = ops.len() == 1;
+                for op in ops {
+                    let out = osk::apply_overlay_action(&mut ed.keyboard, &mut draft, op, Some(LIMIT), false);
+                    if out.hide { close = true; break; }
+                    if reply_review_allowed(out.submitted, single, composing,
+                        ed.keyboard.composing(), self.draft == draft, ed.keyboard.physical_draft_frame(ctx))
+                    {
+                        apply = true;
+                        break;
+                    }
+                    // No literal clipboard operation has a scoped provider receipt here.
+                }
+                if draft.chars().count() > LIMIT || draft.len() > 4000 {
+                    ed.keyboard.sync_target(ed.target, &self.draft);
+                    if let Some(saved) = before_edit { ed.keyboard.restore_activity_cursor(&self.draft, saved); }
+                    ed.keyboard.discard_presses();
+                    self.feedback = Some("Reply is too long.");
+                } else {
+                    self.draft = draft;
+                }
+            }
+        } else if stable && !close {
+            ed.concealed = true;
+            ed.retire_occluded_input(&self.draft, before_edit);
         }
-        if let Some((field, inner, _)) = detail_field {
-            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-            let blink = if paint::is_reduced_motion_ctx(ctx) || ((f.now * 2.0) as u64).is_multiple_of(2) {
+        if let Some((field, inner)) = home_field {
+            p.rect_filled(field, 4.0 * scale, Color32::from_rgb(43, 53, 67));
+            osk::paint_single_line_selection(&p, inner, &self.draft, t!("Reply"), w::font(18.0 * scale), theme,
+                now, true, ed.keyboard.caret, ed.keyboard.activity_selection_range(&self.draft));
+        }
+        if let Some((field, inner)) = detail_field {
+            p.rect_filled(field, 4.0 * scale, Color32::from_rgb(43, 53, 67));
+            let blink = if paint::is_reduced_motion_ctx(ctx) || ((now * 2.0) as u64).is_multiple_of(2) {
                 1.0
             } else { 0.25 };
             paint_wrapped_reply(
-                &p, inner, &self.draft, w::font((18.0*f.s).min(inner.height()*0.76)),
-                f.t.text, f.t.text_faint, f.t.accent, blink, ed.keyboard.caret,
+                &p, inner, &self.draft, w::font((18.0 * scale).min(inner.height() * 0.76)),
+                theme.text, theme.text_faint, theme.accent, blink, ed.keyboard.caret,
                 ed.keyboard.activity_selection_range(&self.draft), &mut ed.scroll_y,
             );
         }
-        // draw_overlay alone decides whether B dismisses a popup, candidate,
-        // emoji board or this OSK. An empty action list is not a second Back.
         if close || apply {
-            self.cursor = before_overlay.filter(|c| c.current(&self.draft))
-                .or_else(|| ed.keyboard.activity_cursor(ed.target,&self.draft));
-            self.editor=None;
-            self.advance();
-            bp.focus.current=Some(scope.with(("thread-action-card",if apply && valid_reply(&self.draft) {"prepare"} else {"reply"})));
-            bp.focus.by_pointer=false;
-            bp.focus.moved=true;
-            bp.recording_fresh_a=false;
-            ctx.request_repaint();
+            let cursor = if close && !visible { before_edit } else {
+                before_overlay.filter(|c| c.current(&self.draft))
+                    .or_else(|| ed.keyboard.activity_cursor(ed.target, &self.draft))
+            };
+            self.close_reply_editor(bp, ctx, scope, cursor, apply);
         }
         bp.focus.take_press();
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    fn close_reply_editor(
+        &mut self, bp: &mut BigPicture, ctx: &Context, scope: Id,
+        cursor: Option<osk::ActivityCursor>, review: bool,
+    ) {
+        self.cursor = cursor;
+        self.editor = None;
+        self.advance();
+        bp.focus.current = Some(scope.with(("thread-action-card",
+            if review && valid_reply(&self.draft) { "prepare" } else { "reply" })));
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.recording_fresh_a = false;
+        ctx.request_repaint();
     }
 }
 
@@ -801,6 +860,96 @@ fn w53_thread_reply_preserves_committed_selection_but_retires_preedit_on_blur() 
             assert!(ed.keyboard.activity_selection_range(&state.draft).is_none());
         });
         textures.finish(&mut out);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_thread_reply_never_edits_until_actual_field_visible() {
+    use crate::bigpicture::{osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin};
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, ImeEvent, Key, Modifiers, RawInput, ViewportId};
+    let original = "A中文字B";
+    let selection = osk::ActivityCursor::capture(original, 1, Some(4), false);
+    let commit = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+    let text = |s: &str| Event::Text(s.into());
+    let preedit = |s: &str| Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None });
+    let repeat = || Event::Key { key: Key::Backspace, physical_key: Some(Key::Backspace),
+        pressed: true, repeat: true, modifiers: Modifiers::NONE };
+
+    for scale in [1.0, 1.42, 1.5] {
+        for dock_top in [false, true] {
+            for detail in [false, true] {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let theme = ui::Theme::default();
+                let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+                let clip_y = if dock_top { bounds.top() } else { bounds.bottom() - 4.0 };
+                let tiny = Rect::from_min_size(pos2(0.0, clip_y), vec2(bounds.width(), 4.0));
+                let scope = Id::new(("fixture-reply", dock_top, detail));
+                let mut reply = Actions::default();
+                reply.draft = original.into();
+                reply.cursor = Some(selection);
+                let position = if dock_top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom };
+                let new_text = if dock_top { "✓" } else { "新" };
+                for (step, clip, events, button, expected, concealed) in [
+                    (0, bounds, vec![], None, original.to_owned(), false),
+                    (1, bounds, vec![], None, original.to_owned(), false),
+                    (2, bounds, vec![preedit("preedit")], None, original.to_owned(), false),
+                    (3, tiny, vec![commit("不可见"), text("不可见"), text("blind"), repeat()], Some(Press::Rt), original.to_owned(), true),
+                    (4, tiny, vec![text("again"), repeat()], Some(Press::Y), original.to_owned(), true),
+                    (5, bounds, vec![commit("late"), text("late"), text("reopen")], Some(Press::X), original.to_owned(), false),
+                    (6, bounds, vec![text(new_text)], None, format!("A{new_text}B"), false),
+                    (7, tiny, vec![text("do not change")], Some(Press::B), format!("A{new_text}B"), true),
+                ] {
+                    let now = 1.0 + step as f64;
+                    let mut input = RawInput { screen_rect: Some(bounds), time: Some(now),
+                        focused: true, events, ..Default::default() };
+                    let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+                    viewport.native_pixels_per_point = Some(scale);
+                    viewport.focused = Some(true);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        ui.set_clip_rect(clip);
+                        if step == 0 {
+                            reply.open_editor(&ctx, scope);
+                            let ed = reply.editor.as_mut().unwrap();
+                            ed.keyboard.apply_preferences(OskPreferences { position, ..Default::default() });
+                            ed.keyboard.restore_activity_cursor(original, selection);
+                        }
+                        let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
+                        reply.route_editor(&ctx, &mut presses);
+                        assert!(presses.is_empty());
+                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
+                        assert_eq!(reply.draft, expected, "step={step} scale={scale} top={dock_top} detail={detail}");
+                        assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+                        assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Ime(_)))));
+                        if step == 7 {
+                            assert!(reply.editor.is_none());
+                            assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+                        } else {
+                            let ed = reply.editor.as_ref().unwrap();
+                            if step > 0 {
+                                assert_eq!(ed.concealed, concealed, "step={step} detail={detail}");
+                            }
+                            if (1..=5).contains(&step) {
+                                assert_eq!(ed.keyboard.activity_cursor(ed.target, original), Some(selection));
+                            }
+                            if step == 1 {
+                                let actual = osk::painted_keyboard_rect(&ctx).expect("real keyboard paint");
+                                assert_eq!(actual.center().y < bounds.center().y, dock_top);
+                            }
+                        }
+                    });
+                    textures.finish(&mut out);
+                }
+            }
+        }
     }
 }
 
