@@ -54,7 +54,7 @@ fn current_group(state: &State, group: u64) -> Option<&model::ChatGroup> {
 /// preserves line breaks for message bodies, but a run of blank lines in a
 /// name can consume a card or review's whole title budget before any identity
 /// appears. Allow the existing measured layout to wrap visible words instead.
-fn voice_identity(raw: &str) -> String {
+pub(super) fn voice_identity(raw: &str) -> String {
     let name = super::chat_history::sanitize_display_text(raw);
     if name.trim() == name && !name.contains("  ")
         && !name.chars().any(|ch| ch != ' ' && ch.is_whitespace())

@@ -66,6 +66,7 @@ impl View {
 pub(super) enum Action {
     Mute(VoiceCallScope),
     Leave(VoiceCallScope),
+    OpenParty(VoiceCallScope),
     Review(VoiceInviteTicket),
 }
 
@@ -85,6 +86,11 @@ impl Action {
                 Some(Resolved::Mute(scope)),
             (Self::Leave(expected), View::Call(scope)) if expected == scope =>
                 Some(Resolved::Leave(scope)),
+            (Self::OpenParty(expected), View::Call(scope)) if expected == scope => {
+                let CallTarget::Room { group, .. } = scope.target else { return None; };
+                let route = VoiceRoute::Group(group);
+                steam_ui::voice_route_available(state, route).then_some(Resolved::Review(route))
+            }
             (Self::Review(expected), View::Incoming(tickets)) if tickets.contains(&expected) => {
                 let route = VoiceRoute::Friends(Some(expected.peer));
                 steam_ui::voice_route_available(state, route).then_some(Resolved::Review(route))
@@ -253,21 +259,15 @@ fn call_name(state: &State, target: CallTarget) -> Option<String> {
     match target {
         CallTarget::Friend(peer) if state.friends.get(&peer) == Some(&Relationship::Friend) =>
             Some(state.persona(peer).display_name()),
-        CallTarget::Room { group, room } => {
-            let group = state.chat_groups.get(&group).filter(|g| g.id == group)?;
-            let room = steam_ui::unique_group_voice_channels(group).find(|c| c.id == room)?;
-            let name = room.name.trim();
-            if name.is_empty() { return None; }
-            let group = group.name.trim();
-            Some(if group.is_empty() { name.to_owned() } else { format!("{group} · {name}") })
-        }
+        CallTarget::Room { group, room } =>
+            crate::bigpicture::screens::qam_party_name(state, group, room),
         _ => None,
     }
 }
 
 pub(super) fn paint(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
-    view: &View, state: &State, now: f64, presented: bool, can_act: bool,
+    view: &View, state: &State, now: f64, presented: bool, can_act: bool, can_open_page: bool,
 ) -> Option<Action> {
     match view {
         View::Call(scope) => {
@@ -277,14 +277,41 @@ pub(super) fn paint(
             if let Some(name) = call_name(state, scope.target) {
                 qa_caption(rows, &name);
             }
-            let muted = if current.muted { t!("Muted") } else { "" };
+            let party_call = matches!(scope.target, CallTarget::Room { .. });
+            let media = crate::bigpicture::screens::qam_party_media(state, *scope);
+            // Reconnecting or retired rooms keep revoke and Leave, not the
+            // previous live room's microphone or headphone status.
+            let muted = if current.muted && (!party_call || media.is_some()) { t!("Muted") } else { "" };
             let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
                 t!("Microphone mute"), muted, true, presented, can_act);
             let feedback = leave_feedback(rows.ui, *scope, now);
             let leave = action_row(rows, gestures, owner, Action::Leave(*scope),
                 t!("Leave voice chat"), "", !feedback.is_some_and(|status| status.pending), presented, can_act);
             if let Some(status) = feedback { qa_caption(rows, status.label); }
-            mute.or(leave)
+            // Leave stays above optional media details even at 150% and after
+            // room retirement. Navigation uses the existing QAM return owner;
+            // opening the page never accepts, joins or unmutes a call.
+            let party = if party_call {
+                let action = Action::OpenParty(*scope);
+                let open = if can_open_page && action.resolve(state).is_some() {
+                    action_row(rows, gestures, owner, action,
+                        t!("People in voice chat"), "", true, presented, can_act)
+                } else { None };
+                if let Some((output, speaker)) = media {
+                    qa_caption(rows, &output);
+                    if let Some(speaker) = speaker {
+                        let rect = rows.next_rect(26.0);
+                        let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
+                        let color = SteamSkinPalette::steam_deck_dark().accent_blue;
+                        let text = crate::bigpicture::paint::layout_line(&p, &speaker,
+                            ui::widgets::font_medium(16.0 * rows.s), color, rect.width());
+                        let at = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), text.size()).min;
+                        p.galley(at - text.rect.min.to_vec2(), text, color); // private display name, no QA label
+                    }
+                }
+                open
+            } else { None };
+            mute.or(leave).or(party)
         }
         View::Incoming(tickets) => {
             let mut selected = None;
@@ -438,6 +465,117 @@ mod tests {
                 Event::PointerMoved(point), cursor(false)]), None, "leaving the row revokes the contact");
             assert_eq!(frame(2, next, true, false, down()), None);
             assert_eq!(frame(2, next, true, false, up()), Some(Action::Leave(next)), "next fresh contact remains usable");
+        }
+    }
+
+    fn party_fixture() -> (State, VoiceCallScope) {
+        let (mut s, session) = session();
+        let scope = with_call(&mut s, session, 10, CallPhase::InCall);
+        s.launch_epoch = 3;
+        s.chat_groups.insert(20, model::ChatGroup { id: 20, name: "Test party".into(),
+            rooms: vec![model::ChatRoomChannel { id: 31, name: "Studio".into(), voice_allowed: true,
+                ..Default::default() }], ..Default::default() });
+        s.voice_settings.output_volume = 1.0;
+        s.voice_settings.readback.session = Some(session);
+        s.voice_settings.readback.output_device.verified_route = Some((scope, "synthetic-out".into()));
+        let peer = model::account_to_steam_id(3);
+        s.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: peer, stream_revision: 9, talking: true, ..Default::default() });
+        s.personas.insert(peer, model::Persona { steam_id: peer, name: "Synthetic member ".repeat(30),
+            ..Default::default() });
+        (s, scope)
+    }
+
+    #[test]
+    fn w52_party_overlay_follows_member_and_route_not_cached_channel() {
+        use crate::bigpicture::screens::qam_party_media as media;
+        let (mut s, scope) = party_fixture();
+        let peer = s.voice.call.as_ref().unwrap().people[0].clone();
+        let first = media(&s, scope).unwrap();
+        assert!(first.1.unwrap().contains("Synthetic member"));
+        assert!(first.0.contains(t!("On")));
+        let second = model::account_to_steam_id(4);
+        s.personas.insert(second, model::Persona { steam_id: second, name: "Second member".into(),
+            ..Default::default() });
+        s.voice.call.as_mut().unwrap().people[0].steam_id = second;
+        assert_eq!(media(&s, scope).unwrap().1, Some(format!("{}: Second member", t!("Talking"))));
+        s.voice.call.as_mut().unwrap().people.push(model::voice::Participant {steam_id: second, ..peer.clone()});
+        assert_eq!(media(&s, scope).unwrap().1, None, "ambiguous duplicate is not a speaker");
+        s.voice.call.as_mut().unwrap().people = vec![peer];
+        s.voice.call.as_mut().unwrap().deaf = true;
+        assert_eq!(media(&s, scope), Some((t!("Sound off").to_owned(), None)));
+        s.voice.call.as_mut().unwrap().deaf = false;
+        let new_target = CallTarget::Room {group: 20, room: 32};
+        let next = VoiceCallScope { generation: 11, target: new_target, ..scope };
+        s.voice.call.as_mut().unwrap().target = new_target;
+        s.voice_call_scope = Some(next);
+        s.chat_groups.get_mut(&20).unwrap().rooms[0].id = 32;
+        assert!(Action::OpenParty(scope).resolve(&s).is_none());
+        assert!(media(&s, scope).is_none());
+        assert!(media(&s, next).unwrap().1.is_none(), "retired route cannot light the next room");
+        s.voice_settings.readback.output_device.verified_route = Some((next, "synthetic-new".into()));
+        assert!(media(&s, next).unwrap().1.is_some());
+        s.chat_groups.get_mut(&20).unwrap().rooms.clear();
+        assert!(media(&s, next).is_none(), "retired membership has safety controls but no media");
+        assert!(matches!(Action::Leave(next).resolve(&s), Some(Resolved::Leave(live)) if live == next));
+        s.voice_session_scope = None;
+        assert!(Action::OpenParty(next).resolve(&s).is_none());
+    }
+
+    #[test]
+    fn w52_party_overlay_actual_paint_at_150_and_back_to_game_or_launcher() {
+        use crate::bigpicture::{BigPicture, Page, PictureSurface, QamVoiceReturn,
+            publish_qam_configure_generation, quick_access::{QuickAccess, Section, SteamRailTab}};
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 720.));
+        for native in [false, true] {
+            let (mut s, scope) = party_fixture();
+            if native { s.playing = Some(19); s.playing_revision = 5; }
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            let mut gestures = Gestures::default();
+            let theme = super::super::Theme::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.surface = if native { PictureSurface::Drawer } else { PictureSurface::Launcher };
+            if native { publish_qam_configure_generation(&ctx, Some(12)); }
+            let old_page = bp.page();
+            let before = s.voice.clone();
+            let action = Action::OpenParty(scope);
+            focus.current = Some(action.id());
+            for activate in [false, true] {
+                let mut out = ctx.run_ui(RawInput {screen_rect:Some(bounds),focused:true,..Default::default()}, |ui| {
+                    focus.begin(ui, None, activate);
+                    let mut rows = DrawerRows {ui, focus:&mut focus, theme:&theme, clip:bounds,
+                        span:egui::Rangef::new(32., 344.), y:20., s:1.5,
+                        active:true,place:crate::bigpicture::focus::Place::Page,open_style:true};
+                    let picked = paint(&mut rows, &mut gestures, Id::new("test-party-view"),
+                        &View::Call(scope), &s, 0., true, true, true);
+                    if !activate { assert!(picked.is_none()); return; }
+                    assert_eq!(picked, Some(action));
+                    let Some(Resolved::Review(route)) = action.resolve(&s) else {panic!("missing group navigation")};
+                    let origin = bp.begin_qam_voice(&s, rows.ui.ctx(), route, 1.).expect("QAM to current group");
+                    assert_eq!(bp.page(), Page::Voice(scope.session, VoiceRoute::Group(20)));
+                    let mut drawer = QuickAccess::new(0., Section::Friends);
+                    drawer.steam_mode = true;
+                    drawer.sync_voice_view(Some(View::Call(scope)));
+                    drawer.select_steam_tab(SteamRailTab::Voice);
+                    let visit = drawer.visit;
+                    bp.qam_voice_return = Some(QamVoiceReturn {drawer, origin});
+                    assert!(bp.return_to_qam_from_voice(&s, rows.ui.ctx(), 2.), "physical B return owner");
+                    assert_eq!(bp.page(), old_page);
+                    let restored = bp.quick_access.as_ref().expect("original QAM");
+                    assert!(restored.voice_active && restored.visit > visit);
+                });
+                out.textures_delta.clear();
+                let talk = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with(t!("Talking")) => Some(t),
+                    _ => None,
+                }).expect("verified live speaker highlight");
+                assert!(talk.galley.elided, "real long-name text must fit at 150%");
+                assert!(talk.galley.size().x <= 313.);
+            }
+            assert_eq!(s.voice, before, "navigation and B never dial, leave, mute or join");
         }
     }
 

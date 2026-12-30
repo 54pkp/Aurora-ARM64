@@ -3019,16 +3019,20 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
     Some(result)
 }
 
-fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
-    person: &model::voice::Participant) -> &'static str {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParticipantActivity { InCall, Muted, NoMic, Talking }
+
+fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
+    person: &model::voice::Participant) -> ParticipantActivity {
+    use ParticipantActivity::*;
     if call.phase != CallPhase::InCall || call_scope(state) != Some(scope) {
-        return t!("In voice chat");
+        return InCall;
     }
     let own = person.steam_id == state.steam_id;
     // Listening and emitting audio are independent. Remote playback mute
     // is a local preference; it never becomes the remote microphone state.
-    if if own { call.muted } else { person.muted } { t!("Muted") }
-    else if !own && person.no_mic { t!("Microphone unavailable") }
+    if if own { call.muted } else { person.muted } { Muted }
+    else if !own && person.no_mic { NoMic }
     else if person.talking
         && if own { call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
             && activity_route_current(state, scope, true) }
@@ -3036,8 +3040,56 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
             && !state.voice_settings.muted_for_me(person.steam_id)
             && audible_gain(state.voice_settings.output_volume)
             && audible_gain(state.voice_settings.volume_of(person.steam_id))
-            && activity_route_current(state, scope, false) } { t!("Talking") }
-    else { t!("In voice chat") }
+            && activity_route_current(state, scope, false) } { Talking }
+    else { InCall }
+}
+
+fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
+    person: &model::voice::Participant) -> &'static str {
+    match participant_activity(state, scope, call, person) {
+        ParticipantActivity::InCall => t!("In voice chat"),
+        ParticipantActivity::Muted => t!("Muted"),
+        ParticipantActivity::NoMic => t!("Microphone unavailable"),
+        ParticipantActivity::Talking => t!("Talking"),
+    }
+}
+
+// QAM and the full group page must use the same single-line room identity,
+// physical route receipts and speaking predicate. No second voice session.
+pub(in crate::bigpicture) fn qam_party_name(state: &State, group: u64, room: u64) -> Option<String> {
+    let channel = super::group_voice::current_room(state, group, room)?;
+    let name = super::group_voice::room_display_name(channel);
+    Some(match super::group_voice::current_group_display_name(state, group) {
+        Some(group) => format!("{group} · {name}"),
+        None => name,
+    })
+}
+
+pub(in crate::bigpicture) fn qam_party_media(state: &State, scope: VoiceCallScope)
+    -> Option<(String, Option<String>)>
+{
+    if !matches!(scope.target, CallTarget::Room { .. }) { return None; }
+    let output = call_playback_readout(state, scope)?.label();
+    let call = state.voice.call.as_ref()?;
+    if !call.people.iter().any(|p| p.talking) { return Some((output, None)); }
+    let mut unique = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for p in &call.people {
+        if !unique.insert(p.steam_id) { ambiguous.insert(p.steam_id); }
+    }
+    let mut speakers = call.people.iter().filter(|p| p.talking && p.steam_id != 0
+        && !ambiguous.contains(&p.steam_id)
+        && participant_activity(state, scope, call, p) == ParticipantActivity::Talking);
+    let speaking = speakers.next().map(|first| {
+        let name = if first.steam_id == state.steam_id { t!("You").to_owned() }
+            else { super::group_voice::voice_identity(&state.persona(first.steam_id).display_name()) };
+        let extra = speakers.count();
+        let mut label = t!("Talking").to_owned();
+        if !name.is_empty() { label.push_str(": "); label.push_str(&name); }
+        if extra > 0 { label.push_str(&format!(" (+{extra})")); }
+        label
+    });
+    Some((output, speaking))
 }
 
 fn participant_sound_status(state: &State, call: &Call,
