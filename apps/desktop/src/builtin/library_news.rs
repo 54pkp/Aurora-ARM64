@@ -585,11 +585,31 @@ impl Library {
     }
 
     fn live_news_account(&self, state: &client::State) -> bool {
-        crate::offline_ui::session_owner(state).is_some()
+        state.online()
+            && crate::offline_ui::session_owner(state).is_some()
             && self.egui.as_ref().is_some_and(|ctx| ctx.data(|d| {
                 d.get_temp::<(u64, String)>(news_scope_id()).is_some_and(|(owner, cc)|
                     owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))
             }))
+    }
+
+    fn retire_active_news_scope(&mut self) {
+        let Some(ctx) = self.egui.clone() else { return };
+        let had_scope = ctx.data_mut(|d| {
+            let had = d.remove_temp::<(u64, String)>(news_scope_id()).is_some();
+            if had {
+                d.remove::<(AppId, usize, String)>(reader_anchor_id());
+                d.remove::<NewsFrameReads>(news_reads_id());
+                d.remove_temp::<NewsRequests>(news_requests_id());
+            }
+            had
+        });
+        if had_scope {
+            self.reader = None;
+            self.events.clear();
+            self.players.clear();
+            ctx.request_repaint();
+        }
     }
 
     // Steam Home currently has a legacy Vec + loading bool model. Obtain the
@@ -729,6 +749,7 @@ impl Library {
     /// minute while the page is open. The last number stays meanwhile.
     pub(super) fn current_players(&mut self, id: AppId) -> Option<u32> {
         const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+        if id == 0 { return None; }
         let Some(ctx) = self.egui.clone() else { return None };
         if self.players.get(&id).is_none_or(|(asked, _)| asked.elapsed() >= EVERY) {
             let slot = self.players.get(&id).map(|(_, s)| s.clone()).unwrap_or_default();
@@ -746,6 +767,10 @@ impl Library {
     }
 
     pub(super) fn flush_news_requests(&mut self, account: u64, account_country: &str) {
+        if account == 0 {
+            self.retire_active_news_scope();
+            return;
+        }
         let (Some(rt), Some(ctx)) = (self.rt.clone(), self.egui.clone()) else { return };
         let country = news_country(account_country);
         let (changed, jobs) = ctx.data_mut(|d| {
@@ -923,6 +948,8 @@ impl Library {
         self.bind_news_language(i18n::language().steam_name());
         if crate::offline_ui::session_owner(ctx.state).is_some() && ctx.state.online() {
             self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
+        } else {
+            self.retire_active_news_scope();
         }
         if !self.live_news_scope(ctx.state) {
             self.reader = None;
@@ -1746,4 +1773,61 @@ fn library_news_detail_lifts_age_cutoff_while_home_whats_new_preserves_it() {
     let (desktop_home, desktop_loading) = lib.home_whats_new_posts(&[553420]);
     assert!(!desktop_loading);
     assert!(desktop_home.is_empty());
+}
+
+#[test]
+fn w53_news_offline_switch_retires_scope_and_cross_account_cache() {
+    let ctx = egui::Context::default();
+    let language = i18n::language().steam_name();
+    let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+    lib.bind_news_language(language);
+
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "player_a".into();
+    state.steam_id = 76561198000000101;
+    state.country = "US".into();
+    state.link = client::Link::Online;
+    ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, "US".to_owned())));
+
+    let now = news_unix_now();
+    lib.events.insert(553420, Arc::new(Mutex::new(EventState::ready(vec![
+        sample_news_event("gid-a", "Account A News", now),
+    ]))));
+    lib.players.insert(553420, (Instant::now(), Arc::new(Mutex::new(Some(4321)))));
+    lib.reader = Some(Reader { app: 553420, index: 0 });
+    ctx.data_mut(|d| d.insert_temp(reader_anchor_id(), (553420u32, 0usize, "gid-a".to_owned())));
+
+    assert!(lib.live_news_scope(&state));
+    assert_eq!(lib.events(553420).unwrap()[0].gid, "gid-a");
+    assert_eq!(lib.current_players(553420), Some(4321));
+    // Switching to another app while pending must never inherit the previous app's player count or news.
+    assert_eq!(lib.current_players(440), None);
+    assert_eq!(lib.current_players(0), None);
+    assert!(lib.events(440).is_none());
+    let (valid, _, _, _, articles) = lib.home_news_observation(&state);
+    assert!(valid && articles.iter().any(|(app, _, gid)| *app == 553420 && gid == "gid-a"));
+
+    // Transitioning offline immediately invalidates live scope and Home observation.
+    state.link = client::Link::Offline;
+    assert!(!lib.live_news_scope(&state));
+    assert_eq!(lib.home_news_observation(&state), (false, false, false, false, vec![]));
+
+    // Retiring the active scope clears cached news, player counts, reader, and pending requests
+    // so an offline or switched account cannot observe Account A's cached data.
+    lib.retire_active_news_scope();
+    assert!(lib.reader.is_none());
+    assert!(lib.events.is_empty());
+    assert!(lib.players.is_empty());
+    assert!(ctx.data(|d| d.get_temp::<(u64, String)>(news_scope_id())).is_none());
+    assert!(ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id())).is_none());
+    assert!(ctx.data(|d| d.get_temp::<(AppId, usize, String)>(reader_anchor_id())).is_none());
+    assert!(ctx.data(|d| d.get_temp::<NewsRequests>(news_requests_id())).is_none());
+
+    // Account B offline sees no leaked events or player count from Account A.
+    state.account = "player_b".into();
+    state.steam_id = 76561198000000202;
+    assert!(!lib.live_news_scope(&state));
+    assert!(lib.events(553420).is_none());
+    assert_eq!(lib.current_players(553420), None);
 }
