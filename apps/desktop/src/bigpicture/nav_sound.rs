@@ -99,6 +99,8 @@ impl InputEpoch {
             epoch: self.0.clone(),
             generation: self.0.load(Ordering::Acquire),
             master_generation,
+            navigation_frame: None,
+            focus_generation: None,
         }
     }
 
@@ -118,9 +120,34 @@ struct InputPermit {
     epoch: Arc<AtomicU64>,
     generation: u64,
     master_generation: u64,
+    navigation_frame: Option<u64>,
+    focus_generation: Option<u64>,
 }
 
 impl InputPermit {
+    fn with_navigation(mut self, frame: u64, focus_generation: u64) -> Self {
+        self.navigation_frame = Some(frame);
+        self.focus_generation = Some(focus_generation);
+        self
+    }
+
+    fn same_navigation_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.epoch, &other.epoch) && self.generation == other.generation
+            && self.master_generation == other.master_generation
+            && self.focus_generation == other.focus_generation
+            && self.navigation_frame.is_some() && other.navigation_frame.is_some()
+    }
+
+    fn same_navigation(&self, other: &Self) -> bool {
+        self.same_navigation_owner(other) && self.navigation_frame == other.navigation_frame
+    }
+
+    fn independent_navigation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.epoch, &other.epoch)
+            && self.navigation_frame.is_some() && other.navigation_frame.is_some()
+            && self.navigation_frame != other.navigation_frame
+    }
+
     fn current(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation
     }
@@ -258,10 +285,11 @@ fn set_input_policy_observing_master(
     // Retire already admitted audio on a newly observed veto, even when no
     // later key attempts a cue. Local focus/privacy gates affect only this owner.
     let master_generation = observe_master(policy);
+    let focus_generation = input_focus_generation();
     ctx.data_mut(|d| {
         let epoch = d.get_temp_mut_or_insert_with(id, InputEpoch::default);
         epoch.observe(policy);
-        let permit = epoch.permit(master_generation);
+        let permit = epoch.permit(master_generation).with_navigation(frame, focus_generation);
         d.insert_temp(input_policy_id(), InputPolicy { viewport, pass, frame, policy, permit });
         d.insert_temp(generic_focus_policy_id(), policy);
         let revision = d.get_temp::<u64>(revision_id).unwrap_or(0).wrapping_add(1);
@@ -628,6 +656,28 @@ fn observe_master_policy(policy: PlaybackPolicy) -> u64 {
     shared_mailbox().observe_master_policy(policy)
 }
 
+fn input_focus_generation() -> u64 {
+    // Synthetic UI tests never touch the process-wide sound worker or mailbox.
+    #[cfg(test)]
+    { 0 }
+    #[cfg(not(test))]
+    { shared_mailbox().focus_generation.load(Ordering::Acquire) }
+}
+
+/// Retire only traversal feedback from a departed foreground. Never cancel
+/// an accepted Back/Confirm/TabSwitch that caused the actual transition.
+pub(super) fn retire_foreground_focus_feedback() {
+    #[cfg(not(test))]
+    shared_mailbox().revoke_focus();
+}
+
+/// The actual directional edge must have changed a settled logical target.
+/// An initial real movement may select the first target; an automatic
+/// restore with no direction, a boundary, or a disappeared target is silent.
+pub(super) fn verified_focus_move<T: Eq>(directional: bool, moved: bool, before: Option<T>, after: Option<T>) -> bool {
+    directional && moved && after.is_some() && before != after
+}
+
 fn master_blocks(policy: PlaybackPolicy) -> bool {
     // ui_nav_sounds also encodes a local ownership veto at existing call sites.
     // Do not mistake an inactive surface for a system-wide settings change.
@@ -813,6 +863,7 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 /// rapid alternating inputs.
 pub(crate) struct RateLimiter {
     last_played: Option<(Cue, Instant)>,
+    last_owner: Option<InputPermit>,
     last_per_cue: [Option<Instant>; 4],
     focus_window: [Option<Instant>; MAX_FOCUS_CUES_PER_WINDOW],
     focus_head: usize,
@@ -824,6 +875,7 @@ impl Default for RateLimiter {
     fn default() -> Self {
         Self {
             last_played: None,
+            last_owner: None,
             last_per_cue: [None; 4],
             focus_window: [None; MAX_FOCUS_CUES_PER_WINDOW],
             focus_head: 0,
@@ -854,9 +906,24 @@ impl RateLimiter {
     }
 
     fn can_allow(&self, cue: Cue, now: Instant) -> bool {
+        self.can_allow_with_navigation(cue, now, false)
+    }
+
+    fn can_allow_item(&self, item: &QueuedCue, now: Instant) -> bool {
+        let pair = self.last_owner.as_ref().zip(item.owner.as_ref());
+        if item.cue == Cue::FocusMove && self.last_played.is_some_and(|(cue, _)| cue == Cue::FocusMove)
+            && pair.is_some_and(|(last, next)| last.same_navigation(next)) {
+            return false;
+        }
+        let independent = item.cue == Cue::FocusMove
+            && pair.is_some_and(|(last, next)| last.independent_navigation(next));
+        self.can_allow_with_navigation(item.cue, now, independent)
+    }
+
+    fn can_allow_with_navigation(&self, cue: Cue, now: Instant, independent: bool) -> bool {
         // 1. Per-cue debounce prevents alternating-cue bursts from bypassing
         //    each cue's minimum interval.
-        if let Some(prev_same_at) = self.last_per_cue[cue.index()] {
+        if !independent && let Some(prev_same_at) = self.last_per_cue[cue.index()] {
             if now.saturating_duration_since(prev_same_at) < cue.min_interval() {
                 return false;
             }
@@ -865,7 +932,7 @@ impl RateLimiter {
         // 2. Focus-move ticks also respect FOCUS_DEBOUNCE after any other cue
         //    so a scroll tick right after confirm/tab doesn't overlap/crackle,
         //    while distinct action cues remain immediately responsive after focus.
-        if let Some((prev_cue, prev_at)) = self.last_played {
+        if !independent && let Some((prev_cue, prev_at)) = self.last_played {
             let elapsed = now.saturating_duration_since(prev_at);
             let min_gap = if prev_cue == cue {
                 cue.min_interval()
@@ -891,7 +958,17 @@ impl RateLimiter {
         if !self.can_allow(cue, now) {
             return false;
         }
+        self.record(cue, now, None)
+    }
+
+    fn allow_item(&mut self, item: &QueuedCue, now: Instant) -> bool {
+        if !self.can_allow_item(item, now) { return false; }
+        self.record(item.cue, now, item.owner.clone())
+    }
+
+    fn record(&mut self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
         self.last_played = Some((cue, now));
+        self.last_owner = owner;
         self.last_per_cue[cue.index()] = Some(now);
         if cue == Cue::FocusMove {
             Self::record_in_window(&mut self.focus_window, &mut self.focus_head, now);
@@ -1047,12 +1124,52 @@ struct QueuedCue {
     cue: Cue,
     queued_at: Instant,
     generation: u64,
+    focus_generation: u64,
     owner: Option<InputPermit>,
 }
 
+impl QueuedCue {
+    fn same_navigation(&self, other: &Self) -> bool {
+        self.cue == other.cue && self.owner.as_ref().zip(other.owner.as_ref())
+            .is_some_and(|(left, right)| left.same_navigation(right))
+    }
+
+    fn independent_navigation(&self, other: &Self) -> bool {
+        self.owner.as_ref().zip(other.owner.as_ref())
+            .is_some_and(|(left, right)| left.independent_navigation(right))
+    }
+}
+
+/// At most two pending items. A verified adjacent movement may wait behind
+/// its predecessor, never extend the predecessor's age or create an unbounded
+/// high-rate queue. Unowned/ambiguous repeated input keeps the prior coalescer.
+#[derive(Default)]
+struct PendingCues {
+    head: Option<QueuedCue>,
+    successor: Option<QueuedCue>,
+}
+
+impl PendingCues {
+    fn as_ref(&self) -> Option<&QueuedCue> { self.head.as_ref() }
+    fn is_none(&self) -> bool { self.head.is_none() }
+    fn take(&mut self) -> Option<QueuedCue> {
+        let first = self.head.take();
+        self.head = self.successor.take();
+        first
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&QueuedCue) -> bool) {
+        if self.successor.as_ref().is_some_and(|item| !keep(item)) { self.successor = None; }
+        if self.head.as_ref().is_some_and(|item| !keep(item)) { self.head = self.successor.take(); }
+    }
+    fn includes(&self, item: &QueuedCue) -> bool {
+        [&self.head, &self.successor].into_iter().flatten().any(|old| old.same_navigation(item))
+    }
+}
+
 struct Mailbox {
-    pending: Mutex<Option<QueuedCue>>,
+    pending: Mutex<PendingCues>,
     generation: AtomicU64,
+    focus_generation: AtomicU64,
     limiter: Mutex<RateLimiter>,
     backoff: Mutex<FailureBackoff>,
     available: AtomicBool,
@@ -1062,8 +1179,9 @@ struct Mailbox {
 impl Mailbox {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(None),
+            pending: Mutex::new(PendingCues::default()),
             generation: AtomicU64::new(0),
+            focus_generation: AtomicU64::new(0),
             limiter: Mutex::new(RateLimiter::default()),
             backoff: Mutex::new(FailureBackoff::default()),
             available: AtomicBool::new(true),
@@ -1084,6 +1202,8 @@ impl Mailbox {
 
     fn authorized(&self, item: &QueuedCue) -> bool {
         self.master_generation() == item.generation
+            && (item.cue != Cue::FocusMove
+                || self.focus_generation.load(Ordering::Acquire) == item.focus_generation)
             && item.owner.as_ref().is_none_or(InputPermit::current)
     }
 
@@ -1095,10 +1215,15 @@ impl Mailbox {
         // Invalidate even if the worker already took the item or holds the
         // queue lock. Restoring an audible policy never revives the old item.
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut pending) = self.pending.try_lock()
-            && pending.as_ref().is_some_and(|item| !self.authorized(item))
-        {
-            *pending = None;
+        if let Ok(mut pending) = self.pending.try_lock() {
+            pending.retain(|item| self.authorized(item));
+        }
+    }
+
+    fn revoke_focus(&self) {
+        self.focus_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut pending) = self.pending.try_lock() {
+            pending.retain(|item| self.authorized(item));
         }
     }
 
@@ -1127,7 +1252,9 @@ impl Mailbox {
             || self.master_generation(),
             |owner| owner.master_generation,
         );
-        let item = QueuedCue { cue, queued_at: admitted_at, generation, owner };
+        let focus_generation = owner.as_ref().and_then(|permit| permit.focus_generation)
+            .unwrap_or_else(|| self.focus_generation.load(Ordering::Acquire));
+        let item = QueuedCue { cue, queued_at: admitted_at, generation, focus_generation, owner };
         if !self.available.load(Ordering::Acquire) || !self.playable(&item, now) {
             return false;
         }
@@ -1139,19 +1266,27 @@ impl Mailbox {
         if let Ok(mut pending) = self.pending.try_lock() {
             // A waiting repeat must neither move the head's timestamp nor
             // replace a live action. A stale or revoked slot holds no claim.
-            if !self.authorized(&item)
-                || pending.as_ref().is_some_and(|old| {
-                    self.playable(old, now) && (cue == Cue::FocusMove || cue == old.cue)
-                })
-            {
+            if !self.authorized(&item) { return false; }
+            pending.retain(|old| self.playable(old, now));
+            if pending.includes(&item) { return false; }
+            let append = cue == Cue::FocusMove && pending.successor.is_none()
+                && pending.as_ref().is_some_and(|old| old.independent_navigation(&item));
+            if !append && pending.as_ref().is_some_and(|old| cue == Cue::FocusMove || cue == old.cue) {
                 return false;
             }
             match self.limiter.try_lock() {
-                Ok(limiter) if limiter.can_allow(cue, now) => {}
+                Ok(limiter) if limiter.can_allow_item(&item, now) => {}
                 _ => return false,
             }
             let notify = pending.is_none();
-            *pending = Some(item);
+            if append {
+                pending.successor = Some(item);
+            } else {
+                // Preserve existing action priority; an incidental focus move
+                // under the same logical ROOT input is not a separate action.
+                pending.head = Some(item);
+                pending.successor = None;
+            }
             if notify {
                 self.wake.notify_one();
             }
@@ -1166,7 +1301,7 @@ impl Mailbox {
     fn admit_playback(&self, item: &QueuedCue, now: Instant) -> bool {
         self.limiter
             .lock()
-            .is_ok_and(|mut limiter| self.playable(item, now) && limiter.allow(item.cue, now))
+            .is_ok_and(|mut limiter| self.playable(item, now) && limiter.allow_item(item, now))
     }
 }
 
@@ -1273,7 +1408,10 @@ fn worker_loop(mailbox: &'static Mailbox) {
 /// volume; non-blocking, debounced/coalesced, and silently backs off if
 /// PipeWire is temporarily unavailable.
 pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
-    if !policy.allows_playback() { return false; }
+    if !policy.allows_playback() {
+        if master_blocks(policy) { observe_master_policy(policy); }
+        return false;
+    }
     let direct = DIRECT_INPUT.with(|slot| slot.borrow().clone());
     if let Some(direct) = direct
         && direct.ctx.cumulative_frame_nr() == direct.frame
@@ -1399,6 +1537,91 @@ mod tests {
             assert_eq!(mailbox.master_generation(), unrelated.master_generation);
         });
         assert!(cues.is_empty());
+    }
+
+    #[test]
+    fn w52_verified_focus_move_rejects_boundaries_and_automatic_corrections_but_keeps_first_real_edge() {
+        assert!(!verified_focus_move(false,true,Some(1),Some(2)));
+        assert!(!verified_focus_move(true,false,Some(1),Some(2)));
+        assert!(!verified_focus_move(true,true,Some(1),Some(1)));
+        assert!(!verified_focus_move(true,true,Some(1),None));
+        assert!(verified_focus_move(true,true,None,Some(1)));
+        assert!(verified_focus_move(true,true,Some(1),Some(2)));
+        assert!(verified_focus_move(true,true,Some(2),Some(3)));
+    }
+
+    #[test]
+    fn w52_two_independent_navigation_frames_survive_without_duplicate_tick_or_timestamp_rewrite() {
+        let mb = Mailbox::new();
+        let epoch = InputEpoch::default();
+        let t = Instant::now();
+        let step = |frame| epoch.permit(mb.master_generation())
+            .with_navigation(frame, mb.focus_generation.load(Ordering::Acquire));
+        let dt = Duration::from_micros(8_333);
+        assert!(mb.try_enqueue_owned(Cue::FocusMove, t, Some(step(9))));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t + dt/2,Some(step(9))));
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t + dt,Some(step(10))));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t + dt*2,Some(step(11))));
+        let first=mb.pending.lock().unwrap().take().unwrap();
+        let second=mb.pending.lock().unwrap().take().unwrap();
+        assert_eq!((first.queued_at,second.queued_at),(t,t+dt));
+        assert!(mb.admit_playback(&first,t+dt));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t+dt,Some(step(9))));
+        assert!(mb.admit_playback(&second,t+dt*2));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t+dt*2,Some(step(10))));
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t+dt*3,Some(step(11))));
+    }
+
+    #[test]
+    fn w52_foreground_retirement_invalidates_queued_or_taken_moves_but_preserves_terminal_action() {
+        let mb=Mailbox::new();
+        let owner=InputEpoch::default();
+        let t=Instant::now();
+        let permit=|frame|owner.permit(mb.master_generation())
+            .with_navigation(frame,mb.focus_generation.load(Ordering::Acquire));
+        let old=permit(1);
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t,Some(old.clone())));
+        let active=mb.pending.lock().unwrap().take().unwrap();
+        assert!(mb.try_enqueue_owned(Cue::Back,t,Some(permit(2))));
+        let waiting=permit(3);
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t+Duration::from_millis(8),Some(waiting.clone())));
+        {
+            let pending=mb.pending.lock().unwrap();
+            mb.revoke_focus(); // even when a worker holds the queue
+            assert!(mb.authorized(pending.as_ref().unwrap()));
+            assert!(!mb.authorized(pending.successor.as_ref().unwrap()));
+        }
+        assert!(!mb.authorized(&active));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t+Duration::from_millis(9),Some(waiting)));
+        let back=mb.pending.lock().unwrap().take().unwrap();
+        assert_eq!(back.cue,Cue::Back);
+        assert!(mb.admit_playback(&back,t+Duration::from_millis(10)));
+        let stale=mb.pending.lock().unwrap().take().unwrap();
+        assert!(!mb.admit_playback(&stale,t+Duration::from_millis(11)));
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t+Duration::from_millis(12),Some(permit(4))));
+        mb.revoke_master();
+        assert!(mb.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn w52_verified_navigation_burst_still_respects_hard_budget() {
+        let mb=Mailbox::new();
+        let owner=InputEpoch::default();
+        let t=Instant::now();
+        for i in 0..MAX_FOCUS_CUES_PER_WINDOW {
+            let at=t+Duration::from_micros(8_333*i as u64);
+            let ticket=owner.permit(mb.master_generation())
+                .with_navigation(i as u64,mb.focus_generation.load(Ordering::Acquire));
+            assert!(mb.try_enqueue_owned(Cue::FocusMove,at,Some(ticket)));
+            let item=mb.pending.lock().unwrap().take().unwrap();
+            assert!(mb.admit_playback(&item,at));
+        }
+        let too_soon=owner.permit(mb.master_generation())
+            .with_navigation(90,mb.focus_generation.load(Ordering::Acquire));
+        assert!(!mb.try_enqueue_owned(Cue::FocusMove,t+Duration::from_millis(55),Some(too_soon)));
+        let later=owner.permit(mb.master_generation())
+            .with_navigation(91,mb.focus_generation.load(Ordering::Acquire));
+        assert!(mb.try_enqueue_owned(Cue::FocusMove,t+BURST_WINDOW+Duration::from_millis(1),Some(later)));
     }
 
     #[test]
