@@ -2214,6 +2214,31 @@ mod tests {
     }
 
     #[test]
+    fn m28y_manual_pause_survives_new_admission_and_readout_refresh() {
+        let mut state = session();
+        let held = fold_holds([(42, HoldTag::Paused)]);
+        let paused = HoldTag::Paused.label();
+
+        // A scheduler wake can publish another admitted job (or wait for
+        // the library refresh). Neither is a resume receipt for our hold.
+        for (mode, queue) in [
+            (SnapshotMode::Ready, vec![]),
+            (SnapshotMode::CatalogPending, vec![43]),
+            (SnapshotMode::Ready, vec![43]),
+            (SnapshotMode::Ready, vec![]),
+        ] {
+            state.download_queue = queue.clone();
+            let rows = project_with_queue(&state, &held, None, mode, &queue,
+                |_| unreachable!(), |_| unreachable!());
+            let observed = read(&rows);
+            assert_eq!(observed.iter().filter(|(title, _)| *title == "#42").count(), 1);
+            assert!(observed.iter().any(|(title, value)| *title == "#42" && *value == paused));
+            assert_eq!(state.download_queue, queue);
+            assert_eq!(held.get(&42), Some(&HoldTag::Paused));
+        }
+    }
+
+    #[test]
     fn ordinary_queue_hold_overlap_keeps_held_row_and_queue_order() {
         let mut state = session();
         let mixed = [8, 2, 5, 2];
