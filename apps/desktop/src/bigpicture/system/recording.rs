@@ -1921,21 +1921,23 @@ impl ReplayLedger{
         } else { s.latest_ms };
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
         let wanted = end.saturating_sub(requested);
-        // Retain the surviving, proved prefix after quota eviction, but
-        // never move the captured edge back to an older close. The ticket
-        // below waits for proof of that exact end if it isn't sealed yet.
-        let begin = match s.closed.front() {
-            Some(first) if end <= first.start_ms => return Err("Replay has not closed a segment"),
-            Some(first) if end.saturating_sub(first.start_ms) < requested => {
-                if proved_closed_replay_end(&s).is_none_or(|sealed| sealed <= first.start_ms) {
-                    return Err("Replay has not closed a segment");
-                }
-                first.start_ms
+        // An admitted press keeps its exact cutoff (possibly still awaiting
+        // one close). Only the beginning may shrink to the continuous suffix;
+        // a later close cannot extend it across an unproved gap.
+        let begin = if s.closed.is_empty() {
+            if s.next_seq != 0 || s.last_end.is_some()
+                || end > u64::from(LIVE_SEGMENT_SECS) * 1000 {
+                return Err("Replay has not closed a segment");
             }
-            Some(first) => wanted.max(first.start_ms),
-            None if s.next_seq == 0 && s.last_end.is_none()
-                && end <= u64::from(LIVE_SEGMENT_SECS) * 1000 => wanted,
-            None => return Err("Replay has not closed a segment"),
+            wanted
+        } else {
+            // Retain the existing last-close gate on a shortened initial ring.
+            if s.closed.front().is_some_and(|first| end.saturating_sub(first.start_ms) < requested
+                && proved_closed_replay_end(&s).is_none_or(|sealed| sealed <= first.start_ms)) {
+                return Err("Replay has not closed a segment");
+            }
+            replay_closed_suffix_begin(&s, end, requested)
+                .ok_or("Replay has not closed a segment")?
         };
         if end <= begin { return Err("Replay has not closed a segment"); }
         let pending_audio_generation=s.audio_admission(begin,end,requested,true,false)?;
@@ -1972,8 +1974,8 @@ impl ReplayLedger{
         }
         let end=proved_closed_replay_end(&state).ok_or("Replay has not closed a segment")?;
         let closed=proved_replay_spans(&state);
-        let oldest=closed.front().ok_or("Replay has not closed a segment")?.start_ms;
-        let begin=oldest.max(end.saturating_sub(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000));
+        let begin=replay_closed_suffix_begin(&state,end,u64::from(DEFAULT_CLIP_DURATION_SECS)*1000)
+            .ok_or("Replay has not closed a segment")?;
         let frozen=select_replay_span(&closed,begin,end)?.ok_or("Replay interval has not closed")?;
         state.readers+=1;
         Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:None, coverage:None, sealed:Some(frozen) })
@@ -2034,24 +2036,42 @@ fn current_recently_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
     current_closed_replay_ms(state)
 }
 
+// CSV tolerance admits slightly misaligned close receipts to the ring. It
+// does not prove video for the hole between them. Callers pass a proved end,
+// including the existing exact +1ms compositor witness where applicable.
+#[cfg(any(target_os="linux",test))]
+fn replay_fragments_join(left: &ClosedReplaySegment, proved_end: u64,
+    right: &ClosedReplaySegment) -> bool {
+    left.seq.checked_add(1) == Some(right.seq)
+        && left.start_ms < right.start_ms
+        && proved_end.checked_sub(right.start_ms).is_some_and(|overlap| overlap <= SEGMENT_GAP_TOL_MS)
+}
+
+#[cfg(any(target_os="linux",test))]
+fn replay_closed_suffix_begin(state: &ReplayLedgerState, end: u64, requested: u64) -> Option<u64> {
+    let mut i = state.closed.iter().rposition(|s| s.start_ms < end)?;
+    let end_proof = proved_replay_segment_end(state, i);
+    // A known interior hole cannot later close. Only the current, not-yet-
+    // closed right edge can await a new receipt for its original cutoff.
+    if end_proof <= state.closed[i].start_ms || (end_proof < end && i + 1 < state.closed.len()) {
+        return None;
+    }
+    let wanted = end.saturating_sub(requested);
+    while i > 0 && state.closed[i].start_ms > wanted {
+        let prev = &state.closed[i-1];
+        if !replay_fragments_join(prev, proved_replay_segment_end(state, i-1), &state.closed[i]) {
+            break;
+        }
+        i -= 1;
+    }
+    Some(wanted.max(state.closed[i].start_ms))
+}
+
 #[cfg(any(target_os="linux",test))]
 fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
     let Some(end) = proved_closed_replay_end(state) else { return 0; };
-    let mut begin = end;
-    let mut next_seq: Option<u64> = None;
-    for (index,segment) in state.closed.iter().enumerate().rev() {
-        if segment.start_ms >= end { continue; }
-        if next_seq.is_none() {
-            if proved_replay_segment_end(state,index) < end { return 0; }
-        } else if next_seq != segment.seq.checked_add(1) || segment.end_ms.abs_diff(begin) > SEGMENT_GAP_TOL_MS {
-            break;
-        }
-        begin = segment.start_ms;
-        next_seq = Some(segment.seq);
-        if end.saturating_sub(begin) >= u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 { break; }
-    }
-    let requested=u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
-    let begin=begin.max(end.saturating_sub(requested));
+    let requested = u64::from(DEFAULT_CLIP_DURATION_SECS) * 1000;
+    let Some(begin) = replay_closed_suffix_begin(state, end, requested) else { return 0; };
     if state.audio_admission(begin,end,requested,false,false).is_err(){return 0;}
     end.saturating_sub(begin).min(requested)
 }
@@ -2214,14 +2234,13 @@ impl ReplayLedger {
         let last=state.closed.back()?;
         if state.saved_replay_segments.contains(&last.seq) {return None;}
         let mut spans=std::collections::VecDeque::new();
-        let mut floor=end;let mut next=None;
+        let mut floor=end;
         for (index,raw) in state.closed.iter().enumerate().rev() {
             let proved_end=proved_replay_segment_end(state,index);
             if raw.start_ms>=floor || proved_end<floor || raw.closed_at>cutoff
-                || next.is_some_and(|seq|raw.seq.checked_add(1)!=Some(seq))
-                || (next.is_some() && proved_end.abs_diff(floor)>SEGMENT_GAP_TOL_MS) {break;}
+                || spans.front().is_some_and(|right| !replay_fragments_join(raw, proved_end, right)) {break;}
             let mut segment=raw.clone();segment.end_ms=proved_end;
-            spans.push_front(segment);floor=raw.start_ms;next=Some(raw.seq);
+            spans.push_front(segment);floor=raw.start_ms;
             if end-floor>=requested {break;}
         }
         if spans.is_empty() {return None;}
@@ -2326,7 +2345,7 @@ fn select_replay_span(closed:&std::collections::VecDeque<ClosedReplaySegment>,be
     if let Some(first)=closed.front() && first.start_ms>begin{return Err("Requested replay interval expired");}
     let selected:Vec<_>=closed.iter().filter(|s|s.end_ms>begin && s.start_ms<end).cloned().collect();
     if selected.is_empty()||selected.last().is_none_or(|s|s.end_ms<end){return Ok(None);}
-    if selected[0].start_ms>begin||selected.windows(2).any(|w|w[0].seq.checked_add(1)!=Some(w[1].seq)||w[0].end_ms.abs_diff(w[1].start_ms)>SEGMENT_GAP_TOL_MS){
+    if selected[0].start_ms>begin||selected.windows(2).any(|w| !replay_fragments_join(&w[0], w[0].end_ms, &w[1])){
         return Err("Requested replay interval contains a gap");
     }
     Ok(Some(selected))
@@ -11147,6 +11166,61 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(l.state.lock().unwrap().readers, 0);
         assert!(l.healthy());
     }
+    #[test]
+    fn m26o_recent_replay_clamps_to_last_proved_suffix_not_csv_tolerance() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 320);
+        for seq in 0..16 {
+            let begin = seq * 2000 + if seq == 13 { 20 } else { 0 };
+            closed(&l, seq, begin, (seq + 1) * 2000);
+        }
+        let now = at + Duration::from_millis(32_000);
+        let read = l.admit_at(30, now).unwrap();
+        assert_eq!((read.begin, read.end), (26_020, 32_000));
+        assert_eq!(current_recently_closed_replay_ms(&l.state.lock().unwrap()), 5980);
+        assert_eq!(read.wait_closed().unwrap().iter().map(|s| s.seq).collect::<Vec<_>>(), [13,14,15]);
+        assert_eq!(select_replay_span(&proved_replay_spans(&l.state.lock().unwrap()), 2000, 32_000)
+            .unwrap_err(), "Requested replay interval contains a gap");
+        // The next file exists in this private fixture but has no close receipt.
+        let _unsealed = closed_row(&l, 16, 32_000, 34_000);
+        source_range(&l, at, 321, 321);
+        let pending = l.admit_at(30, now + Duration::from_millis(100)).unwrap();
+        assert_eq!((pending.begin, pending.end), (26_020, 32_100));
+        l.stop_source();
+        assert_eq!(pending.wait_closed().unwrap_err(), "Capture ended before requested replay interval sealed");
+        assert_eq!(read.end - read.begin, 5980); // already sealed exact interval only
+    }
+
+    #[test]
+    fn m26o_late_close_cannot_bridge_a_gap_or_rebind_a_ticket_to_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 21);
+        closed(&l, 0, 0, 2000);
+        let pin = l.admit_at(30, at + Duration::from_millis(2100)).unwrap();
+        source_range(&l, at, 22, 40);
+        closed(&l, 1, 2010, 4000);
+        // This ticket predates the late seal: it must fail, not move the
+        // chosen press time or silently truncate an already admitted ticket.
+        assert_eq!(pin.wait_closed().unwrap_err(), "Requested replay interval contains a gap");
+        let next = l.admit_at(30, at + Duration::from_millis(4000)).unwrap();
+        assert_eq!((next.begin, next.end), (2010, 4000));
+        assert_eq!(next.wait_closed().unwrap().len(), 1);
+        assert!(l.note_source_frame(at + Duration::from_millis(4500), 4_501_000_000).is_err());
+        assert!(l.admit_at(30, at + Duration::from_millis(4500)).is_err());
+        let other = tempfile::tempdir().unwrap();
+        let restart = ledger(other.path());
+        source_range(&restart, at, 0, 10);
+        closed(&restart, 0, 0, 1000);
+        let fresh = restart.admit_at(30, at + Duration::from_millis(1000)).unwrap();
+        assert_eq!((fresh.begin, fresh.end), (0, 1000));
+        assert!(!Arc::ptr_eq(&fresh.ledger, &pin.ledger));
+        assert_eq!(fresh.wait_closed().unwrap()[0].path.parent(), Some(other.path()));
+    }
+
     #[test]
     fn m25g_saved_clip_label_does_not_round_a_short_receipt_up_to_thirty() {
         for (ms, expected) in [(1, "0.001"), (2099, "2.099"), (29_950, "29.950"),
