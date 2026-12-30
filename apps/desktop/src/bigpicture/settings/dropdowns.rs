@@ -1730,7 +1730,10 @@ impl ListedDropdown {
             let shown = if official_sheet {
                 // Same focus, drag/reflow, terminal-frame, and real source
                 // admission as the other native measured pickers.
-                if indices.is_some() {
+                if compatibility_tool_listbox(origin) {
+                    crate::bigpicture::steam_ui::gap5_picker::show_compatibility_tool_options(
+                        ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s)
+                } else if indices.is_some() {
                     crate::bigpicture::steam_ui::gap5_picker::show_settings_catalog(
                         ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, more_index, cancel_index)
                 } else {
@@ -2261,6 +2264,129 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
 // Exercises the actual Compatibility root, which exists only on Linux.
 // The shared reflow fixture above still runs all real common rows elsewhere.
 #[cfg(target_os = "linux")]
+#[test]
+fn w53_compat_clipped_touch_reveals_before_selecting_exact_build() {
+    use egui::{Event, Modifiers, PointerButton};
+    use crate::bigpicture::{Press, steam_ui::gap5_picker::compatibility_test_geometry};
+    let source=Id::unique(("bp-set-row",COMPATIBILITY,"compat-tool"));
+    for (scale,ppp,phrase) in [
+        (1.0_f32,1.0_f32,"Synthetic Compatibility Build"),
+        (1.42,1.42,"Синтетическая версия совместимости"),
+        (1.5,1.42,"合成兼容性测试工具版本"),
+    ] {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(350.0,350.0));
+        let clip=Rect::from_min_max(pos2(0.0,40.0),pos2(350.0,310.0));
+        let labels:Vec<_>=(0..16).map(|i|if i==0{"Default".to_owned()}else{
+            format!("{phrase} {i} Preview ARM64 {phrase}")
+        }).collect();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(COMPATIBILITY,0.0);
+        apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+        bp.sync_skin_with_ctx(&ctx);
+        let mut time=0.0;
+        let mut drive=|bp:&mut BigPicture,body:Rect,open:bool,events:Vec<Event>,mut presses:Vec<(Press,bool)>|{
+            time+=0.25;
+            let mut result=None;
+            let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(time),events,..Default::default()};
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(ppp);
+            let mut out=ctx.run_ui(raw,|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                let captured=capture_settings_dropdown(bp,&ctx,&mut presses,true,true);
+                let step=keyed_menu_step(labels.iter().enumerate().map(|(i,label)|(format!("fixture-build:{i}"),label.clone())),
+                    Some(0),|_,_,_,_|panic!("never run actual compatibility write"));
+                route_listed_setting_row(bp,&ctx,source,"Fixture",&labels[0],true,open,step);
+                if let Some((section,row,pick))=bp.settings.listed_dropdown.draw(ui,body,scale,&captured,None){
+                    restore_listed_choice(bp,section,row);
+                    assert_eq!((section,row),(COMPATIBILITY,source));
+                    result=Some(pick.map(|(step,index)|(index,step.menu.unwrap().entries[index].0.clone())));
+                }
+            });
+            textures.finish(&mut out);
+            result
+        };
+        let key=|bp:&BigPicture|source.with(("listed-options",COMPATIBILITY,
+            bp.settings.listed_dropdown.opened.as_ref().unwrap().1));
+        let click=|pos,pressed|Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+        assert_eq!(drive(&mut bp,clip,true,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        let sheet=key(&bp);
+        let (body,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
+        // Use the real measured multi-line rectangles. A drag positions a
+        // prospective target with >=44px visible and a real hidden suffix.
+        let min=paint::MIN_HIT_TARGET_PX;
+        let (target,delta)=rows.iter().enumerate().skip(1).find_map(|(i,r)|{
+            if r.height()<=min+8.0 {return None;}
+            let shown=min+(r.height()-min)*0.5;
+            let d=r.top()+shown-body.bottom();
+            (d>=12.0&&d<body.height()-26.0).then_some((i,d))
+        }).expect("fixture has a scroll-reachable, partly clipped tall option");
+        let start=pos2(body.center().x,body.bottom()-12.0);
+        let end=start-vec2(0.0,delta);
+        assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(start),click(start,true)],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(end)],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![click(end,false),Event::PointerGone],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        let (body,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
+        let actual=rows[target];
+        let visible=actual.intersect(body);
+        assert!(actual.bottom()>body.bottom()+3.0 && visible.height()>=min,
+            "actual tall clipped row={actual:?} body={body:?}");
+        let point=visible.center();
+        assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(point),click(point,true)],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![click(point,false)],vec![]),None,
+            "clipped row may reveal, never emit the fresh StepAct");
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.settings.listed_dropdown.focus.current,Some(sheet.with(target)));
+        // Attempt a premature confirm on the moving geometry itself.
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![(Press::A,false)]),None);
+        let (body,rows,reveal)=compatibility_test_geometry(&ctx,sheet,labels.len());
+        assert!(!reveal && body.expand(0.02).contains_rect(rows[target]));
+        assert_eq!(bp.settings.listed_dropdown.focus.current,Some(sheet.with(target)));
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        // An old live press may not be released onto a shifted viewport.
+        let point=rows[target].center();
+        assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(point),click(point,true)],vec![]),None);
+        let shifted=clip.translate(vec2(13.0,0.0));
+        assert_eq!(drive(&mut bp,shifted,false,vec![click(point,false)],vec![]),None);
+        assert_eq!(drive(&mut bp,shifted,false,vec![],vec![]),None);
+        let (body,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
+        assert!(body.expand(0.02).contains_rect(rows[target]));
+        // Distinct keyboard direction and return keep the same actual ID.
+        assert_eq!(drive(&mut bp,shifted,false,vec![],vec![(Press::Move(Dir::Up),false)]),None);
+        assert_eq!(drive(&mut bp,shifted,false,vec![],vec![(Press::Move(Dir::Down),false)]),None);
+        assert_eq!(bp.settings.listed_dropdown.focus.current,Some(sheet.with(target)));
+        let (_,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
+        let point=rows[target].center();
+        assert_eq!(drive(&mut bp,shifted,false,vec![Event::PointerMoved(point),click(point,true)],vec![]),None);
+        assert_eq!(drive(&mut bp,shifted,false,vec![click(point,false)],vec![]),
+            Some(Some((target,format!("fixture-build:{target}")))));
+        assert_eq!(bp.focus.current,Some(source));
+        // The independent keyboard Enter path uses the same exact identity
+        // and does not require a pointer gesture.
+        assert_eq!(drive(&mut bp,clip,true,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![(Press::Move(Dir::Down),true)]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![(Press::A,true)]),
+            Some(Some((1,"fixture-build:1".into()))));
+        assert_eq!(bp.focus.current,Some(source));
+        // Both real exit paths restore the original row with no pick.
+        assert_eq!(drive(&mut bp,clip,true,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,true,vec![],vec![(Press::B,false)]),None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current,Some(source));
+        assert_eq!(drive(&mut bp,clip,true,vec![],vec![]),None);
+        assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
+        let esc=Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        assert_eq!(drive(&mut bp,clip,false,vec![esc],vec![]),None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current,Some(source));
+    }
+}
 #[test]
 fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and_returns_exact_source() {
     use crate::bigpicture::Press;

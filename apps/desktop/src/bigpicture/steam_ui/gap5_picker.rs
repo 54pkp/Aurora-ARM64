@@ -283,7 +283,7 @@ pub(crate) fn show_catalog(
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
     submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
-    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false)
+    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false, false)
 }
 
 /// Only the explicitly routed Settings family uses this appearance. All
@@ -305,14 +305,24 @@ pub(crate) fn show_settings_catalog(
     selected: Option<usize>, css: f32, scale: f32, submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
     show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
-        submenu, cancel, true)
+        submenu, cancel, true, false)
 }
 
+/// Compatibility tools are identified by their complete displayed label.
+/// Only this real listbox opts into reveal-before-select for clipped contacts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_compatibility_tool_options(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, css: f32, scale: f32,
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
+        None, None, true, true)
+}
 #[allow(clippy::too_many_arguments)]
 fn show_catalog_impl(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
-    submenu: Option<usize>, cancel: Option<usize>, settings: bool,
+    submenu: Option<usize>, cancel: Option<usize>, settings: bool, compatibility_reveal: bool,
 ) -> SpDropdownOutcome {
     let state_key = id.with("picker-state");
     let terminal_key = id.with("picker-terminal-frame");
@@ -437,7 +447,9 @@ fn show_catalog_impl(
         .unwrap_or_default();
     let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
-    let active = existing.filter(|_| !replaced).or(selected.filter(|&i| i < n)).unwrap_or(0);
+    let reveal_only = compatibility_reveal && state.reveal && !replaced;
+    let active = if reveal_only { state.active.filter(|&i| i < n) } else { None }
+        .or(existing.filter(|_| !replaced)).or(selected.filter(|&i| i < n)).unwrap_or(0);
     focus.current = Some(row_id(active));
     if replaced {
         state.active = None;
@@ -465,17 +477,24 @@ fn show_catalog_impl(
         row_heights,
         pixels_per_point: ui.ctx().pixels_per_point(),
     };
-    let (new_frame, reflow, retired) = state.observe(frame, geometry, option_snapshot, contact);
+    let (new_frame, reflow, mut retired) = state.observe(frame, geometry, option_snapshot, contact);
+    if reveal_only && contact {
+        // A new physical edge on the moving row is not a confirmation of
+        // its new geometry. Retire it through the next distinct neutral frame.
+        state.retired_contact = Some(frame);
+        state.drag = None;
+        retired = true;
+    }
     let (drag, scrolling) = if new_frame && !retired {
         state.drag_delta(body, position, pressed, down, released)
     } else {
         (0.0, state.drag.is_some_and(|drag| drag.dragging))
     };
     let wheel_reflow = settings && wheel != 0.0;
-    if reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow {
+    if reveal_only || reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow {
         focus.take_press();
     }
-    if reflow || retired || !new_frame || escape || wheel_reflow {
+    if reveal_only || reflow || retired || !new_frame || escape || wheel_reflow {
         // Keep today's geometry registered for the next genuine press, but
         // don't let a contact from a different rectangle move or choose focus.
         focus.retire_drawer_pointer_for_repaint();
@@ -486,7 +505,7 @@ fn show_catalog_impl(
     let above = rows[..active].iter().map(|row| row.height).sum::<f32>() + top_pad
         + if cancel.is_some_and(|i| active >= i) { cancel_gap } else { 0.0 };
     let offset = gap5_geometry::scroll(previous, active, above, above + rows[active].height,
-        body.height(), total, if new_frame && !reflow && !retired { wheel + drag } else { 0.0 });
+        body.height(), total, if new_frame && !reflow && !retired && !reveal_only { wheel + drag } else { 0.0 });
     state.reveal = false;
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset + top_pad;
@@ -517,16 +536,17 @@ fn show_catalog_impl(
                 }
             });
         }
-        if hit.activated && !scrolling && !wheel_reflow {
+        if hit.activated && !scrolling && !wheel_reflow && !reveal_only {
             let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
             let fully_revealed = rect.top() + 0.01 >= body.top()
                 && rect.bottom() - 0.01 <= body.bottom();
-            if target_fits && (pointer_pick || fully_revealed) {
+            if target_fits && (fully_revealed || (pointer_pick && !compatibility_reveal)) {
                 picked = Some(i);
             } else {
                 // A partly visible multiline option can still expose a real
                 // pointer target, but confirm must first reveal its full label.
                 state.reveal = true;
+                if compatibility_reveal { focus.current = Some(row_id(i)); }
                 ui.ctx().request_repaint();
             }
         }
@@ -596,7 +616,7 @@ fn show_catalog_impl(
     if settings && ui.is_visible() && ui.is_enabled() {
         crate::shell::protect_visible_settings_popup(ui.ctx(), card.intersect(screen).intersect(chrome.clip_rect()));
     }
-    let closed = (new_frame && !reflow && !retired && !scrolling && !wheel_reflow && dismissed_outside)
+    let closed = (new_frame && !reflow && !retired && !scrolling && !wheel_reflow && !reveal_only && dismissed_outside)
         || (new_frame && escape);
     if closed || picked.is_some() {
         finish();
@@ -610,6 +630,21 @@ fn show_catalog_impl(
     else { SpDropdownOutcome::Open }
 }
 
+/// Observe the actual previously measured tool-list geometry without
+/// modifying picker state or manufacturing a hit rectangle.
+#[cfg(test)]
+pub(crate) fn compatibility_test_geometry(ctx:&egui::Context,id:Id,n:usize)
+    -> (Rect,Vec<Rect>,bool) {
+    let state=ctx.data(|d|d.get_temp::<PickerState>(id.with("picker-state"))).expect("measured picker");
+    let g=state.geometry.expect("painted picker geometry");
+    let mut y=g.body.top()-state.offset+g.row_heights[n];
+    let rects=g.row_heights[..n].iter().map(|&h|{
+        let r=Rect::from_min_size(pos2(g.body.left(),y),vec2(g.body.width(),h));
+        y+=h;
+        r
+    }).collect();
+    (g.body,rects,state.reveal)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
