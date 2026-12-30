@@ -4118,6 +4118,13 @@ fn profile_save_notice(
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct HudReopenProjection {
+    app: AppId,
+    edit: HudEdit,
+    before: ProfileStore,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
@@ -4140,6 +4147,8 @@ pub(super) struct Panel {
     hud_edit: Option<HudEdit>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     resume_hud_edit: Option<HudEdit>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    hud_reopen_projection: Option<HudReopenProjection>,
     last_app: Option<AppId>,
     #[cfg(test)]
     active_override_app: Option<AppId>,
@@ -4313,6 +4322,76 @@ impl Panel {
         self.resume_hud_edit = resume;
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn reconcile_inherited_hud(
+        &mut self, app: Option<AppId>, offered: Option<HudEdit>,
+    ) -> Option<HudEdit> {
+        if !self.store_ready() || self.corrupt_fallback {
+            return None;
+        }
+        // ManagedHudProfile admitted this offer for the exact game session.
+        // Never replay the old store or the hardware side of a scope click.
+        let candidate = app.filter(|&app| app != 0).zip(offered).filter(|(app, edit)| {
+            !Arc::ptr_eq(&edit.saver, &self.saver.shared)
+                && (edit.value.scope == ProfileScope::Global || edit.value.scope == ProfileScope::PerGame(*app))
+        });
+        if self.hud_reopen_projection.as_ref().zip(candidate.as_ref()).is_some_and(|(old, (app, edit))|
+            old.app == *app && old.edit.sequence() == edit.sequence())
+        {
+            return candidate.map(|(_, edit)| edit);
+        }
+        if let Some(old) = self.hud_reopen_projection.take()
+            && old.edit.verified_store(old.app).is_none()
+        {
+            // End of this exact offer (including session loss). A pure
+            // projection must not leave a stale global level or scope behind.
+            self.store = old.before;
+        }
+        let (app, edit) = candidate?;
+        let per_game = edit.value.scope == ProfileScope::PerGame(app);
+        let before = self.store.clone();
+        // If this was the first enable, the normal scope fork uses the
+        // currently loaded defaults, not any other unsaved fields of the old editor.
+        self.store.set_use_per_game_profile(app, per_game);
+        self.store.update_active(Some(app), |profile| profile.overlay_level = edit.value.level);
+        self.hud_reopen_projection = Some(HudReopenProjection { app, edit: edit.clone(), before });
+        Some(edit)
+    }
+
+    fn qam_native_launch_profile(
+        &self, app: AppId, display_scaling: Option<ScalingMode>,
+    ) -> Option<PerformanceProfile> {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if self.hud_reopen_projection.as_ref().is_some_and(|choice| {
+            choice.app == app
+                && choice.before.active_scope(Some(app)) != self.store.active_scope(Some(app))
+        }) {
+            // The QAM editor now shows the accepted HUD scope, but this is
+            // not a fresh native-render selection of its other fields.
+            return None;
+        }
+        Some(self.store.launch_profile(Some(app), display_scaling))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn inherited_hud_save_failed(
+        inherited: Option<&HudEdit>, changed: bool, session: Option<ProfilePersistenceStatus>,
+    ) -> bool {
+        !changed && session.is_none() && inherited.is_some_and(HudEdit::failed)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn hud_retry_revision(
+        &self, session: ProfileSaveSession, changed: bool, inherited_failed: bool,
+    ) -> Option<u64> {
+        self.profile_retry_revision(session, changed).or_else(|| {
+            // Prior-editor failure is retryable only through the settled
+            // current editor; its explicit retry saves a fresh store.
+            (inherited_failed && self.saver.drained() && self.can_retry_save(session, changed))
+                .then_some(self.saver.next_gen)
+        })
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn take_hud_edit(&mut self) -> Option<HudEdit> {
         self.hud_edit.take()
@@ -4394,6 +4473,8 @@ impl Panel {
         self.loaded = false;
         self.pending_load = None;
         self.load_retry = None;
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.hud_reopen_projection = None; }
         self.hud_profile_read = None;
         self.hud_profile_cache = None;
         self.hud_profile_last_read = None;
@@ -4536,6 +4617,8 @@ impl Panel {
             self.store = ProfileStore::default();
             self.persistence = ProfilePersistenceTracker::default();
             self.corrupt_fallback = false;
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            { self.hud_reopen_projection = None; }
             self.hud_profile_read = None;
             self.hud_profile_cache = None;
             self.hud_profile_last_read = None;
@@ -4669,8 +4752,13 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
     fn poll_background(&mut self) {
         self.poll_store_load();
+        self.poll_background_after_store_load();
+    }
+
+    fn poll_background_after_store_load(&mut self) {
         if let Some((target, confirmed)) = self.armada.poll(Instant::now) {
             self.armada_unconfirmed = (!confirmed).then_some(target);
         }
@@ -4762,6 +4850,8 @@ impl Panel {
     }
 
     fn persist_to_inner(&mut self, path: PathBuf, ctx: Option<egui::Context>, immediate: bool, retry: bool, hardware: bool) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.hud_reopen_projection = None; }
         let result = self.saver.enqueue_profile(path.clone(), self.store.clone(), ctx, hardware);
         // The enqueue allocates the sequence even for a synchronous failure.
         self.persistence.record_selection(self.saver.next_gen, &self.store, retry);
@@ -5368,6 +5458,13 @@ impl Panel {
         // observe_live_context already invalidates the typed panel-mode receiver
         // and sample for this exact account/app/launch, including a same-AppID restart.
         self.poll_store_load();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hud_app = active_app.filter(|&app| !isolated && steam_skin && f.app.state.playing == Some(app));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let inherited_hud = {
+            let offered = self.resume_hud_edit.take();
+            self.reconcile_inherited_hud(hud_app, offered)
+        };
         let armada_view = (!isolated).then(|| ArmadaView {
             owner: self.armada_owner(&f.app.state, active_app),
             login: f.app.state.launch_epoch,
@@ -5392,7 +5489,7 @@ impl Panel {
         self.observe_refresh_edit_view(RefreshEditView {
             app: active_app, scope: self.store.active_scope(active_app), visit: drawer_visit,
         });
-        self.poll_background();
+        self.poll_background_after_store_load();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
         // Only the native Odin Sway panel retains the device-specific system
         // limit extension. This identifies the panel, not a writable mW provider.
@@ -5426,21 +5523,6 @@ impl Panel {
             }
             rows.note(reason.label());
             return;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hud_app = active_app.filter(|&app| !isolated && steam_skin && f.app.state.playing == Some(app));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let inherited_hud = self.resume_hud_edit.take().filter(|edit| {
-            hud_app.is_some() && !Arc::ptr_eq(&edit.saver, &self.saver.shared)
-        });
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let same_hud_scope = inherited_hud.as_ref().zip(hud_app).is_some_and(|(edit, app)|
-            self.store.active_scope(Some(app)) == edit.value.scope);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if same_hud_scope && let Some((edit, app)) = inherited_hud.as_ref().zip(hud_app) {
-            // Reopen at the already accepted level. This does not save or
-            // restore any other part of the previous editor/confirmation.
-            self.store.update_active(Some(app), |profile| profile.overlay_level = edit.value.level);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let hud_before = hud_app.map(|app| HudProfileValue::for_app(&self.store, app));
@@ -5517,7 +5599,7 @@ impl Panel {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let display_scaling = None;
         select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
-            native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
+            native_context.and_then(|context| self.qam_native_launch_profile(context.app, display_scaling)));
         let native = native_perf_state(rows.ui.ctx());
 
         #[cfg(target_os = "linux")]
@@ -6417,7 +6499,7 @@ impl Panel {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some((before, app)) = hud_before.zip(hud_app) {
                 let selected = HudProfileValue::for_app(&self.store, app);
-                if self.saver.next_gen > previous_save && (selected != before || same_hud_scope) {
+                if self.saver.next_gen > previous_save && (selected != before || inherited_hud.is_some()) {
                     self.hud_edit = HudEdit::new(selected, &self.saver);
                 }
             }
@@ -6465,7 +6547,7 @@ impl Panel {
         }
         let final_profile = self.store.active_profile(active_app);
         select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
-            native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
+            native_context.and_then(|context| self.qam_native_launch_profile(context.app, display_scaling)));
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
         });
@@ -6503,17 +6585,10 @@ impl Panel {
         let session_persisted = (!isolated)
             .then(|| self.persistence.session_status(&self.store)).flatten();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let inherited_failed = same_hud_scope && !changed && inherited_hud.as_ref().is_some_and(HudEdit::failed);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !same_hud_scope && inherited_hud.as_ref().is_some_and(HudEdit::failed)
-            && session_persisted != Some(ProfilePersistenceStatus::Failed)
-        {
-            // A failed scope change does not rewrite the newly loaded scope.
-            rows.note(t!("Could not save performance profile. Changes remain active for this session."));
-        }
+        let inherited_failed = Self::inherited_hud_save_failed(inherited_hud.as_ref(), changed, session_persisted);
         let persisted = profile_save_notice(scope_persisted, session_persisted);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let persisted = if inherited_failed && session_persisted.is_none() {
+        let persisted = if inherited_failed {
             ProfilePersistenceStatus::Failed
         } else {
             persisted
@@ -6535,14 +6610,10 @@ impl Panel {
             }
             ProfilePersistenceStatus::Failed => {
                 rows.note(t!("Could not save performance profile. Changes remain active for this session."));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let retry_revision = self.profile_retry_revision(save_session, changed);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let retry_revision = retry_revision.or_else(|| {
-                    // A prior HUD editor can hand off its level only for the
-                    // exact matching game and a settled, current editor.
-                    (inherited_failed && session_persisted.is_none() && self.saver.drained()
-                        && self.can_retry_save(save_session, changed)).then_some(self.saver.next_gen)
-                });
+                let retry_revision = self.hud_retry_revision(save_session, changed, inherited_failed);
                 if let Some(revision) = retry_revision
                     && rows.active && !rows.ui.ctx().will_discard()
                     && qa_button(rows, qa_id("perf-profile-save-retry").with((save_session, active_app, revision)),
@@ -6553,7 +6624,7 @@ impl Panel {
                     let previous_save = self.saver.next_gen;
                     self.persist(false, Some(rows.ui.ctx().clone()), false, true);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if same_hud_scope && self.saver.next_gen > previous_save && let Some(app) = hud_app {
+                    if inherited_hud.is_some() && self.saver.next_gen > previous_save && let Some(app) = hud_app {
                         self.hud_edit = HudEdit::new(HudProfileValue::for_app(&self.store, app), &self.saver);
                     }
                     rows.ui.ctx().request_repaint();
@@ -6619,6 +6690,140 @@ fn w38_hud_save_requires_the_current_writer_revision_and_exact_profile() {
     saver.shared.0.lock().unwrap().last_verified = Some((4, selected.clone()));
     assert_eq!(edit.verified_store(42), Some(selected));
     assert!(!edit.failed());
+}
+
+
+#[test]
+fn w53_qam_hud_reopen_reconciles_per_game_to_global_and_retry_save() {
+    use super::{ManagedHudProfile, ManagedHudSession, NativeQamPaintScope, SteamRailTab, hud_state};
+
+    let game = ManagedHudSession { owner: 7, launch_epoch: 8, login: 9, app: 42,
+        playing_revision: 10, game_instance: 11, wake: 12 };
+    let session = ProfileSaveSession { owner: game.owner, login: game.login,
+        transport: game.launch_epoch, authenticated: true, isolated: false };
+    let mut persisted = ProfileStore::default();
+    persisted.global.fps_limit = FpsLimit::Fps30;
+    persisted.global.overlay_level = OverlayLevel::Off;
+    persisted.set_use_per_game_profile(game.app, true);
+    persisted.update_active(Some(game.app), |p| {
+        p.fps_limit = FpsLimit::Fps60;
+        p.overlay_level = OverlayLevel::Detailed;
+    });
+    persisted.set_use_per_game_profile(77, true);
+
+    let preview = hud_state::CoveredHudVisit::new(game, NativeQamPaintScope {
+        viewport: egui::ViewportId::ROOT, pass: 1, instance: 1, visit: 2, page: 1,
+        tab: SteamRailTab::Performance,
+    }, Some(1), 2).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let ctx = egui::Context::default();
+    let open = |store: ProfileStore| {
+        let mut panel = Panel::default();
+        panel.observe_save_session(session);
+        panel.loaded = true;
+        panel.last_app = Some(game.app);
+        panel.live_context = Some(LiveProfileContext::new(game.owner, game.launch_epoch,
+            Some(game.app), game.playing_revision));
+        panel.persistence.load(&store, LoadStatus::Loaded, 0);
+        panel.store = store;
+        panel
+    };
+
+    for per_game in [false, true] {
+        for failed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("perf.json");
+            let mut disk = persisted.clone();
+            disk.set_use_per_game_profile(game.app, !per_game);
+            save_to_path_verified(&path, &disk).unwrap();
+            let expected_scope = if per_game { ProfileScope::PerGame(game.app) } else { ProfileScope::Global };
+            let expected_level = if per_game { OverlayLevel::Detailed } else { OverlayLevel::Off };
+            let mut previous = open(disk.clone());
+            assert!(edit_scope(&mut previous.store, Some(game.app), Some(game.app),
+                ScopeEdit::PerGame(per_game)).0);
+            // Include an unrelated unsaved change that must not cross the HUD handoff.
+            previous.store.global.fps_limit = FpsLimit::Fps120;
+            if failed {
+                previous.persist_to(path.join("not-a-directory"), None, true, false);
+            } else {
+                // Stop before the worker's debounce/write without relying on timing.
+                previous.saver.next_gen = 1;
+                previous.saver.shared.0.lock().unwrap().pending =
+                    Some((path.clone(), previous.store.clone(), 1));
+            }
+            let edit = HudEdit::new(HudProfileValue::for_app(&previous.store, game.app), &previous.saver).unwrap();
+            assert_eq!(edit.failed(), failed);
+            assert!(edit.verified_store(game.app).is_none());
+
+            let mut root = ManagedHudProfile::default();
+            root.disk.loaded = true;
+            root.disk.store = disk.clone(); // No live profile read is allowed in this fixture.
+            root.begin_pass(Some(game));
+            root.accept(game, edit.clone());
+            let mut sheet = ManagedHudProfile::default();
+            sheet.begin_sheet(&root, true);
+            let mut reopened = open(load_from_path(&path).0);
+            let inherited = reopened.reconcile_inherited_hud(Some(game.app), sheet.edit_for(Some(game)));
+            assert!(inherited.is_some(), "a valid other-writer offer survives reopening");
+            assert_eq!(reopened.store.active_scope(Some(game.app)), expected_scope);
+            assert_eq!(reopened.store.use_per_game_profile(Some(game.app)), per_game);
+            let selection = reopened.current_qam_hud_level(game);
+            let level = PerfOverlayLevel::from_profile_level(expected_level);
+            assert_eq!(selection, Some(level));
+            assert_eq!(root.level(&rt, &ctx, game.app), selection);
+            assert_eq!(hud_state::preview_level(Some(preview), Some(preview), selection),
+                level.is_visible().then_some(level));
+            assert_eq!(reopened.saver.next_gen, 0, "reopening does not enqueue a write");
+            assert!(reopened.qam_native_launch_profile(game.app, None).is_none(),
+                "a passive HUD scope projection cannot select other native lanes");
+            let mut expected_store = disk.clone();
+            expected_store.set_use_per_game_profile(game.app, per_game);
+            assert_eq!(reopened.store, expected_store, "the old unsaved fields are not restored");
+            assert_eq!(load_from_path(&path), (disk.clone(), LoadStatus::Loaded));
+
+            let inherited_failed = Panel::inherited_hud_save_failed(inherited.as_ref(), false,
+                reopened.persistence.session_status(&reopened.store));
+            assert_eq!(inherited_failed, failed);
+            assert_eq!(reopened.hud_retry_revision(session, false, inherited_failed), failed.then_some(0));
+            assert_eq!(reopened.hud_retry_revision(session, true, inherited_failed), None);
+            assert_eq!(reopened.hud_retry_revision(ProfileSaveSession { login: 99, ..session },
+                false, inherited_failed), None);
+
+            for wrong in [None, Some(ManagedHudSession { app: 43, ..game }),
+                Some(ManagedHudSession { owner: 17, ..game }), Some(ManagedHudSession { login: 19, ..game }),
+                Some(ManagedHudSession { launch_epoch: 18, ..game }),
+                Some(ManagedHudSession { playing_revision: 20, game_instance: 21, ..game }),
+                Some(ManagedHudSession { wake: 22, ..game })]
+            {
+                let mut other = open(disk.clone());
+                let app = wrong.map(|scope| scope.app);
+                let carried = other.reconcile_inherited_hud(app, sheet.edit_for(wrong));
+                assert!(carried.is_none(), "the other session never adopts this offer: {wrong:?}");
+                assert_eq!(other.store, disk);
+                assert!(!Panel::inherited_hud_save_failed(carried.as_ref(), false, None));
+            }
+            let mut retired = open(disk.clone());
+            assert!(retired.reconcile_inherited_hud(Some(game.app), Some(edit.clone())).is_some());
+            assert!(retired.reconcile_inherited_hud(None, None).is_none());
+            assert_eq!(retired.store, disk, "ending the offer retires unverified projection");
+            let mut invalid = open(disk.clone());
+            assert!(invalid.reconcile_inherited_hud(None, Some(edit.clone())).is_none());
+            if per_game {
+                assert!(invalid.reconcile_inherited_hud(Some(43), Some(edit.clone())).is_none());
+            }
+            assert_eq!(invalid.store, disk);
+
+            if failed {
+                reopened.persist_to(path.clone(), None, true, true);
+                assert!(reopened.saver.committed(reopened.saver.next_gen));
+                assert!(reopened.qam_native_launch_profile(game.app, None).is_some());
+                let retry = HudEdit::new(HudProfileValue::for_app(&reopened.store, game.app), &reopened.saver).unwrap();
+                assert_eq!(retry.verified_store(game.app), Some(expected_store.clone()));
+                assert!(edit.verified_store(game.app).is_none(), "the previous writer cannot authorize retry success");
+                assert_eq!(load_from_path(&path), (expected_store, LoadStatus::Loaded));
+            }
+        }
+    }
 }
 
 fn pipeline_request_note(intent: PipelineIntent) -> String {
