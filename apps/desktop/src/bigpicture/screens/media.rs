@@ -7483,14 +7483,14 @@ impl Gallery {
 
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
         if self.local_player.is_some() {return;}
-        self.local_player=player::Session::open(self,f.app,ctx,source,origin,view_epoch);
-        if self.local_player.is_some() {
-            self.trim_focus_job = None;
-            if is_steam_skin(ctx) {
-                self.remember_asset_return(f.app.state.launch_epoch,view_epoch);
-            }
+        match player::Session::open(self,f.app,ctx,source,origin,view_epoch) {
+            Ok(session) => self.local_player = Some(session),
+            Err(reason) => { f.app.toast(f.now,reason,""); ctx.request_repaint(); return; }
         }
-        if self.local_player.is_none(){f.app.toast(f.now,player::disabled_reason(),"");}
+        self.trim_focus_job = None;
+        if is_steam_skin(ctx) {
+            self.remember_asset_return(f.app.state.launch_epoch,view_epoch);
+        }
         ctx.request_repaint();
     }
 
@@ -8772,7 +8772,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     // Both skins use a single owner-bound player inside the existing root.
     if player::page(bp,ui,f,area) {
-        // After the old workers really join, the returning paint is still
+        // The revoked player detached; the returning paint is still
         // separated from all input (including another Back) in this batch.
         if bp.media.local_player.is_none() {
             bp.media.trim_child_return_edge = true;
@@ -9478,13 +9478,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let current = bp.media.trim.as_mut().and_then(|draft|
                     draft.take_motion_preview(visit_identity, visible, endpoint_busy));
                 if let Some(current) = current {
-                    if let Some(session) = player::Session::open_selection(
-                        &bp.media, f.app, ui.ctx(), current, preview_id, bp.page_focus_epoch)
-                    {
-                        if let Some(draft) = bp.media.trim.as_mut() { draft.prepare_motion_preview(); }
-                        bp.media.local_player = Some(session);
-                    } else {
-                        f.app.toast(f.now, player::disabled_reason(), "");
+                    match player::Session::open_selection(&bp.media, f.app, ui.ctx(), current,
+                        preview_id, bp.page_focus_epoch) {
+                        Ok(session) => {
+                            if let Some(draft) = bp.media.trim.as_mut() { draft.prepare_motion_preview(); }
+                            bp.media.local_player = Some(session);
+                        }
+                        Err(reason) => { f.app.toast(f.now, reason, ""); }
                     }
                     ui.ctx().request_repaint();
                 } else if bp.media.trim.as_ref().is_some_and(|t|t.motion_request.is_some()) {

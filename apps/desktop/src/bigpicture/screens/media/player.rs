@@ -38,14 +38,14 @@ fn receipt_matches(
 
 fn admitted(provider: bool, consumer: bool, owned: bool) -> bool {provider && consumer && owned}
 
-fn managed_selection(container: RecordingAssetContainer, range: Option<ClipTrimRangeMs>) -> bool {
+fn managed_preview(container: RecordingAssetContainer, len: u64, range: Option<ClipTrimRangeMs>) -> bool {
     container == RecordingAssetContainer::Matroska
-        && range.is_some_and(|range| range.start_ms < range.end_ms)
+        && range.map_or(len > video::LOCAL_MAX_BYTES, |range| range.start_ms < range.end_ms)
 }
 
 fn preview_size_allowed(container: RecordingAssetContainer, len: u64, range: Option<ClipTrimRangeMs>) -> bool {
     if range.is_some_and(|range| range.start_ms >= range.end_ms) { return false; }
-    let max = if managed_selection(container, range) { video::LOCAL_MANAGED_MAX_FILE_BYTES }
+    let max = if managed_preview(container, len, range) { video::LOCAL_MANAGED_MAX_FILE_BYTES }
         else { video::LOCAL_MAX_BYTES };
     len > 0 && len <= max && usize::try_from(len).is_ok()
 }
@@ -254,12 +254,22 @@ struct Recheck {
     job: std::thread::JoinHandle<Option<Version>>,
 }
 impl Recheck {
-    fn start(publication: Arc<Publication>, cancelled: Arc<AtomicBool>, deadline: Instant, ctx: &egui::Context) -> Option<Self> {
+    fn start(publication: Arc<Publication>, cancelled: Arc<AtomicBool>, lease: video::LocalPlayback,
+        deadline: Instant, ctx: &egui::Context) -> Option<Self> {
+        Self::spawn(deadline, ctx, move || {
+            // A blocked publication read still owns this native channel. Its
+            // last reference retires naturally even if nobody visits Media again.
+            let _lease = lease;
+            publication.verify(deadline, &cancelled)
+        })
+    }
+    fn spawn(deadline: Instant, ctx: &egui::Context,
+        verify: impl FnOnce() -> Option<Version> + Send + 'static) -> Option<Self> {
         let permit = RecheckPermit::acquire()?;
         let ctx = ctx.clone();
         let job = std::thread::Builder::new().name("local-media-recheck".into()).spawn(move || {
             let _permit = permit;
-            let verified = publication.verify(deadline, &cancelled);
+            let verified = verify();
             ctx.request_repaint();
             verified
         }).ok()?;
@@ -973,11 +983,7 @@ impl PlaybackWake {
         if let Some(watcher) = &self.watcher { watcher.abort(); }
     }
 
-    fn watch_stopped(&mut self) -> bool {
-        if self.watcher.as_ref().is_some_and(|w| !w.is_finished()) { return false; }
-        self.watcher = None;
-        true
-    }
+
 }
 
 // A transition between capture and the task's first poll must not be lost.
@@ -1058,28 +1064,67 @@ impl Login {
     }
 }
 
+struct RetiredWorkers {
+    recheck: Option<Recheck>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+impl RetiredWorkers {
+    fn finished(&mut self) -> bool {
+        if self.recheck.as_ref().is_some_and(|r| !r.job.is_finished())
+            || self.watcher.as_ref().is_some_and(|h| !h.is_finished()) { return false; }
+        if let Some(r) = self.recheck.take() { let _ = r.job.join(); }
+        true
+    }
+}
+
+struct Quarantine<T>(std::sync::Mutex<Option<T>>);
+impl<T> Quarantine<T> {
+    const fn new() -> Self { Self(std::sync::Mutex::new(None)) }
+    fn busy(&self, finished: impl FnOnce(&mut T) -> bool) -> bool {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if q.as_mut().is_some_and(|old| !finished(old)) { return true; }
+        q.take();
+        false
+    }
+    fn retire(&self, workers: T) {
+        // The channel has just one owner; admission first reaps its predecessor.
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(q.is_none());
+        *q = Some(workers);
+    }
+}
+static RETIRED: Quarantine<RetiredWorkers> = Quarantine::new();
+
+fn admit_visit(q: &Quarantine<RetiredWorkers>) -> Result<(), &'static str> {
+    if q.busy(RetiredWorkers::finished) || video::LocalPlayback::channel_busy() { Err(t!("Stopping playback…")) } else { Ok(()) }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
         self.wake.stop_watch();
+        RETIRED.retire(RetiredWorkers { recheck: self.recheck.take(),
+            watcher: self.wake.watcher.take() });
     }
 }
 
 impl Session {
     pub(super) fn open(
         g: &Gallery, app: &SteamApp, ctx: &egui::Context, source: PathBuf, origin: Id, view_epoch: u64,
-    ) -> Option<Self> {
-        Self::open_inner(g, app, ctx, source, origin, view_epoch, None)
+    ) -> Result<Self, &'static str> {
+        admit_visit(&RETIRED)?;
+        Self::open_inner(g, app, ctx, source, origin, view_epoch, None).ok_or_else(disabled_reason)
     }
 
     pub(super) fn open_selection(
         g: &Gallery, app: &SteamApp, ctx: &egui::Context, key: TrimReviewKey,
         origin: Id, view_epoch: u64,
-    ) -> Option<Self> {
-        let draft_instance = g.trim.as_ref()?.draft_instance;
+    ) -> Result<Self, &'static str> {
+        admit_visit(&RETIRED)?;
+        let draft_instance = g.trim.as_ref().ok_or_else(disabled_reason)?.draft_instance;
         let selection = SelectionPreview { key, launch_epoch: app.state.launch_epoch, draft_instance };
-        Self::open_inner(g, app, ctx, selection.key.source.clone(), origin, view_epoch, Some(selection))
+        Self::open_inner(g, app, ctx, selection.key.source.clone(), origin, view_epoch, Some(selection)).ok_or_else(disabled_reason)
     }
 
     fn open_inner(
@@ -1130,7 +1175,7 @@ impl Session {
         }
 
         let source_reader = file.try_clone().ok()?;
-        let managed = managed_selection(asset.container, range);
+        let managed = managed_preview(asset.container, m.len(), range);
         let publication = Arc::new(Publication::pin(root, root_fd, file, asset, range)?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&publication);
@@ -1142,7 +1187,7 @@ impl Session {
         let owner = scope.0;
         let len = m.len();
         let token = if managed {
-            video::LocalFile::new_managed_recording(source_reader, len, ticket, move |reader| {
+            let verify = move |reader: &mut dyn std::io::Read| {
                 let live = || !abort.load(Ordering::Acquire) && Instant::now() < deadline
                     && recording_trim_uid() == uid && observed.asset.scope.account == owner;
                 if !live() || observed.current_version().is_none()
@@ -1153,9 +1198,14 @@ impl Session {
                 // index, actor, file, timeout or cancellation policy.
                 observed.verify(deadline, &abort).is_some_and(|version| live()
                     && observed.current_version() == Some(version) && tx.send(version).is_ok())
-            }).ok()?
+            };
+            if range.is_some() {
+                video::LocalFile::new_managed_recording(source_reader, len, ticket, verify).ok()?
+            } else {
+                video::LocalFile::new_managed_full_recording(source_reader, len, ticket, verify).ok()?
+            }
         } else {
-            // Ordinary full playback and small MP4 selected playback retain
+            // Small ordinary playback and small MP4 selected playback retain
             // the original bounded byte-image decoder and digest contract.
             video::LocalFile::new(source_reader, len, ticket, move |bytes| {
                 use sha2::{Digest, Sha256};
@@ -1398,7 +1448,7 @@ impl Session {
         if let Err(reason) = proof_before_deadline(Instant::now(), deadline) {
             return Revoked(reason);
         }
-        self.recheck = Recheck::start(Arc::clone(&self.publication), Arc::clone(&self.cancelled), deadline, ctx);
+        self.recheck = Recheck::start(Arc::clone(&self.publication), Arc::clone(&self.cancelled), self.lease.clone(), deadline, ctx);
         if self.recheck.is_some() { Pending } else { Revoked(CheckUnavailable) }
     }
 
@@ -1539,17 +1589,6 @@ impl Session {
             self.stop(Some(PlaybackNotice::CheckUnavailable));
         }
         true
-    }
-
-    fn is_quiescent(&mut self) -> bool {
-        if self.recheck.as_ref().is_some_and(|job| job.job.is_finished()) {
-            if let Some(done) = self.recheck.take() {
-                let _ = done.job.join();
-            }
-        }
-        // The cancellation task also owns a clone of the native admission
-        // guard. Wait for its actual retirement before releasing this visit.
-        self.wake.watch_stopped() && self.lease.is_quiescent() && self.recheck.is_none()
     }
 
     fn control(&self, slot: usize) -> Id {
@@ -1917,6 +1956,55 @@ impl PlayerLayout {
     }
 }
 
+fn restore_player_origin(gallery: &mut Gallery, focus: &mut crate::bigpicture::focus::Focus, target: Id) {
+    focus.take_press();
+    gallery.pending_focus = Some(target);
+    restore_focus(focus, target);
+}
+
+// Navigate in the cancellation frame; never keep a dead video surface or
+// transfer its notices into another visit. Its Drop quarantines workers.
+fn leave_player(s: &mut Session, bp: &mut BigPicture, f: &mut Frame, ui: &Ui) {
+    if s.return_visit_current(&bp.media,f.app,bp.page_focus_epoch,ui.ctx()){
+        let source_current=s.selected(&bp.media,f.app,bp.page_focus_epoch,ui.ctx());
+        if let Some(preview) = &s.selection {
+            if source_current {
+                // The exact original draft/range remains; never grant
+                // endpoint review or sound on returning from preview.
+                restore_player_origin(&mut bp.media, &mut bp.focus, s.origin);
+            } else if preview.owns_current_draft(&bp.media) {
+                // Revocation may retire this exact draft, never a
+                // replacement draft or its newly edited range.
+                bp.media.cancel_trim(&mut bp.focus);
+            }
+        } else {
+            // B returns to the initiating control, not the mutable
+            // selection. Only a tile's own exact anchor may rescan
+            // for its previous position; it may have moved or gone.
+            let anchor = s.origin_is_tile && super::is_steam_skin(ui.ctx())
+                && bp.media.asset_return.as_ref().is_some_and(|anchor| {
+                    matching_player_return(anchor, &s.scope, f.app.state.launch_epoch,
+                        s.view_epoch, &s.publication.asset.path, s.stamp)
+                });
+            if anchor && bp.media.schedule_player_asset_return() {
+                bp.focus.take_press();
+                restore_focus(&mut bp.focus, shot_focus_id());
+            } else if source_current {
+                let target = if s.origin_is_tile {
+                    bp.media.album.as_ref().map(|album| album.tile_focus_id(album.at))
+                } else { Some(s.origin) };
+                if let Some(target) = target {
+                    restore_player_origin(&mut bp.media, &mut bp.focus, target);
+                }
+            }
+        }
+        if let Some(notice)=s.notice.take(){
+            f.app.toast(f.now,t!("This video can't be played"),notice.description());
+        }
+    }
+    ui.ctx().request_repaint();
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) -> bool {
     let Some(mut s) = bp.media.local_player.take() else { return false; };
     let visible_area = visible_gallery_area(area, ui.clip_rect());
@@ -2008,63 +2096,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             ui.painter().with_clip_rect(area.intersect(ui.clip_rect()))
                 .rect_filled(area, 0.0, Color32::BLACK);
         }
-        if s.is_quiescent() {
-            if s.return_visit_current(&bp.media,f.app,bp.page_focus_epoch,ui.ctx()){
-                let source_current=s.selected(&bp.media,f.app,bp.page_focus_epoch,ui.ctx());
-                if let Some(preview) = &s.selection {
-                    if source_current {
-                        // The exact original draft/range remains; never grant
-                        // endpoint review or sound on returning from preview.
-                        bp.focus.take_press();
-                        bp.media.pending_focus=Some(s.origin);
-                        restore_focus(&mut bp.focus,s.origin);
-                    } else if preview.owns_current_draft(&bp.media) {
-                        // Revocation may retire this exact draft, never a
-                        // replacement draft or its newly edited range.
-                        bp.media.cancel_trim(&mut bp.focus);
-                    }
-                } else {
-                    // B returns to the initiating control, not the mutable
-                    // selection. Only a tile's own exact anchor may rescan
-                    // for its previous position; it may have moved or gone.
-                    let anchor = s.origin_is_tile && super::is_steam_skin(ui.ctx())
-                        && bp.media.asset_return.as_ref().is_some_and(|anchor| {
-                            matching_player_return(anchor, &s.scope, f.app.state.launch_epoch,
-                                s.view_epoch, &s.publication.asset.path, s.stamp)
-                        });
-                    if anchor && bp.media.schedule_player_asset_return() {
-                        bp.focus.take_press();
-                        restore_focus(&mut bp.focus, shot_focus_id());
-                    } else if source_current {
-                        let target = if s.origin_is_tile {
-                            bp.media.album.as_ref().map(|album| album.tile_focus_id(album.at))
-                        } else { Some(s.origin) };
-                        if let Some(target) = target {
-                            bp.focus.take_press();
-                            bp.media.pending_focus = Some(target);
-                            restore_focus(&mut bp.focus, target);
-                        }
-                    }
-                }
-                if let Some(notice)=s.notice.take(){
-                    f.app.toast(f.now,t!("This video can't be played"),notice.description());
-                }
-            }
-            ui.ctx().request_repaint();
-        } else {
-            // Cancellation is not a successful release. Keep other launches
-            // excluded until both top-level workers, including audio, join.
-            if visible {
-                paint::line(ui.painter(), area.center(), Align2::CENTER_CENTER,
-                    t!("Stopping playback…"), w::font(18.0 * f.s), f.t.text_dim, area.width());
-                if let Some(description) = s.notice.map(PlaybackNotice::description).filter(|text| valid && !text.is_empty()) {
-                    paint::line(ui.painter(), pos2(area.center().x, area.center().y + 24.0 * f.s),
-                        Align2::CENTER_CENTER, description, w::font(14.0 * f.s), f.t.text_dim, area.width());
-                }
-            }
-            bp.media.local_player = Some(s);
-            ui.ctx().request_repaint_after(Duration::from_millis(35));
-        }
+        leave_player(&mut s, bp, f, ui);
         return true;
     }
 
@@ -2535,6 +2567,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         painter.rect_filled(rails,0.0,Color32::BLACK);
         draw_rail(&painter,seek_rail,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
         draw_rail(&painter,volume_rail,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
+    }
+    if closing {
+        leave_player(&mut s, bp, f, ui);
+        return true;
     }
     // Renew even while paused, with no unbounded queue or hidden audio.
     bp.media.local_player = Some(s);
@@ -3770,7 +3806,7 @@ use crate::test_textures::FrameTextures;
         let empty=Some(ClipTrimRangeMs{start_ms:17,end_ms:17});
         for container in [RecordingAssetContainer::Mp4,RecordingAssetContainer::Matroska] {
             assert!(preview_size_allowed(container,small,None));
-            assert!(!preview_size_allowed(container,small+1,None));
+            assert_eq!(preview_size_allowed(container,small+1,None), container == RecordingAssetContainer::Matroska);
             assert!(!preview_size_allowed(container,0,selection));
             assert!(!preview_size_allowed(container,small,empty));
         }
@@ -3779,9 +3815,12 @@ use crate::test_textures::FrameTextures;
         assert!(preview_size_allowed(RecordingAssetContainer::Matroska,small+1,selection));
         assert!(preview_size_allowed(RecordingAssetContainer::Matroska,cap,selection));
         assert!(!preview_size_allowed(RecordingAssetContainer::Matroska,cap+1,selection));
-        assert!(!managed_selection(RecordingAssetContainer::Mp4,selection));
-        assert!(!managed_selection(RecordingAssetContainer::Matroska,None));
-        assert!(managed_selection(RecordingAssetContainer::Matroska,selection));
+        assert!(!managed_preview(RecordingAssetContainer::Mp4,small+1,selection));
+        assert!(!managed_preview(RecordingAssetContainer::Matroska,small,None));
+        assert!(managed_preview(RecordingAssetContainer::Matroska,small+1,None));
+        assert!(managed_preview(RecordingAssetContainer::Matroska,small,selection));
+        assert!(preview_size_allowed(RecordingAssetContainer::Matroska,cap,None));
+        assert!(!preview_size_allowed(RecordingAssetContainer::Matroska,cap+1,None));
     }
 
     #[test]
@@ -3807,6 +3846,9 @@ use crate::test_textures::FrameTextures;
         let mut exact=source(bytes);
         assert!(verify_stream_digest(&mut exact,bytes.len() as u64,&expected,||true));
         assert!(exact.eof && exact.calls>2);
+        let mut replaced=source(b"synthetic source byteX");
+        assert!(!verify_stream_digest(&mut replaced,bytes.len() as u64,&expected,||true));
+        assert!(replaced.eof, "same length is not the original publication digest");
         let mut short=source(b"synthetic");
         assert!(!verify_stream_digest(&mut short,bytes.len() as u64,&expected,||true));
         assert!(short.eof);
@@ -3955,6 +3997,118 @@ use crate::test_textures::FrameTextures;
         std::fs::rename(&f.a, f.root.join("old-A")).unwrap();
         private_bytes(&f.a, b"synthetic A");
         assert_eq!(f.publication.current_version(), None);
+    }
+
+    #[test]
+    fn w53_back_quarantine_discards_late_worker_on_real_egui_frames() {
+        use std::sync::mpsc::sync_channel;
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let rect = Rect::from_min_size(pos2(12.,20.),vec2(128.,44.));
+        let area = Rect::from_min_size(pos2(0.,0.),vec2(480.,270.));
+        for (trim,scale) in [(false,1.),(true,1.5)] {
+            let (entered, started) = sync_channel(1);
+            let (unblock, go) = sync_channel(1);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            let job=Recheck::spawn(deadline,&ctx,move || {
+                entered.send(()).unwrap(); go.recv_timeout(Duration::from_secs(5)).unwrap();
+                (!trim).then_some(Version(1,0,0,0,0)) // stale success and stale error
+            }).unwrap();
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut owned=Some(job);
+            let q=Quarantine::new();
+            let mut pointer=TimelinePointer::default();
+            let mut returned=false;
+            for key in [None,Some(egui::Key::Escape),Some(egui::Key::Enter)] {
+                let mut input = egui::RawInput { focused:true,screen_rect:Some(area),..Default::default() };
+                if let Some(key) = key {
+                    input.events.push(egui::Event::Key { key, physical_key:None, pressed:true,
+                        repeat:false,modifiers:Default::default() });
+                }
+                let mut out=ctx.run_ui(input,|ui| {
+                    let b=ui.input(|i|i.key_pressed(egui::Key::Escape));
+                    if !returned && player_back_action(&mut pointer,ui,rect,area,scale,99,trim,true,b,None) {
+                        q.retire(RetiredWorkers {recheck:owned.take(),watcher:None});
+                        returned=true;
+                    }
+                    if ui.input(|i|i.key_pressed(egui::Key::Enter)) {
+                        assert!(returned);
+                        assert_eq!(admit_visit(&q),Err(t!("Stopping playback…")));
+                    }
+                });
+                textures.finish(&mut out);
+            }
+            assert!(returned && owned.is_none());
+            unblock.send(()).unwrap();
+            while q.busy(RetiredWorkers::finished) && Instant::now()<deadline { std::thread::yield_now(); }
+            assert_eq!(admit_visit(&q),Ok(()));
+        }
+    }
+
+    #[test]
+    fn w53_back_frame_restores_tile_or_draft_while_entered_reproof_is_quarantined() {
+        use std::sync::mpsc::sync_channel;
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        for (trim,scale) in [(false,1.0),(true,1.5)] {
+            let fixture = Fixture::new();
+            let origin = if trim { Id::new("synthetic-trim-preview") } else { steam_tile_id(3) };
+            let mut gallery = Gallery::default();
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            if trim {
+                let meta=std::fs::symlink_metadata(&fixture.a).unwrap();
+                let stamp=entry_stamp(fixture.a.file_name().unwrap(),&meta).unwrap();
+                let draft=TrimModalState::open_bound(fixture.a.clone(),"fixture".into(),meta.len(),750,
+                    clip_trim_action_id(),stamp).unwrap();
+                gallery.begin_trim(&mut focus,draft);
+                assert!(gallery.trim.as_mut().unwrap().place_cursor(375));
+            }
+            let before=gallery.trim.as_ref().map(|d|(d.draft_instance,d.range,d.cursor_ms));
+            let cancelled=Arc::new(AtomicBool::new(false));
+            let cancel=cancelled.clone();
+            let (entered,inside)=sync_channel(1);
+            let (unblock,resume)=sync_channel(1);
+            let (late,observed)=sync_channel(1);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            let publication=fixture.publication;
+            let job=Recheck::spawn(deadline,&ctx,move || {
+                let result=publication.verify_with(deadline,&cancel,|| {
+                    let candidate=recording::owned_recording_asset(&publication.root,publication.asset.scope.account,
+                        &publication.asset.path);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if trim { None } else { candidate } // late failure or obsolete success
+                });
+                late.send(result).unwrap();
+                result
+            }).unwrap();
+            let mut job=Some(job);
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            let gate=Quarantine::new();
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(640.,400.));
+            let button=Rect::from_min_size(pos2(18.,20.),vec2(100.,40.));
+            let mut pointer=TimelinePointer::default();
+            let mut returned=false;
+            for back in [false,true] {
+                let mut out=ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(screen),..Default::default()},|ui| {
+                    if !returned && player_back_action(&mut pointer,ui,button,screen,scale,201,trim,true,back,None) {
+                        cancelled.store(true,Ordering::Release);
+                        restore_player_origin(&mut gallery,&mut focus,origin);
+                        gate.retire(RetiredWorkers { recheck:job.take(), watcher:None });
+                        returned=true;
+                    }
+                });
+                textures.finish(&mut out);
+            }
+            assert!(returned && cancelled.load(Ordering::Acquire));
+            assert_eq!(gallery.pending_focus,Some(origin)); assert_eq!(focus.current,Some(origin));
+            assert_eq!(before,gallery.trim.as_ref().map(|d|(d.draft_instance,d.range,d.cursor_ms)));
+            assert_eq!(admit_visit(&gate),Err(t!("Stopping playback…")));
+            unblock.send(()).unwrap();
+            assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(),None);
+            while gate.busy(RetiredWorkers::finished) && Instant::now()<deadline { std::thread::yield_now(); }
+            assert_eq!(admit_visit(&gate),Ok(()));
+        }
     }
 
     #[test]

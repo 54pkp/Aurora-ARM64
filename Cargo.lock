@@ -7670,6 +7670,7 @@ dependencies = [
  "i18n",
  "libloading 0.8.9",
  "reqwest",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "ui",
