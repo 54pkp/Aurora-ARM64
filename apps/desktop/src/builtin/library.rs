@@ -9545,6 +9545,11 @@ impl Library {
     pub(crate) fn home_whats_new_posts(&mut self, ids:&[AppId])->(Vec<(AppId,usize,store::events::GameEvent)>,bool){
         self.whats_new_posts_with_limit(ids,whats_new::DEFAULT_PER_APP,whats_new::DEFAULT_MAX_AGE_SECS)
     }
+    pub(crate) fn selected_home_news_posts(&mut self, ids: &[AppId], updates_only: bool)
+        -> (Vec<(AppId, usize, store::events::GameEvent)>, bool)
+    {
+        self.selected_news_posts_with_limit(ids, whats_new::DEFAULT_PER_APP, whats_new::DEFAULT_MAX_AGE_SECS, updates_only)
+    }
     pub(crate) fn whats_new_posts(&mut self, ids:&[AppId])->(Vec<(AppId,usize,store::events::GameEvent)>,bool){
         self.home_whats_new_posts(ids)
     }
@@ -9559,6 +9564,12 @@ impl Library {
         ids: &[AppId],
         per_app: usize,
         max_age_secs: u64,
+    ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
+        self.selected_news_posts_with_limit(ids, per_app, max_age_secs, false)
+    }
+
+    fn selected_news_posts_with_limit(
+        &mut self, ids: &[AppId], per_app: usize, max_age_secs: u64, updates_only: bool,
     ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
         let unique_ids = whats_new::candidate_apps(
             ids.iter().copied(),
@@ -9578,13 +9589,11 @@ impl Library {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let posts = whats_new::merge_localized_events(
-            &batches,
-            active_locale,
-            now,
-            per_app,
-            max_age_secs,
-        );
+        let posts = if updates_only {
+            whats_new::merge_selected_events(&batches, active_locale, now, per_app, max_age_secs, true)
+        } else {
+            whats_new::merge_localized_events(&batches, active_locale, now, per_app, max_age_secs)
+        };
         (posts, loading)
     }
 
