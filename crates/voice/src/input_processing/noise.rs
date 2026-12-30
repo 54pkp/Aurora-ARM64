@@ -5,6 +5,7 @@ use crate::codec::FRAME;
 use std::sync::OnceLock;
 
 const N: usize = 32;
+const EDGE_RAMP: usize = 3;
 type Basis = [[f32; N]; N];
 fn basis() -> &'static Basis {
     static TABLE: OnceLock<Basis> = OnceLock::new();
@@ -66,6 +67,7 @@ impl Noise {
         let total: f32 = power.iter().sum();
         if total <= 1e-9 {
             self.priming = 0;
+            self.gain.fill(1.0);
             return false;
         }
         // Isolated transients must survive; never use them to prime the floor.
@@ -109,16 +111,24 @@ impl Noise {
         self.learned = true;
         let mut change = 0.0;
         for (out, coeffs) in mic.chunks_exact_mut(N).zip(bands.chunks_exact(N)) {
-            out.fill(0.0);
+            let mut reconstruction = [0.0; N];
             for (k, row) in table.iter().enumerate() {
                 let c = coeffs[k] * self.gain[k];
-                change += (coeffs[k] - c) * (coeffs[k] - c);
-                for (v, b) in out.iter_mut().zip(row) {
+                for (v, b) in reconstruction.iter_mut().zip(row) {
                     *v += c * b;
                 }
             }
-            for x in out {
-                *x = x.clamp(-1.0, 1.0);
+            // Taper the correction to zero across independent transform
+            // boundaries. Keep the original boundary samples so the filter
+            // can't add a jump, without carrying PCM into the next hop/frame.
+            for (i, (x, filtered)) in out.iter_mut().zip(reconstruction).enumerate() {
+                let edge = i.min(N - 1 - i);
+                if edge != 0 {
+                    let wet = edge.min(EDGE_RAMP) as f32 / EDGE_RAMP as f32;
+                    let corrected = (*x + wet * (filtered - *x)).clamp(-1.0, 1.0);
+                    change += (*x - corrected) * (*x - corrected);
+                    *x = corrected;
+                }
             }
         }
         change > 1e-12

@@ -27,6 +27,10 @@ pub(crate) const MISSING_METRIC: &str = "--";
 /// Default capacity of the frametime history ring buffer (60 samples).
 pub(crate) const DEFAULT_FRAMETIME_CAPACITY: usize = 60;
 
+/// Reference frametime target for 120 FPS (milliseconds).
+const TARGET_120FPS_MS: f32 = 1000.0 / 120.0;
+const FAST_WINDOW_MIN_SAMPLES: usize = 8;
+
 /// Reference frametime target for 60 FPS (milliseconds).
 pub(crate) const TARGET_60FPS_MS: f32 = 16.67;
 
@@ -164,7 +168,7 @@ pub(crate) struct FrametimeStats {
 pub(crate) struct SparklineBounds {
     pub min_ms: f32,
     pub max_ms: f32,
-    pub target_60_ms: f32,
+    pub guide_ms: f32,
 }
 
 /// Fixed-capacity ring buffer of recent frametime samples (milliseconds) for sparkline rendering.
@@ -249,15 +253,20 @@ impl FrametimeRing {
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
-        let max_ms = if peak <= 0.0 {
-            SPARKLINE_MIN_CEIL_MS
+        // A sustained fast window needs a usable vertical range, not the
+        // 30 FPS floor that flattens 120 FPS jitter. Switch only once there
+        // is enough actual history and keep the normal axis on a stall.
+        // These guides are interval references, never a refresh-rate claim.
+        let fast = self.samples.len() >= FAST_WINDOW_MIN_SAMPLES && peak <= TARGET_120FPS_MS * 1.5;
+        let (ceiling_floor, guide_ms) = if fast {
+            (TARGET_60FPS_MS, TARGET_120FPS_MS)
         } else {
-            (peak * 1.15).clamp(SPARKLINE_MIN_CEIL_MS, SPARKLINE_MAX_CEIL_MS)
+            (SPARKLINE_MIN_CEIL_MS, TARGET_60FPS_MS)
         };
         SparklineBounds {
             min_ms: 0.0,
-            max_ms,
-            target_60_ms: TARGET_60FPS_MS,
+            max_ms: (peak * 1.15).clamp(ceiling_floor, SPARKLINE_MAX_CEIL_MS),
+            guide_ms,
         }
     }
 
@@ -655,7 +664,13 @@ pub(crate) fn format_fps(fps: Option<f32>) -> String {
     match sanitize_non_negative(fps, 9999.0) {
         // The layer reports milliframes per second. A slow positive sample
         // must remain distinguishable from a measured stop and a missing rate.
-        Some(v) if v > 0.0 && v < 1.0 => v.to_string(),
+        Some(v) if v > 0.0 && v < 0.001 => "<0.001".into(),
+        Some(v) if v > 0.0 && v < 1.0 => {
+            // Keep the producer's milliframe precision. A computed sub-FPS
+            // float must not turn into a wide, effectively unpaintable cell.
+            let milli = (v * 1000.0).round().clamp(1.0, 999.0) as u32;
+            format!("0.{milli:03}").trim_end_matches('0').to_owned()
+        }
         Some(v) => format!("{}", v.round() as u32),
         None => MISSING_METRIC.to_string(),
     }
@@ -921,7 +936,7 @@ fn layout_with_pack(
     let has_frametime_history = !snapshot.frametime_history.is_empty();
 
     let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps))
-        .stable_value_width("0.999");
+        .stable_value_width("<0.001");
     let framegen_seg = framegen_fps.map(|fg| {
         // Ordinary output can be counted before a producer observes any
         // generated frames. Keep the measured value but make no FG claim.
@@ -933,10 +948,10 @@ fn layout_with_pack(
         let value = format_fps(Some(fg));
         // Some generated-output translations do not include a rate unit.
         if label.contains("FPS") {
-            HudSegment::new(label, value, MetricTone::Accent).stable_value_width("0.999")
+            HudSegment::new(label, value, MetricTone::Accent).stable_value_width("<0.001")
         } else {
             HudSegment::new(label, format!("{value} FPS"), MetricTone::Accent)
-                .stable_value_width("0.999 FPS")
+                .stable_value_width("<0.001 FPS")
         }
     });
     // L1 never paints intervals or host metrics. Build these only on the
@@ -2041,8 +2056,8 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     if !plot.is_positive() { return; }
     let bounds = history.sparkline_bounds();
     let span = (bounds.max_ms - bounds.min_ms).max(1.0);
-    if bounds.target_60_ms < bounds.max_ms {
-        let ty = ((bounds.target_60_ms - bounds.min_ms) / span).clamp(0.0, 1.0);
+    if bounds.guide_ms < bounds.max_ms {
+        let ty = ((bounds.guide_ms - bounds.min_ms) / span).clamp(0.0, 1.0);
         let y = plot.bottom() - ty * plot.height();
         p.line_segment(
             [pos2(plot.left(), y), pos2(plot.right(), y)],
@@ -2945,6 +2960,86 @@ mod tests {
     }
 
     #[test]
+    fn m25l_fast_graph_retains_actual_samples_and_recovers_after_a_stall() {
+        let mut history = FrametimeRing::new(8);
+        let fast = [7.6, 8.3, 8.2, 8.9, 7.8, 8.3, 8.0, 8.4];
+        for &ms in &fast[..7] {
+            history.push(ms);
+        }
+        assert_eq!(history.sparkline_bounds().guide_ms, TARGET_60FPS_MS);
+        history.push(fast[7]);
+        let bounds = history.sparkline_bounds();
+        assert_eq!(bounds.guide_ms, TARGET_120FPS_MS);
+        assert_eq!(bounds.max_ms, TARGET_60FPS_MS);
+        let plot = Rect::from_min_size(pos2(13.25, 9.75), vec2(86.0, 24.0));
+        let points = history.sparkline_points(plot);
+        let variance = points[0].y - points[3].y;
+        let normal_axis_variance = (8.9 - 7.6) / TARGET_30FPS_MS * plot.height();
+        assert!(variance > 1.9 * normal_axis_variance);
+        assert!(points.iter().all(|p| plot.contains(*p)));
+
+        for invalid in [f32::NAN, f32::INFINITY, -1.0, 0.0, 10_001.0] {
+            history.push(invalid);
+        }
+        assert_eq!(history.sparkline_bounds(), bounds);
+        assert_eq!(history.latest(), Some(fast[7]));
+
+        history.push(500.0);
+        let stalled = history.sparkline_bounds();
+        assert_eq!(stalled.max_ms, SPARKLINE_MAX_CEIL_MS);
+        assert_eq!(stalled.guide_ms, TARGET_60FPS_MS);
+        assert_eq!(history.stats().unwrap().max_ms, 500.0);
+        assert_eq!(history.sparkline_points(plot).last().unwrap().y, plot.top());
+
+        for ms in fast {
+            history.push(ms);
+        }
+        assert_eq!(history.sparkline_bounds(), bounds);
+        assert_eq!(history.sparkline_points(plot), points);
+        history.clear();
+        assert_eq!(history.sparkline_bounds().guide_ms, TARGET_60FPS_MS);
+        assert!(history.sparkline_points(plot).is_empty());
+    }
+
+    #[test]
+    fn m25l_rates_are_bounded_without_replacing_missing_native_with_output() {
+        assert_eq!(format_fps(Some(f32::MIN_POSITIVE)), "<0.001");
+        assert_eq!(format_fps(Some(0.000_99)), "<0.001");
+        assert_eq!(format_fps(Some(0.001)), "0.001");
+        assert_eq!(format_fps(Some(0.123_456_78)), "0.123");
+        assert_eq!(format_fps(Some(0.500_01)), "0.5");
+        assert_eq!(format_fps(Some(0.999_99)), "0.999");
+        assert_eq!(format_fps(Some(0.0)), "0");
+        assert_eq!(format_fps(Some(120.0)), "120");
+        assert_eq!(format_fps(Some(1234.0)), "1234");
+        assert_eq!(format_fps(Some(f32::NAN)), MISSING_METRIC);
+
+        let snapshot = PerfHudSnapshot {
+            native_fps: Some(120.0),
+            ..Default::default()
+        };
+        let receipt = HudObservation {
+            launch: (7, 9),
+            native_mfps: None,
+            output_mfps: Some(1_234_000),
+            generated: Some(1),
+            direct: None,
+            upscale: Default::default(),
+        };
+        let rates = HudRates::from_snapshot(&snapshot, Some(receipt));
+        for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+            let layout = layout_with_pack(
+                level, &snapshot, snapshot.pack, viewport_1080p(), HudCorner::TopLeft,
+                HudLocale::En, rates, window_interval_ms(rates.native_fps),
+            ).unwrap();
+            let text = flat_text(&layout);
+            assert!(text.contains("Native FPS --"), "{level:?}: {text}");
+            assert!(text.contains("FrameGen Out 1234 FPS"), "{level:?}: {text}");
+            assert!(layout.sparkline_rect.is_none());
+        }
+    }
+
+    #[test]
     fn w47_bar_reflows_graph_below_long_reading_without_changing_samples() {
         let ctx = egui::Context::default();
         let mut snap = sample_snapshot();
@@ -3306,7 +3401,7 @@ mod tests {
             let inner=plot.shrink(1.0);
             let bounds=sample.frametime_history.sparkline_bounds();
             let pts=sample.frametime_history.sparkline_points(inner);
-            let expected_y=inner.bottom()-(bounds.target_60_ms-bounds.min_ms)/(bounds.max_ms-bounds.min_ms)*inner.height();
+            let expected_y=inner.bottom()-(bounds.guide_ms-bounds.min_ms)/(bounds.max_ms-bounds.min_ms)*inner.height();
             assert!((pts[0].y-expected_y).abs()<0.001);
             assert_eq!(pts[2].y,inner.top());
             let peaks=out.shapes.iter().filter(|shape|

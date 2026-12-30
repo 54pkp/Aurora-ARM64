@@ -21,7 +21,7 @@ enum Phase {
     Done,
 }
 
-use super::super::ui_motion::{css_tab_transition, lerp};
+use super::super::ui_motion::{css_tab_transition, lerp, tab_motion_adjacent_pass, tab_motion_contact_fence};
 
 /// Identity of the existing native resume/input monitor, not a new clock or
 /// route. A window can resume with no intervening paint and a still-valid
@@ -220,6 +220,7 @@ struct Pending {
     timeline: Timeline,
     sampled_at: f64,
     frame: u64,
+    pass: u64,
     // A newly captured range in a discarded pass is not presented ink.
     snapshot_frame: Option<u64>,
     old: Vec<ClippedShape>,
@@ -233,6 +234,21 @@ struct PointerFence {
     domain: PaintDomain,
     frame: u64,
     current: u32,
+}
+
+// A down on translated ink never owns a later release on stationary
+// content. Carry only the input fence across adjacent paints of the same
+// logical visit; never retain any shapes or consume the pointer event.
+#[derive(Clone)]
+struct RetiredContact {
+    domain: PaintDomain,
+    frame: u64,
+    current: u32,
+}
+
+fn contact_domain(a: &PaintDomain, b: &PaintDomain) -> bool {
+    a.scope == b.scope && a.hidden == b.hidden && a.viewport == b.viewport
+        && a.boundary == b.boundary
 }
 
 pub(in crate::bigpicture) struct BodyPaint {
@@ -290,11 +306,13 @@ impl BodyPaint {
         boundary_blocked: bool,
     ) -> (Option<Self>, bool) {
         let ctx = ui.ctx();
-        let (old, fence) = ctx.data_mut(|d| (
+        let (old, fence, contact) = ctx.data_mut(|d| (
             d.remove_temp::<Option<Pending>>(key).flatten(),
             d.remove_temp::<Option<PointerFence>>(key).flatten(),
+            d.remove_temp::<Option<RetiredContact>>(key).flatten(),
         ));
         let frame = ctx.cumulative_frame_nr();
+        let pass = ctx.cumulative_pass_nr();
         let ppp = ctx.pixels_per_point();
         let layer = ui.layer_id();
         let domain = scope.filter(|_| {
@@ -306,12 +324,18 @@ impl BodyPaint {
             text_pct: super::settings_paint::native_text_scale_pct(ctx),
             viewport: ctx.viewport_id(), layer, boundary,
         });
-        let old = old.filter(|p| {
-            Some(&p.domain) == domain.as_ref() && p.to == current
-                && frame >= p.frame && frame.saturating_sub(p.frame) <= 1
+        let adjacent = |p: &Pending| {
+            p.to == current && tab_motion_adjacent_pass(p.frame, p.pass, frame, pass)
                 && now >= p.sampled_at
                 && (p.old.is_empty() || p.snapshot_frame != Some(frame))
-        });
+        };
+        // Reflow invalidates a shape snapshot, not the fact that the last
+        // presented moving pixels belonged to this same input owner.
+        // A new contact at that boundary must still not activate the new
+        // stationary geometry. Different visits/hidden sets retire both.
+        let was_moving = old.as_ref().is_some_and(|p| adjacent(p)
+            && domain.as_ref().is_some_and(|d| contact_domain(d, &p.domain)));
+        let old = old.filter(|p| adjacent(p) && Some(&p.domain) == domain.as_ref());
         // Scope retirement wins before pointer fencing. Modal, account,
         // viewport, native wake, reduced motion and reflow are independent
         // boundaries. A real pointer addressed to earlier translated ink
@@ -319,8 +343,25 @@ impl BodyPaint {
         let inherited_fence = fence.is_some_and(|f| {
             f.frame == frame && f.current == current && Some(&f.domain) == domain.as_ref()
         });
-        let block_pointer = inherited_fence
-            || (old.is_some() && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()));
+        let (down, pressed, released) = ctx.input(|i| (
+            i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
+        let retired = contact.filter(|c| {
+            frame >= c.frame && frame.saturating_sub(c.frame) <= 1
+                && c.current == current
+                && domain.as_ref().is_some_and(|d| contact_domain(d, &c.domain))
+                && (!pressed || c.frame == frame)
+        });
+        let (block_pointer, carry_contact) = tab_motion_contact_fence(
+            inherited_fence, was_moving, retired.is_some(), down, pressed, released);
+        if carry_contact && let Some(domain) = domain.as_ref() {
+            // A real tab switch changes the current logical destination on
+            // the next pass. Preserve the fence only for that known owner.
+            let next = switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0)
+                .map_or(current, |(to, _)| to);
+            ctx.data_mut(|d| d.insert_temp(key, Some(RetiredContact {
+                domain: domain.clone(), frame, current: next,
+            })));
+        }
         if block_pointer && let Some(domain) = domain.as_ref() {
             ctx.data_mut(|d| d.insert_temp(key, Some(PointerFence {
                 domain: domain.clone(), frame, current,
@@ -330,7 +371,7 @@ impl BodyPaint {
             let domain = domain?;
             let make_pending = |to, dir, origin| Pending {
                 domain: domain.clone(), from: current, to,
-                timeline: Timeline::new(now, dir, origin), sampled_at: now, frame,
+                timeline: Timeline::new(now, dir, origin), sampled_at: now, frame, pass,
                 snapshot_frame: None, old: Vec::new(),
             };
             let (pending, capture, reverse_snapshot) = if let Some((to, dir)) =
@@ -411,6 +452,7 @@ impl BodyPaint {
         // the source before any old shapes or altered geometry can be used.
         let ctx = ui.ctx();
         if interrupted || boundary_blocked || boundary != self.pending.domain.boundary
+            || ctx.will_discard() || ctx.pixels_per_point() != self.pending.domain.ppp
             || !has_visible_body(ui, self.body)
             || super::settings_paint::native_text_scale_pct(ctx) != self.pending.domain.text_pct
         {
@@ -541,6 +583,7 @@ impl BodyPaint {
             }
         }
         self.pending.frame = self.frame;
+        self.pending.pass = ctx.cumulative_pass_nr();
         self.pending.sampled_at = self.now;
         if let Some(delay) = self.pending.timeline.next_delay(self.now) {
             ctx.data_mut(|d| d.insert_temp(self.key, Some(self.pending)));
@@ -1050,6 +1093,101 @@ mod tests {
         assert_sampled_ink(painted, 0.0, 1.0, egui::Color32::GREEN);
         output.textures_delta.clear();
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w52_tab_discarded_capture_cannot_cross_an_unmounted_replacement_pass() {
+        let ctx = Context::default();
+        ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let key = Id::new("tab-unmounted-replacement");
+        let scope = Some(Id::new("owner-visit"));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
+        let mut passes = 0;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(1.0), ..Default::default()
+        }, |ui| {
+            if passes == 0 {
+                let (motion, _) = BodyPaint::begin(ui, key, scope, None, view, view,
+                    1.0, 0, Some((1, 1.0)), false);
+                ui.painter().rect_filled(ink, 0.0, egui::Color32::RED);
+                motion.unwrap().finish(ui, false);
+                ui.ctx().request_discard("synthetic owner omitted next pass");
+            } else {
+                // Another surface owns the replacement pass and never calls
+                // BodyPaint. Do not resurrect its omitted predecessor later.
+                ui.painter().rect_filled(ink, 0.0, egui::Color32::GREEN);
+            }
+            passes += 1;
+        });
+        assert_eq!(passes, 2);
+        output.textures_delta.clear();
+        let next = motion_frame(&ctx,key,scope,1.02,1,None,egui::Color32::GREEN,vec![]);
+        assert!(!next.0 && !next.1);
+        assert_sampled_ink(next.2,0.0,1.0,egui::Color32::GREEN);
+    }
+
+    #[test]
+    fn w52_tab_touch_skip_and_retired_release_follow_current_focus() {
+        let ctx = Context::default();
+        let key = Id::new("tab-touch-skip");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        let blue = egui::Color32::BLUE;
+        let touch = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 220.0), button:egui::PointerButton::Primary,
+            pressed, modifiers:egui::Modifiers::NONE,
+        };
+        motion_frame(&ctx,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
+        // Real tap selects tab 3 skipping 2 while tab 0 is still exiting.
+        let skip = motion_frame(&ctx,key,scope,1.04,1,Some((3,1.0)),green,vec![touch(true),touch(false)]);
+        assert!(skip.0 && skip.1);
+        let Phase::Exit(off,alpha) = Timeline::new(1.0,1.0,(0.0,1.0)).sample(1.04) else {panic!()};
+        assert_sampled_ink(skip.2,off,alpha,red);
+        let enter = motion_frame(&ctx,key,scope,1.10,3,None,blue,vec![]);
+        let Phase::Enter(off,alpha) = Timeline::new(1.0,1.0,(0.0,1.0)).sample(1.10) else {panic!()};
+        assert_sampled_ink(enter.2,off,alpha,blue);
+        // New down on translated content must not release onto newly
+        // stationary geometry, even if the current page reflows meanwhile.
+        let down = motion_frame(&ctx,key,scope,1.14,3,None,blue,vec![touch(true)]);
+        assert!(!down.0 && down.1);
+        let held = motion_frame(&ctx,key,scope,1.16,3,None,blue,vec![]);
+        assert!(!held.0 && !held.1);
+        super::super::settings_paint::publish_native_text_scale(&ctx,150);
+        let up = motion_frame(&ctx,key,scope,1.18,3,None,blue,vec![touch(false)]);
+        assert!(!up.0 && up.1);
+        assert_sampled_ink(up.2,0.0,1.0,blue);
+        assert!(ctx.input(|i|i.pointer.any_released()));
+        let fresh = motion_frame(&ctx,key,scope,1.20,3,None,blue,vec![touch(true)]);
+        assert!(!fresh.0 && !fresh.1);
+        let reduced = motion_frame(&ctx,key,None,1.22,3,None,blue,vec![touch(false)]);
+        assert!(!reduced.0 && !reduced.1);
+    }
+
+    #[test]
+    fn w52_tab_reflow_retires_old_snapshot_but_fences_its_new_contact() {
+        let ctx=Context::default();
+        let key=Id::new("tab-reflow-contact");
+        let scope=Some(Id::new("same-owner-visit"));
+        let red=egui::Color32::RED;
+        let green=egui::Color32::GREEN;
+        super::super::settings_paint::publish_native_text_scale(&ctx,100);
+        motion_frame(&ctx,key,scope,1.0,0,Some((1,1.0)),red,vec![]);
+        super::super::settings_paint::publish_native_text_scale(&ctx,150);
+        let touch=|pressed|egui::Event::PointerButton {
+            pos:egui::pos2(120.0,220.0),button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE,
+        };
+        let down=motion_frame(&ctx,key,scope,1.04,1,None,green,vec![touch(true)]);
+        assert!(!down.0&&down.1);
+        assert_sampled_ink(down.2,0.0,1.0,green);
+        assert!(ctx.data(|d|d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+        let release=motion_frame(&ctx,key,scope,1.06,1,None,green,vec![touch(false)]);
+        assert!(!release.0&&release.1);
+        assert!(ctx.input(|i|i.pointer.any_released()));
+        let fresh=motion_frame(&ctx,key,scope,1.08,1,None,green,vec![touch(true)]);
+        assert!(!fresh.0&&!fresh.1);
     }
 
     #[test]

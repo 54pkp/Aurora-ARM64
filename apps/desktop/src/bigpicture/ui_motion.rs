@@ -149,6 +149,43 @@ pub(super) fn css_tab_transition(t: f32, entering: bool) -> f32 {
     }
 }
 
+/// A previous tab paint may be reused only from the immediately preceding
+/// egui paint pass, not merely the preceding logical frame. A discarded
+/// layout can otherwise leave a source that was never actually displayed.
+pub(super) fn tab_motion_adjacent_pass(old_frame: u64, old_pass: u64, frame: u64, pass: u64) -> bool {
+    frame >= old_frame && frame - old_frame <= 1 && old_pass.checked_add(1) == Some(pass)
+}
+
+/// A pointer contact beginning on translated ink owns neither the later
+/// stationary hit nor a second paint of the same down edge. Carry only the
+/// narrow, same-visit contact proof; idle held frames need not block input.
+pub(super) fn tab_motion_contact_fence(
+    inherited: bool, moving: bool, retired: bool,
+    down: bool, pressed: bool, released: bool,
+) -> (bool, bool) {
+    let block = inherited || (moving && (down || released))
+        || (retired && (pressed || released));
+    let carry = down && !released && (block || retired);
+    (block, carry)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_tab_motion_pass_and_contact_reject_skipped_paint_and_late_release() {
+    assert!(tab_motion_adjacent_pass(8, 11, 8, 12));
+    assert!(tab_motion_adjacent_pass(8, 11, 9, 12));
+    assert!(!tab_motion_adjacent_pass(8, 11, 9, 13)); // skipped final pass
+    assert!(!tab_motion_adjacent_pass(8, 11, 10, 12)); // hidden body frame
+    assert!(!tab_motion_adjacent_pass(9, 11, 8, 12)); // stale frame
+    assert!(!tab_motion_adjacent_pass(8, u64::MAX, 9, 0));
+    assert_eq!(tab_motion_contact_fence(false,true,false,true,true,false),(true,true));
+    assert_eq!(tab_motion_contact_fence(false,false,true,true,false,false),(false,true));
+    assert_eq!(tab_motion_contact_fence(false,false,true,true,true,false),(true,true));
+    assert_eq!(tab_motion_contact_fence(false,false,true,false,false,true),(true,false));
+    assert_eq!(tab_motion_contact_fence(false,false,false,true,true,false),(false,false));
+    assert_eq!(tab_motion_contact_fence(false,false,false,false,false,true),(false,false));
+}
+
 /// Standard CSS ease-out for bounded control translation/scale.
 #[inline]
 pub(super) fn css_ease_out(t: f32) -> f32 {
@@ -956,6 +993,36 @@ mod tests {
             assert!(actual.is_animating());
             assert_eq!(actual.advance_frame(dt, dt, true), Some(target));
             assert!(!actual.is_animating());
+        }
+    }
+
+    #[test]
+    fn w52_tab_focus_pill_reverse_skip_and_reflow_preserve_visible_origin() {
+        let a=Rect::from_min_size(pos2(20.0,30.0),vec2(80.0,40.0));
+        let b=Rect::from_min_size(pos2(140.0,30.0),vec2(100.0,40.0));
+        let d=Rect::from_min_size(pos2(440.0,30.0),vec2(140.0,40.0));
+        let scaled=Rect::from_min_size(pos2(280.0,45.0),vec2(130.0,60.0));
+        for hz in [60.0,120.0] {
+            let dt=1.0/hz;
+            let mut spring=FocusRectSpring::new();
+            spring.set_target(a,false);
+            spring.set_target(b,false);
+            let first=spring.advance_frame(dt,dt,false).unwrap();
+            assert!(first.min.x>a.min.x && first.min.x<b.min.x);
+            spring.set_target(a,false);
+            assert_eq!(spring.rect(),Some(first));
+            let reversed=spring.advance_frame(dt,0.05,false).unwrap();
+            assert!(reversed.min.x<first.min.x && reversed.min.x>=a.min.x);
+            spring.set_target(d,false);
+            assert_eq!(spring.rect(),Some(reversed));
+            let skipped=spring.advance_frame(dt,dt,false).unwrap();
+            assert!(skipped.min.x>reversed.min.x && skipped.min.x<d.min.x);
+            spring.set_target(scaled,false);
+            assert_eq!(spring.rect(),Some(skipped));
+            assert_eq!(spring.target(),Some(scaled));
+            assert_eq!(spring.advance_frame(dt,dt,true),Some(scaled));
+            assert!(!spring.is_animating());
+            assert_eq!(spring.advance_frame(dt,1.0,false),Some(scaled));
         }
     }
 
