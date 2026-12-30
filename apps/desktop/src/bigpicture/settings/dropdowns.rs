@@ -923,7 +923,7 @@ pub(super) fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
 }
 
 pub(super) fn keyboard_settings_root(bp: &BigPicture) -> bool {
-    let root = matches!(bp.page(), Page::Settings)
+    matches!(bp.page(), Page::Settings)
         && bp.settings.section == KEYBOARD
         && !bp.osk_open()
         && bp.menu.is_none()
@@ -932,11 +932,7 @@ pub(super) fn keyboard_settings_root(bp: &BigPicture) -> bool {
         && !bp.pin_modal_open()
         && !bp.cloud_conflict.is_open()
         && !bp.activate_product.is_open()
-        && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let root = root && bp.settings.wifi_modal.is_none();
-    root
+        && !covering_modal_active(bp)
 }
 
 pub(super) fn restore_osk_position_row_focus(bp: &mut BigPicture) {
@@ -1246,6 +1242,14 @@ fn draw_mode_preview(bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, inp
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
 }
 
+fn mode_preview_restore_row(result: ModePreviewTerminal, snap: &dock_profile::ModeSnapshot) -> Id {
+    if display::managed_mode_ready(snap) && !matches!(result, ModePreviewTerminal::Replaced) {
+        Id::unique(("bp-set-row", DISPLAY, "disp-resolution"))
+    } else {
+        Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"))
+    }
+}
+
 fn service_mode_preview(bp: &mut BigPicture, ctx: &egui::Context, foreground: bool, focused: bool, back: bool) -> (bool,bool) {
     let scope=listed_dropdown_root(bp) && bp.settings.section==DISPLAY && !bp.in_game();
     let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut() else {return (false,false);};
@@ -1256,11 +1260,15 @@ fn service_mode_preview(bp: &mut BigPicture, ctx: &egui::Context, foreground: bo
         let notice=preview_terminal_notice(result,&snap);
         bp.settings.listed_dropdown.mode_preview=None;
         ctx.data_mut(|d|d.insert_temp(Id::unique("display-route-notice"),notice));
-        if visible {
-            bp.settings.listed_dropdown.context=None; bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
-            restore_listed_choice(bp,DISPLAY,Id::unique(("bp-set-row",DISPLAY,"disp-resolution")));
+        let restore_visible = visible && scope && foreground;
+        if restore_visible {
+            bp.settings.listed_dropdown.context=None;
+            bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
+            restore_listed_choice(bp,DISPLAY,mode_preview_restore_row(result,&snap));
+        } else if !bp.settings.listed_dropdown.is_open() {
+            bp.settings.listed_dropdown.context=None;
         }
-        ctx.request_repaint(); return (false, visible && scope && foreground);
+        ctx.request_repaint(); return (false, restore_visible);
     }
     if !scope || !focused || !foreground {preview.detached=true;}
     if preview.should_cancel(scope,focused,foreground,back,now) {preview.request_cancel(&snap,now);}
@@ -1795,23 +1803,104 @@ impl ListedDropdown {
     }
 }
 
+fn covering_modal_flags(
+    lock_screen: bool,
+    launch_modal: bool,
+    bt_forget_confirm: bool,
+    bt_pair_modal: bool,
+    eject_confirm: bool,
+    signout_guard: bool,
+    wifi_modal: bool,
+) -> bool {
+    lock_screen
+        || launch_modal
+        || bt_forget_confirm
+        || bt_pair_modal
+        || eject_confirm
+        || signout_guard
+        || wifi_modal
+}
+
+/// Higher-priority modals/guards that must immediately take input ownership
+/// over any Settings dropdown or in-flight display mode preview.
+fn covering_modal_active(bp: &BigPicture) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wifi_modal = bp.settings.wifi_modal.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let wifi_modal = false;
+    covering_modal_flags(
+        bp.is_lock_screen_active(),
+        bp.launch_modal_owns_input(),
+        bp.settings.bt_forget_confirm.is_some(),
+        bp.settings.bt_pair_modal.is_some(),
+        bp.settings.eject_confirm.is_some(),
+        bp.settings.signout_guard.is_some(),
+        wifi_modal,
+    )
+}
+
 pub(super) fn listed_dropdown_root(bp: &BigPicture) -> bool {
-    let root = bp.is_steam_skin() && matches!(bp.page(), Page::Settings)
+    bp.is_steam_skin() && matches!(bp.page(), Page::Settings)
         && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
         && !bp.launch_dialog && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
-        && !bp.activate_product.is_open() && bp.settings.eject_confirm.is_none()
-        && bp.settings.signout_guard.is_none() && !network_details_open(bp)
-        && !storage_details_open(bp) && bp.settings.bluetooth_overview_parent.is_none()
-        && !controller_calibration_active(bp);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let root = root && bp.settings.wifi_modal.is_none();
-    root
+        && !bp.activate_product.is_open() && !covering_modal_active(bp)
+        && !network_details_open(bp) && !storage_details_open(bp)
+        && bp.settings.bluetooth_overview_parent.is_none()
+        && !controller_calibration_active(bp)
+}
+
+fn section_stable_root_row(section: usize) -> Option<Id> {
+    let key = match section {
+        AUDIO => "audio-output-device",
+        DISPLAY => "disp-max-game-resolution",
+        SYSTEM => "gen-lang",
+        BLUETOOTH => "bt-refresh",
+        DOWNLOADS => "dl-limit-bw",
+        KEYBOARD => osk_position_dropdown::ROW_KEY,
+        NOTIFICATIONS => "notif-toast-corner",
+        ACCESSIBILITY => "disp-reader-language",
+        _ => return None,
+    };
+    Some(Id::unique(("bp-set-row", section, key)))
+}
+
+fn resolve_listed_restore_target(bp: &BigPicture, section: usize, row: Id) -> Id {
+    if bp.focus.exists(row) {
+        return row;
+    }
+    let stable = section_stable_root_row(section);
+    // While a dropdown overlay is open, SettingsRowPass::render still registers
+    // every live row into `bp.focus` while `root_row_ids` remains frozen from
+    // before the dropdown opened. Prefer live `bp.focus` witnesses first so
+    // hotplug-removed rows (e.g. audio-bt-profile-* or disp-resolution) fall
+    // back to a surviving root row rather than dangling on a deleted ID.
+    if let Some(fallback) = stable.filter(|&id| bp.focus.exists(id)) {
+        return fallback;
+    }
+    if let Some(fallback) = bp.settings.root_row_ids.iter().copied().find(|&id| bp.focus.exists(id)) {
+        return fallback;
+    }
+    if bp.settings.root_rendered && !bp.settings.root_row_ids.is_empty() {
+        if bp.settings.root_row_ids.contains(&row) {
+            return row;
+        }
+        if let Some(fallback) = stable.filter(|id| bp.settings.root_row_ids.contains(id)) {
+            return fallback;
+        }
+        return bp.settings.root_row_ids[0];
+    }
+    row
 }
 
 pub(super) fn restore_listed_choice(bp: &mut BigPicture, section: usize, row: Id) {
     if matches!(bp.page(), Page::Settings) && bp.settings.section == section {
-        bp.focus.redirect_direction(row);
-        bp.settings.last_focus = Some(row);
+        let target = resolve_listed_restore_target(bp, section, row);
+        if target != row {
+            bp.settings.last_row_index = None;
+            bp.settings.rows_paused = None;
+        }
+        bp.focus.redirect_direction(target);
+        bp.settings.last_focus = Some(target);
         bp.settings.pending_step = None;
     }
 }
@@ -3455,6 +3544,7 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
     focused: bool,
 ) -> SettingsDropdownFrame {
     use crate::bigpicture::Press;
+    let foreground = foreground && !covering_modal_active(bp);
     // Global pre-body input capture keeps preview authority even after the
     // Display page/picker has closed, the window loses focus or another modal covers it.
     if display_mode_preview_pending(bp) {
@@ -3714,12 +3804,8 @@ pub(super) fn draw_settings_dropdown_host(
 /// Settings modal owners retain their handling and priority.
 pub(in crate::bigpicture) fn consume_themes_back(bp: &mut BigPicture) -> bool {
     if !bp.is_steam_skin() || !matches!(bp.page(), Page::Settings) || bp.osk_open()
-        || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+        || covering_modal_active(bp)
     {
-        return false;
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if bp.settings.wifi_modal.is_some() {
         return false;
     }
     steam_theme_nav::close_themes(bp)
@@ -6011,4 +6097,389 @@ fn w112_settings_skin_uses_frame_context_not_a_stale_page_cache() {
     assert_eq!(current_active_skin(&new_viewport, &mut settings), ActiveSkin::SteamGameMode);
     assert_eq!(settings.skin_store.active_skin(), ActiveSkin::SteamGameMode);
     assert_eq!(current_active_skin(&ctx, &mut settings), ActiveSkin::AuroraDefault);
+}
+
+#[cfg(test)]
+mod w53_m29k_dropdown_modal_tests {
+    use super::*;
+    use crate::bigpicture::Press;
+
+    fn external_mode_snapshot(
+        generation: u64,
+        current: dock_profile::OutputMode,
+        phase: dock_profile::ModePhase,
+    ) -> dock_profile::ModeSnapshot {
+        let low = dock_profile::OutputMode { mhz: 59940, ..current };
+        dock_profile::ModeSnapshot {
+            generation,
+            connector: "DP-1".into(),
+            current: Some(current),
+            modes: vec![
+                dock_profile::OutputMode { width: 1280, height: 720, mhz: 60000 },
+                low,
+                current,
+            ],
+            automatic: false,
+            ticket: None,
+            phase,
+            remaining_ms: 0,
+            detail: String::new(),
+        }
+    }
+
+    fn steam_settings_host(ctx: &egui::Context, section: usize) -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(section, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp
+    }
+
+    fn locked_pin_controller() -> family_pin::PinLockController {
+        let pin = family_pin::PinCode::from_digits("1234").expect("valid pin");
+        let rec = family_pin::PinLockRecord::with_salt(
+            &pin,
+            "abcdef0123456789",
+            family_pin::LockScreenPolicy::default(),
+        );
+        family_pin::PinLockController::from_record(rec)
+    }
+
+    fn active_mode_preview(now: Instant) -> ModePreviewUi {
+        let high = dock_profile::OutputMode { width: 1920, height: 1080, mhz: 60000 };
+        let low = dock_profile::OutputMode { mhz: 59940, ..high };
+        let idle = external_mode_snapshot(7, high, dock_profile::ModePhase::Idle);
+        ModePreviewUi::new(&idle, Some(low), 77, now, 10).expect("valid preview")
+    }
+
+    #[test]
+    fn w53_m29k_covering_modals_detach_cancel_mode_preview_without_swallowing_presses() {
+        // Every individual covering-modal flag — including bt_forget_confirm and
+        // bt_pair_modal — must trip the unified gate.
+        assert!(!covering_modal_flags(false, false, false, false, false, false, false));
+        assert!(covering_modal_flags(true, false, false, false, false, false, false));
+        assert!(covering_modal_flags(false, true, false, false, false, false, false));
+        assert!(covering_modal_flags(false, false, true, false, false, false, false));
+        assert!(covering_modal_flags(false, false, false, true, false, false, false));
+        assert!(covering_modal_flags(false, false, false, false, true, false, false));
+        assert!(covering_modal_flags(false, false, false, false, false, true, false));
+        assert!(covering_modal_flags(false, false, false, false, false, false, true));
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+
+        // 1. Baseline: active mode_preview with no covering modal owns input.
+        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(Instant::now()));
+        bp.settings.listed_dropdown.context = Some(ctx.clone());
+        assert!(listed_dropdown_root(&bp));
+        assert!(!covering_modal_active(&bp));
+        assert!(settings_dropdown_visible(&bp));
+        let mut presses = vec![(Press::Move(Dir::Down), false)];
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                assert!(frame.blocks_background);
+                assert_eq!(frame.dir, Some(Dir::Down));
+                assert!(presses.is_empty());
+            },
+        );
+        out.textures_delta.clear();
+        let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
+        assert!(!preview.detached && !preview.cancel_requested);
+
+        // 2. Lock screen active (without pin_modal_open), launch_modal_owns_input,
+        //    eject_confirm, and signout_guard each drop listed_dropdown_root,
+        //    immediately detach & cancel mode_preview, and leave presses intact
+        //    even when the caller passes foreground == true.
+        for case in 0..4 {
+            let mut bp = steam_settings_host(&ctx, DISPLAY);
+            bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(Instant::now()));
+            bp.settings.listed_dropdown.context = Some(ctx.clone());
+            match case {
+                0 => {
+                    bp.pin_controller = Some(locked_pin_controller());
+                    assert!(bp.is_lock_screen_active() && !bp.pin_modal_open());
+                }
+                1 => {
+                    bp.launch_dialog = true;
+                    assert!(bp.launch_modal_owns_input());
+                }
+                2 => {
+                    bp.settings.eject_confirm = Some(EjectConfirmState {
+                        drive_id: "sd0".into(),
+                        drive_label: "MicroSD".into(),
+                        mount_point: PathBuf::from("/run/media/sd0"),
+                        kind: local::storage_ops::StorageDriveKind::MicroSd,
+                        focus_confirm: false,
+                        error: None,
+                    });
+                }
+                _ => {
+                    bp.settings.signout_guard = Some(ConfirmModal::open(DestructiveAction::SignOut));
+                }
+            }
+            assert!(!listed_dropdown_root(&bp), "case {case} must block listed_dropdown_root");
+            assert!(covering_modal_active(&bp), "case {case} must report covering_modal_active");
+            assert!(!settings_dropdown_visible(&bp), "case {case} must hide dropdown overlay");
+
+            let expected = vec![(Press::Move(Dir::Right), false), (Press::B, false), (Press::A, false)];
+            let mut presses = expected.clone();
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+                |_| {
+                    let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                    assert!(!frame.blocks_background, "case {case} must not block covering modal");
+                    assert_eq!(presses, expected, "case {case} must not swallow covering modal presses");
+                },
+            );
+            out.textures_delta.clear();
+            let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
+            assert!(preview.detached, "case {case} must detach mode_preview");
+            assert!(preview.cancel_requested, "case {case} must cancel mode_preview");
+            assert!(!bp.settings.listed_dropdown.is_open(), "detached preview must not report open");
+        }
+
+        // 3. Same-frame race: mode_preview reaches terminal on the exact frame a
+        //    covering modal is active -> must not set closed_frame, must not
+        //    steal focus from the modal, and must not swallow presses.
+        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(
+            Instant::now() - Duration::from_secs(18),
+        ));
+        bp.settings.listed_dropdown.context = Some(ctx.clone());
+        bp.pin_controller = Some(locked_pin_controller());
+        let modal_focus = Id::unique("covering-modal-cancel");
+        bp.focus.current = Some(modal_focus);
+        let expected = vec![(Press::A, false)];
+        let mut presses = expected.clone();
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                assert!(!frame.blocks_background);
+                assert_eq!(presses, expected);
+                assert!(!bp.settings.listed_dropdown.closed_this_frame(&ctx));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(bp.settings.listed_dropdown.mode_preview.is_none());
+        assert_eq!(bp.focus.current, Some(modal_focus));
+
+        // 4. Open listed dropdown covered by lock screen releases input cleanly
+        //    without swallowing presses or clobbering modal focus.
+        let mut bp = steam_settings_host(&ctx, AUDIO);
+        let bt_row = Id::unique(("bp-set-row", AUDIO, "audio-bt-profile-card1"));
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let step = keyed_menu_step(
+                    [("a2dp".to_owned(), "A2DP".to_owned()), ("hfp".to_owned(), "HFP".to_owned())],
+                    Some(0),
+                    |_, _, _, _| panic!("fixture must not write audio profile"),
+                );
+                route_listed_setting_row(&mut bp, &ctx, bt_row, "Bluetooth audio profile", "A2DP", true, true, step);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(bp.settings.listed_dropdown.is_open());
+        bp.pin_controller = Some(locked_pin_controller());
+        bp.focus.current = Some(modal_focus);
+        let expected = vec![(Press::Move(Dir::Down), false), (Press::A, false)];
+        let mut presses = expected.clone();
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                assert!(!frame.blocks_background);
+                assert_eq!(presses, expected);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(modal_focus));
+
+        // 5. keyboard_settings_root shares the same covering-modal gates.
+        let mut bp = steam_settings_host(&ctx, KEYBOARD);
+        assert!(keyboard_settings_root(&bp));
+        bp.pin_controller = Some(locked_pin_controller());
+        assert!(!keyboard_settings_root(&bp));
+        bp.pin_controller = None;
+        bp.launch_dialog = true;
+        assert!(!keyboard_settings_root(&bp));
+    }
+
+    #[test]
+    fn w53_m29k_hotplug_disconnect_falls_back_to_surviving_section_root_row() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let row_rect_a = Rect::from_min_size(pos2(360.0, 120.0), vec2(620.0, 56.0));
+        let row_rect_b = Rect::from_min_size(pos2(360.0, 200.0), vec2(620.0, 56.0));
+
+        // 1. AUDIO: open audio-bt-profile-* dropdown, then BT audio device disconnects
+        //    so audio-bt-profile-* disappears from rendered rows while root_row_ids
+        //    still holds the pre-open snapshot (matching settings_pages.rs early return).
+        let bt_profile = Id::unique(("bp-set-row", AUDIO, "audio-bt-profile-bluez_card.aa_bb"));
+        let audio_output = Id::unique(("bp-set-row", AUDIO, "audio-output-device"));
+        let mut bp = steam_settings_host(&ctx, AUDIO);
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![audio_output, bt_profile];
+        bp.settings.last_row_index = Some(1);
+        bp.settings.rows_paused = Some(bt_profile);
+        let mut audio_time = 0.0;
+        let mut drive_audio = |bp: &mut BigPicture, open: bool, bt_present: bool, mut presses: Vec<(Press, bool)>| {
+            audio_time += 0.25;
+            let mut closed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(audio_time), ..Default::default() },
+                |ui| {
+                    let captured = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                    if captured.blocks_background {
+                        bp.focus.pause_frame();
+                    } else {
+                        bp.focus.begin(ui, None, false);
+                    }
+                    let _ = bp.focus.item(ui, audio_output, row_rect_a, screen, Place::Bar);
+                    if bt_present {
+                        let _ = bp.focus.item(ui, bt_profile, row_rect_b, screen, Place::Bar);
+                        let step = keyed_menu_step(
+                            [("a2dp-sink".to_owned(), "A2DP".to_owned()), ("headset".to_owned(), "HFP".to_owned())],
+                            Some(0),
+                            |_, _, _, _| panic!("fixture must not write audio profile"),
+                        );
+                        route_listed_setting_row(bp, &ctx, bt_profile, "Bluetooth audio profile", "A2DP", true, open, step);
+                    }
+                    if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &captured, None) {
+                        assert!(pick.is_none());
+                        restore_listed_choice(bp, section, row);
+                        closed = true;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            closed
+        };
+
+        assert!(!drive_audio(&mut bp, true, true, vec![]));
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert!(!drive_audio(&mut bp, false, true, vec![]));
+        // Closing while BT row is still present restores exact opener row.
+        assert!(!drive_audio(&mut bp, false, true, vec![(Press::B, false)]));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(bt_profile));
+        assert_eq!(bp.settings.last_focus, Some(bt_profile));
+
+        // Reopen, then disconnect BT headset: audio-bt-profile-* stops rendering,
+        // dropdown closes stale (!fresh), focus falls back to audio-output-device.
+        bp.settings.last_row_index = Some(1);
+        bp.settings.rows_paused = Some(bt_profile);
+        assert!(!drive_audio(&mut bp, true, true, vec![]));
+        assert!(!drive_audio(&mut bp, false, true, vec![]));
+        assert!(drive_audio(&mut bp, false, false, vec![]));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(audio_output));
+        assert_eq!(bp.settings.last_focus, Some(audio_output));
+        assert_eq!(bp.settings.last_row_index, None);
+        assert_eq!(bp.settings.rows_paused, None);
+
+        // 2. DISPLAY: open disp-resolution dropdown, then external monitor disconnects
+        //    so disp-resolution stops rendering -> focus falls back to disp-max-game-resolution.
+        let disp_res = Id::unique(("bp-set-row", DISPLAY, "disp-resolution"));
+        let disp_cap = Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![disp_res, disp_cap];
+        let mut disp_time = 10.0;
+        let mut drive_display = |bp: &mut BigPicture, open: bool, external_present: bool, mut presses: Vec<(Press, bool)>| {
+            disp_time += 0.25;
+            let mut closed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(disp_time), ..Default::default() },
+                |ui| {
+                    let captured = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                    if captured.blocks_background {
+                        bp.focus.pause_frame();
+                    } else {
+                        bp.focus.begin(ui, None, false);
+                    }
+                    if external_present {
+                        let _ = bp.focus.item(ui, disp_res, row_rect_a, screen, Place::Bar);
+                        let step = keyed_menu_step(
+                            [("auto".to_owned(), "Automatic".to_owned()), ("1080p60".to_owned(), "1920 x 1080 @ 60.000 Hz".to_owned())],
+                            Some(0),
+                            |_, _, _, _| panic!("fixture must not write display mode"),
+                        );
+                        route_listed_setting_row(bp, &ctx, disp_res, "Resolution", "Automatic", true, open, step);
+                    }
+                    let _ = bp.focus.item(ui, disp_cap, row_rect_b, screen, Place::Bar);
+                    if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &captured, None) {
+                        assert!(pick.is_none());
+                        restore_listed_choice(bp, section, row);
+                        closed = true;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            closed
+        };
+
+        assert!(!drive_display(&mut bp, true, true, vec![]));
+        assert!(!drive_display(&mut bp, false, true, vec![]));
+        assert!(drive_display(&mut bp, false, false, vec![]));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(disp_cap));
+        assert_eq!(bp.settings.last_focus, Some(disp_cap));
+
+        // 3. Pre-render fallback via root_row_ids when bp.focus has no items yet.
+        let mut bp = steam_settings_host(&ctx, AUDIO);
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![audio_output];
+        restore_listed_choice(&mut bp, AUDIO, bt_profile);
+        assert_eq!(bp.focus.current, Some(audio_output));
+        assert_eq!(bp.settings.last_focus, Some(audio_output));
+
+        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![disp_cap];
+        restore_listed_choice(&mut bp, DISPLAY, disp_res);
+        assert_eq!(bp.focus.current, Some(disp_cap));
+        assert_eq!(bp.settings.last_focus, Some(disp_cap));
+
+        // 4. mode_preview terminal recovery: ready Kept/Restored keeps disp-resolution,
+        //    whereas Replaced or unavailable external output falls back to disp-max-game-resolution.
+        let high = dock_profile::OutputMode { width: 1920, height: 1080, mhz: 60000 };
+        let ready = external_mode_snapshot(7, high, dock_profile::ModePhase::Confirmed);
+        assert_eq!(mode_preview_restore_row(ModePreviewTerminal::Kept, &ready), disp_res);
+        assert_eq!(mode_preview_restore_row(ModePreviewTerminal::Restored, &ready), disp_res);
+        assert_eq!(mode_preview_restore_row(ModePreviewTerminal::Replaced, &ready), disp_cap);
+        assert_eq!(
+            mode_preview_restore_row(ModePreviewTerminal::Unverified, &display::unavailable_display_modes()),
+            disp_cap,
+        );
+
+        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(
+            Instant::now() - Duration::from_secs(18),
+        ));
+        bp.settings.listed_dropdown.context = Some(ctx.clone());
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![disp_res, disp_cap];
+        let mut presses = vec![(Press::A, false)];
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                assert!(frame.blocks_background);
+                assert!(presses.is_empty());
+            },
+        );
+        out.textures_delta.clear();
+        assert!(bp.settings.listed_dropdown.mode_preview.is_none());
+        assert_eq!(bp.focus.current, Some(disp_cap));
+        assert_eq!(bp.settings.last_focus, Some(disp_cap));
+    }
 }
