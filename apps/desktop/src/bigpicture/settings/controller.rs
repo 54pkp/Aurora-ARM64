@@ -700,9 +700,12 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         pad_details::trigger_threshold_row(true, true),
         pad_details::trigger_threshold_row(false, false),
         pad_details::trigger_threshold_row(false, true),
-        pad_details::rumble_intensity_row(),
-        pad_details::ui_haptics_row(),
     ]);
+    // This is an explicit root Settings choice, not a per-game layout edit.
+    if steam_skin && !bp.in_game() {
+        out.extend([pad_details::trigger_mode_row(bp, true), pad_details::trigger_mode_row(bp, false)]);
+    }
+    out.extend([pad_details::rumble_intensity_row(), pad_details::ui_haptics_row()]);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let global_target = game_input::effective_global_target();
@@ -3004,6 +3007,18 @@ mod qam_reorder_tests {
                 Row::Info { label, .. } if label == t!("Controller layout cloud sync"))));
             let rows = settings_rows_for_skin(&bp, rows, steam);
             let rows = if steam { gap18_inventory::project(rows, true) } else { rows };
+            let mode_keys: Vec<_> = rows.iter().filter_map(|row| match row {
+                Row::Choice { key, step, .. } if key.starts_with("ctrl-trigger-mode-") => {
+                    assert_eq!(step.menu.as_ref().unwrap().entries.len(), 4);
+                    Some(key.as_str())
+                }
+                _ => None,
+            }).collect();
+            if steam {
+                assert_eq!(mode_keys, ["ctrl-trigger-mode-left", "ctrl-trigger-mode-right"]);
+            } else {
+                assert!(mode_keys.is_empty(), "do not add the native picker to the frozen skin");
+            }
             assert!(!rows.iter().any(|row| matches!(row,
                 Row::Info { label, .. } if label == t!("Controller layout cloud sync"))));
             let keys: Vec<_> = rows.iter().filter_map(|r| match r {
