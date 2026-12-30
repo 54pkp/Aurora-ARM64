@@ -17,7 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
-pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,ScopedGyroResponse,selected_gyro_scope,selected_gyro_scope_for_review,gyro_scope_needs_exact_set,gyro_source_review_pending,gyro_device_scope};
+pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,ScopedGyroResponse,gyro_edit_layer_scopes,gyro_parent_scope,selected_gyro_scope,selected_gyro_scope_for_review,gyro_scope_needs_exact_set,gyro_source_review_pending,gyro_device_scope};
 pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
@@ -90,6 +90,58 @@ pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCa
 // scoped gyro identity or make an InputPlumber companion a binding target.
 type NativeGyroSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>,Vec<GyroActivationCapabilities>,Vec<GyroOutputCapability>);
 static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new();
+type GyroActionWindows = (ActionDeviceInstant, Vec<(NativeEndpoint, ActionDeviceInstant)>);
+static GYRO_ACTION_WINDOWS: OnceLock<Mutex<GyroActionWindows>> = OnceLock::new();
+
+// This registry is denial-only until a client asks for a layered route.
+// It does not publish a pad or a game input receipt. Keep the first instant of
+// continuous presence of the exact IMU, not the timestamp of each repaint.
+fn gyro_action_windows(old: &GyroActionWindows, endpoints: &[NativeEndpoint], now: ActionDeviceInstant)
+    -> GyroActionWindows {
+    let continuous = now.checked_duration_since(old.0)
+        .is_some_and(|age| age <= ActionDeviceDuration::from_millis(250));
+    let next = endpoints.iter().filter(|e|e.gyro_source.is_some() &&
+        unique_native_endpoint(endpoints,&e.id,Some(e.generation))==Some(*e))
+        .map(|e|{
+            let since = if continuous { old.1.iter().find(|(p,_)|p==e).map(|(_,at)|*at).unwrap_or(now) }
+                else { now };
+            (e.clone(),since)
+        }).collect();
+    (now,next)
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_gyro_layer_source_window_restarts_on_replug_gap_swap_or_ambiguity(){
+    let t=ActionDeviceInstant::now();
+    let ms=ActionDeviceDuration::from_millis;
+    let a=NativeEndpoint{id:"sdl-fixture".into(),generation:7,vendor:1,product:2,epoch:"trial".into(),gyro_source:Some("sdl3:7".into())};
+    let b=NativeEndpoint{gyro_source:Some("odin:1".into()),..a.clone()};
+    let first=gyro_action_windows(&(t,vec![]),std::slice::from_ref(&a),t);
+    let next=gyro_action_windows(&first,std::slice::from_ref(&a),t+ms(8));
+    assert_eq!(next.1[0].1,t);
+    let swap=gyro_action_windows(&next,std::slice::from_ref(&b),t+ms(12));
+    assert_eq!(swap.1[0].1,t+ms(12));
+    let stale=gyro_action_windows(&swap,std::slice::from_ref(&b),t+ms(300));
+    assert_eq!(stale.1[0].1,t+ms(300));
+    let dup=gyro_action_windows(&stale,&[b.clone(),b.clone()],t+ms(305));
+    assert!(dup.1.is_empty());
+    let after=gyro_action_windows(&dup,std::slice::from_ref(&b),t+ms(309));
+    assert_eq!(after.1[0].1,t+ms(309));
+}
+
+pub(crate) fn gyro_action_generation(exact:&serde_json::Value)->Option<(u32,ActionDeviceInstant)>{
+    let now=ActionDeviceInstant::now();
+    let state=GYRO_ACTION_WINDOWS.get_or_init(||Mutex::new((now,vec![]))).try_lock().ok()?;
+    if now.checked_duration_since(state.0)? > ActionDeviceDuration::from_millis(250){return None;}
+    let (e, since)=state.1.iter().find(|(e,_)|Some(e.id.as_str())==exact["id"].as_str())?;
+    if e.identity()!=*exact || e.gyro_source.is_none(){return None;}
+    let roster=ACTION_INPUT_DEVICES.get()?.try_lock().ok()?;
+    let (device,route_since)=roster.continuous_route(&e.id,now)?;
+    (device==e.generation).then_some((device,route_since.max(*since)))
+}
+
 
 mod gyro_overview;
 mod odin_gyro;
@@ -275,6 +327,10 @@ fn publish_native_gyro_endpoints(devices:Vec<(NativeEndpoint,GyroActivationCapab
     let mut caps=Vec::with_capacity(devices.len());
     let mut outputs=Vec::with_capacity(devices.len());
     for (endpoint,cap,output) in devices {endpoints.push(endpoint);caps.push(cap);outputs.push(output);}
+    if let Some(windows)=GYRO_ACTION_WINDOWS.get() {
+        let mut g=windows.lock().unwrap_or_else(|e|e.into_inner());
+        *g=gyro_action_windows(&g,&endpoints,now);
+    }
     *NATIVE_GYRO_ENDPOINTS.get_or_init(||Mutex::new((now,vec![],vec![],vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,endpoints,caps,outputs);
 }
 pub fn native_gyro_activation_receipt(pad:&DetectedController)->Option<GyroActivationReceipt>{
