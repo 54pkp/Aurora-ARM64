@@ -879,7 +879,7 @@ mod tests {
                     other => panic!("expected ready hero preview, got {other:?}"),
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
 
             loader.ready.store(true, Ordering::Release);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -892,7 +892,7 @@ mod tests {
                     other => panic!("expected loaded capsule preview, got {other:?}"),
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
