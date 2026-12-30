@@ -5378,6 +5378,8 @@ pub(in crate::bigpicture) struct Gallery {
     shared: bool,
     tab: MediaTab,
     sort: SortOrder,
+    // Order of the currently installed local scan, not an in-flight request.
+    album_sort: SortOrder,
     view_mode: steam_skin_views::MediaViewMode,
     pending: Option<oneshot::Receiver<Reply>>,
     pending_viewer: Option<PendingViewer>,
@@ -5444,6 +5446,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
     clip_export: Option<clip_export::Modal>,
+    clip_receipt: Option<clip_export::ClaimedReturn>,
     crop: Option<crop_review::Modal>,
     trim: Option<TrimModalState>,
     trim_review: Option<TrimReview>,
@@ -6568,6 +6571,24 @@ impl Gallery {
         if version == ClipVersion::Current { thumb } else { CardThumb::Pending }
     }
 
+    fn publish_empty_scan(&mut self, failed: bool, missing_trim: bool) {
+        self.failed = failed;
+        self.shot_error = missing_trim.then_some(ShotError::Missing);
+        self.page_paint = None;
+        self.cloud_projection.clear();
+        self.album = None;
+        self.texture = None;
+        self.step = 0;
+        self.page_step = 0;
+    }
+
+    fn cycle_shelf_sort(&mut self) {
+        self.pending = None; // an older sort's reply cannot commit to this selection
+        self.sort = self.sort.next();
+        self.page_paint = None;
+        self.cloud_projection.clear();
+    }
+
     fn page_paint(&mut self, same: bool, id: AppId, name: &str, window: PageWindow, count: usize) -> Arc<MediaPagePaint> {
         let album = self.album.as_ref().filter(|a| same && !a.names.is_empty());
         let valid = album.is_some();
@@ -6578,7 +6599,12 @@ impl Gallery {
             && hit.matches(id, name, window, self.tab, lang, valid, shared, open, count) {
             return Arc::clone(hit);
         }
-        let rows = album.map(|a| build_steam_media_items(a, name, id, window, self.tab)).unwrap_or_default();
+        let mut rows = album.map(|a| build_steam_media_items(a, name, id, window, self.tab)).unwrap_or_default();
+        // Project the requested order from the same authorized snapshot, even
+        // before the next scan. Keep original indices and path/stamp identities.
+        if self.sort != self.album_sort {
+            rows.sort_by(|a, b| compare_steam_rows(a, b, album, self.sort));
+        }
         let filter = MediaFilterState {
             selected_game: Some(if shared { t!("Shared local screenshots").to_owned() } else { name.to_owned() }),
             dropdown_open: open, total_matching: count,
@@ -6716,6 +6742,15 @@ impl Gallery {
         self.game_picker_query.clear();
         self.game_picker_keyboard = false;
         self.focus_before_overlay = None;
+    }
+
+    fn clear_game_picker_search(&mut self, focus: &mut super::super::focus::Focus) {
+        self.game_picker_query.clear();
+        self.game_picker_page = 0;
+        let search = media_game_search_id();
+        self.pending_focus = Some(search);
+        restore_focus(focus, search);
+        focus.take_press();
     }
 
     fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
@@ -7539,6 +7574,14 @@ impl Gallery {
         }
     }
 
+    // Ordinary navigation retires all write authority. Keep only one
+    // already-claimed, unread receipt; account reset still drops everything.
+    pub(in crate::bigpicture) fn retire_for_page_navigation(&mut self) {
+        clip_export::retire_modal(self);
+        let clip_receipt = self.clip_receipt.take().filter(|r| r.carry(Instant::now()));
+        *self = Self { clip_receipt, ..Default::default() };
+    }
+
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
         self.viewer_previous = None;
         self.retire_viewer_preview();
@@ -7572,7 +7615,7 @@ impl Gallery {
         self.steam_shelf_pointer_fence = false;
         self.confirm = None;
         self.crop = None;
-        self.clip_export = None;
+        clip_export::retire_modal(self);
         self.trim = None;
         self.trim_review=None;
         self.trim_scrub=None;
@@ -7776,6 +7819,7 @@ impl Gallery {
                     && self.scope.as_ref().is_some_and(|(o, _, r)| *o == owner && r == root));
             // Drop the previous receiver, directory, texture, preview and confirm state together.
             *self = Self {
+                clip_receipt: self.clip_receipt.take().filter(|r| r.session(owner, app.state.launch_epoch, root, Instant::now())),
                 scope: Some((owner, id, root.clone())),
                 scope_login_epoch: app.state.launch_epoch,
                 preview_visit: self.preview_visit,
@@ -7809,7 +7853,7 @@ impl Gallery {
         }
         let mut sort_changed = false;
         if cycle_sort && !fresh && !switch {
-            self.sort = self.sort.next();
+            self.cycle_shelf_sort();
             self.confirm = None;
             self.trim = None;
             self.trim_review=None;
@@ -7998,6 +8042,7 @@ impl Gallery {
                     self.page_paint = None;
                     // A new scan may restore access to an unchanged file. Keep real, matching textures.
                     self.card_thumbs.after_scan();
+                    self.album_sort = order;
                     self.album = Some(album);
                     match image {
                         Some(Ok(Some(im))) => {
@@ -8033,12 +8078,7 @@ impl Gallery {
                         }
                         self.d01_cancel_edge = true;
                     }
-                    self.failed = false;
-                    self.shot_error = missing_trim.then_some(ShotError::Missing);
-                    self.page_paint = None; self.album = None;
-                    self.texture = None;
-                    self.step = 0;
-                    self.page_step = 0;
+                    self.publish_empty_scan(false, missing_trim);
                 }
                 _ => {
                     let missing_trim = self.pending_trim_focus || self.trim_selection_absent();
@@ -8055,12 +8095,7 @@ impl Gallery {
                         }
                         self.d01_cancel_edge = true;
                     }
-                    self.failed = true;
-                    self.shot_error = missing_trim.then_some(ShotError::Missing);
-                    self.page_paint = None; self.album = None;
-                    self.texture = None;
-                    self.step = 0;
-                    self.page_step = 0;
+                    self.publish_empty_scan(true, missing_trim);
                 }
             }
             // Worker wake caused this frame; update runs after painting. Repaint the installed
@@ -8502,7 +8537,7 @@ fn admit_recording_manage_page(bp:&mut BigPicture,ui:&Ui,f:&Frame,id:AppId)->boo
         // but keep a cancelled owned player until its existing workers join.
         bp.media.reset_for_scope_change(&mut bp.focus);
         let player=bp.media.local_player.take();
-        bp.media=Gallery{local_player:player,..gallery};
+        bp.media=Gallery{local_player:player,clip_receipt:bp.media.clip_receipt.take(),..gallery};
         bp.focus.current=None; bp.focus.by_pointer=false;
         bp.focus.take_press(); bp.recording_fresh_a=false;
         ctx.data_mut(|d|d.insert_temp(key,entry));
@@ -8542,6 +8577,7 @@ pub(in crate::bigpicture) fn open_replay_media(bp: &mut BigPicture, f: &mut Fram
         recording_revision: f.app.recording_ui.media_revision(owner, id),
         refresh: true,
         explicit_replay: Some(proof),
+        clip_receipt: bp.media.clip_receipt.take(),
         ..Default::default()
     };
     bp.focus.take_press();
@@ -8586,6 +8622,7 @@ pub(in crate::bigpicture) fn open_native_replay_media(bp: &mut BigPicture, f: &m
         refresh: true,
         explicit_replay: Some(proof),
         explicit_replay_native: Some(view),
+        clip_receipt: bp.media.clip_receipt.take(),
         ..Default::default()
     };
     bp.focus.take_press();
@@ -8637,11 +8674,12 @@ impl Gallery {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
+    clip_export::prune(&mut bp.media, f.app);
     if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
         bp.media.viewer_previous = None;
         bp.media.crop = None;
-        bp.media.clip_export = None;
+        clip_export::retire_modal(&mut bp.media);
         bp.media.cloud_projection.clear();
         return storage_media_page(bp,ui,f,id);
     }
@@ -8654,7 +8692,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         gallery.retire_viewer_preview();
         gallery.viewer_index = None;
         gallery.crop = None;
-        gallery.clip_export = None;
+        clip_export::retire_modal(gallery);
         gallery.cloud_projection.clear();
     }
     if visit_changed && !gallery.pending_trim_focus && gallery.explicit_replay.is_none() {
@@ -8676,7 +8714,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.cancel_recording_focus();
     }
     if bp.media.replay_destination_failed {
-        bp.media = Gallery::default();
+        bp.media.retire_for_page_navigation();
         bp.focus.take_press();
         bp.back(f.now);
         ui.ctx().request_repaint();
@@ -8713,7 +8751,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.media.asset_return_pending = false;
             bp.focus.take_press();
         }
-        if bp.media.clip_export.take().is_some() { bp.focus.take_press(); }
+        if clip_export::retire_modal(&mut bp.media) { bp.focus.take_press(); }
         bp.media.d01_cancel_edge = false;
         bp.media.steam_shelf_return = None;
     } else if clip_export::page(bp, ui, f, id, area) || crop_review::page(bp, ui, f, id, area) {
@@ -10058,6 +10096,7 @@ enum MediaD01Action {
     OpenFullscreen,
     TrimClip,
     CopyFullClip,
+    ReturnedClip(u64),
     CropScreenshot,
     SharePath,
     DeleteShot,
@@ -10254,6 +10293,12 @@ impl MediaGameCatalog {
         if cache.as_ref().is_none_or(|hit| hit.key != key || hit.current_title != current_title
             || hit.source_ids != source_ids) {
             let mut games = build();
+            games.retain(|(id, _)| *id != 0);
+            for (id, name) in &mut games {
+                if nonblank_media_name(Some(name.as_str())).is_none() {
+                    *name = media_game_display_name(*id, None);
+                }
+            }
             sort_media_game_candidates(&mut games, key.scope.game);
             let mut seen = std::collections::HashSet::new();
             let duplicate_names = games.iter().filter_map(|(_, label)| {
@@ -10271,7 +10316,10 @@ impl MediaGameCatalog {
         if catalog.query != normalized {
             catalog.query = normalized;
             catalog.matched = catalog.games.iter().enumerate().filter_map(|(index, (id, name))| {
-                (name.to_lowercase().contains(&catalog.query) || id.to_string().contains(&catalog.query)).then_some(index)
+                let plain = name.to_lowercase();
+                (plain.contains(&catalog.query) || id.to_string().contains(&catalog.query)
+                    || catalog.duplicate_names.contains(&plain)
+                        && format!("app #{id} · {plain}").contains(&catalog.query)).then_some(index)
             }).collect();
             catalog.generation = next_media_d01_instance();
         }
@@ -10873,10 +10921,19 @@ fn steam_row_matches_active(row: &SteamMediaRow, album: Option<&Album>, active_i
     }
 }
 
+fn nonblank_media_name(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
+fn media_game_display_name(id: AppId, known: Option<&str>) -> String {
+    nonblank_media_name(known).map(str::to_owned).unwrap_or_else(|| format!("App #{id}"))
+}
+
 fn known_steam_media_game_name(app: &SteamApp, id: AppId) -> Option<&str> {
     if id == 0 { return Some(t!("All Games")); }
-    app.state.app_name(id)
-        .or_else(|| app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
+    nonblank_media_name(app.state.app_name(id)).or_else(||
+        app.local.games.iter().filter(|g| g.app_id == id)
+            .find_map(|g| nonblank_media_name(Some(&g.name))))
 }
 
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
@@ -10940,8 +10997,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     p.rect_filled(area, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     let known_name = |app_id| known_steam_media_game_name(f.app, app_id);
-    let resolve_game_name = |app_id| known_name(app_id).filter(|name| !name.trim().is_empty()).map(str::to_owned)
-        .unwrap_or_else(|| format!("App #{app_id}"));
+    let resolve_game_name = |app_id| media_game_display_name(app_id, known_name(app_id));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
     // Do not clamp the explicit no-selection marker or an empty album to row 0.
@@ -11633,13 +11689,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     }
                     for g in &f.app.local.games {
                         if g.app_id != 0 && seen.insert(g.app_id) {
-                            candidates.push((g.app_id, g.name.clone()));
+                            let known = nonblank_media_name(f.app.state.app_name(g.app_id))
+                                .or_else(|| nonblank_media_name(Some(&g.name)));
+                            candidates.push((g.app_id, media_game_display_name(g.app_id, known)));
                         }
                     }
                     if let Some(apps) = &f.app.state.apps {
                         for app in apps.values() {
                             if !app.is_dlc() && app.app_id != 0 && seen.insert(app.app_id) {
-                                candidates.push((app.app_id, app.name.clone()));
+                                let known = nonblank_media_name(f.app.state.app_name(app.app_id))
+                                    .or_else(|| nonblank_media_name(Some(&app.name)));
+                                candidates.push((app.app_id, media_game_display_name(app.app_id, known)));
                             }
                         }
                     }
@@ -11777,7 +11837,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         action: MediaD01Action::TrimClip,
                     });
                 }
-                if scoped_asset && show_play && let Some(can_copy) = clip_export::offer(&bp.media, f.app, scope) {
+                if scoped_asset && show_play
+                    && let Some((job, status)) = clip_export::return_row(&mut bp.media, f.app, scope, ui) {
+                    rows.push(MediaD01Row { label: status.to_owned(), divider_after: false,
+                        enabled: false, action: MediaD01Action::ReturnedClip(job) });
+                } else if scoped_asset && show_play && let Some(can_copy) = clip_export::offer(&bp.media, f.app, scope) {
                     rows.push(MediaD01Row {
                         label: if can_copy { t!("Save full clip copy").to_owned() }
                             else { format!("{} · {}", t!("Save full clip copy"), clip_export::size_limit_reason()) },
@@ -12003,11 +12067,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 let hit = shelf_hit(offered, || bp.focus.item(ui, media_game_clear_id(), clear, action_clip, Place::Page));
                 zoo::paint_context_menu_row(&mp, clear, t!("Clear"), hit.focused, true, super::is_high_contrast(bp), scale);
                 if offered && media_d01_affirmative(ui, ready, clear, action_clip, hit.activated, bp.focus.moved) {
-                    bp.media.game_picker_query.clear();
-                    bp.media.game_picker_page = 0;
-                    bp.media.pending_focus = Some(search_id);
-                    restore_focus(&mut bp.focus, search_id);
-                    bp.focus.take_press();
+                    bp.media.clear_game_picker_search(&mut bp.focus);
                     picker_header_changed = true;
                 }
             }
@@ -12117,6 +12177,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 } else {
                     zoo::paint_context_menu_row(&row_p, r, &row.label, hit.focused, row.enabled, high_contrast, scale);
                 }
+            }
+            if let MediaD01Action::ReturnedClip(job) = row.action
+                && ready && discard_first_pass && media_d01_visible(ui, r, row_clip)
+                && let Some(receipt) = &mut bp.media.clip_receipt {
+                receipt.notice(job, bp.media.d01_instance);
             }
             if discard_child && matches!(row.action,MediaD01Action::RecordingStatus) {
                 if let Some(review)=bp.media.manual_discard_review.as_mut(){
@@ -12286,7 +12351,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         bp.media.cancel_steam_overlay(&mut bp.focus);
                     }
                 }
-                MediaD01Action::RecordingStatus | MediaD01Action::GamePickerEmpty => {}
+                MediaD01Action::ReturnedClip(_) | MediaD01Action::RecordingStatus | MediaD01Action::GamePickerEmpty => {}
                 MediaD01Action::Refresh => {
                     bp.media.close_steam_overlay(&mut bp.focus);
                     bp.media.refresh = true;
@@ -13696,6 +13761,97 @@ mod tests {
         }
         assert_ne!(old, MediaGameCatalog::for_key(&mut cache, key, "New title", build).generation);
         assert_eq!(calls.get(), 14);
+    }
+
+    #[test]
+    fn m30a_media_picker_blank_name_keeps_visible_id_and_search_recovery() {
+        use super::*;
+        let key = MediaGameCatalogKey { language: i18n::Lang::SimplifiedChinese, ..w33_media_catalog_key() };
+        let build = || vec![(0, "not an app".into()), (42, " ".into()), (19, "".into()),
+            (80, "Same".into()), (81, "Same".into())];
+        for scale in [1.0_f32, 1.5] {
+            let mut cache = None;
+            let mut gallery = Gallery::default();
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            gallery.open_steam_overlay(&mut focus, SteamMediaOverlay::SelectGame);
+            let row_height = 44.0 * scale;
+            let visible = (media_game_picker_body_budget(360.0, scale, row_height, row_height, 2.0*scale)
+                / row_height).floor() as usize;
+            for needle in ["App #42", "42", "app #19", "app #81 · same"] {
+                gallery.game_picker_query = needle.into();
+                let c = MediaGameCatalog::for_sources(&mut cache, key, "Test", vec![19,42], needle, build);
+                let page = MediaGamePickerPage::new(c.len(false), visible, 99);
+                assert_eq!(page.range(c.len(false)), 0..1);
+                let row = c.visible_row(0, false, false).unwrap();
+                let id = if needle.contains("81") { 81 } else if needle.contains("19") { 19 } else { 42 };
+                assert_eq!(row.action, MediaD01Action::PickGame(id));
+                assert!(row.label.contains(&format!("App #{id}")));
+            }
+            let no = MediaGameCatalog::for_sources(&mut cache, key, "Test", vec![19,42], "missing", build);
+            assert_eq!(no.len(true), 0);
+            assert!(no.visible_row(0, true, false).is_none());
+            gallery.clear_game_picker_search(&mut focus);
+            assert_eq!(focus.current, Some(media_game_search_id()));
+            assert_eq!(gallery.game_picker_page, 0);
+            let all = MediaGameCatalog::for_sources(&mut cache, key, "Test", vec![19,42],
+                &gallery.game_picker_query, build);
+            assert_eq!(all.len(false), 5); // one All row, four admitted positive IDs
+            let before = all.generation;
+            let changed = MediaGameCatalogKey { local_revision: key.local_revision+1, ..key };
+            let newer = MediaGameCatalog::for_sources(&mut cache, changed, "Test", vec![19,42], "renamed",
+                || vec![(19, "".into()), (42, "Renamed".into())]);
+            assert_ne!(newer.generation, before);
+            assert_eq!(newer.visible_row(0, false, false).unwrap().action, MediaD01Action::PickGame(42));
+        }
+    }
+
+    pub(super) fn inert_gallery_handle() -> std::fs::File {
+        // Unnamed local pair, never connected to a filesystem or network address.
+        let (fd, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::fs::File::from(std::os::fd::OwnedFd::from(fd))
+    }
+
+    #[test]
+    fn m30a_media_sort_label_tracks_committed_shelf_after_delayed_scan() {
+        use super::*;
+        for mode in [steam_skin_views::MediaViewMode::Grid, steam_skin_views::MediaViewMode::List] {
+            let newest = FileStamp(1, 10, 30, 1, 1, (1,1));
+            let oldest = FileStamp(1, 20, 30, 1, 1, (1,1));
+            let album = Album {
+                // Only a synthetic root handle is needed for constructing identity paths.
+                dir: Some(Arc::new(inert_gallery_handle())), path: "/synthetic".into(),
+                game_shots: vec![], recordings_dir: None, recordings_path: None,
+                names: vec!["a.png".into(), "z.png".into()], thumb_stamps: vec![Some(newest),Some(oldest)],
+                modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(5),SystemTime::UNIX_EPOCH],
+                display_times: vec![], sizes: vec![], durations: vec![], sources: vec![EntrySource::Primary;2],
+                at: 0, label: "a.png".into(), inspected: Some(newest), selected_id: Some(FileIdentity(1,10)),
+            };
+            let exact = album.tile_focus_id(0);
+            let (hold, rx) = oneshot::channel();
+            let mut gallery = Gallery { view_mode: mode, album: Some(album), pending: Some(rx),
+                tab: MediaTab::Screenshots, ..Default::default() };
+            let paint = |g: &mut Gallery| g.page_paint(true, 42, "Game", steam_album_window(2), 2);
+            let read = |p: &MediaPagePaint| p.rows.iter().map(|r| (r.index,r.focus_id())).collect::<Vec<_>>();
+            let newest_order = read(&paint(&mut gallery));
+            assert_eq!(newest_order[0], (0, exact));
+            gallery.cycle_shelf_sort();
+            assert!(hold.send(Reply::Scan(Ok(None), None)).is_err());
+            let (slow_oldest, rx) = oneshot::channel();
+            gallery.pending = Some(rx);
+            assert_eq!(gallery.sort, SortOrder::Oldest);
+            let reordered = paint(&mut gallery);
+            assert_eq!(read(&reordered), [newest_order[1],newest_order[0]]);
+            assert!(Arc::ptr_eq(&reordered, &paint(&mut gallery)));
+            assert!(gallery.pending.is_some());
+            gallery.cycle_shelf_sort();
+            assert_eq!(gallery.sort, SortOrder::Name);
+            assert_eq!(read(&paint(&mut gallery)), newest_order);
+            assert!(slow_oldest.send(Reply::Scan(Ok(None), None)).is_err());
+            assert!(gallery.page_paint(false, 42, "Game", steam_album_window(2), 2).rows.is_empty());
+            gallery.publish_empty_scan(true, false);
+            assert!(gallery.failed && paint(&mut gallery).rows.is_empty());
+            assert_eq!(gallery.sort, SortOrder::Name);
+        }
     }
 
     #[test]
