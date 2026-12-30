@@ -27,6 +27,25 @@ pub(crate) enum SteamGlyph {
     DpadHoriz,
     DpadVert,
     KeyCap(&'static str),
+    KeyChord([u8; 16]),
+}
+
+impl SteamGlyph {
+    // Configurable menu chords use short validated ASCII key and modifier names.
+    // Keep the presentation Copy without leaking dynamically allocated strings.
+    pub(crate) fn key_chord(label: &str) -> Option<Self> {
+        let mut bytes = [0; 16];
+        if label.is_empty() || !label.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            return None;
+        }
+        bytes.get_mut(..label.len())?.copy_from_slice(label.as_bytes());
+        Some(Self::KeyChord(bytes))
+    }
+}
+
+fn chord_cap_text(bytes: &[u8; 16]) -> &str {
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..len]).unwrap_or("")
 }
 
 /// Visual rendering variant for SteamOS vector glyphs (M1+M2 active variants;
@@ -219,7 +238,12 @@ pub(crate) fn measure_glyph(
             let font = w::font_bold((height * 0.45).max(6.0));
             (text_width(p, label, font) + height * 0.65).max(height * 1.40)
         }
-        SteamGlyph::KeyCap(cap) => {
+        SteamGlyph::KeyCap(_) | SteamGlyph::KeyChord(_) => {
+            let cap = match &glyph {
+                SteamGlyph::KeyCap(cap) => cap,
+                SteamGlyph::KeyChord(bytes) => chord_cap_text(bytes),
+                _ => unreachable!(),
+            };
             let font = w::font_bold((height * 0.48).max(6.0));
             let pad = (10.0 * s).max(height * 0.45);
             (text_width(p, cap, font) + pad).max(height)
@@ -889,7 +913,12 @@ pub(crate) fn paint_glyph(
         }
         SteamGlyph::DpadHoriz => paint_dpad(p, rect, true, fill, ink),
         SteamGlyph::DpadVert => paint_dpad(p, rect, false, fill, ink),
-        SteamGlyph::KeyCap(cap) => {
+        SteamGlyph::KeyCap(_) | SteamGlyph::KeyChord(_) => {
+            let cap = match &glyph {
+                SteamGlyph::KeyCap(cap) => cap,
+                SteamGlyph::KeyChord(bytes) => chord_cap_text(bytes),
+                _ => unreachable!(),
+            };
             let cr = corner_radius((SpMetrics::RADIUS_SM * 2.0 * s).max(2.0).min(h * 0.35));
             p.rect_filled(rect, cr, fill);
             p.rect_stroke(

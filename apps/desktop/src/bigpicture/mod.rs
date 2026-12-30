@@ -11961,6 +11961,14 @@ impl BigPicture {
             self.device = if keyboard { Device::Keyboard } else { Device::Pad };
             self.flash = Some((Press::Guide, now));
         }
+        // These Properties sheets own the gesture until they retire. This
+        // also covers a queued footer release from the last unoccluded pass.
+        // Other root drawers and OSK keep their own existing Guide routing.
+        if !drawer_open && !osk_active
+            && steam_ui::chrome::properties_menu_covered(self, &ctx, &page)
+        {
+            presses.retain(|(press, _)| *press != Press::Guide);
+        }
         if root_return_replay {
             // The previous pass of this frame already spent the navigation
             // edge. Drain, but never replay the old batch into a second owner.

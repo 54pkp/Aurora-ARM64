@@ -6221,9 +6221,9 @@ fn w181_resolution_selection_preserves_custom_values_and_default() {
 
 /// Read-only visibility for shared chrome. Keep the chooser's interaction
 /// state private; only the Properties renderer can open, close or apply it.
-pub(super) fn properties_dropdown_is_open(ui: &Ui, app_id: AppId) -> bool {
-    let frame = ui.ctx().cumulative_frame_nr();
-    ui.ctx().data(|data| {
+pub(super) fn properties_dropdown_is_open(ctx: &egui::Context, app_id: AppId) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| {
         data.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())
             .is_some_and(|sheet| sheet.scope.app == app_id && performance_contiguous(sheet.last_frame, frame))
     })
@@ -16534,13 +16534,13 @@ mod tests {
         let id = 440;
         let key = properties_dropdown_key();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert!(!properties_dropdown_is_open(ui, id));
+            assert!(!properties_dropdown_is_open(ui.ctx(), id));
             let scope = PropertiesDropdownScope { owner: 7, app: id, visit: 1, tab: GamePropertiesTab::Controller };
             let sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput,
                 ui.ctx().cumulative_frame_nr()).unwrap();
             ui.ctx().data_mut(|d| d.insert_temp(key, sheet));
-            assert!(properties_dropdown_is_open(ui, id));
-            assert!(!properties_dropdown_is_open(ui, id + 1));
+            assert!(properties_dropdown_is_open(ui.ctx(), id));
+            assert!(!properties_dropdown_is_open(ui.ctx(), id + 1));
             assert_eq!(ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(key)), Some(sheet));
         });
         output.textures_delta.clear();
