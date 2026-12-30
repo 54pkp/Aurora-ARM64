@@ -7220,14 +7220,44 @@ fn properties_quota_caption_galley(p: &egui::Painter, mut job: egui::text::Layou
     p.layout_job(job)
 }
 
-fn paint_properties_cloud_quota(ui: &Ui, rect: Rect, clip: Rect,
-    job: egui::text::LayoutJob, wrap: bool) {
+fn properties_cloud_status_text(state: Option<&str>, policy: Option<&str>, not_installed: bool) -> String {
+    let state = state.or_else(|| policy.is_none().then(|| t!("Not verified")));
+    let mut caption = String::new();
+    for part in [not_installed.then(|| t!("Not installed")), policy, state].into_iter().flatten() {
+        if !caption.is_empty() { caption.push_str(" · "); }
+        caption.push_str(part);
+    }
+    caption
+}
+
+fn properties_cloud_status_job(summary: &str, titled: bool, s: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    if titled {
+        let font = w::font_semibold(SpTypography::FIELD_LABEL * s);
+        job.append(t!("Steam Cloud"), 0.0, egui::TextFormat::simple(font.clone(), SpPalette::FIELD_LABEL));
+        job.append(": ", 0.0, egui::TextFormat::simple(font, SpPalette::FIELD_LABEL));
+    }
+    job.append(summary, 0.0, egui::TextFormat::simple(w::font(13.0 * s), SpPalette::GREYNEUTRAL_11));
+    job
+}
+
+fn properties_cloud_status_band(base: Rect, quota: Option<Rect>, measured_h: f32, s: f32) -> Rect {
+    let base = quota.map_or(base, |quota| {
+        base.translate(vec2(0.0, quota.bottom() + 4.0 * s - base.top()))
+    });
+    general_fold::quota_passive_row(base, measured_h)
+}
+
+fn paint_properties_cloud_caption(ui: &Ui, rect: Rect, clip: Rect,
+    job: egui::text::LayoutJob, right: bool) {
     let clip = clip.intersect(rect);
     if !clip.is_positive() { return; }
     let label = job.text.clone();
     let painter = ui.painter().with_clip_rect(clip);
-    let galley = properties_quota_caption_galley(&painter, job, rect.width(), wrap);
-    paint::line_galley(&painter, rect.right_center(), Align2::RIGHT_CENTER, &label, galley, SpPalette::GREYNEUTRAL_11);
+    let galley = properties_quota_caption_galley(&painter, job, rect.width(), true);
+    let (origin, align) = if right { (rect.right_center(), Align2::RIGHT_CENTER) }
+        else { (rect.left_center(), Align2::LEFT_CENTER) };
+    paint::line_galley(&painter, origin, align, &label, galley, SpPalette::GREYNEUTRAL_11);
 }
 
 fn properties_quota_layout_key(key: Id, status: Option<client::cloud::PropertiesQuotaReadStatus>) -> Id {
@@ -7281,15 +7311,25 @@ fn property_language_height(p: &egui::Painter, width: f32, s: f32, value: &str) 
     (64.0 * s).max(galley.size().y + 10.0 * s)
 }
 
+fn property_language_reason_galley(p: &egui::Painter, width: f32, s: f32, reason: &str) -> std::sync::Arc<egui::Galley> {
+    let pad = (12.0 * s).min(width * 0.08);
+    p.layout(reason.to_owned(), w::font(SpTypography::ACTIVITY_META * s),
+        SpPalette::FIELD_LABEL, (width - 2.0 * pad).max(1.0))
+}
+
+fn property_language_entry_height(p: &egui::Painter, width: f32, s: f32, value: &str, reason: Option<&str>) -> f32 {
+    let main = property_language_height(p, width, s, value);
+    main + reason.map_or(0.0, |reason|
+        property_language_reason_galley(p, width, s, reason).size().y + 8.0 * s)
+}
+
 fn sized_properties_language_band(form: general_fold::Fold, access: PropertyLanguageAccess,
-    painter: &egui::Painter, value: &str) -> (Option<Rect>, general_fold::Fold) {
+    painter: &egui::Painter, value: &str, reason: Option<&str>) -> (Option<Rect>, general_fold::Fold) {
     let (row, mut lower) = properties_language_band(form, access);
     let row = row.map(|mut rect| {
-        if access == PropertyLanguageAccess::Select {
-            let h = property_language_height(painter, rect.width(), form.s, value);
-            lower.top += h - rect.height();
-            rect.max.y = rect.min.y + h;
-        }
+        let h = property_language_entry_height(painter, rect.width(), form.s, value, reason);
+        lower.top += h - rect.height();
+        rect.max.y = rect.min.y + h;
         rect
     });
     (row, lower)
@@ -7332,10 +7372,29 @@ fn paint_property_language(
             format!("{}: {description}", t!("Language"))));
         response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(description);
     }
-    let clip = rect.intersect(clip);
+    if hit.focused { focus.hide_ring(); }
+    paint_property_language_face(ui, rect, clip, value, s, hit.focused, None);
+    PropertyLanguageHit { activated: hit.activated, primary_clicked }
+}
+
+/// The same decorative well for live and read-only rows. Only the live
+/// caller above registers focus, a pointer target or accessibility action.
+fn paint_property_language_face(
+    ui: &Ui, rect: Rect, clip: Rect, value: &str, s: f32, focused: bool, reason: Option<&str>,
+) {
+    let clip = rect.intersect(clip).intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
     let p = ui.painter().with_clip_rect(clip);
-    property_field_background(ui, rect, clip, s, if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 });
+    property_field_background(ui, rect, clip, s, if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 });
     let pad = (12.0 * s).min(rect.width() * 0.08);
+    let rect = if let Some(reason) = reason {
+        let galley = property_language_reason_galley(&p, rect.width(), s, reason);
+        let note_top = rect.bottom() - galley.size().y - 6.0 * s;
+        paint::line_galley(&p, pos2(rect.left() + pad, note_top), Align2::LEFT_TOP,
+            reason, galley, SpPalette::FIELD_LABEL);
+        Rect::from_min_max(rect.min, pos2(rect.right(), note_top - 2.0 * s))
+    } else { rect };
+    if !rect.is_positive() { return; }
     let value_max = (rect.width() - 2.0 * pad).max(1.0);
     // Prefer the calibrated 250 CSS-px well. A narrow form always keeps
     // at least half of the padded row available to the label.
@@ -7349,19 +7408,17 @@ fn paint_property_language(
     let inner = (16.0 * s).min(value_w * 0.13);
     let glyph = (6.0 * s).min(value_w * 0.08);
     let text_width = (value_w - 2.0 * inner - 3.0 * glyph).max(1.0);
-    let well_fill = if hit.focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
-    let well_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    let well_fill = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
+    let well_ink = if focused { SpPalette::FOCUS_INK }
+        else if reason.is_some() { SpPalette::GREYNEUTRAL_11 } else { SpPalette::FIELD_LABEL };
     let value_galley = p.layout(value.to_owned(), font.clone(), well_ink, text_width);
     let well_h = (40.0 * s).max(value_galley.size().y + 6.0 * s).min(rect.height() - 2.0 * s);
     let well = Rect::from_center_size(center, vec2(value_w, well_h));
     p.rect_filled(well, primitives::corner_radius(2.0 * s), well_fill);
-    if hit.focused {
-        focus.hide_ring();
-    }
     paint::line(
         &p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
         t!("Language"), font.clone(),
-        if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
+        if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
         (well.left() - rect.left() - 2.0 * pad).max(1.0),
     );
     let at = pos2(well.right() - inner - glyph, well.center().y);
@@ -7372,7 +7429,6 @@ fn paint_property_language(
     let text_y = well.center().y - value_galley.size().y * 0.5;
     p.with_clip_rect(well.intersect(clip))
         .galley(pos2(well.left() + inner, text_y), value_galley, well_ink);
-    PropertyLanguageHit { activated: hit.activated, primary_clicked }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7390,36 +7446,12 @@ fn paint_property_language_entry(
             // actual post-registration movement, not just the old flag.
             activation_ready && !focus.moved && hit.activated && (already_focused || hit.primary_clicked)
         }
-        PropertyLanguageAccess::ReadOnly => {
-            paint_properties_card_info(ui, rect, clip, t!("Language"), value, s);
-            false
-        }
-        PropertyLanguageAccess::Deferred(hold) => {
-            // A busy language row has no hit or focus registration. Keep the
-            // saved/read-back state separate from the reason editing must wait.
-            let visible = rect.intersect(clip);
-            if visible.is_positive() {
-                let p = ui.painter().with_clip_rect(visible);
-                p.rect_filled(rect, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
-                let pad = (12.0 * s).min(rect.width() * 0.08);
-                let inner = (rect.width() - 2.0 * pad).max(1.0);
-                let font = w::font(SpTypography::ACTIVITY_META * s);
-                let value_w = paint::text_width(&p, value, font.clone()).min(inner * 0.68);
-                let label_y = rect.top() + 0.32 * rect.height();
-                paint::line(
-                    &p, pos2(rect.left() + pad, label_y), Align2::LEFT_CENTER, t!("Language"),
-                    w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL,
-                    (inner - value_w - pad).max(1.0),
-                );
-                paint::line(
-                    &p, pos2(rect.right() - pad, label_y), Align2::RIGHT_CENTER, value,
-                    font.clone(), SpPalette::HIGH_EMPHASIS, value_w.max(1.0),
-                );
-                paint::line(
-                    &p, pos2(rect.left() + pad, rect.top() + 0.72 * rect.height()),
-                    Align2::LEFT_CENTER, hold.notice(), font, SpPalette::FIELD_LABEL, inner,
-                );
-            }
+        PropertyLanguageAccess::ReadOnly | PropertyLanguageAccess::Deferred(_) => {
+            let reason = match access {
+                PropertyLanguageAccess::Deferred(hold) => hold.notice(),
+                _ => detail.unwrap_or_else(|| t!("Read-only")),
+            };
+            paint_property_language_face(ui, rect, clip, value, s, false, Some(reason));
             false
         }
         PropertyLanguageAccess::Hidden => false,
@@ -9650,14 +9682,30 @@ fn draw_properties_inner(
     let language_scope_current = property_preference_epoch(
         properties_owner, f.app.state.steam_id, f.app.state.launch_epoch,
     ).is_some();
+    let language_base = property_language_access(language_app, has_manage_snapshot, &snap.language, installed_language.is_some());
     let language_access = live_property_language_access(
-        property_language_access(language_app, has_manage_snapshot, &snap.language, installed_language.is_some()),
+        language_base,
         language_scope_current,
         language_write_ready && language_catalog_current && property_preference_key(
             bp, ui, id, properties_owner, &f.app.state, has_inline_confirm,
         ).is_some(),
         game_language::language_hold(&f.app.state, id, op_busy, launch_pending),
     );
+    let language_block_reason = match language_access {
+        PropertyLanguageAccess::Deferred(hold) => Some(hold.notice()),
+        PropertyLanguageAccess::ReadOnly => Some(if !has_manage_snapshot {
+            t!("Game preferences are unavailable.")
+        } else if !language_scope_current {
+            t!("The current account could not be verified.")
+        } else if !language_catalog_current {
+            t!("Language options could not be verified for this account.")
+        } else if language_base == PropertyLanguageAccess::ReadOnly {
+            t!("No supported language choices are available.")
+        } else {
+            t!("Return to Properties to change the language.")
+        }),
+        _ => None,
+    };
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
     let returned_opener = properties_picker_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
@@ -9887,7 +9935,7 @@ fn draw_properties_inner(
         property_language_compact_caption(language_access, &snap.language, installed_language.as_deref(), language_available)
     } else { status.clone() };
     let (fold_language, form_below_language) =
-        sized_properties_language_band(form, language_access, ui.painter(), &language_caption);
+        sized_properties_language_band(form, language_access, ui.painter(), &language_caption, language_block_reason);
     let odin_body = profile == RailProfile::OdinWide;
     let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
         paint::MIN_HIT_TARGET_PX / ppp
@@ -9952,7 +10000,7 @@ fn draw_properties_inner(
     // Propagate the same translated fold to both the row layout and the
     // outer scroll extent. The original title and no-receipt layout stay put.
     let (fold_language, form_below_language) = if controls_form.top != form.top {
-        sized_properties_language_band(controls_form, language_access, ui.painter(), &language_caption)
+        sized_properties_language_band(controls_form, language_access, ui.painter(), &language_caption, language_block_reason)
     } else {
         (fold_language, form_below_language)
     };
@@ -10006,9 +10054,9 @@ fn draw_properties_inner(
             y += tile_h + if odin_body { card_gap } else { 6.0 * s };
 
             let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
-            let lang_h = if language_access == PropertyLanguageAccess::Select {
-                lang_h.max(property_language_height(ui.painter(), width, s, &language_caption))
-            } else { lang_h };
+            let lang_h = lang_h.max(property_language_entry_height(
+                ui.painter(), width, s, &language_caption, language_block_reason,
+            ));
             let lang_rect = if compact { fold_language } else {
                 show_language.then(|| Rect::from_min_size(pos2(left, y), vec2(width, lang_h)))
             };
@@ -10016,7 +10064,8 @@ fn draw_properties_inner(
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 let gesture = begin_complete_property_row(ui, &mut bp.focus, language_row, rect, clip, language_scope);
                 let activated = paint_property_language_entry(
-                    ui, &mut bp.focus, language_row, rect, clip, &language_caption, Some(&status), s, language_access, ready,
+                    ui, &mut bp.focus, language_row, rect, clip, &language_caption,
+                    language_block_reason.or(Some(status.as_str())), s, language_access, ready,
                 );
                 if gesture.accept(ui, language_row, activated) {
                     drawn.language = false;
@@ -10394,26 +10443,29 @@ fn draw_properties_inner(
                 let notice = crate::builtin::library::Library::cloud_property_notice(
                     live,checking || syncing,pending,displayed,wall_now)
                     .or_else(|| activity.message().map(str::to_owned));
-                let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
-                    reason.to_owned()
+                let policy = if !global_on {
+                    Some(t!("Automatic Steam Cloud sync is off in Settings."))
+                } else if !cloud_on {
+                    Some(t!("Steam Cloud is off for this game."))
+                } else {
+                    None
+                };
+                let state = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                    Some(reason.to_owned())
                 } else if live && file_controls && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
-                    t!("The selected game installation is unavailable.").to_string()
+                    Some(t!("The selected game installation is unavailable.").to_string())
                 } else if retry_failed {
-                    if cloud_locked {
+                    Some(if cloud_locked {
                         cloud_locked_msg().to_string()
                     } else if compact {
                         t!("Cloud not verified. Retry in More options.").to_string()
                     } else {
                         t!("Not verified").to_string()
-                    }
-                } else if let Some(msg) = notice {
-                    msg
-                } else if !global_on {
-                    t!("Automatic Steam Cloud sync is off in Settings.").to_string()
-                } else if let Some(r) = displayed {
-                    crate::builtin::library::Library::cloud_property_summary(r,wall_now)
+                    })
                 } else {
-                    t!("Not verified").to_string()
+                    notice.or_else(|| if global_on {
+                        displayed.map(|r| crate::builtin::library::Library::cloud_property_summary(r, wall_now))
+                    } else { None })
                 };
                 // No selected installed game is not necessarily a known empty
                 // disk: an incomplete scan or multiple copies stays unknown.
@@ -10421,11 +10473,14 @@ fn draw_properties_inner(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let install_absent = install_absent && f.app.local.incomplete_scans.is_empty()
                     && !f.app.local.installations.iter().any(|g| g.app_id == id);
-                let summary = if install_absent {
-                    format!("{} · {summary}",t!("Not installed"))
-                } else { summary };
+                // The path-free quota and the save status are independent.
+                // Keep both even when automatic sync is disabled or quota can retry.
+                let summary = properties_cloud_status_text(
+                    state.as_deref(), policy, install_absent && (!compact || quota.is_none()),
+                );
                 let quota_retry = quota_key.with("retry");
                 let mut retry_present = false;
+                let mut compact_quota = None;
                 if let Some(status) = quota {
                     let base = if compact { form.rect(Band::Quota) }
                         else { Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * s)) };
@@ -10451,8 +10506,7 @@ fn draw_properties_inner(
                         (rect, rect, None)
                     };
                     if compact {
-                        launch_form = form.after_quota(rect);
-                        compact_extra_h = (launch_form.top - form.top).max(0.0);
+                        compact_quota = Some(rect);
                     } else {
                         y += rect.height();
                     }
@@ -10467,7 +10521,7 @@ fn draw_properties_inner(
                         }
                         info.min.x=(info.min.x+inset).min(info.max.x);
                     }
-                    paint_properties_cloud_quota(ui, info, clip, job, true);
+                    paint_properties_cloud_caption(ui, info, clip, job, true);
                     if status == client::cloud::PropertiesQuotaReadStatus::Pending {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
                     }
@@ -10494,27 +10548,27 @@ fn draw_properties_inner(
                     ui.ctx().data_mut(|d| d.remove::<bool>(quota_key));
                     ui.ctx().request_repaint();
                 }
-                if !compact {
-                    if odin_body {
-                        paint_properties_card_info(
-                            ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                            clip, t!("Steam Cloud"), &summary, s,
-                        );
-                        y += card_single_h + card_gap;
-                    } else {
-                        primitives::sp_row_info(
-                            ui.painter(),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            t!("Steam Cloud"),
-                            &summary,
-                            s,
-                        );
-                        y += row_h;
-                    }
+                let status_scale = if compact { unit } else { s };
+                let status_base = if compact { form.rect(Band::Quota) }
+                    else { Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_single_h } else { row_h })) };
+                let pad = if compact { 0.0 } else { (12.0 * s).min(width * 0.08) };
+                let status_job = properties_cloud_status_job(&summary, !compact, status_scale);
+                let status_height = properties_quota_caption_galley(
+                    ui.painter(), status_job.clone(), (status_base.width() - 2.0 * pad).max(1.0), true,
+                ).size().y + 4.0 * status_scale;
+                let status_rect = properties_cloud_status_band(status_base, compact_quota, status_height, status_scale);
+                if !compact && odin_body && status_rect.intersect(clip).is_positive() {
+                    ui.painter().with_clip_rect(status_rect.intersect(clip)).rect_filled(
+                        status_rect, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6,
+                    );
                 }
-
-                if compact && quota.is_none() {
-                    form.text(ui, clip, Band::Quota, &summary, true, true);
+                let status_text = Rect::from_min_max(status_rect.min + vec2(pad, 0.0), status_rect.max - vec2(pad, 0.0));
+                paint_properties_cloud_caption(ui, status_text, clip, status_job, compact);
+                if compact {
+                    launch_form = form.after_quota(status_rect);
+                    compact_extra_h = (launch_form.top - form.top).max(0.0);
+                } else {
+                    y = status_rect.bottom() + if odin_body { card_gap } else { 0.0 };
                 }
                 if !compact && installed.is_some() && !file_controls {
                     // Non-calibrated layouts have no fold disclosure. Deliberately
@@ -11412,8 +11466,14 @@ fn draw_properties_inner(
                 && !bp.pin_modal_open()&&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
                 && !bp.activate_product.is_open()&&!f.app.exiting&&bp.active;
             let review=bp.manage.dlc_plan.is_some();
+            // At extreme text scaling, the flat primitive must not expand
+            // its hit area outside the same card used by the input witness.
+            let row_fits = width >= paint::MIN_HIT_TARGET_PX;
+            let transient_lock = dlc_busy && owner.is_some()
+                && edit_copy == DlcEditCopy::Verified && catalog_loaded;
             let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&sizes,
-                review,view_clear,!rows_read_only,clip,left,&mut y,width,s);
+                review,view_clear,!rows_read_only&&row_fits,transient_lock,
+                clip,left,&mut y,width,s);
             let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
                 i18n::language().code(),online,dlc_busy,edit_copy as u8,projection.identity));
 
@@ -11457,12 +11517,13 @@ fn draw_properties_inner(
                     let (dlc_id,dlc_name)=&dlcs[index];
                     let dlc_id = *dlc_id;
                     let target = dlc_payload_row_id(id, dlc_id);
-                    let item_h = if odin_body { card_detail_h } else { row_h };
-                    let item_step = if odin_body { card_detail_h + card_gap } else { row_h };
+                    let item_h = if odin_body { card_detail_h } else { row_h.max(paint::MIN_HIT_TARGET_PX) };
+                    let item_step = item_h + if odin_body { card_gap } else { 0.0 };
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, item_h));
-                    if !rows_read_only && !clip.intersects(rect) {
+                    let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                    if !rows_read_only && row_fits && !row_clip.intersects(rect) {
                         retire_dlc_payload_input(ui.ctx(), target);
-                        bp.focus.item(ui, target, rect, clip, Place::Page);
+                        bp.focus.item(ui, target, rect, Rect::NOTHING, Place::Page);
                         y += item_step;
                         continue;
                     }
@@ -11472,7 +11533,7 @@ fn draw_properties_inner(
                     let readout = dlc_payload_readout(dlc_id, edit_copy == DlcEditCopy::Verified, has_content,
                         &bp.manage.installed_depots, &snap);
                     let sub = readout.disk_bytes.map(|bytes| format!("{}: {}", t!("Size on disk"), ui::bytes(bytes)));
-                    if rows_read_only {
+                    if rows_read_only || !row_fits {
                         retire_dlc_payload_input(ui.ctx(), target);
                         // A pending preference is neither saved nor installed. Keep
                         // the read-back for this child distinct from the parent task.
@@ -11492,7 +11553,7 @@ fn draw_properties_inner(
                         let reason = match edit_copy {
                             DlcEditCopy::None => t!("Game is not installed"),
                             DlcEditCopy::Unverified => t!("Not verified"),
-                            DlcEditCopy::Verified if owner.is_none() => t!("Unavailable"),
+                            DlcEditCopy::Verified if owner.is_none() || !row_fits => t!("Unavailable"),
                             DlcEditCopy::Verified => t!("Busy"),
                         };
                         let label = sub.as_deref().map_or_else(|| format!("{reason} · {status}"),
@@ -11504,10 +11565,10 @@ fn draw_properties_inner(
                             }
                             // Preserve the formal card/neutral unknown track without
                             // ever making it a focusable or effective toggle.
-                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, clip,
+                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, row_clip,
                                 dlc_name, Some(&label), known, false, s);
                         } else {
-                            paint_locked_property(ui, &mut bp.focus, target, rect, clip,
+                            paint_locked_property(ui, &mut bp.focus, target, rect, row_clip,
                                 dlc_name, &label, false, s);
                         }
                         y += item_step;
@@ -11519,14 +11580,18 @@ fn draw_properties_inner(
                         && !projection.blocked && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
-                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
+                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,row_clip,row_scope,|ui,focus| if odin_body {
                         paint_properties_card_toggle(
-                            ui, focus, target, rect, clip,
+                            ui, focus, target, rect, row_clip,
                             dlc_name, sub.as_deref(), on, s,
                         )
                     } else {
+                        // The legacy painter (including its divider, pill and
+                        // text) and click witness now share this exact row.
+                        let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(target).max_rect(rect));
+                        row_ui.set_clip_rect(row_clip.intersect(rect));
                         primitives::sp_row_toggle(
-                            ui, focus, target, rect, clip,
+                            &row_ui, focus, target, rect, row_clip,
                             dlc_name, sub.as_deref(), on, s,
                         ).activated
                     });
@@ -11536,6 +11601,9 @@ fn draw_properties_inner(
                     y += item_step;
                 }
 
+                if !rows_read_only && row_fits {
+                    dlc_view::remember_painted_child(ui.ctx(),bp,id,owner,f.app.state.launch_epoch,&dlcs,&projection.indices);
+                }
                 if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
                     let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(|r|r.has_choices());
@@ -12742,12 +12810,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = screen.shrink2(vec2(0.0, 48.0));
         let mut bp = BigPicture::default();
+        bp.active = true;
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
         bp.open(Page::GameManage(id), 0.0);
         let first_key = dlc_payload_row_id(id, first);
         let second_key = dlc_payload_row_id(id, second);
         let apply = Id::unique(("bp-manage-dlc-apply", id));
+        let search = |bp: &BigPicture, app: &crate::app::SteamApp| dlc_view::field_id(
+            dlc_view::binding(bp, identity::viewer(&app.state), app.state.launch_epoch).unwrap());
         let old_name = std::mem::replace(&mut app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name,
             format!("00 {}", "Synthetic DLC with a very long title ".repeat(6)));
         let old_link = std::mem::replace(&mut app.state.link, client::Link::Online);
@@ -12808,12 +12879,16 @@ mod tests {
             }
             tick(app, &mut bp, true, vec![]);
             assert!(!bp.focus.exists(first_key) && !bp.focus.exists(second_key) && !bp.focus.exists(apply));
+            assert_eq!(bp.focus.current, Some(search(&bp, app)));
         }
         app.state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::End), pointer(false)]);
         let after = bp.manage.dlc_draft.as_ref().unwrap();
         assert_eq!((&after.enabled, &after.disabled), (&before.enabled, &before.disabled));
         assert!(bp.focus.exists(first_key) && bp.focus.exists(second_key) && bp.manage.dlc_plan.is_none());
+        assert_eq!(bp.focus.current, Some(search(&bp, app)), "retired touch-up must not refocus a row");
+        tick(app, &mut bp, false, vec![]);
+        assert_eq!(bp.focus.current, Some(first_key), "neutral recovery returns to the same child");
         app.state.link = client::Link::Offline;
         tick(app, &mut bp, true, vec![]);
         assert!(!bp.focus.exists(apply) && bp.manage.dlc_plan.is_none());
@@ -18017,6 +18092,38 @@ mod tests {
     }
 
     #[test]
+    fn m26b_cloud_status_keeps_its_own_wrapped_band_after_quota_and_retry() {
+        let off = t!("Automatic Steam Cloud sync is off in Settings.");
+        let offline = t!("Saves pending. Reconnect to check them.");
+        assert_eq!(properties_cloud_status_text(Some(offline), Some(off), false), format!("{off} · {offline}"));
+        assert_eq!(properties_cloud_status_text(None, Some(off), false), off);
+        assert_eq!(properties_cloud_status_text(None, None, false), t!("Not verified"));
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let scale = 1.5;
+            let form = general_fold::Fold { left: 38.0, top: 0.0, width: 138.0 * scale, s: scale };
+            let base = form.rect(general_fold::Band::Quota);
+            let quota = general_fold::quota_passive_row(base, 48.0);
+            let quota_retry = general_fold::quota_retry_row(base, 44.0, base.width() * 2.0, 48.0, 91.0, scale);
+            let hit = quota_retry.button.expect("Retry keeps its own hit target");
+            let label = properties_cloud_status_text(Some(offline), Some(off), false);
+            let job = properties_cloud_status_job(&label, false, scale);
+            let height = properties_quota_caption_galley(ui.painter(), job, base.width(), true).size().y + 4.0 * scale;
+            assert!(height > base.height(), "150% long label must wrap");
+            for prior in [None, Some(quota), Some(quota_retry.rect)] {
+                let status = properties_cloud_status_band(base, prior, height, scale);
+                assert!(status.height() + 0.01 >= height);
+                if let Some(prior) = prior { assert!(status.top() > prior.bottom()); }
+                assert!(form.after_quota(status).rect(general_fold::Band::LaunchTitle).top() > status.bottom());
+            }
+            assert!(hit.width() >= 44.0 && hit.height() >= 44.0);
+        });
+    }
+
+    #[test]
     fn w52_cloud_retry_row_gesture_tracks_state_and_visible_geometry() {
         use client::cloud::{PropertiesQuota, PropertiesQuotaOutcome as Quota,
             PropertiesQuotaReadout, PropertiesQuotaReadStatus::Finished};
@@ -18489,6 +18596,37 @@ mod tests {
             if text.galley.job.text == "Not verified")));
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),
             "unknown draws a neutral outline/dash rather than an invented on/off thumb");
+    }
+
+    #[test]
+    fn m26b_disabled_language_has_dropdown_face_and_reason_but_no_target() {
+        let size = 1.5;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 550.0));
+        let id = Id::new("m26b-disabled-language");
+        let mut focus = Focus::default();
+        for (access, reason) in [
+            (PropertyLanguageAccess::ReadOnly, t!("Language options could not be verified for this account.")),
+            (PropertyLanguageAccess::Deferred(game_language::LanguageHold::Downloading),
+                game_language::LanguageHold::Downloading.notice()),
+        ] {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                let value = game_language::label("schinese");
+                let height = property_language_entry_height(ui.painter(), 275.0, size, value, Some(reason));
+                assert!(height > property_language_height(ui.painter(), 275.0, size, value));
+                let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(275.0, height));
+                assert!(!paint_property_language_entry(ui, &mut focus, id, row, screen, value, Some(reason), size, access, true));
+                assert!(!focus.exists(id));
+                assert!(ui.ctx().read_response(id).is_none());
+            });
+            assert!(collect_text_strings(&out.shapes).iter().any(|text| text == reason));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d))));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+                if path.closed && path.points.len() == 3)));
+        }
     }
 
     #[test]
