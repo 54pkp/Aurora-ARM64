@@ -169,7 +169,7 @@
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         fn installed_verify_presentation(
             inventory: Id, locale: &str, scale: f32, pixels_per_point: f32,
-            connection: impl std::hash::Hash,
+            connection: impl std::hash::Hash + std::fmt::Debug,
         ) -> Option<Id> {
             (scale.is_finite() && scale > 0.0 && pixels_per_point.is_finite() && pixels_per_point > 0.0)
                 .then(|| inventory.with((locale, scale.to_bits(), pixels_per_point.to_bits(), connection)))
@@ -521,7 +521,7 @@
                         assert!(value_galley.rows.len() > 1 && !value_galley.elided);
                         // Same full content for Location and legacy path/capacity
                         // fields, even a single unbroken synthetic folder.
-                        let location = "/fixture/".to_owned() + &"long-volume-name-no-spaces".repeat(24);
+                        let location = format!("/fixture/{}", "long-volume-name-no-spaces".repeat(24));
                         let [heading, detail] = installed_info_galleys(p, "Location", &location, size_width, scale);
                         assert!(!heading.elided && !detail.elided && detail.rows.len() > 1);
                         assert_eq!(detail.text(), location.as_str());

@@ -103,7 +103,7 @@ fn wrap(p:&Painter,text:&str,font:FontId,ink:Color32,width:f32)->Arc<egui::Galle
 /// Geometry of the Manage card: the actually painted button is the input
 /// rectangle. Status growth can wrap or move it, but cannot enlarge its hit
 /// into status text or authorize a clipped release.
-pub(super) struct ManageCard {
+pub(in crate::bigpicture) struct ManageCard {
     pub card: Rect,
     pub button: Rect,
     pub heading: Arc<egui::Galley>,
@@ -146,6 +146,18 @@ impl ManageCard {
             vec2(button_w, button_h),
         );
         Self {card, button, heading, status, hint, action, heading_at, status_at, hint_at}
+    }
+}
+
+impl crate::bigpicture::BigPicture {
+    /// Use the Settings card geometry in Game Properties without exposing recording state.
+    pub(in crate::bigpicture) fn measure_recording_manage_card(
+        painter: &Painter, at: Pos2, width: f32, scale: f32, min_h: f32,
+        heading: &str, status: &str, hint: &str, action: &str,
+        title_font: FontId, desc_font: FontId,
+    ) -> ManageCard {
+        ManageCard::measure(painter, at, width, scale, min_h, heading, status, hint, action,
+            title_font, desc_font)
     }
 }
 

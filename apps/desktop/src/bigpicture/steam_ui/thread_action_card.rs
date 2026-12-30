@@ -188,7 +188,7 @@ impl Actions {
         // Detail owns the actual painted keyboard region, not an estimated
         // field that can change the auto-dock decision on the next pass.
         let detail_field = detail.then(|| osk::painted_keyboard_rect(ctx))
-            .flatten().and_then(|keyboard| super::detail::activity_compose_rects(bounds, keyboard, f.s, false));
+            .flatten().and_then(|keyboard| super::activity_compose_rects(bounds, keyboard, f.s, false));
         if let Some((field, inner, _)) = detail_field {
             p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
             if stable && ui.is_visible() && ui.is_enabled() && bounds.contains_rect(inner) {

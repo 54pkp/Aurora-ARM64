@@ -62,7 +62,7 @@ mod tests {
         assert_eq!(ids("12",Sort::NameAsc),[12]);
         assert_eq!(ids("\u{8ffd}\u{52a0}",Sort::NameAsc),[12]);
         assert_eq!(ids("",Sort::DiskDesc),[12,13,14,11]);
-        assert_eq!(ids("missing",Sort::NameAsc),[]);
+        assert_eq!(ids("missing",Sort::NameAsc),Vec::<u32>::new());
         assert_eq!(full,before);
         assert_eq!(restore_anchor(Some(11),&full,&project(&full,&sizes,"Beta",Sort::NameAsc)),None);
         assert_eq!(restore_anchor(Some(11),&full,&project(&full,&sizes,"",Sort::DiskDesc)),Some(11));
