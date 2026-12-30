@@ -67,6 +67,101 @@ impl Drop for WebCommit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewContact {
+    Pointer,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PreviewHit {
+    inner: Rect,
+    clip: Rect,
+    keyboard: Rect,
+    layer: egui::LayerId,
+    viewport: egui::ViewportId,
+    scale: f32,
+    pixels_per_point: f32,
+    // This receipt belongs to this ordinary Draft only, never a secret.
+    revision: Id,
+}
+
+#[derive(Default)]
+struct PreviewTap {
+    presented: Option<(u64, PreviewHit)>,
+    down: Option<(PreviewContact, egui::Pos2)>,
+}
+
+impl PreviewTap {
+    /// A preview edge can inhibit Done, but only an admitted release moves
+    /// the caret. Both edges have to belong to the same painted draft.
+    fn release(&mut self, ctx: &egui::Context, hit: PreviewHit, allowed: bool)
+        -> (bool, Option<egui::Pos2>)
+    {
+        use egui::{Event, PointerButton, TouchPhase};
+        let frame = ctx.cumulative_frame_nr();
+        let previous = self.presented;
+        ctx.input(|input| {
+            let events = &input.events;
+            let competed = self.down.is_some() || events.iter().any(|event| match *event {
+                Event::Touch { pos, .. } | Event::PointerButton { pos, button: PointerButton::Primary, .. } =>
+                    hit.clip.contains(pos),
+                _ => false,
+            });
+            if !allowed {
+                *self = Self::default();
+                return (competed, None);
+            }
+            self.presented = Some((frame, hit));
+            if previous.is_some_and(|(f, _)| f == frame) {
+                if previous != self.presented { *self = Self::default(); }
+                return (competed, None); // egui re-pass, not a new edge
+            }
+            if !previous.is_some_and(|(f, old)| f.checked_add(1) == Some(frame) && old == hit) {
+                self.down = None;
+                return (competed, None);
+            }
+            let native_touch = self.down.is_some_and(|(kind, _)| matches!(kind, PreviewContact::Touch(..)))
+                || events.iter().any(|event| matches!(event, Event::Touch { .. }));
+            let mut release = None;
+            for event in events {
+                let edge = match *event {
+                    Event::Touch { device_id, id, phase, pos, .. } =>
+                        Some((PreviewContact::Touch(device_id, id), phase, pos)),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+                        if !native_touch && modifiers.is_none() =>
+                        Some((PreviewContact::Pointer, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos)),
+                    Event::PointerMoved(pos) if !native_touch && self.down.is_some() =>
+                        Some((PreviewContact::Pointer, TouchPhase::Move, pos)),
+                    Event::PointerGone if native_touch => None, // projected mouse teardown
+                    Event::PointerGone | Event::WindowFocused(false) | Event::MouseWheel { .. } | Event::Zoom(_) => {
+                        self.down = None;
+                        return (competed, None);
+                    }
+                    _ => None,
+                };
+                let Some((kind, phase, at)) = edge else { continue; };
+                let same_contact = self.down.is_some_and(|(pressed, origin)|
+                    pressed == kind && hit.clip.contains(at) && origin.distance(at) < 8.0);
+                match phase {
+                    TouchPhase::Start if self.down.is_none() && release.is_none() && hit.clip.contains(at) =>
+                        self.down = Some((kind, at)),
+                    TouchPhase::Move if same_contact => {}
+                    TouchPhase::End if same_contact && release.is_none() => {
+                        self.down = None;
+                        release = Some(at);
+                    }
+                    _ => {
+                        self.down = None;
+                        return (competed, None);
+                    }
+                }
+            }
+            (competed, release)
+        })
+    }
+}
+
 struct Draft {
     osk: OskState,
     web_id: Option<u64>,
@@ -75,6 +170,7 @@ struct Draft {
     fresh: bool,
     web_open_frame: Option<u64>,
     physical_preedit: bool,
+    preview_tap: PreviewTap,
     dom_ack_capable: bool,
     needs_dom_ack: bool,
     awaiting_dom_ack: Option<AwaitingDomAck>,
@@ -188,6 +284,7 @@ impl Draft {
             fresh: true,
             web_open_frame: None,
             physical_preedit: false,
+            preview_tap: PreviewTap::default(),
             dom_ack_capable: false,
             needs_dom_ack: false,
             awaiting_dom_ack: None,
@@ -224,6 +321,7 @@ impl Draft {
 
     fn reject_dom_attempt(&mut self) {
         self.awaiting_dom_ack = None;
+        self.preview_tap = PreviewTap::default();
         self.dom_rejected = true;
         self.osk.discard_presses();
         self.osk.cancel_confirm();
@@ -268,14 +366,21 @@ impl Draft {
         }
     }
 
-    fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput) -> Vec<OverlayAction> {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput, allow_tap: bool)
+        -> (Vec<OverlayAction>, bool)
+    {
         self.osk.sync_prefs(ui.ctx());
         let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, s, &self.osk);
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Done"), input);
-        let Some(keyboard) = osk::painted_keyboard_rect(ui.ctx()) else { return actions; };
+        let Some(keyboard) = osk::painted_keyboard_rect(ui.ctx()) else {
+            self.preview_tap = PreviewTap::default();
+            return (actions, false);
+        };
         let bar = web_preview_rect(screen, keyboard, dock_top, 92.0 * s).intersect(ui.clip_rect());
         if !ui.is_visible() || !bar.is_finite() || !bar.is_positive() {
-            return actions;
+            self.preview_tap = PreviewTap::default();
+            return (actions, false);
         }
         // A Decky panel can be a clipped child of a much wider viewport.
         // Keep the preview in the same foreground order as the keyboard.
@@ -307,20 +412,40 @@ impl Draft {
             pos2(bar.right() - 28.0 * s, bar.bottom() - 14.0 * s),
         );
         p.rect_filled(field, paint::radius(12.0 * s), t.surface);
-        let preview = self.preview_text();
-        osk::paint_single_line_selection(
-            p,
-            field.shrink2(vec2(18.0 * s, 2.0 * s)),
-            &preview,
-            "",
-            w::font(23.0 * s),
-            t,
-            now,
-            true,
-            self.osk.caret,
-            self.anchor.map(|start| start..self.osk.caret),
+        let inner = field.shrink2(vec2(18.0 * s, 2.0 * s));
+        let font = w::font(23.0 * s);
+        {
+            let preview = self.preview_text();
+            osk::paint_single_line_selection(
+                p, inner, &preview, "", font.clone(), t, now, true, self.osk.caret,
+                self.anchor.map(|start| start..self.osk.caret),
+            );
+        }
+        let clip = inner.intersect(bar);
+        if self.secret || !ui.is_enabled() || !clip.is_finite()
+            || clip.width() < 4.0 || clip.height() < 4.0 || clip.intersect(keyboard).is_positive()
+        {
+            self.preview_tap = PreviewTap::default();
+            return (actions, false);
+        }
+        let hit = PreviewHit {
+            inner, clip, keyboard, layer: ui.layer_id(), viewport: ui.ctx().viewport_id(),
+            scale: s, pixels_per_point: ui.ctx().pixels_per_point(),
+            revision: Id::new((&self.value, self.osk.caret, self.anchor)),
+        };
+        let (competed, at) = self.preview_tap.release(
+            ui.ctx(), hit, allow_tap && actions.is_empty() && !self.osk.composing(),
         );
-        actions
+        if let Some(at) = at {
+            // Invert the same galley, scroll and scalar/cluster coordinates
+            // as the existing single-line OSK painter.
+            self.osk.caret = osk::library_launcher_caret_at(
+                p, inner, &self.value, font, t.text, self.osk.caret, at,
+            );
+            self.anchor = None;
+            ui.ctx().request_repaint();
+        }
+        (actions, competed)
     }
 }
 
@@ -631,13 +756,14 @@ impl WebInput {
                         .style(ui.style().clone()).disabled(),
                 );
                 passive.set_clip_rect(ui.clip_rect());
-                let _ = draft.draw(&passive, screen, s, t, now, OskInput::default());
+                let _ = draft.draw(&passive, screen, s, t, now, OskInput::default(), false);
             }
             ui.ctx().request_repaint();
             return None;
         }
         let mut input = OskInput::default();
-        let mut active = !keys.is_empty();
+        let mapped_input = !keys.is_empty();
+        let mut active = mapped_input;
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
                 self.cancel();
@@ -693,7 +819,13 @@ impl WebInput {
         let spelling = draft.osk.draft_spelling();
         let input = web_shortcuts(input, composing_before_draw);
         let navigating = input.dir.is_some() || input.lt || input.l3;
-        let mut actions = draft.draw(ui, screen, s, t, now, input);
+        let allow_tap = !fresh && !mapped_input && !physical_owner && raw.is_empty()
+            && !composing_before_draw;
+        let (mut actions, preview_competed) = draft.draw(ui, screen, s, t, now, input, allow_tap);
+        if preview_competed {
+            // A preview edge is not Done. A competing RT/Enter cannot write.
+            draft.osk.cancel_confirm();
+        }
         // Draw first, so an actual Cancel release can outrank the proposed
         // physical edit. No other overlay operation may share its frame.
         if physical_owner && draft.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
@@ -732,13 +864,13 @@ impl WebInput {
         }
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
-        if plan.inhibit_submit || navigating || actions.len() > 1 {
+        if plan.inhibit_submit || navigating || preview_competed || actions.len() > 1 {
             actions.retain(|action| *action != OverlayAction::Submit);
         }
-        if plan.submit && !composing_before_draw && !navigating && actions.is_empty() {
+        if plan.submit && !composing_before_draw && !navigating && !preview_competed && actions.is_empty() {
             actions.push(OverlayAction::Submit);
         }
-        active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
+        active |= preview_competed || !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
         if active {
             draft.expires = at + IDLE_TIMEOUT;
         }
@@ -1268,6 +1400,7 @@ mod tests {
         editor: WebInput,
         now: f64,
         repaint: Duration,
+        clip: Option<Rect>,
     }
 
     impl Pad {
@@ -1282,6 +1415,9 @@ mod tests {
             let mut keys = Some(pressed.to_vec());
             let mut done = None;
             let mut out = self.ctx.run_ui(raw, |ui| {
+                if let Some(clip) = self.clip {
+                    ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                }
                 if let Some(mut keys) = keys.take() {
                     let focus = Some(self.editor.generation);
                     done = self.editor.frame(ui, screen, 0.72, &Theme::default(), self.now, &mut keys, focus, true);
@@ -1312,6 +1448,116 @@ mod tests {
                 self.choose(Id::unique(("bp-osk-k", row, col)));
             }
         }
+    }
+
+    fn w53_web_preview_edge(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w53_web_preview_uses_visible_clusters_and_never_commits_a_tap() {
+        let mut pad = Pad::default();
+        let value = "A\u{4e2d}e\u{301}\u{1f469}\u{200d}\u{1f4bb}".repeat(32);
+        let request = json!({"type":"keyboard","secret":false,"value":&value,
+            "selectionStart":0,"selectionEnd":value.encode_utf16().count()});
+        assert!(pad.editor.open(1, &request));
+        for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+        let draft = pad.editor.draft.as_deref().unwrap();
+        assert_eq!(draft.anchor, Some(0));
+        let hit = draft.preview_tap.presented.unwrap().1;
+        // Near the visible left of a horizontally scrolled text field,
+        // not a proportional estimate from the entire draft.
+        let pos = pos2(hit.clip.left() + hit.clip.width() * 0.30, hit.clip.center().y);
+        assert!(pad.frame_with_events(&[], true, vec![w53_web_preview_edge(pos, true)]).is_none());
+        assert!(pad.frame_with_events(&[], true, vec![w53_web_preview_edge(pos, false)]).is_none());
+        let draft = pad.editor.draft.as_deref().unwrap();
+        let caret = draft.osk.caret;
+        assert_eq!(draft.value, value);
+        assert_eq!(draft.anchor, None);
+        assert!(caret < value.chars().count());
+        assert!(matches!(caret % 7, 0 | 1 | 2 | 4));
+        let done = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!(done.value, value);
+        assert_eq!(done.caret, value.chars().take(caret).map(char::len_utf16).sum::<usize>());
+    }
+
+    #[test]
+    fn w53_web_preview_old_release_and_competing_rt_or_b_have_no_edit_or_commit() {
+        let mut pad = Pad::default();
+        let req = json!({"type":"keyboard","secret":false,"value":"old draft"});
+        assert!(pad.editor.open(1, &req));
+        for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+        let hit = pad.editor.draft.as_deref().unwrap().preview_tap.presented.unwrap().1;
+        let pos = pos2(hit.clip.left() + 2.0, hit.clip.center().y);
+        assert!(pad.frame_with_events(&[], true, vec![w53_web_preview_edge(pos, true)]).is_none());
+        let req = json!({"type":"keyboard","secret":false,"value":"replacement"});
+        assert!(pad.editor.open(2, &req));
+        assert!(pad.frame_with_events(&[Press::Rt], true, vec![w53_web_preview_edge(pos, false)]).is_none());
+        assert_eq!(pad.editor.draft.as_deref().unwrap().osk.caret, 11);
+        for _ in 0..3 { assert!(pad.frame(&[], true).is_none()); }
+        let hit = pad.editor.draft.as_deref().unwrap().preview_tap.presented.unwrap().1;
+        let pos = pos2(hit.clip.left() + 2.0, hit.clip.center().y);
+        // Same-frame down/up cannot become a deferred write via RT.
+        assert!(pad.frame_with_events(&[Press::Rt], true,
+            vec![w53_web_preview_edge(pos, true), w53_web_preview_edge(pos, false)]).is_none());
+        let draft = pad.editor.draft.as_deref().unwrap();
+        assert_eq!((draft.value.as_str(), draft.osk.caret), ("replacement", 11));
+        for _ in 0..2 { assert!(pad.frame(&[], true).is_none()); }
+        assert!(pad.frame_with_events(&[], true, vec![w53_web_preview_edge(pos, true)]).is_none());
+        assert!(pad.frame_with_events(&[Press::Rt, Press::B], true, vec![w53_web_preview_edge(pos, false)]).is_none());
+        assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn w53_web_preview_contact_does_not_survive_clipping_or_touch_id_change() {
+        use egui::{TouchDeviceId, TouchId, TouchPhase};
+        let mut pad = Pad::default();
+        let req = json!({"type":"keyboard","secret":false,"value":"touch owner"});
+        assert!(pad.editor.open(1, &req));
+        for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+        let hit = pad.editor.draft.as_deref().unwrap().preview_tap.presented.unwrap().1;
+        let pos = pos2(hit.clip.left() + 2.0, hit.clip.center().y);
+        let touch = |id, phase| egui::Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        assert!(pad.frame_with_events(&[], true,
+            vec![touch(1, TouchPhase::Start), w53_web_preview_edge(pos, true)]).is_none());
+        assert!(pad.frame_with_events(&[], true,
+            vec![touch(2, TouchPhase::End), w53_web_preview_edge(pos, false)]).is_none());
+        assert_eq!(pad.editor.draft.as_deref().unwrap().osk.caret, 11);
+        assert!(pad.frame_with_events(&[], true, vec![touch(3, TouchPhase::Start)]).is_none());
+        pad.clip = Some(Rect::from_min_max(pos2(pos.x + 10.0, 0.0), pos2(1280.0, 800.0)));
+        assert!(pad.frame_with_events(&[], true, vec![touch(3, TouchPhase::End)]).is_none());
+        assert_eq!(pad.editor.draft.as_deref().unwrap().osk.caret, 11);
+    }
+
+    #[test]
+    fn w53_web_preview_ignores_waiting_dom_ack_and_secret_fields() {
+        let mut pad = Pad::default();
+        let req = json!({"type":"keyboard","id":1,"secret":false,"inputType":"text",
+            "value":"simple draft","domAckVersion":1});
+        assert!(pad.editor.message(&req).is_none() && pad.editor.is_open());
+        for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+        let hit = pad.editor.draft.as_deref().unwrap().preview_tap.presented.unwrap().1;
+        let pos = pos2(hit.clip.left() + 2.0, hit.clip.center().y);
+        pad.editor.draft.as_deref_mut().unwrap().needs_dom_ack = true;
+        let request = pad.frame(&[Press::Rt], true).unwrap();
+        assert_eq!(request.dom_attempt, Some(1));
+        assert!(pad.frame_with_events(&[], true,
+            vec![w53_web_preview_edge(pos, true), w53_web_preview_edge(pos, false)]).is_none());
+        let draft = pad.editor.draft.as_deref().unwrap();
+        assert_eq!(draft.osk.caret, 12);
+        assert!(draft.awaiting_dom_ack.is_some() && draft.preview_tap.presented.is_none());
+        assert!(pad.editor.open(2, &json!({"type":"keyboard","secret":true,"inputType":"password","value":""})));
+        assert!(pad.editor.apply(Some(2), &[Char('x')], Instant::now()).is_none());
+        for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+        assert!(pad.frame_with_events(&[], true,
+            vec![w53_web_preview_edge(pos, true), w53_web_preview_edge(pos, false)]).is_none());
+        let draft = pad.editor.draft.as_deref().unwrap();
+        assert_eq!(draft.osk.caret, 1);
+        assert!(draft.preview_tap.presented.is_none());
     }
 
     #[test]
