@@ -996,12 +996,30 @@ impl Machine {
             }
             Notice::CallResponse { voice_chat, from, accepted } => {
                 let Some(a) = &mut self.active else { return };
-                if voice_chat == 0 || a.target != CallTarget::Friend(from) || a.phase != CallPhase::Ringing {
+                if voice_chat == 0 || a.target != CallTarget::Friend(from) {
                     return;
                 }
+                // The same outgoing invitation can still be refused while
+                // the accepted response is waiting for its Report receipt.
+                // Do not apply a response to an incoming or established call,
+                // or to another chat while the current handshake settles.
+                if !accepted && !a.answered && a.phase == CallPhase::Connecting
+                    && a.awaiting == Some(Awaiting::Reported) && a.voice_chat == Some(voice_chat)
+                {
+                    self.finish(CallEnd::Declined, true, out);
+                    return;
+                }
+                if a.phase != CallPhase::Ringing { return; }
                 if a.voice_chat != Some(voice_chat) {
-                    if a.awaiting == Some(Awaiting::Requested) && a.early_responses.len() < 8 {
-                        a.early_responses.entry(voice_chat).or_insert(accepted);
+                    if a.awaiting == Some(Awaiting::Requested) {
+                        if let Some(previous) = a.early_responses.get_mut(&voice_chat) {
+                            // This chat is not assigned yet. Conflicting early
+                            // replies for it must fail closed; a late/replayed
+                            // accept cannot revive an observed refusal.
+                            *previous &= accepted;
+                        } else if a.early_responses.len() < 8 {
+                            a.early_responses.insert(voice_chat, accepted);
+                        }
                     }
                     return;
                 }
@@ -2408,6 +2426,62 @@ mod tests {
             Action::Ring(false),
         ]);
         assert_eq!(phase(&m), Some(CallPhase::Connecting));
+    }
+
+    #[test]
+    fn m29d_refused_early_friend_response_cannot_be_revived_by_accept() {
+        for first in [false, true] {
+            let mut m = scoped_machine();
+            assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+            let scope = m.call_scope().unwrap();
+            link_up(&mut m);
+            assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: first }).is_empty());
+            // The bounded holding area remains full; a refusal for a held
+            // identity must still take effect without accepting additional IDs.
+            for voice_chat in 60..67 {
+                assert!(notice(&mut m, Notice::CallResponse { voice_chat, from: FRIEND, accepted: true }).is_empty());
+            }
+            assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: !first }).is_empty());
+            assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true }).is_empty());
+            let actions = reply(&mut m, Reply::Requested(Ok(55)));
+            assert_eq!(actions, [
+                Action::Transmit(false), Action::StopEngine, Action::EndCall(scope),
+                Action::Ended(CallEnd::Declined), Action::Ring(false),
+            ]);
+            assert!(m.call_scope().is_none() && m.muted() && !m.microphone_authorized());
+            assert!(m.handle_call(scope, Input::Reply(Reply::Reported(Ok(())))).is_empty());
+            assert!(m.grant_microphone(scope).is_empty());
+        }
+    }
+
+    #[test]
+    fn m29d_friend_refusal_during_report_retires_only_the_exact_outgoing_attempt() {
+        let mut m = scoped_machine();
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let old = m.call_scope().unwrap();
+        link_up(&mut m);
+        reply(&mut m, Reply::Requested(Ok(55)));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })
+            .contains(&Action::Report { voice_chat: 55, session: SESSION }));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: false }).is_empty());
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: OTHER, accepted: false }).is_empty());
+        assert_eq!(phase(&m), Some(CallPhase::Connecting));
+        assert_eq!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: false }), [
+            Action::Transmit(false), Action::StopEngine, Action::EndCall(old), Action::Ended(CallEnd::Declined),
+        ]);
+        assert!(m.handle_call(old, Input::Reply(Reply::Reported(Ok(())))).is_empty());
+
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let fresh = m.call_scope().unwrap();
+        link_up(&mut m);
+        reply(&mut m, Reply::Requested(Ok(56)));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: false }).is_empty());
+        notice(&mut m, Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: true });
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: false }).is_empty());
+        assert_eq!(m.call_scope(), Some(fresh));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        assert!(!m.microphone_authorized());
     }
 
     #[test]

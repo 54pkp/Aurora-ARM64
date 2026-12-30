@@ -166,13 +166,12 @@ impl EndNotice {
         })
     }
 
-    // Finished is also emitted by the local state machine before the room Leave RPC settles.
-    // Only the private receipt for this call can distinguish a local departure; neither
-    // that receipt nor an empty local call slot is a server acknowledgement.
+    // Finished is also emitted before the Leave RPC settles. Only the
+    // private receipt for this call distinguishes a local departure; neither
+    // that receipt nor an empty local call slot is server acknowledgement.
     fn label_after_leave(self, call: Option<VoiceCallScope>,
         status_for: impl FnOnce(VoiceCallScope) -> Option<LeaveStatus>) -> &'static str {
-        if let Some(scope) = call && matches!(scope.target, CallTarget::Room { .. })
-        {
+        if let Some(scope) = call {
             match status_for(scope) {
                 Some(LeaveStatus::ProcessedLocally) => return room_left_locally(),
                 Some(LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::Unconfirmed) if self == Self::Finished =>
@@ -587,6 +586,11 @@ impl VoiceRequests {
             Some(LeaveStatus::Unconfirmed) => t!("Not confirmed"),
             _ => request_label(now, since),
         }
+    }
+
+    fn friend_leaving(&self, scope: VoiceCallScope) -> bool {
+        matches!(scope.target, CallTarget::Friend(_))
+            && self.leaving.is_some_and(|(leaving, _)| leaving == scope)
     }
 
     fn leave_status_label(&self, scope: VoiceCallScope, now: f64, since: f64) -> &'static str {
@@ -2583,6 +2587,47 @@ struct Controls {
     enabled: bool,
 }
 
+fn friend_setup_pending(phase: CallPhase) -> bool {
+    matches!(phase, CallPhase::Connecting | CallPhase::Ringing)
+}
+
+// B may cancel only the exact focused, fully visible Cancel of a direct
+// call being established. It is never a shortcut to answer, grant capture,
+// end an established call, or cancel another visit.
+#[derive(Clone, Copy)]
+struct FriendBackCancel {
+    scope: VoiceCallScope,
+    view: View,
+    visit: u64,
+    paint: VoicePaint,
+}
+
+fn painted_friend_cancel(painted: &VoicePaintFrame, view: View, owner: VoiceSessionScope,
+    visit: u64, frame: u64, focus: Option<Id>) -> Option<FriendBackCancel> {
+    let surface = painted.surface;
+    let scope = surface.call?;
+    let (phase, _) = surface.call_presentation?;
+    if surface.view != view || surface.visit != visit || surface.session != Some(owner)
+        || scope.session != owner || !matches!(scope.target, CallTarget::Friend(_))
+        || !view.includes(scope.target) || surface.review.is_some() || !friend_setup_pending(phase)
+        || painted.frame.checked_add(1) != Some(frame) {
+        return None;
+    }
+    let row = leave_row_id(scope, visit);
+    if focus != Some(row) { return None; }
+    let paint = painted.rows.get(&row.with((t!("Cancel"), None::<&str>)))?.paint;
+    paint.fully_visible().then_some(FriendBackCancel { scope, view, visit, paint })
+}
+
+impl FriendBackCancel {
+    fn intent(self, state: &State, view: View, visit: u64, paint: Option<VoicePaint>) -> Option<Intent> {
+        let (call, scope) = call_in_view(state, view)?;
+        (view == self.view && visit == self.visit && scope == self.scope
+            && friend_setup_pending(call.phase) && paint == Some(self.paint))
+            .then_some(Intent::Scoped(scope, VoiceOp::Leave))
+    }
+}
+
 /// Same one-shot cancellation used by touch and the host's physical B route.
 /// Focus is restored only to the currently armed visit's origin.
 pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
@@ -2618,6 +2663,24 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         return_to_row(bp, origin);
         ctx.request_repaint();
         return true;
+    }
+    if matches!(view, View::Friend(_)) {
+        let focus = (!bp.focus.by_pointer).then_some(bp.focus.current).flatten();
+        let armed = ctx.data_mut(|d| {
+            let key = voice_id("friend-back-cancel");
+            // A repeated physical edge in the same frame cannot create a
+            // second request; the next paint consumes at most this ticket.
+            if d.get_temp::<(u64, FriendBackCancel)>(key).is_some_and(|(at, _)| at == frame) {
+                return true;
+            }
+            let Some(paint) = d.get_temp::<VoicePaintFrame>(voice_id("visible-actions")) else { return false };
+            let Some(cancel) = painted_friend_cancel(&paint, view, owner, visit, frame, focus)
+                else { return false };
+            d.insert_temp(key, (frame, cancel));
+            true
+        });
+        if armed { ctx.request_repaint(); }
+        return armed;
     }
     let View::Group(group) = view else { return false };
     let key = voice_id("group-member-focus");
@@ -3037,21 +3100,29 @@ fn scoped_phase_label(state: &State, scope: VoiceCallScope, phase: CallPhase) ->
 fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
-    let phase = scoped_phase_label(state, scope, call.phase);
+    let friend_leaving = controls.requests.friend_leaving(scope);
     let name = target_name(state, call.target);
-    let current = call.phase == CallPhase::InCall && target_allowed(state, scope.target);
+    let current = !friend_leaving && call.phase == CallPhase::InCall && target_allowed(state, scope.target);
     let mic_problem = current && call.mic_problem.is_some();
     let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
     let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
     let rejected = controls.requests.leave_rejected == Some(scope);
     let leave_label = leaving.map(|(_, since)| controls.requests.leave_status_label(scope, f.now, since));
+    // A late InCall snapshot can still carry this same generation before
+    // the private Leave settles. Keep its identity, not a live claim.
+    let phase = if friend_leaving {
+        leave_label.unwrap_or_else(|| t!("Not confirmed"))
+    } else {
+        scoped_phase_label(state, scope, call.phase)
+    };
     let normal_scale = panel.scale;
-    let leave = t!("Leave voice chat");
+    let cancel_setup = matches!(scope.target, CallTarget::Friend(_)) && friend_setup_pending(call.phase);
+    let leave = if cancel_setup { t!("Cancel") } else { t!("Leave voice chat") };
     let revoke = t!("Mute and revoke microphone permission");
     if matches!(scope.target, CallTarget::Friend(_)) {
         let labels = [Some(phase), mic_problem.then(|| t!("Microphone unavailable")),
             output_problem.then(|| t!("Speakers unavailable"))];
-        let status_lines = usize::from(rejected) + usize::from(leave_label.is_some())
+        let status_lines = usize::from(rejected)
             + usize::from(leave_label == Some(t!("Not confirmed")));
         // Do not use panel.y here. Scrolling would otherwise continuously
         // resize the cards under a physical contact. Fit the whole safety
@@ -3085,11 +3156,27 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
         true, enabled && leaving.is_none(), retain_current, Some((scope, VoiceReaderControl::Leave))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
+    if cancel_setup {
+        let requested = ui.ctx().data_mut(|d| {
+            let key = voice_id("friend-back-cancel");
+            let requested = d.get_temp::<(u64, FriendBackCancel)>(key);
+            d.remove::<(u64, FriendBackCancel)>(key);
+            requested.filter(|(at, _)| *at == controls.frame).map(|(_, cancel)| cancel)
+        });
+        if let Some(cancel) = requested.filter(|_| enabled && leaving.is_none()
+            && panel.gate.first_pass && !panel.touch_scroll && !bp.focus.by_pointer
+            && bp.focus.current == Some(leave_id)) {
+            let painted = panel.gate.next.rows.get(&leave_id.with((leave, leave_label))).map(|row| row.paint);
+            if let Some(intent) = cancel.intent(state, controls.view, controls.visit, painted) {
+                controls.choose(intent);
+            }
+        }
+    }
     if rejected {
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(label) = leave_label {
-        panel.text(ui, label, false);
+        if !friend_leaving { panel.text(ui, label, false); }
         if label == t!("Not confirmed") {
             panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
         }
@@ -3244,6 +3331,8 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
     // Only fixed command/state labels, never a room, friend, device, raw
     // provider error, volume preference draft or other private content.
     let action = match control {
+        VoiceReaderControl::Leave if matches!(scope.target, CallTarget::Friend(_))
+            && friend_setup_pending(call.phase) => t!("Cancel"),
         VoiceReaderControl::Leave => t!("Leave voice chat"),
         VoiceReaderControl::Revoke => t!("Mute and revoke microphone permission"),
         VoiceReaderControl::AllowMicrophone if current_media
@@ -3487,6 +3576,9 @@ fn group_member_origin(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
 fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
+    // A queued Friend Leave is not a connected or muted readback. The exact
+    // remaining safety rows are above; stale positive media must not reappear.
+    if controls.requests.friend_leaving(scope) { return; }
     // Keep the scoped leave/revoke above, but do not present old participant
     // activity or allow ordinary controls after the roster authority is lost.
     if !target_allowed(state, scope.target) {
@@ -4846,8 +4938,13 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             }
         }
     }
-    settings(bp, ui, f, &mut panel, &mut controls);
-    draw_device_picker(bp, ui, f, &mut controls, &mut panel);
+    if call_in_view(&f.app.state, view).is_some_and(|(_, scope)| controls.requests.friend_leaving(scope)) {
+        // Endpoint/duplex readbacks can lag the raw state independently.
+        client::voice::local_monitor::revoke_all();
+    } else {
+        settings(bp, ui, f, &mut panel, &mut controls);
+        draw_device_picker(bp, ui, f, &mut controls, &mut panel);
+    }
     if controls.pending.is_some() || controls.device_picker.is_some() || controls.intent.is_some() {
         // This same-pass edit/review/cover retires the old test before dispatch.
         client::voice::local_monitor::revoke_all();
@@ -4861,8 +4958,19 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         && let Some((id, scope, control)) = panel.reader_offer
         && View::from_voice_page(bp.page(), scope.session) == Some(view)
         && bp.focus.reader_visible_focus(ui.ctx()) == Some(id)
-        && let Some(label) = voice_reader_label(&f.app.state, view, scope, control) {
-        crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, &label);
+    {
+        let label = if controls.requests.friend_leaving(scope) {
+            // Keep the explicit revoke readable without resurrecting old
+            // microphone permission or Connection in the spoken readout.
+            controls.requests.leaving.filter(|(call, _)| *call == scope)
+                .map(|(_, since)| format!("{}. {}.", t!("Mute and revoke microphone permission"),
+                    controls.requests.leave_status_label(scope, f.now, since)))
+        } else {
+            voice_reader_label(&f.app.state, view, scope, control)
+        };
+        if let Some(label) = label {
+            crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, &label);
+        }
     }
     controls.finish(&mut panel, ui, f);
     (panel.y - top + 24.0 * panel.scale).max(f.view.height())
@@ -7756,6 +7864,70 @@ mod tests {
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
         assert!(route(&state, session, Intent::JoinReviewed(other, reviewed), |_| true).is_none());
+    }
+
+    #[test]
+    fn m29d_friends_back_cancel_is_bound_to_painted_attempt_not_peer() {
+        let (mut state, session, scope) = w17_state(CallTarget::Friend(9));
+        state.friends.insert(9, Relationship::Friend);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Ringing;
+        let view = View::Friend(Some(9));
+        let visit = 11;
+        let origin = leave_row_id(scope, visit);
+        let surface = VoiceSurface { view, visit, session: Some(session), call: Some(scope),
+            call_presentation: Some((CallPhase::Ringing, false)), review: None };
+        let paint = w26_paint();
+        let mut previous = VoiceGate::new(None, surface, 20, true, false);
+        previous.observe(origin.with((t!("Cancel"), None::<&str>)), paint, &[], false);
+        assert!(painted_friend_cancel(&previous.next, view, session, visit, 20, Some(origin)).is_none());
+        assert!(painted_friend_cancel(&previous.next, view, session, visit, 22, Some(origin)).is_none());
+        assert!(painted_friend_cancel(&previous.next, view, session, visit, 21, None).is_none());
+        assert!(painted_friend_cancel(&previous.next, view, session, visit + 1, 21, Some(origin)).is_none());
+        let cancel = painted_friend_cancel(&previous.next, view, session, visit, 21, Some(origin)).unwrap();
+        let clipped = VoicePaint { clip: Rect::from_min_size(paint.rect.min, vec2(1.0, 1.0)), ..paint };
+        assert!(cancel.intent(&state, view, visit, Some(clipped)).is_none());
+        assert!(cancel.intent(&state, view, visit + 1, Some(paint)).is_none());
+        assert!(cancel.intent(&state, View::Friend(None), visit, Some(paint)).is_none());
+        let intent = cancel.intent(&state, view, visit, Some(paint)).unwrap();
+        assert!(matches!(route_visible(&state, view, session, intent, |_| false),
+            Some(Command::VoiceScoped(call, VoiceOp::Leave)) if call == scope));
+
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        assert!(cancel.intent(&state, view, visit, Some(paint)).is_none(), "B no longer cancels an established call");
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Connecting;
+        state.voice_call_scope = None;
+        assert!(cancel.intent(&state, view, visit, Some(paint)).is_none(), "unbound raw state");
+        state.voice_call_scope = Some(VoiceCallScope { generation: scope.generation + 1, ..scope });
+        assert!(cancel.intent(&state, view, visit, Some(paint)).is_none(), "same peer, different attempt");
+    }
+
+    #[test]
+    fn m29d_friends_late_live_snapshot_does_not_settle_exact_leave() {
+        let (mut state, session, scope) = w17_state(CallTarget::Friend(9));
+        let mut requests = VoiceRequests::default();
+        requests.reconcile(&state);
+        requests.note_other(&Command::VoiceScoped(scope, VoiceOp::Leave), None, &state, 1.0);
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.readback.capture = Some((scope, 7));
+        assert!(!requests.reconcile(&state));
+        assert!(requests.friend_leaving(scope), "late positive raw + capture is not a Leave receipt");
+        assert!(!requests.allows_confirm(Confirm::Microphone(scope, 7)));
+        assert!(requests.allows_intent(&Intent::Scoped(scope, VoiceOp::SetMuted(true))));
+        assert!(!requests.allows_intent(&Intent::Scoped(scope, VoiceOp::Leave)));
+        assert_eq!(EndNotice::Finished.label_after_leave(Some(scope), |id| {
+            (id == scope).then_some(LeaveStatus::ProcessedLocally)
+        }), room_left_locally());
+        assert_eq!(EndNotice::Finished.label_after_leave(Some(scope), |_| Some(LeaveStatus::Unconfirmed)),
+            t!("Not confirmed"));
+
+        let fresh = VoiceCallScope { generation: scope.generation + 1, ..scope };
+        assert!(!requests.friend_leaving(fresh));
+        state.voice_call_scope = Some(fresh);
+        assert!(requests.reconcile(&state));
+        assert!(!requests.friend_leaving(scope));
+        assert!(requests.ordinary_ready());
+        assert!(route_visible(&state, View::Friend(Some(9)), session,
+            Intent::Scoped(scope, VoiceOp::SetMuted(true)), |_| false).is_none());
     }
 
     #[test]
