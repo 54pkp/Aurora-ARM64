@@ -78,6 +78,15 @@ impl Watch {
         }
         Action::Wait
     }
+
+    fn confirm_finished(&mut self, now: Instant, scoped: Option<ReviewScan>, confirmed: Option<Launch>) -> bool {
+        let confirmed = if matches!(scoped, Some(ReviewScan::Game(_))) {
+            Some(Launch::Game)
+        } else {
+            confirmed
+        };
+        self.sample(now, confirmed) == Action::Finished
+    }
 }
 
 fn process_start(stat: &str) -> Option<u64> {
@@ -705,11 +714,14 @@ pub(super) fn follow(
         let observed = observe(app.as_bytes(), uid, &mut current);
         let now = Instant::now();
         if observed == Some(Launch::Game)
-            && let Some(pid) = current.filter(|&pid| last_game.is_none_or(|(last, _)| pid != last))
+            && let Some(pid) = current
         {
-            // Preserve ordinary disconnection tracking. Neither this cache
-            // nor observe()'s first matching PID grants review authority.
-            last_game = live_start(pid).map(|birth| (pid, birth));
+            // Refresh the birth even for the same numerical PID. A reused
+            // PID is not proof that the previous launcher is still alive.
+            // Neither this cache nor observe() grants review authority.
+            if let Some(birth) = live_start(pid) {
+                last_game = Some((pid, birth));
+            }
         }
         if watch.seen && observed.is_none() {
             let since = *unreadable_since.get_or_insert(now);
@@ -757,12 +769,19 @@ pub(super) fn follow(
             }
         }
         if action == Action::Finished {
+            // The review scan and window witness may take time. A same-app
+            // relaunch observed during that interval invalidates the old
+            // quiet window even when its launcher is already gone again.
+            let confirmed = observe(app.as_bytes(), uid, &mut current);
+            if !watch.confirm_finished(Instant::now(), scoped, confirmed) {
+                continue;
+            }
             let run = review.scope(request);
             let idle_client = run.and_then(|run| {
                 let owner = run.client;
                 let (pid, birth) = run.reaper;
                 (scoped == Some(ReviewScan::Empty)
-                    && may_close(observed, Some(owner), client())
+                    && may_close(confirmed, Some(owner), client())
                     && instance_ended(birth, std::fs::read_to_string(format!("/proc/{pid}/stat")))
                     && owned_client(owner, uid)).then_some(IdleClient(owner))
             });
@@ -1306,6 +1325,27 @@ mod tests {
         assert_eq!(process_start(raw), Some(345));
         assert_eq!(process_start(&raw.replace(") S ", ") Z ")), None);
         assert_eq!(process_start("111 (steam) S 1"), None);
+    }
+
+    #[test]
+    fn w52_m26s_relaunch_during_exit_confirmation_restarts_quiet_window() {
+        let start = Instant::now();
+        let t = |secs| start + Duration::from_secs(secs);
+        let mut w = Watch::default();
+        assert_eq!(w.sample(t(0), Some(Launch::Game)), Action::Started);
+        assert_eq!(w.sample(t(1), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(t(3), Some(Launch::Other)), Action::Finished);
+        assert!(!w.confirm_finished(t(3), None, Some(Launch::Game)));
+        assert_eq!(w.sample(t(4), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(t(5), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(t(6), Some(Launch::Other)), Action::Finished);
+        assert!(!w.confirm_finished(t(6), None, None));
+        assert_eq!(w.sample(t(7), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(t(9), Some(Launch::Other)), Action::Finished);
+        assert!(!w.confirm_finished(t(9), Some(ReviewScan::Game((23, 900))), Some(Launch::Other)));
+        assert_eq!(w.sample(t(10), Some(Launch::Other)), Action::Wait);
+        assert_eq!(w.sample(t(12), Some(Launch::Other)), Action::Finished);
+        assert!(w.confirm_finished(t(12), None, Some(Launch::Other)));
     }
 
     #[test]

@@ -3613,6 +3613,7 @@ struct NativeLauncherTerminal {
 
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 enum LaunchUpdate {
+    Worker(WorkerLaunchReceipt),
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     TransferGameStarted,
     LeaderExited(u32),
@@ -3640,6 +3641,69 @@ enum LaunchUpdate {
     },
     Exited(Option<std::path::PathBuf>),
 }
+// Legacy launch workers must use the admission identity, just as the native
+// observer does. A delayed same-app exit is not a receipt for its successor.
+struct WorkerLaunchReceipt {
+    app: AppId,
+    run: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    update: WorkerLaunchUpdate,
+}
+
+enum WorkerLaunchUpdate {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    Started,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    OfficialExited(Option<(u32, u64)>),
+    Exited(Option<std::path::PathBuf>),
+}
+
+impl WorkerLaunchReceipt {
+    fn new(app: AppId, run: std::sync::Weak<std::sync::atomic::AtomicBool>, update: WorkerLaunchUpdate) -> LaunchUpdate {
+        LaunchUpdate::Worker(Self { app, run, update })
+    }
+
+    fn take_for(self, app: AppId, current: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<LaunchUpdate> {
+        if self.app != app || !current.is_some_and(|flag| self.run.ptr_eq(&std::sync::Arc::downgrade(flag))) {
+            return None;
+        }
+        Some(match self.update {
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            WorkerLaunchUpdate::Started => LaunchUpdate::TransferGameStarted,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            WorkerLaunchUpdate::OfficialExited(owner) => LaunchUpdate::OfficialExited(owner),
+            WorkerLaunchUpdate::Exited(dir) => LaunchUpdate::Exited(dir),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m26s_legacy_worker_receipt_cannot_retire_same_app_relaunch() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let old = Arc::new(AtomicBool::new(false));
+    let new = Arc::new(AtomicBool::new(false));
+    let app = 42;
+    let receipt = |flag: &Arc<AtomicBool>| WorkerLaunchReceipt {
+        app, run: Arc::downgrade(flag), update: WorkerLaunchUpdate::Exited(None),
+    };
+    assert!(receipt(&old).take_for(app, Some(&new)).is_none());
+    assert!(receipt(&new).take_for(app + 1, Some(&new)).is_none());
+    assert!(receipt(&old).take_for(app, None).is_none());
+    assert!(matches!(receipt(&new).take_for(app, Some(&new)), Some(LaunchUpdate::Exited(None))));
+    assert!(receipt(&new).take_for(app, None).is_none());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let normal = WorkerLaunchReceipt {app, run: Arc::downgrade(&old),
+            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)))};
+        assert!(normal.take_for(app, Some(&new)).is_none());
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let started = WorkerLaunchReceipt {app, run: Arc::downgrade(&old), update: WorkerLaunchUpdate::Started};
+        assert!(started.take_for(app, Some(&new)).is_none());
+    }
+}
+
 // The observer's Arc identifies a physical waiter, not the current UI turn.
 // Save its original Spawn scope at admission, then consume it only after that
 // same private worker's update was accepted. A reconnect or newer Play cannot
@@ -14272,6 +14336,13 @@ async fn online(
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
             Some((app_id, update)) = exit_rx.recv() => {
+                let update = match update {
+                    LaunchUpdate::Worker(receipt) => {
+                        let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id)) else { continue; };
+                        update
+                    }
+                    other => other,
+                };
                 let mut external_busy = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut native_exit: Option<NativeLauncherTerminal> = None;
@@ -14314,12 +14385,16 @@ async fn online(
                     other => other,
                 };
                 let (host_cloud_dir, _legacy_failure) = match update {
+                    LaunchUpdate::Worker(_) => unreachable!("worker receipt resolved above"),
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Scoped(_) => unreachable!("scoped receipt resolved above"),
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     LaunchUpdate::TransferGameStarted => {
-                        if st.running.contains_key(&app_id) && st.download_games.insert(app_id) {
-                            st.refresh_active_throttle(sink);
+                        if st.running.contains_key(&app_id) {
+                            if st.download_games.insert(app_id) {
+                                st.refresh_active_throttle(sink);
+                            }
+                            sink(Event::GameStarted { app_id });
                         }
                         continue;
                     }
@@ -14375,6 +14450,9 @@ async fn online(
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
                             stopping.remove(&app_id);
+                            // A known failed request must not classify a
+                            // subsequent unrelated termination as requested.
+                            native_stop_intents.remove(&app_id);
                             if let Some((_, ticket)) = normal_stop_receipts.remove(&app_id)
                                 .filter(|(original, _)| *original == serial) {
                                 sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Failed });
@@ -14463,17 +14541,22 @@ async fn online(
                     st.native_pending_launches.take_terminal(app_id, st.stop_flags.get(&app_id), live,
                         preparations.turn(app_id), st.pending_play.contains(&app_id), scoped_observer)
                 };
+                let requested_exit = st.stop_flags.get(&app_id)
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                {
+                let requested_exit = {
                     let requested = abort.take_if(|a| a.app == app_id)
                         .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id)));
                     let observed = stopping.remove(&app_id)
                         .is_some_and(|serial| st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)));
                     let stop_intent = native_stop_intents.remove(&app_id).is_some_and(|worker|
                         st.stop_flags.get(&app_id).is_some_and(|current| worker.ptr_eq(&std::sync::Arc::downgrade(current))));
-                    if stop_intent || observed || requested.is_some() || st.stop_flags.get(&app_id)
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    let requested_exit = requested_exit || stop_intent || observed || requested.is_some();
+                    if requested_exit {
                         native_exit = None;
+                        // An explicitly requested stop is not a spontaneous
+                        // normal-exit invitation to close the Steam client.
+                        review = None;
                     }
                     if (observed || requested.is_some()) && !st.pending_play.contains(&app_id) {
                         // Existing, verified game Stop receipt. A pre-window
@@ -14486,7 +14569,8 @@ async fn online(
                             flag.store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
-                }
+                    requested_exit
+                };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     normal_stop_receipts.remove(&app_id);
@@ -14567,7 +14651,7 @@ async fn online(
                     offline::record_play(st.me, offline::PlaySession { app_id, start, seconds: unix_now().saturating_sub(start), offline: offline_mode, reported: false });
                     // Read back this owner's durable totals. Publish them adjacent to
                     // the stop notification, before cloud staging can suspend this turn.
-                    publish_offline_stop(app_id, &offline::play_sessions(st.me), |ev| sink(ev));
+                    publish_offline_stop(app_id, &offline::play_sessions(st.me), st.me, requested_exit, |ev| sink(ev));
                     st.send_pending_saves(sink);
                     true
                 } else { false };
@@ -14609,7 +14693,7 @@ async fn online(
                 st.download_games.remove(&app_id);
                 st.refresh_active_throttle(sink);
                 if !offline_stop_published {
-                    publish_game_stopped(app_id, native_exit, st.me, st.launch_epoch, playing_before_stop, |event| sink(event));
+                    publish_game_stopped(app_id, native_exit, st.me, st.launch_epoch, playing_before_stop, requested_exit, |event| sink(event));
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(owner) = review
@@ -17750,7 +17834,8 @@ impl Online {
                 tokio::task::spawn_blocking(move || {
                     let started = || {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        let _ = tx.send((app_id, WorkerLaunchReceipt::new(app_id, run.clone(), WorkerLaunchUpdate::Started)));
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
                     let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
@@ -17758,9 +17843,9 @@ impl Online {
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy { scope, run },
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        Ok(result) => LaunchUpdate::OfficialExited(result.flatten()),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten())),
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        Ok(_) => LaunchUpdate::Exited(None),
+                        Ok(_) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(None)),
                     };
                     let _ = tx.send((app_id, update));
                 });
@@ -17823,11 +17908,13 @@ impl Online {
                 sink(Event::ControllerLayoutRoute { app_id, enabled: false });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
+                let run = std::sync::Arc::downgrade(&stop_flag);
                 let (tx, sink, args, dir2) = (exit_tx.clone(), sink.clone(), args.clone(), dir.to_path_buf());
                 tokio::task::spawn_blocking(move || {
                     let started = || {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
+                        let _ = tx.send((app_id, WorkerLaunchReceipt::new(app_id, run.clone(), WorkerLaunchUpdate::Started)));
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
@@ -17837,9 +17924,9 @@ impl Online {
                         || launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile))
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy {
-                            scope, run: std::sync::Arc::downgrade(&stop_flag),
+                            scope, run,
                         },
-                        Ok(result) => LaunchUpdate::Exited(result.filter(|_| !steam_drm).map(|_| dir2)),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(result.filter(|_| !steam_drm).map(|_| dir2))),
                     };
                     let _ = tx.send((app_id, update));
                 });
@@ -18019,7 +18106,7 @@ impl Online {
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let id = launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag));
-            let _ = tx.send((id, LaunchUpdate::Exited(None)));
+            let _ = tx.send((id, WorkerLaunchReceipt::new(app_id, std::sync::Arc::downgrade(&stop_flag), WorkerLaunchUpdate::Exited(None))));
         });
         Ok(())
     }
@@ -20255,10 +20342,10 @@ fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc:
 // The optional fact is not a game crash diagnosis. Deliver it immediately
 // before the existing GameStopped on the same sink, and only for the original
 // accepted run's still-current owner/login/foreground. Offline stop retains
-// its existing independent pair and never goes through this publisher.
+// its existing independent publisher.
 fn publish_game_stopped(app_id: AppId, native: Option<NativeLauncherTerminal>,
-    owner: SteamId, epoch: u64, playing: Option<AppId>, mut emit: impl FnMut(Event)) {
-    if let Some(terminal) = native.filter(|terminal| owner != 0 && epoch != 0 && app_id != 0
+    owner: SteamId, epoch: u64, playing: Option<AppId>, requested: bool, mut emit: impl FnMut(Event)) {
+    if let Some(terminal) = native.filter(|terminal| !requested && owner != 0 && epoch != 0 && app_id != 0
         && terminal.owner == owner && terminal.epoch == epoch && terminal.app_id == app_id
         && playing == Some(app_id) && match terminal.reason {
             crate::NativeLauncherReason::Code(code) => code != 0,
@@ -20266,7 +20353,38 @@ fn publish_game_stopped(app_id: AppId, native: Option<NativeLauncherTerminal>,
         }) {
         emit(Event::NativeLauncherExit { owner, epoch, app_id, reason: terminal.reason });
     }
+    emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
+}
+
+fn emit_requested_game_exit(app_id: AppId, owner: SteamId, requested: bool, emit: &mut impl FnMut(Event)) {
+    if requested && owner != 0 && app_id != 0 {
+        emit(Event::RequestedGameExit { owner, app_id });
+    }
+}
+
+#[test]
+fn w52_m26s_requested_terminal_is_adjacent_not_abnormal() {
+    let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: crate::NativeLauncherReason::Signal(15) };
+    let mut events = Vec::new();
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), true, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::RequestedGameExit { owner: 7, app_id: 41 },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    events.clear();
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), false, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, .. },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    events.clear();
+    publish_offline_stop(41, &[], 7, true, |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::OfflinePlaytime(_),
+        Event::RequestedGameExit { owner: 7, app_id: 41 },
+        Event::GameStopped { app_id: 41 },
+    ]));
 }
 
 #[test]
@@ -20274,13 +20392,13 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
     use crate::NativeLauncherReason::{Code, Signal};
     let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: Code(137) };
     let mut events = Vec::new();
-    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), |event| events.push(event));
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), false, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
         Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Code(137) },
         Event::GameStopped { app_id: 41 },
     ]));
     events.clear();
-    publish_game_stopped(41, Some(NativeLauncherTerminal { reason: Signal(15), ..terminal }), 7, 19, Some(41), |event| events.push(event));
+    publish_game_stopped(41, Some(NativeLauncherTerminal { reason: Signal(15), ..terminal }), 7, 19, Some(41), false, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
         Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Signal(15) },
         Event::GameStopped { app_id: 41 },
@@ -20296,15 +20414,16 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
         (Some(NativeLauncherTerminal { reason: Signal(0), ..terminal }), 7, 19, 41, Some(41)),
     ] {
         events.clear();
-        publish_game_stopped(app, fact, owner, epoch, playing, |event| events.push(event));
+        publish_game_stopped(app, fact, owner, epoch, playing, false, |event| events.push(event));
         assert!(matches!(events.as_slice(), [Event::GameStopped { app_id }] if *app_id == app));
     }
 }
 
 /// Deliver a matched local-stop pair in order; no intervening cloud I/O and no
 /// derived totals from a different owner's account or an unpersisted duration.
-fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], mut emit: impl FnMut(Event)) {
+fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], owner: SteamId, requested: bool, mut emit: impl FnMut(Event)) {
     emit(Event::OfflinePlaytime(offline::playtime_totals(sessions)));
+    emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
 }
 
@@ -20312,7 +20431,7 @@ fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], mut em
 fn local_stop_notifies_current_totals_once_before_stopped() {
     let session = offline::PlaySession { app_id: 41, start: 100, seconds: 65, offline: true, reported: false };
     let mut events = Vec::new();
-    publish_offline_stop(41, &[session.clone(), session], |event| events.push(event));
+    publish_offline_stop(41, &[session.clone(), session], 7, false, |event| events.push(event));
     let mut received = events.into_iter();
     assert!(matches!(received.next(), Some(Event::OfflinePlaytime(rows)) if rows == [(41, 65, 65)]));
     assert!(matches!(received.next(), Some(Event::GameStopped { app_id: 41 })));
