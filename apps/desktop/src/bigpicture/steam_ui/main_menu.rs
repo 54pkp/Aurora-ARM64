@@ -2280,22 +2280,24 @@ mod tests {
                 let mut focus = Focus::default();
                 focus.current = Some(main_menu_item_id("resume-game"));
                 let mut scroll = Scroller::default();
-                let mut draw_frame = |model: &MainMenuModel, sc, active, right, press| {
+                let mut draw_frame = |focus: &mut Focus,
+                                      selection: &mut MainMenuSelection,
+                                      model: &MainMenuModel, sc, active, right, press| {
                     let mut result = None;
                     ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         focus.begin_drawer(ui, None, press, |_| false, true);
-                        result = draw(&mut focus, &mut scroll, &mut selection, sc, ui, screen, s,
+                        result = draw(focus, &mut scroll, selection, sc, ui, screen, s,
                             1.0, 0.0, false, active, true, right, model, None).0;
                     }).textures_delta.clear();
                     result
                 };
-                assert_eq!(draw_frame(&make_model(Some(42)), scope, true, true, false), None);
+                assert_eq!(draw_frame(&mut focus, &mut selection, &make_model(Some(42)), scope, true, true, false), None);
                 // Simulate B/Left returning to root (`active = false` fenced frame) while game exits or switches.
                 selection.clear();
                 focus = Focus::default();
                 focus.current = Some(root);
                 let next_scope = MainMenuScope { playing_revision: 4, ..scope };
-                assert_eq!(draw_frame(&make_model(next_app), next_scope, false, false, true), None);
+                assert_eq!(draw_frame(&mut focus, &mut selection, &make_model(next_app), next_scope, false, false, true), None);
                 assert_eq!(focus.current, Some(library),
                     "fenced return must immediately land on active route Library, not next game card or Home (s={s}, next={next_app:?})");
             }
