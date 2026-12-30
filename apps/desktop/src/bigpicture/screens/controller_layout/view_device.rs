@@ -238,6 +238,7 @@ mod tests {
     #[test]
     fn m27i_unmapped_pictograms_have_no_physical_key_or_fill() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let viewport=Rect::from_min_size(Pos2::ZERO,vec2(1400.0,900.0));
         for (size,desktop) in [(vec2(400.0,188.0),false),(vec2(600.0,282.0),true),
             (vec2(170.0,80.0),false),(vec2(170.0,80.0),true)] {
@@ -256,13 +257,14 @@ mod tests {
                     _=>panic!("no fabricated key, action, label or image in unmapped overview"),
                 }
             }
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w50_handheld_device_vector_is_bounded_nonempty_and_screen_transparent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1800.0, 1200.0));
         // Includes native-sized, 150%, short and tall letterboxed panels.
         for size in [vec2(850.0, 342.0), vec2(1275.0, 513.0),
@@ -296,13 +298,14 @@ mod tests {
                 }
             }
             assert!(has_screen, "device screen remains real transparent outline");
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
     #[test]
     fn w50_handheld_device_passive_vector_drops_invalid_tiny_and_empty_clip() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 650.0));
         let clip = Rect::from_min_size(pos2(40.0, 50.0), vec2(810.0, 500.0));
         let mut output = ctx.run_ui(egui::RawInput {
@@ -325,6 +328,6 @@ mod tests {
         });
         assert!(!output.shapes.iter().any(|shape|
             shape.clip_rect == clip && !matches!(shape.shape, Shape::Noop)));
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 }
