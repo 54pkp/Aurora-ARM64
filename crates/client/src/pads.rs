@@ -6191,7 +6191,9 @@ mod deck_uhid_identity {
     #[derive(Default)]
     pub(super) struct DeckProof {
         candidate: Option<DeckBinding>,
-        live: Option<(DeckTarget, Instant, u32)>,
+        // The proof owns the only strong incarnation token. A consumer can
+        // observe its weak identity but cannot prolong a retired proof.
+        live: Option<(DeckTarget, Instant, u32, std::sync::Arc<()>)>,
     }
 
     impl DeckProof {
@@ -6212,18 +6214,31 @@ mod deck_uhid_identity {
                 .filter(|(_, sampled)| self.candidate.is_some()
                     && now.checked_duration_since(*sampled).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
                 .map(|(target, sampled)| {
-                    let generation = self.live.as_ref()
-                        .filter(|(old, at, _)| *old == target
+                    let (generation, witness) = self.live.as_ref()
+                        .filter(|(old, at, _, _)| *old == target
                             && now.checked_duration_since(*at).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
-                        .map(|(_, _, generation)| *generation)
-                        .unwrap_or_else(allocate);
-                    (target, sampled, generation)
+                        .map(|(_, _, generation, witness)| (*generation, witness.clone()))
+                        .unwrap_or_else(|| (allocate(), std::sync::Arc::new(())));
+                    (target, sampled, generation, witness)
                 });
+        }
+
+        // Read the very same live owner observation used by generation().
+        // Its original deadline, not the caller's poll time, bounds the
+        // independently held consumer identity; this never refreshes it.
+        pub(super) fn current_binding(&self, now: Instant) -> Option<(&DeckBinding, &DeckTarget, u32, Instant, std::sync::Weak<()>)> {
+            let selected = self.candidate.as_ref()?;
+            let (target, sampled, generation, witness) = self.live.as_ref()?;
+            if selected.instance == 0 || selected.connection == 0 || *generation == 0
+                || self.generation(selected.instance, selected.connection, now) != Some(*generation) {
+                return None;
+            }
+            Some((selected, target, *generation, sampled.checked_add(DECK_OWNER_MAX_AGE)?, std::sync::Arc::downgrade(witness)))
         }
 
         pub(super) fn generation(&self, instance: u32, connection: u32, now: Instant) -> Option<u32> {
             let selected = self.candidate.as_ref()?;
-            let (_, sampled, generation) = self.live.as_ref()?;
+            let (_, sampled, generation, _) = self.live.as_ref()?;
             (selected.instance == instance && selected.connection == connection
                 && now.checked_duration_since(*sampled).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
                 .then_some(*generation)

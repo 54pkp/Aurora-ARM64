@@ -242,6 +242,9 @@ fn supported_activation(c: GyroConfig) -> bool {
 /// non-reused connection generation before constructing it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedAnalogTicket {
+    // An actual same-source match cannot be assembled from public numeric IDs.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    reader_match: Option<super::target_identity::ReaderMatch>,
     pub launch: (u64, u64, u32, u64),
     pub reader_generation: u64,
     /// Generation of the actual existing pad in the game-side input reader.
@@ -256,6 +259,47 @@ pub struct OwnedAnalogTicket {
 }
 
 impl OwnedAnalogTicket {
+    /// For a *future* already-authorized native game consumer: join the real
+    /// managed Reader with the independently held DeckProof, not a second
+    /// pad or a compositor display receipt. This matches source only. The
+    /// caller still needs its independently authenticated live game, focus,
+    /// arm and consumption boundary. Today no such native consumer calls it;
+    /// in particular the managed fallback excludes the SDL Deck path.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::pads) fn bind_current_source(
+        launch: Key, reader_generation: u64, consumer_generation: u64, arm_generation: u64,
+        compositor_instance: String, foreground_epoch: u32, surface: u32, seat: u32,
+        proof: &pads::deck_uhid_identity::DeckProof, now: Instant,
+    ) -> Option<Self> {
+        if !odin_gyro_game_available(reader_generation, launch) || pads::inspection::active() { return None; }
+        let (binding, target, pad_generation, owner_expires, witness) = proof.current_binding(now)?;
+        let (source, expires) = super::managed::current_source(reader_generation, now)?;
+        let reader_match = source.match_consumer(reader_generation, binding, target,
+            pad_generation, witness, now, expires.min(owner_expires))?;
+        let ticket = Self {
+            reader_match: Some(reader_match), launch, reader_generation,
+            pad_generation: u64::from(pad_generation), consumer_generation, arm_generation,
+            compositor_instance, foreground_epoch, surface, seat,
+        };
+        ticket.complete().then_some(ticket)
+    }
+
+    fn source_current(&self, now: Instant) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Some(matched) = self.reader_match.as_ref() else { return false; };
+            if u64::from(matched.pad_generation) != self.pad_generation
+                || !odin_gyro_game_available(self.reader_generation, self.launch) || pads::inspection::active() {
+                return false;
+            }
+            super::managed::current_source(self.reader_generation, now).is_some_and(|(current, _)|
+                matched.current(&current, self.reader_generation, now))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = now; false }
+    }
+
     fn complete(&self) -> bool {
         let (owner, login, app, launch) = self.launch;
         owner != 0 && login != 0 && app != 0 && launch != 0
@@ -301,6 +345,8 @@ pub struct OwnedAnalogPhysicalFrame<'a> {
 /// Windows-only XInput shared mapping into this boundary.
 pub struct OwnedAnalogConsumer {
     ticket: OwnedAnalogTicket,
+    #[cfg(test)]
+    fixture: bool,
     aim: pads::gyro::AimStream,
     retired: bool,
     manual: bool,
@@ -320,6 +366,22 @@ impl OwnedAnalogConsumer {
     pub fn new(
         ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias, now: Instant,
     ) -> Option<Self> {
+        if !ticket.source_current(now) { return None; }
+        Self::new_inner(ticket, config, bias, now)
+    }
+
+    // Only the unit tests can exercise the existing pure receiver without an
+    // actual native producer/consumer match. Production cannot opt into it.
+    #[cfg(test)]
+    fn new_fixture(ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias,
+        now: Instant) -> Option<Self> {
+        let mut consumer = Self::new_inner(ticket, config, bias, now)?;
+        consumer.fixture = true;
+        Some(consumer)
+    }
+
+    fn new_inner(ticket: OwnedAnalogTicket, config: GyroConfig, bias: pads::gyro::GyroBias,
+        now: Instant) -> Option<Self> {
         if !ticket.complete() || config.behavior != GyroBehavior::AsRightStick
             || !supported_activation(config)
             || !bias.offset_deg_s.iter().all(|axis| axis.is_finite())
@@ -331,7 +393,10 @@ impl OwnedAnalogConsumer {
         aim.configure(ticket.launch.2, Some(config), bias);
         aim.retire_scope();
         Some(Self {
-            ticket, aim, retired: false, manual: false, last_poll: now, after: now,
+            ticket,
+            #[cfg(test)]
+            fixture: false,
+            aim, retired: false, manual: false, last_poll: now, after: now,
             last_report: None, projected: None,
         })
     }
@@ -368,8 +433,14 @@ impl OwnedAnalogConsumer {
             self.revoke();
             return None;
         };
+        // A renewed current consumer ticket may have fresh independently
+        // observed deadlines but must retain the exact source identity. Both
+        // reader replacement/retirement and an expired consumer proof revoke.
+        let source_current = current.is_some_and(|ticket| ticket.source_current(now));
+        #[cfg(test)]
+        let source_current = self.fixture || source_current;
         if self.retired || now < self.last_poll || current != Some(&self.ticket)
-            || physical.ticket != &self.ticket
+            || !source_current || physical.ticket != &self.ticket
         {
             self.revoke();
             return Some(physical.axes);
@@ -452,6 +523,7 @@ mod owned_analog_tests {
 
     fn ticket() -> OwnedAnalogTicket {
         OwnedAnalogTicket {
+            reader_match: None,
             launch: (1, 2, 3, 4), reader_generation: 7, pad_generation: 6, consumer_generation: 8,
             arm_generation: 12,
             compositor_instance: "fixture".into(), foreground_epoch: 9, surface: 10, seat: 11,
@@ -496,7 +568,7 @@ mod owned_analog_tests {
         let base = Instant::now();
         let cfg = config();
         let bias = pads::gyro::GyroBias { calibrated: true, offset_deg_s: [0., -10., 0.] };
-        let mut c = OwnedAnalogConsumer::new(t.clone(), cfg, bias, base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), cfg, bias, base).unwrap();
         assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
         let got = frame(&mut c, &t, base, 2, [0, 0], true);
         let pads::gyro::GyroOutput::RightStick { x, y } = pads::gyro::GyroProcessor::with_bias(cfg, bias, true)
@@ -527,7 +599,7 @@ mod owned_analog_tests {
     fn w52_owned_analog_receiver_rejects_stale_replacement_and_missing_physical_read() {
         let t = ticket();
         let base = Instant::now();
-        let new = || OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let new = || OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         let mut variants = Vec::new();
         for (i, launch) in [(0, (9, 2, 3, 4)), (1, (1, 9, 3, 4)),
             (2, (1, 2, 9, 4)), (3, (1, 2, 3, 9))] {
@@ -592,7 +664,7 @@ mod owned_analog_tests {
     fn w52_owned_analog_receiver_rejects_pregrant_replay_and_bad_packets() {
         let t = ticket();
         let base = Instant::now();
-        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         let old_base = base - Duration::from_millis(1);
         assert_eq!(c.consume_frame(Some(&t), axes(&t, base, [0, 0]), Some(report(&t, old_base, 1, true)), base),
             Some([0, 0])); // pregrant boundary
@@ -619,7 +691,7 @@ mod owned_analog_tests {
             base + Duration::from_millis(11)), Some([0, 0]));
         assert_eq!(frame(&mut c, &t, base, 12, [0, 0], true), [0, 0]);
         assert_eq!(frame(&mut c, &t, base, 13, [0, 0], true), got);
-        let mut c = OwnedAnalogConsumer::new(t.clone(), config(), Default::default(), base).unwrap();
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), base).unwrap();
         assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
         // A gap while still waiting for the first output must also re-anchor.
         assert_eq!(frame(&mut c, &t, base, 21, [0, 0], true), [0, 0]);
@@ -631,20 +703,27 @@ mod owned_analog_tests {
     }
 
     #[test]
+    fn w52_owned_analog_production_constructor_requires_real_source_not_numeric_ticket() {
+        let t = ticket(); // Every numeric field is nonzero but no native match.
+        assert!(t.complete());
+        assert!(OwnedAnalogConsumer::new(t, config(), Default::default(), Instant::now()).is_none());
+    }
+
+    #[test]
     fn w52_owned_analog_receiver_has_no_relative_or_unproven_activation_fallback() {
         let t = ticket();
         let base = Instant::now();
         for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsLeftStick, GyroBehavior::AsDpad, GyroBehavior::Off] {
-            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { behavior, ..config() },
+            assert!(OwnedAnalogConsumer::new_fixture(t.clone(), GyroConfig { behavior, ..config() },
                 Default::default(), base).is_none());
         }
         for activation in [GyroActivation::StickTouch, GyroActivation::BackPaddle] {
-            assert!(OwnedAnalogConsumer::new(t.clone(), GyroConfig { activation, ..config() },
+            assert!(OwnedAnalogConsumer::new_fixture(t.clone(), GyroConfig { activation, ..config() },
                 Default::default(), base).is_none());
         }
         let mut incomplete = t.clone();
         incomplete.consumer_generation = 0;
-        assert!(OwnedAnalogConsumer::new(incomplete, config(), Default::default(), base).is_none());
+        assert!(OwnedAnalogConsumer::new_fixture(incomplete, config(), Default::default(), base).is_none());
         assert_eq!(managed_output_capability(true, true), pads::GyroOutputCapability::RelativeOnly);
         assert!(!supported(config()));
     }

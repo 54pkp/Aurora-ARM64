@@ -1,6 +1,8 @@
 //! Read-only evidence for the Odin 3 managed Deck target without a native
 //! SDL gamepad handle. Never a controller, calibration ticket or output lease.
 pub(super) mod game;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod target_identity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdinGyroStatus {
@@ -632,6 +634,7 @@ pub(super) mod managed {
     use super::{
         OdinGyroSample, OdinGyroStatus,
         evidence::{HostEvents, Reports, game_status_receipt, matched_sources},
+        target_identity::ReaderSource,
     };
     use crate::pads::{
         GYRO_REPORT_MAX_AGE,
@@ -654,20 +657,35 @@ pub(super) mod managed {
     const RECHECK: Duration = Duration::from_millis(900);
     const LEASE: Duration = Duration::from_millis(1800);
     static DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
-    static OBSERVED: Mutex<Option<(OdinGyroStatus, Instant, Option<u64>)>> = Mutex::new(None);
+    // Source and status are published atomically from the same existing reader.
+    type Observation = (OdinGyroStatus, Instant, Option<u64>, Option<Arc<ReaderSource>>, Instant);
+    static OBSERVED: Mutex<Option<Observation>> = Mutex::new(None);
 
     pub(super) fn status() -> Option<OdinGyroStatus> {
         *DEMAND.try_lock().ok()? = Some(Instant::now());
-        let (value, expires, _) = (*OBSERVED.try_lock().ok()?)?;
-        (Instant::now() < expires).then_some(value)
+        let observed = OBSERVED.try_lock().ok()?;
+        let (value, expires, _, _, _) = observed.as_ref()?;
+        (Instant::now() < *expires).then_some(*value)
     }
 
     pub(super) fn generation() -> Option<u64> {
-        let (value, expires, generation) = (*OBSERVED.lock().ok()?)?;
-        generation.filter(|_| value != OdinGyroStatus::Unavailable && Instant::now() < expires)
+        let observed = OBSERVED.lock().ok()?;
+        let (value, expires, generation, _, _) = observed.as_ref()?;
+        generation.filter(|_| *value != OdinGyroStatus::Unavailable && Instant::now() < *expires)
     }
 
-    fn publish(value: Option<(OdinGyroStatus, Instant, Option<u64>)>) {
+    // Read-only, no DEMAND, no device query. A successful metadata read is
+    // not permission to consume this source's input or write to a pad.
+    pub(super) fn current_source(generation: u64, now: Instant) -> Option<(Arc<ReaderSource>, Instant)> {
+        let observed = OBSERVED.try_lock().ok()?;
+        let (value, expires, selected, source, published_at) = observed.as_ref()?;
+        let source = source.as_ref()?;
+        (*value != OdinGyroStatus::Unavailable && *selected == Some(generation)
+            && *published_at <= now && now < *expires && source.is_live(generation))
+            .then(|| (source.clone(), *expires))
+    }
+
+    fn publish(value: Option<Observation>) {
         if let Ok(mut observed) = OBSERVED.lock() {
             *observed = value;
         }
@@ -880,7 +898,7 @@ pub(super) mod managed {
     struct Reader {
         generation: u64,
         raw: DeckHidraw,
-        target: DeckTarget,
+        source: Arc<ReaderSource>,
         file: File,
         proven: Instant,
         has_gravity: bool,
@@ -917,8 +935,8 @@ pub(super) mod managed {
                 .ok()?;
             Some(Self {
                 generation,
+                source: ReaderSource::new(generation, raw.clone(), target),
                 raw,
-                target,
                 file,
                 proven,
                 has_gravity,
@@ -1047,6 +1065,7 @@ pub(super) mod managed {
 
     impl Drop for Reader {
         fn drop(&mut self) {
+            self.source.retire();
             super::game::roster(None, false);
             self.stop_test();
         }
@@ -1102,7 +1121,7 @@ pub(super) mod managed {
                                 self.identified = true;
                                 if let Some(mut reader) = self.reader.take()
                                     && reader.raw == raw
-                                    && reader.target == target
+                                    && reader.source.same_target(&target)
                                     && reader.has_gravity == has_gravity
                                     && reader.current()
                                 {
@@ -1157,7 +1176,8 @@ pub(super) mod managed {
             publish(
                 observation
                     .map(|(value, expires)| {
-                        (value, expires, self.reader.as_ref().map(|r| r.generation))
+                        (value, expires, self.reader.as_ref().map(|r| r.generation),
+                            self.reader.as_ref().map(|r| r.source.clone()), Instant::now())
                     })
                     .or_else(|| {
                         self.identified.then(|| {
@@ -1165,6 +1185,8 @@ pub(super) mod managed {
                                 OdinGyroStatus::Unavailable,
                                 Instant::now() + GYRO_REPORT_MAX_AGE,
                                 None,
+                                None,
+                                Instant::now(),
                             )
                         })
                     }),
