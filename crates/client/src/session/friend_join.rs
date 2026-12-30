@@ -105,6 +105,13 @@ impl JoinEpoch {
     }
 }
 
+/// A cached friend and Online label are not authorization. Reuse the actual
+/// authenticated actor's full-roster witness, scoped to current owner/login/
+/// transport; a demo/closed connection or retired observation yields false.
+fn current_friend_authority(st: &Online) -> bool {
+    st.friend_requests.ready_for(st.friend_request_scope())
+}
+
 /// A pending launch and the interval between Stop and process teardown are
 /// not joinable even while the old playing-app value is still visible.
 fn live_game(st: &Online) -> Option<AppId> {
@@ -127,7 +134,7 @@ pub(super) fn allow_direct_join_running(
     }
     st.join_epoch.validate_token(
         token,
-        st.link == Link::Online,
+        current_friend_authority(st),
         st.friends.get(&token.friend).copied(),
         st.personas.get(&token.friend),
     ) && st.join_epoch.permits_game(st.me, st.link == Link::Online, token.app_id, live_game(st))
@@ -147,7 +154,7 @@ pub(super) fn allow_lobby_invite(
         return false;
     }
     lobby != 0
-        && st.join_epoch.permits_game(owner, st.link == Link::Online, app_id, live_game(st))
+        && st.join_epoch.permits_game(owner, current_friend_authority(st), app_id, live_game(st))
         && crate::chat_delivery::may_invite(
             st.me,
             owner,
@@ -276,7 +283,7 @@ pub(super) fn allow_launch(
         .is_some_and(|token| {
             st.join_epoch.validate_token(
                 &token,
-                st.link == Link::Online,
+                current_friend_authority(st),
                 st.friends.get(&friend).copied(),
                 st.personas.get(&friend),
             )

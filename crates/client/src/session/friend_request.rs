@@ -180,6 +180,13 @@ impl FriendRequestBook {
         }
     }
 
+    /// A full authenticated roster in exactly this login and transport is
+    /// required by other friend actions too. A bare cached relationship or
+    /// an incremental packet after retirement cannot authorize a join.
+    pub(super) fn ready_for(&self, scope: Option<FriendRequestScope>) -> bool {
+        scope.is_some_and(|scope| self.roster.as_ref().is_some_and(|r| r.scope == scope))
+    }
+
     pub(super) fn waiting(&self) -> bool {
         self.attempts.values().any(|r| r.observed().pending())
     }
@@ -276,6 +283,30 @@ mod tests {
     fn map(relation: Relationship) -> HashMap<SteamId, Relationship> { HashMap::from([(8, relation)]) }
     fn full(book: &mut FriendRequestBook, relation: Relationship, now: Instant) -> FriendRequestWitness {
         book.observe(scope(12, 0), true, &HashSet::new(), &map(relation), now).unwrap().witness(8).unwrap()
+    }
+
+    #[test]
+    fn m28z_friend_roster_authority_needs_current_full_observation_after_retire() {
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        let friends = map(Relationship::Friend);
+        let touched = HashSet::from([8]);
+        assert!(!book.ready_for(scope(12, 0))); // cached Friend alone grants nothing
+        assert!(book.observe(scope(12, 0), false, &touched, &friends, now).is_none());
+        assert!(!book.ready_for(scope(12, 0)));
+        assert!(book.observe(scope(12, 0), true, &touched, &friends, now).is_some());
+        assert!(book.ready_for(scope(12, 0))); // even with no request witnesses
+        assert!(!book.ready_for(None)); // unauthenticated/invalid packet
+        assert!(!book.ready_for(scope(12, 1)));
+        assert!(!book.ready_for(scope(13, 0)));
+        assert!(!book.ready_for(FriendRequestScope::live(9, 12, 0, true)));
+        assert!(book.observe(None, false, &touched, &friends, now).is_none());
+        assert!(!book.ready_for(scope(12, 0)));
+        assert!(book.observe(scope(13, 1), false, &touched, &friends, now).is_none());
+        assert!(!book.ready_for(scope(13, 1)));
+        assert!(book.observe(scope(13, 1), true, &touched, &friends, now).is_some());
+        assert!(book.ready_for(scope(13, 1)));
+        assert!(!book.ready_for(scope(12, 0)));
     }
 
     #[test]

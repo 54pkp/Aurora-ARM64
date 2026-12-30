@@ -182,13 +182,20 @@ pub(crate) struct LobbyWitness {
 }
 impl LobbyWitness {
     fn current(&self) -> bool {
-        self.seat.upgrade().is_some_and(|seat| {
-            seat.try_lock().is_ok_and(|state| {
-                !state.retired
-                    && state.revision == self.revision
-                    && state.confirmed == Some((self.context, self.lobby))
-            })
-        })
+        self.with_current(|| ()).is_some()
+    }
+
+    /// Serialize final local handoff with a lobby revision cut. This guard
+    /// never waits for the seat and must span only synchronous local work,
+    /// never a network response. Contention or stale proof fails closed.
+    fn with_current<T>(&self, handoff: impl FnOnce() -> T) -> Option<T> {
+        let seat = self.seat.upgrade()?;
+        let state = seat.try_lock().ok()?;
+        if state.retired || state.revision != self.revision
+            || state.confirmed != Some((self.context, self.lobby)) {
+            return None;
+        }
+        Some(handoff())
     }
     pub(crate) fn same_current(&self, current: &Self) -> bool {
         self.seat.ptr_eq(&current.seat)
@@ -472,14 +479,20 @@ pub(crate) fn submit_once(
         return LobbyInviteStatus::Expired;
     }
     *review = None;
-    if !commit_submission() {
-        return LobbyInviteStatus::Expired;
-    }
-    if submit() {
-        LobbyInviteStatus::TransportSubmitted
-    } else {
-        LobbyInviteStatus::TransportFailed
-    }
+    // A concurrent IPC leave/replacement may retire the lobby after admits()
+    // but before the UI's irreversible CAS. Keep the authoritative seat
+    // current until the existing synchronous CM enqueue returns. Check offer
+    // expiry again at this final boundary; cancellation still wins via CAS.
+    proof.with_current(|| {
+        if Instant::now() >= offer.expires || !commit_submission() {
+            return LobbyInviteStatus::Expired;
+        }
+        if submit() {
+            LobbyInviteStatus::TransportSubmitted
+        } else {
+            LobbyInviteStatus::TransportFailed
+        }
+    }).unwrap_or(LobbyInviteStatus::Expired)
 }
 
 impl crate::Client {
@@ -712,6 +725,40 @@ mod tests {
             ),
             LobbyInviteStatus::Expired
         );
+    }
+
+    #[test]
+    fn m28z_invite_final_handoff_is_guarded_by_current_lobby_and_expiry() {
+        let seat = LobbySeat::default();
+        let proof = proof(&seat);
+        let scope = Scope::from_state(&state(), 8).unwrap();
+        let (review, offer) = ActorReview::new(scope, proof.clone());
+        let mut review = Some(review);
+        let calls = Cell::new(0);
+        assert_eq!(submit_once(&mut review, &offer, &proof, || {
+            assert!(seat.0.try_lock().is_err()); // revision cannot be cut here
+            true
+        }, || {
+            assert!(seat.0.try_lock().is_err()); // local enqueue under same guard
+            calls.set(calls.get() + 1);
+            true
+        }), LobbyInviteStatus::TransportSubmitted);
+        assert_eq!(calls.get(), 1);
+        assert!(seat.0.try_lock().is_ok()); // no retained lock after return
+        let (new, mut expired) = ActorReview::new(scope, proof.clone());
+        review = Some(new);
+        expired.expires = Instant::now();
+        assert_eq!(submit_once(&mut review, &expired, &proof,
+            || panic!("expired review must not hand off"),
+            || panic!("expired review must not enqueue")), LobbyInviteStatus::Expired);
+        let (new, offer) = ActorReview::new(scope, proof.clone());
+        review = Some(new);
+        let guard = seat.0.lock().unwrap();
+        assert_eq!(submit_once(&mut review, &offer, &proof,
+            || panic!("unknown current lobby must not hand off"),
+            || panic!("unknown current lobby must not enqueue")), LobbyInviteStatus::Expired);
+        drop(guard);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
