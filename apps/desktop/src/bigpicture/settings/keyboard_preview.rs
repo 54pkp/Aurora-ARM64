@@ -271,7 +271,20 @@ pub(super) fn current_valid(bp: &BigPicture, f: &Frame, ui: &Ui) -> bool {
     })
 }
 
+fn preview_notice_keys(painted: &osk::ThemePreviewPaint, board: Rect, clip: Rect) -> Option<Rect> {
+    painted.hits.iter().map(|hit| hit.rect.intersect(board).intersect(clip))
+        .filter(|r| r.is_finite() && r.is_positive()).reduce(|a,b| a.union(b))
+}
+
+fn clear_notice_regions(ctx: &egui::Context) {
+    use crate::shell::{KeyboardNoticeRegion as R, set_keyboard_notice_region};
+    for region in [R::PreviewKeys, R::PreviewBack, R::PreviewSample] {
+        set_keyboard_notice_region(ctx, region, None);
+    }
+}
+
 fn finish(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit, restore: bool) {
+    clear_notice_regions(ctx);
     bp.settings.keyboard_preview.close(ctx);
     if restore {
         let scroll = bp.scroller("rows");
@@ -281,6 +294,7 @@ fn finish(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit, restore: bool)
 }
 
 pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
+    clear_notice_regions(ui.ctx());
     let valid = current_valid(bp,f,ui);
     let Some(mut visit) = bp.settings.keyboard_preview.visit.take() else { return; };
     let ctx = ui.ctx().clone();
@@ -331,6 +345,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let board = Rect::from_min_max(pos2(card.left()+pad,label_y+desc.size().y+pad*0.5),
         pos2(card.right()-pad,close.top()-pad));
     let painted = keyboard.paint(ui, &f.t, board, s);
+    // Only dimensions, never labels/sample text or key IDs, enter shell.
+    let keys_notice = painted.as_ref().and_then(|painted| preview_notice_keys(painted, board, p.clip_rect()));
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
     p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
     p.text(close.center(),Align2::CENTER_CENTER,t!("Back"),w::font((16.0*s).min(footer_h*0.5)),Color32::WHITE);
@@ -395,12 +411,47 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
         visit.keys.retire_hits();
         if hit { visit.painted = Some(frame); }
     }
+    if ui.is_visible() && ui.is_enabled() && !ctx.will_discard() {
+        use crate::shell::{KeyboardNoticeRegion as R, set_keyboard_notice_region};
+        let clip = p.clip_rect().intersect(screen);
+        set_keyboard_notice_region(&ctx, R::PreviewKeys, keys_notice);
+        set_keyboard_notice_region(&ctx, R::PreviewBack, Some(close.intersect(clip)));
+        let sample = Rect::from_min_size(desc_rect.min, desc.size()).intersect(desc_rect).intersect(clip);
+        set_keyboard_notice_region(&ctx, R::PreviewSample, Some(sample));
+    }
     bp.settings.keyboard_preview.visit=Some(visit);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_keyboard_preview_notice_uses_painted_hits_not_live_osk_or_previous_geometry() {
+        use crate::shell::{KeyboardNoticeRegion as R, set_keyboard_notice_region, painted_keyboard_notice_regions};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let prefs = OskPreferences::default();
+        let mut preview = osk::ThemePreviewState::new(&prefs);
+        for (dpr, shift) in [(1.0,0.0),(1.42,24.0),(1.5,48.0)] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert_eq!(painted_keyboard_notice_regions(ui.ctx()), [None;4]);
+                let board = Rect::from_min_size(pos2(100.0,100.0+shift),vec2(980.0,420.0));
+                let paint = preview.paint(ui, &ui::Theme::default(), board, 1.5).expect("synthetic board");
+                let keys = preview_notice_keys(&paint, board, ui.clip_rect()).expect("actual hit geometry");
+                assert!(board.contains_rect(keys));
+                set_keyboard_notice_region(ui.ctx(), R::PreviewKeys, Some(keys));
+                assert_eq!(painted_keyboard_notice_regions(ui.ctx())[0], Some(keys.intersect(ui.ctx().content_rect())));
+                assert!(osk::painted_keyboard_rect(ui.ctx()).is_none());
+                clear_notice_regions(ui.ctx());
+                assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
+            });
+            out.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn w52_theme_preview_touch_requires_fresh_exact_button_and_never_replays_open_edge() {
