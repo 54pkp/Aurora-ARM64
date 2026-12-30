@@ -378,6 +378,32 @@ fn w127_worker_terminal_preserves_kind_even_for_identical_text() {
         DownloadFinishError::Failed(same_text));
 }
 
+#[cfg(test)]
+#[test]
+fn m29r_depot_directory_conflict_is_not_a_space_or_interruption_failure() {
+    for path in ["/media/No Space/Interrupted/Game", r"D:\Games\No Space\Interrupted"] {
+        let detail = format!("not a directory: {path}");
+        let failure = Failure::from(depot::Error::Format(detail.clone()));
+        assert_eq!(failure.kind, FailureKind::Other);
+        assert!(!failure.is_storage());
+        assert!(!failure.is_resumable_hold());
+        let published = crate::DownloadFinishError::from(failure);
+        assert!(matches!(published, crate::DownloadFinishError::Failed(message)
+            if message == format!("bad data: {detail}")));
+    }
+
+    #[cfg(unix)]
+    let no_space = libc::ENOSPC;
+    #[cfg(windows)]
+    let no_space = 112; // ERROR_DISK_FULL
+    #[cfg(any(unix, windows))]
+    {
+        let failure = Failure::from(depot::Error::Io(io::Error::from_raw_os_error(no_space)));
+        assert_eq!(failure.kind, FailureKind::Storage);
+        assert!(!failure.is_resumable_hold());
+    }
+}
+
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod tests {
     use super::*;
