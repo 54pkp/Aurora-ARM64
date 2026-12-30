@@ -325,6 +325,19 @@ impl NoticeRoster {
         if let Some(row) = self.same_event(old) {
             return Some(notice_id(row.id, row.index));
         }
+        // A typed invitation can expire or be revoked while Steam keeps its
+        // notice (and unread flag). Only a surviving, previously adjacent
+        // event may inherit focus; not that same slot's unavailable or
+        // replacement card. Treat an uncorrelated invite as display-only here.
+        let unavailable = crate::bigpicture::screens::chat_invites::QamInviteNotice::Uncertain.identity();
+        if old.is_chat && old.invite_identity.is_some() && old.invite_identity != unavailable {
+            let neighbor = previous.items.iter().enumerate()
+                .filter(|&(slot, row)| slot != old_slot && row.time != 0
+                    && row.invite_identity != unavailable && previous.unique_row(row.id).is_some())
+                .filter_map(|(slot, row)| self.same_event(row).map(|current| (slot, current)))
+                .min_by_key(|(slot, _)| (slot.abs_diff(old_slot), *slot < old_slot));
+            return Some(neighbor.map_or(settings, |(_, row)| notice_id(row.id, row.index)));
+        }
         // Upon actual removal of an already-read row, stay in the timeline
         // only when a neighbor from the previous reading order still exists.
         // A replacement with the same ID, a newly arrived row, duplicate IDs
@@ -3121,6 +3134,53 @@ mod tests {
         model.items[0].id = 77;
         model.items[0].time = 0;
         assert_eq!(roster(&model).resolve_focus(&previous, current), settings);
+    }
+
+    #[test]
+    fn m25l_retired_invite_focus_uses_surviving_real_timeline_neighbors() {
+        let unavailable = crate::bigpicture::screens::chat_invites::QamInviteNotice::Uncertain.identity();
+        let mut model = w27_live_notice_fixture();
+        let ordinary = |id, index, time| NotificationRowItem {
+            id, index, time, is_chat: true, invite_identity: None,
+            preview_text: String::new(), age_label: String::new(), read: true,
+        };
+        let mut invite = ordinary(42, 1, 20);
+        invite.read = false;
+        invite.invite_identity = Some(Id::unique("fixture-received-invite"));
+        let mut hidden = ordinary(88, 2, 15);
+        hidden.invite_identity = unavailable;
+        model.items = vec![ordinary(77, 0, 30), invite.clone(), hidden, ordinary(99, 3, 10)];
+        let roster = |model: &NotificationsModel|
+            NoticeRoster::from_model(model, &order_notice_rows(&model.items, |_| None));
+        let prior = roster(&model);
+        let current = notice_id(42, 1);
+
+        model.items[1].read = true;
+        assert_eq!(roster(&model).resolve_focus(&prior, current), Some(current));
+        model.items[1].invite_identity = unavailable;
+        assert_eq!(roster(&model).resolve_focus(&prior, current), Some(notice_id(77, 0)));
+
+        model.items.remove(0);
+        for (slot, row) in model.items.iter_mut().enumerate() { row.index = slot; }
+        model.items.push(ordinary(111, 3, 21));
+        assert_eq!(roster(&model).resolve_focus(&prior, current), Some(notice_id(99, 2)));
+
+        model.items[0].invite_identity = Some(Id::unique("fixture-same-sender-replacement"));
+        assert_eq!(roster(&model).resolve_focus(&prior, current), Some(notice_id(99, 2)));
+        model.items.remove(0);
+        for (slot, row) in model.items.iter_mut().enumerate() { row.index = slot; }
+        assert_eq!(roster(&model).resolve_focus(&prior, current), Some(notice_id(99, 1)));
+
+        model.items[1].id = 111; // Same ID as a late arrival: not a unique neighbor.
+        let settings = Some(qa_id("notification-preferences"));
+        assert_eq!(roster(&model).resolve_focus(&prior, current), settings);
+
+        model.items[1] = ordinary(99, 1, 10);
+        model.owner_epoch = Some((2, 1));
+        assert_eq!(roster(&model).resolve_focus(&prior, current), settings);
+        model.owner_epoch = prior.owner_epoch;
+        model.service_available = false;
+        assert_eq!(roster(&model).resolve_focus(&prior, current), settings);
     }
 
     #[test]
