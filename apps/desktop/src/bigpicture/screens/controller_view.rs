@@ -799,6 +799,24 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
     true
 }
 
+// A mapped Back lives after the real diagram, whereas empty Back/Browse
+// live directly beneath the source status. Never keep an old contact or
+// confirm armed across that real presentation change.
+fn view_read_relayout(previous:Option<(&ViewLayoutSnapshot,ViewSelection)>,view:&ActiveView,
+    focus:Option<Id>)->(bool,bool,bool) {
+    let changed=previous.is_some_and(|(old,selection)|
+        selection!=view.selection||!old.same_selected_group(&view.snapshot,selection));
+    let footer_moved=previous.is_some_and(|(old,selection)|
+        old.has_source_mapping(selection)!=view.snapshot.has_source_mapping(view.selection));
+    let stable=focus==Some(view.scope.surface_id(ViewSurface::Gamepad))
+        ||focus==Some(view.scope.surface_id(ViewSurface::Desktop))
+        ||(!footer_moved&&focus==Some(view.scope.back_id()));
+    let retired_group_button=focus.is_some_and(|id|id==view.scope.group_button(false)
+        ||id==view.scope.group_button(true))&&view.snapshot.group_count(view.selection)<=1;
+    let retired_footer=footer_moved&&focus.is_some_and(|id|id==view.scope.back_id()||id==view.scope.browse_id());
+    (changed||footer_moved,(changed&&!stable)||retired_group_button||retired_footer,footer_moved)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn update_read(bp: &mut BigPicture, ctx: &Context) {
     if !owner_is_foreground(bp) || !handoff::focused(ctx) { return; }
@@ -810,15 +828,14 @@ fn update_read(bp: &mut BigPicture, ctx: &Context) {
         let previous=state.active.as_ref().map(|view|(view.snapshot.clone(),view.selection));
         if read_revision_current(&key.origin, &key.choice) && publish_read(state, &key, payload, ctx) {
             if let Some(view) = state.active.as_ref() {
-                reveal_new_group=previous.as_ref().is_some_and(|(snapshot, selection)|
-                    *selection!=view.selection || !snapshot.same_selected_group(&view.snapshot,*selection));
-                let focus = bp.focus.current;
-                let stable = focus==Some(view.scope.back_id())
-                    || focus==Some(view.scope.surface_id(ViewSurface::Gamepad))
-                    || focus==Some(view.scope.surface_id(ViewSurface::Desktop));
-                let retired_group_button=focus.is_some_and(|id|id==view.scope.group_button(false)
-                    || id==view.scope.group_button(true)) && view.snapshot.group_count(view.selection)<=1;
-                if (reveal_new_group && !stable) || retired_group_button {
+                let (relayout,redirect,footer_moved)=view_read_relayout(previous.as_ref()
+                    .map(|(snapshot,selection)|(snapshot,*selection)),view,bp.focus.current);
+                reveal_new_group=relayout;
+                if footer_moved {
+                    bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                }
+                if redirect {
                     bp.focus.take_press();
                     bp.focus.current=Some(view.scope.surface_id(view.selection.surface));
                     bp.focus.by_pointer=false;
@@ -948,8 +965,15 @@ fn draw_active(
     // second identical "No source layout" above the same sheet.
     let selection=view.selection;
     let read_key=view.read_key();
+    let natural_top=top+notice_height;
+    let s=crate::bigpicture::steam_ui::primitives::sanitize_scale(scale);
+    let clip_top=ui.clip_rect().top();
+    // In an unscrolled host whose header already reaches the content
+    // origin, reserve only the actual four-point correction so the taller
+    // tab remains entirely clickable. Scrolled content is not pinned.
+    let renderer_top=if natural_top>=clip_top{natural_top.max(clip_top+4.0*s)}else{natural_top};
     let (height,intent)=view_only::draw_selected(
-        ui,&mut bp.focus,left,top+notice_height,width,scale,scope,&view.snapshot,choice,
+        ui,&mut bp.focus,left,renderer_top,width,scale,scope,&view.snapshot,choice,
         selection,false,armed);
     match intent {
         Some(ViewLayoutIntent::Back)=>{close(bp);}
@@ -964,7 +988,7 @@ fn draw_active(
         }
         None => {}
     }
-    Some(notice_height + height + 24.0 * scale)
+    Some(notice_height + (renderer_top-natural_top) + height + 24.0 * scale)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1801,6 +1825,61 @@ mod tests {
 
     fn footer_edge(key: egui::Key, pressed: bool, repeat: bool) -> Event {
         Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn w52_view_mapped_empty_footer_relayout_retires_old_back_focus_and_press() {
+        let ctx=Context::default();
+        ui::install_fonts(&ctx);
+        let (mut bp,origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+        let choice=BindingChoice::Auto;
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "preset" { "id" "0" "name" "Gamepad" "group_source_bindings" { "1" "button_diamond active" } }
+        }"#).unwrap();
+        let original=doc.write();
+        let mut opened=ctx.run_ui(fixture_input(vec![]),|ui|{
+            assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
+            bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
+        });
+        opened.textures_delta.clear();
+        let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
+        for mapped in [true,false,true] {
+            let mut result=ctx.run_ui(fixture_input(vec![]),|ui|{
+                let view=bp.settings.layout_view.active.as_mut().unwrap();
+                let previous=view.snapshot.clone();
+                let selection=view.selection;
+                let scope=view.scope;
+                view.read=Some(ReadState::Checking);
+                bp.focus.current=Some(scope.back_id());
+                bp.focus.begin(ui,None,true);
+                assert!(publish_read(&mut bp.settings.layout_view,&key,
+                    synthetic_payload(Ok(mapped.then(||doc.clone()))),ui.ctx()));
+                let current=bp.settings.layout_view.active.as_ref().unwrap();
+                assert_eq!(current.snapshot.has_source_mapping(current.selection),mapped);
+                assert_eq!(view_read_relayout(Some((&previous,selection)),current,Some(scope.back_id())),
+                    (true,true,true));
+                assert_eq!(view_read_relayout(Some((&previous,selection)),current,Some(scope.surface_id(ViewSurface::Gamepad))),
+                    (true,false,true));
+                assert!(transition_frame(&bp,ui.ctx()));
+                // Same-frame old confirmation is not a Back or a new map action.
+                assert!(draw_active(&mut bp,ui,Some(&origin),&choice,20.0,20.0,860.0,1.5).is_some());
+                assert!(is_open(&bp));
+            });
+            result.textures_delta.clear();
+        }
+        let mut back=ctx.run_ui(fixture_input(vec![]),|ui|{
+            let mut presses=vec![(Press::B,false),(Press::A,false)];
+            assert!(capture(&mut bp,ui.ctx(),&mut presses,true)&&presses.is_empty());
+            assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current,Some(opener_id(42)));
+            assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(28.0,40.0));
+        });
+        back.textures_delta.clear();
+        assert_eq!(doc.write(),original);
     }
 
     #[test]
