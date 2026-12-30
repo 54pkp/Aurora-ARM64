@@ -151,6 +151,12 @@ impl Cache {
             }
             return AmbientLightView::Unavailable(AmbientIssue::Stale);
         }
+        // An invalidated source is not a current sample. Once the existing
+        // fresh ticket is pending, show checking, not a terminal stale read.
+        // Retain known failure/no-sensor/permission results during backoff.
+        if self.pending.is_some() && self.issue == Some(AmbientIssue::Stale) {
+            return AmbientLightView::Pending;
+        }
         self.issue.map_or(AmbientLightView::Pending, AmbientLightView::Unavailable)
     }
 
@@ -284,6 +290,32 @@ mod tests {
     }
 
     #[test]
+    fn w52_ambient_pending_permission_absence_and_recovery_use_current_ticket_only() {
+        let mut c = Cache::default();
+        let t = Instant::now();
+        c.invalidate();
+        assert_eq!(c.view(t), AmbientLightView::Unavailable(AmbientIssue::Stale));
+        let old = c.request(t).unwrap();
+        assert_eq!(c.view(t), AmbientLightView::Pending);
+        c.complete(old, t, t, Err(AmbientIssue::PermissionDenied));
+        assert_eq!(c.view(t), AmbientLightView::Unavailable(AmbientIssue::PermissionDenied));
+        assert!(c.adaptive_sample(t).is_none());
+        assert!(c.request(t + BACKOFF - Duration::from_millis(1)).is_none());
+        let retry = t + BACKOFF;
+        let ticket = c.request(retry).unwrap();
+        assert_eq!(c.view(retry), AmbientLightView::Unavailable(AmbientIssue::PermissionDenied));
+        c.complete(ticket, retry, retry, Err(AmbientIssue::NoSensor));
+        assert_eq!(c.view(retry), AmbientLightView::Unavailable(AmbientIssue::NoSensor));
+        c.invalidate();
+        let current = c.request(retry).unwrap();
+        c.complete(ticket, retry, retry, Ok(Sample { source: A, lux: 75.0 }));
+        assert_eq!(c.view(retry), AmbientLightView::Pending);
+        assert!(c.adaptive_sample(retry).is_none());
+        c.complete(current, retry, retry, Ok(Sample { source: B, lux: 0.0 }));
+        assert!(matches!(c.view(retry), AmbientLightView::Observed(v) if v.lux == 0.0));
+    }
+
+    #[test]
     fn w52_ambient_freshness_and_single_flight_do_not_renew_on_draw() {
         let mut c = Cache::default();
         let t = Instant::now();
@@ -326,9 +358,14 @@ mod tests {
         let t = t + PERIOD * 4;
         let before_suspend = c.request(t).unwrap();
         c.invalidate();
-        let fresh = c.request(t).unwrap();
-        c.complete(before_suspend, t, t, Ok(Sample { source: B, lux: 20.0 }));
         assert_eq!(c.view(t), AmbientLightView::Unavailable(AmbientIssue::Stale));
+        assert!(c.adaptive_sample(t).is_none());
+        let fresh = c.request(t).unwrap();
+        assert_eq!(c.view(t), AmbientLightView::Pending);
+        c.complete(before_suspend, t, t, Ok(Sample { source: B, lux: 20.0 }));
+        assert_eq!(c.view(t), AmbientLightView::Pending);
+        assert!(c.pending_matches(fresh));
+        assert!(c.adaptive_sample(t).is_none());
         c.complete(fresh, t, t, Ok(Sample { source: B, lux: 0.0 }));
         assert!(matches!(c.view(t), AmbientLightView::Observed(v)
             if v.source_generation > replaced.source_generation && v.suggested_percent.is_none()));
