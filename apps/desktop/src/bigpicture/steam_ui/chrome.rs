@@ -2713,7 +2713,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // Measure the exact same current reading before layout, then reuse that
     // owned reading for this frame's paint even if focus changes its route.
     let clock_text = if !bp.in_game() && !high_contrast && steam_skin {
-        bp.settings.gap2_session_clock()
+        bp.settings.gap2_session_clock(&bp.sys_status.clock)
     } else { None }.unwrap_or_else(|| bp.sys_status.clock.clone());
     let interactive = ui.is_enabled() && ui.is_visible()
         && !bp.controller_view_chrome_active()
