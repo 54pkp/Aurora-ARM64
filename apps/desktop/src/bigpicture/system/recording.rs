@@ -7370,7 +7370,8 @@ fn replay_aac_coverage(text:&str,video:ReplayVideoCoverage)->Option<()> {
     const RATE:i128=48_000;
     const AAC_SAMPLES:i64=1024;
     // Two bounded PCM blocks plus one AAC frame of boundary/encoder rounding.
-    // Compare the tail to the actual last video PTS, not a guessed frame rate.
+    // The actual excluded end of the last video presentation, not its PTS
+    // or a nominal frame rate, closes the audio window.
     const AAC_EDGE_US:i128=MAX_REPLAY_AAC_PREROLL_US as i128;
     const EDGE_US:i128=40_000+AAC_EDGE_US;
     let v:serde_json::Value=serde_json::from_str(text).ok()?;
@@ -7426,12 +7427,22 @@ fn replay_aac_coverage(text:&str,video:ReplayVideoCoverage)->Option<()> {
     let vf=i128::from(video.first_us).checked_mul(RATE)?;
     let vl=i128::from(video.last_pts_us).checked_mul(RATE)?;
     let ve=i128::from(video.end_us).checked_mul(RATE)?;
-    // At startup the entire clip can be shorter than the boundary
-    // allowance. Require actual intersection after priming and padding:
-    // touching half-open edges or a wholly displaced track are not sound.
-    (end.min(ve)>first.max(vf) && first>=vf-EDGE_US*RATE && first<=vf+EDGE_US*RATE
-        && end>=vl-EDGE_US*RATE && end<=ve+AAC_EDGE_US*RATE
-        && end-first>=(vl-vf-EDGE_US*RATE).max(0)).then_some(())
+    if vf>vl || vl>=ve {return None;}
+    let span=ve.checked_sub(vf)?;
+    // An admitted VFR picture may remain visible for up to a full capture
+    // interval after its PTS. Audio ending near that PTS can still leave a
+    // large unproved tail. Use the same half-open interval as video proof.
+    // A short startup clip must not accept a token overlap or audible lead
+    // or tail longer than half the clip just because the edge budget is
+    // larger than the entire clip. Count only the real intersecting samples:
+    // PCM/AAC before or after the visible picture cannot pay for missing audio.
+    let edge=(EDGE_US*RATE).min(span/2);
+    let aac_tail=(AAC_EDGE_US*RATE).min(span/2);
+    let overlap=end.min(ve).checked_sub(first.max(vf))?;
+    (overlap>0 && overlap.checked_mul(2)? >= span
+        && overlap>=span-edge
+        && first>=vf-edge && first<=vf+edge
+        && end>=ve-edge && end<=ve+aac_tail).then_some(())
 }
 #[cfg(target_os="linux")]
 fn probe_replay_audio_coverage(probe:&Path,stage:&Path,video:ReplayVideoCoverage,current:&impl Fn()->bool)->Option<()>{
@@ -7505,6 +7516,31 @@ fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,expected_audio:bool,cur
     let delta=replay_segment_alignment_us(&text,expected_audio)?;
     (current()&&TrimSourceStamp::read(snapshot).ok()==Some(stamp)).then_some(delta)
 }
+// An unaligned VFR replay request may begin between two real source
+// presentations. For an audio-bearing clip, start BOTH tracks at the first
+// admitted video sample in that same frozen request, not the earlier logical
+// cut that exposes audio with no corresponding picture. The excluded end,
+// selection ticket, source frames, and maximum duration are unchanged.
+// Silent exports retain their existing seek. Never move a cut to the next
+// close, extend it past the press, or accept a token startup picture.
+#[cfg(any(target_os="linux",test))]
+fn replay_export_cut(source:&ReplaySourceCoverage,begin:u64,end:u64,
+    first_segment_start:u64,expected_audio:bool)->Option<(u64,u64)>{
+    let requested=end.checked_sub(begin)?;
+    if requested==0 || requested>u64::from(DEFAULT_CLIP_DURATION_SECS)*1000{return None;}
+    let first=*source.pts_ms.first()?;
+    let last=*source.pts_ms.last()?;
+    if first<begin || first>last || last>=end{return None;}
+    let start=if expected_audio {
+        let lead=first.checked_sub(begin)?;
+        if lead>MAX_CAPTURE_GAP_MS || lead>requested/2{return None;}
+        first
+    } else {begin};
+    let offset=start.checked_sub(first_segment_start)?;
+    let duration=end.checked_sub(start)?;
+    (duration>0).then_some((offset,duration))
+}
+
 #[cfg(any(target_os="linux",test))]
 fn replay_shifted_us(base_ms:u64,delta:i64)->Option<u64>{
     let base=i64::try_from(base_ms).ok()?.checked_mul(1000)?;
@@ -7576,7 +7612,9 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         quota.check(used,1)?; // early worker hint only; final size is authoritative
         let begin=read.begin;let end=read.end;
         let length=end.checked_sub(begin).ok_or("Invalid replay interval")?;
-        let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
+        let first_segment_start=selected.first().ok_or("No closed replay fragments")?.start_ms;
+        let (offset,export_length)=replay_export_cut(&coverage,begin,end,first_segment_start,expected_audio)
+            .ok_or("Invalid replay start")?;
         let mut snapshots=Vec::new();
         for seg in &selected{
             if !current(){return Err("Recording publication authorization revoked");}
@@ -7629,7 +7667,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         let stage=work.path().join("tail.mp4");
         let offset=replay_microseconds_text(replay_shifted_us(offset,*prerolls.first().ok_or("Replay timing unavailable")?)
             .ok_or("Invalid replay start")?);
-        let duration=format!("{:.3}",length as f64/1000.0);
+        let duration=format!("{}.{:03}",export_length/1000,export_length%1000);
         let export_encoder=if encoder==VideoEncoder::V4l2{
             #[cfg(target_arch = "aarch64")]
             {
@@ -7674,7 +7712,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         let decoded=verify_video_decode(ffmpeg,probe,&stage,&current,true);
         if !current(){return Err("Recording publication authorization revoked");}
         let (mux_duration,decoded_frames)=decoded.ok_or("Replay output could not be decoded")?;
-        if !tail_output_duration_ok(mux_duration,length){return Err("Replay mux duration differs from requested captured interval");}
+        if !tail_output_duration_ok(mux_duration,export_length){return Err("Replay mux duration differs from requested captured interval");}
         let coverage=probe_replay_video_duration(probe,&stage,begin,end,decoded_frames,coverage,selected.len(),&current);
         if !current(){return Err("Recording publication authorization revoked");}
         let video=coverage.ok_or("Replay video does not cover the requested captured interval")?;
@@ -10007,6 +10045,109 @@ mod ui_w09_k3_scope_tests{
         assert!(!covered(47_760,0,240));
         assert!(!covered(48_240,240,0));
         assert!(!covered(i64::MAX,0,0));
+    }
+
+    // An exact 48 kHz packet witness, independent of nominal video cadence.
+    // No media or codec process; the last packet is the actual partial extent.
+    fn replay_audio_fixture(first: i64, end: i64) -> serde_json::Value {
+        use serde_json::json;
+        assert!(first < end);
+        let packets:Vec<_>=(first..end).step_by(1024).map(|pts|
+            json!({"stream_index":1,"pts":pts,"duration":(end-pts).min(1024),"flags":"K__"}))
+            .collect();
+        json!({"streams":[{"index":1,"codec_name":"aac","sample_rate":"48000",
+                           "channels":2,"time_base":"1/48000"}],"packets":packets})
+    }
+
+    #[test]
+    fn w52_replay_audio_follows_exclusive_end_of_real_vfr_last_picture() {
+        // Same actual captured window as the video proof. A VFR interval can
+        // hold the last admitted picture to the exact excluded source edge.
+        // In particular 29.850s is NOT the end of a 30s replay.
+        let origin_us=1_000_000i64;
+        let mut report=String::new();
+        let frames=(0..=29_850_000i64).step_by(50_000).count();
+        for relative in (0..=29_850_000i64).step_by(50_000) {
+            let pts=origin_us+relative;
+            let duration=if relative==29_850_000 {"0.150000"} else {"0.050000"};
+            let flags=if relative==0 {"K__"} else {"___"};
+            report.push_str(&format!("packet|pts_time={}.{:06}|duration_time={duration}|flags={flags}\n",
+                                     pts/1_000_000,pts%1_000_000));
+        }
+        report.push_str("format|start_time=1.000000\n");
+        let video=replay_output_video_coverage(&report,30_000,frames as u64).unwrap();
+        assert_eq!((video.first_us,video.last_pts_us,video.end_us,video.duration_ms),
+                   (1_000_000,30_850_000,31_000_000,30_000));
+        let first=48_000i64;
+        let end=31*48_000i64;
+        let test=|a,b|replay_aac_coverage(&replay_audio_fixture(a,b).to_string(),video);
+        assert_eq!(test(first,end),Some(()));
+        // Both of these previously passed despite leaving a final visible
+        // picture substantially without audio.
+        assert!(test(first,first+29_850*48).is_none());
+        assert!(test(first,first+29_800*48).is_none());
+        // Preserve exactly the existing bounded 62ms edge allowance, but
+        // spend it on actual in-window samples; one sample outside fails.
+        assert_eq!(test(first,end-62*48),Some(()));
+        assert!(test(first,end-62*48-1).is_none());
+        assert_eq!(test(first+30*48,end-32*48),Some(()));
+        assert!(test(first+30*48,end-32*48-1).is_none());
+        assert!(test(first-30*48,end-80*48).is_none());
+        assert!(test(first,end+22*48+1).is_none());
+        // A brief missing AAC packet may not be stitched over, stretched or
+        // counted as silence; video still has the identical complete window.
+        let mut hole=replay_audio_fixture(first,end);
+        hole["packets"].as_array_mut().unwrap().remove(701);
+        assert!(replay_aac_coverage(&hole.to_string(),video).is_none());
+    }
+
+    #[test]
+    fn w52_replay_av_cut_uses_first_captured_picture_without_moving_press_end() {
+        let source=|pts:&[u64]|ReplaySourceCoverage{pts_ms:pts.into()};
+        // Capture window begins inside a 110ms frame gap. Start both streams
+        // at the first included picture, not the leading audio-only 60ms.
+        // The original end is exclusive regardless of delayed audio/closure.
+        let mut pts:Vec<_>=(1_060..=30_960).step_by(50).collect();
+        pts.push(30_990);
+        let s=source(&pts);
+        assert_eq!(replay_export_cut(&s,1_000,31_000,900,true),Some((160,29_940)));
+        assert_eq!(replay_export_cut(&s,1_000,31_000,900,false),Some((100,30_000)));
+        let short=source(&[1_025,1_050,1_090]);
+        assert_eq!(replay_export_cut(&short,1_000,1_100,900,true),Some((125,75)));
+        let aligned=source(&[0,20,40,60,80]);
+        assert_eq!(replay_export_cut(&aligned,0,100,0,true),Some((0,100)));
+        let late=source(&[51,80]);
+        assert!(replay_export_cut(&late,0,100,0,true).is_none());
+        assert!(replay_export_cut(&source(&[151,200]),0,500,0,true).is_none());
+        assert!(replay_export_cut(&source(&[0,500]),0,500,0,true).is_none());
+        assert!(replay_export_cut(&source(&[]),0,500,0,true).is_none());
+        assert!(replay_export_cut(&s,1_000,31_001,900,true).is_none());
+    }
+
+    #[test]
+    fn w52_replay_audio_startup_window_requires_substantial_visible_samples() {
+        // Short startup, fractional seconds and nearly-full tails all use
+        // the clip's absolute shared sample clock, not a zeroed audio track.
+        for ms in [10i64,500,1_100,1_900,29_999,30_000] {
+            let video=ReplayVideoCoverage{first_us:2_000_000,
+                last_pts_us:2_000_000+(ms-1)*1000,end_us:2_000_000+ms*1000,
+                duration_ms:ms as u64};
+            let first=96_000i64;
+            let span=ms*48;
+            let end=first+span;
+            let check=|a,b|replay_aac_coverage(&replay_audio_fixture(a,b).to_string(),video);
+            assert_eq!(check(first,end),Some(()));
+            assert!(check(first,first+1).is_none());
+            assert!(check(end-1,end).is_none());
+            let edge=(62*48).min(span/2);
+            assert_eq!(check(first+edge,end),Some(()));
+            assert!(check(first+edge+1,end).is_none());
+            assert_eq!(check(first,end-edge),Some(()));
+            assert!(check(first,end-edge-1).is_none());
+            let aac_tail=(22*48).min(span/2);
+            assert_eq!(check(first,end+aac_tail),Some(()));
+            assert!(check(first,end+aac_tail+1).is_none());
+        }
     }
 
     #[test]
