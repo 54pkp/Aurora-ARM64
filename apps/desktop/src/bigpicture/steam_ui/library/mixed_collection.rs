@@ -199,12 +199,7 @@ mod native {
         if returning {bp.focus.take_press();bp.focus.suppress_drawer_pointer();}
         if plan.rows.is_empty() {
             if interactive {
-                bp.focus.take_press();
-                if bp.focus.current.is_some_and(|id|old.as_ref().is_some_and(|old|old.focused.is_some_and(|(prior,_)|prior==id))) {
-                    bp.focus.current=Some(collection_back_id(collection,Some(scope)));
-                    bp.focus.by_pointer=false;
-                }
-                ui.data_mut(|d|d.remove::<LibraryGridFocusObservation>(observation_key));
+                observe_empty_grid(bp,ui,model,Some(scope),observation_key,old);
             }
             let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-empty",false);
             let result=draw_empty_state(bp,ui,left,top,width,body,model,s,&mut activation);
@@ -230,6 +225,16 @@ mod native {
         let manual_tail=!bp.focus.moved&&old.as_ref().is_some_and(|old|old.manual_owner.is_some())
             &&{let sc=bp.scroller("page");(sc.pos-sc.target).abs()>0.5};
         let manual=reported_scroll||manual_tail;
+        // A typed row may return at a different ordinal. Only recover its
+        // original member identity; a new occupant is never an opener.
+        let empty_return=if interactive && quiet_grid_refill(bp,ui,input) {
+            old.as_ref().and_then(|old|old.after_empty(bp.focus.current,bp.focus.by_pointer))
+        } else {None};
+        if let Some(id)=empty_return {
+            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+            bp.focus.current=Some(if plan.index(id).is_some(){id}else{collection_back_id(collection,Some(scope))});
+            bp.focus.by_pointer=false;bp.focus.moved=false;
+        }
         let mut focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
         let old_removed=interactive&&focused.is_none()&&old.as_ref().and_then(|old|old.focused)
             .is_some_and(|(id,_)|bp.focus.current==Some(id));
@@ -239,11 +244,11 @@ mod native {
             bp.focus.by_pointer=false;bp.focus.moved=false;
             focused=None;
         }
-        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning {
+        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning&&empty_return.is_none() {
             packed.jump(focused.map(|(_,i)|i),input.rt,(body.height()/stride).floor().max(1.0) as usize)
         }else{None};
         let (recovering,manual_owner)=if interactive {
-            recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored)
+            recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored||empty_return.is_some())
         }else{(None,None)};
         if !model.search_open&&bp.focus.current.is_none(){bp.preferred=Some(plan.rows[0].focus);}
         let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",jump.is_some());
@@ -257,7 +262,7 @@ mod native {
             if qa.is_positive(){crate::bigpicture::qa_state::record_focus_label(r.focus,qa,name);}
             if recovering==Some(r.focus)&&manual&&hit.focused{bp.focus.moved=false;}
             let allowed=activation.allow(bp,ui,r.focus.with((&r.key,r.return_route)),hit_rect,body,&hit);
-            if allowed&&!restored&&!returning&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
+            if allowed&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
                 action=Some(LibraryAction::OpenCollectionMember{collection:collection.clone(),member:r.key.clone()});
                 if let Some(raw)=r.return_route {
                     ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
