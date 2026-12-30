@@ -4818,7 +4818,9 @@ fn power_sleep_policy_contract_round_trip_clamping_and_atomic_save() {
         inhibit_what: display_ergonomics::KeepAliveWhat::IdleAndSleep,
     };
     custom.save_to_path(&path).expect("save power_sleep_policy.json");
-    let loaded = PowerSleepPolicy::load_from_path(&path);
+    let loaded = PowerSleepPolicy::read_preference(&path)
+        .expect("read saved power_sleep_policy.json")
+        .expect("saved power_sleep_policy.json exists");
     assert_eq!(loaded, custom);
     let _ = std::fs::remove_dir_all(&dir);
 

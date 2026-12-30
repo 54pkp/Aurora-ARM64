@@ -1449,13 +1449,14 @@ mod tests {
         fs::write(&track, b"sentinel").unwrap();
         let a = scan(&album, || true).unwrap();
         assert_eq!(a.tracks.len(), 1);
-        assert!(a.file(&a.tracks[0]).is_ok());
+        assert!(a.file(&album, &a.tracks[0]).is_ok());
+        assert!(a.current_root(tmp.path()).is_err());
         let moved = album.join("old-data");
         fs::rename(&track, &moved).unwrap();
         symlink(&moved, &track).unwrap();
-        assert!(a.file(&a.tracks[0]).is_err());
+        assert!(a.file(&album, &a.tracks[0]).is_err());
         fs::remove_file(&track).unwrap();
         fs::write(&track, b"other").unwrap();
-        assert!(a.file(&a.tracks[0]).is_err());
+        assert!(a.file(&album, &a.tracks[0]).is_err());
     }
 }

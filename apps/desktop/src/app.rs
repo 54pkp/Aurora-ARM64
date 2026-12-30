@@ -10910,6 +10910,7 @@ impl ExitConfirmState {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct ExitFrameInput {
     back: bool,
     confirm: bool,
@@ -13503,6 +13504,8 @@ mod tests {
 
     #[test]
     fn m28g_library_sort_storage_readback_failure_restores_exact_owner_and_view() {
+        use super::LibrarySortReadback;
+
         let mut prefs = Prefs::default();
         let (owner, other) = (1001, 1002);
         let key = "fixture/view";
@@ -14075,13 +14078,14 @@ mod memory_trim_tests {
             assert!(dialog.re_review_notice);
             let input = dialog.read_frame(ui.ctx(), Some(&mut queue));
             assert!(!input.confirm, "re-review frame must disarm A/Enter");
+            // Compare alternative actions for the same frame without rereading input.
             assert_eq!(
-                input.action(dialog.focus, false, false, !changed),
+                input.clone().action(dialog.focus, false, false, !changed),
                 ExitDialogAction::KeepOpen
             );
             // Keeping Aurora in background/tray still works without blocking.
             assert_eq!(
-                input.action(dialog.focus, false, true, false),
+                input.clone().action(dialog.focus, false, true, false),
                 ExitDialogAction::HideToTray
             );
             // Staying in Aurora also still works.

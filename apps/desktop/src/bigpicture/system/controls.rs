@@ -6829,7 +6829,10 @@ impl SystemMonitor {
 
     #[cfg(test)]
     pub(crate) fn offline_test_monitor() -> Self {
-        Self { started: true, ..Default::default() }
+        // Keep the default monitor intact: struct update would move its shared state out of a Drop type.
+        let mut monitor = Self::default();
+        monitor.started = true;
+        monitor
     }
 
     #[cfg(test)]

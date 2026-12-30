@@ -1419,6 +1419,13 @@ pub(crate) mod friend_request;
 #[cfg(any(test, all(debug_assertions, feature = "desktop-chat-roster-test")))]
 #[doc(hidden)]
 pub mod desktop_chat_restore_fixture;
+// The desktop dev-dependency also builds tests with debug assertions disabled.
+// In that case expose only the fixed invite-cancel trace, not the fixture module.
+#[cfg(all(not(test), not(debug_assertions), feature = "desktop-chat-roster-test"))]
+mod desktop_chat_restore_fixture;
+#[cfg(any(test, feature = "desktop-chat-roster-test"))]
+#[doc(hidden)]
+pub use desktop_chat_restore_fixture::replay_invite_cancel;
 mod wishlist_sync;
 mod library;
 use wishlist_sync::Action as WishAction;

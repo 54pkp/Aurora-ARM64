@@ -19059,13 +19059,14 @@ mod tests {
                 for height in [320.0_f32, 360.0, 420.0] {
                     let root = tempfile::tempdir().unwrap();
                     let root_path = root.path().canonicalize().unwrap();
-                    let dir_path = location(&root_path, 42, 730).unwrap();
+                    let owner = 42;
+                    let dir_path = location(&root_path, owner, 730).unwrap();
                     std::fs::create_dir_all(&dir_path).unwrap();
                     let shot_name = "compact_target.png";
                     let shot_path = dir_path.join(shot_name);
                     std::fs::write(&shot_path, b"synthetic-delete-confirm").unwrap();
 
-                    let mut album = scan(&root_path, 42, 730, false, SortOrder::Newest)
+                    let mut album = scan(&root_path, owner, 730, false, SortOrder::Newest)
                         .unwrap()
                         .unwrap();
                     let meta = std::fs::symlink_metadata(&shot_path).unwrap();
@@ -19179,7 +19180,7 @@ mod tests {
                     assert!(vis1 && !pos1);
                     let (vis2, pos2, _, _) = run_frame(1.10, true, true);
                     assert!(vis2 && pos2, "Confirm delete must execute after review at height={height}, lang={lang:?}");
-                    assert!(album.delete_verified(std::ffi::OsStr::new(shot_name), fid, Some(fstamp)));
+                    assert!(album.delete_verified(std::ffi::OsStr::new(shot_name), fid, Some(fstamp), owner));
                     assert!(!shot_path.exists());
                 }
             });

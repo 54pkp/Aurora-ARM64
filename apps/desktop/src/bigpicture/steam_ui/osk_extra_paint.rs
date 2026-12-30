@@ -4,7 +4,12 @@
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Painter, Pos2, Rect, pos2, vec2};
 use std::sync::Arc;
 
-use crate::bigpicture::osk::CandidateBarStatus;
+/// Read-only status of the live candidate rail. The painter never owns
+/// or modifies the underlying Pinyin buffer or its actions.
+pub(crate) enum CandidateBarStatus<'a> {
+    Banner(&'a str),
+    Editing { spelling: &'a str, limit: Option<&'a str> },
+}
 
 /// Upper shifted sublabel opacity on idle `SteamDeckDefault` caps (`#FFFFFF @ 0.45`).
 pub(crate) const STEAM_OSK_SHIFT_LABEL_ALPHA: u8 = 115;

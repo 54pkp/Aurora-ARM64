@@ -1061,7 +1061,7 @@ mod tests{
     fn w52_reader_speaks_only_the_confirmed_value_of_the_painted_slider() {
         let mut cfg = AccessibilityConfig::default();
         let initial = ReaderSettings { enabled: true, ..Default::default() };
-        let scope = Scope { viewport: egui::ViewportId::ROOT, visit: 1, since: 2, in_game: false, wake: 0 };
+        let scope = Scope { viewport: egui::ViewportId::ROOT, visit: 1, since: 2, in_game: false, wake: 0, owner: None };
         for slider in Slider::ALL {
             for pct in [0, 28, 72, 100] {
                 let painted = slider.next(initial, ChoiceChange::Pick(pct)).unwrap();

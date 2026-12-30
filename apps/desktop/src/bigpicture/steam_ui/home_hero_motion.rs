@@ -2831,8 +2831,8 @@ mod tests {
     fn m28j_hero_occluded_minimized_and_invisible_ui_pause_without_hidden_repaints() {
         for mode in 0..3 {
             let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-            let mut gpu = std::collections::HashMap::new();
-            apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            apply_hero_texture_frame(&mut initial, &mut textures, &[]);
             let density = ctx.pixels_per_point();
             let size = vec2(640.0, 320.0) / density;
             for url in &urls {
@@ -2877,7 +2877,7 @@ mod tests {
                         )
                     })
                     .collect();
-                apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+                apply_hero_texture_frame(&mut out, &mut textures, &drawn);
                 (meshes, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
             };
             let normal = egui::ViewportInfo {
@@ -2934,8 +2934,8 @@ mod tests {
     fn m28j_hero_parked_background_game_refocus_preserves_pose_without_frame_jump() {
         for css in [1.0_f32, 1.42] {
             let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-            let mut gpu = std::collections::HashMap::new();
-            apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            apply_hero_texture_frame(&mut initial, &mut textures, &[]);
             let density = ctx.pixels_per_point();
             let size = vec2(640.0, 320.0) / density;
             for url in &urls[..2] {
@@ -2979,7 +2979,7 @@ mod tests {
                         )
                     })
                     .collect();
-                apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+                apply_hero_texture_frame(&mut out, &mut textures, &drawn);
                 (meshes, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
             };
             let _ = step(1.0, 0, true, vec![]);
@@ -3018,8 +3018,8 @@ mod tests {
     #[test]
     fn m28j_hero_covered_reduced_motion_toggle_with_late_target_avoids_black_flash() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let mut gpu = std::collections::HashMap::new();
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        apply_hero_texture_frame(&mut initial, &mut textures, &[]);
         let density = ctx.pixels_per_point();
         let size = vec2(640.0, 320.0) / density;
         let a = home_hero_uri(&urls[0], size, density);
@@ -3057,7 +3057,7 @@ mod tests {
                         .collect();
                 },
             );
-            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+            apply_hero_texture_frame(&mut out, &mut textures, &drawn);
             (uri, drawn, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
         };
 
@@ -3104,8 +3104,8 @@ mod tests {
     #[test]
     fn m28j_hero_discarded_pass_and_zero_alpha_tail_do_not_consume_state_or_repaint() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let mut gpu = std::collections::HashMap::new();
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        apply_hero_texture_frame(&mut initial, &mut textures, &[]);
         let density = ctx.pixels_per_point();
         let size = vec2(640.0, 320.0) / density;
         for url in &urls[..2] {
@@ -3152,7 +3152,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+            apply_hero_texture_frame(&mut out, &mut textures, &drawn);
             assert_eq!(pass0_checked, discard_first);
             (drawn, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
         };
