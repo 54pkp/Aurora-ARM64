@@ -783,178 +783,719 @@ class Syntax:
                 reported.update(consumers)
 
     def context_reentries(self, path: str):
-        """Only exact, witnessed egui Context receivers, not alias/dataflow analysis.
+        """Only exact, witnessed egui Context/Ui receivers and same-file helper calls.
 
-        Resolve a simple function parameter or local default constructor. Decline
-        ambiguous occurrences (including shadow patterns), deferred closures,
-        macro token trees and non-egui receivers rather than guessing.
+        Resolve proven egui::Context / egui::Ui parameters, local default
+        constructors, explicit same-origin borrows (such as ui.ctx()), and
+        unambiguous same-file helpers that synchronously read a Context getter
+        on a passed parameter. Decline ambiguous occurrences (including shadow
+        patterns), deferred closures, async helpers, macro token trees and
+        non-egui receivers rather than guessing.
         """
         t = self.t
 
-        def wrapper(start: int, read: int):
-            for op in self.ancestors(read):
-                if self.at(op) != "(" or self.at(op - 1) not in CONTEXT_WRITERS:
-                    continue
-                name = t[start]
-                if not self.seq(op - 3, name, ".") or self.at(op - 4) in {".", "::"}:
-                    continue
-                # These egui methods each take one immediately-invoked FnOnce.
-                bar = op + 1 + int(self.at(op + 1) == "move")
-                if (self.at(bar) != "|" or not IDENT.fullmatch(self.at(bar + 1))
-                        or self.at(bar + 1) == name or self.at(bar + 2) != "|"
-                        or bar + 3 > start):
-                    continue
-                yield op, bar + 3
+        @dataclass(frozen=True)
+        class FnInfo:
+            fn_tok: int
+            name: str
+            args: int
+            body: int
+            parent: int
+            mod: int
+            is_async: bool
+            param_by_name: dict[str, tuple[int, str | None, int]]
 
-        def function_body(use: int):
-            name = self.function[use]
-            if not name:
-                return None
-            scopes = set(self.ancestors(use))
-            for j in range(use - 1, -1, -1):
-                if not self.seq(j, "fn", name, "("):
-                    continue
-                args = j + 2
-                body = next((k for k in self.siblings(self.pair[args] + 1, use)
-                             if t[k] in {"{", ";"}), -1)
-                if body in scopes and self.at(body) == "{":
-                    return j, args, body
-            return None
+        @dataclass(frozen=True)
+        class ModInfo:
+            types_defined: frozenset[str]
+            values_defined: frozenset[str]
+            egui_shadowed: bool
+            has_super_glob: bool
+            other_glob: bool
+            use_clauses: tuple[tuple[int, tuple[str, ...]], ...]
 
-        def context_path(words: list[str], fn: int, at: int) -> bool:
-            if words not in (["egui", "::", "Context"], ["Context"]):
-                return False
-            # Never decide from the identifier "ctx" alone. For a bare type
-            # require its import in the declaring module. Decline conflicting
-            # visible imports/types, local modules named egui, and macro trees.
-            bare = len(words) == 1
-            module = self.parent[fn]
-            visible = {-1, *self.ancestors(at)}
-            imported = False
-            for scope in visible:
-                if scope != -1 and self.at(scope) != "{":
-                    continue
-                for j in self.siblings(scope + 1, self.pair.get(scope, len(t))):
-                    if (self.at(j) in {"mod", "type", "struct", "enum", "trait", "union"}
-                            and self.at(j + 1) in ({"egui", "Context"} if bare else {"egui"})):
-                        return False
-                    if self.at(j) != "use":
-                        continue
+        mod_cache: dict[int, ModInfo] = {}
+        type_cache: dict[tuple[int, int, str, bool], str | None] = {}
+
+        def is_mod_brace(scope: int) -> bool:
+            return scope == -1 or (
+                self.at(scope) == "{" and self.at(scope - 2) == "mod"
+                and bool(IDENT.fullmatch(self.at(scope - 1)))
+            )
+
+        def enclosing_module(pos: int) -> int:
+            for s in self.ancestors(pos):
+                if (self.at(s) == "{" and self.at(s - 2) == "mod"
+                        and IDENT.fullmatch(self.at(s - 1))):
+                    return s
+            return -1
+
+        def module_info(scope: int) -> ModInfo:
+            cached = mod_cache.get(scope)
+            if cached is not None:
+                return cached
+            types_defined: set[str] = set()
+            values_defined: set[str] = set()
+            egui_shadowed = False
+            has_super_glob = False
+            other_glob = False
+            use_clauses: list[tuple[int, tuple[str, ...]]] = []
+            for j in self.siblings(scope + 1, self.pair.get(scope, len(t))):
+                w = self.at(j)
+                if w in {"mod", "type", "struct", "enum", "trait", "union"}:
+                    decl = self.at(j + 1)
+                    if IDENT.fullmatch(decl):
+                        types_defined.add(decl)
+                        if decl == "egui":
+                            egui_shadowed = True
+                elif w in {"const", "static"}:
+                    decl = self.at(j + 1 + int(self.at(j + 1) == "mut"))
+                    if IDENT.fullmatch(decl):
+                        values_defined.add(decl)
+                elif w == "use":
                     end = next((k for k in self.siblings(j + 1, self.scope_end(j))
                                 if t[k] == ";"), j + 1)
-                    clause = t[j + 1:end]
-                    if "egui" in clause and (clause[-1:] == ["egui"] or "as" in clause and "egui" in clause[1:]):
-                        return False
-                    if not bare or "Context" not in clause and "*" not in clause:
+                    clause = tuple(t[j + 1:end])
+                    use_clauses.append((j, clause))
+                    if "egui" in clause and (
+                        clause[-1:] == ("egui",) or ("as" in clause and "egui" in clause[1:])
+                    ):
+                        egui_shadowed = True
+                    if "*" in clause:
+                        if clause == ("super", "::", "*"):
+                            has_super_glob = True
+                        else:
+                            other_glob = True
+            info = ModInfo(
+                frozenset(types_defined),
+                frozenset(values_defined),
+                egui_shadowed,
+                has_super_glob,
+                other_glob,
+                tuple(use_clauses),
+            )
+            mod_cache[scope] = info
+            return info
+
+        def egui_use_imports(use_pos: int, target: str) -> bool:
+            if self.seq(use_pos, "use", "egui", "::", target, ";"):
+                return True
+            if self.seq(use_pos, "use", "egui", "::", "{"):
+                return any(
+                    t[k] == target and self.at(k - 1) in {"{", ","} and self.at(k + 1) in {"}", ","}
+                    for k in self.siblings(use_pos + 4, self.pair[use_pos + 3])
+                )
+            return False
+
+        def egui_type_kind(words: list[str], fn_tok: int, at: int) -> str | None:
+            if words[:1] == ["::"] and len(words) > 2:
+                words = words[1:]
+            if words == ["egui", "::", "Context"]:
+                target, bare = "Context", False
+            elif words == ["Context"]:
+                target, bare = "Context", True
+            elif words == ["egui", "::", "Ui"]:
+                target, bare = "Ui", False
+            elif words == ["Ui"]:
+                target, bare = "Ui", True
+            else:
+                return None
+            # Cache by (enclosing module of fn, innermost block of `at`, target, bare).
+            mod = enclosing_module(fn_tok)
+            at_block = next((s for s in self.ancestors(at) if self.at(s) == "{"), -1)
+            ckey = (mod, at_block, target, bare)
+            if ckey in type_cache:
+                return type_cache[ckey]
+            result: str | None = None
+            visible = {-1, *(s for s in self.ancestors(at) if self.at(s) == "{")}
+            conflict = False
+            for scope in visible:
+                minfo = module_info(scope)
+                if minfo.egui_shadowed or (bare and target in minfo.types_defined):
+                    conflict = True
+                    break
+                if bare:
+                    for use_pos, clause in minfo.use_clauses:
+                        if target not in clause and "*" not in clause:
+                            continue
+                        if clause == ("super", "::", "*"):
+                            continue
+                        if not egui_use_imports(use_pos, target):
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+            if not conflict:
+                if not bare:
+                    result = "ctx" if target == "Context" else "ui"
+                else:
+                    cur = mod
+                    while True:
+                        minfo = module_info(cur)
+                        if any(egui_use_imports(use_pos, target) for use_pos, _ in minfo.use_clauses):
+                            result = "ctx" if target == "Context" else "ui"
+                            break
+                        if minfo.has_super_glob and not minfo.other_glob:
+                            if cur >= 0:
+                                cur = enclosing_module(cur)
+                                continue
+                            if target == "Ui":
+                                result = "super_ui"
+                        break
+            type_cache[ckey] = result
+            return result
+
+        # Single-pass index of all function definitions in this file.
+        all_fn_bodies: dict[int, FnInfo | None] = {}
+        free_fns_by_scope: dict[tuple[int, str], list[FnInfo]] = {}
+        free_fns: list[FnInfo] = []
+        for j, word in enumerate(t):
+            if word != "fn" or j + 1 >= len(t) or not IDENT.fullmatch(t[j + 1]):
+                continue
+            args = j + 2
+            if self.at(args) == "<":
+                gt = args + 1
+                pure_lifetimes = True
+                while gt < len(t) and t[gt] != ">":
+                    if t[gt] == "'" and IDENT.fullmatch(self.at(gt + 1)):
+                        gt += 2
+                    elif t[gt] in {",", ":"}:
+                        gt += 1
+                    else:
+                        pure_lifetimes = False
+                        break
+                args = gt + 1 if pure_lifetimes and self.at(gt) == ">" and self.at(gt + 1) == "(" else -1
+            if args < 0 or self.at(args) != "(":
+                body = next((k for k in self.siblings(j + 2, self.scope_end(j))
+                             if t[k] in {"{", ";"}), -1)
+                if body >= 0 and self.at(body) == "{":
+                    all_fn_bodies[body] = None
+                continue
+            body = next((k for k in self.siblings(self.pair[args] + 1, self.scope_end(j))
+                         if t[k] in {"{", ";"}), -1)
+            if body < 0 or self.at(body) != "{":
+                continue
+            param_by_name: dict[str, tuple[int, str | None, int]] = {}
+            has_self = False
+            p_start = args + 1
+            p_idx = 0
+            close_args = self.pair[args]
+            param_slices: list[tuple[int, int]] = []
+            for p in self.siblings(args + 1, close_args):
+                if t[p] == ",":
+                    if p_start < p:
+                        param_slices.append((p_start, p))
+                    p_start = p + 1
+            if p_start < close_args:
+                param_slices.append((p_start, close_args))
+            for p_s, p_e in param_slices:
+                if any(t[k] == "self" for k in range(p_s, p_e)):
+                    has_self = True
+                p = p_s + int(self.at(p_s) == "mut")
+                if p + 2 <= p_e and IDENT.fullmatch(self.at(p)) and self.at(p + 1) == ":":
+                    pname = self.at(p)
+                    ty = p + 2
+                    if self.at(ty) == "&":
+                        ty += 1
+                        if self.at(ty) == "'":
+                            ty += 2
+                        ty += int(self.at(ty) == "mut")
+                    kind = egui_type_kind(t[ty:p_e], j, p)
+                    param_by_name[pname] = (p_idx, kind, p)
+                p_idx += 1
+            finfo = FnInfo(
+                fn_tok=j,
+                name=t[j + 1],
+                args=args,
+                body=body,
+                parent=self.parent[j],
+                mod=enclosing_module(j),
+                is_async=(self.at(j - 1) == "async"),
+                param_by_name=param_by_name,
+            )
+            all_fn_bodies[body] = finfo
+            if not has_self and (is_mod_brace(finfo.parent) or finfo.parent in all_fn_bodies):
+                free_fns_by_scope.setdefault((finfo.parent, finfo.name), []).append(finfo)
+                free_fns.append(finfo)
+
+        def enclosing_fn(pos: int) -> FnInfo | None:
+            for s in self.ancestors(pos):
+                if s in all_fn_bodies:
+                    return all_fn_bodies[s]
+            return None
+
+        def is_lowercase_call_open(op: int) -> bool:
+            if self.at(op) != "(":
+                return False
+            end = op - 1
+            if self.at(end) == ">":
+                depth = 1
+                end -= 1
+                while end >= 0 and depth:
+                    depth += int(self.at(end) == ">") - int(self.at(end) == "<")
+                    if depth:
+                        end -= 1
+                if depth or not self.seq(end - 1, "::", "<"):
+                    return False
+                end -= 2
+            callee = self.at(end)
+            if not IDENT.fullmatch(callee) or self.at(end - 1) == "fn":
+                return False
+            return self.at(end - 1) == "." or callee[0].islower() or callee[0] == "_"
+
+        def var_unshadowed(name: str, start: int, target: int, body: int) -> bool:
+            enclosing = set(self.ancestors(target))
+            for k in range(start, target):
+                if t[k] != name:
+                    continue
+                if self.at(k - 1) in {".", "::"}:
+                    continue
+                if self.at(k + 1) == "=" and not self.declaration(k):
+                    return False
+                if self.seq(k - 2, "&", "mut"):
+                    return False
+                if self.at(k + 1) == "." and self.at(k - 1) not in {"let", "mut", "for"}:
+                    continue
+                if (self.at(k - 1) == "=" and self.at(k + 1) == ";") or (
+                    self.seq(k - 2, "=", "&") and self.at(k + 1) == ";"
+                ):
+                    continue
+                par = self.parent[k]
+                if par >= 0 and is_lowercase_call_open(par):
+                    prev = k - 1 if self.at(k - 1) == "&" else k
+                    if self.at(prev - 1) in {"(", ","} and self.at(k + 1) in {",", ")"}:
                         continue
-                    direct = self.seq(j, "use", "egui", "::", "Context", ";")
-                    group = self.seq(j, "use", "egui", "::", "{") and any(
-                        t[k] == "Context" and self.at(k - 1) in {"{", ","} and self.at(k + 1) in {"}", ","}
-                        for k in self.siblings(j + 4, self.pair[j + 3]))
-                    if scope != module or not (direct or group):
-                        return False
-                    imported = True
-            return imported if bare else True
+                closed = False
+                for anc in self.ancestors(k):
+                    if anc <= body or anc in enclosing:
+                        break
+                    if is_lowercase_call_open(anc):
+                        closed = True
+                        break
+                    if self.at(anc) == "{":
+                        head = t[self.statement_start(anc):anc]
+                        if (head and head[0] in {"if", "else", "while", "for", "loop", "match", "unsafe"}) or self.at(anc - 1) == "=>":
+                            closed = True
+                            break
+                if closed:
+                    continue
+                return False
+            return True
+
+        def resolve_var(info: FnInfo, name: str, pos: int) -> tuple[str, int, int] | None:
+            scopes = set(self.ancestors(pos))
+            binding: tuple[str, int, int] | None = None
+            if name in info.param_by_name:
+                _, kind, p_pos = info.param_by_name[name]
+                if kind is not None:
+                    binding = (kind, p_pos, info.body + 1)
+            enclosing_blocks = sorted(s for s in scopes if s >= info.body and self.at(s) == "{")
+            for blk in enclosing_blocks:
+                limit = min(pos, self.pair[blk])
+                for i in self.siblings(blk + 1, limit):
+                    if t[i] != "let":
+                        continue
+                    pat_end = self.pattern_end(i)
+                    if pat_end >= limit:
+                        continue
+                    lhs = t[i + 1:pat_end]
+                    if name not in lhs:
+                        continue
+                    stmt_end = next((p for p in self.siblings(pat_end, self.pair[blk]) if t[p] == ";"), -1)
+                    if stmt_end < 0 or stmt_end >= pos or lhs not in ([name], ["mut", name]):
+                        binding = None
+                        continue
+                    eq = pat_end
+                    ann_kind = None
+                    if self.at(eq) == ":":
+                        ty_start = eq + 1
+                        eq = next((p for p in self.siblings(ty_start, stmt_end) if t[p] == "="), -1)
+                        if eq > ty_start:
+                            ty = ty_start
+                            if self.at(ty) == "&":
+                                ty += 1
+                                if self.at(ty) == "'":
+                                    ty += 2
+                                ty += int(self.at(ty) == "mut")
+                            ann_kind = egui_type_kind(t[ty:eq], info.fn_tok, i)
+                    if eq < 0 or self.at(eq) != "=":
+                        binding = None
+                        continue
+                    rhs = t[eq + 1:stmt_end]
+                    if rhs[-4:] == ["::", "default", "(", ")"] and egui_type_kind(rhs[:-4], info.fn_tok, i) == "ctx":
+                        binding = ("ctx", i, stmt_end + 1)
+                    elif len(rhs) == 5 and rhs[1:] == [".", "ctx", "(", ")"] and IDENT.fullmatch(rhs[0]):
+                        src = resolve_var(info, rhs[0], eq + 1)
+                        if src is not None and src[0] == "ui":
+                            binding = ("ctx", src[1], stmt_end + 1)
+                        else:
+                            binding = None
+                    elif len(rhs) in (1, 2) and (len(rhs) == 1 or rhs[0] == "&") and IDENT.fullmatch(rhs[-1]):
+                        src = resolve_var(info, rhs[-1], eq + 1)
+                        if src is not None and src[0] in {"ctx", "ui"}:
+                            binding = (src[0], src[1], stmt_end + 1)
+                        else:
+                            binding = None
+                    elif ann_kind in {"ctx", "ui"}:
+                        binding = (ann_kind, i, stmt_end + 1)
+                    else:
+                        binding = None
+            if binding is None:
+                return None
+            if not var_unshadowed(name, binding[2], pos, info.body):
+                return None
+            return binding
 
         def typed_arg(args: int, name: str):
             return next((i for i in self.siblings(args + 1, self.pair[args])
                          if self.seq(i, name, ":")), None)
 
-        def proven(fn: int, args: int, body: int, name: str, lock: int, read: int) -> bool:
-            # No generic type parameters/where clauses that can hide Context.
-            arg = typed_arg(args, name)
-            first = body + 1
-            known = False
-            if arg is not None:
-                ty = arg + 2
-                if self.at(ty) == "&":
-                    ty += 1
-                    if self.at(ty) == "'":
-                        ty += 2
-                    ty += int(self.at(ty) == "mut")
-                end = ty
-                while end < self.pair[args] and self.at(end) != ",":
-                    end += 1
-                known = context_path(t[ty:end], fn, arg)
-            scopes = set(self.ancestors(lock))
-            for i in range(body + 1, lock):
-                if t[i] != "let" or self.parent[i] not in scopes:
-                    continue
-                k = i + 1 + int(self.at(i + 1) == "mut")
-                if not self.seq(k, name, "="):
-                    continue
-                for size in (1, 3):
-                    if (self.seq(k + 2 + size, "::", "default", "(", ")", ";")
-                            and context_path(t[k + 2:k + 2 + size], fn, k)):
-                        known, first = True, k + 7 + size
-            if not known:
-                return False
-            # Every other spelling of the name before the getter must itself
-            # be an evident *use*, never a local, closure, or match binding.
-            # Accept standalone function calls such as Popup::close_all(ctx).
-            for k in range(first, read):
-                if t[k] != name or self.at(k + 1) == ".":
-                    continue
-                par = self.parent[k]
-                if self.at(par) == "(" and self.seq(self.pair[par], ")", ";"):
-                    prefix = t[self.statement_start(par):par]
-                    if self.simple_path(prefix):
+        def immediate(first: int, target: int, args: int, body: int) -> bool:
+            # A nested unproved closure, async block, nested fn, or macro may
+            # defer evaluation past the lock. The frozen framegen case evaluates
+            # Option::filter synchronously in an if-let; only accept its literal
+            # callback on a named Option arg.
+            chain = list(self.ancestors(target))
+            for anc in chain:
+                if anc < first:
+                    break
+                if self.at(anc - 1) == "!" or self.at(anc - 2) == "!":
+                    return False
+                if anc > body and anc in all_fn_bodies:
+                    return False
+            # Walk each enclosing scope from `first` down to `target`, checking
+            # only the current statement/argument segment that directly wraps `target`.
+            first_scope = self.parent[first] if first < len(t) else -1
+            scopes = [s for s in reversed(chain) if s >= first_scope]
+            for idx, scope in enumerate(scopes):
+                child = scopes[idx + 1] if idx + 1 < len(scopes) else target
+                seg_start = max(first, scope + 1)
+                for p in self.siblings(seg_start, child):
+                    if t[p] in {";", ",", "=>"}:
+                        seg_start = p + 1
+                skip_to = -1
+                for j in self.siblings(seg_start, child):
+                    if j < skip_to:
                         continue
-                return False
+                    w = t[j]
+                    if w in {"fn", "async"}:
+                        return False
+                    if w == "||":
+                        prev = self.at(j - 1)
+                        if prev == "move" or prev in {"(", "[", "{", ",", ";", "=", "=>", ":", "return", "break", "yield"}:
+                            return False
+                    elif w == "|":
+                        prev = self.at(j - 1)
+                        if not (prev == "move" or prev in {"(", "[", "{", ",", ";", "=", "=>", ":", "return", "break", "yield"}):
+                            continue
+                        k = j - 4
+                        if (self.seq(k + 1, ".", "filter", "(", "|")
+                                and IDENT.fullmatch(self.at(j + 1)) and self.at(j + 2) == "|"):
+                            opt = self.at(k)
+                            arg = typed_arg(args, opt)
+                            before = k - 7 if (self.seq(k - 7, "if", "let", "Some", "(")
+                                               and self.seq(k - 2, ")", "=")) else -1
+                            if (before >= 0 and arg is not None
+                                    and self.seq(arg + 2, "Option", "<")
+                                    and opt not in t[body + 1:before]):
+                                skip_to = j + 3
+                                continue
+                        return False
             return True
 
-        def immediate(first: int, read: int, args: int, body: int) -> bool:
-            # A nested unproved closure may be deferred past the lock. The
-            # frozen framegen case evaluates Option::filter synchronously in an
-            # if-let; only accept its literal callback on a named Option arg.
-            closing = set()
-            for j in range(first, read):
-                if j in closing or t[j] not in {"|", "||", "fn", "async", "!"}:
-                    continue
-                if t[j] == "!" and self.at(j + 1) not in OPEN:
-                    continue
-                k = j - 4
-                if (t[j] != "|" or not self.seq(k + 1, ".", "filter", "(", "|")
-                        or not IDENT.fullmatch(self.at(j + 1)) or self.at(j + 2) != "|"):
-                    return False
-                opt = self.at(k)
-                arg = typed_arg(args, opt)
-                # A pattern binding is not in scope in its own scrutinee.
-                before = k
-                if (self.seq(k - 7, "if", "let", "Some", "(")
-                        and self.seq(k - 2, ")", "=")):
-                    before -= 7
-                else:
-                    return False
-                if (arg is None or not self.seq(arg + 2, "Option", "<")
-                        or opt in t[body + 1:before]):
-                    return False
-                closing.add(j + 2)
-            return True
+        def call_args(call_op: int) -> list[tuple[int, int]]:
+            close = self.pair[call_op]
+            out: list[tuple[int, int]] = []
+            start = call_op + 1
+            for p in self.siblings(call_op + 1, close):
+                if t[p] == ",":
+                    if start < p:
+                        out.append((start, p))
+                    start = p + 1
+            if start < close:
+                out.append((start, close))
+            return out
 
-        for i, word in enumerate(t):
-            if word not in CONTEXT_GETTERS or not self.seq(i - 1, ".", word, "(", ")"):
-                continue
-            start = i - 2
-            name = self.at(start)
-            if not IDENT.fullmatch(name) or self.at(start - 1) in {".", "::"}:
-                continue
-            for op, first in wrapper(start, i):
+        def arg_source(caller: FnInfo, a_start: int, a_end: int) -> tuple[str, int, str] | None:
+            words = t[a_start:a_end]
+            if len(words) in (1, 2) and (len(words) == 1 or words[0] == "&") and IDENT.fullmatch(words[-1]):
+                res = resolve_var(caller, words[-1], a_end - 1)
+                if res is not None and res[0] in {"ctx", "ui"}:
+                    return res[0], res[1], words[-1]
+            elif len(words) == 5 and words[1:] == [".", "ctx", "(", ")"] and IDENT.fullmatch(words[0]):
+                res = resolve_var(caller, words[0], a_start)
+                if res is not None and res[0] in {"ui", "super_ui"}:
+                    return "ctx", res[1], words[0]
+            return None
+
+        def module_has_name_import(mod: int, name: str) -> bool:
+            minfo = module_info(mod)
+            if name in minfo.values_defined:
+                return True
+            for _, clause in minfo.use_clauses:
+                if clause == ("super", "::", "*"):
+                    continue
+                if name in clause or "*" in clause:
+                    return True
+            return False
+
+        def resolve_callee(caller: FnInfo, callee_tok: int) -> tuple[int, FnInfo] | None:
+            if self.at(callee_tok - 1) == ".":
+                return None
+            name = t[callee_tok]
+            if self.seq(callee_tok - 2, "self", "::") and self.at(callee_tok - 3) not in {".", "::"}:
+                if module_has_name_import(caller.mod, name):
+                    return None
+                defs = free_fns_by_scope.get((caller.mod, name), [])
+                return (callee_tok - 2, defs[0]) if len(defs) == 1 else None
+            if self.seq(callee_tok - 2, "super", "::") and self.at(callee_tok - 3) not in {".", "::"}:
+                if caller.mod < 0:
+                    return None
+                parent_mod = enclosing_module(caller.mod)
+                if module_has_name_import(parent_mod, name):
+                    return None
+                defs = free_fns_by_scope.get((parent_mod, name), [])
+                return (callee_tok - 2, defs[0]) if len(defs) == 1 else None
+            if self.at(callee_tok - 1) == "::":
+                return None
+            # Bare call: decline if shadowed by caller parameter or local let.
+            if name in caller.param_by_name:
+                return None
+            enclosing_blocks = sorted(s for s in self.ancestors(callee_tok) if s >= caller.body and self.at(s) == "{")
+            for blk in enclosing_blocks:
+                limit = min(callee_tok, self.pair[blk])
+                for i in self.siblings(blk + 1, limit):
+                    if t[i] == "let" and name in t[i + 1:self.pattern_end(i)]:
+                        return None
+            for blk in reversed(enclosing_blocks):
+                defs = free_fns_by_scope.get((blk, name), [])
+                if len(defs) == 1:
+                    return callee_tok, defs[0]
+                if len(defs) > 1:
+                    return None
+            cur = caller.mod
+            while True:
+                if module_has_name_import(cur, name):
+                    return None
+                defs = free_fns_by_scope.get((cur, name), [])
+                if len(defs) == 1:
+                    return callee_tok, defs[0]
+                if len(defs) > 1:
+                    return None
+                minfo = module_info(cur)
+                if cur >= 0 and minfo.has_super_glob and not minfo.other_glob:
+                    cur = enclosing_module(cur)
+                    continue
+                return None
+
+        def ctx_receiver(dot_pos: int) -> tuple[str, int, bool] | None:
+            """Match `name.` or `name.ctx().` whose trailing dot is at `dot_pos`."""
+            if (dot_pos >= 5 and self.seq(dot_pos - 4, ".", "ctx", "(", ")")
+                    and IDENT.fullmatch(self.at(dot_pos - 5)) and self.at(dot_pos - 6) not in {".", "::"}):
+                return self.at(dot_pos - 5), dot_pos - 5, True
+            if (dot_pos >= 1 and IDENT.fullmatch(self.at(dot_pos - 1))
+                    and self.at(dot_pos - 2) not in {".", "::"}):
+                return self.at(dot_pos - 1), dot_pos - 1, False
+            return None
+
+        # Compute same-file helper summaries: fn.body -> {param_idx: (chain, getter_word, getter_label, param_kind)}.
+        summary: dict[int, dict[int, tuple[tuple[str, ...], str, str, str]]] = {}
+        summary_fn_names: set[str] = set()
+        candidate_helpers = [
+            f for f in free_fns
+            if not f.is_async and any(k in {"ctx", "ui"} for _, k, _ in f.param_by_name.values())
+        ]
+        # Pass 1: direct synchronous getters inside each candidate helper.
+        for finfo in candidate_helpers:
+            origin_to_param = {
+                p_pos: (p_idx, p_kind)
+                for p_idx, p_kind, p_pos in finfo.param_by_name.values()
+                if p_kind in {"ctx", "ui"}
+            }
+            end = self.pair[finfo.body]
+            for i in range(finfo.body + 1, end):
+                word = t[i]
+                if word not in CONTEXT_GETTERS or not self.seq(i - 1, ".", word, "(", ")"):
+                    continue
+                if enclosing_fn(i) is not finfo:
+                    continue
+                recv = ctx_receiver(i - 1)
+                if recv is None:
+                    continue
+                recv_var, recv_start, recv_via_ctx = recv
+                res = resolve_var(finfo, recv_var, recv_start)
+                if res is None:
+                    continue
+                r_kind, r_origin, _ = res
+                if (recv_via_ctx and r_kind != "ui") or (not recv_via_ctx and r_kind != "ctx"):
+                    continue
+                param = origin_to_param.get(r_origin)
+                if param is None:
+                    continue
+                p_idx, p_kind = param
+                if p_idx in summary.get(finfo.body, ()):
+                    continue
+                if not immediate(finfo.body + 1, recv_start, finfo.args, finfo.body):
+                    continue
+                getter_label = f"{recv_var}.ctx().{word}()" if recv_via_ctx else f"{recv_var}.{word}()"
+                summary.setdefault(finfo.body, {})[p_idx] = ((), word, getter_label, p_kind)
+                summary_fn_names.add(finfo.name)
+
+        # Pass 2: bounded transitive same-file helper propagation (depth up to 4).
+        for _ in range(4):
+            if not summary_fn_names:
+                break
+            changed = False
+            for finfo in candidate_helpers:
+                origin_to_param = {
+                    p_pos: (p_idx, p_kind)
+                    for p_idx, p_kind, p_pos in finfo.param_by_name.values()
+                    if p_kind in {"ctx", "ui"}
+                }
+                existing = summary.get(finfo.body, {})
+                if len(existing) == len(origin_to_param):
+                    continue
+                end = self.pair[finfo.body]
+                for i in range(finfo.body + 1, end):
+                    if t[i] not in summary_fn_names or self.at(i + 1) != "(" or self.at(i - 1) in {".", "fn"}:
+                        continue
+                    if enclosing_fn(i) is not finfo:
+                        continue
+                    cal = resolve_callee(finfo, i)
+                    if cal is None:
+                        continue
+                    call_start, callee = cal
+                    if callee.body == finfo.body or callee.body not in summary:
+                        continue
+                    if not immediate(finfo.body + 1, call_start, finfo.args, finfo.body):
+                        continue
+                    callee_sum = summary[callee.body]
+                    for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
+                        if a_idx not in callee_sum:
+                            continue
+                        chain, g_word, getter_label, expected_kind = callee_sum[a_idx]
+                        src = arg_source(finfo, a_start, a_end)
+                        if src is None or src[0] != expected_kind:
+                            continue
+                        param = origin_to_param.get(src[1])
+                        if param is None:
+                            continue
+                        p_idx, p_kind = param
+                        if p_idx not in summary.get(finfo.body, ()):
+                            summary.setdefault(finfo.body, {})[p_idx] = (
+                                (callee.name, *chain), g_word, getter_label, p_kind
+                            )
+                            summary_fn_names.add(finfo.name)
+                            changed = True
+            if not changed:
+                break
+
+        def enclosing_writers(pos: int):
+            for op in self.ancestors(pos):
+                if self.at(op) != "(" or self.at(op - 1) not in CONTEXT_WRITERS or self.at(op - 2) != ".":
+                    continue
                 if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(op)):
                     continue
-                frame = function_body(op)
-                if frame is None:
+                bar = op + 1 + int(self.at(op + 1) == "move")
+                if (self.at(bar) != "|" or not IDENT.fullmatch(self.at(bar + 1))
+                        or self.at(bar + 2) != "|" or bar + 3 > pos):
                     continue
-                fn, args, body = frame
-                if (proven(fn, args, body, name, op, start)
-                        and immediate(first, start, args, body)):
-                    # Stable per getter/writer/function; unrelated edits inside
-                    # the closure must not make existing debt look new.
-                    f = self.evidence(start, i + 3, "context-write-reentry", path, i)
-                    writer = self.at(op - 1)
+                closure_param = self.at(bar + 1)
+                recv = ctx_receiver(op - 2)
+                if recv is None:
+                    continue
+                lock_var, lock_start, lock_via_ctx = recv
+                if closure_param == lock_var:
+                    continue
+                yield op, bar + 3, self.at(op - 1), lock_var, lock_via_ctx, lock_start, closure_param
+
+        for i, word in enumerate(t):
+            # Case 1: direct Context getter inside a write-lock callback.
+            if word in CONTEXT_GETTERS and self.seq(i - 1, ".", word, "(", ")"):
+                recv = ctx_receiver(i - 1)
+                if recv is None:
+                    continue
+                recv_var, recv_start, recv_via_ctx = recv
+                for op, first, writer, lock_var, lock_via_ctx, lock_start, closure_param in enclosing_writers(recv_start):
+                    if closure_param == recv_var:
+                        continue
+                    caller = enclosing_fn(op)
+                    if caller is None or enclosing_fn(i) is not caller:
+                        continue
+                    lock_res = resolve_var(caller, lock_var, lock_start)
+                    recv_res = resolve_var(caller, recv_var, recv_start)
+                    if lock_res is None or recv_res is None or lock_res[1] != recv_res[1]:
+                        continue
+                    if lock_via_ctx and lock_res[0] != "ui":
+                        continue
+                    if not lock_via_ctx and lock_res[0] not in {"ctx", "ui"}:
+                        continue
+                    if recv_via_ctx and recv_res[0] != "ui":
+                        continue
+                    if not recv_via_ctx and recv_res[0] != "ctx":
+                        continue
+                    if not immediate(first, recv_start, caller.args, caller.body):
+                        continue
+                    f = self.evidence(recv_start, i + 3, "context-write-reentry", path, i)
+                    lock_label = f"{lock_var}.ctx().{writer}" if lock_via_ctx else f"{lock_var}.{writer}"
+                    read_label = f"{recv_var}.ctx().{word}()" if recv_via_ctx else f"{recv_var}.{word}()"
                     yield Finding(path, f.line, f.code, writer + ":" + f.signature,
-                                  f"{name}.{writer}(...) -> {name}.{word}()")
+                                  f"{lock_label}(...) -> {read_label}")
                     break
+            # Case 2: same-file helper call passing the locked Context/Ui into a synchronous getter.
+            elif word in summary_fn_names and self.at(i + 1) == "(" and self.at(i - 1) not in {".", "fn"}:
+                for op, first, writer, lock_var, lock_via_ctx, lock_start, closure_param in enclosing_writers(i):
+                    if closure_param == word:
+                        continue
+                    caller = enclosing_fn(op)
+                    if caller is None or enclosing_fn(i) is not caller:
+                        continue
+                    cal = resolve_callee(caller, i)
+                    if cal is None:
+                        continue
+                    call_start, callee = cal
+                    if call_start < first or callee.body not in summary:
+                        continue
+                    lock_res = resolve_var(caller, lock_var, lock_start)
+                    if lock_res is None:
+                        continue
+                    lock_kind, lock_origin, _ = lock_res
+                    if lock_via_ctx and lock_kind not in {"ui", "super_ui"}:
+                        continue
+                    if not lock_via_ctx and lock_kind not in {"ctx", "ui"}:
+                        continue
+                    if not immediate(first, call_start, caller.args, caller.body):
+                        continue
+                    callee_sum = summary[callee.body]
+                    emitted = False
+                    for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
+                        if a_idx not in callee_sum:
+                            continue
+                        chain, g_word, getter_label, expected_kind = callee_sum[a_idx]
+                        src = arg_source(caller, a_start, a_end)
+                        if src is None:
+                            continue
+                        supplied_kind, arg_origin, arg_var = src
+                        if closure_param == arg_var or arg_origin != lock_origin or supplied_kind != expected_kind:
+                            continue
+                        if lock_kind == "super_ui" and not (
+                            expected_kind == "ctx" and t[a_start:a_end] == [arg_var, ".", "ctx", "(", ")"]
+                        ):
+                            continue
+                        sig_tokens = [caller.name, writer, *t[call_start:i + 1], *t[a_start:a_end], *chain, g_word]
+                        signature = writer + ":" + hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
+                        lock_label = f"{lock_var}.ctx().{writer}" if lock_via_ctx else f"{lock_var}.{writer}"
+                        chain_label = " -> ".join(f"{fn_name}(...)" for fn_name in (callee.name, *chain))
+                        yield Finding(
+                            path,
+                            self.tokens[i].line,
+                            "context-write-reentry",
+                            signature,
+                            f"{lock_label}(...) -> {chain_label} -> {getter_label}",
+                        )
+                        emitted = True
+                    if emitted:
+                        break
 
     def scan(self, path: str) -> list[Finding]:
         findings = []

@@ -68,7 +68,9 @@ explicit mutable-cache capture.
 
 Read the viewport ID and frame or pass counters before entering a
 `Context::data_mut` callback. Accessing the same Context there, including
-through `finish_frame`, can deadlock. Finish the frame after the callback
+through `finish_frame`, can deadlock. Avoid indirect reentry as well: compute
+keys or metadata from any helper that takes the same `Context` or `Ui` before
+entering the write-lock callback. Finish the frame after the callback
 returns. When a helper spans multiple frames, pass it the existing cache
 by mutable reference. For image regressions, inspect the texture on the
 rectangle's brush and check the resulting mesh or pixels after tessellation.
