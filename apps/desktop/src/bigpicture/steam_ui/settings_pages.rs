@@ -5924,7 +5924,8 @@ mod row_renderer {
                             continue;
                         }
                         if section == OVERLAY && steam_launcher && super::in_game::screenshot_heading(&label, &value) {
-                            let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+                            // The first Hotkeys band follows the page title, not another card.
+                            let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, index == 0);
                             settings_paint::paint_section_subheader(&q, heading, &label,
                                 w::font_medium(16.0 * control_scale), control_scale);
                             y = heading.bottom();
