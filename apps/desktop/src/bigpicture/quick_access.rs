@@ -2266,6 +2266,7 @@ struct NativeQamBookmark {
 pub(super) struct NativeQamNavigation {
     tab: SteamRailTab,
     row: Option<(ManagedHudSession, NativeQamBookmark)>,
+    discussion: Option<help_discussions::host::Resume>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2422,6 +2423,9 @@ impl NativeQamWindowScope {
 
     pub(super) fn remember(self, ctx: &egui::Context, mut nav: NativeQamNavigation) {
         nav.row = nav.row.filter(|(game, _)| self.game == Some(*game));
+        if nav.tab != SteamRailTab::Help || self.game.is_none() {
+            nav.discussion = None;
+        }
         let key = Self::key(ctx);
         ctx.data_mut(|data| {
             data.insert_temp(key.with("scope"), self);
@@ -2480,7 +2484,7 @@ fn w38_native_qam_remembers_only_the_rail_tab_in_the_current_root_window() {
     let scope = NativeQamWindowScope {
         owner: 7, login: 3, launch_epoch: 8, wake: 1, viewport: egui::ViewportId::ROOT, game: None,
     };
-    scope.remember(&root, NativeQamNavigation { tab: SteamRailTab::Help, row: None });
+    scope.remember(&root, NativeQamNavigation { tab: SteamRailTab::Help, row: None, discussion: None });
     assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)).map(|nav| nav.tab), Some(SteamRailTab::Help));
     assert_eq!(NativeQamWindowScope::recall(&other_window, Some(scope)), None);
     let mut fresh = QuickAccess::new(1.0, Section::System);
@@ -2508,7 +2512,7 @@ fn w52_native_qam_recall_is_ephemeral_and_retires_on_scope_change() {
         owner: game.owner, login: game.login, launch_epoch: game.launch_epoch, wake: game.wake,
         viewport: egui::ViewportId::ROOT, game: Some(game),
     };
-    let nav = NativeQamNavigation { tab: SteamRailTab::Settings,
+    let nav = NativeQamNavigation { tab: SteamRailTab::Settings, discussion: None,
         row: Some((game, NativeQamBookmark { id: qa_id("volume"),
             binding: NativeQamBinding::Device(71), position: 0.4 })) };
     for stale in [
@@ -2606,7 +2610,7 @@ fn w52_native_qam_recall_toggle_reversal_retires_pending_confirm_and_old_release
     drawer.steam_mode = true;
     assert!(drawer.native_recall.is_none() && drawer.pending_sound.is_none());
     let game = w52_qam_recall_game();
-    let nav = NativeQamNavigation { tab: SteamRailTab::Performance,
+    let nav = NativeQamNavigation { tab: SteamRailTab::Performance, discussion: None,
         row: Some((game, NativeQamBookmark { id: qa_id("perf-profile-overlay"),
             binding: NativeQamBinding::Stock, position: 0.4 })) };
     for step in 0..3 {
@@ -3713,6 +3717,7 @@ pub struct QuickAccess {
     visit: u64,
     report: help_report::Flow,
     group_visit: help_discussions::host::Host,
+    discussion_recall: Option<help_discussions::host::Resume>,
     native_group_authority: Option<NativeGroupAuthority>,
     last_wake_epoch: u64,
 }
@@ -3854,6 +3859,7 @@ impl QuickAccess {
             visit: 1,
             report: help_report::Flow::default(),
             group_visit: help_discussions::host::Host::default(),
+            discussion_recall: None,
             native_group_authority: None,
             last_wake_epoch: current_wake_epoch(),
         }
@@ -4392,6 +4398,10 @@ impl QuickAccess {
     }
 
     fn leave_current_section(&mut self) {
+        // This is a local route change, unlike the first owner observation
+        // or a transient focus reset during a native reopening. Those retire
+        // only the live reader, not the still-unadmitted ROOT navigation hint.
+        self.discussion_recall = None;
         if self.friend_cache.lobby.retire() {
             let friends=&mut self.sections[Section::Friends.index()];
             friends.focus.current=Some(qa_id("friends-page"));
@@ -4509,6 +4519,7 @@ impl QuickAccess {
     pub(super) fn restore_native_navigation(&mut self, nav: NativeQamNavigation) {
         if !self.steam_mode || !self.steam_rail_tabs().contains(&nav.tab) { return; }
         self.restore_native_tab(nav.tab);
+        self.discussion_recall = if nav.tab == SteamRailTab::Help { nav.discussion } else { None };
         if let Some((game, bookmark)) = nav.row {
             self.native_recall = Some(NativeQamRecall { tab: nav.tab, game, bookmark, staged: false });
             self.reopening_input = true;
@@ -8618,7 +8629,8 @@ fn show_with_geometry(
                 focus: qa_id("help-report-discussions"), scroll: section.scroll.pos, manual: true,
             };
             if let Some(entry)=group_entry_scope {
-                drawer.group_visit.open_scoped(origin,entry);
+                let recall = drawer.discussion_recall.take();
+                drawer.group_visit.open_with_history(origin, entry, recall);
                 drawer.tab_motion = QamTabMotion::default();
                 enter_help_view(section, drawer.group_visit.focus());
                 section.focus.take_press();
@@ -8787,7 +8799,14 @@ fn show_with_geometry(
             scope, picture_scale: f.s, text_scale_pct: ui_text_scale_pct, control_scale: s,
             body, footer,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            navigation: (!native_recalling).then_some(NativeQamNavigation { tab: scope.tab, row: native_bookmark }),
+            navigation: (!native_recalling).then_some(NativeQamNavigation {
+                tab: scope.tab,
+                row: native_bookmark,
+                discussion: (scope.tab == SteamRailTab::Help).then(|| {
+                    drawer.group_visit.current_history(ui.ctx().cumulative_frame_nr())
+                        .or(drawer.discussion_recall)
+                }).flatten(),
+            }),
             readback: focused && modal_clear && !animating && !editing && !close && !f.app.exiting
                 && !drawer.preset_owns_input() && !drawer.report.owns_input()
                 && !drawer.body_input_gate.blocked() && !ui.is_sizing_pass() && ui.opacity() >= 0.99

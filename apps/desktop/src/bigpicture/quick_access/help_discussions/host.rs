@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 const OBSERVATION_TTL: Duration = Duration::from_secs(3);
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(700);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture::quick_access) struct Identity {
     pub visit: Visit,
     pub connection: u64,
@@ -33,6 +33,23 @@ impl Identity {
         Self{visit:Visit{online:other.visit.online,..self.visit},..self}==other
     }
 }
+/// The ROOT native navigation slot may carry this inert hint, but cannot
+/// hand over a view, transport receipt, authorization, or an input edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::bigpicture::quick_access) struct Resume {
+    origin: Identity,
+    history: reader::History,
+}
+
+impl Resume {
+    fn matches(self, current: Identity) -> bool {
+        let expected = self.origin;
+        expected.visit.online && current.visit.online && expected.visit.owner.is_some()
+            && Identity { visit: Visit { drawer: current.visit.drawer, visit: current.visit.visit,
+                page: current.visit.page, ..expected.visit }, ..expected } == current
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Clock { mono: Instant, wall: SystemTime }
 impl Clock {
@@ -195,6 +212,7 @@ pub(in crate::bigpicture::quick_access) struct Host {
     authorization_epoch: u64,
     board: Option<Active>,
     last_frame: Option<u64>,
+    resume: Option<Resume>,
 }
 pub(in crate::bigpicture::quick_access) enum Navigation {
     Position(Position),
@@ -217,6 +235,21 @@ impl Host {
         self.open_scoped(opener, entry);
         self.notice = Some(notice);
     }
+    pub fn open_with_history(&mut self, opener: Position, entry: EntryScope, resume: Option<Resume>) {
+        self.open_scoped(opener, entry);
+        self.resume = resume;
+    }
+
+    pub fn current_history(&self, frame: u64) -> Option<Resume> {
+        let origin = self.identity?;
+        if self.notice.is_some() || self.last_frame != Some(frame)
+            || self.access != Some(Access::Ready) || !origin.visit.online || origin.visit.owner.is_none()
+        {
+            return None;
+        }
+        Some(Resume { origin, history: self.view.history()? })
+    }
+
     pub fn is_notification(&self) -> bool { self.notice.is_some() }
     pub fn is_open(&self) -> bool { self.opener.is_some() }
     pub fn focus(&self) -> egui::Id { self.view.focus() }
@@ -224,7 +257,7 @@ impl Host {
         let original = self.opener.take();
         self.view.close();
         self.entry = None; self.notice = None; self.identity = None; self.access = None;
-        self.board = None; self.last_frame = None;
+        self.board = None; self.last_frame = None; self.resume = None;
         self.probe.retire();
         original
     }
@@ -239,6 +272,7 @@ impl Host {
     fn navigate(&mut self, intent: Intent) -> Option<Navigation> {
         match intent {
             Intent::Restore(pos) => { self.board = None; Some(Navigation::Position(pos)) }
+            Intent::Reveal(pos) => Some(Navigation::Position(pos)),
             Intent::Exit(pos) => Some(self.exit(pos, true)),
             Intent::Read { .. } => None,
         }
@@ -289,6 +323,14 @@ impl Host {
             authorization_epoch: self.authorization_epoch };
         let mut landing = self.view.observe_from(Some(scope), current, opener, self.notice.map(|notice| notice.topic))
             .map(Navigation::Position);
+        if let Some(resume) = self.resume {
+            if !resume.matches(identity) || !matches!(current, Access::Ready | Access::Checking) {
+                self.resume = None;
+            } else if current == Access::Ready {
+                self.resume = None;
+                landing = self.view.restore_history(resume.history).map(Navigation::Position).or(landing);
+            }
+        }
         // B is already a scoped fresh native edge. No network call; it
         // wins even when the ordinary body gate suppresses this return pass.
         if back {
