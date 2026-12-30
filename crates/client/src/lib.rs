@@ -2648,6 +2648,9 @@ pub enum Event {
     FriendRequestRoster(FriendRequestRoster),
     /// Personas whose details changed (friends and yourself).
     Personas(Vec<Persona>),
+    /// Current authenticated CM persona-state observation, separate from
+    /// cached/async group Personas which cannot attest a Library playing fact.
+    LibraryFriendPresence { owner: SteamId, epoch: u64, deltas: Vec<state::LibraryFriendPresenceDelta> },
     /// Names of games outside your library (e.g. what friends are playing).
     AppNames(Vec<(AppId, String)>),
     /// A game has been asked to launch and is preparing (workshop/cloud/host startup).
