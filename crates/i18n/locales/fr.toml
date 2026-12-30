@@ -6800,6 +6800,7 @@
 "Listening" = "Lecture en cours"
 "No tracks found." = "Aucune piste trouvée."
 "{used} of {total} copies in use by other family members" = "Exemplaires utilisés par les autres membres de la famille : {used} sur {total}"
+"Copies not in use by other family members: {available} of {total}" = "Exemplaires non utilisés par les autres membres : {available} sur {total}"
 "Review a copy not in use by another family member." = "Vérifiez un exemplaire qu’aucun autre membre de la famille n’utilise."
 "Soundtracks are downloaded in Steam." = "Les bandes-son se téléchargent dans Steam."
 "Unable to read tracks." = "Impossible de lire la liste des pistes."

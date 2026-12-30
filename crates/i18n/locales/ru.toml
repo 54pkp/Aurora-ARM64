@@ -6919,6 +6919,7 @@
 "Unable to read tracks." = "Не удалось прочитать треки."
 "Listening" = "Воспроизведение"
 "{used} of {total} copies in use by other family members" = "Занято копий другими членами семьи: {used} из {total}"
+"Copies not in use by other family members: {available} of {total}" = "Копий, не занятых другими членами семьи: {available} из {total}"
 "Review a copy not in use by another family member." = "Проверьте копию, не занятую другими членами семьи."
 "Wait for a family copy to become available, then refresh." = "Дождитесь, когда освободится семейная копия, затем обновите список."
 
