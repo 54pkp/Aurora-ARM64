@@ -620,7 +620,9 @@ test("read-only mode prevents actions, edits and menus", t => {
   key("down");
   key("accept");
   assert.equal(actions, 0);
-  assert.equal(api.showContextMenu(h(api.Menu, null)), undefined);
+  const menu = api.showContextMenu(h(api.Menu, null));
+  assert.equal(menu.Close(), false);
+  assert.doesNotThrow(() => menu.Update(h(api.Menu, null)));
   assert.equal(document.querySelector("[role=dialog]"), null);
 });
 
@@ -3060,4 +3062,135 @@ test("W95-A6 idle locale/telemetry renders cause 0 redundant re-renders, 0 liste
   key("up");
   assert.equal(document.querySelector("[data-decky-focus]"), rows[1]);
   assert.equal(dirty(), burstDirtyBefore + 3, "every real D-pad move must mark dirty immediately with 0 throttle");
+});
+
+test("suppressed showModal and showContextMenu in read-only or hidden state return safe no-op handles", t => {
+  {
+    const {api, h, document} = setup(t, {readOnly: true});
+    const modal = api.showModal(h(api.ConfirmModal, {strTitle: "只读提示"}));
+    assert.equal(typeof modal?.Close, "function");
+    assert.equal(typeof modal?.Update, "function");
+    assert.equal(modal.Close(), false);
+    assert.doesNotThrow(() => modal.Update(h(api.ConfirmModal, {strTitle: "更新"})));
+    assert.equal(document.querySelector("[role=dialog]"), null);
+  }
+  {
+    const {api, h, document, show} = setup(t);
+    show(false);
+    const modal = api.showModal(h(api.ModalRoot, null, h(api.DialogBody, null, "隐藏弹窗")));
+    const menu = api.showContextMenu(h(api.Menu, null, h(api.MenuItem, null, "菜单项")));
+    const invalid = api.showModal(null);
+    for (const handle of [modal, menu, invalid]) {
+      assert.equal(typeof handle?.Close, "function");
+      assert.equal(typeof handle?.Update, "function");
+      assert.equal(handle.Close(), false);
+      assert.doesNotThrow(() => handle.Update(h(api.ModalRoot, null)));
+    }
+    assert.equal(document.querySelector("[role=dialog]"), null);
+  }
+});
+
+test("ConfirmModal with bAlertDialog renders a single OK button and closes safely on B without running onOK", async t => {
+  const {api, h, mount, active, key, cancel, document} = setup(t);
+  let okCount = 0, cancelCount = 0, closedCount = 0;
+  const open = () => api.showModal(h(api.ConfirmModal, {
+    strTitle: "配置已保存",
+    strDescription: "将在下次启动生效",
+    strOKButtonText: "知道了",
+    bAlertDialog: true,
+    onOK: () => { okCount++; },
+    onCancel: () => { cancelCount++; },
+  }), null, {fnOnClose: () => { closedCount++; }});
+  mount(h(api.DialogButton, {onClick: open}, "入口"));
+  const opener = active();
+
+  // Open alert dialog: only the single OK button should be rendered.
+  key("accept");
+  const dialog = document.querySelector("[role=dialog]");
+  assert.ok(dialog);
+  const dialogButtons = dialog.querySelectorAll("button");
+  assert.equal(dialogButtons.length, 1);
+  assert.equal(dialogButtons[0].textContent, "知道了");
+  assert.equal(active(), dialogButtons[0]);
+
+  // Pressing B closes safely without invoking onOK.
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(okCount, 0);
+  assert.equal(cancelCount, 1);
+  assert.equal(closedCount, 1);
+  assert.equal(document.querySelector("[role=dialog]"), null);
+  assert.equal(active(), opener);
+
+  // Reopen and confirm via OK button.
+  key("accept");
+  assert.equal(document.querySelector("[role=dialog]").querySelectorAll("button").length, 1);
+  key("accept");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(okCount, 1);
+  assert.equal(cancelCount, 1);
+  assert.equal(closedCount, 2);
+  assert.equal(document.querySelector("[role=dialog]"), null);
+  assert.equal(active(), opener);
+});
+
+test("ModalRoot falls back to custom closeModal on B when onCancel is omitted and prefers onCancel when provided", async t => {
+  const {api, h, mount, active, key, cancel, document} = setup(t);
+  const events = [];
+
+  // 1. Wrapper passes custom closeModal without onCancel.
+  function WrappedModal({closeModal}) {
+    const customClose = () => {
+      events.push("wrapped-close");
+      closeModal();
+    };
+    return h(api.ModalRoot, {closeModal: customClose},
+      h(api.DialogButton, null, "确定"));
+  }
+  mount(h(api.DialogButton, {onClick: () => api.showModal(h(WrappedModal))}, "打开包装"));
+  const opener = active();
+  key("accept");
+  assert.ok(document.querySelector("[role=dialog]"));
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["wrapped-close"]);
+  assert.equal(document.querySelector("[role=dialog]"), null);
+  assert.equal(active(), opener);
+
+  // 2. Direct ModalRoot with explicit closeModal and no onCancel preserves custom closeModal.
+  let handle;
+  const openDirect = () => {
+    handle = api.showModal(h(api.ModalRoot, {
+      closeModal: () => {
+        events.push("direct-close");
+        handle.Close();
+      },
+    }, h(api.DialogButton, null, "直接按钮")));
+  };
+  mount(h(api.DialogButton, {onClick: openDirect}, "打开直接"));
+  key("accept");
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["wrapped-close", "direct-close"]);
+  assert.equal(document.querySelector("[role=dialog]"), null);
+
+  // 3. When both onCancel and closeModal are provided, onCancel wins.
+  function WithBoth({closeModal}) {
+    return h(api.ModalRoot, {
+      onCancel: () => {
+        events.push("explicit-cancel");
+        closeModal();
+      },
+      closeModal: () => {
+        events.push("fallback-close");
+        closeModal();
+      },
+    }, h(api.DialogButton, null, "双回调"));
+  }
+  mount(h(api.DialogButton, {onClick: () => api.showModal(h(WithBoth))}, "打开双回调"));
+  key("accept");
+  assert.equal(cancel(), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["wrapped-close", "direct-close", "explicit-cancel"]);
+  assert.equal(document.querySelector("[role=dialog]"), null);
 });

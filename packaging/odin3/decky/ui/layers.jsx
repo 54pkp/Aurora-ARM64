@@ -52,7 +52,7 @@ class PopupBoundary extends React.Component {
 // separate root and release it exactly once, including when closed from a hook.
 let menuRevision = 0;
 function showPopup(view, options, menu) {
-  if (!visible || readOnly || !React.isValidElement(view)) return;
+  if (!visible || readOnly || !React.isValidElement(view)) return {Close: () => false, Update: () => {}};
   const node = document.createElement("div");
   document.body.appendChild(node);
   const root = createRoot(node);
@@ -84,7 +84,7 @@ function showPopup(view, options, menu) {
   }
   function renderView(targetView) {
     const content = typeof targetView.type === "string" || targetView.type === React.Fragment ?
-      targetView : React.cloneElement(targetView, {closeModal: close});
+      targetView : React.cloneElement(targetView, {closeModal: targetView.props?.closeModal ?? close});
     root.render(<Layer close={close} select={menu ? select : undefined}>
       <PopupBoundary close={close}>{content}</PopupBoundary>
     </Layer>);
@@ -106,11 +106,12 @@ export function showContextMenu(menu) {
 export function ModalRoot({children, className, modalClassName, onCancel, bCancelDisabled,
   bDisableBackgroundDismiss, closeModal, onOK, bOKDisabled, ...props}) {
   const dialog = React.useContext(Dialog);
+  const cancelHandler = onCancel ?? closeModal;
   React.useLayoutEffect(() => {
     if (!dialog) return;
-    dialog.options.current = {onCancel, bCancelDisabled, bDisableBackgroundDismiss};
+    dialog.options.current = {onCancel: cancelHandler, bCancelDisabled, bDisableBackgroundDismiss};
     return () => { dialog.options.current = {}; };
-  }, [dialog, onCancel, bCancelDisabled, bDisableBackgroundDismiss]);
+  }, [dialog, cancelHandler, bCancelDisabled, bDisableBackgroundDismiss]);
   return <div className={classes("Panel", modalClassName)}>
     <Focusable {...domProps(props)} className={classes("dfl-modal", className)} focusableIfEmpty={!!onOK}
       onOKButton={event => {
@@ -143,7 +144,7 @@ export function SimpleModal({active = true, children, className, ...props}) {
 }
 
 export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCancelButtonText,
-  bDestructiveWarning, bOKDisabled, bCancelDisabled, onOK, onCancel, closeModal, children, ...props}) {
+  bDestructiveWarning, bAlertDialog, bOKDisabled, bCancelDisabled, onOK, onCancel, closeModal, children, ...props}) {
   const dialog = React.useContext(Dialog);
   const text = useText();
   const [pending, setPending] = React.useState(false);
@@ -162,7 +163,7 @@ export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCanc
     }
   }
   const cancel = () => finish(onCancel);
-  return <ModalRoot {...props} onCancel={cancel} bCancelDisabled={bCancelDisabled || pending}>
+  return <ModalRoot {...props} closeModal={closeModal} onCancel={cancel} bCancelDisabled={bCancelDisabled || pending}>
     <DialogHeader>{strTitle}</DialogHeader>
     <DialogBody aria-disabled={pending || undefined}>{strDescription && <div className="dfl-message">{strDescription}</div>}{children}</DialogBody>
     <DialogFooter>
@@ -170,9 +171,9 @@ export function ConfirmModal({strTitle, strDescription, strOKButtonText, strCanc
         disabled={bOKDisabled || pending} onClick={() => finish(onOK)}>
         {strOKButtonText ?? text("OK")}
       </DialogButton>
-      <DialogButton disabled={bCancelDisabled || pending} preferredFocus={bDestructiveWarning} onClick={cancel}>
+      {!bAlertDialog && <DialogButton disabled={bCancelDisabled || pending} preferredFocus={bDestructiveWarning} onClick={cancel}>
         {strCancelButtonText ?? text("Cancel")}
-      </DialogButton>
+      </DialogButton>}
     </DialogFooter>
   </ModalRoot>;
 }
