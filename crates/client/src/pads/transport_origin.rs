@@ -147,23 +147,56 @@ mod native {
         (witness(path, input_at_open, opened_fd)? == first).then_some((first, origin))
     }
 
-    #[derive(Clone, Debug, Default)]
+    /// An inventory witness only. Never opens an input device, reads events,
+    /// exposes its path/stamps, or grants an input/output capability.
+    #[derive(Clone, PartialEq, Eq)]
+    pub(crate) struct EventEndpoint(Identity);
+
+    pub(crate) fn event_endpoint(path: &Path, input: &Path) -> Option<EventEndpoint> {
+        let before = witness(path, input, None)?;
+        (witness(path, input, None)? == before).then_some(EventEndpoint(before))
+    }
+
+    #[derive(Default)]
     pub(crate) struct Binding {
         identity: Option<Identity>,
         observation: Option<Observation>,
+        // Some SDL inventory bindings only have a verified path, not an open
+        // evdev fd. They remain valid presentation provenance, never a
+        // confirmed source-reader match.
+        fd_backed: bool,
+    }
+
+    impl Clone for Binding {
+        fn clone(&self) -> Self {
+            // Inventory snapshots keep the presentation observation. They
+            // must not clone the independent proof of an owning open fd.
+            Self { identity:self.identity.clone(),observation:self.observation,fd_backed:false }
+        }
+    }
+
+    impl std::fmt::Debug for Binding {
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+            f.debug_struct("Binding").field("observation",&self.observation)
+                .field("fd_backed",&self.fd_backed).finish_non_exhaustive()
+        }
     }
 
     impl Binding {
         /// Called inside an existing scan, after successful real input open.
         pub(crate) fn opened(path: &Path, input: Option<&Path>, fd: Option<&File>, now: Instant) -> Self {
             let Some((identity, origin)) = inspect(path, input, fd) else { return Self::default(); };
-            Self { identity: Some(identity), observation: Some(Observation { origin, checked_at: now }) }
+            Self { identity: Some(identity), observation: Some(Observation { origin, checked_at: now }),
+                fd_backed: fd.is_some() }
         }
 
         pub(crate) fn refresh(&mut self, path: &Path, input: Option<&Path>, fd: Option<&File>, now: Instant) {
             // An uncertain/missing or recycled endpoint cannot acquire a new
             // identity on a stale handle. Only a new real open may rebind.
             if self.identity.is_none() { return; }
+            // An inventory-only handle cannot acquire a descriptor witness
+            // on refresh; loss likewise retires the stronger proof.
+            self.fd_backed &= fd.is_some();
             self.accept(inspect(path, input, fd), now);
         }
 
@@ -176,8 +209,18 @@ mod native {
         pub(crate) fn retire(&mut self) {
             self.identity = None;
             self.observation = None;
+            self.fd_backed = false;
         }
+
         pub(crate) fn observation(&self) -> Option<Observation> { self.observation }
+
+        /// Compare a currently FD-backed input binding against an opaque
+        /// source inventory witness. No new I/O or identity disclosure.
+        pub(crate) fn matches_open_endpoint(&self, endpoint: &EventEndpoint, now: Instant) -> bool {
+            self.fd_backed && self.identity.as_ref() == Some(&endpoint.0)
+                && self.observation.is_some_and(|seen|
+                    now.checked_duration_since(seen.checked_at).is_some_and(|age| age < MAX_AGE))
+        }
     }
 
     #[cfg(test)]
@@ -191,9 +234,21 @@ mod native {
                 event_stamp: (4, 5), input: "/sys/devices/virtual/input/input9".into(),
                 input_stamp: (4, 6),
             };
-            let make = || Binding { identity: Some(identity.clone()), observation: None };
+            let make = || Binding { identity: Some(identity.clone()), observation: None, fd_backed: true };
             let mut b = make();
             b.accept(Some((identity.clone(), TransportOrigin::Virtual)), at);
+            let witnessed = EventEndpoint(identity.clone());
+            assert!(b.matches_open_endpoint(&witnessed, at));
+            let copied=b.clone();
+            assert_eq!(copied.observation(),b.observation());
+            assert!(!copied.matches_open_endpoint(&witnessed,at),"inventory copy owns no fd");
+            assert!(!format!("{b:?}").contains("/sys/"));
+            assert!(!b.matches_open_endpoint(&witnessed, at + MAX_AGE));
+            assert!(!b.matches_open_endpoint(&witnessed, at - Duration::from_millis(1)));
+            let mut only_metadata = make();
+            only_metadata.fd_backed = false;
+            only_metadata.accept(Some((identity.clone(), TransportOrigin::Virtual)), at);
+            assert!(!only_metadata.matches_open_endpoint(&witnessed, at));
             assert_eq!(b.observation().unwrap().current_at(at), TransportOrigin::Virtual);
             // Same event number and path but a different kernel inode.
             let recycled = Identity { event_stamp: (4, 7), ..identity.clone() };
@@ -201,6 +256,7 @@ mod native {
             assert!(b.observation().is_none());
             b.accept(Some((identity.clone(), TransportOrigin::Virtual)), at);
             assert!(b.observation().is_none(), "retired receipt cannot resurrect");
+            assert!(!b.matches_open_endpoint(&witnessed, at));
             let mut b = make();
             b.accept(None, at);
             assert!(b.observation().is_none());
@@ -221,7 +277,7 @@ mod native {
     }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) use native::Binding;
+pub(super) use native::{Binding, EventEndpoint, event_endpoint};
 
 #[cfg(test)]
 mod tests {
