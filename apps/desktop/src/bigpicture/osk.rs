@@ -311,6 +311,11 @@ fn emoji_page_id(next: bool) -> Id {
     Id::unique(("bp-steam-osk-emoji-page", next))
 }
 
+// A one-paint semantic anchor, never registered as a hit target.
+fn emoji_page_focus_intent(next: bool) -> Id {
+    Id::unique(("bp-steam-osk-emoji-page-focus-intent", next))
+}
+
 #[derive(Clone, Copy)]
 struct PendingEmojiEdit {
     item: EmojiItem,
@@ -6813,6 +6818,23 @@ fn draw_panel(
     let steam_emoji_layout = if in_steam_extra && extra_page == SteamExtraPage::Emoji && steam_metrics.is_some() {
         let g = steam_metrics.unwrap();
         let emoji_layout = layout_emoji_panel(panel, EMOJI_COLS, g.scale);
+        // Resolve a button turn against this paint's footer, not the old cap
+        // map. An inactive or clipped arrow must never acquire focus.
+        if cap_scope.eligible && cap_scope.passive_offset.is_none()
+            && let Some(direction) = [false, true].into_iter()
+                .find(|&next| state.focus.current == Some(emoji_page_focus_intent(next)))
+        {
+            state.focus.current = [direction, !direction].into_iter().find_map(|next| {
+                let available = if next { emoji_next } else { emoji_prev };
+                let rect = emoji_layout.bottom_row[4 + usize::from(next)];
+                (available && cap_scope.live(rect)).then(|| emoji_page_id(next))
+            }).or_else(|| {
+                // A visible ABC key stays in the footer without aiming A at an edit or Send.
+                cap_scope.live(emoji_layout.bottom_row[0]).then(|| SteamExtraPage::Emoji.entry_id())
+            });
+            // If even the footer is unavailable, Focus::end picks a live fallback.
+            state.focus.by_pointer = false;
+        }
         let key_clip = panel.intersect(panel_ui.clip_rect());
         let mut focused_category = None;
         for (idx, &tab_rect) in emoji_layout.category_tabs.iter().enumerate() {
@@ -8642,7 +8664,15 @@ fn draw_panel(
         let changed = if next { emoji_next } else { emoji_prev };
         if changed {
             state.steam_emoji_page = if next { emoji_page + 1 } else { emoji_page - 1 };
-            state.reanchor_layout_navigation(Some(emoji_category_id(emoji_category)));
+            if asset_page_turn.is_none() {
+                state.reanchor_layout_navigation(Some(emoji_page_focus_intent(next)));
+                state.cancel_confirm();
+                // A later egui pass must not replay A or a release on the new page.
+                state.layer_transition_on = Some(overlay_frame);
+            } else {
+                // Keep inventory drag/wheel turns on their existing rail anchor.
+                state.reanchor_layout_navigation(Some(emoji_category_id(emoji_category)));
+            }
         }
         state.discard_presses();
         ui.ctx().request_repaint();
@@ -17337,6 +17367,8 @@ mod tests {
         assert_eq!(state.steam_emoji_page, 1);
         assert!(frame(&mut state, 1.3, OskInput::default()).is_empty());
         assert!(!state.focus.exists(emoji_page_id(true)));
+        assert_eq!(state.focus.current, Some(emoji_page_id(false)));
+        assert!(w41_cap_rect(&state, emoji_page_id(false)).is_positive());
         assert!(!state.focus.exists(EMOJI_FACES[0].id()));
         let id = EMOJI_DEV.id();
         let rect = w41_cap_rect(&state, id);
@@ -17357,6 +17389,77 @@ mod tests {
         assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
         assert_eq!(frame(&mut state, 1.7, OskInput { rt: true, ..Default::default() }),
             [OverlayAction::Submit], "an independent fresh Done still edits the actual owner");
+    }
+
+    #[test]
+    fn w53_emoji_page_button_focus_stays_in_live_footer_after_touch_or_a() {
+        let prev = emoji_page_id(false);
+        let next = emoji_page_id(true);
+        let done = SteamExtraPage::Emoji.done_id();
+        let delete = Id::unique(("bp-osk-k", 0usize, 13usize));
+        for touch in [false, true] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            state.select_emoji_category(5); // Faces has exactly two pages.
+            let mut now = 1.0;
+            let mut frame = |state: &mut OskState, scale, events, input| {
+                now += 0.1;
+                assert!(w41_steam_synthetic_frame(&ctx, state, scale, now, events, input).0.is_empty());
+            };
+            frame(&mut state, 1.0, vec![], OskInput::default());
+            frame(&mut state, 1.0, vec![], OskInput::default());
+            let old_next = w41_cap_rect(&state, next);
+            let a = OskInput { confirm: true, ..Default::default() };
+            if touch {
+                let edge = |phase| w52_native_extended_edge(old_next.center(), 53, phase);
+                frame(&mut state, 1.0, edge(egui::TouchPhase::Start), OskInput::default());
+                assert_eq!(state.steam_emoji_page, 0, "touch down may not turn");
+                frame(&mut state, 1.0, edge(egui::TouchPhase::End), OskInput::default());
+            } else {
+                state.focus.current = Some(next);
+                frame(&mut state, 1.0, vec![], a);
+            }
+            assert_eq!(state.steam_emoji_page, 1);
+            assert!(state.last_caps.is_empty(), "no old map at the turn");
+            assert!(state.emoji_pointer_nav.is_none());
+            frame(&mut state, 1.0, vec![], OskInput::default());
+            assert_eq!(state.focus.current, Some(prev));
+            assert!(!state.focus.exists(next));
+            assert!(!state.last_caps.iter().any(|&(id, _)| id == next));
+            let old_prev = w41_cap_rect(&state, prev);
+
+            // Consecutive direction repeat ticks walk the live footer.
+            for (dir, expected) in [
+                (Dir::Left, done), (Dir::Left, delete),
+                (Dir::Right, done), (Dir::Right, prev),
+            ] {
+                frame(&mut state, 1.0, vec![], OskInput { dir: Some(dir), ..Default::default() });
+                assert_eq!(state.focus.current, Some(expected));
+                assert_eq!(w41_cap_rect(&state, expected).center().y, old_prev.center().y);
+                assert_eq!(state.steam_emoji_page, 1);
+            }
+
+            // Retain the same viewport and texture consumer across real re-layout.
+            frame(&mut state, 1.5, vec![], OskInput::default());
+            let new_prev = w41_cap_rect(&state, prev);
+            assert_ne!(new_prev, old_prev);
+            assert_eq!(state.focus.current, Some(prev));
+            assert!(!state.focus.exists(next));
+            if touch {
+                // A late release over a real arrow is not a fresh press on it.
+                let late = w52_native_extended_edge(new_prev.center(), 53, egui::TouchPhase::End);
+                frame(&mut state, 1.5, late, OskInput::default());
+                assert_eq!(state.steam_emoji_page, 1);
+                assert!(state.emoji_pointer_nav.is_none());
+            }
+            assert_eq!(state.focus.current, Some(prev));
+            frame(&mut state, 1.5, vec![], a);
+            assert_eq!(state.steam_emoji_page, 0, "fresh A turns only the painted Prev");
+            frame(&mut state, 1.5, vec![], OskInput::default());
+            assert_eq!(state.focus.current, Some(next));
+            assert!(w41_cap_rect(&state, next).is_positive());
+            assert!(!state.focus.exists(prev));
+        }
     }
 
     #[test]
