@@ -7268,6 +7268,81 @@ fn retire_dlc_payload_input(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|data| { data.remove::<CompleteRowInput>(id.with("complete-row-input")); });
 }
 
+/// Compatibility readout for the parent operation. Unlike the native
+/// Downloads projection, this path has no job/volume receipt. Only show a
+/// numeric bar for an explicitly observed matching installation path.
+fn property_transfer_readout(
+    state: &client::State, id: AppId, installed: Option<&model::InstalledGame>,
+    phase: manage::PropertiesTransferState, allow_copy_bytes: bool,
+) -> Option<(String, Option<f32>)> {
+    use manage::PropertiesTransferState as S;
+    use model::DownloadPhase as P;
+    match phase {
+        S::Idle => None,
+        S::Recovery => Some((t!("The last download did not finish.").to_owned(), None)),
+        S::Active if state.download_queue.contains(&id) => Some((t!("Queued").to_owned(), None)),
+        S::Active => {
+            let Some(d) = state.downloads.get(&id).filter(|d| d.app_id == id && d.error.is_none()
+                && !matches!(d.phase, P::Done | P::Failed)) else { return Some((t!("Busy").to_owned(), None)); };
+            let (done, total) = if d.phase == P::Verifying {
+                (d.disk_done, d.disk_total)
+            } else { (d.downloaded, d.download_total) };
+            let same = allow_copy_bytes && installed.is_some_and(|g| g.app_id == id
+                && d.install_dir.as_deref() == Some(g.install_dir.as_path()));
+            let fraction = (same && total > 0 && done <= total)
+                .then(|| (done as f64 / total as f64) as f32);
+            Some((i18n::tr(d.activity()).to_owned(), fraction))
+        }
+    }
+}
+
+fn paint_property_transfer_readout(
+    ui: &Ui, clip: Rect, left: f32, y: &mut f32, width: f32, s: f32,
+    text: &str, fraction: Option<f32>,
+) {
+    let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), w::font_medium(21.0 * s),
+        Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    *y = paint::line_galley(&painter, pos2(left, *y), Align2::LEFT_TOP,
+        text, galley, SpPalette::HIGH_EMPHASIS).bottom() + 12.0 * s;
+    if let Some(frac) = fraction.filter(|v| v.is_finite()) {
+        let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0 * s));
+        painter.rect_filled(bar, paint::radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+        let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0,1.0), bar.height()));
+        if fill.is_positive() { painter.rect_filled(fill, paint::radius(2.0 * s), SpPalette::PLAY_GREEN); }
+        *y = bar.bottom() + 12.0 * s;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_properties_readout_never_uses_another_title_or_unbound_bytes() {
+    use manage::PropertiesTransferState as S;
+    let mut state = client::State::default();
+    state.downloads.insert(7, model::DownloadStatus { app_id: 7, phase: model::DownloadPhase::Verifying,
+        disk_done: 8, disk_total: 10, downloaded: 90, download_total: 100, ..Default::default() });
+    assert_eq!(property_transfer_readout(&state, 7, None, S::Active, true).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 8, None, S::Active, true), Some((t!("Busy").to_owned(), None)));
+    assert_eq!(property_transfer_readout(&state, 8, None, S::Idle, true), None);
+    assert_eq!(property_transfer_readout(&state, 7, None, S::Recovery, true).unwrap().1, None);
+    let library = std::path::PathBuf::from("/fixture/library");
+    let game = model::InstalledGame { app_id: 7, name: "fixture".into(),
+        install_dir: library.join("steamapps/common/game"), library, size_on_disk: 100,
+        last_updated: Some(1), last_update_bytes: None, last_played: None, playtime_minutes: None,
+        state: model::InstallState::Installed };
+    state.downloads.get_mut(&7).unwrap().install_dir = Some(game.install_dir.clone());
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, Some(0.8));
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, false).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 8, Some(&game), S::Idle, true), None);
+    let twin = model::InstalledGame { app_id: 8, ..game.clone() };
+    assert_eq!(property_transfer_readout(&state, 7, Some(&twin), S::Active, true).unwrap().1, None);
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, Some(0.8));
+    state.downloads.get_mut(&7).unwrap().disk_total = 2;
+    assert_eq!(property_transfer_readout(&state, 7, Some(&game), S::Active, true).unwrap().1, None);
+}
+
 fn dlc_review_text(p: &egui::Painter, detail: &str, width: f32, s: f32) -> (f32, std::sync::Arc<egui::Galley>) {
     let offset = 24.0 * s + paint::text_width(p, icons::WARNING, w::font(16.0 * s));
     let mut job = egui::text::LayoutJob::simple(detail.to_owned(),
@@ -9006,6 +9081,10 @@ fn draw_properties_inner(
     let op_busy = op_busy
         || f.app.state.download_held(id)
         || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
+    // A dequeued worker may own this app with no DownloadStatus yet.
+    // All Properties mutations share the same app-level admission gate.
+    let transfer_state = manage::properties_transfer_state(&f.app.state, id, installed.as_ref());
+    let op_busy = op_busy || transfer_state == manage::PropertiesTransferState::Active;
     let running = f.app.state.playing == Some(id);
     let language_write_ready = !op_busy && !running && !launch_pending && f.app.state.launching != Some(id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11736,7 +11815,18 @@ fn draw_properties_inner(
             // The short dispatch acknowledgement can clear before the parent
             // finishes queue, update or verify work. Keep the DLC edit controls
             // read-only until there is a new safe review opportunity.
-            let dlc_busy = snap.dlc_pending || op_busy || defer_copy;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let scoped_verify = installed.as_ref().and_then(|game|
+                manage::install::properties_integrity_view(bp, f, game));
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let verify_blocking = scoped_verify.as_ref().is_some_and(|row| !row.can_start
+                && !running && f.app.state.launching != Some(id))
+                || f.app.state.integrity_verifies.get(&id).is_some_and(|row|
+                    row.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && row.phase.active());
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let verify_blocking = false;
+            let dlc_busy = snap.dlc_pending || op_busy || defer_copy || verify_blocking
+                || transfer_state == manage::PropertiesTransferState::Recovery;
             let online = f.app.state.online();
             let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
             let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified || !catalog_loaded;
@@ -11748,6 +11838,34 @@ fn draw_properties_inner(
                 let hdr=Rect::from_min_size(pos2(left,y),vec2(width,26.0*s));
                 primitives::sp_section_header(ui.painter(),hdr,&title,s);
                 y=hdr.bottom()+4.0*s;
+            }
+            // Show the parent operation once, never attach its progress to a
+            // child toggle. A new transfer supersedes an old verify terminal.
+            let status_top = y;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            if !verify_blocking && transfer_state != manage::PropertiesTransferState::Idle
+                && manage::progress_show(bp, ui, f, id, &mut y, width)
+            {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                f.s = orig_s;
+                return (y - top).max(orig_view.height());
+            }
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let verify_readout = scoped_verify.as_ref().filter(|row| row.has_job
+                && verify_blocking).map(|row| (row.status.clone(), row.fraction));
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let verify_readout: Option<(String, Option<f32>)> = None;
+            // The compatibility path may have an app-level phase without any
+            // exact-copy byte proof. Retain the truthful phase only.
+            let readout = verify_readout.or_else(|| {
+                if y != status_top { return None; } // shared native progress already rendered
+                if verify_blocking { return Some((t!("Busy").to_owned(), None)); }
+                property_transfer_readout(&f.app.state, id, installed.as_ref(), transfer_state,
+                    !cfg!(all(target_os="linux",target_arch="aarch64")))
+            });
+            if let Some((text, fraction)) = readout {
+                paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
             }
             let sizes:Vec<_>=dlcs.iter().map(|(child,_)|{
                 let has_content=owned.as_ref().is_some_and(|o|o.depots.iter().any(|x|x.dlc_app==Some(*child)));
@@ -13162,11 +13280,13 @@ mod tests {
         };
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::Start), pointer(true)]);
         let before = bp.manage.dlc_draft.as_ref().unwrap().clone();
-        for phase in [None, Some(DownloadPhase::Downloading), Some(DownloadPhase::Verifying)] {
+        for phase in [None, Some(DownloadPhase::Downloading), Some(DownloadPhase::Verifying),
+            Some(DownloadPhase::Failed)] {
             if let Some(phase) = phase {
                 app.state.download_queue.clear();
                 app.state.downloads.insert(id, model::DownloadStatus {
                     app_id: id, phase, downloaded: 100, download_total: 200, disk_done: 300, disk_total: 400,
+                    error: (phase == DownloadPhase::Failed).then(|| "network failure".to_owned()),
                     ..Default::default()
                 });
             } else {
@@ -13176,7 +13296,9 @@ mod tests {
             assert!(!bp.focus.exists(first_key) && !bp.focus.exists(second_key) && !bp.focus.exists(apply));
             assert_eq!(bp.focus.current, Some(search(&bp, app)));
         }
-        app.state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
+        let settled = app.state.downloads.get_mut(&id).unwrap();
+        settled.phase = DownloadPhase::Done;
+        settled.error = None;
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::End), pointer(false)]);
         let after = bp.manage.dlc_draft.as_ref().unwrap();
         assert_eq!((&after.enabled, &after.disabled), (&before.enabled, &before.disabled));

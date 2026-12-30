@@ -613,8 +613,10 @@
                 || f.app.state.integrity_verifies.get(&id).is_some_and(|snap|
                     snap.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && snap.phase.active()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let scoped_review = installed.as_ref().and_then(|g|
-                manage::install::properties_integrity_review(&f.app.state, g, scoped.as_ref()));
+            let scoped_review = (transfer_state == manage::PropertiesTransferState::Idle)
+                .then(|| installed.as_ref().and_then(|g|
+                    manage::install::properties_integrity_review(&f.app.state, g, scoped.as_ref())))
+                .flatten();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             manage::install::retire_properties_integrity_repair(bp, ui.ctx(), qa_legacy, scoped_review.as_ref());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -622,7 +624,8 @@
                 // Exactly the same request/receipt projection as the Downloads
                 // page, including rejected, unknown-total, cancel and terminal.
                 // An old Library report is never consulted on this route.
-                if let Some(row) = scoped.as_ref().filter(|row| row.has_job) {
+                if let Some(row) = scoped.as_ref().filter(|row| row.has_job
+                    && (scoped_blocking || transfer_state == manage::PropertiesTransferState::Idle)) {
                     let p = ui.painter().with_clip_rect(clip);
                     let galley = installed_verify_status_galley(&p, &row.status, width, s);
                     *y = paint::line_galley(&p, pos2(left, *y + 4.0*s), Align2::LEFT_TOP,
@@ -660,7 +663,8 @@
                 ui,
                 f,
                 id,
-                scoped_review.is_some() || (qa_legacy && snap.qa_verify_seq.is_some()
+                scoped_review.is_some() || (transfer_state == manage::PropertiesTransferState::Idle
+                    && qa_legacy && snap.qa_verify_seq.is_some()
                     && snap.verify_report.is_some_and(|(_, _, healthy)| !healthy)),
                 op_busy,
                 &mut y,
@@ -680,6 +684,13 @@
                 f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some((text, fraction)) = property_transfer_readout(
+            &f.app.state, id, installed.as_ref(), transfer_state, true)
+        {
+            paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
+        }
 
         #[derive(Clone, PartialEq, Eq)]
         struct InstalledCopy {
@@ -1050,7 +1061,11 @@
                 || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let conflicting_work = conflicting_work || scoped_blocking;
-            let busy = !language_write_ready || conflicting_work || scan_pending;
+            // An unsettled failed operation owns its safe recovery path, not
+            // Move/Verify/Manage over the same files. Retry itself still sees
+            // the real worker state, never this display-only recovery lock.
+            let busy = !language_write_ready || conflicting_work || scan_pending
+                || transfer_state == manage::PropertiesTransferState::Recovery;
             let move_libraries: Vec<_> = f.app.local.libraries.iter()
                 .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
@@ -1580,9 +1595,11 @@
                 }
 
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let legacy_report = snap.verify_report.filter(|_| snap.qa_verify_seq.is_some());
+                let legacy_report = snap.verify_report.filter(|_| snap.qa_verify_seq.is_some()
+                    && transfer_state == manage::PropertiesTransferState::Idle);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let legacy_report = snap.verify_report;
+                let legacy_report = snap.verify_report.filter(|_|
+                    transfer_state == manage::PropertiesTransferState::Idle);
                 if let Some((ok, total, _healthy)) = legacy_report {
                     let msg = t!("Last check: {ok} of {total} files OK", ok = ok, total = total);
                     let checked_row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_single_h } else { row_h }));
@@ -2130,7 +2147,8 @@
                     let row = Id::unique(("bp-installed-move-picker",id)).with("rescan");
                     let allowed = property_view_clear(bp,ui,id,false) && !f.app.demo && !f.app.exiting
                         && f.app.state.steam_id != 0 && f.app.state.phase == client::state::Phase::LoggedIn
-                        && !op_busy && !launch_pending && !running && !retired && !old;
+                        && !op_busy && transfer_state != manage::PropertiesTransferState::Recovery
+                        && !launch_pending && !running && !retired && !old;
                     if allowed && pending_focus.is_none() { bp.preferred = Some(row); }
                     let rect = Rect::from_min_size(pos2(left,y),vec2(width,if odin_body{card_detail_h}else{row_h}));
                     let target = if odin_body { rect } else {
@@ -2164,7 +2182,8 @@
                     restore_installed_root(bp,&mut pending_focus,GamePropertiesTab::InstalledFiles.id());
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if absent && !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
+                if absent && !op_busy && transfer_state != manage::PropertiesTransferState::Recovery
+                    && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
                     f.view = orig_view;
                     f.pad = orig_pad;
                     f.s = orig_s;
