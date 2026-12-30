@@ -1552,6 +1552,15 @@ pub(super) fn profile_theme(ui: &Ui) -> Option<themes::SteamTheme> {
 
 /// A section title: on a themed profile, on Steam's showcase header bar.
 pub(super) fn section_title(ui: &mut Ui, t: &Theme, title: &str) {
+    section_title_impl(ui, t, title, false);
+}
+
+/// Showcase titles can be user-provided; only their header text is bounded.
+fn showcase_section_title(ui: &mut Ui, t: &Theme, title: &str) {
+    section_title_impl(ui, t, title, true);
+}
+
+fn section_title_impl(ui: &mut Ui, t: &Theme, title: &str, bounded: bool) {
     match profile_theme(ui) {
         Some(theme) => {
             // Steam's bar runs edge to edge across the panel's top, over its
@@ -1559,13 +1568,33 @@ pub(super) fn section_title(ui: &mut Ui, t: &Theme, title: &str) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             let bar = Rect::from_min_max(pos2(r.left() - PANEL_PAD, r.top() - PANEL_PAD), pos2(r.right() + PANEL_PAD, r.bottom()));
             w::gradient(ui.painter(), bar, theme.showcase_header_left, theme.showcase_header, true);
-            ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, w::font(16.0), Color32::WHITE);
+            if bounded {
+                paint_bounded_showcase_title(ui.painter(), bar, title);
+            } else {
+                ui.painter().text(pos2(bar.left() + 10.0, bar.center().y), Align2::LEFT_CENTER, title, w::font(16.0), Color32::WHITE);
+            }
             ui.add_space(PANEL_PAD);
         }
         None => {
             ui.label(w::text_bold(title, 17.0, t.text));
         }
     }
+}
+
+fn paint_bounded_showcase_title(painter: &egui::Painter, bar: Rect, title: &str) {
+    let text_rect = bar.shrink2(vec2(10.0, 0.0));
+    if text_rect.width() <= 0.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), w::font(16.0), Color32::WHITE);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
+    let painter = painter.with_clip_rect(text_rect);
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(text_rect.left(), bar.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::WHITE,
+    );
 }
 
 /// Translucent panel so the profile background shows through.
