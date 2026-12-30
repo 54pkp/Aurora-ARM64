@@ -696,6 +696,7 @@ mod tests {
     fn w52_properties_fold_reveals_the_whole_row_before_accepting_input() {
         for s in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 680.0));
             let pane = Rect::from_min_max(pos2(200.0, 40.0), pos2(970.0, 620.0));
             let height = (32.0_f32 * s).max(paint::MIN_HIT_TARGET_PX);
@@ -719,7 +720,7 @@ mod tests {
                 let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(t) if t.galley.job.text == t!("More options")));
                 assert_eq!(painted, pane.contains_rect(row));
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 activated
             };
             let at = pos2(row.center().x, pane.bottom() - 4.0);
@@ -743,6 +744,7 @@ mod tests {
     #[test]
     fn w52_quota_retry_band_preserves_passive_density_and_reflows_measured_launch() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.15, 1.42, 1.5] {
@@ -795,7 +797,7 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -841,6 +843,7 @@ mod tests {
                     ("Максимальное разрешение игры", "Узнать больше", "Использовать глобальные настройки дисплея (12345×67890)"),
                 ] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 65.0) * s);
                     let screen = r.expand(20.0);
                     let id = Id::unique("resolution-fixture");
@@ -869,7 +872,7 @@ mod tests {
                             assert_eq!(resolution(ui, &mut focus, id, r, screen, (value, Some(hint), None), s).0, frame == 2);
                             assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, r);
                         });
-                        output.textures_delta.clear();
+                        textures.finish(&mut output);
                         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                             if t.galley.job.text == value && !t.galley.elided
                                 && shape.clip_rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
@@ -882,6 +885,7 @@ mod tests {
     #[test]
     fn w52_resolution_prompt_uses_device_badge_and_preserves_wrapped_status() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 630.0));
         let status = "Запрос разрешения игры отклонён. Не удалось подтвердить применение сохранённых настроек разрешения.";
         let mut checked = 0;
@@ -906,13 +910,14 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(checked, 15);
     }
 
     #[test]
     fn w52_resolution_wrapped_note_keeps_original_choice_hit() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
         let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(250.0, 97.5));
         let id = Id::unique("w52-resolution-help-readout");
@@ -925,12 +930,13 @@ mod tests {
             assert!(!activated && end > r.bottom());
             assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, r);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w194_general_launch_keeps_a_single_clipped_real_click_target() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
         let rect = Rect::from_min_size(pos2(180.0, 420.0), vec2(800.0, 76.0));
         let clip = Rect::from_min_max(pos2(180.0, 430.0), pos2(980.0, 491.0));
@@ -979,7 +985,7 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(
                 output
                     .shapes
