@@ -7800,3 +7800,7 @@
 "and {n} more files|few" = "и ещё {n} файла"
 "{n} conflicting file · Review before syncing" = "{n} файл с конфликтом · Проверьте перед синхронизацией"
 "{n} conflicting files · Review before syncing|few" = "{n} файла с конфликтом · Проверьте перед синхронизацией"
+
+"{n} more notification" = "Ещё {n} уведомление"
+"{n} more notifications" = "Ещё {n} уведомлений"
+"{n} more notifications|few" = "Ещё {n} уведомления"

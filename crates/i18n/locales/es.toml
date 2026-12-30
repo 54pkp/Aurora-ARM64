@@ -7677,3 +7677,6 @@
 "{n} file" = "{n} archivo"
 "and {n} more file" = "y {n} archivo más"
 "{n} conflicting file · Review before syncing" = "{n} archivo en conflicto · Revisar antes de sincronizar"
+
+"{n} more notification" = "{n} notificación más"
+"{n} more notifications" = "{n} notificaciones más"

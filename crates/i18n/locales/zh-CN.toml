@@ -7671,3 +7671,6 @@
 "{n} file" = "{n} 个文件"
 "and {n} more file" = "另有 {n} 个文件"
 "{n} conflicting file · Review before syncing" = "{n} 个冲突文件 · 同步前请先查看"
+
+"{n} more notification" = "还有 {n} 条通知"
+"{n} more notifications" = "还有 {n} 条通知"
