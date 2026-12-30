@@ -223,6 +223,24 @@ fn system_language_receipt_current(
         && preferred==known_system_language(ipc) && preferred==known_system_language(saved)
 }
 
+/// A runtime preference is not proof that Aurora switched its interface.
+fn system_language_note(interface: i18n::Lang, preferred: Option<&str>) -> String {
+    let Some(key) = preferred.filter(|&key| key != interface.steam_name()) else {
+        return String::new();
+    };
+    let current = interface.native_name();
+    let untranslated = aurora_language_for_steam_key(key).is_none();
+    // Like the row title, use the frame's actual locale, not the runtime key.
+    let (label, reason) = match interface {
+        i18n::Lang::English => ("Aurora UI: ", ". Preferred language not translated."),
+        i18n::Lang::French => ("Interface Aurora : ", ". Langue préférée non traduite."),
+        i18n::Lang::Spanish => ("Interfaz de Aurora: ", ". Idioma preferido sin traducir."),
+        i18n::Lang::Russian => ("Интерфейс Aurora: ", ". Нет перевода для выбранного языка."),
+        i18n::Lang::SimplifiedChinese => ("Aurora 界面：", "。首选语言暂无界面翻译。"),
+    };
+    format!("{label}{current}{}", if untranslated { reason } else { "" })
+}
+
 pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&str>) -> Row {
     let keys = client::game_language::PLATFORM;
     let preferred=known_system_language(preferred);
@@ -234,7 +252,7 @@ pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&
     choice(
         "gen-lang",
         system_language_title(interface),
-        "",
+        &system_language_note(interface, preferred),
         steam_language_endonym(keys[current]).to_owned(),
         current == 0,
         current + 1 == keys.len(),
@@ -242,7 +260,7 @@ pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&
             keys.iter().map(|&key| (key.to_owned(), steam_language_endonym(key).to_owned())),
             Some(current),
             move |bp, f, ctx, change| {
-                // This is the machine's explicitly selected UI language, not
+                // This is the machine's selected runtime language, not
                 // a Steam account preference. Do not apply a stale painted
                 // action after login/link, locale or preference replacement.
                 if !bp.active || bp.page()!=Page::Settings || bp.settings.section!=SYSTEM
@@ -310,7 +328,7 @@ fn w50_system_language_row_keeps_the_full_runtime_catalog_and_local_locale_indep
     };
     let menu = step.menu.expect("language picker has a real menu");
     let current = menu.selected.expect("preserved Steam preference");
-    assert_eq!((key.as_str(), label.as_str(), note.as_str()), ("gen-lang", "选择首选语言", ""));
+    assert_eq!((key.as_str(), label.as_str(), note.as_str()), ("gen-lang", "选择首选语言", "Aurora 界面：简体中文。首选语言暂无界面翻译。"));
     assert_eq!(value, "Español (Latinoamérica)");
     assert_eq!(menu.entries[current].0, "latam");
     assert!(menu.entries.iter().map(|(key, _)| key.as_str()).eq(keys.iter().copied()));
@@ -338,6 +356,106 @@ fn w50_system_language_row_keeps_the_full_runtime_catalog_and_local_locale_indep
         let menu = step.menu.unwrap();
         assert_eq!(value, "简体中文");
         assert_eq!(menu.entries[menu.selected.unwrap()].0, "schinese");
+    }
+}
+
+#[test]
+fn w53_system_preferred_locale_readout_preserves_real_ui_and_saved_runtime_key() {
+    let keys = client::game_language::PLATFORM;
+    let japanese = keys.iter().position(|&key| key == "japanese").unwrap();
+    let expected = [
+        (i18n::Lang::English, "Aurora UI: English", ". Preferred language not translated."),
+        (i18n::Lang::French, "Interface Aurora : Français", ". Langue préférée non traduite."),
+        (i18n::Lang::Spanish, "Interfaz de Aurora: Español", ". Idioma preferido sin traducir."),
+        (i18n::Lang::Russian, "Интерфейс Aurora: Русский", ". Нет перевода для выбранного языка."),
+        (i18n::Lang::SimplifiedChinese, "Aurora 界面：简体中文", "。首选语言暂无界面翻译。"),
+    ];
+    for (lang, actual, reason) in expected {
+        let language = lang.steam_name();
+        let start = keys.iter().position(|&key| key == language).unwrap();
+        let Row::Choice { key, note, value, .. } = system_language_row_for(lang, Some(language))
+        else { panic!("native first choice"); };
+        assert_eq!(key, "gen-lang");
+        assert_eq!(value, lang.native_name());
+        assert!(note.is_empty(), "a matching choice must keep the original face");
+        assert_eq!(system_language_choice(japanese, ChoiceChange::Pick(start)), Some((language, Some(lang))));
+
+        // Use the actual Prefs serialization. No process-wide preferences or
+        // account/host data are written. Restoring the runtime key does not
+        // imply a new translated Aurora interface.
+        let (runtime, translation) = system_language_choice(start, ChoiceChange::Pick(japanese)).unwrap();
+        assert!(translation.is_none());
+        let mut prefs = crate::app::Prefs::default();
+        prefs.language = Some(lang.code().to_owned());
+        prefs.steam_ui_language = Some(runtime.to_owned());
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let decoded: crate::app::Prefs = serde_json::from_str(&saved).unwrap();
+        let current = decoded.language.as_deref().and_then(i18n::Lang::from_code).unwrap();
+        let readback = decoded.steam_ui_language.as_deref();
+        let Row::Choice { key, value, note, step, .. } = system_language_row_for(current, readback)
+        else { panic!("reopened native first choice"); };
+        assert_eq!(key, "gen-lang");
+        assert_eq!(value, "日本語");
+        assert_eq!(note, format!("{actual}{reason}"));
+        let menu = step.menu.unwrap();
+        assert_eq!(menu.entries[menu.selected.unwrap()].0, "japanese");
+        assert_eq!(system_language_choice(japanese, ChoiceChange::Pick(japanese)), None);
+        assert!(system_language_receipt_current(current, Some(runtime), 9, current, readback, readback, 9));
+        assert!(!system_language_receipt_current(current, Some(language), 9, current, readback, readback, 9));
+        assert!(!system_language_receipt_current(current, Some(runtime), 8, current, readback, readback, 9));
+
+        // General can independently set another translated interface. A
+        // supported runtime mismatch reports the actual UI but no absence.
+        let other = if lang == i18n::Lang::French { "english" } else { "french" };
+        let Row::Choice { note, .. } = system_language_row_for(lang, Some(other)) else { panic!() };
+        assert_eq!(note, actual);
+        let Row::Choice { note, .. } = system_language_row_for(lang, Some("invalid")) else { panic!() };
+        assert!(note.is_empty(), "unknown values follow the real locale fallback");
+    }
+}
+
+#[test]
+fn w53_system_preferred_locale_readout_fits_native_selector_at_100_and_150_percent() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for view_scale in [1.0, 1.5] {
+        for lang in i18n::Lang::ALL {
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                |ui| {
+                    let Row::Choice { key, label, note, value, .. } =
+                        system_language_row_for(lang, Some("japanese")) else { panic!() };
+                    for width in [590.0, 1007.0] {
+                        let p = ui.painter();
+                        let plan = dropdowns::settings_dropdown_layout(width, view_scale,
+                            dropdowns::settings_dropdown_preferred_width(&key, 0.0, view_scale));
+                        let cols = plan.columns;
+                        let room = cols.label_right - cols.label_left;
+                        let subtitle = layout_wrapped(p, &note, w::font(12.0 * view_scale),
+                            Color32::WHITE, room, 3);
+                        let title = layout_wrapped(p, &label, w::font(16.0 * view_scale),
+                            Color32::WHITE, room, 2);
+                        let gap = dropdowns::settings_dropdown_note_gap(false, view_scale);
+                        let row_height = steam_field_height(title.size().y, subtitle.size().y, true, view_scale);
+                        let row = Rect::from_min_size(pos2(48.0, 88.0), vec2(width, row_height));
+                        let face = dropdowns::settings_dropdown_box(row, plan.paint_scale, cols);
+                        let text_height = title.size().y + gap + subtitle.size().y;
+                        let top = pos2(row.left() + cols.label_left, row.center().y - text_height * 0.5);
+                        let pos = top + vec2(0.0, title.size().y + gap);
+                        assert!(!title.elided && !subtitle.elided && subtitle.job.text == note);
+                        assert!(pos.x + subtitle.size().x <= face.left() - 1.0);
+                        assert!(top.y >= row.top() && pos.y + subtitle.size().y <= row.bottom());
+                        assert!(row.contains_rect(face) && face.height() >= 40.0);
+                        p.galley(top, title, Color32::WHITE);
+                        p.galley(pos, subtitle, Color32::WHITE);
+                        dropdowns::paint_settings_dropdown_box(p, face, &value, false, plan.paint_scale);
+                    }
+                },
+            );
+            textures.finish(&mut frame);
+        }
     }
 }
 
