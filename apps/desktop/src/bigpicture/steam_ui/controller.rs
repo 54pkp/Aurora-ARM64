@@ -357,6 +357,15 @@ impl RearBindingOrigin {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OdinMotionOverview {
+    /// Managed reader status, not an SDL edit credential or calibration.
+    pub status: &'static str,
+    pub reason: &'static str,
+    /// Current managed title/reader scoped navigation only.
+    pub settings: Option<Id>,
+}
+
 pub(crate) struct ControllerQuickSummary {
     pub extended_buttons_enabled: bool,
     pub rear_origin: RearBindingOrigin,
@@ -371,6 +380,7 @@ pub(crate) struct ControllerQuickSummary {
     pub gyro_proof: Option<Id>,
     /// Authorizes only the handheld motion preview, never a pad mapping.
     pub odin_test: Option<Id>,
+    pub odin_overview: Option<OdinMotionOverview>,
     pub action_sets: Vec<ActionSetPill>,
     pub active_action_set: Option<usize>,
     pub saved_layout: Option<ControllerSavedLayout>,
@@ -403,6 +413,7 @@ pub(crate) struct ControllerOverviewModel<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
+    OpenOdinGameSettings(Id),
     OpenControllerDeviceGear(Option<Id>),
     OpenCalibrationReadback,
     OpenSteamInput,
@@ -523,6 +534,10 @@ pub(crate) fn overview_gyro_id(app_id: AppId) -> Id {
 
 pub(crate) fn odin_test_id(app_id: AppId) -> Id {
     quick_id(app_id, "odin-motion-test")
+}
+
+pub(crate) fn odin_game_settings_id(app_id: AppId) -> Id {
+    quick_id(app_id, "odin-game-motion-settings")
 }
 
 pub(crate) fn overview_axis_id(app_id:AppId,field:ControllerAxisField)->Id{
@@ -894,10 +909,14 @@ fn current_layout_card(
         else if model.can_edit || model.can_view { SpPalette::HIGH_EMPHASIS }
         else { SpPalette::GREYNEUTRAL_11 };
     let secondary = if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
-    overview_paint::paint_current_layout_labels(
+    let arrow = overview_paint::paint_current_layout_labels_with_arrow(
         &p, rect, s, caption, name, model.can_edit.then_some(icons::CARET_RIGHT),
         primary, secondary,
     );
+    if ui.is_visible() && ui.opacity() > 0.0 && let Some(arrow) = arrow {
+        crate::shell::protect_visible_controller_top(ui.ctx(), crate::shell::ControllerNoticeTop::BrowseArrow,
+            arrow.intersect(ui.clip_rect()));
+    }
     ui.is_enabled() && target.intersect(clip).is_positive() && active
 }
 
@@ -1287,6 +1306,10 @@ pub(crate) fn take_odin_test_witness(ui:&Ui,app:AppId,choice:Rect,proof:Id)->boo
     take_motion_witness(ui,odin_test_id(app).with(ui.ctx().viewport_id()),choice,proof)
 }
 
+pub(crate) fn take_odin_game_settings_witness(ui:&Ui,app:AppId,choice:Rect,proof:Id)->bool{
+    take_motion_witness(ui,odin_game_settings_id(app).with(ui.ctx().viewport_id()),choice,proof)
+}
+
 fn take_motion_witness(ui:&Ui,key:Id,choice:Rect,proof:Id)->bool{
     let seen=ui.ctx().data_mut(|d|{
         let old=d.get_temp::<GyroOverviewWitness>(key);d.remove::<GyroOverviewWitness>(key);old
@@ -1570,6 +1593,27 @@ fn w34_axis_review_witness_rejects_stale_or_discarded_draw(){
     assert_eq!(passes,2);
 }
 
+struct OdinOverviewLayout {
+    status: std::sync::Arc<egui::Galley>,
+    reason: std::sync::Arc<egui::Galley>,
+    button_h: f32,
+    height: f32,
+}
+
+fn odin_overview_layout(p: &egui::Painter, width: f32, s: f32, card_h: f32,
+    motion: OdinMotionOverview) -> OdinOverviewLayout {
+    let status = p.layout(motion.status.into(), w::font(16.0*s),
+        SpPalette::HIGH_EMPHASIS, width.max(1.0));
+    let reason = p.layout(motion.reason.into(), w::font(14.0*s),
+        SpPalette::GREYNEUTRAL_11, width.max(1.0));
+    let label = p.layout(t!("Controller settings").into(), w::font(16.0*s),
+        SpPalette::HIGH_EMPHASIS, (width-12.0*s).max(1.0));
+    let button_h = card_h.max(label.size().y+12.0*s);
+    let height = status.size().y+reason.size().y+12.0*s
+        + if motion.settings.is_some() { button_h+6.0*s } else { 0.0 };
+    OdinOverviewLayout { status, reason, button_h, height }
+}
+
 fn overview_axis_note(p:&egui::Painter,width:f32,s:f32)->std::sync::Arc<egui::Galley>{
     p.layout(t!("Saved for this controller and game copy; output is not confirmed.").to_owned(),
         w::font(14.0*s),SpPalette::GREYNEUTRAL_11,width.max(1.0))
@@ -1776,6 +1820,25 @@ fn draw_overview_quick(
         }
         y += card_h + gap;
     }
+    if let Some(motion) = quick.odin_overview {
+        let layout=odin_overview_layout(&p,width,s,card_h,motion);
+        p.galley(pos2(left,y),layout.status.clone(),SpPalette::HIGH_EMPHASIS);
+        let reason_y=y+layout.status.size().y+3.0*s;
+        p.galley(pos2(left,reason_y),layout.reason.clone(),SpPalette::GREYNEUTRAL_11);
+        if let Some(proof)=motion.settings {
+            let row=Rect::from_min_size(pos2(left,reason_y+layout.reason.size().y+3.0*s),vec2(width,layout.button_h));
+            let id=odin_game_settings_id(model.app_id);
+            if quick_control_guarded(ui,focus,clip,id,row,t!("Controller settings"),Some(t!("Odin gyro as mouse")),
+                field,false,model.can_edit,s,Some(proof)) && axis_review_input_live(ui) {
+                // No edit/enable action here. Distinguish this exact CTA
+                // from all ordinary global Settings navigation.
+                let witness=GyroOverviewWitness{frame:ui.ctx().cumulative_frame_nr(),choice:row,proof};
+                ui.ctx().data_mut(|d|d.insert_temp(id.with(ui.ctx().viewport_id()),witness));
+                intent.get_or_insert(Action::OpenOdinGameSettings(proof));
+            }
+        }
+        y+=layout.height;
+    }
     if let Some(axes)=quick.axes{
         for field in ControllerAxisField::ALL {
             if let Some(next)=draw_overview_axis(ui,focus,clip,model.app_id,field,axes,left,width,y,s,model.can_edit){
@@ -1890,6 +1953,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         sets.height + reason.as_ref().map_or(0.0, |reason| reason.extra_height)
             + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
             + if quick.odin_test.is_some() { card_h + gap } else { 0.0 }
+            + quick.odin_overview.map_or(0.0,|motion|odin_overview_layout(&p,quick_width,s,card_h,motion).height)
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
                 + overview_axis_note(&p,quick_width,s).size().y+8.0*s)
     } else { 0.0 };
@@ -2283,7 +2347,7 @@ mod tests {
             can_open_calibration:false,rumble_enabled:false,
             quick:Some(ControllerQuickSummary{extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                 rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None, odin_test:None,
+                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None, odin_test:None, odin_overview: None,
                 action_sets:vec![ActionSetPill{proof:None,label:"Verified source set".into()}],
                 active_action_set:None,saved_layout:None,axes:None}),
         };
@@ -2333,7 +2397,7 @@ mod tests {
                 can_open_calibration:false,rumble_enabled:false,
                 quick:Some(ControllerQuickSummary{extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                     rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None, odin_test:None,
+                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None, odin_test:None, odin_overview: None,
                     action_sets:vec![],active_action_set:None,saved_layout:None,axes:None}),
             };
             let id=overview_action_set_id(fixture.app_id,None);
@@ -2409,7 +2473,7 @@ mod tests {
                     action_set_reason: reason,
                     gyro_mode: t!("Input unavailable"),
                     gyro_proof: None,
-                    odin_test: None,
+                    odin_test: None, odin_overview: None,
                     action_sets: if readable {
                         vec![ActionSetPill { proof: None, label: "Real source set".into() }]
                     } else { Vec::new() },
@@ -2469,7 +2533,7 @@ mod tests {
                 extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
             }),
         };
         for (point, expected) in [
@@ -2550,6 +2614,174 @@ mod tests {
     }
 
     #[test]
+    fn w52_odin_motion_overview_real_settings_navigation_and_status_at_scales() {
+        use crate::bigpicture::{BigPicture,Page};
+        use ControllerOverviewAction as A;
+        for (scale,lang) in [(1.0,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),(1.5,i18n::Lang::French)] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
+            let mut bp=BigPicture::default();
+            let id=42;
+            bp.stack.push(Page::Controller(id));
+            let opener=odin_game_settings_id(id);
+            let old=Id::new("managed-motion-source-old");
+            let fresh=Id::new("managed-motion-source-fresh");
+            let status=i18n::tr_for_language(lang,"Odin · Waiting for motion");
+            let ready_reason=i18n::tr_for_language(lang,"Odin gyro as mouse");
+            let denied_reason=i18n::tr_for_language(lang,"Input unavailable");
+            let outside_game=i18n::tr_for_language(lang,"Start this game to configure Odin gyro as mouse.");
+            let mut fixture=ControllerOverviewModel {
+                app_id:id,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+                virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+                observed:None,layout_name:"Fixture",can_edit:true,can_view:true,can_open_input:false,
+                can_open_calibration:false,rumble_enabled:false,quick:Some(ControllerQuickSummary{
+                    extended_buttons_enabled:false,rear_origin:RearBindingOrigin::Initial,rear_scope_proof:None,
+                    rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
+                    action_set_reason:None,gyro_mode:t!("Gyroscope inspection only"),gyro_proof:None,
+                    odin_test:None,odin_overview:None,action_sets:test_action_sets(),active_action_set:None,
+                    saved_layout:None,axes:None,
+                }),
+            };
+            for (proof,reason,pressed,want) in [
+                (None,outside_game,true,None),(None,denied_reason,true,None),
+                (Some(old),ready_reason,false,None),(Some(fresh),ready_reason,true,None),
+                (Some(fresh),ready_reason,false,None),(Some(fresh),ready_reason,true,Some(A::OpenOdinGameSettings(fresh))),
+            ] {
+                // No SDL source, no calibrated/readback claim: only the
+                // current same-game settings navigation can be interactive.
+                fixture.quick.as_mut().unwrap().odin_overview=Some(OdinMotionOverview{status,reason,settings:proof});
+                let mut actual=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                    bp.focus.current=Some(opener);
+                    bp.focus.begin(ui,None,pressed);
+                    let intent=draw_controller_overview_mode(ui,&mut bp.focus,view,0.0,scale,&fixture,None).1;
+                    if ui.ctx().current_pass_index()==0 {
+                        actual=intent;
+                        assert!(ui.ctx().read_response(overview_gyro_id(id)).is_none());
+                        if proof.is_none(){assert!(ui.ctx().read_response(opener).is_none());}
+                        else {
+                            let rect=ui.ctx().read_response(opener).unwrap().rect;
+                            assert!(view.contains_rect(rect));
+                            if actual==Some(A::OpenOdinGameSettings(fresh)) {
+                                assert!(take_odin_game_settings_witness(ui,id,rect,fresh));
+                                assert!(!take_odin_game_settings_witness(ui,id,rect,fresh));
+                            }
+                        }
+                    }
+                });
+                out.textures_delta.clear();
+                assert_eq!(actual,want);
+                assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                    if text.galley.text()==status && !text.galley.elided)));
+                assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                    if text.galley.text()==reason && !text.galley.elided)));
+                if actual==Some(A::OpenOdinGameSettings(fresh)) {
+                    // Same original host action and B stack, never inline
+                    // writes to gyro preferences, input routing or calibration.
+                    bp.open_settings_at(crate::bigpicture::settings::CONTROLLER,1.0);
+                    assert_eq!(bp.page(),Page::Settings);
+                    bp.back(2.0);
+                    assert_eq!(bp.page(),Page::Controller(id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_odin_motion_settings_touch_cannot_follow_reader_generation() {
+        use ControllerOverviewAction as A;
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
+        let mut focus=Focus::default();
+        let id=42;
+        let target=odin_game_settings_id(id);
+        let old=Id::new("old-current-reader");
+        let fresh=Id::new("new-current-reader");
+        let mut model=ControllerOverviewModel{
+            app_id:id,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,
+            device_preset_label:None,observed:None,layout_name:"Fixture",can_edit:true,can_view:true,
+            can_open_input:false,can_open_calibration:false,rumble_enabled:false,
+            quick:Some(ControllerQuickSummary{
+                extended_buttons_enabled:false,rear_origin:RearBindingOrigin::Initial,rear_scope_proof:None,
+                rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
+                action_set_reason:None,gyro_mode:t!("Gyroscope inspection only"),gyro_proof:None,odin_test:None,
+                odin_overview:Some(OdinMotionOverview{status:"Synthetic motion",reason:"Exact game",settings:Some(old)}),
+                action_sets:test_action_sets(),active_action_set:None,saved_layout:None,axes:None,
+            }),
+        };
+        let mut pos=None;
+        let mut time=1.0;
+        for (proof,edge,want) in [(old,None,None),(old,Some(true),None),(fresh,Some(false),None),
+            (fresh,None,None),(fresh,Some(true),None),(fresh,Some(false),Some(A::OpenOdinGameSettings(fresh)))] {
+            model.quick.as_mut().unwrap().odin_overview.as_mut().unwrap().settings=Some(proof);
+            let events=match (edge,pos) {
+                (Some(pressed),Some(pos))=>vec![
+                    egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+                        phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE},
+                ],_=>vec![],
+            };
+            let mut actual=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(time),focused:true,events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let intent=draw_controller_overview_mode(ui,&mut focus,view,0.0,1.42,&model,None).1;
+                if ui.ctx().current_pass_index()==0{
+                    actual=intent;
+                    let hit=ui.ctx().read_response(target).unwrap();
+                    assert!(view.contains_rect(hit.rect));
+                    pos=Some(hit.rect.center());
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(actual,want);
+            time+=0.1;
+        }
+    }
+
+    #[test]
+    fn w52_controller_browse_arrow_protects_only_real_painted_glyph_not_card() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1600.0));
+        let mut focus=Focus::default();
+        let id=42;
+        let mut model=ControllerOverviewModel{
+            app_id:id,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,
+            device_preset_label:None,observed:None,layout_name:"Fixture layout",can_edit:true,can_view:false,
+            can_open_input:false,can_open_calibration:false,rumble_enabled:false,quick:None,
+        };
+        for scale in [1.0,1.42,1.5] {
+            for editing in [true,false] {
+                model.can_edit=editing;
+                let mut protection=None;
+                let mut card=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                    focus.begin(ui,None,false);
+                    assert!(draw_controller_overview_mode(ui,&mut focus,view,0.0,scale,&model,None).1.is_none());
+                    if ui.ctx().current_pass_index()==0{
+                        protection=crate::shell::painted_controller_notice_top(ui.ctx())[3];
+                        if editing {card=ui.ctx().read_response(choose_layout_id(id)).map(|r|r.rect);}
+                    }
+                });
+                out.textures_delta.clear();
+                if editing {
+                    let arrow=protection.expect("real emitted Browse arrow");
+                    let card=card.expect("original actual Browse target");
+                    assert!(card.contains_rect(arrow)&&arrow.is_positive()&&arrow.width()<card.width()*0.2);
+                    assert!(arrow.center().x>card.center().x);
+                    assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                        if text.galley.text()==icons::CARET_RIGHT
+                            && arrow.expand(1.0).intersects(text.galley.mesh_bounds.translate(text.pos.to_vec2())))));
+                } else {assert!(protection.is_none());}
+            }
+        }
+    }
+
+    #[test]
     fn w50_gyro_overview_requires_current_painted_qualification_not_sensor_advertisement() {
         use ControllerOverviewAction as A;
         let ctx=egui::Context::default();
@@ -2565,7 +2797,7 @@ mod tests {
             observed:None,layout_name:"Fixture",can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,
             rumble_enabled:false,quick:Some(ControllerQuickSummary{
                 extended_buttons_enabled:false, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,rear_bindings:["A","B","X","Y"].map(str::to_owned),
-                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off",gyro_proof:None, odin_test:None,
+                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off",gyro_proof:None, odin_test:None, odin_overview: None,
                 action_sets:test_action_sets(),active_action_set:Some(0),saved_layout:None,axes:None,
             }),
         };
@@ -2652,7 +2884,7 @@ mod tests {
             app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
             virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,observed:None,
             layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
-            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None, odin_test:None,
+            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None, odin_test:None, odin_overview: None,
                  r5_subcommand:Some(chords[3].clone()),r5_sub_proof:Some(Id::new("long-sub-proof")),action_set_reason:None,
                  action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
@@ -2710,7 +2942,7 @@ mod tests {
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -2766,7 +2998,7 @@ mod tests {
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(),
+                    gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(),
                     active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
@@ -2839,7 +3071,7 @@ mod tests {
                         extended_buttons_enabled:true,rear_origin:origin,rear_scope_proof:Some(Id::new(origin)),
                         rear_bindings:std::array::from_fn(|_|origin.label().to_owned()),
                         r5_subcommand:None,r5_sub_proof:None,action_set_reason:Some(t!("No source layout")),
-                        gyro_mode:"Off",gyro_proof:None,odin_test:None,action_sets:vec![],active_action_set:None,
+                        gyro_mode:"Off",gyro_proof:None,odin_test:None, odin_overview: None,action_sets:vec![],active_action_set:None,
                         saved_layout:None,axes:None,
                     }),
                 };
@@ -2877,7 +3109,7 @@ mod tests {
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();
@@ -3337,7 +3569,7 @@ mod tests {
                     extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None,
                     rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(reason),
-                    gyro_mode: "Unavailable", gyro_proof: None, odin_test: None,
+                    gyro_mode: "Unavailable", gyro_proof: None, odin_test: None, odin_overview: None,
                     action_sets: vec![], active_action_set: None, saved_layout: None, axes: None,
                 }),
             };

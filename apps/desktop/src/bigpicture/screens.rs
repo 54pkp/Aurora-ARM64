@@ -13132,6 +13132,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,gear_proof);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(Intent::OpenOdinGameSettings(proof)) if can_edit => {
+            if let Some(reader)=controller_layout::odin_game_settings_activation(bp,ui,f,id,proof,observed)
+                && super::menu::arm_odin_motion_settings_return(bp,&f.app.state,f.app.qam_identity_epochs(),
+                    ui.ctx().viewport_id(),id,reader,crate::odin_resume::recovery::global_wake_epoch(),f.now) {
+                // Exactly the existing Settings→Controller navigation and
+                // PIN gate. No gyro enable/config/calibration operation here.
+                controller_settings_navigation(bp,f.now);
+                super::menu::finish_odin_motion_settings_navigation(bp,f.now);
+            }
+        }
         Some(Intent::OpenControllerDeviceGear(proof)) => {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             if let (Some(proof),Some(origin))=(proof,gear_origin) {

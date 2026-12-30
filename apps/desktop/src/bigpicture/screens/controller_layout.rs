@@ -8779,7 +8779,7 @@ fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
     let rear_bindings=rear_overview_labels(record,0,rear_origin,None);
     ControllerQuickSummary {
         extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None,
-        rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
+        rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None, odin_overview:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -8975,11 +8975,14 @@ pub(super) fn overview_summary_scoped(
         }
     }
     if client::STANDALONE_ARM {
-        (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed);
+        out.odin_overview=managed_motion_overview(bp,ui,f,id,observed);
+        (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed,out.odin_overview.is_some());
         if out.gyro_proof.is_none() && let Some(snapshot) = observed {
             out.odin_test = odin_motion_ticket(bp, ui, f, id, snapshot).map(|(proof, _)| proof);
         }
-        if out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)) {
+        if (out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)))
+            || (out.odin_overview.and_then(|motion|motion.settings).is_none()
+                && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_game_settings_id(id))) {
             bp.preferred = Some(crate::bigpicture::steam_ui::controller::choose_layout_id(id));
         }
     }
@@ -9217,10 +9220,94 @@ fn managed_gyro_hint(status: &client::pads::GyroOverview,
         G::Ready(_) | G::SelectDevice | G::Stale => None,
         G::Missing | G::NoSensor | G::SensorOnly => match read()? {
             O::Waiting => Some(t!("Odin · Waiting for motion")),
-            O::Reporting => Some(t!("Odin motion · No sample clock")),
+            O::Reporting => Some(t!("Odin motion detected · No sensor timestamp")),
             O::Unavailable => Some(t!("Odin · Read unavailable")),
         },
     }
+}
+
+// The read-only summary is separate from the ordinary SDL edit chooser.
+// Keep the producer's recent evidence in the active overview even while
+// the game is busy; no sample, calibration, or output is requested here.
+fn managed_motion_overview(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    observed:Option<&client::DetectionSnapshot>) -> Option<super::super::steam_ui::controller::OdinMotionOverview> {
+    use super::super::steam_ui::controller::OdinMotionOverview;
+    let snapshot=observed?;
+    let scope=visit(bp,f,id)?;
+    if !overview_interactive(bp,ui,f,id) || !ui.is_visible() || ui.opacity() < 0.99
+        || bp.pin_modal_open() || bp.osk_open() || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open() || bp.is_lock_screen_active() || bp.guide_chord_sheet { return None; }
+    let status=client::pads::gyro_overview(snapshot,bp.settings.layout.gyro_native_endpoint.as_ref());
+    let mut managed=None;
+    let label=managed_gyro_hint(&status,|| {
+        managed=client::pads::odin_gyro_status();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if managed.is_some(){100}else{300}));
+        managed
+    })?;
+    let same_game=f.app.state.playing==Some(id) && bp.playback==super::super::Playback::Steam(id);
+    let settings=odin_game_settings_proof(bp,ui,f,scope,managed?,same_game);
+    let reason=if !same_game { t!("Start this game to configure Odin gyro as mouse.") }
+        else if settings.is_some() { t!("Odin gyro as mouse") }
+        else { t!("Input unavailable") };
+    Some(OdinMotionOverview{status:label,reason,settings})
+}
+
+fn odin_motion_navigation_identity(scope:Visit,login:(u64,u64),game_instance:u64,
+    playing_revision:u64,wake:u64,reader:Option<u64>,admitted:bool,
+    status:client::pads::OdinGyroStatus)->Option<Id>{
+    let generation=reader.filter(|g|*g!=0)?;
+    if !admitted || status==client::pads::OdinGyroStatus::Unavailable
+        || scope.owner==0 || scope.game==0 || login.0==0 || login.1==0
+        || game_instance==0 || playing_revision==0 {return None;}
+    Some(Id::unique(("odin-game-motion-settings",scope.owner,scope.game,scope.opened,login,
+        game_instance,playing_revision,wake,generation)))
+}
+
+fn odin_game_settings_proof(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,
+    status:client::pads::OdinGyroStatus,same_game:bool)->Option<Id> {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {
+        // Mirror the existing Settings game-motion surface admission, plus
+        // the actual current managed reader's source availability. The
+        // Settings page owns enabling, calibration and all write rechecks.
+        if !same_game || !bp.active || !bp.is_steam_skin() || f.app.state.launching.is_some()
+            || !overview_interactive(bp,ui,f,scope.game)
+            || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+            || f.app.resume.as_ref().is_some_and(|monitor|monitor.has_pending()) {return None;}
+        let live=crate::bigpicture::quick_access::ManagedHudSession::current(f.app,bp.playback)?;
+        if !super::super::menu::odin_motion_settings_origin_current(bp,&f.app.state,
+            f.app.qam_identity_epochs(),ui.ctx().viewport_id(),scope.game){return None;}
+        let login=catalog_login(f);
+        let epochs=f.app.qam_identity_epochs();
+        let wake=crate::odin_resume::recovery::global_wake_epoch();
+        let revision=f.app.state.playing_revision;
+        let reader=client::pads::odin_gyro_generation()?;
+        let cfg=client::controller_settings();
+        let admitted=cfg.families.generic && cfg.calibration.gyro_enabled
+            && client::pads::odin_gyro_game_available(reader,(scope.owner,login.0,scope.game,revision));
+        if crate::bigpicture::quick_access::ManagedHudSession::current(f.app,bp.playback)!=Some(live)
+            || client::pads::odin_gyro_generation()!=Some(reader)
+            || visit(bp,f,scope.game)!=Some(scope) {return None;}
+        return odin_motion_navigation_identity(scope,login,epochs.1,revision,wake,Some(reader),admitted,status);
+    }
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    { let _=(bp,ui,f,scope,status,same_game); None }
+}
+
+/// Consume the exact current painted navigation ticket, independently
+/// reread the same active managed game and return its reader generation.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(super) fn odin_game_settings_activation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    proof:Id,observed:Option<&client::DetectionSnapshot>)->Option<u64>{
+    use super::super::steam_ui::controller;
+    let opener=controller::odin_game_settings_id(id);
+    let (row,Place::Page)=bp.focus.focused()? else {return None;};
+    if bp.focus.current!=Some(opener) || bp.focus.moved || !f.view.contains_rect(row)
+        || !controller::take_odin_game_settings_witness(ui,id,row,proof){return None;}
+    let generation=client::pads::odin_gyro_generation().filter(|g|*g!=0)?;
+    let observed=managed_motion_overview(bp,ui,f,id,observed)?;
+    if observed.settings!=Some(proof) || client::pads::odin_gyro_generation()!=Some(generation){return None;}
+    Some(generation)
 }
 
 // This is solely an explicit chooser-navigation identity, not an edit proof.
@@ -9234,7 +9321,7 @@ fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<S
 // The state and its qualification are produced together. A Ready endpoint
 // denotes edit authorization only, never live motion/calibration evidence.
 fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
-    observed:Option<&client::DetectionSnapshot>)->(&'static str,Option<Id>){
+    observed:Option<&client::DetectionSnapshot>,managed:bool)->(&'static str,Option<Id>){
     use client::pads::GyroOverview as G;
     // This caller is the authenticated non-demo overview. The host supplies
     // None while its bounded detection burst has not settled, not a read error.
@@ -9243,20 +9330,8 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let status=client::pads::gyro_overview(snapshot,selected);
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
     let Some(scope)=visit(bp,f,id)else{return (label,None);};
+    if managed {return (t!("Gyroscope inspection only"),None);}
     if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
-    if ui.is_visible() && ui.opacity() > 0.0 && !bp.pin_modal_open() && !bp.osk_open()
-        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && let Some(hint) = managed_gyro_hint(&status, || {
-            // The inventory cache can sleep for 3 s. Renew the 500 ms demand
-            // while awaiting discovery, and re-read short-lived motion evidence.
-            let state = client::pads::odin_gyro_status();
-            let ms = if state.is_some() { 100 } else { 300 };
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
-            state
-        })
-    {
-        return (hint, None);
-    }
     let login=catalog_login(f);
     let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
     let saved=client::app_binding(id);
@@ -9632,7 +9707,7 @@ pub(super) fn overview_control(
         // generation, account, visit, saved binding and explicit-selection
         // route the renderer qualified. Contention or change is not success.
         let fresh=client::poll_controllers();
-        if gyro_overview_presentation(bp,ui,f,id,Some(&fresh)).1!=Some(proof){
+        if gyro_overview_presentation(bp,ui,f,id,Some(&fresh),false).1!=Some(proof){
             f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));return;
         }
         // The existing picker preserves same-scope explicit selections and
@@ -15792,12 +15867,43 @@ mod w25_native_card_tests {
             assert_eq!(managed_gyro_hint(&status, || None), None);
             for (state, text) in [
                 (O::Waiting, t!("Odin · Waiting for motion")),
-                (O::Reporting, t!("Odin motion · No sample clock")),
+                (O::Reporting, t!("Odin motion detected · No sensor timestamp")),
                 (O::Unavailable, t!("Odin · Read unavailable")),
             ] {
                 assert_eq!(managed_gyro_hint(&status, || Some(state)), Some(text));
                 assert_eq!(gyro_chooser_identity(&status, vec!["fixture".into()]), None);
             }
+        }
+    }
+
+    #[test]
+    fn w52_odin_game_motion_navigation_is_only_exact_current_managed_identity() {
+        use client::pads::OdinGyroStatus as O;
+        let v=Visit{owner:42,game:23,opened:7};
+        let make=|v,login,instance,revision,wake,reader,admitted,status|
+            odin_motion_navigation_identity(v,login,instance,revision,wake,reader,admitted,status);
+        let good=make(v,(3,4),5,6,7,Some(8),true,O::Reporting).unwrap();
+        assert_eq!(make(v,(3,4),5,6,7,Some(8),true,O::Waiting),Some(good));
+        assert_eq!(make(v,(3,4),5,6,7,None,true,O::Reporting),None);
+        assert_eq!(make(v,(3,4),5,6,7,Some(0),true,O::Reporting),None);
+        assert_eq!(make(v,(3,4),5,6,7,Some(8),false,O::Reporting),None);
+        assert_eq!(make(v,(3,4),5,6,7,Some(8),true,O::Unavailable),None);
+        assert_eq!(make(v,(0,4),5,6,7,Some(8),true,O::Reporting),None);
+        assert_eq!(make(v,(3,4),0,6,7,Some(8),true,O::Reporting),None);
+        assert_eq!(make(v,(3,4),5,0,7,Some(8),true,O::Reporting),None);
+        for replacement in [
+            make(Visit{owner:43,..v},(3,4),5,6,7,Some(8),true,O::Reporting),
+            make(Visit{game:24,..v},(3,4),5,6,7,Some(8),true,O::Reporting),
+            make(Visit{opened:8,..v},(3,4),5,6,7,Some(8),true,O::Reporting),
+            make(v,(4,4),5,6,7,Some(8),true,O::Reporting),
+            make(v,(3,5),5,6,7,Some(8),true,O::Reporting),
+            make(v,(3,4),6,6,7,Some(8),true,O::Reporting),
+            make(v,(3,4),5,7,7,Some(8),true,O::Reporting),
+            make(v,(3,4),5,6,8,Some(8),true,O::Reporting),
+            make(v,(3,4),5,6,7,Some(9),true,O::Reporting),
+        ] {
+            assert!(replacement.is_some());
+            assert_ne!(replacement,Some(good));
         }
     }
 
@@ -15819,7 +15925,9 @@ mod w25_native_card_tests {
                     extended_buttons_enabled: false, rear_origin:c::RearBindingOrigin::EndpointProven,
                     rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: label, gyro_proof: None, odin_test: None, action_sets: vec![], active_action_set: None,
+                    gyro_mode: t!("Gyroscope inspection only"), gyro_proof: None, odin_test: None,
+                    odin_overview:Some(c::OdinMotionOverview{status:label,reason:t!("Start this game to configure Odin gyro as mouse."),settings:None}),
+                    action_sets: vec![], active_action_set: None,
                     saved_layout: None, axes: None,
                 }),
             };

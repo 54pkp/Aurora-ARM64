@@ -525,7 +525,16 @@ pub(crate) fn paint_passive_layout_plate(p: &Painter, rect: Rect, s: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
+// Preserve the shared headless paint API; only the live controller caller
+// needs the already-emitted caret footprint.
 pub(crate) fn paint_current_layout_labels(
+    p:&Painter,rect:Rect,s:f32,caption:&str,layout_name:&str,caret_right:Option<&str>,
+    primary:Color32,secondary:Color32,
+) {
+    let _=paint_current_layout_labels_with_arrow(p,rect,s,caption,layout_name,caret_right,primary,secondary);
+}
+
+pub(crate) fn paint_current_layout_labels_with_arrow(
     p: &Painter,
     rect: Rect,
     s: f32,
@@ -534,7 +543,8 @@ pub(crate) fn paint_current_layout_labels(
     caret_right: Option<&str>,
     primary: Color32,
     secondary: Color32,
-) {
+) -> Option<Rect> {
+    let mut arrow = None;
     let pad = (24.0 * s).min(rect.width() * 0.1);
     let mut left = rect.left() + pad;
     let mut right = rect.right() - pad;
@@ -548,13 +558,14 @@ pub(crate) fn paint_current_layout_labels(
         );
         left += 44.0 * s;
         if let Some(caret_right) = caret_right {
-            p.text(
+            let painted = p.text(
                 pos2(right, rect.center().y),
                 Align2::RIGHT_CENTER,
                 caret_right,
                 w::font(16.0 * s),
                 primary,
-            );
+            ).intersect(rect).intersect(p.clip_rect());
+            arrow = (painted.is_finite() && painted.is_positive()).then_some(painted);
             right -= 24.0 * s;
         }
     }
@@ -568,7 +579,7 @@ pub(crate) fn paint_current_layout_labels(
         let name_rect=Rect::from_min_size(pos2(left,caption_rect.bottom()+3.0*s),vec2(width,name_g.size().y));
         paint_controller_label(p,caption_rect.intersect(rect),caption,w::font(12.0*s),secondary,Align2::LEFT_CENTER);
         paint_controller_label(p,name_rect.intersect(rect),layout_name,w::font(16.0*s),primary,Align2::LEFT_CENTER);
-        return;
+        return arrow;
     }
     paint::line(
         p,
@@ -588,6 +599,7 @@ pub(crate) fn paint_current_layout_labels(
         primary,
         width,
     );
+    arrow
 }
 
 #[cfg(test)]

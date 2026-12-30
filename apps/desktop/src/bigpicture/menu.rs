@@ -2571,6 +2571,24 @@ mod running_guides_identity_tests {
     }
 }
 
+/// An exception only for the explicitly qualified Odin motion CTA. This
+/// child ticket is never a general Settings authorization.
+#[derive(Clone,Copy,Debug)]
+struct OdinMotionSettingsChild {
+    parent_visit:u64,
+    child_visit:u64,
+    generation:u64,
+    wake:u64,
+    started:f64,
+    expires:f64,
+}
+
+impl OdinMotionSettingsChild {
+    fn time_current(self,now:f64)->bool {
+        now.is_finite() && now>=self.started && now<self.expires
+    }
+}
+
 /// One-shot bookmark minted by the native AppRunning Controller row. Nested
 /// Controller/Properties Back remains independent from this outer menu return.
 #[derive(Clone,Debug)]
@@ -2588,6 +2606,7 @@ pub(super) struct RunningControllerOrigin {
     parent_focus: Option<Id>,
     row: Id,
     scroll: (f32,f32),
+    odin_settings:Option<OdinMotionSettingsChild>,
 }
 
 impl RunningControllerOrigin {
@@ -2597,7 +2616,7 @@ impl RunningControllerOrigin {
             app,owner:state.steam_id,login:state.launch_epoch,revision:state.playing_revision,
             ui_epochs,viewport,surface:bp.surface,source_tab:bp.tab,source_stack:bp.stack.clone(),
             source_visit:bp.page_focus_epoch,parent_focus:menu.parent_focus,row,
-            scroll:(menu.scroll.pos,menu.scroll.target),
+            scroll:(menu.scroll.pos,menu.scroll.target),odin_settings:None,
         };
         (bp.active && bp.is_steam_skin() && menu.view==View::RunningGame(app)
             && menu.running_card_current(state, app)
@@ -2626,11 +2645,36 @@ impl RunningControllerOrigin {
             _=>false,
         }
     }
-    fn edge_exists(&self,bp:&BigPicture)->bool {
+    fn base_edge_exists(&self,bp:&BigPicture)->bool {
         let depth=self.source_stack.len();
         bp.tab==self.source_tab && bp.surface==self.child_surface()
             && bp.stack.starts_with(&self.source_stack)
             && bp.stack.get(depth)==Some(&Page::Controller(self.app))
+    }
+    fn root_child_stack(&self,bp:&BigPicture)->bool {
+        self.base_edge_exists(bp) && bp.stack.len()==self.source_stack.len()+1
+    }
+    fn odin_child_stack(&self,bp:&BigPicture)->bool {
+        self.odin_settings.is_some_and(|ticket|
+            self.base_edge_exists(bp) && bp.stack.len()==self.source_stack.len()+2
+                && bp.page()==Page::Settings && bp.settings.is_section(super::settings::CONTROLLER)
+                && bp.page_focus_epoch==ticket.child_visit)
+    }
+    pub(super) fn has_odin_settings(&self)->bool { self.odin_settings.is_some() }
+    pub(super) fn allows_odin_settings_push(&self,bp:&BigPicture,page:&Page,now:f64)->bool {
+        self.odin_settings.is_some_and(|ticket|
+            *page==Page::Settings && self.root_child_stack(bp)
+                && bp.page_focus_epoch==ticket.parent_visit
+                && bp.settings.is_section(super::settings::CONTROLLER) && ticket.time_current(now))
+    }
+    fn odin_child_live(&self,bp:&BigPicture,now:f64,generation:Option<u64>,wake:u64)->bool {
+        self.odin_child_stack(bp) && self.odin_settings.is_some_and(|ticket|
+            ticket.time_current(now) && generation==Some(ticket.generation) && wake==ticket.wake)
+    }
+    fn edge_exists(&self,bp:&BigPicture)->bool {
+        if self.odin_settings.is_some(){return self.odin_child_stack(bp);}
+        let depth=self.source_stack.len();
+        self.base_edge_exists(bp)
             && bp.stack[depth+1..].iter().all(|page|self.next_in_scope(page))
     }
     pub(super) fn root_child_current(&self,bp:&BigPicture)->bool {
@@ -2884,6 +2928,54 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
     true
 }
 
+/// Same managed reader/wake identity used by the original Settings flow.
+pub(super) fn odin_motion_return_reader()->(Option<u64>,u64) {
+    #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+    { (client::pads::odin_gyro_generation(),crate::odin_resume::recovery::global_wake_epoch()) }
+    #[cfg(not(any(test,all(target_os="linux",target_arch="aarch64"))))]
+    { (None,0) }
+}
+
+pub(super) fn odin_motion_settings_origin_current(bp:&BigPicture,state:&client::State,epochs:(u64,u64),
+    viewport:egui::ViewportId,app:AppId)->bool {
+    app!=0 && bp.active && bp.page()==Page::Controller(app)
+        && state.playing==Some(app) && state.playing_revision!=0 && bp.playback==super::Playback::Steam(app)
+        && bp.running_controller_return.as_ref().is_none_or(|origin|
+            origin.app==app && origin.root_child_current(bp) && origin.identity_current(state,epochs,viewport)
+                && !origin.has_odin_settings())
+}
+
+pub(super) fn arm_odin_motion_settings_return(bp:&mut BigPicture,state:&client::State,epochs:(u64,u64),
+    viewport:egui::ViewportId,app:AppId,generation:u64,wake:u64,now:f64)->bool {
+    if generation==0 || !now.is_finite() || !(now+600.0).is_finite()
+        || !odin_motion_settings_origin_current(bp,state,epochs,viewport,app) {return false;}
+    if bp.running_controller_return.is_none(){return true;}
+    let parent_visit=bp.page_focus_epoch;
+    bp.running_controller_return.as_mut().unwrap().odin_settings=Some(OdinMotionSettingsChild{
+        parent_visit,child_visit:parent_visit.wrapping_add(1),generation,wake,started:now,expires:now+600.0,
+    });
+    true
+}
+
+pub(super) fn finish_odin_motion_settings_navigation(bp:&mut BigPicture,now:f64) {
+    let Some(origin)=bp.running_controller_return.as_ref().filter(|origin|origin.has_odin_settings())else{return;};
+    if origin.odin_child_stack(bp) && origin.odin_settings.is_some_and(|ticket|ticket.time_current(now)){return;}
+    // If the existing Settings PIN/navigation gate declined without
+    // changing the Controller visit, preserve its original drawer return.
+    if origin.root_child_stack(bp) && origin.odin_settings.is_some_and(|ticket|ticket.parent_visit==bp.page_focus_epoch){
+        bp.running_controller_return.as_mut().unwrap().odin_settings=None;
+    }else{bp.running_controller_return=None;}
+}
+
+pub(super) fn consume_odin_motion_settings_back(bp:&mut BigPicture,now:f64,reader:Option<u64>,wake:u64) {
+    let Some(origin)=bp.running_controller_return.as_ref().filter(|origin|origin.has_odin_settings())else{return;};
+    if origin.odin_child_live(bp,now,reader,wake) {
+        // Exactly once, just before popping this Settings child. The
+        // original parent bookmark remains for the next, independent B.
+        bp.running_controller_return.as_mut().unwrap().odin_settings=None;
+    }else{bp.running_controller_return=None;}
+}
+
 /// Called before page input on every frame, including while Controller has
 /// nested native views. Identity, focus loss and PIN revocation are terminal.
 pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::SteamApp,
@@ -2894,7 +2986,17 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
     let matches=|origin:&RunningControllerOrigin| {
         live && origin.identity_current(&app.state,app.qam_identity_epochs(),ctx.viewport_id())
     };
-    if bp.running_controller_return.as_ref().is_some_and(|origin|!matches(origin)||!origin.edge_exists(bp)) {
+    if bp.running_controller_return.as_ref().is_some_and(|origin|{
+        if !matches(origin)||!origin.edge_exists(bp){return true;}
+        if origin.has_odin_settings(){
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            if super::quick_access::ManagedHudSession::current(app,bp.playback).is_none()
+                || app.resume.as_ref().is_some_and(|monitor|monitor.has_pending()) {return true;}
+            let (reader,wake)=odin_motion_return_reader();
+            return !origin.odin_child_live(bp,now,reader,wake);
+        }
+        false
+    }) {
         bp.running_controller_return=None;
     }
     if bp.running_controller_pending.as_ref().is_some_and(|(origin,visit)|
@@ -2981,6 +3083,97 @@ impl RunningAchievementOrigin{
         bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
         ctx.request_repaint();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_odin_motion_settings_exact_child_then_original_running_drawer_and_revocations() {
+    let ctx=egui::Context::default();
+    let mut state=client::State::default();
+    state.phase=client::state::Phase::LoggedIn;state.steam_id=101;state.launch_epoch=2;
+    state.playing=Some(42);state.playing_revision=17;
+    let row=steam_ui::main_menu::main_menu_item_id("controller");
+    let cta=super::steam_ui::controller::odin_game_settings_id(42);
+    let epochs=(3,4);
+    let fixture=||{
+        let mut bp=BigPicture{active:true,surface:super::PictureSurface::Drawer,
+            playback:super::Playback::Steam(42),..Default::default()};
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let mut menu=Menu::new(1.0);
+        menu.set_view(View::RunningGame(42));
+        menu.running_origin=RunningCardScope::current(&state,42);
+        menu.focus.current=Some(row);menu.parent_focus=Some(Id::new("exact parent focus"));
+        menu.scroll.pos=48.0;menu.scroll.target=52.0;
+        let origin=RunningControllerOrigin::capture(&menu,&bp,&state,epochs,ctx.viewport_id(),42,row).unwrap();
+        bp.open(Page::Controller(42),2.0);
+        assert!(origin.root_child_current(&bp));
+        bp.running_controller_return=Some(origin);
+        bp.focus.current=Some(cta);
+        bp
+    };
+    let mut bp=fixture();
+    let outer=bp.running_controller_return.as_ref().unwrap().source_stack.clone();
+    assert!(!arm_odin_motion_settings_return(&mut bp,&state,epochs,ctx.viewport_id(),99,7,8,2.5));
+    assert!(!arm_odin_motion_settings_return(&mut bp,&state,(4,4),ctx.viewport_id(),42,7,8,2.5));
+    assert!(!arm_odin_motion_settings_return(&mut bp,&state,epochs,ctx.viewport_id(),42,0,8,2.5));
+    assert!(arm_odin_motion_settings_return(&mut bp,&state,epochs,ctx.viewport_id(),42,7,8,2.5));
+    assert!(!arm_odin_motion_settings_return(&mut bp,&state,epochs,ctx.viewport_id(),42,7,8,2.5));
+    // Same actual native route, not a mocked stack push.
+    bp.open_settings_at(super::settings::CONTROLLER,2.5);
+    finish_odin_motion_settings_navigation(&mut bp,2.5);
+    assert_eq!(bp.page(),Page::Settings);
+    let origin=bp.running_controller_return.as_ref().unwrap();
+    assert!(origin.has_odin_settings() && origin.edge_exists(&bp));
+    assert!(!origin.root_child_current(&bp) && !origin.next_in_scope(&Page::Settings));
+    assert!(origin.odin_child_live(&bp,3.0,Some(7),8));
+    assert!(!origin.odin_child_live(&bp,3.0,None,8));
+    assert!(!origin.odin_child_live(&bp,3.0,Some(9),8));
+    assert!(!origin.odin_child_live(&bp,3.0,Some(7),9));
+    assert!(!origin.odin_child_live(&bp,603.0,Some(7),8));
+    let mut replacement=client::State::default();
+    replacement.phase=client::state::Phase::LoggedIn;replacement.steam_id=101;replacement.launch_epoch=2;
+    replacement.playing=Some(42);replacement.playing_revision=18;
+    assert!(!origin.identity_current(&replacement,epochs,ctx.viewport_id()));
+    bp.back_with_odin_motion_reader(3.0,|| (Some(7),8));
+    assert_eq!(bp.page(),Page::Controller(42));
+    assert_eq!(bp.focus.current,Some(cta)); // original painted CTA
+    assert!(bp.running_controller_pending.is_none());
+    assert!(!bp.running_controller_return.as_ref().unwrap().has_odin_settings());
+    bp.back_with_odin_motion_reader(4.0,||panic!("consumed ticket must not read reader again"));
+    assert_eq!(bp.stack,outer);
+    let (origin,visit)=bp.running_controller_pending.take().expect("exact independent outer return");
+    assert_eq!(visit,bp.page_focus_epoch);
+    assert!(origin.parent_is_current(&bp));
+    let restored=origin.make_menu(5.0);
+    assert_eq!(restored.view,View::RunningGame(42));
+    assert_eq!(restored.focus.current,Some(row));
+    assert_eq!(restored.parent_focus,Some(Id::new("exact parent focus")));
+    assert_eq!((restored.scroll.pos,restored.scroll.target),(48.0,52.0));
+
+    // Ordinary Settings navigation must still retire its old origin.
+    let mut ordinary=fixture();
+    ordinary.open_settings_at(super::settings::CONTROLLER,2.5);
+    assert!(ordinary.running_controller_return.is_none());
+    for (reader,wake,now,other_section) in [(None,8,3.0,false),(Some(9),8,3.0,false),
+        (Some(7),9,3.0,false),(Some(7),8,603.0,false),(Some(7),8,3.0,true)] {
+        let mut revoked=fixture();
+        assert!(arm_odin_motion_settings_return(&mut revoked,&state,epochs,ctx.viewport_id(),42,7,8,2.5));
+        revoked.open_settings_at(super::settings::CONTROLLER,2.5);
+        finish_odin_motion_settings_navigation(&mut revoked,2.5);
+        assert!(revoked.running_controller_return.is_some());
+        if other_section{revoked.settings.open_at(super::settings::GENERAL);}
+        revoked.back_with_odin_motion_reader(now,||(reader,wake));
+        assert_eq!(revoked.page(),Page::Controller(42));
+        assert!(revoked.running_controller_return.is_none()&&revoked.running_controller_pending.is_none());
+        revoked.back_with_odin_motion_reader(now+1.0,||panic!("no stale child after cancellation"));
+        assert!(revoked.running_controller_pending.is_none());
+    }
+    let mut changed=fixture();
+    assert!(arm_odin_motion_settings_return(&mut changed,&state,epochs,ctx.viewport_id(),42,7,8,2.5));
+    changed.open_settings_at(super::settings::CONTROLLER,2.5);
+    finish_odin_motion_settings_navigation(&mut changed,2.5);
+    changed.open(Page::Controller(99),3.0);
+    assert!(changed.running_controller_return.is_none());
 }
 
 #[cfg(test)]

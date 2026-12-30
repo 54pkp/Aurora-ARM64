@@ -4211,7 +4211,13 @@ impl BigPicture {
             return;
         }
         self.running_controller_pending=None;
-        if self.running_controller_return.as_ref().is_some_and(|origin|!origin.next_in_scope(&page)) {
+        if self.running_controller_return.as_ref().is_some_and(|origin|{
+            // Only the distinct, previously qualified Odin CTA can mint
+            // an exact Controller→Settings child; all ordinary Settings
+            // and any subsequent navigation retire the prior bookmark.
+            !origin.allows_odin_settings_push(self,&page,now)
+                && (origin.has_odin_settings() || !origin.next_in_scope(&page))
+        }) {
             self.running_controller_return=None;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4340,6 +4346,10 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        self.back_with_odin_motion_reader(now,menu::odin_motion_return_reader);
+    }
+
+    fn back_with_odin_motion_reader(&mut self,now:f64,reader:impl FnOnce()->(Option<u64>,u64)) {
         if steam_ui::compat_feedback::consume_back(self) { return; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.activate_product.is_open() && !self.pin_modal_open()
@@ -4433,6 +4443,10 @@ impl BigPicture {
             }
             self.remember();
             self.retire_news_entries_from(self.stack.len() - 1);
+            if self.running_controller_return.as_ref().is_some_and(|origin|origin.has_odin_settings()) {
+                let (generation,wake)=reader();
+                menu::consume_odin_motion_settings_back(self,now,generation,wake);
+            }
             let running_pop=self.running_controller_return.as_ref().is_some_and(|origin|origin.root_child_current(self));
             let qam_bluetooth_child_visit = self.page_focus_epoch;
             let qam_bluetooth_section = self.settings.is_section(settings::BLUETOOTH);
