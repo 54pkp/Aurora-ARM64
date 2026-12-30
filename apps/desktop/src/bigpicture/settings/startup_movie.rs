@@ -559,6 +559,17 @@ fn shot_mode_label(mode:crate::bigpicture::screen_saver::ShotMode)->String{
     }
 }
 
+/// A preview is a read-only view of the currently shown confirmed choices,
+/// not an implicit opt-in or a substitute for a pending preference write.
+fn saver_preview_choices_current(
+    expected: (Option<crate::bigpicture::screen_saver::RecentArtOwner>, crate::bigpicture::screen_saver::RecentArtView,
+        Option<crate::bigpicture::screen_saver::ShotOwner>, crate::bigpicture::screen_saver::ShotView),
+    observed: (Option<crate::bigpicture::screen_saver::RecentArtOwner>, crate::bigpicture::screen_saver::RecentArtView,
+        Option<crate::bigpicture::screen_saver::ShotOwner>, crate::bigpicture::screen_saver::ShotView),
+) -> bool {
+    expected == observed && !observed.1.saving && !observed.3.saving
+}
+
 fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
     recent_owner: Option<crate::bigpicture::screen_saver::RecentArtOwner>,
     recent: crate::bigpicture::screen_saver::RecentArtView,
@@ -629,13 +640,25 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
     let origin = scope.map(|s| saver::PreviewVisit::new(s.owner, s.epoch, s.visit, s.since));
     let key = scope.map_or_else(|| "screensaver-preview-unavailable".to_owned(),
         |s| s.key(Id::new("screen-saver"), "saver-preview"));
+    let opener = Id::unique(("bp-set-row", APPEARANCE, key.as_str()));
     out.push(row_button(key, icons::EYE,
         loc("#Settings_Customization_Preview", "Test your screensaver selection"), false,
         act(move |bp, f, ctx| {
-            if let (Some(scope), Some(origin)) = (scope, origin)
+            if let (true, Some(scope), Some(origin)) = (native, scope, origin)
                 && scope.current(bp, f, ctx) && saver_customization_root(bp)
             {
-                saver::request_preview(ctx, origin);
+                let recent_now = saver::RecentArtOwner::current(&f.app.state);
+                let shots_now = saver::ShotOwner::current(&f.app.state);
+                if saver_preview_choices_current((recent_owner, recent, shot_owner, shots),
+                    (recent_now, saver::recent_art_view(recent_now), shots_now, saver::shot_view(shots_now)))
+                {
+                    saver::request_preview(ctx, origin, opener, &f.app.state);
+                } else if !ctx.will_discard() {
+                    // Leave the same preview control selected and make a
+                    // fresh explicit press necessary after readback changes.
+                    f.actions.push(Action::Toast(t!("Readback unavailable").into()));
+                    ctx.request_repaint();
+                }
             } else if !ctx.will_discard() {
                 f.actions.push(Action::Toast(saver_note(saver::PreviewStatus::NotAllowed).into()));
             }
@@ -861,6 +884,23 @@ mod tests {
         append_saver_rows(&mut rows,Some(scope),true,None,RecentArtView::default(),Some(owner),view);
         assert!(rows.iter().any(|r|matches!(r,Row::Choice{key,at_start:true,at_end:true,step,..}
             if key==&scope.key(Id::new("screen-saver"),"saver-shots") && step.menu.is_none())));
+    }
+
+    #[test]
+    fn w52_saver_preview_selection_requires_same_confirmed_owner_and_no_pending_write() {
+        use crate::bigpicture::screen_saver::{RecentArtOwner, RecentArtView, ShotOwner, ShotView, ShotMode};
+        let art = Some(RecentArtOwner::synthetic(11, 2));
+        let owner = Some(ShotOwner::synthetic(11, 2));
+        let recent = RecentArtView::synthetic(true);
+        let all = ShotView::synthetic(ShotMode::All);
+        let original = (art, recent, owner, all);
+        assert!(saver_preview_choices_current(original, original));
+        assert!(!saver_preview_choices_current(original, (art, recent, owner, ShotView::synthetic(ShotMode::General))));
+        assert!(!saver_preview_choices_current(original, (art, recent, Some(ShotOwner::synthetic(12,2)), all)));
+        let mut write = all;
+        write.saving = true;
+        assert!(!saver_preview_choices_current((art, recent, owner, write), (art, recent, owner, write)));
+        assert!(!saver_preview_choices_current(original, (art, recent, owner, ShotView::default())));
     }
 
     #[test]
