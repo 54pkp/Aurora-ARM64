@@ -1373,6 +1373,7 @@ struct FooterPressStamp {
     scope: FooterScope,
     press: Option<Press>,
     rect: Rect,
+    interact_rect: Rect,
     last_frame: u64,
     session: Option<(u64,u64,u64)>,
     presentation: (GlyphFamily, bool),
@@ -1391,25 +1392,67 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     let frame=ctx.cumulative_frame_nr();
     let session=footer_session(ctx);
     let key=response.id.with("w14-press-owner");
-    let pressed=ui.input(|i|i.pointer.primary_pressed());
-    let down=ui.input(|i|i.pointer.primary_down());
-    let released=ui.input(|i|i.pointer.primary_released());
+    let slot=response.interact_rect;
+    let from_global=ctx.layer_transform_from_global(response.layer_id);
+    let to_layer=|pos: Pos2| from_global.map_or(pos, |t| t * pos);
+    let (pressed, down, released, press_pos, release_pos, mixed)=ui.input(|i|{
+        let mut press_pos=None;
+        let mut release_pos=None;
+        let mut saw_press=false;
+        let mut saw_release=false;
+        let mut mixed=false;
+        for event in &i.raw.events {
+            match *event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    mixed |= saw_press || saw_release;
+                    saw_press=true;
+                    press_pos=Some(to_layer(pos));
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    mixed |= saw_release;
+                    saw_release=true;
+                    release_pos=Some(to_layer(pos));
+                }
+                _ => {}
+            }
+        }
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            press_pos.or_else(|| i.pointer.press_origin().map(to_layer)),
+            release_pos,
+            mixed,
+        )
+    });
     let retained=!ctx.will_discard();
-    // Response queries may acquire the Context lock. Resolve them before data_mut.
-    // egui can nominate a nearby widget even from outside its clipped slot.
-    // Require both pointer edges to actually land in that slot, in layer coordinates.
-    let in_slot = response.interact_pointer_pos().is_some_and(|pos| response.interact_rect.contains(pos));
-    let clicked=released && in_slot && response.clicked();
-    let pressed_here=pressed && in_slot && response.is_pointer_button_down_on() && !released;
+    // Response and viewport queries may acquire the Context lock. Resolve them before data_mut.
+    // egui hit-tests against prev_pass with an interact_radius margin, and a later PointerMoved
+    // in the same batch overwrites interact_pos. Require both primary edges to land in the
+    // same clipped slot, and on press require that slot to match the visible prev_pass slot.
+    let prev_same_slot=ctx.viewport(|v|{
+        v.prev_pass.widgets.get(response.id).is_some_and(|w|{
+            w.enabled && w.layer_id==response.layer_id && w.interact_rect==slot
+        })
+    });
+    let slot_valid=hit.is_positive() && slot.is_positive();
+    let press_in_slot=slot_valid && press_pos.is_some_and(|pos| slot.contains(pos));
+    let release_in_slot=slot_valid
+        && release_pos.or_else(|| response.interact_pointer_pos()).is_some_and(|pos| slot.contains(pos));
+    let down_on=response.is_pointer_button_down_on();
+    let clicked=!mixed && released && !pressed && release_in_slot
+        && response.clicked_by(egui::PointerButton::Primary);
+    let pressed_here=!mixed && pressed && !released && prev_same_slot && press_in_slot && down_on;
     ctx.data_mut(|d| {
         let previous=d.get_temp::<FooterPressStamp>(key);
         let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
-            && p.session==session && p.presentation==presentation
+            && p.interact_rect==slot && p.session==session && p.presentation==presentation
             && frame>=p.last_frame && frame-p.last_frame<=1);
         let accepted=clicked && current.is_some() && retained;
         if pressed_here {
-            d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,last_frame:frame,session,presentation});
-        } else if down && let Some(mut p)=current {
+            d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,
+                interact_rect:slot,last_frame:frame,session,presentation});
+        } else if !mixed && down && down_on && let Some(mut p)=current {
             p.last_frame=frame;d.insert_temp(key,p);
         } else { d.remove::<FooterPressStamp>(key); }
         accepted
@@ -7395,19 +7438,26 @@ mod tests {
 
             // Real pointer focus/hit test on the live footer across Auto (1.42x) and Manual (1.25x).
             bp.stack = vec![Page::Settings];
+            let (idx, (_, label)) = hints.iter().enumerate().find(|(_, (p, _))| *p == Press::B).unwrap();
             let run_footer = |bp: &mut BigPicture, mode, picture, events| {
                 let mut raw = egui::RawInput {
                     focused: true, screen_rect: Some(screen), events, ..Default::default()
                 };
                 raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
                 let mut bar_h = 0.0;
+                let mut back_widget = None;
                 let mut out = ctx.run_ui(raw, |ui| {
                     publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, 1.0);
                     bar_h = reserved_footer_height(bp, ui, screen, picture);
+                    let scope = footer_action_scope(bp, ui.ctx());
                     draw_footer_items(bp, ui, picture, screen, true, 1.0, &hints);
+                    let id = Id::unique(("bp-steam-footer", &scope, idx, label));
+                    // Read the same-pass widget before end_pass swaps prev_pass/this_pass
+                    // (post-pass ctx.read_response reads stale this_pass from the prior frame).
+                    back_widget = ui.ctx().viewport(|v| v.this_pass.widgets.get(id).copied());
                 });
                 out.textures_delta.clear();
-                bar_h
+                (bar_h, back_widget)
             };
             let click_at = |pos, pressed| vec![
                 egui::Event::PointerMoved(pos),
@@ -7415,24 +7465,32 @@ mod tests {
                     pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
                 },
             ];
-            let (idx, (_, label)) = hints.iter().enumerate().find(|(_, (p, _))| *p == Press::B).unwrap();
             let auto_mode = Auto { restore: 1.25 };
             let manual_mode = Manual(1.25);
             let mut auto_hit = Rect::NOTHING;
+            let mut manual_hit = Rect::NOTHING;
             for (mode, picture, expected_chrome) in [
                 (auto_mode, 1.38 / ppp, 1.42 / ppp),
                 (manual_mode, 1.38 * 1.25 / ppp, 1.38 * 1.25 / ppp),
             ] {
                 bp.pointer_hint = None;
-                let scope = footer_action_scope(&bp, &ctx);
-                let bar_h = run_footer(&mut bp, mode, picture, vec![]);
+                let (bar_h, widget) = run_footer(&mut bp, mode, picture, vec![]);
                 assert!((bar_h * ppp - 41.5 * expected_chrome * ppp).abs() < 1e-2);
                 let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
-                let id = Id::unique(("bp-steam-footer", &scope, idx, label));
-                let hit_rect = ctx.read_response(id).expect("painted footer Back target").rect;
+                let widget = widget.expect("painted footer Back target");
+                let hit_rect = widget.rect;
+                assert_eq!(widget.interact_rect, hit_rect);
                 assert!(bar.contains_rect(hit_rect));
+                assert!((hit_rect.top() - bar.top()).abs() < 1e-2,
+                    "Back top aligned with {mode:?} bar at {ppp} ppp");
+                assert!((hit_rect.bottom() - bar.bottom()).abs() < 1e-2,
+                    "Back bottom aligned with {mode:?} bar at {ppp} ppp");
                 if mode == auto_mode {
                     auto_hit = hit_rect;
+                } else {
+                    manual_hit = hit_rect;
+                    assert!(manual_hit.top() < auto_hit.top() - 1.0 / ppp,
+                        "Manual(1.25) Back target must expand above Auto(1.42x) at {ppp} ppp");
                 }
 
                 // Click above the reserved footer band must never trigger a footer press.
@@ -7452,6 +7510,32 @@ mod tests {
                     assert_eq!(bp.pointer_hint.take(), None, "crossed Back edge at {ppp} ppp");
                 }
 
+                // Same-frame motion after a primary edge outside the slot cannot spoof
+                // an in-slot press or release by overwriting pointer.interact_pos.
+                let _ = run_footer(&mut bp, mode, picture, vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside, button: egui::PointerButton::Primary, pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(inside),
+                ]);
+                let _ = run_footer(&mut bp, mode, picture, click_at(inside, false));
+                assert_eq!(bp.pointer_hint.take(), None,
+                    "same-frame press outside then move inside Back at {ppp} ppp");
+
+                let _ = run_footer(&mut bp, mode, picture, click_at(inside, true));
+                let _ = run_footer(&mut bp, mode, picture, vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside, button: egui::PointerButton::Primary, pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(inside),
+                ]);
+                assert_eq!(bp.pointer_hint.take(), None,
+                    "same-frame release outside then move inside Back at {ppp} ppp");
+
                 // Click on the painted scaled Back target must queue Press::B.
                 let pos = hit_rect.center();
                 let _ = run_footer(&mut bp, mode, picture, click_at(pos, true));
@@ -7465,6 +7549,24 @@ mod tests {
             let _ = run_footer(&mut bp, auto_mode, 1.38 / ppp, click_at(auto_hit.center(), true));
             let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(auto_hit.center(), false));
             assert_eq!(bp.pointer_hint.take(), None);
+
+            // A press 1px above the visible Auto (1.42x) Back edge must not be captured when
+            // scale expands to Manual (1.25x) in the same press frame, even though the point
+            // lands inside the newly enlarged Manual target and within egui's interact_radius.
+            let overlap = auto_hit.intersect(manual_hit);
+            assert!(overlap.is_positive(), "Auto and Manual Back slots must overlap at {ppp} ppp");
+            let seam = pos2(overlap.center().x, auto_hit.top() - 1.0 / ppp);
+            assert!(!auto_hit.contains(seam) && manual_hit.contains(seam));
+            let _ = run_footer(&mut bp, auto_mode, 1.38 / ppp, vec![]);
+            let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(seam, true));
+            let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(seam, false));
+            assert_eq!(bp.pointer_hint.take(), None,
+                "same-frame scale expansion captured outside Auto Back at {ppp} ppp");
+
+            // Once Manual (1.25x) is visible on screen, a fresh click at that same point succeeds.
+            let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(seam, true));
+            let _ = run_footer(&mut bp, manual_mode, 1.38 * 1.25 / ppp, click_at(seam, false));
+            assert_eq!(bp.pointer_hint.take(), Some(Press::B));
         }
     }
 
