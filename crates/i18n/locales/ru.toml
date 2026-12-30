@@ -7672,3 +7672,5 @@
 "Filter paused while HDR is active." = "Фильтр приостановлен, пока активен HDR."
 "Only approximate color tint is available." = "Доступен только приблизительный оттенок цвета."
 "Copy availability recheck failed." = "Не удалось повторно проверить доступность копии."
+"No verified CPU, GPU or system power-limit range or readback." = "Для ЦП, ГП и системы не подтверждены ни диапазон лимита мощности, ни его текущее значение по данным устройства."
+"Use a performance profile for policy, not watts." = "Профиль производительности задаёт политику энергопотребления, а не лимит мощности в ваттах."
