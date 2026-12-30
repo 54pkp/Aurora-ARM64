@@ -413,56 +413,70 @@ fn lsfg_vela_state(home: &std::path::Path, appid: u32) -> Value {
     })
 }
 
-fn lsfg_live_telemetry(home: &std::path::Path, appid: u32) -> Option<Value> {
-    let mut dirs = vec![
-        home.join(".cache/lsfg-vk-sgsr/live"),
-        std::path::PathBuf::from("/tmp/lsfg-sgsr-live"),
-    ];
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(xdg).join("lsfg-vk-sgsr/live"));
+const LSFG_HOST_STATUS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[cfg(any(test, target_os = "linux"))]
+fn lsfg_host_status_is_current(
+    since: std::time::SystemTime,
+    stamp: std::time::SystemTime,
+    now: std::time::SystemTime,
+) -> bool {
+    // The host's current view has an observation boundary, not a trusted
+    // native launch revision. Refuse the coarse second crossing that boundary.
+    stamp.duration_since(std::time::UNIX_EPOCH).ok()
+        .zip(since.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|(stamp, since)| stamp.as_secs() > since.as_secs())
+        && now.duration_since(stamp).is_ok_and(|age| age <= LSFG_HOST_STATUS_MAX_AGE)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn lsfg_host_telemetry_from_receipt(
+    appid: u32, since: std::time::SystemTime, stamp: std::time::SystemTime,
+    now: std::time::SystemTime, raw: &[u8],
+) -> Option<Value> {
+    if appid == 0 || !lsfg_host_status_is_current(since, stamp, now) { return None; }
+    let mut value: Value = serde_json::from_slice(raw).ok()?;
+    let object = value.as_object_mut()?;
+    if object.get("app_id").and_then(Value::as_str) != Some(appid.to_string().as_str()) {
+        return None;
     }
-    let want = appid.to_string();
-    let now = std::time::SystemTime::now();
-    for dir in dirs {
-        let mut candidates = vec![
-            (dir.join(format!("status-{appid}.json")), true),
-            (dir.join("status-active.json"), false),
-        ];
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut listed: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name().and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("status-") && n.ends_with(".json"))
-                })
-                .filter_map(|p| {
-                    let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-                    Some((m, p))
-                })
-                .collect();
-            listed.sort_by(|a, b| b.0.cmp(&a.0));
-            candidates.extend(listed.into_iter().take(64).map(|(_, p)| (p, false)));
-        }
-        for (cand, by_name) in candidates {
-            let Ok(meta) = std::fs::metadata(&cand) else { continue };
-            let Ok(modified) = meta.modified() else { continue };
-            if now.duration_since(modified).map(|d| d.as_secs_f64() > 4.0).unwrap_or(true) {
-                continue;
-            }
-            let Some(data) = lsfg_read_json(&cand) else { continue };
-            let Some(obj) = data.as_object() else { continue };
-            let matches = match obj.get("app_id") {
-                Some(Value::String(s)) => s == &want,
-                Some(Value::Number(n)) => n.as_u64() == Some(u64::from(appid)),
-                _ => by_name,
-            };
-            if matches {
-                return Some(data);
-            }
+    if object.get("launch_revision").is_some_and(|revision|
+        revision.as_u64().is_none_or(|revision| revision == 0))
+    {
+        return None;
+    }
+    // A configured multiplier belongs to profile state, not a measured rate
+    // in a host snapshot with no two-receipt generation evidence.
+    object.remove("multiplier");
+    if object.get("fg_active").and_then(Value::as_bool) != Some(true) {
+        object.remove("output_fps");
+    }
+    for key in ["native_fps", "output_fps"] {
+        let rate = object.get(key).and_then(Value::as_f64)
+            .and_then(crate::bigpicture::quick_access::framegen_status::measured_layer_mfps);
+        match rate {
+            Some(mfps) => { object.insert(key.into(), json!(f64::from(mfps) / 1000.0)); }
+            None => { object.remove(key); }
         }
     }
-    None
+    Some(value)
+}
+
+fn lsfg_live_telemetry(appid: u32, since_ms: u64) -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        if since_ms == 0 { return None; }
+        let since = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(since_ms))?;
+        let (stamp, raw) = crate::bigpicture::quick_access::framegen_status::read_layer_status_bytes(
+            appid, since, LSFG_HOST_STATUS_MAX_AGE,
+        )?;
+        lsfg_host_telemetry_from_receipt(appid, since, stamp, std::time::SystemTime::now(), &raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (appid, since_ms);
+        None
+    }
 }
 
 fn lsfg_system_snapshot() -> Value {
@@ -772,7 +786,9 @@ fn project_lsfg_state(raw: &Value, appid: u32) -> Option<Value> {
 /// no migration, no writes, no DLL scan, no Vela helper and no other game's
 /// profile. Returns `None` on any unexpected schema so the caller falls back
 /// to the existing native confirmation path instead of guessing.
-fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
+fn lsfg_snapshot_at(
+    home: &std::path::Path, appid: u32, read_telemetry: impl FnOnce() -> Option<Value>,
+) -> Option<Value> {
     if appid == 0 { return None; }
     let config = home.join(".config/lsfg-vk-sgsr");
     if config.symlink_metadata().is_ok_and(|m| !m.is_dir()) { return None; }
@@ -816,7 +832,7 @@ fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
         Vec::new()
     };
     let overrides = if has_override { vec![json!(appid.to_string())] } else { Vec::new() };
-    let telemetry = lsfg_live_telemetry(home, appid);
+    let telemetry = read_telemetry();
     Some(json!({
         "app_id": appid,
         "app_name": "",
@@ -841,11 +857,11 @@ fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
     }))
 }
 
-fn lsfg_snapshot(appid: u32) -> Option<Value> {
+fn lsfg_snapshot(appid: u32, since_ms: u64) -> Option<Value> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)?;
-    lsfg_snapshot_at(&home, appid)
+    lsfg_snapshot_at(&home, appid, || lsfg_live_telemetry(appid, since_ms))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6028,7 +6044,7 @@ async fn serve<'a>(
                                         .and_then(|g| g.lsfg_snapshot_game(&req, &fence))
                                 {
                                     let view_at_start = view_gen.active();
-                                    let built = tokio::task::spawn_blocking(move || lsfg_snapshot(game))
+                                    let built = tokio::task::spawn_blocking(move || lsfg_snapshot(game, report_since_ms))
                                         .await.ok().flatten();
                                     // Re-verify after the await: owner, active
                                     // game, view generation, revocation epoch
@@ -8661,7 +8677,13 @@ mod tests {
         }).to_string()).unwrap();
 
         let before = wave50_tree(home);
-        let state = lsfg_snapshot_at(home, game).expect("snapshot");
+        use std::time::{Duration, UNIX_EPOCH};
+        let since = UNIX_EPOCH + Duration::from_secs(100);
+        let stamp = since + Duration::from_secs(1);
+        let state = lsfg_snapshot_at(home, game, || lsfg_host_telemetry_from_receipt(
+            game, since, stamp, stamp,
+            br#"{"app_id":"553420","native_fps":59.0,"output_fps":118.0,"fg_active":true,"multiplier":3}"#,
+        )).expect("snapshot");
         assert_eq!(state["app_id"], json!(game));
         assert_eq!(state["running_app_id"], json!(game));
         assert_eq!(state["has_app_override"], json!(true));
@@ -8678,7 +8700,9 @@ mod tests {
         assert_eq!(state["runtime"]["active_version"], json!("v1"));
         assert!(state["runtime"].get("layer_so").is_none());
         assert_eq!(state["dll"], json!({"found": true, "filename": "lsfg-vk.dll"}));
-        assert_eq!(state["telemetry"]["output_fps"], json!(120.0));
+        // The home cache says 120; only the independent canonical receipt is live evidence.
+        assert_eq!(state["telemetry"]["output_fps"], json!(118.0));
+        assert!(state["telemetry"].get("multiplier").is_none());
         assert_eq!(state["overrides"], json!([game.to_string()]));
         assert_eq!(state["override_details"].as_array().unwrap().len(), 1);
         assert_eq!(state["override_details"][0]["app_id"], json!(game));
@@ -8693,7 +8717,7 @@ mod tests {
 
         // A different game gets only its own snapshot; the runtime gates it to
         // the host-confirmed active game before calling this.
-        let other = lsfg_snapshot_at(home, 999999).expect("other snapshot");
+        let other = lsfg_snapshot_at(home, 999999, || None).expect("other snapshot");
         assert_eq!(other["app_id"], json!(999999));
         assert_eq!(other["section_overrides"], json!({"lsfg": false, "sgsr": true, "opt": false}));
         assert_eq!(other["profile"]["sgsr_sharpness"], json!(1.5));
@@ -8701,26 +8725,26 @@ mod tests {
         assert!(!serde_json::to_string(&other).unwrap().contains("553420"));
 
         // A game without a profile follows the global values and is not an override.
-        let plain = lsfg_snapshot_at(home, 123456).expect("plain snapshot");
+        let plain = lsfg_snapshot_at(home, 123456, || None).expect("plain snapshot");
         assert_eq!(plain["has_app_override"], json!(false));
         assert_eq!(plain["profile"]["fg_enabled"], json!(true));
         assert_eq!(plain["override_details"], json!([]));
 
         // 0 is never a valid capability target.
-        assert!(lsfg_snapshot_at(home, 0).is_none());
+        assert!(lsfg_snapshot_at(home, 0, || None).is_none());
 
         // An older global schema would be migrated by the plugin's own read.
         // The snapshot refuses it and leaves the file untouched.
         let before_old = fs::read(config.join("global.json")).unwrap();
         fs::write(config.join("global.json"), json!({"schema_version": 2}).to_string()).unwrap();
         let old_bytes = fs::read(config.join("global.json")).unwrap();
-        assert!(lsfg_snapshot_at(home, game).is_none());
+        assert!(lsfg_snapshot_at(home, game, || None).is_none());
         assert_eq!(old_bytes, fs::read(config.join("global.json")).unwrap());
         fs::write(config.join("global.json"), &before_old).unwrap();
 
         // Missing global configuration is not guessed either.
         fs::remove_file(config.join("global.json")).unwrap();
-        assert!(lsfg_snapshot_at(home, game).is_none());
+        assert!(lsfg_snapshot_at(home, game, || None).is_none());
         fs::write(config.join("global.json"), &before_old).unwrap();
 
         // The plugin's full reply is projected to the same current-game-only
@@ -8750,6 +8774,35 @@ mod tests {
         let text = serde_json::to_string(&projected).unwrap();
         assert!(!text.contains("999999"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn w52_lsfg_host_telemetry_withdraws_old_context_and_unmeasured_output() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let since = UNIX_EPOCH + Duration::from_millis(100_500);
+        let same_second = since + Duration::from_millis(200);
+        let next = since + Duration::from_secs(1);
+        let valid = br#"{"app_id":"7","launch_revision":9,"native_fps":60,"output_fps":120,"fg_active":true,"multiplier":2}"#;
+        let stale = next + Duration::from_millis(4001);
+        assert!(lsfg_host_telemetry_from_receipt(7, since, same_second, next, valid).is_none());
+        assert!(lsfg_host_telemetry_from_receipt(7, since, since - Duration::from_secs(1), next, valid).is_none());
+        assert!(lsfg_host_telemetry_from_receipt(7, since, next, since, valid).is_none());
+        assert!(lsfg_host_telemetry_from_receipt(7, since, next, stale, valid).is_none());
+        assert!(lsfg_host_telemetry_from_receipt(8, since, next, next, valid).is_none());
+        assert!(lsfg_host_telemetry_from_receipt(7, since, next, next,
+            br#"{"app_id":"7","launch_revision":0,"native_fps":60}"#).is_none());
+        let live = lsfg_host_telemetry_from_receipt(7, since, next, next, valid).unwrap();
+        assert_eq!(live["native_fps"].as_f64(), Some(60.0));
+        assert_eq!(live["output_fps"].as_f64(), Some(120.0));
+        assert!(live.get("multiplier").is_none());
+        let no_fg = br#"{"app_id":"7","native_fps":60,"output_fps":120,"fg_active":false}"#;
+        let live = lsfg_host_telemetry_from_receipt(7, since, next, next, no_fg).unwrap();
+        assert_eq!(live["native_fps"].as_f64(), Some(60.0));
+        assert!(live.get("output_fps").is_none());
+        let out_of_range = br#"{"app_id":"7","native_fps":0.0004,"output_fps":10000,"fg_active":true}"#;
+        let live = lsfg_host_telemetry_from_receipt(7, since, next, next, out_of_range).unwrap();
+        assert_eq!(live["native_fps"].as_f64(), Some(0.001));
+        assert!(live.get("output_fps").is_none());
     }
 
     #[test]
