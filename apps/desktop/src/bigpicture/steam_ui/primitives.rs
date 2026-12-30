@@ -2876,7 +2876,18 @@ pub(crate) fn sp_dropdown_overlay(
     selected: usize,
     scale: f32,
 ) -> SpDropdownOutcome {
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None)
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false)
+}
+
+/// Same picker and ownership as the legacy entry. A caller that has actually
+/// submitted its own backdrop suppresses only our generic scrim, not the card.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn sp_dropdown_overlay_with_backdrop(
+    ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str],
+    selected: usize, scale: f32, backdrop_painted: bool,
+) -> SpDropdownOutcome {
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, backdrop_painted)
 }
 
 /// Owner-scoped picker. Route Back here and keep drawing while Open, then
@@ -2908,6 +2919,7 @@ pub(crate) fn sp_dropdown_overlay_owned(
             return_to,
             back,
         }),
+        false,
     )
 }
 
@@ -2922,6 +2934,7 @@ fn dropdown_overlay(
     selected: usize,
     scale: f32,
     owner: Option<SpDropdownOwner>,
+    backdrop_painted: bool,
 ) -> SpDropdownOutcome {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
@@ -3318,7 +3331,7 @@ fn dropdown_overlay(
         p,
         screen,
         card_rect.translate(offset),
-        opacity,
+        if backdrop_painted { 0.0 } else { opacity },
         (!title.is_empty()).then_some(title),
         s,
         opacity,

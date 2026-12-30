@@ -4531,6 +4531,14 @@ impl QuickAccess {
         self.pending = PendingInput { perf_battery_back: true, block_activate: true, ..Default::default() };
     }
 
+    pub(super) fn reserve_preset_glass(&self, p: &egui::Painter, root: Rect) {
+        if self.perf_profile.preset_preview.is_open()
+            || self.preset_retired_frame == Some((p.ctx().viewport_id(), p.ctx().cumulative_frame_nr()))
+        {
+            super::steam_ui::modal_backdrop_gl::reserve_qam_preset_glass(p, root);
+        }
+    }
+
     fn preset_owns_input(&self) -> bool {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back || self.preset_retired_frame.is_some()
     }
@@ -4575,10 +4583,23 @@ impl QuickAccess {
         self.paint_preset_frame_scoped(ui,screen,s,labels,true)
     }
 
+    #[cfg(test)]
     fn paint_preset_frame_scoped(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3],
         presentation_allowed:bool) -> bool {
+        self.paint_preset_frame_on_root(ui, screen, s, labels, presentation_allowed, None)
+    }
+
+    fn paint_preset_frame_on_root(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3],
+        presentation_allowed: bool, launcher_root: Option<(Rect, Rect)>) -> bool {
         let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
-        if self.preset_retired_frame == Some(frame) {
+        let retired = self.preset_retired_frame == Some(frame);
+        // Paint while this child still owns the pass, *before* a terminal draw
+        // can return without emitting its shell. A fresh frame belongs to QAM.
+        let backdrop_painted = (retired || self.perf_profile.preset_preview.is_open())
+            && ui.is_visible() && !ui.is_sizing_pass()
+            && launcher_root.is_some_and(|(root, body)| super::steam_ui::modal_backdrop_gl::paint_root_qam_preset_backdrop(
+                ui.painter(), root, body, s));
+        if retired {
             self.footer_witness=None;
             self.perf_profile.preset_preview.clear_presentation();
             self.block_navigation_activation();
@@ -4594,7 +4615,7 @@ impl QuickAccess {
         self.pending = PendingInput::default();
         self.tab_motion = QamTabMotion::default();
         self.stop.0 = None;
-        if self.perf_profile.preset_preview.draw(ui, screen, s, labels) {
+        if self.perf_profile.preset_preview.draw_with_backdrop(ui, screen, s, labels, backdrop_painted) {
             self.preset_retired_frame = Some(frame);
             self.preset_parent=None;
             self.block_navigation_activation();
@@ -5638,6 +5659,84 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
     assert!(!drawer.preset_owns_input());
     assert_eq!(drawer.active_focus().current, Some(row));
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
+}
+
+#[test]
+fn w52_modal_dim_stack_preset_has_one_veil_from_entry_through_release() {
+    let root = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    let body = root.with_min_y(40.0).with_max_y(680.0);
+    let sample = pos2(24.0, 160.0);
+    let header = root.with_max_y(body.top());
+    let footer = root.with_min_y(body.bottom());
+    let labels = ["Synthetic Eco", "Synthetic Balanced", "Synthetic Performance"];
+    for reduced in [false, true] {
+        for has_glow in [false, true] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, reduced);
+            let _owner = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, has_glow);
+            let mut drawer = QuickAccess::new(0.0, Section::Performance);
+            drawer.steam_mode = true;
+            for frame in 0..5 {
+                if frame == 1 { drawer.perf_profile.preset_preview.open(1); }
+                let mut events = Vec::new();
+                if frame == 2 { events.push(egui::Event::PointerMoved(sample)); }
+                if frame == 2 || frame == 3 {
+                    events.push(egui::Event::PointerButton { pos: sample,
+                        button: egui::PointerButton::Primary, pressed: frame == 2,
+                        modifiers: egui::Modifiers::NONE });
+                }
+                let base = if frame % 2 == 0 { Color32::BLUE } else { Color32::GREEN };
+                let child = (1..=3).contains(&frame);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root),
+                    time: Some(1.0 + f64::from(frame) * 0.2), events, ..Default::default() }, |ui| {
+                    ui.painter().rect_filled(root, 0.0, base);
+                    drawer.reserve_preset_glass(ui.painter(), root);
+                    ui.painter().rect_filled(header, 0.0, Color32::WHITE);
+                    let owns = drawer.paint_preset_frame_on_root(ui, root, 1.0, labels, true, Some((root, body)));
+                    assert_eq!(owns, child);
+                    if frame == 3 {
+                        assert!(!drawer.perf_profile.preset_preview.is_open());
+                        // A second invocation in the *same pass* must not compound
+                        // alpha or re-sample its own first filter.
+                        assert!(drawer.paint_preset_frame_on_root(ui, root, 1.0, labels, true, Some((root, body))));
+                        assert!(drawer.paint_preset_frame_on_root(ui, root, 1.0, labels, true,
+                            Some((root, body.with_min_y(body.top() + 1.0)))));
+                    }
+                    if !owns {
+                        paint_steam_qam_outer_backdrop(ui.painter(), body, 680.0, 1.0, 1.0, false, false);
+                    }
+                    ui.painter().rect_filled(footer, 0.0, Color32::MAGENTA);
+                });
+                let masks: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
+                    egui::Shape::Rect(r) if r.rect.contains(sample) && r.fill.r() == 0 && r.fill.g() == 0
+                        && r.fill.b() == 0 && r.fill.a() > 0 => Some((i, r.rect, r.fill.a())),
+                    _ => None,
+                }).collect();
+                assert_eq!(masks.len(), 1, "frame={frame} reduced={reduced} glow={has_glow}");
+                let (mask, rect, alpha) = masks[0];
+                assert_eq!(alpha, if child { 217 } else { 179 });
+                if !child { assert!(rect.intersect(header).height() <= 0.0); }
+                if child {
+                    assert_eq!(rect, root);
+                    let markers: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                        egui::Shape::Callback(c) if c.rect == root => Some(i), _ => None,
+                    }).collect();
+                    assert_eq!(markers.len(), usize::from(has_glow));
+                    assert!(markers.iter().all(|i| *i < mask));
+                    if frame <= 2 {
+                        assert!(out.shapes.iter().enumerate().any(|(i,s)| matches!(
+                            &s.shape, egui::Shape::Text(t) if i > mask && t.galley.text() == labels[0]
+                        )));
+                    }
+                }
+                let ink = |fill| out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == fill)).unwrap();
+                assert!(ink(base) < mask && mask < ink(Color32::MAGENTA));
+                if child { assert!(mask < ink(Color32::WHITE), "do not dim or sample the root header glyphs"); }
+                out.textures_delta.clear();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6701,7 +6800,9 @@ fn show_with_geometry(
         let labels = super::system::armada_power::ArmadaPowerProfile::ALL
             .map(|preset| preset.label(i18n::language()));
         let presentation_allowed=allow_preset_preview && !bp.reader_private_owner(ui.ctx(),f.app);
-        if drawer.paint_preset_frame_scoped(ui, screen, s, labels,presentation_allowed) {
+        let backdrop_root = launcher.filter(|_| presentation_allowed && !acc_high_contrast)
+            .map(|geometry| (geometry.full, geometry.body));
+        if drawer.paint_preset_frame_on_root(ui, screen, s, labels, presentation_allowed, backdrop_root) {
             drawer.scoped_input = QamPresentedGate::default();
             bp.quick_access = Some(drawer);
             return None;

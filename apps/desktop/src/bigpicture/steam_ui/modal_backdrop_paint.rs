@@ -57,7 +57,7 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, callback);
+    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, None, callback);
 }
 
 /// D01 dialog has the same verified dim and narrow Gaussian as Power; its
@@ -69,7 +69,15 @@ pub(crate) fn paint_dialog_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, callback);
+    paint_dialog_backdrop_at(painter, rect, points_per_css_px, extent, None, callback);
+}
+
+pub(crate) fn paint_dialog_backdrop_at(
+    painter: &Painter, rect: Rect, points_per_css_px: f32, extent: f32,
+    slots: Option<[egui::layers::ShapeIdx; 2]>,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, slots, callback);
 }
 
 fn paint_dimmed_backdrop(
@@ -80,6 +88,7 @@ fn paint_dimmed_backdrop(
     dim: f32,
     blur_css_px: f32,
     preserve_destination_alpha: bool,
+    slots: Option<[egui::layers::ShapeIdx; 2]>,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
     let rect = rect.intersect(painter.clip_rect());
@@ -92,21 +101,22 @@ fn paint_dimmed_backdrop(
         return;
     }
     let p = painter.with_clip_rect(rect);
+    let emit = |index: usize, shape: egui::Shape| {
+        if let Some(slots) = slots { p.set(slots[index], shape); } else { p.add(shape); }
+    };
     let sigma_points = blur_css_px * points_per_css_px * extent;
     // Native callbacks do not inherit Painter's opacity. A faded/occluded
     // modal must not blur at full strength while its ordinary veil fades.
     // As for BackgroundGlass, keep only the honest opacity-scaled dim.
     if p.opacity() >= 0.999 && sigma_points.is_finite() && sigma_points > 0.0 {
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false, preserve_destination_alpha }) {
-            p.add(egui::PaintCallback { rect, callback });
+            emit(0, egui::Shape::Callback(egui::PaintCallback { rect, callback }));
         }
     }
     // Explicit fallback when the renderer cannot sample the current frame.
-    p.rect_filled(
-        rect,
-        0.0,
-        Color32::from_black_alpha((255.0 * dim * extent).round() as u8),
-    );
+    emit(1, egui::Shape::rect_filled(
+        rect, 0.0, Color32::from_black_alpha((255.0 * dim * extent).round() as u8),
+    ));
 }
 
 /// Verified SteamOS launcher QAM dim factor (`rgba(0,0,0,0.70)`, `BackgroundGlass .darkblur`).
@@ -277,6 +287,19 @@ pub(crate) fn paint_background_glass_footer_dim(
             .with_clip_rect(clip)
             .rect_filled(clip, 0.0, Color32::from_black_alpha(alpha));
     }
+}
+
+/// A launcher QAM child is painted after the sharp root header and before
+/// the footer. Sample the real page and its footer underlay, never re-filter
+/// header glyphs. A cropped/unrelated child cannot claim the root scrim.
+pub(crate) fn qam_preset_glass_rect(root: Rect, body: Rect, clip: Rect) -> Option<Rect> {
+    if !root.is_finite() || !root.is_positive() || !body.is_finite() || !body.is_positive()
+        || root.left() != body.left() || root.right() != body.right() || !root.contains_rect(body)
+    {
+        return None;
+    }
+    let glass = root.with_min_y(body.top());
+    clip.contains_rect(glass).then_some(glass)
 }
 
 /// Grow a framebuffer rectangle by a symmetric halo, clamped to the frame.
