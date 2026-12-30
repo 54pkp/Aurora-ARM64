@@ -1231,9 +1231,9 @@ fn w53_installed_files_language_hold_blocks_writes_before_download_projection() 
     assert!(installed_writes_ready(true, None));
 }
 
-fn property_language_receipt_caption(
-    receipt: Option<&'static str>, unavailable: Option<&'static str>,
-) -> Option<&'static str> {
+fn property_language_receipt_caption<'a>(
+    receipt: Option<&'static str>, unavailable: Option<&'a str>,
+) -> Option<&'a str> {
     receipt.map(i18n::tr).or(unavailable)
 }
 
@@ -1247,6 +1247,11 @@ fn w53_properties_general_displays_live_language_receipt_without_changing_access
     assert_eq!(property_language_receipt_caption(Some("Download failed"), None),
         Some(t!("Download failed")));
     assert_eq!(property_language_receipt_caption(None, blocked), blocked);
+    let single_reason = format!("{} / {}: 1", t!("Read only"), t!("Language options"));
+    assert_eq!(property_language_receipt_caption(None, Some(single_reason.as_str())),
+        Some(single_reason.as_str()));
+    assert_eq!(property_language_receipt_caption(Some("Download requested"), Some(single_reason.as_str())),
+        Some(t!("Download requested")));
 }
 
 fn property_language_single_choice(saved: &str, catalog: Option<&[String]>) -> bool {
