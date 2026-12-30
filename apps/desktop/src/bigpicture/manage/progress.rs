@@ -842,6 +842,42 @@ pub(super) fn move_inspection_target(bp: &super::BigPicture, f: &super::Frame, i
         .then(|| egui::Id::unique(("manage-recovery-storage", state.steam_id, id)))
 }
 
+// The worker's busy bit is app-wide, but its presentation belongs only to
+// the original copy that admitted the ticket. Missing mounts keep only the
+// navigation-safe check-location state, not a claimed source or destination.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveActiveScope {
+    OtherCopy,
+    CheckLocations,
+    Original,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_active_scope(source: bool, mounts: bool) -> MoveActiveScope {
+    match (source, mounts) {
+        (false, _) => MoveActiveScope::OtherCopy,
+        (true, false) => MoveActiveScope::CheckLocations,
+        (true, true) => MoveActiveScope::Original,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_active_text(
+    scope: MoveActiveScope,
+    label: String,
+    paths: Option<(&std::path::Path, &std::path::Path)>,
+) -> String {
+    use i18n::t;
+    match (scope, paths) {
+        (MoveActiveScope::Original, Some((source, destination))) =>
+            move_status_for_copy(label, source, destination),
+        (MoveActiveScope::OtherCopy, _) =>
+            t!("Another operation is in progress. Please wait.").to_owned(),
+        _ => t!("Move status pending. Check both libraries.").to_owned(),
+    }
+}
+
 // A terminal receipt is historical; completion belongs to its exact
 // installed destination, failure/cancellation to its exact original source.
 // A missing/replaced mount can offer inspection, not current success.
@@ -879,6 +915,51 @@ fn move_selected_destination(ticket: &client::odin_storage::MoveTicket,
     };
     let mut at_target = installations.iter().filter(|game| game.install_dir == target);
     selected.is_some_and(matches) && at_target.next().is_some_and(matches) && at_target.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m26s_move_phase_and_paths_require_the_original_copy_and_live_mounts() {
+    use local::manage::MovePhase::*;
+    use std::path::Path;
+
+    let source = Path::new("/fixture/old-volume/steamapps/common/SameGame");
+    let target = Path::new("/fixture/other-volume");
+    let paths = Some((source, target));
+    let mut receipt = ReceiptWatermark::default();
+    for (phase, source_is_selected, both_mounts, expected_scope) in [
+        (Preparing, true, true, MoveActiveScope::Original),
+        (Copying, true, true, MoveActiveScope::Original),
+        (Copying, false, true, MoveActiveScope::OtherCopy),
+        (Copying, true, false, MoveActiveScope::CheckLocations),
+        (Publishing, true, true, MoveActiveScope::Original),
+        (Copying, true, true, MoveActiveScope::Original),
+    ] {
+        let scope = move_active_scope(source_is_selected, both_mounts);
+        assert_eq!(scope, expected_scope);
+        let mut sample = move_sample(phase, MoveReceiptStage::Active, (3, 8)).unwrap();
+        if scope != MoveActiveScope::Original {
+            sample.meter = None;
+        }
+        let read = receipt.observe(9, Some(target), sample);
+        let text = move_active_text(scope, read.label.to_owned(), paths);
+        let exact = scope == MoveActiveScope::Original;
+        assert_eq!(text.contains("old-volume"), exact);
+        assert_eq!(text.contains("other-volume"), exact);
+        if !exact {
+            assert!(!text.contains(read.label));
+            assert!(read.bytes.is_none());
+        }
+        if phase == Publishing || read.stale_stage {
+            assert!(!move_stop_phase_current(phase, true, Some(receipt.stage)));
+            assert!(read.bytes.is_none());
+        }
+    }
+    assert_eq!(move_active_scope(false, false), MoveActiveScope::OtherCopy);
+    assert!(!move_active_text(MoveActiveScope::Original, "unproved".into(), None).contains("unproved"));
+    // A fresh visit never revives a terminal ticket's byte meter or Stop.
+    assert!(move_sample(Completed, MoveReceiptStage::Terminal, (8, 8)).is_none());
+    assert!(!move_stop_phase_current(Completed, false, Some(receipt.stage)));
 }
 
 #[cfg(test)]
@@ -971,13 +1052,13 @@ fn ui_w38_move_terminal_uses_the_typed_reason_only_for_failed() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn move_status_for_copy(
     label: String, source: &std::path::Path, destination: &std::path::Path,
 ) -> String {
     use i18n::t;
-    // Both directions belong to the accepted ticket, independent of the
-    // currently selected copy or discovery state. This is presentation only.
+    // The caller proves that both directions belong to the selected copy.
+    // Paths come from the accepted ticket, never the mutable library picker.
     let from = t!("Move from {path}", path = source.display());
     let to = source.file_name().map(|folder| destination.join("steamapps/common").join(folder));
     let to = to.as_deref().unwrap_or(destination);
@@ -1080,12 +1161,15 @@ pub(super) fn show(
             state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let selected_move_source = scoped_move.is_some_and(|snapshot|
+        move_selected_source(&snapshot.ticket, selected_copy, &f.app.local.installations));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let terminal_scope = scoped_move.filter(|snapshot|
         move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal)
         .map_or(MoveTerminalScope::Hidden, |snapshot| {
             let ticket = &snapshot.ticket;
             terminal_move_scope(snapshot.phase,
-                move_selected_source(ticket, selected_copy, &f.app.local.installations),
+                selected_move_source,
                 move_selected_destination(ticket, selected_copy, &f.app.local.installations),
                 super::move_ui::move_mounts_observed(f, ticket))
         });
@@ -1115,6 +1199,8 @@ pub(super) fn show(
             super::move_ui::move_mounts_observed(f, &snapshot.ticket));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.with_move_storage(move_mounts_verified);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let active_move_scope = move_active_scope(selected_move_source, move_mounts_verified);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let missing_choice = bp.slot.active(id) && selected_copy.is_none();
@@ -1141,8 +1227,7 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let same_copy = same_copy && (!matches!(summary,
         Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
-        || (move_mounts_verified && scoped_move.is_some_and(|snapshot|
-            move_selected_source(&snapshot.ticket, selected_copy, &f.app.local.installations))));
+        || active_move_scope == MoveActiveScope::Original);
     let receipt = if matches!(summary, Summary::Transfer(..) | Summary::TransferReceived(..)) {
         state.held.worker().filter(|&(app, job)| app == id && job != 0).and_then(|(_, job)| {
             let Some(TransferPresentation::Observed(observed)) = transfer else { return None; };
@@ -1158,9 +1243,9 @@ pub(super) fn show(
                 .and_then(|snapshot| {
                     let stage = move_receipt_stage(snapshot.phase, state.moving.contains_key(&id));
                     let mut sample = move_sample(snapshot.phase, stage, (snapshot.done_bytes, snapshot.total_bytes))?;
-                    // Remember the actual phase even while the source/mount
-                    // is temporarily unavailable; never admit its unseen bytes.
-                    if !move_mounts_verified { sample.meter = None; }
+                    // Keep the phase watermark app-wide, but never admit bytes
+                    // while we are viewing another copy or an unavailable mount.
+                    if active_move_scope != MoveActiveScope::Original { sample.meter = None; }
                     let key = egui::Id::unique(("bp-manage-move-receipt", state.steam_id, state.launch_epoch, id));
                     Some(observe_move_receipt(ui.ctx(), key, &snapshot.ticket, sample))
                 })
@@ -1225,22 +1310,26 @@ pub(super) fn show(
         && download.is_some_and(DownloadStatus::verifying);
     text = transfer_receipt_label(location, text, verifying || matches!(summary, Summary::PendingTransfer(_)));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(snapshot) = scoped_move {
-        let ticket = &snapshot.ticket;
-        let destination = ticket.selection().destination_requested();
-        if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt) {
-            text = move_status_for_copy(text, ticket.source_path(), destination);
-        } else if matches!(summary, Summary::MoveTerminal(..)) {
-            let phase = move_phase_label(snapshot.phase);
-            let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
-            let label = if terminal_scope == MoveTerminalScope::CheckOriginal {
-                format!("{}\n{detail}", t!("Move status pending. Check both libraries."))
-            } else if detail == phase { detail } else { format!("{phase}\n{detail}") };
-            text = move_status_for_copy(label, ticket.source_path(), destination);
-        }
-        // A new download/verify failure owns its own summary. Never append
-        // an earlier move's success, reason, or source/destination paths.
+    if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt) {
+        let paths = scoped_move.map(|snapshot| {
+            let ticket = &snapshot.ticket;
+            (ticket.source_path(), ticket.selection().destination_requested())
+        });
+        text = move_active_text(active_move_scope, text, paths);
+    } else if let Some(snapshot) = scoped_move.filter(|_| matches!(summary, Summary::MoveTerminal(..))) {
+        let phase = move_phase_label(snapshot.phase);
+        let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
+        text = if terminal_scope == MoveTerminalScope::CheckOriginal {
+            // This is a historical outcome on the original copy. A missing
+            // destination is not a currently verified path.
+            format!("{}\n{detail}", t!("Move status pending. Check both libraries."))
+        } else {
+            let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
+            let ticket = &snapshot.ticket;
+            move_status_for_copy(label, ticket.source_path(), ticket.selection().destination_requested())
+        };
     }
+    // A new download/verify failure owns its own summary, never old move details.
     let s = f.s;
     let left = f.view.left() + f.pad;
     let show_bar = same_copy && (storage.is_some() || lifecycle.shows_progress_bar());
@@ -1302,8 +1391,7 @@ pub(super) fn show(
     if matches!(summary, Summary::MoveTerminal(local::manage::MovePhase::Failed
         | local::manage::MovePhase::CancelledSourceRetained, _))
         || (matches!(summary, Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt)
-            && scoped_move.is_some_and(|snapshot| move_selected_source(
-                &snapshot.ticket, selected_copy, &f.app.local.installations)))
+            && selected_move_source)
     {
         // Missing storage or an unresolved terminal publication can remove
         // Stop without ending the worker. Offer inspection only for its
