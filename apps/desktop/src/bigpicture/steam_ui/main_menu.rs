@@ -2180,34 +2180,56 @@ mod tests {
 
     #[test]
     fn w201_gap6_idle_draw_focuses_the_same_rect_it_paints() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let drawer = Rect::from_min_max(full.min, full.max - vec2(0.0, 60.0));
-        let grid = IdleLauncherGrid::responsive(full, drawer, 1.9);
-        let ctx = egui::Context::default();
-        let mut focus = Focus::default();
-        let mut scroll = Scroller::default();
-        let mut selection = MainMenuSelection::default();
-        let model = sample_idle_model(MainMenuRoute::Home);
-        let home = main_menu_item_id("home");
-        focus.current = Some(home);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
-            focus.begin_drawer(ui, None, false, |_| false, true);
-            assert_eq!(draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
-                ui, drawer, 1.5, 1.0, 0.0, false, true, false, false, &model, grid).0, None);
-        }).textures_delta.clear();
-        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
-            focus.begin_drawer(ui, None, true, |_| false, true);
-            let (target, _) = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
-                ui, drawer, 1.5, 1.0, 0.0, false, true, false, false, &model, grid);
-            assert_eq!(target, Some(MainMenuTarget::Tab(Tab::Home)));
-        });
-        output.textures_delta.clear();
-        let (r, _) = focus.focused().unwrap();
-        assert!((r.width() - 456.0).abs() < 0.1);
-        assert!((r.top() - 177.0).abs() < 1.0);
-        assert!((r.height() - 91.2).abs() < 0.1);
-        assert!(collect_shapes(&output.shapes).iter().any(|shape|
-            matches!(shape, egui::Shape::Rect(bg) if bg.rect == r)));
+        // Golden home.steam-menu.default: normal Library starts at 237.5 CSS,
+        // one 48 CSS row below Home. At manual density retain the original
+        // pixel anchors; 1.9 is the resolved picture scale, not a UI setting.
+        for (mode, picture, width, top, height) in [
+            (Auto { restore: 1.5 }, 1.38, 240.0 * 1.42, (237.5 - 48.0) * 1.42, 48.0 * 1.42),
+            (Manual(1.5), 1.9, 456.0, 177.0, 91.2),
+        ] {
+            let ctx = egui::Context::default();
+            let home = main_menu_item_id("home");
+            let mut focus = Focus::default();
+            focus.current = Some(home);
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let model = sample_idle_model(MainMenuRoute::Home);
+
+            // The root publishes its scale on *each* pass. Both bars and the
+            // idle drawer use that snapshot, not Home's page scale or a
+            // symmetric fallback grid with a hard-coded footer.
+            for press in [false, true] {
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    chrome::publish_root_launcher_geometry(ui.ctx(), full, Some(mode), picture);
+                    let s = chrome::root_launcher_geometry_scale(ui.ctx()).expect("live ROOT scale");
+                    let body = Rect::from_min_max(
+                        pos2(full.left(), full.top() + chrome::header_height(full, s)),
+                        pos2(full.right(), full.bottom() - chrome::standard_launcher_footer_height(full, s)),
+                    );
+                    let drawer = Rect::from_min_max(full.min, body.max);
+                    let grid = IdleLauncherGrid::from_chrome_body(body, s).expect("idle ROOT grid");
+                    focus.begin_drawer(ui, None, press, |_| false, true);
+                    let (target, _) = draw_with_shortcut(
+                        &mut focus, &mut scroll, &mut selection, MainMenuScope::default(), ui,
+                        drawer, s, 1.0, 0.0, false, true, false, false, &model, None,
+                        Some(grid), Some(body), false,
+                    );
+                    assert_eq!(target, press.then_some(MainMenuTarget::Tab(Tab::Home)));
+                });
+                assert_eq!(focus.current, Some(home));
+                let (r, _) = focus.focused().expect("Home focus rectangle");
+                assert!((r.width() - width).abs() < 0.1, "{mode:?}: {r:?}");
+                assert!((r.top() - top).abs() < 1.0, "{mode:?}: {r:?}");
+                assert!((r.height() - height).abs() < 0.1, "{mode:?}: {r:?}");
+                assert!(collect_shapes(&output.shapes).iter().any(|shape|
+                    matches!(shape, egui::Shape::Rect(bg)
+                        if bg.rect == r && bg.fill == SpPalette::SURFACE_TRANSLUCENT_20)),
+                    "{mode:?} press={press}: focused Home face missing at {r:?}");
+            }
+        }
     }
 
 
