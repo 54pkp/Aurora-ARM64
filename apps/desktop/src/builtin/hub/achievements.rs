@@ -3,7 +3,7 @@
 
 use super::{HubView, Io, View};
 use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
-use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent};
+use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent, resolved_achievement_progress, SyncFreshness};
 use client::Command;
 use client::hub::{GlobalAchievement, GlobalAchievementsScope, GlobalAchievementsTicket, Request};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
@@ -1165,9 +1165,7 @@ enum AchievementView<'a> {
 }
 
 fn summary_progress(state: &client::State, app: AppId) -> Option<(usize, usize)> {
-    state.achievements.get(&app).copied()
-        .filter(|(done, total)| *total != 0 && done <= total)
-        .map(|(done, total)| (done as usize, total as usize))
+    resolved_achievement_progress(None, state.achievements.get(&app).copied())
 }
 
 fn resolve_achievement_view(state: &client::State, app: AppId) -> AchievementView<'_> {
@@ -1229,7 +1227,7 @@ fn filtered_achievements<'a>(
 }
 
 fn rarity_is_current(online: bool, refresh_failed: bool) -> bool {
-    online && !refresh_failed
+    SyncFreshness::from_read_state(online, refresh_failed).allows_rarity()
 }
 
 fn visible_rarity(row: &Achievement, friend: Option<&Achievement>, show_rarity: bool) -> Option<f32> {

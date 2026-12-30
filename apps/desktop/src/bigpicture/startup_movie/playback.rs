@@ -112,7 +112,7 @@ impl Movie {
 
     pub(super) fn has_presented_frame(&self) -> bool { self.output.ever_painted }
 
-    pub(super) fn silence_preview(&mut self) {
+    pub(super) fn silence(&mut self) {
         if let Some(player) = self.player.as_mut() { player.set_muted(true); }
     }
 
