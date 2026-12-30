@@ -541,10 +541,11 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     prepare_scope(bp,ctx,origin);
     let origin=origin?;
     let review=bp.settings.chat_filter.current.as_mut()?;
-    let observed=status(&mut review.visit,origin,&f.app.state);
-    let readback=if let ChatPolicyStatus::Reported(values)=observed{
-        review.visit.review(&f.app.state).filter(|r|r.values()==values)
-    }else{None};
+    let (observed, readback) = if origin.ready() {
+        review.visit.status_and_review(&f.app.state)
+    } else {
+        (status(&mut review.visit, origin, &f.app.state), None)
+    };
     let mut focus = None;
     if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
         // Expiry/hint retires the proof, not the user's same-visit intent.
@@ -598,6 +599,8 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     }else if let Some(readback)=readback{
         edit_rows(&mut rows,turn,readback);
     }
+    rows.push(Row::Info{label:t!("Text filtering only").into(),
+        value:t!("Does not block or unblock anyone.").into()});
     rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
         if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
     })));
