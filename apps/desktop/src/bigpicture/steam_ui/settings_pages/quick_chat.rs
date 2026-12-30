@@ -173,7 +173,10 @@ pub(in crate::bigpicture) fn retire_for_cover(bp:&mut BigPicture,ctx:&egui::Cont
 }
 
 fn neutral(ctx:&egui::Context,presses:&[(Press,bool)])->bool {
-    presses.is_empty() && ctx.input(|i| {
+    // Focus loss can clear egui's keys and pointer before the physical
+    // release arrives. Do not let an unfocused empty batch retire the
+    // private editor's fence; wait for a focused neutral frame instead.
+    presses.is_empty() && crate::bigpicture::handoff::focused(ctx) && ctx.input(|i| {
         !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
             && i.keys_down.is_empty() && !i.events.iter().any(|event|matches!(event,egui::Event::Key{..}))
     })
@@ -334,7 +337,11 @@ mod tests {
             let s=1.42*factor;
             let row=Rect::from_min_size(pos2(20.0,30.0),vec2(540.0,row_height(s,24.0*s)));
             let g=field_geometry(row,s).unwrap();
-            for text in ["合成中文测试".repeat(30), "Synthetic English phrase ".repeat(8)] {
+            for text in [
+                "合成中文测试".repeat(30),
+                "组合\u{1f469}\u{200d}\u{1f4bb}e\u{301}中文".repeat(18),
+                "Synthetic English phrase ".repeat(8),
+            ] {
                 let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                     paint_field(ui.painter(),g,screen,"Option 8",Some(&text),true,s,FontId::proportional(16.0*s));
                 });
@@ -394,6 +401,42 @@ mod tests {
         assert!(!guard.accept_local(15,true));
         assert!(guard.local_draining(15));
         assert!(!guard.local_draining(16));
+    }
+
+    #[test]
+    fn w52_quick_chat_unfocused_empty_input_cannot_release_retired_editor() {
+        let ctx = egui::Context::default();
+        let mut guard = RootFence::default();
+        guard.observe(1, true);
+        assert!(!guard.accept_local(1, true));
+        assert!(guard.accept_local(2, false));
+
+        // The production editor retires when its enclosing surface loses
+        // focus. Empty input during that loss is not a fresh release.
+        for frame in 3..=4 {
+            guard.observe(frame, false);
+            let _ = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+                assert!(!neutral(ui.ctx(), &[]));
+                assert!(!guard.accept_local(frame, neutral(ui.ctx(), &[])));
+            });
+            assert!(guard.draining && guard.blocked(frame));
+        }
+
+        // The first foreground batch still belongs to the retired editor.
+        guard.observe(5, false);
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            assert!(!guard.accept_local(5, neutral(ui.ctx(), &[(Press::A, false)])));
+        });
+        assert!(guard.draining && guard.blocked(5));
+
+        guard.observe(6, false);
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            assert!(neutral(ui.ctx(), &[]));
+            assert!(!guard.accept_local(6, neutral(ui.ctx(), &[])));
+        });
+        assert!(!guard.draining && guard.blocked(6));
+        guard.observe(7, false);
+        assert!(!guard.blocked(7));
     }
 
     #[test]
