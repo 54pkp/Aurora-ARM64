@@ -72,6 +72,50 @@ pub struct LibraryStorageBreakdown {
     pub free_space_bytes: Option<u64>,
 }
 
+/// Verified, already-authorized regular media file belonging to one account on
+/// the current live filesystem. Callers must pass only files already validated
+/// under their existing owner/login/mount proof; this never grants new read
+/// permissions or reads another account's directories.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct AccountedMediaFile {
+    pub path: PathBuf,
+    pub expected_bytes: u64,
+}
+
+/// Owner-scoped media proof attached to a volume accounting pass.
+/// `Unverified` keeps Media/Non-Steam Unknown instead of mixing samples or
+/// fabricating zero. `Verified(vec![])` attests a real zero on this volume.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub enum VolumeMediaClaim {
+    #[default]
+    Unverified,
+    Verified(Vec<AccountedMediaFile>),
+}
+
+/// Per-root media claim passed into `libraries_accounted_storage_with_media`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RootMediaRequest {
+    pub root: PathBuf,
+    pub claim: VolumeMediaClaim,
+}
+
+/// How the physical volume ledger accounts for owner-scoped screenshots and
+/// recordings alongside `steamapps/music`.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum VolumeMediaState {
+    /// Legacy / music-only accounting pass (no owner media claim attached).
+    #[default]
+    MusicOnly,
+    /// Owner screenshots and recordings were verified on this exact live
+    /// volume during the same capacity accounting pass and folded once per
+    /// real file into `music` (Media).
+    Verified,
+    /// Owner media verification was required/attempted for this volume but
+    /// could not be proved (scanning, unavailable, off-volume/remount, or
+    /// account changed). Media and Non-Steam residual must stay Unknown.
+    Unverified,
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VolumeCategoryTotals {
     /// Unique, completed logical payload bytes. Not a per-file allocated
@@ -82,6 +126,8 @@ pub struct VolumeCategoryTotals {
     pub compatdata: u64,
     pub workshop: u64,
     pub dlc: Option<u64>,
+    #[serde(default)]
+    pub media_state: VolumeMediaState,
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -707,6 +753,31 @@ impl AccountingLedger {
         true
     }
 
+    /// Record an already-authorized media file (category 1) in the volume
+    /// ledger. Same-category duplicates (e.g. a hardlink between a screenshot
+    /// and a recording or `steamapps/music`) are counted once without marking
+    /// game/auxiliary app attribution as aliased. Cross-category hardlinks or
+    /// size mismatches invalidate classification (`complete = false`).
+    fn add_media(&mut self, id: AccountFileId, bytes: u64) -> bool {
+        if let Some(&prior) = self.files.get(&id) {
+            if prior != (1, bytes) {
+                self.complete = false;
+            }
+            return false;
+        }
+        let Some(sum) = self.totals[1].checked_add(bytes) else {
+            self.complete = false;
+            return false;
+        };
+        if self.files.try_reserve(1).is_err() {
+            self.complete = false;
+            return false;
+        }
+        self.files.insert(id, (1, bytes));
+        self.totals[1] = sum;
+        true
+    }
+
     fn merge(&mut self, other: &Self) {
         self.complete &= other.complete;
         self.duplicate |= other.duplicate;
@@ -717,14 +788,27 @@ impl AccountingLedger {
         }
     }
 
-    fn categories(&self, capacity: VolumeCapacity, dlc: Option<u64>) -> Option<VolumeCategoryTotals> {
+    fn categories(
+        &self,
+        capacity: VolumeCapacity,
+        dlc: Option<u64>,
+        media_state: VolumeMediaState,
+    ) -> Option<VolumeCategoryTotals> {
         if !self.complete { return None; }
         let sum = self.totals.into_iter().try_fold(0u64, u64::checked_add)?;
         if sum > capacity.used()? { return None; }
         let [games, music, shaders, compatdata, workshop] = self.totals;
-        Some(VolumeCategoryTotals { games, music, shaders, compatdata, workshop,
+        Some(VolumeCategoryTotals {
+            games,
+            music,
+            shaders,
+            compatdata,
+            workshop,
             dlc: (!self.duplicate && self.game_scope_complete)
-                .then_some(dlc.filter(|&n| n <= games)).flatten() })
+                .then_some(dlc.filter(|&n| n <= games))
+                .flatten(),
+            media_state,
+        })
     }
 }
 
@@ -934,9 +1018,23 @@ fn scan_account(library: &Path, installed: &[AppId]) -> Option<AccountScan> {
     }).flatten()
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum VerifiedMediaInput<'a> {
+    MusicOnly,
+    Unverified,
+    Verified(&'a [(AccountFileId, u64)]),
+}
+
 fn fold_volume<'a>(observations: impl IntoIterator<Item = (Option<VolumeCapacity>, &'a AccountingLedger, Option<u64>)>)
     -> (VolumeStorageUsage, bool)
 {
+    fold_volume_with_media(observations, VerifiedMediaInput::MusicOnly)
+}
+
+fn fold_volume_with_media<'a>(
+    observations: impl IntoIterator<Item = (Option<VolumeCapacity>, &'a AccountingLedger, Option<u64>)>,
+    media: VerifiedMediaInput<'_>,
+) -> (VolumeStorageUsage, bool) {
     let mut merged = AccountingLedger::new(0);
     let mut capacity: Option<VolumeCapacity> = None;
     let mut capacity_valid = true;
@@ -951,15 +1049,110 @@ fn fold_volume<'a>(observations: impl IntoIterator<Item = (Option<VolumeCapacity
         if observed.is_some() && capacity.is_none() { capacity_valid = false; }
         dlc = dlc.and_then(|n| n.checked_add(observed_dlc?));
     }
+    let media_state = match media {
+        VerifiedMediaInput::MusicOnly => VolumeMediaState::MusicOnly,
+        VerifiedMediaInput::Unverified => VolumeMediaState::Unverified,
+        VerifiedMediaInput::Verified(files) => {
+            for &(id, bytes) in files {
+                merged.add_media(id, bytes);
+            }
+            VolumeMediaState::Verified
+        }
+    };
     let capacity = capacity.filter(|_| capacity_valid);
-    let categories = capacity.and_then(|cap| merged.categories(cap, dlc));
+    let categories = capacity.and_then(|cap| merged.categories(cap, dlc, media_state));
     (VolumeStorageUsage { capacity, categories }, categories.is_some() && !merged.duplicate)
+}
+
+enum VolumeMediaResolution {
+    Verified(Vec<(AccountFileId, u64)>, Option<VolumeCapacity>),
+    Unverified,
+    StaleVolume,
+}
+
+fn verify_volume_media_files(
+    volume: &AccountVolume,
+    member_scans: &[&AccountScan],
+    claims: &[&VolumeMediaClaim],
+) -> VolumeMediaResolution {
+    let mut verified = Vec::new();
+    for claim in claims {
+        let VolumeMediaClaim::Verified(files) = claim else {
+            return VolumeMediaResolution::Unverified;
+        };
+        for file in files {
+            let path = &file.path;
+            if !path.is_absolute()
+                || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return VolumeMediaResolution::Unverified;
+            }
+            let Some(parent) = path.parent() else {
+                return VolumeMediaResolution::Unverified;
+            };
+            if !is_real_dir(parent) {
+                return VolumeMediaResolution::Unverified;
+            }
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return VolumeMediaResolution::Unverified;
+            };
+            if crate::is_symlink_or_reparse(&meta)
+                || !meta.is_file()
+                || meta.len() != file.expected_bytes
+                || allocation_is_ambiguous(&meta)
+            {
+                return VolumeMediaResolution::Unverified;
+            }
+            let Some(id) = account_identity(path, &meta) else {
+                return VolumeMediaResolution::Unverified;
+            };
+            let on_same_volume = match volume {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                AccountVolume::Mount(boot, mount, unique, point) => {
+                    crate::odin_storage::path_matches_accounting_mount(path, boot, *mount, *unique, point)
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                AccountVolume::Device(dev) => id.0 == *dev,
+            };
+            if !on_same_volume {
+                return VolumeMediaResolution::Unverified;
+            }
+            let Ok(after) = fs::symlink_metadata(path) else {
+                return VolumeMediaResolution::Unverified;
+            };
+            if crate::is_symlink_or_reparse(&after)
+                || !after.is_file()
+                || after.len() != file.expected_bytes
+                || account_identity(path, &after) != Some(id)
+            {
+                return VolumeMediaResolution::Unverified;
+            }
+            verified.push((id, file.expected_bytes));
+        }
+    }
+    let post_capacity = member_scans
+        .first()
+        .and_then(|scan| VolumeCapacity::probe(&scan.detail.breakdown.library.join("steamapps")));
+    if !member_scans.iter().all(|scan| scan.still_current()) {
+        return VolumeMediaResolution::StaleVolume;
+    }
+    VolumeMediaResolution::Verified(verified, post_capacity)
 }
 
 /// Scan roots together so a mount's capacity is not added for each library,
 /// and hard-linked files in several roots are counted once in volume usage.
 /// Per-root app metadata remains scoped to its original library.
 pub fn libraries_accounted_storage(requests: &[(PathBuf, Vec<AppId>)]) -> StorageAccountingSnapshot {
+    libraries_accounted_storage_with_media(requests, &[])
+}
+
+/// Same-pass volume accounting that also folds already-authorized owner media
+/// files (screenshots and recordings, never background status/reserved budget)
+/// once per real file into their matching live volume's Media category.
+pub fn libraries_accounted_storage_with_media(
+    requests: &[(PathBuf, Vec<AppId>)],
+    media_requests: &[RootMediaRequest],
+) -> StorageAccountingSnapshot {
     let mut scans = requests.iter().map(|(lib, apps)| scan_account(lib, apps)).collect::<Vec<_>>();
     let mut stale = std::collections::HashSet::new();
     for scan in &mut scans {
@@ -980,12 +1173,46 @@ pub fn libraries_accounted_storage(requests: &[(PathBuf, Vec<AppId>)]) -> Storag
     groups.sort_unstable_by_key(|members| members[0]);
     let mut volumes = Vec::new();
     for members in groups {
-        let observations = members.iter().map(|&i| {
-            let scan = scans[i].as_ref().unwrap();
-            (scan.capacity, &scan.ledger, scan.detail.breakdown.dlc_bytes)
-        });
-        let (mut usage, mut app_usage_complete) = fold_volume(observations);
-        if stale.contains(&scans[members[0]].as_ref().unwrap().volume) {
+        let volume_key = scans[members[0]].as_ref().unwrap().volume.clone();
+        let member_scans: Vec<&AccountScan> = members.iter().map(|&i| scans[i].as_ref().unwrap()).collect();
+        let matching_claims: Vec<&VolumeMediaClaim> = media_requests
+            .iter()
+            .filter(|req| members.iter().any(|&i| requests[i].0 == req.root))
+            .map(|req| &req.claim)
+            .collect();
+        let mut verified_files = Vec::new();
+        let mut post_capacity: Option<VolumeCapacity> = None;
+        let mut media_stale = false;
+        let media_input = if matching_claims.is_empty() {
+            VerifiedMediaInput::MusicOnly
+        } else {
+            match verify_volume_media_files(&volume_key, &member_scans, &matching_claims) {
+                VolumeMediaResolution::Verified(files, Some(cap)) => {
+                    verified_files = files;
+                    post_capacity = Some(cap);
+                    VerifiedMediaInput::Verified(&verified_files)
+                }
+                VolumeMediaResolution::Verified(_, None) | VolumeMediaResolution::Unverified => {
+                    VerifiedMediaInput::Unverified
+                }
+                VolumeMediaResolution::StaleVolume => {
+                    media_stale = true;
+                    VerifiedMediaInput::Unverified
+                }
+            }
+        };
+        let mut observations: Vec<(Option<VolumeCapacity>, &AccountingLedger, Option<u64>)> = member_scans
+            .iter()
+            .map(|scan| (scan.capacity, &scan.ledger, scan.detail.breakdown.dlc_bytes))
+            .collect();
+        let empty_ledger = AccountingLedger::new(0);
+        if let Some(cap) = post_capacity {
+            // Reconcile media files against the live post-media capacity of
+            // the same mount without adding any files or altering DLC proof.
+            observations.push((Some(cap), &empty_ledger, Some(0)));
+        }
+        let (mut usage, mut app_usage_complete) = fold_volume_with_media(observations, media_input);
+        if stale.contains(&volume_key) || media_stale {
             usage.categories = None;
             app_usage_complete = false;
         }

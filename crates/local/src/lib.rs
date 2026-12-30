@@ -141,6 +141,58 @@ pub struct DeviceLastPlayed {
     pub unix_seconds: u64,
 }
 
+/// Minimal read-only storage projection for a verified installed Steam tool or
+/// runtime (e.g. Steamworks Common Redistributables, Steam Linux Runtime,
+/// Proton). Never mixed into `games` or `installations`, and never confers
+/// Launch/Manage/Move/Uninstall authority.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StorageRuntimeEntry {
+    pub app_id: AppId,
+    pub name: String,
+    pub library: PathBuf,
+    pub install_dir: PathBuf,
+    pub size_on_disk: u64,
+}
+
+/// Reconcile a published inventory's paired volume proof and batch generation
+/// against the latest discovery volume cache.
+///
+/// Neither a missing paired proof, a newer global cache published ahead of
+/// inventory delivery, nor an out-of-order stale inventory arriving after a
+/// newer volume publication may pair one volume's rows with another volume's
+/// identity. A live cache error (e.g. dropped or read-only drive) takes
+/// precedence over an older `Ok` paired proof.
+pub fn reconcile_published_volume_with_generation<V: PartialEq, E: Copy>(
+    paired: std::result::Result<V, E>,
+    inventory_gen: u64,
+    live: std::result::Result<V, E>,
+    published_gen: u64,
+    changed: E,
+    unknown: E,
+) -> std::result::Result<V, E> {
+    if inventory_gen == 0 {
+        return match (paired, live) {
+            (_, Err(err)) => Err(err),
+            (Err(err), _) => Err(err),
+            (Ok(_), Ok(_)) => Err(unknown),
+        };
+    }
+    match (paired, live) {
+        (Ok(inventory_vol), Ok(live_vol)) => {
+            if published_gen != 0 && inventory_gen < published_gen {
+                return Err(changed);
+            }
+            if inventory_vol == live_vol {
+                Ok(inventory_vol)
+            } else {
+                Err(changed)
+            }
+        }
+        (Ok(_), Err(err)) => Err(err),
+        (Err(err), _) => Err(err),
+    }
+}
+
 /// Snapshot of everything we know about the local install.
 #[derive(Debug, Clone, Default)]
 pub struct LocalState {
@@ -150,14 +202,50 @@ pub struct LocalState {
     pub games: Vec<InstalledGame>,
     /// Raw device manifest times, separate from account-bound history.
     pub device_last_played: Vec<DeviceLastPlayed>,
+    /// Verified read-only storage entries for installed tools/runtimes from
+    /// the same strict manifest scan, kept outside `games`/`installations`.
+    pub storage_runtimes: Vec<StorageRuntimeEntry>,
     /// Storage views need all copies. Keep the normal game list keyed by AppId.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub installations: Vec<InstalledGame>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub incomplete_scans: Vec<PathBuf>,
+    /// Per-root volume identities captured coherently (before and after scan)
+    /// for this exact published `LocalState` batch.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub scanned_volumes: Vec<(PathBuf, std::result::Result<odin_storage::LibraryId, odin_storage::StorageError>)>,
+    /// Monotonic scan generation paired with `scanned_volumes`.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub scanned_volume_gen: u64,
     pub accounts: Vec<LocalAccount>,
     /// Per-app `LaunchOptions` read from Steam's `localconfig.vdf` (trimmed, non-empty).
     pub steam_launch_options: HashMap<AppId, String>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LocalState {
+    /// Exact volume proof for `root` paired with THIS published inventory and
+    /// cross-checked against the latest discovery volume cache.
+    pub fn scanned_library(
+        &self,
+        root: &Path,
+    ) -> std::result::Result<odin_storage::LibraryId, odin_storage::StorageError> {
+        let paired = self
+            .scanned_volumes
+            .iter()
+            .find(|(path, _)| path == root)
+            .map(|(_, id)| odin_storage::validate_scanned_entry(root, id.clone()))
+            .unwrap_or(Err(odin_storage::StorageError::IdentityUnknown));
+        let (live, published_gen) = odin_storage::scanned_library_with_generation(root);
+        reconcile_published_volume_with_generation(
+            paired,
+            self.scanned_volume_gen,
+            live,
+            published_gen,
+            odin_storage::StorageError::LibraryChanged,
+            odin_storage::StorageError::IdentityUnknown,
+        )
+    }
 }
 
 /// Find the Steam install folder for this machine.
@@ -316,10 +404,13 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
             && usage_account.is_some_and(|a| a.steam_id == owner)).then_some(&usage)
     });
 
-    // Associate each scan with the volume actually present then, not the one
-    // a pending update might find later at the same path.
+    // Probe volume identities BEFORE scanning manifests, then re-probe AFTER
+    // scanning and publish monotonically only once the batch is coherent so
+    // an in-flight scan never overwrites global identities ahead of its rows.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    odin_storage::remember_libraries(&libraries);
+    let scanned_volume_gen = odin_storage::begin_scan_generation();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let scanned_before = odin_storage::probe_libraries(&libraries);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (configured, config_ok) = checked_locations(&root, None);
@@ -327,17 +418,51 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     let mut incomplete_scans: Vec<_> = configured.into_iter()
         .filter(|path| !libraries.contains(path) || (!config_ok && path == &root))
         .collect();
+    let mut storage_runtimes: Vec<StorageRuntimeEntry> = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut games: Vec<InstalledGame> = libraries.iter().flat_map(|lib| {
-        let (rows, complete) = scan_rows(lib, false);
-        if !complete && !incomplete_scans.contains(lib) { incomplete_scans.push(lib.clone()); }
+        let (rows, runtimes, complete) = scan_rows_with_runtimes(lib, false);
+        if !complete {
+            if !incomplete_scans.contains(lib) {
+                incomplete_scans.push(lib.clone());
+            }
+        } else {
+            storage_runtimes.extend(runtimes);
+        }
         rows
     }).collect();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mut games: Vec<InstalledGame> = libraries
         .iter()
-        .flat_map(|lib| scan_library(lib))
+        .flat_map(|lib| {
+            let (rows, runtimes, complete) = scan_rows_with_runtimes(lib, false);
+            if complete {
+                storage_runtimes.extend(runtimes);
+            }
+            rows
+        })
         .collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let scanned_volumes = {
+        let scanned_after = odin_storage::probe_libraries(&libraries);
+        let mut coherent = Vec::with_capacity(scanned_before.len());
+        for ((lib, before), (_, after)) in scanned_before.into_iter().zip(scanned_after) {
+            let result = match (before, after) {
+                (Ok(a), Ok(b)) if a == b => Ok(a),
+                (Ok(_), Ok(_)) => Err(odin_storage::StorageError::LibraryChanged),
+                (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+            };
+            if result.is_err() {
+                if !incomplete_scans.contains(&lib) {
+                    incomplete_scans.push(lib.clone());
+                }
+                storage_runtimes.retain(|rt| rt.library != lib);
+            }
+            coherent.push((lib, result));
+        }
+        let _ = odin_storage::publish_libraries_for_generation(scanned_volume_gen, &coherent);
+        coherent
+    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .ok().map(|time| time.as_secs());
     let device_last_played = project_personal_history(&mut games, personal_usage, now);
@@ -352,11 +477,15 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     let _ = all_installations;
 
     Ok(LocalState {
-        steam_root: root, libraries, games, device_last_played, accounts, steam_launch_options,
+        steam_root: root, libraries, games, device_last_played, storage_runtimes, accounts, steam_launch_options,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         installations,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         incomplete_scans,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        scanned_volumes,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        scanned_volume_gen,
     })
 }
 
@@ -1236,6 +1365,14 @@ pub fn scan_library(lib: &Path) -> Vec<InstalledGame> {
     scan_rows(lib, false).0
 }
 
+/// Read every `appmanifest_*.acf` in one library, returning games and strictly
+/// verified read-only storage tool/runtime entries from the same pass. Any
+/// malformed or misnamed manifest marks the scan incomplete and clears
+/// read-only runtime entries for this root.
+pub fn scan_library_with_runtimes(lib: &Path) -> (Vec<InstalledGame>, Vec<StorageRuntimeEntry>, bool) {
+    scan_rows_with_runtimes(lib, false)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn move_owners(lib: &Path) -> std::result::Result<Vec<InstalledGame>, String> {
     let (rows, complete) = scan_rows(lib, true);
@@ -1244,37 +1381,100 @@ pub fn move_owners(lib: &Path) -> std::result::Result<Vec<InstalledGame>, String
 }
 
 fn scan_rows(lib: &Path, ownership: bool) -> (Vec<InstalledGame>, bool) {
+    let (games, _, complete) = scan_rows_with_runtimes(lib, ownership);
+    (games, complete)
+}
+
+fn scan_rows_with_runtimes(
+    lib: &Path,
+    ownership: bool,
+) -> (Vec<InstalledGame>, Vec<StorageRuntimeEntry>, bool) {
     let mut games = Vec::new();
-    let Ok(entries) = fs::read_dir(lib.join("steamapps")) else { return (games, false) };
+    let mut runtimes = Vec::new();
+    let Ok(entries) = fs::read_dir(lib.join("steamapps")) else {
+        return (games, runtimes, false);
+    };
     let mut complete = true;
+    let mut runtimes_complete = true;
     for entry in entries {
-        let Ok(entry) = entry else { complete = false; continue };
+        let Ok(entry) = entry else {
+            complete = false;
+            runtimes_complete = false;
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") { continue; }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            complete = false;
+        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
             continue;
         }
-        // Parse tools before filtering on ARM. A malformed game must not
-        // be counted as a valid, intentionally hidden tool.
+        let regular_file = entry.file_type().is_ok_and(|kind| kind.is_file())
+            && fs::symlink_metadata(entry.path())
+                .is_ok_and(|m| m.is_file() && !is_symlink_or_reparse(&m));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !regular_file {
+            complete = false;
+            runtimes_complete = false;
+            continue;
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if !regular_file {
+            runtimes_complete = false;
+        }
+        // Parse tools before filtering so malformed manifests mark incomplete
+        // and valid tools project into read-only `StorageRuntimeEntry` rows.
         let strict = ownership || cfg!(all(target_os = "linux", target_arch = "aarch64"));
-        match parse_manifest(&entry.path(), lib, strict) {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Ok(Some(g)) if g.app_id == 0 || name != format!("appmanifest_{}.acf", g.app_id) => complete = false,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Ok(Some(g)) if !ownership && is_tool(g.app_id, &g.name) => {}
-            Ok(Some(g)) => games.push(g),
-            Ok(None) if strict => complete = false,
-            Ok(None) => {}
+        match parse_manifest(&entry.path(), lib, true) {
+            Ok(Some(g)) => {
+                let exact_name = g.app_id != 0 && name == format!("appmanifest_{}.acf", g.app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !exact_name {
+                    complete = false;
+                    runtimes_complete = false;
+                    continue;
+                }
+                if !ownership && is_tool(g.app_id, &g.name) {
+                    if exact_name && regular_file {
+                        runtimes.push(StorageRuntimeEntry {
+                            app_id: g.app_id,
+                            name: g.name,
+                            library: g.library,
+                            install_dir: g.install_dir,
+                            size_on_disk: g.size_on_disk,
+                        });
+                    } else {
+                        runtimes_complete = false;
+                    }
+                } else {
+                    if !exact_name {
+                        runtimes_complete = false;
+                    }
+                    games.push(g);
+                }
+            }
+            Ok(None) => {
+                runtimes_complete = false;
+                if strict {
+                    complete = false;
+                }
+            }
             Err(err) => {
                 complete = false;
+                runtimes_complete = false;
                 tracing::warn!("{err}");
             }
         }
     }
-    (games, complete)
+    if !complete || !runtimes_complete {
+        runtimes.clear();
+    } else {
+        runtimes.sort_by(|a, b| {
+            a.library
+                .cmp(&b.library)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+                .then_with(|| a.install_dir.cmp(&b.install_dir))
+        });
+    }
+    (games, runtimes, complete && runtimes_complete)
 }
 
 /// Tools and runtimes that show up as "apps" but aren't games.
@@ -1422,18 +1622,70 @@ fn manifest_has_music_config(app: &vdf::Obj) -> bool {
     })
 }
 
+fn manifest_unique_value<'a>(obj: &'a vdf::Obj, key: &str) -> Option<Option<&'a vdf::Value>> {
+    let mut rows = obj.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+    let first = rows.next().map(|(_, v)| v);
+    rows.next().is_none().then_some(first)
+}
+
+fn manifest_strict_u64(value: &vdf::Value) -> Option<u64> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
 fn manifest_size_on_disk(app: &vdf::Obj) -> u64 {
-    app.u64("SizeOnDisk")
-        .filter(|&bytes| bytes > 0)
-        .or_else(|| {
-            app.obj("InstalledDepots").map(|depots| {
-                depots
-                    .iter()
-                    .filter_map(|(_, v)| v.as_obj()?.u64("size"))
-                    .fold(0u64, u64::saturating_add)
-            })
-        })
-        .unwrap_or(0)
+    match manifest_unique_value(app, "SizeOnDisk") {
+        // Duplicate SizeOnDisk keys are ambiguous: return 0 (Unknown).
+        None => return 0,
+        Some(Some(value)) => match manifest_strict_u64(value) {
+            Some(bytes) if bytes > 0 => return bytes,
+            Some(0) => {}
+            // Present but malformed/negative/non-numeric/overflowing SizeOnDisk
+            // is never replaced by a fallback depot sum.
+            _ => return 0,
+        },
+        Some(None) => {}
+    }
+    let Some(Some(depots_val)) = manifest_unique_value(app, "InstalledDepots") else {
+        return 0;
+    };
+    let Some(depots) = depots_val.as_obj() else {
+        return 0;
+    };
+    if depots.0.is_empty() {
+        return 0;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(depots.0.len());
+    let mut total = 0u64;
+    for (depot_key, value) in depots.iter() {
+        let key = depot_key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        let Ok(depot_id) = key.parse::<u32>() else {
+            return 0;
+        };
+        if depot_id == 0 || !seen.insert(depot_id) {
+            return 0;
+        }
+        let Some(depot) = value.as_obj() else {
+            return 0;
+        };
+        let Some(Some(size_val)) = manifest_unique_value(depot, "size") else {
+            return 0;
+        };
+        let Some(bytes) = manifest_strict_u64(size_val) else {
+            return 0;
+        };
+        let Some(next) = total.checked_add(bytes) else {
+            return 0;
+        };
+        total = next;
+    }
+    total
 }
 
 fn parse_manifest(path: &Path, lib: &Path, ownership: bool) -> Result<Option<InstalledGame>> {
@@ -2626,5 +2878,156 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), truncated);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m30n_manifest_size_rejects_partial_or_overflow_depot_sum() {
+        let parse_app = |body: &str| {
+            let doc = vdf::parse(body).expect("valid synthetic VDF");
+            doc.obj("AppState").expect("AppState object").clone()
+        };
+
+        // 1. Complete, arithmetic-safe depot sum succeeds (700 + 300 = 1000).
+        let complete_sum = parse_app(
+            r#""AppState" {
+                "appid" "42"
+                "SizeOnDisk" "0"
+                "InstalledDepots" {
+                    "101" { "manifest" "1" "size" "700" }
+                    "102" { "manifest" "2" "size" "300" }
+                }
+            }"#,
+        );
+        assert_eq!(manifest_size_on_disk(&complete_sum), 1000);
+
+        // Missing SizeOnDisk with explicit complete depots (including valid explicit 0).
+        let missing_size_complete = parse_app(
+            r#""AppState" {
+                "appid" "42"
+                "InstalledDepots" {
+                    "101" { "manifest" "1" "size" "700" }
+                    "102" { "manifest" "2" "size" "0" }
+                }
+            }"#,
+        );
+        assert_eq!(manifest_size_on_disk(&missing_size_complete), 700);
+
+        // 2. Partial depot inventory (depot B missing `size`) must return 0 (Unknown),
+        //    never claim depot A's 700 as a complete installation size.
+        let partial_missing_size = parse_app(
+            r#""AppState" {
+                "appid" "42"
+                "SizeOnDisk" "0"
+                "InstalledDepots" {
+                    "101" { "manifest" "1" "size" "700" }
+                    "102" { "manifest" "2" }
+                }
+            }"#,
+        );
+        assert_eq!(manifest_size_on_disk(&partial_missing_size), 0);
+
+        // 3. Bad depot values, empty tables, non-object rows, duplicate keys, and bad depot IDs -> 0.
+        for bad in [
+            r#""AppState" { "SizeOnDisk" "0" "InstalledDepots" {} }"#,
+            r#""AppState" { "InstalledDepots" {} }"#,
+            r#""AppState" { "InstalledDepots" "not-an-obj" }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" "" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" "abc" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" "-5" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" "+300" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" "99999999999999999999999999" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" "700" } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "102" { "size" { "inner" "1" } } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } "101" { "size" "300" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" "size" "300" } } }"#,
+            r#""AppState" { "InstalledDepots" { "0" { "size" "700" } } }"#,
+            r#""AppState" { "InstalledDepots" { "bad" { "size" "700" } } }"#,
+            r#""AppState" { "InstalledDepots" { "101" { "size" "700" } } "InstalledDepots" { "102" { "size" "300" } } }"#,
+            r#""AppState" { "SizeOnDisk" "bad" "InstalledDepots" { "101" { "size" "700" } } }"#,
+            r#""AppState" { "SizeOnDisk" "-10" "InstalledDepots" { "101" { "size" "700" } } }"#,
+            r#""AppState" { "SizeOnDisk" "500" "SizeOnDisk" "600" }"#,
+        ] {
+            assert_eq!(manifest_size_on_disk(&parse_app(bad)), 0, "must reject: {bad}");
+        }
+
+        // 4. Overflowing depot sum must return 0 (Unknown), never saturate to u64::MAX.
+        let overflow_one = parse_app(&format!(
+            r#""AppState" {{
+                "SizeOnDisk" "0"
+                "InstalledDepots" {{
+                    "101" {{ "size" "{}" }}
+                    "102" {{ "size" "1" }}
+                }}
+            }}"#,
+            u64::MAX
+        ));
+        assert_eq!(manifest_size_on_disk(&overflow_one), 0);
+
+        let overflow_two = parse_app(&format!(
+            r#""AppState" {{
+                "InstalledDepots" {{
+                    "101" {{ "size" "{}" }}
+                    "102" {{ "size" "20" }}
+                }}
+            }}"#,
+            u64::MAX - 10
+        ));
+        assert_eq!(manifest_size_on_disk(&overflow_two), 0);
+
+        // 5. Explicit positive SizeOnDisk still takes precedence even when
+        //    InstalledDepots is absent, partial, bad, or overflowing.
+        let positive_wins = parse_app(&format!(
+            r#""AppState" {{
+                "SizeOnDisk" "12345"
+                "InstalledDepots" {{
+                    "101" {{ "size" "{}" }}
+                    "102" {{ "manifest" "2" }}
+                }}
+            }}"#,
+            u64::MAX
+        ));
+        assert_eq!(manifest_size_on_disk(&positive_wins), 12345);
+
+        // 6. End-to-end parse_manifest / scan_library projection matches manifest_size_on_disk.
+        let lib = temp_path("m30n-depot-size-proof");
+        let apps = lib.join("steamapps");
+        fs::create_dir_all(apps.join("common/PartialApp")).unwrap();
+        fs::create_dir_all(apps.join("common/CompleteApp")).unwrap();
+        fs::write(
+            apps.join("appmanifest_9101.acf"),
+            r#""AppState" {
+                "appid" "9101"
+                "name" "Partial Depot App"
+                "installdir" "PartialApp"
+                "StateFlags" "4"
+                "SizeOnDisk" "0"
+                "InstalledDepots" {
+                    "91011" { "manifest" "1" "size" "700" }
+                    "91012" { "manifest" "2" }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            apps.join("appmanifest_9102.acf"),
+            r#""AppState" {
+                "appid" "9102"
+                "name" "Complete Depot App"
+                "installdir" "CompleteApp"
+                "StateFlags" "4"
+                "SizeOnDisk" "0"
+                "InstalledDepots" {
+                    "91021" { "manifest" "1" "size" "700" }
+                    "91022" { "manifest" "2" "size" "300" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let scanned = scan_library(&lib);
+        let partial_row = scanned.iter().find(|g| g.app_id == 9101).unwrap();
+        let complete_row = scanned.iter().find(|g| g.app_id == 9102).unwrap();
+        assert_eq!(partial_row.size_on_disk, 0);
+        assert_eq!(complete_row.size_on_disk, 1000);
+        let _ = fs::remove_dir_all(&lib);
     }
 }

@@ -32,17 +32,36 @@
         }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum InstalledDiskState {
-            Ready, Missing, ReadOnly, Incomplete, Unknown,
+            Ready, Missing, Changed, ReadOnly, Incomplete, Unknown,
         }
         impl InstalledDiskState {
             fn reason(self) -> Option<&'static str> {
                 match self {
                     Self::Ready => None,
                     Self::Missing => Some(t!("Drive unavailable")),
+                    Self::Changed => Some(t!("Storage changed")),
                     Self::ReadOnly => Some(t!("Read-only")),
                     Self::Incomplete => Some(t!("Scan incomplete")),
                     Self::Unknown => Some(t!("Unknown")),
                 }
+            }
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CoherentVolumeError {
+            ReadOnly,
+            Unavailable,
+            LibraryChanged,
+            Unknown,
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn installed_receipt_disk_state<V>(receipt: &Result<V, CoherentVolumeError>) -> InstalledDiskState {
+            match receipt {
+                Ok(_) => InstalledDiskState::Ready,
+                Err(CoherentVolumeError::ReadOnly) => InstalledDiskState::ReadOnly,
+                Err(CoherentVolumeError::Unavailable) => InstalledDiskState::Missing,
+                Err(CoherentVolumeError::LibraryChanged) => InstalledDiskState::Changed,
+                Err(CoherentVolumeError::Unknown) => InstalledDiskState::Unknown,
             }
         }
         fn installed_disk_state(root_present: bool, exact_copy: bool, incomplete: bool,
@@ -57,6 +76,29 @@
         // depot sum to zero. The public field cannot prove an actual 0 B.
         fn installed_known_bytes(state: InstalledDiskState, bytes: u64) -> Option<u64> {
             (state == InstalledDiskState::Ready && bytes > 0).then_some(bytes)
+        }
+        fn installed_storage_caption(
+            disk_state: InstalledDiskState,
+            size_on_disk: u64,
+            libraries: &[std::path::PathBuf],
+            library: &std::path::Path,
+        ) -> String {
+            let copy_live = disk_state == InstalledDiskState::Ready;
+            let disk_reason = disk_state.reason();
+            let size = installed_known_bytes(disk_state, size_on_disk)
+                .map(ui::bytes)
+                .unwrap_or_else(|| t!("Unknown").to_owned());
+            if copy_live {
+                match installed_source_caption(libraries, library) {
+                    Some(volume) => t!("{size} on {drive}", size = size, drive = volume),
+                    None => size,
+                }
+            } else {
+                match disk_reason {
+                    Some(reason) if reason != t!("Unknown") => format!("{size} - {reason}"),
+                    _ => size,
+                }
+            }
         }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum InstalledWorkState {
@@ -1176,6 +1218,258 @@
             }
         }
 
+        #[cfg(test)]
+        #[test]
+        fn m30n_installed_first_visit_rejects_replaced_volume_before_inventory_publication() {
+            use std::path::PathBuf;
+            const MIB: u64 = 1024 * 1024;
+            let card_root = PathBuf::from("/run/media/fixture/EG8Y7/Library");
+            let internal = PathBuf::from("/fixture/internal");
+            let roots = vec![internal.clone(), card_root.clone()];
+
+            // Synthetic volume tokens representing two distinct physical cards
+            // mounted sequentially at the exact same path `card_root`.
+            let vol_a = 101_u64;
+            let vol_b = 202_u64;
+
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                crate::builtin::with_language(lang, || {
+                    for scale in [1.0_f32, 1.5_f32] {
+                        let ctx = egui::Context::default();
+                        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                        ctx.set_pixels_per_point(scale);
+                        let mut textures = crate::test_textures::FrameTextures::default();
+
+                        // Helper running BOTH the real coherent Properties disk
+                        // projection and the shared Verify volume proof, plus
+                        // painting the real size band & locked/enabled actions
+                        // across normal and narrow widths.
+                        let mut evaluate_and_paint = |paired: Result<u64, CoherentVolumeError>,
+                                                      inventory_gen: u64,
+                                                      live: Result<u64, CoherentVolumeError>,
+                                                      published_gen: u64,
+                                                      size_on_disk: u64,
+                                                      incomplete: bool,
+                                                      base_enabled: bool,
+                                                      busy: bool,
+                                                      first_visit_ledger: &mut InstalledVolumePairs<u64>,
+                                                      scope: (model::SteamId, u64, u64)| {
+                            let reconciled = local::reconcile_published_volume_with_generation(
+                                paired,
+                                inventory_gen,
+                                live,
+                                published_gen,
+                                CoherentVolumeError::LibraryChanged,
+                                CoherentVolumeError::Unknown,
+                            );
+                            let verify_vol = crate::builtin::downloads::Downloads::coherent_verify_volume(
+                                paired,
+                                inventory_gen,
+                                live,
+                                published_gen,
+                                CoherentVolumeError::LibraryChanged,
+                                CoherentVolumeError::Unknown,
+                            );
+                            let mut receipt_state = installed_receipt_disk_state(&reconciled);
+                            let paired_ok = first_visit_ledger.observe(
+                                scope,
+                                &card_root,
+                                &reconciled.as_ref().ok().copied(),
+                                true,
+                            );
+                            if receipt_state == InstalledDiskState::Ready && !paired_ok {
+                                receipt_state = InstalledDiskState::Unknown;
+                            }
+                            let disk_state = installed_disk_state(true, true, incomplete, receipt_state);
+                            let copy_live = disk_state == InstalledDiskState::Ready;
+                            let caption = installed_storage_caption(disk_state, size_on_disk, &roots, &card_root);
+                            let allow_panel = installed_panel_available(base_enabled, copy_live, busy);
+                            let move_ready = base_enabled && copy_live && !busy;
+                            let verify_ready = base_enabled && copy_live && !busy && verify_vol.is_some();
+                            let manage_ready = allow_panel;
+                            let browse_ready = allow_panel;
+                            let show_rescan = !copy_live;
+
+                            // Paint real Properties Installed Files size band and
+                            // action cards at both normal and narrow widths,
+                            // verifying disabled controls never fire on press.
+                            let mut painted_texts = Vec::new();
+                            let mut fired_any = false;
+                            for width in [620.0_f32, 210.0_f32] {
+                                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 40.0, 520.0) * scale);
+                                let clip = Rect::from_min_size(pos2(16.0, 16.0) * scale, vec2(width, 480.0) * scale);
+                                let mut focus = Focus::default();
+                                let move_id = Id::unique(("m30n-move", width.to_bits(), scale.to_bits()));
+                                let verify_id = Id::unique(("m30n-verify", width.to_bits(), scale.to_bits()));
+                                let manage_id = Id::unique(("m30n-manage", width.to_bits(), scale.to_bits()));
+                                focus.current = Some(move_id);
+                                let mut out = ctx.run_ui(
+                                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                                    |ui| {
+                                        focus.by_pointer = false;
+                                        focus.begin(ui, None, true);
+                                        let p = ui.painter().with_clip_rect(clip);
+                                        let left = clip.left();
+                                        let mut y = clip.top();
+                                        let lbl = format!("{}: ", t!("Size of installation"));
+                                        let val_font = w::font_medium(SpTypography::ACTIVITY_META * scale);
+                                        let mut job = egui::text::LayoutJob::simple(
+                                            format!("{lbl}{caption}"),
+                                            val_font,
+                                            Color32::PLACEHOLDER,
+                                            (width * scale).max(1.0),
+                                        );
+                                        job.wrap.break_anywhere = true;
+                                        let galley = p.layout_job(job);
+                                        y = paint::line_galley(
+                                            &p,
+                                            pos2(left, y),
+                                            Align2::LEFT_TOP,
+                                            &caption,
+                                            galley,
+                                            SpPalette::BLUE_8,
+                                        )
+                                        .bottom()
+                                            + 8.0 * scale;
+                                        let card_h = (60.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                                        for (row_id, title, btn_caption, ready) in [
+                                            (move_id, t!("Move this game's content to another folder or drive"), t!("Move install folder"), move_ready),
+                                            (verify_id, t!("Verify this game's files are installed correctly"), t!("Verify integrity of game files"), verify_ready),
+                                            (manage_id, t!("Manage installed files"), t!("Manage"), manage_ready),
+                                        ] {
+                                            let rect = Rect::from_min_size(pos2(left, y), vec2(width * scale, card_h));
+                                            if ready {
+                                                let hit = paint_properties_card_action(
+                                                    ui, &mut focus, row_id, rect, clip, title, None, Some(btn_caption), false, scale,
+                                                );
+                                                fired_any |= hit;
+                                            } else {
+                                                let reason = disk_state.reason().unwrap_or_else(|| t!("Unavailable"));
+                                                paint_locked_property_button(
+                                                    ui, &mut focus, row_id, rect, clip, title, btn_caption, reason, true, scale,
+                                                );
+                                            }
+                                            y += card_h + 6.0 * scale;
+                                        }
+                                        focus.end(&[move_id, verify_id, manage_id], move_id);
+                                    },
+                                );
+                                for shape in &out.shapes {
+                                    if let egui::Shape::Text(text) = &shape.shape {
+                                        painted_texts.push(text.galley.job.text.clone());
+                                    }
+                                }
+                                textures.finish(&mut out);
+                            }
+                            (
+                                disk_state,
+                                verify_vol,
+                                caption,
+                                (move_ready, verify_ready, manage_ready, browse_ready, show_rescan),
+                                painted_texts,
+                                fired_any,
+                            )
+                        };
+
+                        // Phase 1: A scanned complete -> Ready with A's 500 MiB.
+                        let mut ledger_a = InstalledVolumePairs::new((7, 4, 1));
+                        let (st, vv, cap, btns, _, _) = evaluate_and_paint(
+                            Ok(vol_a), 1, Ok(vol_a), 1, 500 * MIB, false, true, false,
+                            &mut ledger_a, (7, 4, 1),
+                        );
+                        assert_eq!(st, InstalledDiskState::Ready);
+                        assert_eq!(vv, Some(vol_a));
+                        assert!(cap.contains(&ui::bytes(500 * MIB)));
+                        assert_eq!(btns, (true, true, true, true, false));
+
+                        // Phase 2 (THE BUG): First visit (FRESH empty ledger, prior == None!)
+                        // A's inventory (gen 1, 500 MiB) is still published while B's volume
+                        // cache (gen 2, vol_b) was already published ahead of B's inventory.
+                        let mut fresh_first_visit = InstalledVolumePairs::new((7, 4, 1));
+                        let (st, vv, cap, btns, texts, fired) = evaluate_and_paint(
+                            Ok(vol_a), 1, Ok(vol_b), 2, 500 * MIB, false, true, false,
+                            &mut fresh_first_visit, (7, 4, 1),
+                        );
+                        assert_eq!(st, InstalledDiskState::Changed);
+                        assert_eq!(vv, None, "shared Verify must reject A inventory against B volume cache");
+                        assert!(cap.contains(t!("Unknown")) && cap.contains(t!("Storage changed")));
+                        assert!(!cap.contains(&ui::bytes(500 * MIB)), "old volume A size must not display on B");
+                        assert!(!texts.iter().any(|s| s.contains(&ui::bytes(500 * MIB))));
+                        assert_eq!(btns, (false, false, false, false, true));
+                        assert!(!fired, "locked controls must fire zero actions");
+
+                        // Phase 3: Recovery when B publishes complete inventory (gen 2, 320 MiB).
+                        let (st, vv, cap, btns, _, _) = evaluate_and_paint(
+                            Ok(vol_b), 2, Ok(vol_b), 2, 320 * MIB, false, true, false,
+                            &mut fresh_first_visit, (7, 4, 2),
+                        );
+                        assert_eq!(st, InstalledDiskState::Ready);
+                        assert_eq!(vv, Some(vol_b));
+                        assert!(cap.contains(&ui::bytes(320 * MIB)) && !cap.contains(&ui::bytes(500 * MIB)));
+                        assert_eq!(btns, (true, true, true, true, false));
+
+                        // Phase 4: Disk dropped (live cache reports Unavailable).
+                        let (st, vv, cap, btns, _, fired) = evaluate_and_paint(
+                            Ok(vol_b), 2, Err(CoherentVolumeError::Unavailable), 3, 320 * MIB,
+                            false, true, false, &mut fresh_first_visit, (7, 4, 2),
+                        );
+                        assert_eq!(st, InstalledDiskState::Missing);
+                        assert_eq!(vv, None);
+                        assert!(cap.contains(t!("Unknown")) && cap.contains(t!("Drive unavailable")));
+                        assert!(!cap.contains(&ui::bytes(320 * MIB)));
+                        assert_eq!(btns, (false, false, false, false, true));
+                        assert!(!fired);
+                        // Dropped drive with incomplete scan must NOT claim confirmed Not installed.
+                        assert!(!absence_confirmed(true, true, false));
+
+                        // Phase 5: Same-path replacement disk WITHOUT original copy (complete scan, no copy).
+                        assert!(absence_confirmed(true, false, false));
+                        assert!(!absence_confirmed(true, false, true), "another copy is not confirmed absence");
+
+                        // Phase 6: Out-of-order two rounds (Round 1 arrives after Round 2 published)
+                        // and missing paired volume proof (gen == 0).
+                        let mut ooo_ledger = InstalledVolumePairs::new((7, 4, 5));
+                        let (st, vv, cap, btns, _, fired) = evaluate_and_paint(
+                            Ok(vol_b), 2, Ok(vol_b), 4, 320 * MIB, false, true, false,
+                            &mut ooo_ledger, (7, 4, 5),
+                        );
+                        assert_eq!(st, InstalledDiskState::Changed);
+                        assert_eq!(vv, None);
+                        assert!(cap.contains(t!("Unknown")) && !cap.contains(&ui::bytes(320 * MIB)));
+                        assert_eq!(btns, (false, false, false, false, true));
+                        assert!(!fired);
+
+                        let mut missing_proof = InstalledVolumePairs::new((7, 4, 6));
+                        let (st, vv, cap, btns, _, fired) = evaluate_and_paint(
+                            Err(CoherentVolumeError::Unknown), 0, Ok(vol_b), 4, 320 * MIB,
+                            false, true, false, &mut missing_proof, (7, 4, 6),
+                        );
+                        assert_eq!(st, InstalledDiskState::Unknown);
+                        assert_eq!(vv, None);
+                        assert_eq!(cap, t!("Unknown"));
+                        assert_eq!(btns, (false, false, false, false, true));
+                        assert!(!fired);
+
+                        // Phase 7 (PROPS-INSTALLED-DEPOT-SIZE-PROOF headless verification):
+                        // Ready volume + unknown/0 size (partial or overflow depot sum) stays
+                        // Unknown and does not newly unlock gated actions.
+                        let mut ready_unknown_size = InstalledVolumePairs::new((7, 4, 7));
+                        let (st, vv, cap, btns, texts, fired) = evaluate_and_paint(
+                            Ok(vol_b), 4, Ok(vol_b), 4, 0, false, false, true,
+                            &mut ready_unknown_size, (7, 4, 7),
+                        );
+                        assert_eq!(st, InstalledDiskState::Ready);
+                        assert_eq!(vv, Some(vol_b));
+                        assert_eq!(installed_known_bytes(st, 0), None);
+                        assert!(cap.contains(t!("Unknown")), "Ready+0B must display Unknown: {cap}");
+                        assert!(texts.iter().any(|s| s.contains(t!("Unknown"))));
+                        assert_eq!(btns, (false, false, false, false, false), "gated actions stay locked");
+                        assert!(!fired);
+                    }
+                });
+            }
+        }
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let verifying_scoped = scoped_blocking;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1214,7 +1508,7 @@
         }
         if let Some(g) = installed.as_ref() {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let volume_receipt = local::odin_storage::scanned_library(&g.library);
+            let volume_receipt = f.app.local.scanned_library(&g.library);
             let copy = InstalledCopy {
                 account: f.app.state.steam_id,
                 login_epoch: f.app.state.launch_epoch,
@@ -1244,13 +1538,14 @@
                     && found.state == g.state
             }) && matches.next().is_none();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let receipt_state = match &volume_receipt {
-                Ok(_) => InstalledDiskState::Ready,
-                Err(local::odin_storage::StorageError::ReadOnly) => InstalledDiskState::ReadOnly,
-                Err(local::odin_storage::StorageError::Unavailable | local::odin_storage::StorageError::LibraryChanged)
-                    => InstalledDiskState::Missing,
-                Err(_) => InstalledDiskState::Unknown,
-            };
+            let receipt_state = installed_receipt_disk_state(
+                &volume_receipt.as_ref().map(|_| ()).map_err(|err| match err {
+                    local::odin_storage::StorageError::ReadOnly => CoherentVolumeError::ReadOnly,
+                    local::odin_storage::StorageError::Unavailable => CoherentVolumeError::Unavailable,
+                    local::odin_storage::StorageError::LibraryChanged => CoherentVolumeError::LibraryChanged,
+                    _ => CoherentVolumeError::Unknown,
+                }),
+            );
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let receipt_state = InstalledDiskState::Ready;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1367,19 +1662,12 @@
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
             }
 
-            let size = installed_known_bytes(disk_state,g.size_on_disk)
-                .map(ui::bytes).unwrap_or_else(||t!("Unknown").to_owned());
-            let storage = if copy_live {
-                match installed_source_caption(&f.app.local.libraries, &g.library) {
-                    Some(volume) => t!("{size} on {drive}", size = size, drive = volume),
-                    None => size,
-                }
-            } else {
-                match disk_reason {
-                    Some(reason) if reason != t!("Unknown") => format!("{} - {reason}",size),
-                    _ => size,
-                }
-            };
+            let storage = installed_storage_caption(
+                disk_state,
+                g.size_on_disk,
+                &f.app.local.libraries,
+                &g.library,
+            );
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let tool_fixture = qa_tool_properties::enabled(id);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2047,7 +2335,7 @@
                     let caption = if browse_readout.busy() { t!("Busy") }
                         else if browse_readout.failed() { t!("Retry") } else { t!("Browse") };
                     let browse = action(ui, &mut bp.focus, &mut y, browse_id, t!("Browse local files"),
-                        caption, (!browse_live).then(|| if !copy_live { t!("Drive unavailable") }
+                        caption, (!browse_live).then(|| if !copy_live { disk_reason.unwrap_or_else(|| t!("Unknown")) }
                             else if !browse_owner { t!("Sign in") } else { t!("Unavailable") }));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if let Some(start) = tool_ink && !browse && bp.focus.current == Some(browse_id)

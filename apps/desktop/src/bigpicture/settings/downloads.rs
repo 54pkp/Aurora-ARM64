@@ -1887,6 +1887,12 @@ struct AccountedVolume {
     // Display evidence for every exact member of this accounted volume;
     // distinct from the legacy free-space/action gate on one root.
     app_usage_complete: bool,
+    // Owner/login tuple that authorized verified media reclassification in
+    // `usage`. Any owner mismatch downgrades media_state to Unverified.
+    media_owner: Option<(u64, u64)>,
+    // Strictly verified read-only tool/runtime rows for THIS exact root only.
+    // Never enters `cached_copies` or `CopyProjection`.
+    runtimes: Arc<[local::StorageRuntimeEntry]>,
 }
 type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
 
@@ -1894,6 +1900,16 @@ type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
 // paths to its own unchanged root identity, never to a size or row index.
 fn bind_volume_readouts(
     volumes: Vec<VolumeAccountSnapshot>, before: &VolumeIdentities, after: &VolumeIdentities,
+) -> VolumeReadouts {
+    bind_volume_readouts_with_context(volumes, before, after, None, &std::collections::BTreeMap::new())
+}
+
+fn bind_volume_readouts_with_context(
+    volumes: Vec<VolumeAccountSnapshot>,
+    before: &VolumeIdentities,
+    after: &VolumeIdentities,
+    media_owner: Option<(u64, u64)>,
+    runtimes_by_root: &std::collections::BTreeMap<PathBuf, Vec<local::StorageRuntimeEntry>>,
 ) -> VolumeReadouts {
     let mut claims = std::collections::BTreeMap::new();
     for volume in &volumes {
@@ -1908,15 +1924,50 @@ fn bind_volume_readouts(
         {
             continue;
         }
+        let complete = volume.app_usage_complete && volume.usage.categories.is_some();
+        let bound_owner = volume.usage.categories
+            .is_some_and(|c| c.media_state == local::storage_breakdown::VolumeMediaState::Verified)
+            .then_some(media_owner)
+            .flatten();
         for root in &volume.roots {
             let Some(current) = after.get(root) else { continue; };
+            let runtimes: Arc<[local::StorageRuntimeEntry]> = if complete {
+                Arc::from(
+                    runtimes_by_root
+                        .get(root)
+                        .into_iter()
+                        .flatten()
+                        .filter(|rt| rt.library == *root)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Arc::from([])
+            };
             readouts.insert(root.clone(), AccountedVolume {
-                mount: current.clone(), usage: volume.usage,
-                app_usage_complete: volume.app_usage_complete && volume.usage.categories.is_some(),
+                mount: current.clone(),
+                usage: volume.usage,
+                app_usage_complete: complete,
+                media_owner: bound_owner,
+                runtimes,
             });
         }
     }
     Arc::new(readouts)
+}
+
+fn sampled_volume_usage_for_owner(
+    sample: &AccountedVolume,
+    current_owner: Option<(u64, u64)>,
+) -> VolumeStorageUsage {
+    let mut usage = sample.usage;
+    if let Some(ref mut categories) = usage.categories
+        && categories.media_state == local::storage_breakdown::VolumeMediaState::Verified
+        && (sample.media_owner.is_none() || sample.media_owner != current_owner)
+    {
+        categories.media_state = local::storage_breakdown::VolumeMediaState::Unverified;
+    }
+    usage
 }
 
 fn sampled_volume_readout<'a>(
@@ -3257,11 +3308,16 @@ fn append_storage_volume(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
+    let media_owner = storage_media_owner(f);
     let sample = key.as_ref().or(compat_key.as_ref())
         .and_then(|key| sampled_volume_readout(&readouts, receipt, key));
     let snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
         storage_details::VolumeSnapshot::Accounted {
-            receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
+            receipt,
+            entries,
+            usage: sampled_volume_usage_for_owner(sample, media_owner),
+            app_usage_complete: sample.app_usage_complete,
+            runtimes: &sample.runtimes,
         });
     // Media navigation keeps its independent owner and legacy action proof.
     let media = if retained.is_none() && bp.is_steam_skin() {
@@ -4840,6 +4896,14 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
             install_dir: game.install_dir.clone(),
         });
     }
+    let mut runtimes_by_lib = std::collections::BTreeMap::<PathBuf, Vec<local::StorageRuntimeEntry>>::new();
+    for rt in &f.app.local.storage_runtimes {
+        if !incomplete.contains(&rt.library) {
+            runtimes_by_lib.entry(rt.library.clone()).or_default().push(rt.clone());
+        }
+    }
+    let steam_root = f.app.local.steam_root.clone();
+    let media_owner = storage_media_owner(f);
     f.app._rt.spawn_blocking(move || {
         let _lease = lease;
         let started = Instant::now();
@@ -4864,7 +4928,48 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                     requests.push((path.clone(), ids));
                 }
             }
-            let accounted = local::storage_breakdown::libraries_accounted_storage(&requests);
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut media_requests = Vec::new();
+            #[cfg(target_os = "linux")]
+            if let Some((owner, login)) = media_owner
+                && !steam_root.as_os_str().is_empty()
+            {
+                let mut probed_mounts = std::collections::HashSet::<String>::new();
+                for (path, (mount_inst, _)) in &prior {
+                    if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
+                    if !probed_mounts.insert(mount_inst.mount.clone()) {
+                        continue;
+                    }
+                    let media_scope = crate::bigpicture::screens::media::StorageMediaScope {
+                        owner,
+                        login,
+                        root: path.clone(),
+                        steam_root: steam_root.clone(),
+                        dev: mount_inst.dev,
+                        inode: mount_inst.inode,
+                        mount: mount_inst.mount.clone(),
+                        receipt: started,
+                    };
+                    let claim = match crate::bigpicture::screens::media::storage_media_accounting_files(&media_scope) {
+                        Some(files) => local::storage_breakdown::VolumeMediaClaim::Verified(files),
+                        None => local::storage_breakdown::VolumeMediaClaim::Unverified,
+                    };
+                    media_requests.push(local::storage_breakdown::RootMediaRequest {
+                        root: path.clone(),
+                        claim,
+                    });
+                }
+            } else if !scope.demo {
+                for path in prior.keys() {
+                    media_requests.push(local::storage_breakdown::RootMediaRequest {
+                        root: path.clone(),
+                        claim: local::storage_breakdown::VolumeMediaClaim::Unverified,
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &steam_root;
+            let accounted = local::storage_breakdown::libraries_accounted_storage_with_media(&requests, &media_requests);
             let mut details = std::collections::BTreeMap::new();
             if accounted.libraries.len() != requests.len() { return Err(()); }
             for (detailed, (path, _)) in accounted.libraries.into_iter().zip(&requests) {
@@ -4880,7 +4985,9 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                     identities.insert(root.clone(), witness.0.clone());
                 }
             }
-            let readouts = bind_volume_readouts(accounted.volumes, &before, &identities);
+            let readouts = bind_volume_readouts_with_context(
+                accounted.volumes, &before, &identities, media_owner, &runtimes_by_lib,
+            );
             let mut installable = InstallDriveIdentities::new();
             let mut entries = Vec::with_capacity(scope.libraries.len());
             for (path, summary) in scope.libraries {
@@ -6922,7 +7029,10 @@ mod volume_snapshot_tests {
             mounts: Some(mounts.clone()) };
         let identities = keys.iter().map(|key| (key.root.clone(), key.mount.clone())).collect();
         let readouts = Arc::new(keys.iter().map(|key| (key.root.clone(),
-            AccountedVolume { mount: key.mount.clone(), usage, app_usage_complete: true })).collect());
+            AccountedVolume {
+                mount: key.mount.clone(), usage, app_usage_complete: true,
+                media_owner: None, runtimes: Arc::from([]),
+            })).collect());
         ctx.data_mut(|data| {
             data.insert_temp(Id::unique(STORAGE_MOUNTS), (at, Some(mounts)));
             data.insert_temp(Id::unique(STORAGE_SCAN), Arc::new(Mutex::new(StorageProbe {
@@ -7098,7 +7208,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     if let Some(anchor) = anchor { bp.focus.redirect_direction(anchor); }
                     assert_eq!(draw_storage_details_body(bp, ui, screen, 18.0, 1.0,
-                        &roots, now, false, valid, &[], stick), (false, None));
+                        &roots, now, false, valid, None, &[], stick), (false, None));
                     let geometry = storage_details::test_detail_geometry(&ctx);
                     let work = storage_details::take_detail_work();
                     if check_extent {
@@ -7773,8 +7883,10 @@ mod volume_snapshot_tests {
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
             first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
                 readouts: Arc::new(identities.iter().map(|(root, mount)| (root.clone(),
-                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default(),
-                        app_usage_complete: false })).collect()),
+                    AccountedVolume {
+                        mount: mount.clone(), usage: VolumeStorageUsage::default(),
+                        app_usage_complete: false, media_owner: None, runtimes: Arc::from([]),
+                    })).collect()),
                 identities, installable: Default::default() } };
         let refresh = now + STORAGE_REFRESH_AGE;
         retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
@@ -8113,6 +8225,7 @@ mod volume_snapshot_tests {
             capacity: local::storage_breakdown::VolumeCapacity::measured(1000, 500),
             categories: Some(local::storage_breakdown::VolumeCategoryTotals {
                 games: 120, dlc: Some(0), music: 0, shaders: 0, compatdata: 0, workshop: 0,
+                ..Default::default()
             }),
         };
         let install_probe = |at: Instant, key_a: &storage_details::VolumeKey, key_b: &storage_details::VolumeKey, visit_bits: u64| {
@@ -8121,8 +8234,14 @@ mod volume_snapshot_tests {
                 (key_b.root.clone(), key_b.mount.clone()),
             ]);
             let readouts: VolumeReadouts = Arc::new(std::collections::BTreeMap::from([
-                (key_a.root.clone(), AccountedVolume { mount: key_a.mount.clone(), usage: usage_sample, app_usage_complete: true }),
-                (key_b.root.clone(), AccountedVolume { mount: key_b.mount.clone(), usage: usage_sample, app_usage_complete: true }),
+                (key_a.root.clone(), AccountedVolume {
+                    mount: key_a.mount.clone(), usage: usage_sample, app_usage_complete: true,
+                    media_owner: None, runtimes: Arc::from([]),
+                }),
+                (key_b.root.clone(), AccountedVolume {
+                    mount: key_b.mount.clone(), usage: usage_sample, app_usage_complete: true,
+                    media_owner: None, runtimes: Arc::from([]),
+                }),
             ]));
             let scope = ScanScope {
                 visit: visit_bits, owner: 0, login: 0, session_owner: None, demo: false,
@@ -8322,6 +8441,587 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn m30n_storage_accounted_media_reclassifies_once_per_live_volume() {
+        use local::storage_breakdown::{
+            AccountedMediaFile, RootMediaRequest, VolumeCapacity, VolumeCategoryTotals,
+            VolumeMediaClaim, VolumeMediaState, VolumeStorageUsage,
+            libraries_accounted_storage_with_media,
+        };
+        use storage_details::{
+            ReadOnlyLibrarySelection, StorageMediaAction, VolumeSnapshot, storage_media_row,
+        };
+
+        // 1. Real local volume ledger with two library roots on one live volume,
+        //    synthetic music, screenshots, recordings, deduplicated hardlinks,
+        //    cross-root hardlink, overlapping classification, and real zero.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root_a = base.join("LibA");
+        let root_b = base.join("LibB");
+        let media_dir = base.join("OwnerMedia");
+        std::fs::create_dir_all(root_a.join("steamapps/common/GameA")).unwrap();
+        std::fs::create_dir_all(root_a.join("steamapps/music/OST")).unwrap();
+        std::fs::create_dir_all(root_b.join("steamapps/common/GameB")).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let write_synced = |p: &std::path::Path, fill: u8, len: usize| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(p).unwrap();
+            f.write_all(&vec![fill; len]).unwrap();
+            f.sync_all().unwrap();
+        };
+        let game_a_file = root_a.join("steamapps/common/GameA/payload.bin");
+        let music_file = root_a.join("steamapps/music/OST/theme.flac");
+        let game_b_file = root_b.join("steamapps/common/GameB/payload.bin");
+        let shot1 = media_dir.join("shot1.png");
+        let shot1_dup = media_dir.join("shot1_dup.png");
+        let clip1 = media_dir.join("clip1.mp4");
+        let music_hardlink = media_dir.join("theme_link.flac");
+
+        // Use >= 4 KiB non-zero synced files so Btrfs inline extents never trip
+        // `allocation_is_ambiguous` (`st_blocks == 0`).
+        write_synced(&game_a_file, 0xAA, 8192);
+        write_synced(&music_file, 0xBB, 4096);
+        write_synced(&game_b_file, 0xCC, 4096);
+        write_synced(&shot1, 0x11, 8192);
+        std::fs::hard_link(&shot1, &shot1_dup).unwrap();
+        write_synced(&clip1, 0x22, 4096);
+        std::fs::hard_link(&music_file, &music_hardlink).unwrap();
+
+        let reqs = vec![(root_a.clone(), Vec::new()), (root_b.clone(), Vec::new())];
+        let baseline = libraries_accounted_storage_with_media(&reqs, &[]);
+        assert_eq!(baseline.volumes.len(), 1, "two roots on one volume count capacity once");
+        assert_eq!(baseline.volumes[0].roots, vec![root_a.clone(), root_b.clone()]);
+        let base_cap = baseline.volumes[0].usage.capacity.expect("live volume capacity");
+        let base_cats = baseline.volumes[0].usage.categories.expect("baseline categories");
+        assert_eq!(base_cats.games, 12288);
+        assert_eq!(base_cats.music, 4096);
+        assert_eq!(base_cats.media_state, VolumeMediaState::MusicOnly);
+        // Legacy free-space/action gate stays on primary root only.
+        assert!(baseline.libraries[0].breakdown.free_space_bytes.is_some());
+        assert!(baseline.libraries[1].breakdown.free_space_bytes.is_none());
+
+        let media_claim = RootMediaRequest {
+            root: root_a.clone(),
+            claim: VolumeMediaClaim::Verified(vec![
+                AccountedMediaFile { path: shot1.clone(), expected_bytes: 8192 },
+                AccountedMediaFile { path: shot1_dup.clone(), expected_bytes: 8192 },
+                AccountedMediaFile { path: clip1.clone(), expected_bytes: 4096 },
+                AccountedMediaFile { path: music_hardlink.clone(), expected_bytes: 4096 },
+            ]),
+        };
+        let verified = libraries_accounted_storage_with_media(&reqs, std::slice::from_ref(&media_claim));
+        assert_eq!(verified.volumes.len(), 1);
+        let ver_cap = verified.volumes[0].usage.capacity.expect("verified capacity");
+        assert_eq!(ver_cap.total, base_cap.total, "same volume total is never doubled across two roots");
+        let ver_cats = verified.volumes[0].usage.categories.expect("verified categories");
+        assert_eq!(ver_cats.games, 12288);
+        // 4096 music + 8192 shot1 + 4096 clip1 = 16384 (shot1_dup and music_hardlink deduplicated once).
+        assert_eq!(ver_cats.music, 16384);
+        assert_eq!(ver_cats.media_state, VolumeMediaState::Verified);
+        assert!(verified.volumes[0].app_usage_complete, "media-only dedup does not break app attribution");
+
+        // Cross-root hardlink in common: shared payload counted once, media still exact.
+        let cross_root = root_b.join("steamapps/common/GameB/shared_from_a.bin");
+        std::fs::hard_link(&game_a_file, &cross_root).unwrap();
+        let with_cross = libraries_accounted_storage_with_media(&reqs, std::slice::from_ref(&media_claim));
+        let cross_cats = with_cross.volumes[0].usage.categories.expect("cross-root dedup categories");
+        assert_eq!(cross_cats.games, 12288, "cross-root hardlink counted once");
+        assert_eq!(cross_cats.music, 16384);
+        assert!(!with_cross.volumes[0].app_usage_complete);
+        std::fs::remove_file(&cross_root).unwrap();
+
+        // Overlapping classification (media file hardlinked to steamapps/common):
+        // must fail closed (`categories == None`) rather than double-count.
+        let overlap_shot = media_dir.join("overlap_game.png");
+        std::fs::hard_link(&game_a_file, &overlap_shot).unwrap();
+        let overlap_claim = RootMediaRequest {
+            root: root_a.clone(),
+            claim: VolumeMediaClaim::Verified(vec![
+                AccountedMediaFile { path: overlap_shot.clone(), expected_bytes: 8192 },
+            ]),
+        };
+        let overlapped = libraries_accounted_storage_with_media(&reqs, &[overlap_claim]);
+        assert!(overlapped.volumes[0].usage.capacity.is_some());
+        assert!(overlapped.volumes[0].usage.categories.is_none(), "cross-category hardlink stays Unknown");
+        std::fs::remove_file(&overlap_shot).unwrap();
+
+        // Unverified media claim leaves Media & Non-Steam Unknown without zeroing.
+        let unverified = libraries_accounted_storage_with_media(
+            &reqs,
+            &[RootMediaRequest { root: root_a.clone(), claim: VolumeMediaClaim::Unverified }],
+        );
+        assert_eq!(
+            unverified.volumes[0].usage.categories.unwrap().media_state,
+            VolumeMediaState::Unverified
+        );
+
+        // Real zero: clean library with no music and verified empty media list.
+        let root_zero = base.join("LibZero");
+        std::fs::create_dir_all(root_zero.join("steamapps/common")).unwrap();
+        let zero_snap = libraries_accounted_storage_with_media(
+            &[(root_zero.clone(), Vec::new())],
+            &[RootMediaRequest { root: root_zero.clone(), claim: VolumeMediaClaim::Verified(Vec::new()) }],
+        );
+        let zero_cats = zero_snap.volumes[0].usage.categories.expect("real zero categories");
+        assert_eq!(zero_cats.music, 0);
+        assert_eq!(zero_cats.media_state, VolumeMediaState::Verified);
+
+        // 2. Real report host + UI bar/stripes/permissions verification across
+        //    same-volume two roots, another volume, old receipt, remount,
+        //    account switch, Ready -> invalidated, and real zero.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let a = PathBuf::from("/fixture/vol1/LibA");
+        let b = PathBuf::from("/fixture/vol1/LibB");
+        let other_vol = PathBuf::from("/fixture/vol2/Card");
+        let identities = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 11, "mount-vol1")),
+            (b.clone(), sample_mount_fixture(&b, 12, "mount-vol1")),
+            (other_vol.clone(), sample_mount_fixture(&other_vol, 21, "mount-vol2")),
+        ]);
+        let vol1_usage = VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(100_000, 20_000),
+            categories: Some(VolumeCategoryTotals {
+                games: 40_000,
+                dlc: Some(5_000),
+                music: 4_000, // 644 music + 2338 verified screenshots + 1018 verified recordings
+                shaders: 5_000,
+                compatdata: 3_000,
+                workshop: 2_000,
+                media_state: VolumeMediaState::Verified,
+            }),
+        };
+        let vol2_zero_usage = VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(50_000, 10_000),
+            categories: Some(VolumeCategoryTotals {
+                games: 10_000,
+                dlc: Some(0),
+                music: 0,
+                shaders: 0,
+                compatdata: 0,
+                workshop: 0,
+                media_state: VolumeMediaState::Verified,
+            }),
+        };
+        let owner_a = Some((77_u64, 5_u64));
+        let readouts = bind_volume_readouts_with_context(
+            vec![
+                VolumeAccountSnapshot {
+                    roots: vec![a.clone(), b.clone()],
+                    usage: vol1_usage,
+                    app_usage_complete: true,
+                },
+                VolumeAccountSnapshot {
+                    roots: vec![other_vol.clone()],
+                    usage: vol2_zero_usage,
+                    app_usage_complete: true,
+                },
+            ],
+            &identities,
+            &identities,
+            owner_a,
+            &std::collections::BTreeMap::new(),
+        );
+
+        let mut entry_a = entry(&a);
+        entry_a.free_bytes = Some(20_000);
+        entry_a.breakdown.free_space_bytes = Some(20_000);
+        entry_a.breakdown.games_bytes = 30_000;
+        entry_a.cached_copies.push(storage_details::CachedCopy {
+            app_id: 101,
+            name: "Primary Game".into(),
+            base_bytes: 30_000,
+            install_dir: a.join("steamapps/common/PrimaryGame"),
+        });
+        let mut entry_b = entry(&b);
+        entry_b.free_bytes = None; // secondary root on same volume: no legacy action sentinel
+        entry_b.breakdown.free_space_bytes = None;
+        entry_b.breakdown.games_bytes = 10_000;
+        entry_b.cached_copies.push(storage_details::CachedCopy {
+            app_id: 102,
+            name: "Secondary Game".into(),
+            base_bytes: 10_000,
+            install_dir: b.join("steamapps/common/SecondaryGame"),
+        });
+        let mut entry_other = entry(&other_vol);
+        entry_other.free_bytes = Some(10_000);
+        entry_other.breakdown.free_space_bytes = Some(10_000);
+        entry_other.breakdown.games_bytes = 10_000;
+        let entries = [entry_a, entry_b, entry_other];
+
+        let key_a = storage_details::VolumeKey { root: a.clone(), mount: identities[&a].clone(), receipt };
+        let key_b = storage_details::VolumeKey { root: b.clone(), mount: identities[&b].clone(), receipt };
+        let key_other = storage_details::VolumeKey {
+            root: other_vol.clone(),
+            mount: identities[&other_vol].clone(),
+            receipt,
+        };
+        let (media_color, other_color) = storage_details::media_and_other_colors();
+
+        // Separate-sample rows (including Background status/reserved) must NOT be summed onto Media.
+        let ready_media = [
+            storage_media_row(StorageMediaAction::Screenshots, &[(StorageMediaAction::Screenshots, 2, 9_999)], true, ""),
+            storage_media_row(StorageMediaAction::Recordings, &[(StorageMediaAction::Recordings, 1, 8_888)], true, ""),
+            storage_media_row(StorageMediaAction::Background, &[(StorageMediaAction::Background, 1, 10_800)], false, t!("Recording or saving…")),
+            storage_media_row(StorageMediaAction::RecordingSettings, &[], true, ""),
+        ];
+        let mut invalidated_media = ready_media.clone();
+        invalidated_media[0] = storage_media_row(StorageMediaAction::Screenshots, &[], false, t!("Scanning…"));
+
+        let mut render_snapshot = |key: &storage_details::VolumeKey,
+                                   snap_receipt: Instant,
+                                   current_owner: Option<(u64, u64)>,
+                                   media_rows: &[storage_details::StorageMediaRow]| {
+            let mut rows = Vec::new();
+            let mut valid = false;
+            let mut cap_values = None;
+            let mut cap_total = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ui_ctx = ui.ctx();
+                let selected = ReadOnlyLibrarySelection::from_volume(key);
+                let sample = sampled_volume_readout(&readouts, snap_receipt, key);
+                let snapshot = sample.map_or(VolumeSnapshot::Unavailable, |sample| VolumeSnapshot::Accounted {
+                    receipt: snap_receipt,
+                    entries: &entries,
+                    usage: sampled_volume_usage_for_owner(sample, current_owner),
+                    app_usage_complete: sample.app_usage_complete,
+                    runtimes: &sample.runtimes,
+                });
+                valid = storage_details::append_observed_rows_phase(
+                    &mut rows,
+                    ui_ctx,
+                    &selected,
+                    snapshot,
+                    |copy| Act::InspectStorageCopy(copy.clone()),
+                    Default::default(),
+                    false,
+                    media_rows,
+                    &Default::default(),
+                    None,
+                    |row| storage_media_display_row(row, &selected, current_owner),
+                );
+                if let Some(rc) = storage_details::root_capacity(ui_ctx, key) {
+                    cap_values = Some(rc.values());
+                    cap_total = rc.total();
+                }
+            });
+            textures.finish(&mut out);
+            (valid, rows, cap_values, cap_total)
+        };
+
+        // Primary root A & secondary root B on same volume: identical capacity (100_000) & categories,
+        // exact Media (4_000) and Non-Steam (26_000) stripes, per-root permissions unchanged.
+        let (ok_a, rows_a, vals_a, tot_a) = render_snapshot(&key_a, receipt, owner_a, &ready_media);
+        let (ok_b, rows_b, vals_b, tot_b) = render_snapshot(&key_b, receipt, owner_a, &ready_media);
+        assert!(ok_a && ok_b);
+        let expected_vals = [Some(40_000), Some(5_000), Some(5_000), Some(4_000), Some(26_000), Some(20_000)];
+        assert_eq!(vals_a, Some(expected_vals));
+        assert_eq!(vals_b, Some(expected_vals));
+        assert_eq!((tot_a, tot_b), (Some(100_000), Some(100_000)));
+        assert_eq!(expected_vals.into_iter().flatten().sum::<u64>(), 100_000);
+        // Verify exact painted StorageBar stripes for Media and Non-Steam residual.
+        let Some(Row::StorageBar { segments, .. }) = rows_a.first() else {
+            panic!("missing StorageBar row");
+        };
+        let media_seg = segments.iter().find(|&&(_, c)| c == media_color).map(|&(f, _)| f).unwrap();
+        let other_seg = segments.iter().find(|&&(_, c)| c == other_color).map(|&(f, _)| f).unwrap();
+        assert!((media_seg - 0.04).abs() < 1e-5, "media stripe must reflect 4_000 / 100_000");
+        assert!((other_seg - 0.26).abs() < 1e-5, "non-steam stripe must reflect 26_000 / 100_000");
+        // Primary root keeps game button; secondary root stays read-only (no game copy button).
+        assert!(rows_a.iter().any(|r| matches!(r, Row::Button { act: Act::InspectStorageCopy(c), .. } if c.app_id == 101)));
+        assert!(!rows_b.iter().any(|r| matches!(r, Row::Button { act: Act::InspectStorageCopy(_), .. })));
+        assert!(rows_b.iter().any(|r| matches!(r, Row::Info { label, .. } if label == "Secondary Game")));
+        // Disabled Background row stays passive Info (never granted navigation button).
+        assert!(rows_a.iter().any(|r| matches!(r, Row::Info { label, .. } if label == StorageMediaAction::Background.label())));
+
+        // Another volume (Vol 2) has confirmed real zero Media (0) and never inherits Vol 1's media.
+        let (ok_other, _, vals_other, tot_other) = render_snapshot(&key_other, receipt, owner_a, &[]);
+        assert!(ok_other);
+        assert_eq!(tot_other, Some(50_000));
+        assert_eq!(vals_other, Some([Some(10_000), Some(0), Some(0), Some(0), Some(30_000), Some(10_000)]));
+
+        // Old receipt -> rejected.
+        let (ok_old, _, vals_old, _) = render_snapshot(&key_a, receipt + Duration::from_nanos(1), owner_a, &ready_media);
+        assert!(!ok_old && vals_old.is_none());
+
+        // Remounted drive (changed inode) -> rejected.
+        let remounted = storage_details::VolumeKey {
+            mount: storage_details::MountInstance { inode: 999, ..key_a.mount.clone() },
+            ..key_a.clone()
+        };
+        let (ok_remount, _, vals_remount, _) = render_snapshot(&remounted, receipt, owner_a, &ready_media);
+        assert!(!ok_remount && vals_remount.is_none());
+
+        // Account switch / relogin / signed-out -> Media & Non-Steam become Unknown (never leaks owner A).
+        for wrong_owner in [Some((88, 5)), Some((77, 6)), None] {
+            let (ok_acct, rows_acct, vals_acct, _) = render_snapshot(&key_a, receipt, wrong_owner, &[]);
+            assert!(ok_acct);
+            let vals = vals_acct.unwrap();
+            assert_eq!(vals[3], None, "media must stay Unknown for another account");
+            assert_eq!(vals[4], None, "non-steam residual must stay Unknown for another account");
+            assert_eq!(vals[5], Some(20_000));
+            let Some(Row::StorageBar { segments, .. }) = rows_acct.first() else { panic!("bar"); };
+            assert!(!segments.iter().any(|&(_, c)| c == media_color || c == other_color));
+        }
+
+        // Ready -> invalidated (live media transitions to Scanning/Unavailable) -> Media & Non-Steam Unknown.
+        let (ok_inv, rows_inv, vals_inv, _) = render_snapshot(&key_a, receipt, owner_a, &invalidated_media);
+        assert!(ok_inv);
+        let vals = vals_inv.unwrap();
+        assert_eq!(vals[0], Some(40_000));
+        assert_eq!(vals[3], None);
+        assert_eq!(vals[4], None);
+        assert_eq!(vals[5], Some(20_000));
+        let Some(Row::StorageBar { segments, .. }) = rows_inv.first() else { panic!("bar"); };
+        assert!(!segments.iter().any(|&(_, c)| c == media_color || c == other_color));
+    }
+
+    #[test]
+    fn m30n_storage_ready_ranks_verified_runtime_without_game_actions() {
+        use local::storage_breakdown::{VolumeCapacity, VolumeCategoryTotals, VolumeStorageUsage};
+        use storage_details::{ReadOnlyLibrarySelection, StorageCopyRow, VolumeSnapshot};
+        use storage_top_apps::RootOrder;
+
+        const MIB: u64 = 1024 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root_a = base.join("VolShared/LibA");
+        let root_b = base.join("VolShared/LibB");
+        let root_bad = base.join("VolShared/LibBad");
+        for dir in [
+            root_a.join("steamapps/common/Steamworks Shared"),
+            root_a.join("steamapps/common/SteamLinuxRuntime_sniper"),
+            root_a.join("steamapps/common/OrdinaryGame"),
+            root_b.join("steamapps/common/Steamworks Shared"),
+            root_b.join("steamapps/common/SiblingGame"),
+            root_bad.join("steamapps/common/Steamworks Shared"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let write_acf = |root: &std::path::Path, id: u32, name: &str, folder: &str, size: u64| {
+            let body = format!(
+                "\"AppState\" {{ \"appid\" \"{id}\" \"name\" \"{name}\" \"installdir\" \"{folder}\" \"StateFlags\" \"4\" \"SizeOnDisk\" \"{size}\" }}"
+            );
+            std::fs::write(root.join("steamapps").join(format!("appmanifest_{id}.acf")), body).unwrap();
+        };
+        write_acf(&root_a, 228980, "Steamworks Common Redistributables", "Steamworks Shared", 560 * MIB);
+        write_acf(&root_a, 1628350, "Steam Linux Runtime 3.0 (sniper)", "SteamLinuxRuntime_sniper", 445 * MIB);
+        write_acf(&root_a, 7001, "Ordinary Game", "OrdinaryGame", 500 * MIB);
+        // Same-name runtime on sibling root B with different size (999 MiB) must never bleed into root A.
+        write_acf(&root_b, 228980, "Steamworks Common Redistributables", "Steamworks Shared", 999 * MIB);
+        write_acf(&root_b, 7002, "Sibling Game", "SiblingGame", 120 * MIB);
+        // Corrupt manifest alongside valid runtime on root_bad marks scan incomplete & emits zero runtimes.
+        write_acf(&root_bad, 228980, "Steamworks Common Redistributables", "Steamworks Shared", 560 * MIB);
+        std::fs::write(root_bad.join("steamapps/appmanifest_9999.acf"), "\"AppState\" { \"appid\"").unwrap();
+
+        let (games_a, runtimes_a, complete_a) = local::scan_library_with_runtimes(&root_a);
+        let (games_b, runtimes_b, complete_b) = local::scan_library_with_runtimes(&root_b);
+        let (_games_bad, runtimes_bad, complete_bad) = local::scan_library_with_runtimes(&root_bad);
+        assert!(complete_a && complete_b && !complete_bad);
+        assert!(runtimes_bad.is_empty(), "corrupt library scan must suppress runtime readouts");
+        // Library page (`scan_library` / `games`) still hides runtimes completely.
+        assert_eq!(games_a.iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![7001]);
+        assert_eq!(local::scan_library(&root_a).iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![7001]);
+        assert_eq!(games_b.iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![7002]);
+        assert_eq!(runtimes_a.len(), 2);
+        assert_eq!(runtimes_b.len(), 1);
+
+        let receipt = Instant::now();
+        let identities = VolumeIdentities::from([
+            (root_a.clone(), sample_mount_fixture(&root_a, 101, "mount-shared")),
+            (root_b.clone(), sample_mount_fixture(&root_b, 102, "mount-shared")),
+        ]);
+        let total_cap = 4 * 1024 * MIB;
+        let used_games = (560 + 500 + 445 + 999 + 120) * MIB;
+        let usage = VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(total_cap, total_cap - used_games),
+            categories: Some(VolumeCategoryTotals {
+                games: used_games,
+                dlc: Some(0),
+                music: 0,
+                shaders: 0,
+                compatdata: 0,
+                workshop: 0,
+                ..Default::default()
+            }),
+        };
+        let mut runtimes_by_root = std::collections::BTreeMap::new();
+        // Deliberately mix a foreign-root runtime into root_a's input to confirm strict root filtering.
+        let mut mixed_a = runtimes_a.clone();
+        mixed_a.extend(runtimes_b.clone());
+        runtimes_by_root.insert(root_a.clone(), mixed_a);
+        runtimes_by_root.insert(root_b.clone(), runtimes_b.clone());
+        let readouts = bind_volume_readouts_with_context(
+            vec![VolumeAccountSnapshot {
+                roots: vec![root_a.clone(), root_b.clone()],
+                usage,
+                app_usage_complete: true,
+            }],
+            &identities,
+            &identities,
+            None,
+            &runtimes_by_root,
+        );
+        assert_eq!(readouts[&root_a].runtimes.len(), 2, "foreign-root runtime filtered out");
+        assert!(readouts[&root_a].runtimes.iter().all(|rt| rt.library == root_a));
+
+        let mut entry_a = entry(&root_a);
+        entry_a.free_bytes = Some(total_cap - used_games);
+        entry_a.breakdown.free_space_bytes = Some(total_cap - used_games);
+        entry_a.breakdown.games_bytes = (560 + 500 + 445) * MIB;
+        entry_a.cached_copies = games_a.iter().map(|g| storage_details::CachedCopy {
+            app_id: g.app_id,
+            name: g.name.clone(),
+            base_bytes: g.size_on_disk,
+            install_dir: g.install_dir.clone(),
+        }).collect();
+        let mut entry_b = entry(&root_b);
+        entry_b.free_bytes = None;
+        entry_b.breakdown.free_space_bytes = None;
+        entry_b.breakdown.games_bytes = (999 + 120) * MIB;
+        entry_b.cached_copies = games_b.iter().map(|g| storage_details::CachedCopy {
+            app_id: g.app_id,
+            name: g.name.clone(),
+            base_bytes: g.size_on_disk,
+            install_dir: g.install_dir.clone(),
+        }).collect();
+        let entries = [entry_a.clone(), entry_b];
+
+        // Global top apps (`project`) never includes runtimes.
+        let top = storage_top_apps::project(&entries);
+        assert_eq!(top.iter().map(|a| a.app_id).collect::<Vec<_>>(), vec![7001]);
+
+        let key_a = storage_details::VolumeKey {
+            root: root_a.clone(),
+            mount: identities[&root_a].clone(),
+            receipt,
+        };
+        let sel_a = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+
+        let mut render = |order: RootOrder, snap_receipt: Instant, complete: bool| {
+            let mut rows = Vec::new();
+            let mut valid = false;
+            let mut cards_len = 0usize;
+            let mut card_has_game = false;
+            let mut runtime_detail_blocked = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ui_ctx = ui.ctx();
+                storage_details::set_root_order_for_test(ui_ctx, &key_a, order);
+                let sample = sampled_volume_readout(&readouts, snap_receipt, &key_a);
+                let snapshot = sample.map_or(VolumeSnapshot::Unavailable, |sample| VolumeSnapshot::Accounted {
+                    receipt: snap_receipt,
+                    entries: &entries,
+                    usage: sample.usage,
+                    app_usage_complete: complete,
+                    runtimes: &sample.runtimes,
+                });
+                let projection = storage_details::CopyProjection::new(&entries[0]);
+                assert!(projection.get(228980).is_none(), "runtime never enters CopyProjection");
+                assert!(projection.get(1628350).is_none(), "runtime never enters CopyProjection");
+                assert!(projection.get(7001).is_some(), "normal game stays in CopyProjection");
+                valid = storage_details::append_observed_rows_phase(
+                    &mut rows,
+                    ui_ctx,
+                    &sel_a,
+                    snapshot,
+                    |copy| Act::InspectStorageCopy(copy.clone()),
+                    Default::default(),
+                    false,
+                    &[],
+                    &Default::default(),
+                    Some(&projection),
+                    |_| unreachable!("no media rows in this test"),
+                );
+                let cards = project_storage_copy_cards(
+                    &projection, &sel_a, &rows, Default::default(), &Default::default(),
+                );
+                cards_len = cards.len();
+                card_has_game = cards.values().any(|c| c.copy.app_id == 7001);
+                // Trying to inspect a runtime as an actionable copy in details must fail closed.
+                let runtime_copy = StorageCopyRow {
+                    volume: sel_a.clone(),
+                    app_id: 228980,
+                    install_dir: runtimes_a[0].install_dir.clone(),
+                };
+                let mut focus = Focus::default();
+                let body = storage_details::draw_observed(
+                    ui,
+                    &mut focus,
+                    Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(640.0, 480.0)),
+                    0.0,
+                    1.0,
+                    1.0,
+                    true,
+                    &sel_a,
+                    snapshot,
+                    Some(&runtime_copy),
+                    true,
+                    &[],
+                    |_| String::new(),
+                    None,
+                );
+                runtime_detail_blocked = !body.manage;
+            });
+            textures.finish(&mut out);
+            (valid, rows, cards_len, card_has_game, runtime_detail_blocked)
+        };
+
+        // Largest: 560 MiB (runtime, Info) -> 500 MiB (game, Button) -> 445 MiB (runtime, Info).
+        let (ok, rows_desc, cards_len, card_has_game, runtime_blocked) = render(RootOrder::Largest, receipt, true);
+        assert!(ok && runtime_blocked);
+        assert_eq!(cards_len, 1);
+        assert!(card_has_game);
+        assert!(rows_desc.iter().any(|r| matches!(r, Row::Choice { note, .. } if note == &format!("{} 3", t!("Items")))));
+        let ordered_desc: Vec<(&str, bool)> = rows_desc.iter().filter_map(|row| match row {
+            Row::Info { label, .. } if label.contains("Steamworks") || label.contains("Steam Linux Runtime") => {
+                Some((label.as_str(), false))
+            }
+            Row::Button { label, act: Act::InspectStorageCopy(copy), .. } if copy.app_id == 7001 => {
+                Some((label.as_str(), true))
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(ordered_desc.len(), 3);
+        assert!(ordered_desc[0].0.contains("Steamworks") && !ordered_desc[0].1);
+        assert!(ordered_desc[1].0.contains("Ordinary Game") && ordered_desc[1].1);
+        assert!(ordered_desc[2].0.contains("Steam Linux Runtime 3.0") && !ordered_desc[2].1);
+        // No 999 MiB sibling runtime leaked into root_a.
+        assert!(!rows_desc.iter().any(|r| matches!(r, Row::Info { value, .. } if value.contains("999"))));
+
+        // Smallest reverses cleanly: 445 MiB -> 500 MiB -> 560 MiB.
+        let (ok_asc, rows_asc, _, _, _) = render(RootOrder::Smallest, receipt, true);
+        assert!(ok_asc);
+        let ordered_asc: Vec<(&str, bool)> = rows_asc.iter().filter_map(|row| match row {
+            Row::Info { label, .. } if label.contains("Steamworks") || label.contains("Steam Linux Runtime") => {
+                Some((label.as_str(), false))
+            }
+            Row::Button { label, act: Act::InspectStorageCopy(copy), .. } if copy.app_id == 7001 => {
+                Some((label.as_str(), true))
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(ordered_asc.len(), 3);
+        assert!(ordered_asc[0].0.contains("Steam Linux Runtime 3.0") && !ordered_asc[0].1);
+        assert!(ordered_asc[1].0.contains("Ordinary Game") && ordered_asc[1].1);
+        assert!(ordered_asc[2].0.contains("Steamworks") && !ordered_asc[2].1);
+
+        // Stale receipt and incomplete scan must not surface runtimes.
+        let (ok_stale, rows_stale, _, _, _) = render(RootOrder::Largest, receipt + Duration::from_nanos(1), true);
+        assert!(!ok_stale);
+        assert!(!rows_stale.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains("Steamworks"))));
+        let (ok_inc, rows_inc, _, _, _) = render(RootOrder::Largest, receipt, false);
+        assert!(ok_inc);
+        assert!(!rows_inc.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains("Steamworks"))));
+        assert!(rows_inc.iter().any(|r| matches!(r, Row::Info { label, value } if label == t!("Installed games") && value == t!("Unknown"))));
+    }
+
+    #[test]
     fn w12_root_details_expose_only_its_received_slice_and_never_retarget() {
         let mut bp = BigPicture::default();
         let now = Instant::now();
@@ -8367,7 +9067,7 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[], 0.0);
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, None, &[], 0.0);
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
@@ -8387,8 +9087,9 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     let selected = bp.settings.storage_detail_parent.as_ref().map(|parent| parent.selected.clone());
     let media = selected.as_ref().filter(|_| bp.is_steam_skin() && requested.is_none() && valid_scope)
         .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
+    let media_owner = storage_media_owner(f);
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
-        &f.app.local.libraries, now, can_manage, valid_scope, &media, f.stick_scroll);
+        &f.app.local.libraries, now, can_manage, valid_scope, media_owner, &media, f.stick_scroll);
     if bp.is_steam_skin() && let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
@@ -8506,7 +9207,8 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
 #[allow(clippy::too_many_arguments)]
 fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool, media: &[StorageMediaRow],
+    current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool,
+    media_owner: Option<(u64, u64)>, media: &[StorageMediaRow],
     stick_scroll: f32,
 ) -> (bool, Option<StorageMediaAction>) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
@@ -8542,6 +9244,7 @@ fn draw_storage_details_body(
     let drag = storage_detail_drag_delta(ui, body, drag_id);
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
+    let mut accounted_runtimes: Arc<[local::StorageRuntimeEntry]> = Arc::from([]);
     let mut snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
     if let Some(state) = storage_probe_state(ui.ctx()) {
         let scan = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -8557,10 +9260,18 @@ fn draw_storage_details_body(
                         sampled_volume_readout(readouts, receipt, key),
                     _ => None,
                 };
-                snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
+                snapshot = if let Some(sample) = sample {
+                    accounted_runtimes = Arc::clone(&sample.runtimes);
                     storage_details::VolumeSnapshot::Accounted {
-                        receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
-                    });
+                        receipt,
+                        entries,
+                        usage: sampled_volume_usage_for_owner(sample, media_owner),
+                        app_usage_complete: sample.app_usage_complete,
+                        runtimes: &accounted_runtimes,
+                    }
+                } else {
+                    storage_details::VolumeSnapshot::Unavailable
+                };
             }
         }
         ui.ctx().request_repaint_after(MOUNT_CHECK_INTERVAL);
