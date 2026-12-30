@@ -390,6 +390,15 @@ pub(super) mod tests {
     use super::super::super::{BigPicture, Page};
     use super::super::{OSK_PREFS_CTX_KEY, apply_live_skin_with_path};
     use super::*;
+    use crate::test_textures::FrameTextures;
+
+    /// Construct BigPicture in an isolated non-inlined frame and keep only the
+    /// heap pointer on test stacks so unoptimized ARM64 debug frames never
+    /// accumulate multiple ~hundred-KiB BigPicture locals simultaneously.
+    #[inline(never)]
+    fn boxed_bigpicture() -> Box<BigPicture> {
+        Box::new(BigPicture::default())
+    }
 
     fn screen() -> Rect {
         Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))
@@ -397,11 +406,12 @@ pub(super) mod tests {
 
     fn run_picker(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         events: Vec<Event>,
         mut render: impl FnMut(&Ui) -> Outcome,
     ) -> Outcome {
         let mut seen = None;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 events,
                 screen_rect: Some(screen()),
@@ -410,30 +420,31 @@ pub(super) mod tests {
             |ui| {
                 seen.get_or_insert_with(|| render(ui));
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        textures.finish(&mut out);
         seen.expect("real egui modal frame")
     }
 
     fn frame(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         picker: &mut PositionDropdown,
         live: OskPositionMode,
         events: Vec<Event>,
         confirm: bool,
     ) -> Outcome {
-        run_picker(ctx, events, |ui| {
+        run_picker(ctx, textures, events, |ui| {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, confirm)
         })
     }
 
     fn open_virtual_picker(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         picker: &mut PositionDropdown,
         live: OskPositionMode,
     ) {
-        let opening = run_picker(ctx, vec![], |ui| {
+        let opening = run_picker(ctx, textures, vec![], |ui| {
             assert!(picker.open(ctx, true, live));
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, false)
         });
@@ -444,6 +455,7 @@ pub(super) mod tests {
     fn w52_keyboard_dropdown_notice_reflows_actual_painted_card_and_retires_on_cancel() {
         use crate::shell::painted_keyboard_notice_regions;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut picker = PositionDropdown::default();
         let live = OskPositionMode::DockBottom;
@@ -472,30 +484,31 @@ pub(super) mod tests {
                 }
                 assert!(crate::shell::painted_keyboard_rect(ui.ctx()).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_osk_position_picker_retires_the_previous_visit_on_release() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let prior = KeyboardPrefsVisit { page: 11, entered_at: 2, viewport: egui::ViewportId::ROOT };
         let next = KeyboardPrefsVisit { page: 12, ..prior };
         assert_ne!(prior.option_key("overlay:top"), next.option_key("overlay:top"));
         prior.publish(&ctx);
         let mut picker = PositionDropdown::default();
         let live = OskPositionMode::DockBottom;
-        open_virtual_picker(&ctx, &mut picker, live);
-        assert_eq!(frame(&ctx, &mut picker, live, vec![], false), Outcome::Open);
+        open_virtual_picker(&ctx, &mut textures, &mut picker, live);
+        assert_eq!(frame(&ctx, &mut textures, &mut picker, live, vec![], false), Outcome::Open);
         let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", title(), index(OskPositionMode::DockTop))))
             .expect("visible option").rect.center();
         let pointer = |pressed| vec![
             Event::PointerMoved(pos),
             Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ];
-        assert_eq!(frame(&ctx, &mut picker, live, pointer(true), false), Outcome::Open);
+        assert_eq!(frame(&ctx, &mut textures, &mut picker, live, pointer(true), false), Outcome::Open);
         next.publish(&ctx);
-        assert_eq!(frame(&ctx, &mut picker, live, pointer(false), true), Outcome::Cancelled);
+        assert_eq!(frame(&ctx, &mut textures, &mut picker, live, pointer(false), true), Outcome::Cancelled);
         assert!(!picker.is_open());
     }
 
@@ -540,7 +553,8 @@ pub(super) mod tests {
             ] {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
-                let mut bp = BigPicture::default();
+                let mut textures = FrameTextures::default();
+                let mut bp = boxed_bigpicture();
                 bp.open_settings_at(KEYBOARD, 0.0);
                 apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
                 bp.sync_skin_with_ctx(&ctx);
@@ -569,8 +583,8 @@ pub(super) mod tests {
                 super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
 
                 let mut writes = Vec::<OskPreferences>::new();
-                let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
-                                 opening, events, mut presses| {
+                let drive = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                                 writes: &mut Vec<OskPreferences>, opening, events, mut presses| {
                     let mut out = ctx.run_ui(egui::RawInput {
                         focused: true, screen_rect: Some(screen()), events, ..Default::default()
                     }, |ui| {
@@ -584,10 +598,10 @@ pub(super) mod tests {
                             writes.push(prefs.clone());
                         });
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 };
-                drive(&mut bp, &mut writes, true, vec![], vec![]);
-                drive(&mut bp, &mut writes, false, vec![], vec![]);
+                drive(&mut textures, &mut bp, &mut writes, true, vec![], vec![]);
+                drive(&mut textures, &mut bp, &mut writes, false, vec![], vec![]);
                 let target = OskPositionMode::DockTop;
                 let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
                 let target_rect = ctx.read_response(id(target)).expect("visible position row").interact_rect;
@@ -609,18 +623,18 @@ pub(super) mod tests {
                     // conveys the switch of input source during this contact.
                     vec![(Press::Move(Dir::Left), false)]
                 } else { vec![] };
-                drive(&mut bp, &mut writes, false, touch(pos, 1, true), pad(0));
-                drive(&mut bp, &mut writes, false, vec![], pad(1));
-                drive(&mut bp, &mut writes, false, touch(pos, 1, false), pad(2));
+                drive(&mut textures, &mut bp, &mut writes, false, touch(pos, 1, true), pad(0));
+                drive(&mut textures, &mut bp, &mut writes, false, vec![], pad(1));
+                drive(&mut textures, &mut bp, &mut writes, false, touch(pos, 1, false), pad(2));
                 assert!(writes.is_empty(), "retired release must not save: {scale}, {scrim}, {move_phase}");
                 assert!(bp.settings.osk_position_dropdown.is_open(), "retired scrim is not Back");
                 assert_eq!(bp.settings.osk_prefs, original);
                 assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id(original.position)));
 
-                drive(&mut bp, &mut writes, false, vec![], vec![]);
-                drive(&mut bp, &mut writes, false, touch(target_pos, 2, true), vec![]);
+                drive(&mut textures, &mut bp, &mut writes, false, vec![], vec![]);
+                drive(&mut textures, &mut bp, &mut writes, false, touch(target_pos, 2, true), vec![]);
                 assert!(writes.is_empty(), "fresh press is not a release");
-                drive(&mut bp, &mut writes, false, touch(target_pos, 2, false), vec![]);
+                drive(&mut textures, &mut bp, &mut writes, false, touch(target_pos, 2, false), vec![]);
                 // A genuine desktop change must materialize the previous
                 // shared overlay position exactly once, not move it with
                 // the desktop or overwrite an already separate overlay.
@@ -691,7 +705,8 @@ pub(super) mod tests {
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
             ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
-            let mut bp = BigPicture::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = boxed_bigpicture();
             bp.open_settings_at(KEYBOARD, 0.0);
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
@@ -711,8 +726,9 @@ pub(super) mod tests {
             let expected_row = crate::bigpicture::paint::row_height(
                 crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, fitted_scale,
             );
-            let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
-                         opening, events, mut presses| -> (Option<Rect>, Vec<(Rect, Pos2)>) {
+            let drive = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                         writes: &mut Vec<OskPreferences>, opening, events, mut presses|
+             -> (Option<Rect>, Vec<(Rect, Pos2)>) {
                 let mut raw = egui::RawInput {
                     focused: true, screen_rect: Some(viewport), events, ..Default::default()
                 };
@@ -735,17 +751,19 @@ pub(super) mod tests {
                         .ctx()
                         .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (current_pass_hit, painted_option_label_centers(&out.shapes, target))
             };
             // Focus and reveal Dock Top through the same pad path as Settings.
             // At the narrow scales it starts clipped, so assigning its ID
             // directly would leave the next A responsible only for scrolling.
-            let focus_dock_top = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>| {
+            let focus_dock_top = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                                  writes: &mut Vec<OskPreferences>| {
                 let mut revealed = None;
                 let mut painted = Vec::new();
                 for _ in 0..2 {
                     let (hit, labels) = drive(
+                        textures,
                         bp,
                         writes,
                         false,
@@ -785,8 +803,8 @@ pub(super) mod tests {
             let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
             let commit = || Event::Ime(ImeEvent::Commit("\u{4f60}".into()));
             let confirm = || vec![(Press::A, false)];
-            drive(&mut bp, &mut writes, true, vec![], vec![]);
-            let (initial_hit, _) = drive(&mut bp, &mut writes, false, vec![], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, true, vec![], vec![]);
+            let (initial_hit, _) = drive(&mut textures, &mut bp, &mut writes, false, vec![], vec![]);
             if scale > 1.0 {
                 let clipped = initial_hit.expect("initially clipped Dock Top at narrow scale");
                 assert!(
@@ -794,10 +812,10 @@ pub(super) mod tests {
                     "Dock Top starts clipped before scrolling at {scale}"
                 );
             }
-            let pos = focus_dock_top(&mut bp, &mut writes);
-            drive(&mut bp, &mut writes, false, vec![preedit()], confirm());
-            drive(&mut bp, &mut writes, false, vec![], confirm());
-            drive(&mut bp, &mut writes, false, vec![commit()], confirm());
+            let pos = focus_dock_top(&mut textures, &mut bp, &mut writes);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![preedit()], confirm());
+            drive(&mut textures, &mut bp, &mut writes, false, vec![], confirm());
+            drive(&mut textures, &mut bp, &mut writes, false, vec![commit()], confirm());
             assert!(writes.is_empty());
             assert!(bp.settings.osk_position_dropdown.is_open());
             assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
@@ -805,34 +823,34 @@ pub(super) mod tests {
             let pointer = |pressed| Event::PointerButton {
                 pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
             };
-            drive(&mut bp, &mut writes, false, vec![preedit(), Event::PointerMoved(pos), pointer(true)], vec![]);
-            drive(&mut bp, &mut writes, false, vec![commit()], vec![]);
-            drive(&mut bp, &mut writes, false, vec![pointer(false)], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![preedit(), Event::PointerMoved(pos), pointer(true)], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![commit()], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![pointer(false)], vec![]);
             assert!(writes.is_empty(), "old contact must not re-arm after commit at {scale}");
             assert!(bp.settings.osk_position_dropdown.is_open());
 
             // Cancel still beats the composition and A in the same batch.
-            drive(&mut bp, &mut writes, false, vec![preedit()], vec![(Press::A, false), (Press::B, false)]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![preedit()], vec![(Press::A, false), (Press::B, false)]);
             assert!(writes.is_empty());
             assert!(!bp.settings.osk_position_dropdown.is_open());
             assert_eq!(bp.focus.current, Some(root_focus_id()));
             assert_eq!(bp.page(), Page::Settings);
 
-            drive(&mut bp, &mut writes, true, vec![], vec![]);
-            drive(&mut bp, &mut writes, false, vec![], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, true, vec![], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![], vec![]);
             let old_visit = bp.settings.osk_position_dropdown.opened.unwrap().visit;
             assert_eq!(old_visit, Some(KeyboardPrefsVisit::for_root(&bp, &ctx)));
-            focus_dock_top(&mut bp, &mut writes);
+            focus_dock_top(&mut textures, &mut bp, &mut writes);
             bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
-            drive(&mut bp, &mut writes, false, vec![], confirm());
+            drive(&mut textures, &mut bp, &mut writes, false, vec![], confirm());
             assert!(writes.is_empty(), "A belonged to the retired visit at {scale}");
             assert!(!bp.settings.osk_position_dropdown.is_open());
             assert_eq!(bp.focus.current, Some(root_focus_id()));
 
-            drive(&mut bp, &mut writes, true, vec![], vec![]);
-            drive(&mut bp, &mut writes, false, vec![], vec![]);
-            focus_dock_top(&mut bp, &mut writes);
-            drive(&mut bp, &mut writes, false, vec![], confirm());
+            drive(&mut textures, &mut bp, &mut writes, true, vec![], vec![]);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![], vec![]);
+            focus_dock_top(&mut textures, &mut bp, &mut writes);
+            drive(&mut textures, &mut bp, &mut writes, false, vec![], confirm());
             assert_eq!(writes.len(), 1, "fresh A should save exactly once at {scale}");
             assert_eq!(bp.settings.osk_prefs.position, target);
             assert_eq!(bp.focus.current, Some(root_focus_id()));
@@ -841,72 +859,308 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn w53_m28li_narrow_clipped_dock_top_retires_direct_confirm_and_tap_until_scrolled() {
+    #[inline(never)]
+    fn setup_narrow_osk_position_host(
+        viewport: Rect,
+        scale: f32,
+    ) -> (egui::Context, FrameTextures, Box<BigPicture>, Option<f32>) {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let textures = FrameTextures::default();
+        let mut bp = boxed_bigpicture();
+        bp.open_settings_at(KEYBOARD, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        bp.settings.osk_prefs_loaded = true;
+        let expected_row = super::super::dropdowns::settings_compat_picker_surface(
+            viewport, viewport, scale,
+        )
+        .map(|(_, fitted_scale)| {
+            crate::bigpicture::paint::row_height(
+                crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT,
+                fitted_scale,
+            )
+        });
+        (ctx, textures, bp, expected_row)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_narrow_osk_position_host(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        bp: &mut BigPicture,
+        writes: &mut Vec<OskPreferences>,
+        viewport: Rect,
+        scale: f32,
+        target: OskPositionMode,
+        id: Id,
+        opening: bool,
+        events: Vec<Event>,
+        mut presses: Vec<(super::super::super::Press, bool)>,
+    ) -> (Option<Rect>, Vec<(Rect, Pos2)>) {
         use super::super::dropdowns::{
             capture_settings_dropdown, resolve_osk_position_dropdown, try_open_osk_position_row,
         };
+        let mut raw = egui::RawInput {
+            focused: true,
+            screen_rect: Some(viewport),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut current_pass_hit = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            if opening {
+                assert!(try_open_osk_position_row(bp, ctx, ROW_KEY, true, true));
+            }
+            let input = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
+            assert!(input.blocks_background && presses.is_empty());
+            bp.focus.pause_frame();
+            resolve_osk_position_dropdown(bp, ui, viewport, scale, &input, |prefs| {
+                writes.push(prefs.clone());
+            });
+            current_pass_hit = ui
+                .ctx()
+                .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
+        });
+        textures.finish(&mut out);
+        (current_pass_hit, painted_option_label_centers(&out.shapes, target))
+    }
+
+    #[inline(never)]
+    fn assert_narrow_clipped_dock_top_sliver_and_direct_a(
+        viewport: Rect,
+        scale: f32,
+        starts_offscreen: bool,
+        target: OskPositionMode,
+        id: Id,
+    ) {
         use super::super::super::Press;
 
+        // 1) A clipped sliver tap cannot select Dock Top, and direct A on a
+        // focused-but-unscrolled Dock Top only reveals it before a fresh A saves.
+        let (ctx, mut textures, mut bp, expected_row) =
+            setup_narrow_osk_position_host(viewport, scale);
+        let expected_row = expected_row.expect("narrow viewport still fits one full row");
+        let mut writes = Vec::new();
+        step_narrow_osk_position_host(
+            &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, true,
+            vec![], vec![],
+        );
+        let (initial_hit, _) = step_narrow_osk_position_host(
+            &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, false,
+            vec![], vec![],
+        );
+        if starts_offscreen {
+            assert!(
+                initial_hit.is_none(),
+                "Dock Top starts completely offscreen on {viewport:?} at {scale}"
+            );
+        } else {
+            let clipped = initial_hit.expect("clipped narrow Dock Top sliver");
+            assert!(clipped.is_positive() && viewport.contains_rect(clipped));
+            assert!(
+                clipped.height() + 0.5 < expected_row,
+                "Dock Top starts clipped on {viewport:?} at {scale}"
+            );
+            let sliver = clipped.center();
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(sliver),
+                    Event::PointerButton {
+                        pos: sliver,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            step_narrow_osk_position_host(
+                &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, false,
+                pointer(true), vec![],
+            );
+            step_narrow_osk_position_host(
+                &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, false,
+                pointer(false), vec![],
+            );
+            assert!(
+                writes.is_empty(),
+                "tapping clipped Dock Top sliver must not save at {scale}"
+            );
+            assert!(bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
+        }
+
+        bp.settings.osk_position_dropdown.focus.redirect_direction(id);
+        let (revealed_hit, painted) = step_narrow_osk_position_host(
+            &ctx,
+            &mut textures,
+            &mut bp,
+            &mut writes,
+            viewport,
+            scale,
+            target,
+            id,
+            false,
+            vec![],
+            vec![(Press::A, false)],
+        );
+        assert!(
+            writes.is_empty(),
+            "first A on unscrolled Dock Top must only reveal at {scale}"
+        );
+        assert!(bp.settings.osk_position_dropdown.is_open());
+        assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+        let hit = revealed_hit.expect("A revealed Dock Top in this pass");
+        assert!(hit.is_positive() && viewport.contains_rect(hit));
+        assert!(
+            hit.height() + 0.5 >= expected_row,
+            "revealed Dock Top is full height at {scale}"
+        );
+        assert!(ctx.interactive_rects_last_pass().contains(&hit));
+        assert!(
+            painted
+                .iter()
+                .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
+            "revealed Dock Top label is painted inside hit at {scale}"
+        );
+
+        step_narrow_osk_position_host(
+            &ctx,
+            &mut textures,
+            &mut bp,
+            &mut writes,
+            viewport,
+            scale,
+            target,
+            id,
+            false,
+            vec![],
+            vec![(Press::A, false)],
+        );
+        assert_eq!(writes.len(), 1, "fresh A after reveal saves once at {scale}");
+        assert_eq!(bp.settings.osk_prefs.position, target);
+        assert!(!bp.settings.osk_position_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(root_focus_id()));
+    }
+
+    #[inline(never)]
+    fn assert_narrow_clipped_dock_top_move_down_retires_confirm(
+        viewport: Rect,
+        scale: f32,
+        target: OskPositionMode,
+        id: Id,
+    ) {
+        use super::super::super::Press;
+
+        // 2) Move(Down) + A in the same batch reveals Dock Top via pad scroll
+        // while retiring the ambiguous confirm until the next fresh A.
+        let (ctx, mut textures, mut bp, expected_row) =
+            setup_narrow_osk_position_host(viewport, scale);
+        let expected_row = expected_row.expect("narrow viewport still fits one full row");
+        let mut writes = Vec::new();
+        step_narrow_osk_position_host(
+            &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, true,
+            vec![], vec![],
+        );
+        step_narrow_osk_position_host(
+            &ctx, &mut textures, &mut bp, &mut writes, viewport, scale, target, id, false,
+            vec![], vec![],
+        );
+        step_narrow_osk_position_host(
+            &ctx,
+            &mut textures,
+            &mut bp,
+            &mut writes,
+            viewport,
+            scale,
+            target,
+            id,
+            false,
+            vec![],
+            vec![(Press::Move(Dir::Down), false)],
+        );
+        let (revealed_hit, painted) = step_narrow_osk_position_host(
+            &ctx,
+            &mut textures,
+            &mut bp,
+            &mut writes,
+            viewport,
+            scale,
+            target,
+            id,
+            false,
+            vec![],
+            vec![(Press::Move(Dir::Down), false), (Press::A, false)],
+        );
+        assert!(writes.is_empty(), "Move+A must not save on reveal frame at {scale}");
+        assert!(bp.settings.osk_position_dropdown.is_open());
+        assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
+        let hit = revealed_hit.expect("Move(Down) revealed Dock Top in this pass");
+        assert!(hit.is_positive() && viewport.contains_rect(hit));
+        assert!(
+            hit.height() + 0.5 >= expected_row,
+            "pad-revealed Dock Top is full height at {scale}"
+        );
+        assert!(ctx.interactive_rects_last_pass().contains(&hit));
+        assert!(
+            painted
+                .iter()
+                .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
+            "pad-revealed Dock Top label is painted inside hit at {scale}"
+        );
+
+        step_narrow_osk_position_host(
+            &ctx,
+            &mut textures,
+            &mut bp,
+            &mut writes,
+            viewport,
+            scale,
+            target,
+            id,
+            false,
+            vec![],
+            vec![(Press::A, false)],
+        );
+        assert_eq!(writes.len(), 1, "fresh A after Move+A retirement saves once at {scale}");
+        assert_eq!(bp.settings.osk_prefs.position, target);
+        assert!(!bp.settings.osk_position_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(root_focus_id()));
+    }
+
+    #[inline(never)]
+    fn assert_narrow_impossible_height_fails_closed(
+        tiny: Rect,
+        scale: f32,
+        target: OskPositionMode,
+        id: Id,
+    ) {
+        // 3) Impossible narrow height (< 0.5 adapted scale) fails closed without saving.
+        let (ctx, mut textures, mut bp, expected_row) =
+            setup_narrow_osk_position_host(tiny, scale);
+        assert!(expected_row.is_none());
+        let mut writes = Vec::new();
+        step_narrow_osk_position_host(
+            &ctx, &mut textures, &mut bp, &mut writes, tiny, scale, target, id, true,
+            vec![], vec![],
+        );
+        assert!(!bp.settings.osk_position_dropdown.is_open());
+        assert!(writes.is_empty());
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
+        assert_eq!(bp.focus.current, Some(root_focus_id()));
+        assert_eq!(bp.page(), Page::Settings);
+    }
+
+    #[test]
+    fn w53_m28li_narrow_clipped_dock_top_retires_direct_confirm_and_tap_until_scrolled() {
         let target = OskPositionMode::DockTop;
         let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
-        let setup = |viewport: Rect, scale: f32| {
-            let ctx = egui::Context::default();
-            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
-            let mut bp = BigPicture::default();
-            bp.open_settings_at(KEYBOARD, 0.0);
-            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
-            bp.sync_skin_with_ctx(&ctx);
-            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
-            bp.settings.osk_prefs_loaded = true;
-            let expected_row = super::super::dropdowns::settings_compat_picker_surface(
-                viewport, viewport, scale,
-            )
-            .map(|(_, fitted_scale)| {
-                crate::bigpicture::paint::row_height(
-                    crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT,
-                    fitted_scale,
-                )
-            });
-            (ctx, bp, expected_row)
-        };
-        let step = |ctx: &egui::Context,
-                    bp: &mut BigPicture,
-                    writes: &mut Vec<OskPreferences>,
-                    viewport: Rect,
-                    scale: f32,
-                    opening: bool,
-                    events: Vec<Event>,
-                    mut presses: Vec<(Press, bool)>|
-         -> (Option<Rect>, Vec<(Rect, Pos2)>) {
-            let mut raw = egui::RawInput {
-                focused: true,
-                screen_rect: Some(viewport),
-                events,
-                ..Default::default()
-            };
-            raw.viewports
-                .get_mut(&egui::ViewportId::ROOT)
-                .unwrap()
-                .native_pixels_per_point = Some(scale);
-            let mut current_pass_hit = None;
-            let mut out = ctx.run_ui(raw, |ui| {
-                if opening {
-                    assert!(try_open_osk_position_row(bp, ctx, ROW_KEY, true, true));
-                }
-                let input = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
-                assert!(input.blocks_background && presses.is_empty());
-                bp.focus.pause_frame();
-                resolve_osk_position_dropdown(bp, ui, viewport, scale, &input, |prefs| {
-                    writes.push(prefs.clone());
-                });
-                current_pass_hit = ui
-                    .ctx()
-                    .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
-            });
-            out.textures_delta.clear();
-            (current_pass_hit, painted_option_label_centers(&out.shapes, target))
-        };
 
         for (viewport, scale, starts_offscreen) in [
             (Rect::from_min_size(Pos2::ZERO, vec2(436.0, 320.0)), 1.42, false),
@@ -914,165 +1168,16 @@ pub(super) mod tests {
             (Rect::from_min_size(Pos2::ZERO, vec2(360.0, 178.0)), 1.42, true),
             (Rect::from_min_size(Pos2::ZERO, vec2(360.0, 178.0)), 1.5, true),
         ] {
-            // 1) A clipped sliver tap cannot select Dock Top, and direct A on a
-            // focused-but-unscrolled Dock Top only reveals it before a fresh A saves.
-            let (ctx, mut bp, expected_row) = setup(viewport, scale);
-            let expected_row = expected_row.expect("narrow viewport still fits one full row");
-            let mut writes = Vec::new();
-            step(&ctx, &mut bp, &mut writes, viewport, scale, true, vec![], vec![]);
-            let (initial_hit, _) =
-                step(&ctx, &mut bp, &mut writes, viewport, scale, false, vec![], vec![]);
-            if starts_offscreen {
-                assert!(
-                    initial_hit.is_none(),
-                    "Dock Top starts completely offscreen on {viewport:?} at {scale}"
-                );
-            } else {
-                let clipped = initial_hit.expect("clipped narrow Dock Top sliver");
-                assert!(clipped.is_positive() && viewport.contains_rect(clipped));
-                assert!(
-                    clipped.height() + 0.5 < expected_row,
-                    "Dock Top starts clipped on {viewport:?} at {scale}"
-                );
-                let sliver = clipped.center();
-                let pointer = |pressed| {
-                    vec![
-                        Event::PointerMoved(sliver),
-                        Event::PointerButton {
-                            pos: sliver,
-                            button: PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ]
-                };
-                step(&ctx, &mut bp, &mut writes, viewport, scale, false, pointer(true), vec![]);
-                step(&ctx, &mut bp, &mut writes, viewport, scale, false, pointer(false), vec![]);
-                assert!(
-                    writes.is_empty(),
-                    "tapping clipped Dock Top sliver must not save at {scale}"
-                );
-                assert!(bp.settings.osk_position_dropdown.is_open());
-                assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
-            }
-
-            bp.settings.osk_position_dropdown.focus.redirect_direction(id);
-            let (revealed_hit, painted) = step(
-                &ctx,
-                &mut bp,
-                &mut writes,
-                viewport,
-                scale,
-                false,
-                vec![],
-                vec![(Press::A, false)],
+            assert_narrow_clipped_dock_top_sliver_and_direct_a(
+                viewport, scale, starts_offscreen, target, id,
             );
-            assert!(
-                writes.is_empty(),
-                "first A on unscrolled Dock Top must only reveal at {scale}"
+            assert_narrow_clipped_dock_top_move_down_retires_confirm(
+                viewport, scale, target, id,
             );
-            assert!(bp.settings.osk_position_dropdown.is_open());
-            assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
-            let hit = revealed_hit.expect("A revealed Dock Top in this pass");
-            assert!(hit.is_positive() && viewport.contains_rect(hit));
-            assert!(
-                hit.height() + 0.5 >= expected_row,
-                "revealed Dock Top is full height at {scale}"
-            );
-            assert!(ctx.interactive_rects_last_pass().contains(&hit));
-            assert!(
-                painted
-                    .iter()
-                    .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
-                "revealed Dock Top label is painted inside hit at {scale}"
-            );
-
-            step(
-                &ctx,
-                &mut bp,
-                &mut writes,
-                viewport,
-                scale,
-                false,
-                vec![],
-                vec![(Press::A, false)],
-            );
-            assert_eq!(writes.len(), 1, "fresh A after reveal saves once at {scale}");
-            assert_eq!(bp.settings.osk_prefs.position, target);
-            assert!(!bp.settings.osk_position_dropdown.is_open());
-            assert_eq!(bp.focus.current, Some(root_focus_id()));
-
-            // 2) Move(Down) + A in the same batch reveals Dock Top via pad scroll
-            // while retiring the ambiguous confirm until the next fresh A.
-            let (ctx, mut bp, expected_row) = setup(viewport, scale);
-            let expected_row = expected_row.expect("narrow viewport still fits one full row");
-            let mut writes = Vec::new();
-            step(&ctx, &mut bp, &mut writes, viewport, scale, true, vec![], vec![]);
-            step(&ctx, &mut bp, &mut writes, viewport, scale, false, vec![], vec![]);
-            step(
-                &ctx,
-                &mut bp,
-                &mut writes,
-                viewport,
-                scale,
-                false,
-                vec![],
-                vec![(Press::Move(Dir::Down), false)],
-            );
-            let (revealed_hit, painted) = step(
-                &ctx,
-                &mut bp,
-                &mut writes,
-                viewport,
-                scale,
-                false,
-                vec![],
-                vec![(Press::Move(Dir::Down), false), (Press::A, false)],
-            );
-            assert!(writes.is_empty(), "Move+A must not save on reveal frame at {scale}");
-            assert!(bp.settings.osk_position_dropdown.is_open());
-            assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id));
-            let hit = revealed_hit.expect("Move(Down) revealed Dock Top in this pass");
-            assert!(hit.is_positive() && viewport.contains_rect(hit));
-            assert!(
-                hit.height() + 0.5 >= expected_row,
-                "pad-revealed Dock Top is full height at {scale}"
-            );
-            assert!(ctx.interactive_rects_last_pass().contains(&hit));
-            assert!(
-                painted
-                    .iter()
-                    .any(|(clip, center)| clip.contains(*center) && hit.contains(*center)),
-                "pad-revealed Dock Top label is painted inside hit at {scale}"
-            );
-
-            step(
-                &ctx,
-                &mut bp,
-                &mut writes,
-                viewport,
-                scale,
-                false,
-                vec![],
-                vec![(Press::A, false)],
-            );
-            assert_eq!(writes.len(), 1, "fresh A after Move+A retirement saves once at {scale}");
-            assert_eq!(bp.settings.osk_prefs.position, target);
-            assert!(!bp.settings.osk_position_dropdown.is_open());
-            assert_eq!(bp.focus.current, Some(root_focus_id()));
         }
 
-        // 3) Impossible narrow height (< 0.5 adapted scale) fails closed without saving.
         let tiny = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 72.0));
-        let (ctx, mut bp, expected_row) = setup(tiny, 1.42);
-        assert!(expected_row.is_none());
-        let mut writes = Vec::new();
-        step(&ctx, &mut bp, &mut writes, tiny, 1.42, true, vec![], vec![]);
-        assert!(!bp.settings.osk_position_dropdown.is_open());
-        assert!(writes.is_empty());
-        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::AutoAvoidFocus);
-        assert_eq!(bp.focus.current, Some(root_focus_id()));
-        assert_eq!(bp.page(), Page::Settings);
+        assert_narrow_impossible_height_fails_closed(tiny, 1.42, target, id);
     }
 
     #[test]
@@ -1120,10 +1225,12 @@ pub(super) mod tests {
         for scale in [0.85, 1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
             ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = FrameTextures::default();
             super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
             let mut picker = PositionDropdown::default();
-            open_virtual_picker(&ctx, &mut picker, live);
-            let drive = |picker: &mut PositionDropdown, events, confirm, target: OskPositionMode| {
+            open_virtual_picker(&ctx, &mut textures, &mut picker, live);
+            let drive = |textures: &mut FrameTextures, picker: &mut PositionDropdown,
+                         events, confirm, target: OskPositionMode| {
                 let mut seen = None;
                 let lang = i18n::language();
                 let mut output = ctx.run_ui(
@@ -1159,7 +1266,7 @@ pub(super) mod tests {
                         ));
                     },
                 );
-                output.textures_delta.clear();
+                textures.finish(&mut output);
 
                 let (outcome, response, inputs) = seen.expect("real egui modal frame");
                 // Keep the after-frame cache only for diagnosis, never as
@@ -1179,7 +1286,7 @@ pub(super) mod tests {
                 );
                 FrameSample { outcome, response, current_hit, painted, trace }
             };
-            let initial = drive(&mut picker, vec![], false, live);
+            let initial = drive(&mut textures, &mut picker, vec![], false, live);
             assert_eq!(initial.outcome, Outcome::Open, "scale={scale} {}", initial.trace);
             let first = initial.response.unwrap_or_else(|| {
                 panic!("first row is visible: scale={scale} viewport={viewport:?} {}", initial.trace)
@@ -1208,7 +1315,7 @@ pub(super) mod tests {
                     modifiers: Modifiers::NONE,
                 },
             ];
-            let down = drive(&mut picker, wheel(-1_000.0), true, bottom);
+            let down = drive(&mut textures, &mut picker, wheel(-1_000.0), true, bottom);
             assert_eq!(down.outcome, Outcome::Open, "{geometry} down={}", down.trace);
             let last = down.response.unwrap_or_else(|| {
                 panic!("last row revealed: {geometry} initial={} down={}", initial.trace, down.trace)
@@ -1219,7 +1326,7 @@ pub(super) mod tests {
                 viewport.contains_rect(last), last.height(), initial.trace, down.trace
             );
             assert!((last.bottom() - list_bottom).abs() < 0.02, "{geometry} last={last:?} down={}", down.trace);
-            let up = drive(&mut picker, wheel(1_000.0), true, live);
+            let up = drive(&mut textures, &mut picker, wheel(1_000.0), true, live);
             assert_eq!(up.outcome, Outcome::Open, "{geometry} up={}", up.trace);
             let first_again = up.response.unwrap_or_else(|| {
                 panic!("first row revealed: {geometry} down={} up={}", down.trace, up.trace)
@@ -1251,7 +1358,8 @@ pub(super) mod tests {
 
         let ctx = egui::Context::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
-        let mut bp = BigPicture::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = boxed_bigpicture();
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         let screen = Rect::from_min_size(Pos2::new(20.0, 16.0), vec2(1240.0, 730.0));
         for scale in [0.85, 1.0, 1.42, 1.5] {
@@ -1283,7 +1391,7 @@ pub(super) mod tests {
                         assert!(actions.is_empty(), "no input delivered to the synthetic field");
                         painted = painted_keyboard_rect(&ctx);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     painted
                 };
                 // egui may spend an Area's first pass sizing it offscreen.
@@ -1304,10 +1412,11 @@ pub(super) mod tests {
         for (scale, outside) in [(1.0, false), (1.42, true), (1.5, false)] {
             let ctx = egui::Context::default();
             ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = FrameTextures::default();
             let mut picker = PositionDropdown::default();
             let live = OskPositionMode::DockTop;
             let target = OskPositionMode::DockBottom;
-            open_virtual_picker(&ctx, &mut picker, live);
+            open_virtual_picker(&ctx, &mut textures, &mut picker, live);
             let mut time = 1.0;
             let mut drive = |picker: &mut PositionDropdown, density, events| {
                 time += 0.3;
@@ -1319,7 +1428,7 @@ pub(super) mod tests {
                 let mut out = ctx.run_ui(raw, |ui| {
                     result = picker.draw(ui, screen(), scale, live, i18n::language(), None, false);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 result
             };
             let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
@@ -1343,16 +1452,19 @@ pub(super) mod tests {
     #[test]
     fn w52_m26a_short_dropdown_zoom_retires_confirm_on_same_fitted_geometry() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut picker = PositionDropdown::default();
         let live = OskPositionMode::DockTop;
         let target = OskPositionMode::DockBottom;
         let short = Rect::from_min_size(Pos2::new(30.0, 420.0), vec2(300.0, 125.0));
-        let drive = |picker: &mut PositionDropdown, scale, dir, confirm| {
-            run_picker(&ctx, vec![], |ui| picker.draw(ui, short, scale, live, i18n::language(), dir, confirm))
-        };
         let fitted = |scale| super::super::dropdowns::settings_compat_picker_surface(short, short, scale).unwrap().1;
         assert_eq!(fitted(1.0), fitted(1.5));
-        open_virtual_picker(&ctx, &mut picker, live);
+        open_virtual_picker(&ctx, &mut textures, &mut picker, live);
+        let mut drive = |picker: &mut PositionDropdown, scale, dir, confirm| {
+            run_picker(&ctx, &mut textures, vec![], |ui| {
+                picker.draw(ui, short, scale, live, i18n::language(), dir, confirm)
+            })
+        };
         assert_eq!(drive(&mut picker, 1.0, None, false), Outcome::Open);
         // Dock Top is the last row; this non-wrapping list reaches Dock Bottom with Up.
         assert_eq!(drive(&mut picker, 1.0, Some(Dir::Up), false), Outcome::Open);
@@ -1366,26 +1478,28 @@ pub(super) mod tests {
     #[test]
     fn w52_osk_theme_text_reflow_keeps_pad_focus_until_fresh_confirm() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut picker = ThemeDropdown::default();
         let live = OskThemePreset::SteamDeckDefault;
-        open_theme(&ctx, &mut picker, live);
-        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], false), ThemeOutcome::Open);
-        assert_eq!(run_theme(&ctx, vec![], |ui| {
+        open_theme(&ctx, &mut textures, &mut picker, live);
+        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], false), ThemeOutcome::Open);
+        assert_eq!(run_theme(&ctx, &mut textures, vec![], |ui| {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), Some(Dir::Down), false)
         }), ThemeOutcome::Open);
         let target = OskThemePreset::NightShift;
         let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
         assert_eq!(picker.focus.current, Some(id));
         crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
-        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true), ThemeOutcome::Open);
+        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], true), ThemeOutcome::Open);
         assert_eq!(picker.focus.current, Some(id));
-        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true),
+        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], true),
             ThemeOutcome::Selected(Selection { from: live, to: target }));
     }
 
     #[test]
     fn w52_keyboard_position_last_option_survives_independent_text_zoom() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let live = OskPositionMode::AutoAvoidFocus;
         let target = *OskPositionMode::ALL.last().expect("position options");
@@ -1393,10 +1507,10 @@ pub(super) mod tests {
         for scale in [1.0, 1.42, 1.5] {
             crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 100);
             let mut picker = PositionDropdown::default();
-            open_virtual_picker(&ctx, &mut picker, live);
+            open_virtual_picker(&ctx, &mut textures, &mut picker, live);
             let viewport = Rect::from_min_size(Pos2::new(30.0, 40.0), vec2(360.0, 300.0));
-            let drive = |picker: &mut PositionDropdown, dir, confirm| {
-                run_picker(&ctx, vec![], |ui| {
+            let mut drive = |picker: &mut PositionDropdown, dir, confirm| {
+                run_picker(&ctx, &mut textures, vec![], |ui| {
                     picker.draw(ui, viewport, scale, live, i18n::language(), dir, confirm)
                 })
             };
@@ -1420,18 +1534,19 @@ pub(super) mod tests {
     #[test]
     fn w37_osk_bottom_choice_reflow_reveals_same_option_and_retires_held_pointer() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut picker = PositionDropdown::default();
         let live = OskPositionMode::DockTop;
         let long = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let short = Rect::from_min_size(Pos2::new(30.0, 420.0), vec2(300.0, 125.0));
-        let mut drive = |picker: &mut PositionDropdown, viewport: Rect, scale, events, dir, confirm, raw_move| {
-            run_picker(&ctx, events, |ui|
-                picker.draw_with_batch(ui, viewport, scale, live, i18n::language(), dir, confirm, raw_move))
-        };
-        assert_eq!(run_picker(&ctx, vec![], |ui| {
+        assert_eq!(run_picker(&ctx, &mut textures, vec![], |ui| {
             assert!(picker.open(&ctx, true, live));
             picker.draw(ui, long, 1.0, live, i18n::language(), None, false)
         }), Outcome::Open);
+        let mut drive = |picker: &mut PositionDropdown, viewport: Rect, scale, events, dir, confirm, raw_move| {
+            run_picker(&ctx, &mut textures, events, |ui|
+                picker.draw_with_batch(ui, viewport, scale, live, i18n::language(), dir, confirm, raw_move))
+        };
         assert_eq!(drive(&mut picker, long, 1.0, vec![], None, false, false), Outcome::Open);
         let focused = Id::unique(("sp-dropdown-opt", title(), index(live)));
         assert_eq!(picker.focus.current, Some(focused));
@@ -1461,7 +1576,8 @@ pub(super) mod tests {
     #[test]
     fn m5_osk_position_back_and_escape_are_write_free_in_memory() {
         let ctx = egui::Context::default();
-        let mut bp = BigPicture::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = boxed_bigpicture();
         bp.open_settings_at(KEYBOARD, 0.0);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.focus.current = Some(root_focus_id());
@@ -1472,7 +1588,7 @@ pub(super) mod tests {
         sink.publish(&ctx);
 
         assert!(!picker.open(&ctx, false, sink.prefs.position));
-        let opened = run_picker(&ctx, vec![], |ui| {
+        let opened = run_picker(&ctx, &mut textures, vec![], |ui| {
             assert!(picker.open(&ctx, true, sink.prefs.position));
             picker.draw(
                 ui,
@@ -1485,7 +1601,7 @@ pub(super) mod tests {
             )
         });
         assert_eq!(opened, Outcome::Open);
-        let cancelled = run_picker(&ctx, vec![], |ui| {
+        let cancelled = run_picker(&ctx, &mut textures, vec![], |ui| {
             // The virtual host models priority, not the production B path.
             if !picker.cancel_from_host() {
                 bp.back(1.0);
@@ -1513,7 +1629,7 @@ pub(super) mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let cancelled = frame(&ctx, &mut picker, sink.prefs.position, vec![escape], true);
+        let cancelled = frame(&ctx, &mut textures, &mut picker, sink.prefs.position, vec![escape], true);
         assert_eq!(cancelled, Outcome::Cancelled);
         sink.accept(&ctx, cancelled);
         assert_eq!(sink.prefs.position, OskPositionMode::AutoAvoidFocus);
@@ -1527,7 +1643,8 @@ pub(super) mod tests {
     #[test]
     fn m5_osk_position_one_pointer_or_pad_commit_reaches_actual_overlay() {
         let ctx = egui::Context::default();
-        let mut bp = BigPicture::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = boxed_bigpicture();
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         let mut picker = PositionDropdown::default();
         let mut sink = FixtureSink::default();
@@ -1543,9 +1660,9 @@ pub(super) mod tests {
         .into_iter()
         .enumerate()
         {
-            open_virtual_picker(&ctx, &mut picker, sink.prefs.position);
+            open_virtual_picker(&ctx, &mut textures, &mut picker, sink.prefs.position);
             assert_eq!(
-                frame(&ctx, &mut picker, sink.prefs.position, vec![], false),
+                frame(&ctx, &mut textures, &mut picker, sink.prefs.position, vec![], false),
                 Outcome::Open
             );
             let pos = ctx
@@ -1565,10 +1682,10 @@ pub(super) mod tests {
                 ]
             };
             assert_eq!(
-                frame(&ctx, &mut picker, sink.prefs.position, pointer(true), true),
+                frame(&ctx, &mut textures, &mut picker, sink.prefs.position, pointer(true), true),
                 Outcome::Open
             );
-            let choice = frame(&ctx, &mut picker, sink.prefs.position, pointer(false), true);
+            let choice = frame(&ctx, &mut textures, &mut picker, sink.prefs.position, pointer(false), true);
             let Outcome::Selected(selection) = choice else {
                 panic!("must select only once")
             };
@@ -1578,12 +1695,12 @@ pub(super) mod tests {
             assert_eq!(sink.writes, attempt + 1);
             assert_eq!(sink.prefs.position, target);
             assert_eq!(
-                frame(&ctx, &mut picker, target, vec![], true),
+                frame(&ctx, &mut textures, &mut picker, target, vec![], true),
                 Outcome::Closed
             );
 
             osk.field_rect = Some(Rect::from_min_size(Pos2::new(40.0, y), vec2(200.0, 32.0)));
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
                     screen_rect: Some(screen()),
@@ -1602,9 +1719,8 @@ pub(super) mod tests {
                     );
                     assert!(actions.is_empty());
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+            textures.finish(&mut out);
             assert_eq!(dock_at_top(&osk, screen()), top);
         }
 
@@ -1618,17 +1734,17 @@ pub(super) mod tests {
         );
         assert!(picker.open(&ctx, true, sink.prefs.position));
         assert_eq!(
-            frame(&ctx, &mut picker, OskPositionMode::DockTop, vec![], true),
+            frame(&ctx, &mut textures, &mut picker, OskPositionMode::DockTop, vec![], true),
             Outcome::Cancelled
         );
         assert_eq!(sink.writes, 3);
 
-        open_virtual_picker(&ctx, &mut picker, sink.prefs.position);
+        open_virtual_picker(&ctx, &mut textures, &mut picker, sink.prefs.position);
         assert_eq!(
-            frame(&ctx, &mut picker, sink.prefs.position, vec![], false),
+            frame(&ctx, &mut textures, &mut picker, sink.prefs.position, vec![], false),
             Outcome::Open,
         );
-        let outcome = run_picker(&ctx, vec![], |ui| {
+        let outcome = run_picker(&ctx, &mut textures, vec![], |ui| {
             picker.draw(
                 ui,
                 screen(),
@@ -1640,19 +1756,24 @@ pub(super) mod tests {
             )
         });
         assert_eq!(outcome, Outcome::Open);
-        let choice = frame(&ctx, &mut picker, sink.prefs.position, vec![], true);
+        let choice = frame(&ctx, &mut textures, &mut picker, sink.prefs.position, vec![], true);
         sink.accept(&ctx, choice);
         assert_eq!(sink.prefs.position, OskPositionMode::DockBottom);
         assert_eq!(sink.writes, 4, "one pad confirmation");
         assert_eq!(
-            frame(&ctx, &mut picker, sink.prefs.position, vec![], true),
+            frame(&ctx, &mut textures, &mut picker, sink.prefs.position, vec![], true),
             Outcome::Closed
         );
     }
 
-    fn open_theme(ctx: &egui::Context, picker: &mut ThemeDropdown, live: OskThemePreset) {
+    fn open_theme(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        picker: &mut ThemeDropdown,
+        live: OskThemePreset,
+    ) {
         assert_eq!(
-            run_theme(ctx, vec![], |ui| {
+            run_theme(ctx, textures, vec![], |ui| {
                 assert!(picker.open(ctx, true, live));
                 picker.draw(ui, screen(), 1.0, live, i18n::language(), None, true)
             }),
@@ -1662,11 +1783,12 @@ pub(super) mod tests {
 
     fn run_theme(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         events: Vec<Event>,
         mut draw: impl FnMut(&Ui) -> ThemeOutcome,
     ) -> ThemeOutcome {
         let mut outcome = None;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 events,
                 screen_rect: Some(screen()),
@@ -1676,20 +1798,20 @@ pub(super) mod tests {
             |ui| {
                 outcome.get_or_insert_with(|| draw(ui));
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        textures.finish(&mut out);
         outcome.expect("real Keyboard theme picker frame")
     }
 
     fn theme_frame(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         picker: &mut ThemeDropdown,
         live: OskThemePreset,
         events: Vec<Event>,
         confirm: bool,
     ) -> ThemeOutcome {
-        run_theme(ctx, events, |ui| {
+        run_theme(ctx, textures, events, |ui| {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, confirm)
         })
     }
@@ -1731,14 +1853,18 @@ pub(super) mod tests {
         Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))
     }
 
-    fn real_keyboard_frame(ctx: &egui::Context, osk: &mut OskState) -> egui::FullOutput {
+    fn real_keyboard_frame(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        osk: &mut OskState,
+    ) -> egui::FullOutput {
         let full = keyboard_screen();
         // This is the existing no-grow path: Response rect and painter rect
         // have the same geometry, without simulating key motion or input.
         osk.instant_menus = true;
         osk.nav_sounds = false;
         osk.hover_haptics = false;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 screen_rect: Some(full),
@@ -1751,7 +1877,25 @@ pub(super) mod tests {
                         .is_empty()
                 );
             },
-        )
+        );
+        textures.finish(&mut out);
+        out
+    }
+
+    fn with_ctx_textures<R>(
+        ctx: &egui::Context,
+        run: impl FnOnce(&mut FrameTextures) -> R,
+    ) -> R {
+        let cache = ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<FrameTextures>>>(
+                Id::unique("osk-position-dropdown-test-textures"),
+            )
+            .clone()
+        });
+        let mut textures = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        run(&mut textures)
     }
 
     fn q_response(ctx: &egui::Context) -> (egui::Response, Rect) {
@@ -1791,16 +1935,17 @@ pub(super) mod tests {
         fills
     }
 
-    pub(in crate::bigpicture::settings) fn warm_keyboard_area_once(ctx: &egui::Context, preset: OskThemePreset) {
+    fn warm_keyboard_area_once_with(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        preset: OskThemePreset,
+    ) {
         assert!(
             egui::AreaState::load(ctx, keyboard_area_id()).is_none(),
             "only a new Context needs the invisible sizing frame"
         );
         let mut osk = OskState::default();
-        let mut first = real_keyboard_frame(ctx, &mut osk);
-        // This headless harness does not upload textures. Consume the delta
-        // before checking responses so a failed assertion keeps its traceback.
-        first.textures_delta.clear();
+        let first = real_keyboard_frame(ctx, textures, &mut osk);
         assert_eq!(osk.theme_preset, preset, "preferences already sync in sizing");
         let (response, q) = q_response(ctx);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("egui saved the measured Area");
@@ -1815,14 +1960,21 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
+    pub(in crate::bigpicture::settings) fn warm_keyboard_area_once(ctx: &egui::Context, preset: OskThemePreset) {
+        with_ctx_textures(ctx, |textures| warm_keyboard_area_once_with(ctx, textures, preset));
+    }
+
+    fn next_painted_q_with(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        preset: OskThemePreset,
+    ) -> egui::Color32 {
         let mut osk = OskState::default();
         assert!(
             egui::AreaState::load(ctx, keyboard_area_id()).and_then(|area| area.size).is_some(),
             "a visible sample (including after commit) must not run another sizing frame"
         );
-        let mut out = real_keyboard_frame(ctx, &mut osk);
-        out.textures_delta.clear();
+        let out = real_keyboard_frame(ctx, textures, &mut osk);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("visible keyboard Area");
         let bounds = osk.rendered_key_bounds().expect("real overlay registered keys");
         assert_eq!(osk.theme_preset, preset);
@@ -1841,25 +1993,30 @@ pub(super) mod tests {
         fills[0]
     }
 
+    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
+        with_ctx_textures(ctx, |textures| next_painted_q_with(ctx, textures, preset))
+    }
+
     #[test]
     fn m5_osk_theme_nonadjacent_target_is_written_once_and_paints_exact_next_keycap() {
         use super::super::super::steam_skin_osk::OskSkinColors;
         let ctx = egui::Context::default();
-        let mut bp = BigPicture::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = boxed_bigpicture();
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         let mut sink = ThemeFixtureSink::default();
         sink.publish(&ctx);
         let from = sink.prefs.theme;
         let target = OskThemePreset::HighContrast;
         assert!(index(target).abs_diff(index(from)) > 1);
-        warm_keyboard_area_once(&ctx, from);
-        let previous_fill = next_painted_q(&ctx, from);
+        warm_keyboard_area_once_with(&ctx, &mut textures, from);
+        let previous_fill = next_painted_q_with(&ctx, &mut textures, from);
         assert_eq!(previous_fill, OskSkinColors::for_preset(from).key_idle);
 
         let mut picker = ThemeDropdown::default();
-        open_theme(&ctx, &mut picker, from);
+        open_theme(&ctx, &mut textures, &mut picker, from);
         assert_eq!(
-            theme_frame(&ctx, &mut picker, from, vec![], false),
+            theme_frame(&ctx, &mut textures, &mut picker, from, vec![], false),
             ThemeOutcome::Open
         );
         let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
@@ -1879,22 +2036,22 @@ pub(super) mod tests {
                 },
             ]
         };
-        let opening_press = theme_frame(&ctx, &mut picker, from, pointer(true), true);
+        let opening_press = theme_frame(&ctx, &mut textures, &mut picker, from, pointer(true), true);
         assert_eq!(opening_press, ThemeOutcome::Open);
         sink.accept(&ctx, opening_press);
         assert_eq!(sink.writes, 0);
-        let release = theme_frame(&ctx, &mut picker, from, pointer(false), true);
+        let release = theme_frame(&ctx, &mut textures, &mut picker, from, pointer(false), true);
         assert!(matches!(release, ThemeOutcome::Selected(_)));
         sink.accept(&ctx, release);
         sink.accept(&ctx, release); // Duplicate receipt rejected by typed live-value guard.
         assert_eq!(sink.writes, 1);
         assert_eq!(sink.prefs.theme, target);
         assert_eq!(
-            theme_frame(&ctx, &mut picker, target, vec![], true),
+            theme_frame(&ctx, &mut textures, &mut picker, target, vec![], true),
             ThemeOutcome::Closed
         );
 
-        let fill = next_painted_q(&ctx, target);
+        let fill = next_painted_q_with(&ctx, &mut textures, target);
         assert_ne!(fill, previous_fill);
         assert_eq!(fill, OskSkinColors::for_preset(target).key_idle);
         assert_ne!(
@@ -1906,6 +2063,7 @@ pub(super) mod tests {
     #[test]
     fn m5_osk_theme_back_escape_and_lost_focus_beat_confirm_without_writing() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut sink = ThemeFixtureSink::default();
         sink.publish(&ctx);
         let live = sink.prefs.theme;
@@ -1913,9 +2071,9 @@ pub(super) mod tests {
         assert!(!picker.open(&ctx, false, live));
         assert_ne!(theme_root_focus_id(), root_focus_id());
 
-        open_theme(&ctx, &mut picker, live);
+        open_theme(&ctx, &mut textures, &mut picker, live);
         assert_eq!(
-            run_theme(&ctx, vec![], |ui| {
+            run_theme(&ctx, &mut textures, vec![], |ui| {
                 // Virtual host gives B priority over the entire A/B batch.
                 assert!(picker.cancel_from_host());
                 assert!(picker.closed_this_frame(&ctx));
@@ -1925,7 +2083,7 @@ pub(super) mod tests {
             ThemeOutcome::Closed
         );
 
-        open_theme(&ctx, &mut picker, live);
+        open_theme(&ctx, &mut textures, &mut picker, live);
         let escape = Event::Key {
             key: Key::Escape,
             physical_key: None,
@@ -1933,15 +2091,17 @@ pub(super) mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let result = theme_frame(&ctx, &mut picker, live, vec![escape], true);
+        let result = theme_frame(&ctx, &mut textures, &mut picker, live, vec![escape], true);
         assert_eq!(result, ThemeOutcome::Cancelled);
         sink.accept(&ctx, result);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         sink.publish(&ctx);
-        open_theme(&ctx, &mut picker, live);
+        open_theme(&ctx, &mut textures, &mut picker, live);
         let result = theme_frame(
             &ctx,
+            &mut textures,
             &mut picker,
             live,
             vec![Event::WindowFocused(false)],
