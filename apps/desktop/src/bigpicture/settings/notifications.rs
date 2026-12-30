@@ -169,7 +169,7 @@ fn save_notif_policy_to_path(
 ) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(policy)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    save_json_atomic(path, &json)
+    notif_rules::save_policy_json_durable(path, &json)
 }
 
 fn apply_live_notif_change(
@@ -181,11 +181,11 @@ fn apply_live_notif_change(
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let result = observed.ok_or(notif_rules::PolicyWriteError::Invalid)
         .and_then(|observed| notif_rules::transact_policy(&path, observed, edit,
-            |path,json| {
+            |path, json| {
                 if client::store::config_dir().join(NOTIF_RULES_FILENAME) != path {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
-                save_json_atomic(path,json)
+                notif_rules::save_policy_json_durable(path, json)
             }))
         .and_then(|readback| {
             if client::store::config_dir().join(NOTIF_RULES_FILENAME) != path {
@@ -203,14 +203,25 @@ fn apply_live_notif_change(
     feedback
 }
 
-fn notif_write_problem(error: notif_rules::PolicyWriteError) -> &'static str {
+fn notif_write_problem_for_lang(error: notif_rules::PolicyWriteError, lang: i18n::Lang) -> &'static str {
     use notif_rules::PolicyWriteError::*;
     match error {
-        ScopeChanged => t!("The notification settings source changed. Review the current settings."),
-        Conflict => t!("Notification settings changed before confirmation. Review the current values."),
-        Invalid => t!("Could not verify the notification settings. Review the current values."),
-        Failed => t!("Could not confirm the notification change. Check the current settings before retrying."),
+        ScopeChanged => t!("The notification settings source changed. Review the current settings.", @lang lang),
+        Conflict => t!("Notification settings changed before confirmation. Review the current values.", @lang lang),
+        Invalid => t!("Could not verify the notification settings. Review the current values.", @lang lang),
+        TooLarge => match lang {
+            i18n::Lang::SimplifiedChinese => "通知设置已达到 64 KiB 容量上限。请先将部分单游戏设置恢复为“使用全局设置”，再保存新更改。",
+            i18n::Lang::Russian => "Достигнут лимит размера настроек уведомлений (64 КиБ). Сбросьте часть настроек для отдельных игр на глобальные перед добавлением новых.",
+            i18n::Lang::French => "Les paramètres de notification ont atteint la limite de 64 Kio. Réinitialisez certains paramètres par jeu sur le paramètre général avant d'en ajouter d'autres.",
+            i18n::Lang::Spanish => "Los ajustes de notificación alcanzaron el límite de 64 KiB. Restablece algunos ajustes por juego al ajuste global antes de añadir más.",
+            i18n::Lang::English => "Notification settings reached the 64 KiB storage limit. Reset some per-game overrides to Use global setting before adding more.",
+        },
+        Failed => t!("Could not confirm the notification change. Check the current settings before retrying.", @lang lang),
     }
+}
+
+fn notif_write_problem(error: notif_rules::PolicyWriteError) -> &'static str {
+    notif_write_problem_for_lang(error, i18n::language())
 }
 
 fn finish_notif_change(
@@ -1714,6 +1725,29 @@ fn app_rule_label(value: Option<bool>) -> &'static str {
     }
 }
 
+fn notification_game_picker_entries(state: &client::State) -> Vec<(model::AppId, String)> {
+    let mut games: Vec<_> = state.apps.iter().flat_map(|apps| apps.keys())
+        .filter_map(|&app| notification_catalog_game(state, app)
+            .map(|name| (app, name, name.to_lowercase())))
+        .collect();
+    games.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut out = Vec::with_capacity(games.len());
+    for (index, (app, title, lower)) in games.iter().enumerate() {
+        let app = *app;
+        let duplicate = (index > 0 && games[index - 1].2.as_str() == lower.as_str())
+            || (index + 1 < games.len() && games[index + 1].2.as_str() == lower.as_str());
+        let label = if duplicate {
+            // Keep the stable AppId ahead of the shared title so single-line
+            // elision in narrow selectors and menus preserves the distinction.
+            format!("#{app} \u{00b7} {title}")
+        } else {
+            (*title).to_owned()
+        };
+        out.push((app, label));
+    }
+    out
+}
+
 fn notification_app_rows(
     bp: &BigPicture, frame: &Frame<'_>, ctx: &egui::Context,
     observation: Option<&notif_rules::PolicyObservation>, flags: AppFlags,
@@ -1725,22 +1759,18 @@ fn notification_app_rows(
         return unavailable(t!("Sign in to choose a game."));
     };
     let Some(observed) = observation else { return unavailable(t!("Notifications unavailable")); };
-    let state = &frame.app.state;
-    let mut games: Vec<_> = state.apps.iter().flat_map(|apps| apps.keys())
-        .filter_map(|&app| notification_catalog_game(state, app).map(|name| (app, name)))
-        .collect();
-    games.sort_by_cached_key(|&(app, title)| (title.to_lowercase(), app));
+    let games = notification_game_picker_entries(&frame.app.state);
     if games.is_empty() { return unavailable(t!("No games are available in your current library.")); }
 
     // Zero is the explicit no-selection row, never a saved game identity.
     let selection = Id::new(("notif-game-selection", ctx.viewport_id(), visit));
     let current = ctx.data(|data| data.get_temp::<model::AppId>(selection)).unwrap_or(0);
-    let selected = games.iter().position(|&(app, _)| app == current).map_or(0, |i| i + 1);
-    let game_title = (selected > 0).then(|| games[selected - 1].1);
-    let ids = std::iter::once(0).chain(games.iter().map(|&(id, _)| id)).collect::<Vec<_>>();
+    let selected = games.iter().position(|(app, _)| *app == current).map_or(0, |i| i + 1);
+    let game_title = (selected > 0).then(|| games[selected - 1].1.as_str());
+    let ids = std::iter::once(0).chain(games.iter().map(|(id, _)| *id)).collect::<Vec<_>>();
     let game_step = keyed_menu_step(
         std::iter::once(("none".to_owned(), t!("Choose a game").to_owned()))
-            .chain(games.iter().map(|&(id, name)| (format!("app:{id}"), name.to_owned()))),
+            .chain(games.iter().map(|(id, name)| (format!("app:{id}"), name.clone()))),
         Some(selected),
         move |bp, frame, ctx, change| {
             let actual = ctx.data(|data| data.get_temp::<model::AppId>(selection)).unwrap_or(0);
@@ -4893,5 +4923,500 @@ mod w53_m29i_keyboard_visit_tests {
                 assert!(!bp.osk_open());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod w53_m29k_notify_policy_tests {
+    use super::*;
+
+    fn with_isolated_notif_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
+        const CHILD: &str = "AURORA_M29K_NOTIFY_POLICY_FIXTURE";
+        const DONE: &str = "m29k-notify-policy-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().expect("isolated notification policy tempdir");
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login",
+            ])
+            .env(CHILD, dir.path());
+            #[cfg(target_os = "windows")]
+            cmd.env("APPDATA", dir.path());
+            #[cfg(not(target_os = "windows"))]
+            cmd.env("XDG_CONFIG_HOME", dir.path());
+            let out = cmd.output().expect("launch isolated notification policy fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap()
+            .expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.prefs.bigpicture_instant_menus = true;
+        run(&ctx, &mut app);
+        println!("{DONE}");
+    }
+
+    fn make_frame<'a>(
+        app: &'a mut crate::app::SteamApp,
+        actions: &'a mut Vec<Action>,
+        view: Rect,
+        scale: f32,
+        now: f64,
+    ) -> Frame<'a> {
+        Frame {
+            app,
+            actions,
+            t: ui::Theme::default(),
+            s: scale,
+            view,
+            pad: 24.0,
+            now,
+            x: false,
+            y: false,
+            lt: false,
+            rt: false,
+            lb: false,
+            rb: false,
+            start: false,
+            stick_scroll: 0.0,
+        }
+    }
+
+    fn visible_galley_text(galley: &egui::Galley) -> String {
+        galley
+            .rows
+            .iter()
+            .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr))
+            .collect()
+    }
+
+    fn collect_text_shapes(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.pos, text.galley.clone())),
+            egui::Shape::Vec(shapes) => {
+                for item in shapes {
+                    collect_text_shapes(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn w53_duplicate_licensed_game_picker_disambiguates_and_edits_exact_app() {
+        use crate::bigpicture::Press;
+        use client::{Event, Link};
+        use egui::{Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        with_isolated_notif_host(|ctx, app| {
+            const OWNER: model::SteamId = 76561198000000077;
+            const SHARED_TITLE: &str =
+                "Chronicle of the Distant Horizon: Definitive Remastered Edition";
+            const UNIQUE_TITLE: &str = "Solo Signal";
+            let label_1001 = format!("#1001 \u{00b7} {SHARED_TITLE}");
+            let label_2002 = format!("#2002 \u{00b7} {SHARED_TITLE}");
+
+            app.state.apply(&Event::LoggedIn { steam_id: OWNER, account: "fixture".into() });
+            app.state.apply(&Event::Link(Link::Online));
+            app.state.apply(&Event::LaunchEpoch { owner: OWNER, epoch: 1 });
+
+            let owned = |app_id: model::AppId, name: &str, kind: &str| model::OwnedApp {
+                app_id,
+                name: name.into(),
+                kind: kind.into(),
+                ..Default::default()
+            };
+            let publish_licenses = |state: &mut client::State, turn: u64, ids: &[model::AppId]| {
+                state.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                    owner: OWNER,
+                    epoch: 1,
+                    turn,
+                    apps: None,
+                }));
+                state.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                    owner: OWNER,
+                    epoch: 1,
+                    turn,
+                    apps: Some(std::sync::Arc::new(ids.iter().copied().collect())),
+                }));
+            };
+
+            // Source order A: higher AppId first, plus an unlicensed duplicate and a duplicate tool.
+            app.state.apply(&Event::Apps(vec![
+                owned(2002, SHARED_TITLE, "game"),
+                owned(3003, UNIQUE_TITLE, "game"),
+                owned(1001, SHARED_TITLE, "game"),
+                owned(4004, SHARED_TITLE, "tool"),
+                owned(5005, SHARED_TITLE, "game"),
+            ]));
+            publish_licenses(&mut app.state, 1, &[2002, 3003, 1001, 4004]);
+
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 600.0));
+            let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(ctx);
+            bp.open_settings_at(NOTIFICATIONS, 1.0);
+            notif_rules::invalidate_live_policy_readback();
+
+            let expected_entries = vec![
+                ("none".to_owned(), t!("Choose a game").to_owned()),
+                ("app:1001".to_owned(), label_1001.clone()),
+                ("app:2002".to_owned(), label_2002.clone()),
+                ("app:3003".to_owned(), UNIQUE_TITLE.to_owned()),
+            ];
+
+            let mut now = 1.0;
+            let inspect_rows = |bp: &BigPicture, app: &mut crate::app::SteamApp, now: f64| -> Vec<Row> {
+                let mut actions = Vec::new();
+                let f = make_frame(app, &mut actions, screen, 1.0, now);
+                let (_, _, observation) = notif_rules::live_policy_observation();
+                notification_app_rows(bp, &f, ctx, observation.as_ref(), flags)
+            };
+
+            let take_game_row = |rows: Vec<Row>| -> (String, StepAct) {
+                rows.into_iter()
+                    .find_map(|row| match row {
+                        Row::Choice { key, value, step, .. } if key == "notif-game" => Some((value, step)),
+                        _ => None,
+                    })
+                    .expect("notif-game choice row")
+            };
+
+            // Verify stable sort, duplicate-only disambiguation, and license/kind filtering.
+            let (value_a, step_a) = take_game_row(inspect_rows(&bp, app, now));
+            assert_eq!(value_a, t!("Choose a game"));
+            let menu_a = step_a.menu.expect("notif-game menu");
+            assert_eq!(menu_a.selected, Some(0));
+            assert_eq!(menu_a.entries, expected_entries);
+
+            // Reverse source order: labels and sort order remain identical.
+            app.state.apply(&Event::Apps(vec![
+                owned(1001, SHARED_TITLE, "game"),
+                owned(3003, UNIQUE_TITLE, "game"),
+                owned(2002, SHARED_TITLE, "game"),
+                owned(4004, SHARED_TITLE, "tool"),
+                owned(5005, SHARED_TITLE, "game"),
+            ]));
+            let (value_b, step_b) = take_game_row(inspect_rows(&bp, app, now));
+            assert_eq!(value_b, t!("Choose a game"));
+            assert_eq!(step_b.menu.expect("reversed menu").entries, expected_entries);
+
+            // Drive real ListedDropdown for controller and touch selection.
+            let game_row_id = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-game"));
+            let drive_picker = |bp: &mut BigPicture,
+                                app: &mut crate::app::SteamApp,
+                                viewport: Rect,
+                                clock: &mut f64,
+                                open: bool,
+                                mut presses: Vec<(Press, bool)>,
+                                events: Vec<egui::Event>|
+             -> (Option<usize>, Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>) {
+                *clock += 0.25;
+                let frame_time = *clock;
+                let mut picked = None;
+                let raw = egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(viewport),
+                    time: Some(frame_time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, true);
+                    let mut actions = Vec::new();
+                    let mut f = make_frame(app, &mut actions, viewport, 1.0, frame_time);
+                    let (_, _, observation) = notif_rules::live_policy_observation();
+                    let rows = notification_app_rows(bp, &f, ui.ctx(), observation.as_ref(), flags);
+                    let Row::Choice { label, value, step, .. } = rows
+                        .into_iter()
+                        .find(|row| matches!(row, Row::Choice { key, .. } if key == "notif-game"))
+                        .expect("notif-game row")
+                    else {
+                        unreachable!()
+                    };
+                    route_listed_setting_row(bp, ui.ctx(), game_row_id, &label, &value, true, open, step);
+                    if let Some((section, row, pick)) =
+                        bp.settings.listed_dropdown.draw(ui, viewport, 1.0, &input, None)
+                    {
+                        restore_listed_choice(bp, section, row);
+                        assert_eq!((section, row), (NOTIFICATIONS, game_row_id));
+                        if let Some((step, index)) = pick {
+                            (step.run)(bp, &mut f, ui.ctx(), ChoiceChange::Pick(index));
+                            picked = Some(index);
+                        }
+                    }
+                    assert!(actions.is_empty());
+                });
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for clipped in &out.shapes {
+                    collect_text_shapes(&clipped.shape, &mut texts);
+                }
+                (picked, texts)
+            };
+
+            // Controller path selects AppId 1001.
+            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
+            assert!(bp.settings.listed_dropdown.is_open());
+            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, false, vec![], vec![]).0, None);
+            assert_eq!(
+                drive_picker(&mut bp, app, screen, &mut now, false, vec![(Press::Move(Dir::Down), false)], vec![]).0,
+                None
+            );
+            assert_eq!(
+                drive_picker(&mut bp, app, screen, &mut now, false, vec![(Press::A, false)], vec![]).0,
+                Some(1)
+            );
+            let (selected_val, selected_step) = take_game_row(inspect_rows(&bp, app, now));
+            assert_eq!(selected_val, label_1001);
+            let selected_menu = selected_step.menu.unwrap();
+            assert_eq!(selected_menu.selected, Some(1));
+            assert_eq!(selected_menu.entries[1], ("app:1001".to_owned(), label_1001.clone()));
+
+            // Touch path selects distinct AppId 2002.
+            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
+            let (picked_open, texts) = drive_picker(&mut bp, app, screen, &mut now, false, vec![], vec![]);
+            assert_eq!(picked_open, None);
+            let (pos_2002, galley_2002) = texts
+                .iter()
+                .find(|(_, g)| g.text() == label_2002)
+                .expect("painted #2002 option in dropdown");
+            let tap_2002 = pos2(pos_2002.x + 8.0, pos_2002.y + galley_2002.size().y * 0.5);
+            let touch_events = |phase: TouchPhase, pos: egui::Pos2| {
+                vec![
+                    egui::Event::Touch {
+                        device_id: TouchDeviceId(1),
+                        id: TouchId(1),
+                        phase,
+                        pos,
+                        force: None,
+                    },
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: phase == TouchPhase::Start,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            assert_eq!(
+                drive_picker(&mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::Start, tap_2002)).0,
+                None
+            );
+            assert_eq!(
+                drive_picker(&mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::End, tap_2002)).0,
+                Some(2)
+            );
+            let (touch_val, touch_step) = take_game_row(inspect_rows(&bp, app, now));
+            assert_eq!(touch_val, label_2002);
+            let touch_menu = touch_step.menu.unwrap();
+            assert_eq!(touch_menu.selected, Some(2));
+            assert_eq!(touch_menu.entries[2], ("app:2002".to_owned(), label_2002.clone()));
+
+            // Edit AppCell for chosen AppId 2002 only; AppId 1001 and 3003 stay untouched.
+            let rows_2002 = inspect_rows(&bp, app, now);
+            let Row::Choice { step: popup_step, .. } = rows_2002
+                .into_iter()
+                .find(|row| matches!(row, Row::Choice { key, .. } if key == "notif-game-popup"))
+                .expect("notif-game-popup row for selected game")
+            else {
+                unreachable!()
+            };
+            {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, screen, 1.0, now);
+                (popup_step.run)(&mut bp, &mut f, ctx, ChoiceChange::Pick(1));
+                assert!(actions.is_empty(), "durable per-game write must succeed without error toast");
+            }
+            let key_1001 = AppNotificationKey::new(OWNER, 1001).unwrap();
+            let key_2002 = AppNotificationKey::new(OWNER, 2002).unwrap();
+            let key_3003 = AppNotificationKey::new(OWNER, 3003).unwrap();
+            let saved = load_notif_policy_from_disk().expect("persisted per-game policy");
+            assert_eq!(saved.app_cell_value(key_2002, EventCategory::AchievementUnlocked, Channel::Popup), Some(false));
+            assert_eq!(saved.app_cell_value(key_1001, EventCategory::AchievementUnlocked, Channel::Popup), None);
+            assert_eq!(saved.app_cell_value(key_3003, EventCategory::AchievementUnlocked, Channel::Popup), None);
+
+            // Capture an old-visit step before leaving Settings, then re-enter and verify agreement + visit gate.
+            let (_, stale_game_step) = take_game_row(inspect_rows(&bp, app, now));
+            now += 0.5;
+            bp.back(now);
+            now += 0.5;
+            bp.open_settings_at(NOTIFICATIONS, now);
+            {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, screen, 1.0, now);
+                (stale_game_step.run)(&mut bp, &mut f, ctx, ChoiceChange::Pick(1));
+            }
+            let (reentered_val, reentered_step) = take_game_row(inspect_rows(&bp, app, now));
+            assert_eq!(reentered_val, t!("Choose a game"), "old visit step must not mutate new visit");
+            assert_eq!(reentered_step.menu.as_ref().unwrap().selected, Some(0));
+            {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, screen, 1.0, now);
+                (reentered_step.run)(&mut bp, &mut f, ctx, ChoiceChange::Pick(2));
+            }
+            let reentered_rows = inspect_rows(&bp, app, now);
+            assert!(reentered_rows.iter().any(|row| matches!(
+                row,
+                Row::Choice { key, value, .. } if key == "notif-game-popup" && value == t!("Off")
+            )));
+            let (re_val, re_step) = take_game_row(reentered_rows);
+            let re_menu = re_step.menu.unwrap();
+            assert_eq!(re_val, label_2002);
+            assert_eq!(re_menu.selected, Some(2));
+            assert_eq!(re_menu.entries[2].1, re_val);
+
+            // Narrow text keeps the #1001 vs #2002 distinction in both selector box and dropdown menu.
+            let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 360.0));
+            assert_eq!(drive_picker(&mut bp, app, narrow_screen, &mut now, true, vec![], vec![]).0, None);
+            let (_, narrow_menu_texts) = drive_picker(&mut bp, app, narrow_screen, &mut now, false, vec![], vec![]);
+            let narrow_1001 = narrow_menu_texts
+                .iter()
+                .find(|(_, g)| g.text() == label_1001)
+                .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                .expect("narrow dropdown #1001");
+            let narrow_2002 = narrow_menu_texts
+                .iter()
+                .find(|(_, g)| g.text() == label_2002)
+                .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                .expect("narrow dropdown #2002");
+            assert!(narrow_1001.0 && narrow_2002.0, "narrow dropdown must genuinely exercise elision");
+            assert_ne!(narrow_1001.1, narrow_2002.1);
+            assert!(narrow_1001.1.contains("#1001") && narrow_2002.1.contains("#2002"));
+            let _ = bp.settings.listed_dropdown.close(ctx);
+
+            for (box_width, text_pct) in [(160.0_f32, 100u8), (250.0_f32, 150u8)] {
+                now += 0.25;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        screen_rect: Some(screen),
+                        time: Some(now),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                            ui.ctx(),
+                            text_pct,
+                        );
+                        let p = ui.painter();
+                        paint_settings_dropdown_box(
+                            p,
+                            Rect::from_min_size(pos2(20.0, 20.0), vec2(box_width, 40.0)),
+                            &label_1001,
+                            false,
+                            1.0,
+                        );
+                        paint_settings_dropdown_box(
+                            p,
+                            Rect::from_min_size(pos2(20.0, 80.0), vec2(box_width, 40.0)),
+                            &label_2002,
+                            false,
+                            1.0,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for clipped in &out.shapes {
+                    collect_text_shapes(&clipped.shape, &mut texts);
+                }
+                let shown_1001 = texts
+                    .iter()
+                    .find(|(_, g)| g.text() == label_1001)
+                    .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                    .expect("narrow selector #1001");
+                let shown_2002 = texts
+                    .iter()
+                    .find(|(_, g)| g.text() == label_2002)
+                    .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                    .expect("narrow selector #2002");
+                assert!(shown_1001.0 && shown_2002.0, "narrow selector box must elide long title");
+                assert_ne!(shown_1001.1, shown_2002.1);
+                assert!(shown_1001.1.contains("#1001") && shown_2002.1.contains("#2002"));
+            }
+
+            // Withdraw one duplicate (1001): remaining 2002 drops the duplicate prefix and keeps its saved AppCell.
+            publish_licenses(&mut app.state, 2, &[2002, 3003]);
+            let after_withdraw_rows = inspect_rows(&bp, app, now + 0.5);
+            assert!(after_withdraw_rows.iter().any(|row| matches!(
+                row,
+                Row::Choice { key, value, .. } if key == "notif-game-popup" && value == t!("Off")
+            )));
+            let (single_val, single_step) = take_game_row(after_withdraw_rows);
+            let single_menu = single_step.menu.unwrap();
+            assert_eq!(single_val, SHARED_TITLE);
+            assert_eq!(single_menu.selected, Some(1));
+            assert_eq!(
+                single_menu.entries,
+                vec![
+                    ("none".to_owned(), t!("Choose a game").to_owned()),
+                    ("app:2002".to_owned(), SHARED_TITLE.to_owned()),
+                    ("app:3003".to_owned(), UNIQUE_TITLE.to_owned()),
+                ]
+            );
+
+            // Withdraw the currently selected game (2002): selection falls back cleanly to no-selection.
+            publish_licenses(&mut app.state, 3, &[3003]);
+            let retired_rows = inspect_rows(&bp, app, now + 1.0);
+            assert!(!retired_rows.iter().any(|row| matches!(
+                row,
+                Row::Choice { key, .. } if key == "notif-game-popup"
+            )));
+            let (retired_val, retired_step) = take_game_row(retired_rows);
+            assert_eq!(retired_val, t!("Choose a game"));
+            assert_eq!(retired_step.menu.unwrap().selected, Some(0));
+        });
+    }
+
+    #[test]
+    fn w53_notification_capacity_exhaustion_reports_actionable_feedback_and_allows_reset() {
+        use notif_rules::PolicyWriteError::*;
+
+        let saved_state = NOTIF_FILE_STATE.get();
+        for lang in i18n::Lang::ALL {
+            let full_msg = notif_write_problem_for_lang(TooLarge, lang);
+            assert!(!full_msg.trim().is_empty());
+            for other in [ScopeChanged, Conflict, Invalid, Failed] {
+                assert_ne!(
+                    full_msg,
+                    notif_write_problem_for_lang(other, lang),
+                    "{lang:?}: TooLarge must be distinct from {other:?}"
+                );
+            }
+        }
+
+        let mut current = notif_rules::NotificationPolicy::default();
+        let before = current.clone();
+        NOTIF_FILE_STATE.set((NotifRead::Saved, None));
+        let toast = finish_notif_change(&mut current, Err(TooLarge));
+        assert!(matches!(toast, Some(Action::Toast(msg)) if msg == notif_write_problem(TooLarge)));
+        assert_eq!(current, before);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, Some(TooLarge)));
+
+        let mut shrunk = before.clone();
+        assert!(shrunk.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
+        assert!(finish_notif_change(&mut current, Ok(shrunk.clone())).is_none());
+        assert_eq!(current, shrunk);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
+        NOTIF_FILE_STATE.set(saved_state);
     }
 }
