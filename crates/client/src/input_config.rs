@@ -25,7 +25,7 @@ pub use gyro_layers::{gyro_edit_layer_scopes, gyro_parent_scope};
 pub use axis_controls::{NativeStickMode, NativeStickOptions, NativeStickSide};
 pub(crate) mod community;
 pub(crate) mod current;
-pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
+pub use community::{CommunityCursor, CommunityQuery, CommunitySort, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
 
 /// Pads we read through XInput, best match first.
 const TYPES: &[&str] = &[
@@ -1508,8 +1508,11 @@ async fn workshop_file(conn: &Connection, _app_id: AppId, id: u64) -> Option<Str
 /// Official configurations from the app info:
 /// `config/steamcontrollerconfigdetails/<file id>/controller_type`.
 async fn official_list(conn: &Connection, app_id: AppId) -> Vec<(usize, u64, String)> {
-    let Some(info) = crate::pics::raw_app_info(conn, app_id).await else { return Vec::new() };
-    let Some(details) = info.path(&["config", "steamcontrollerconfigdetails"]) else { return Vec::new() };
+    official_list_result(conn, app_id).await.unwrap_or_default()
+}
+async fn official_list_result(conn: &Connection, app_id: AppId) -> Result<Vec<(usize, u64, String)>, String> {
+    let info = crate::pics::raw_app_info(conn, app_id).await.ok_or("Official source report unavailable")?;
+    let Some(details) = info.path(&["config", "steamcontrollerconfigdetails"]) else { return Ok(Vec::new()) };
     let mut files: Vec<(usize, u64, String)> = details
         .iter()
         .filter_map(|(id, v)| {
@@ -1521,7 +1524,23 @@ async fn official_list(conn: &Connection, app_id: AppId) -> Vec<(usize, u64, Str
         })
         .collect();
     files.sort_by_key(|f| f.0);
-    files
+    Ok(files)
+}
+
+fn official_option(id: u64, kind: &str) -> BindingOption {
+    BindingOption { choice: BindingChoice::Workshop(id), origin: BindingOrigin::Official(id),
+        controller_type: kind.to_owned(), label: if kind.is_empty() { format!("Official Workshop #{id}") }
+            else { format!("Official ({kind}) #{id}") }, path: None, workshop_id: Some(id) }
+}
+
+// An authoritative same-game PICS-only projection. Do not resolve an active
+// layout, touch a local path, cache a result or infer current effectiveness.
+pub(crate) async fn official_source_report(conn: &Connection, app_id: AppId) -> Result<InputConfigReport, String> {
+    let source = official_list_result(conn, app_id).await?;
+    let available = source.iter().filter(|(_, id, _)| *id != 0
+        && source.iter().filter(|(_, other, _)| other == id).count() == 1)
+        .map(|(_, id, kind)| official_option(*id, kind)).collect();
+    Ok(InputConfigReport { app_id, available, ..Default::default() })
 }
 
 #[derive(Default)]
@@ -2035,15 +2054,8 @@ async fn inspect_core(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pa
     let mut report = inspect_local(steam_root, account, app_id, install_dir);
     let officials = official_list(conn, app_id).await;
     for (_, id, kind) in &officials {
-        if !report.available.iter().any(|o| o.workshop_id == Some(*id)) {
-            report.available.push(BindingOption {
-                choice: BindingChoice::Workshop(*id),
-                origin: BindingOrigin::Official(*id),
-                controller_type: kind.clone(),
-                label: if kind.is_empty() { format!("Official Workshop #{id}") } else { format!("Official ({kind}) #{id}") },
-                path: None,
-                workshop_id: Some(*id),
-            });
+        if *id != 0 && !report.available.iter().any(|o| o.workshop_id == Some(*id)) {
+            report.available.push(official_option(*id, kind));
         }
     }
     let resolved = resolve_layout_inner(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;

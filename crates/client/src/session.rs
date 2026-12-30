@@ -11803,6 +11803,85 @@ async fn online(
                         });
                     });
                 }
+                Some(Command::ReviewCommunityLayout { owner, epoch, app_id, device, visit, row, reply }) => {
+                    let Some(reply) = reply.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue; };
+                    let scope = (st.me, st.launch_epoch, st.generation);
+                    let device_current = move || device.1 != 0 &&
+                        crate::ActionSetSummary::input_action_device_generation(&device.0) == Some(device.1);
+                    if owner == 0 || owner != scope.0 || epoch == 0 || epoch != scope.1 || app_id == 0
+                        || visit.strong_count() == 0 || !device_current() || st.account == "demo"
+                        || st.link != Link::Online || st.conn.is_closed() || !st.conn.is_logged_on()
+                        || st.conn.steam_id() != owner {
+                        let _ = reply.try_send(Err("Community layout review unavailable".into()));
+                        continue;
+                    }
+                    st.inspection_epoch.activate(scope.0, scope.1, scope.2);
+                    let (conn, live) = (st.conn.clone(), st.inspection_epoch.live.clone());
+                    tokio::spawn(async move {
+                        let current = || visit.strong_count() > 0 && device_current()
+                            && *live.lock().unwrap_or_else(|e| e.into_inner()) == Some(scope)
+                            && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == owner;
+                        let result = crate::input_config::community::review_memory(&conn, app_id, &row, current).await;
+                        let guard = live.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard == Some(scope) && visit.strong_count() > 0 && device_current()
+                            && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == owner {
+                            let _ = reply.try_send(result);
+                        }
+                    });
+                }
+                Some(Command::ReadOfficialControllerSources { owner, epoch, app_id, device, visit, reply }) => {
+                    let Some(reply) = reply.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue; };
+                    let scope = (st.me, st.launch_epoch, st.generation);
+                    let device_current = move || device.1 != 0 &&
+                        crate::ActionSetSummary::input_action_device_generation(&device.0) == Some(device.1);
+                    if owner == 0 || owner != scope.0 || epoch == 0 || epoch != scope.1 || app_id == 0
+                        || visit.strong_count() == 0 || !device_current() || st.account == "demo"
+                        || st.link != Link::Online || st.conn.is_closed() || !st.conn.is_logged_on()
+                        || st.conn.steam_id() != owner {
+                        let _ = reply.try_send(Err("Official source report unavailable".into()));
+                        continue;
+                    }
+                    st.inspection_epoch.activate(scope.0, scope.1, scope.2);
+                    let (conn, live) = (st.conn.clone(), st.inspection_epoch.live.clone());
+                    tokio::spawn(async move {
+                        let current = || visit.strong_count() > 0 && device_current()
+                            && *live.lock().unwrap_or_else(|e| e.into_inner()) == Some(scope)
+                            && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == owner;
+                        if !current() { return; }
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(30),
+                            crate::input_config::official_source_report(&conn, app_id)).await
+                            .unwrap_or_else(|_| Err("Official source report timed out".into()));
+                        let guard = live.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard == Some(scope) && visit.strong_count() > 0 && device_current()
+                            && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == owner {
+                            let _ = reply.try_send(result);
+                        }
+                    });
+                }
+                Some(Command::QueryControllerLayoutsScoped { key, cursor, owner, epoch, visit, query }) => {
+                    let scope = (st.me, st.launch_epoch, st.generation);
+                    if owner == 0 || owner != scope.0 || epoch == 0 || epoch != scope.1
+                        || key.account != model::account_id(owner) || key.app_id == 0 || key.request_id == 0
+                        || visit.strong_count() == 0 || st.account == "demo"
+                        || st.link != Link::Online || st.conn.is_closed() || !st.conn.is_logged_on()
+                        || st.conn.steam_id() != owner {
+                        sink(Event::ControllerLayouts { key, result: Err("Community layout query unavailable".into()) });
+                        continue;
+                    }
+                    st.inspection_epoch.activate(scope.0, scope.1, scope.2);
+                    let (conn, sink, live) = (st.conn.clone(), sink.clone(), st.inspection_epoch.live.clone());
+                    tokio::spawn(async move {
+                        let current = || visit.strong_count() > 0
+                            && *live.lock().unwrap_or_else(|e| e.into_inner()) == Some(scope)
+                            && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == owner;
+                        let result = crate::input_config::community::query_scoped(&conn, key.app_id, cursor, &query, current).await;
+                        let guard = live.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard == Some(scope) && visit.strong_count() > 0 && !conn.is_closed()
+                            && conn.is_logged_on() && conn.steam_id() == owner {
+                            sink(Event::ControllerLayouts { key, result });
+                        }
+                    });
+                }
                 Some(Command::QueryControllerLayouts { key, cursor }) => {
                     if key.account != model::account_id(st.me) {
                         continue;

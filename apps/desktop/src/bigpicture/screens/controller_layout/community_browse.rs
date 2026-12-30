@@ -197,7 +197,13 @@ impl super::Picker {
         use super::View;
         // A same-count controller replacement must retire the broker's
         // pending page even if there was no selected cache card or preview.
+        let was_official = self.official_review.is_some();
         self.live_community = None;
+        self.official_browse = None;
+        self.official_review = None;
+        self.return_official = None;
+        self.remote_review = None;
+        self.return_remote = None;
         self.return_catalog = None;
         self.return_template = None;
         self.return_template_opener = None;
@@ -216,7 +222,7 @@ impl super::Picker {
             return;
         }
         if self.view == View::CachedCommunity {
-            self.choose_tab = 3;
+            self.choose_tab = if was_official { 4 } else { 3 };
             self.document = None;
             self.selection.preview = None;
             self.return_choice = None;
@@ -247,6 +253,7 @@ impl super::Picker {
 pub(super) struct LiveBrowse {
     scope: NativeCommunityScope,
     token: Arc<()>,
+    pub(super) query: client::CommunityQuery,
     pub(super) failed_request: Option<bool>,
 }
 impl LiveBrowse {
@@ -258,8 +265,8 @@ impl LiveBrowse {
         self.scope == Self::current_scope(f, visit) && f.app.state.online()
             && f.app.state.phase == client::state::Phase::LoggedIn
     }
-    pub(super) fn new(f: &Frame, visit: Visit) -> Self {
-        Self { scope: Self::current_scope(f, visit), token: Arc::new(()), failed_request: None }
+    pub(super) fn new(f: &Frame, visit: Visit, query: client::CommunityQuery) -> Self {
+        Self { scope: Self::current_scope(f, visit), token: Arc::new(()), query, failed_request: None }
     }
     fn via<R>(&self, f: &mut Frame, visit: Visit,
         op: impl FnOnce(&mut Settings, &mut extensions::Ctx<'_>) -> R) -> Option<R> {
@@ -276,16 +283,226 @@ impl LiveBrowse {
         self.via(f, visit, |settings, ctx| settings.native_community_snapshot(ctx.state, self.scope, &self.token)).flatten()
     }
     pub(super) fn request(&mut self, f: &mut Frame, visit: Visit, first: bool) -> bool {
-        let accepted = self.via(f, visit, |settings, ctx| settings.native_community_request(ctx, self.scope, &self.token, first))
+        let accepted = self.via(f, visit, |settings, ctx| settings.native_community_request(ctx, self.scope, &self.token, first, self.query.clone()))
             .unwrap_or(false);
         self.failed_request = (!accepted).then_some(first);
         accepted
     }
 }
 
+// Exact physical/producer identity; names and row ordering do not declare
+// hardware. Only the repository's established USB emulation IDs map a type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LayoutCompatibility { Match, Mismatch, Unknown }
+pub(super) fn compatibility(device: Option<&super::CommunityDevice>, kind: &str) -> LayoutCompatibility {
+    use LayoutCompatibility::*;
+    let Some(device) = device.filter(|d| d.5.is_some_and(|g| g != 0)) else { return Unknown; };
+    let expected = match (device.2, device.3) {
+        (0x28de, 0x1205) => "controller_neptune",
+        (0x045e, 0x0b12) => "controller_xboxone",
+        (0x045e, 0x028e) => "controller_xbox360",
+        (0x054c, 0x0ce6) => "controller_ps5",
+        _ => return Unknown,
+    };
+    match kind.trim().to_ascii_lowercase().as_str() {
+        other if other == expected => Match,
+        "controller_neptune" | "controller_xboxone" | "controller_xbox360" | "controller_ps5"
+            | "controller_ps4" | "controller_switch_pro" => Mismatch,
+        _ => Unknown,
+    }
+}
+pub(super) fn compatible_visible(show_all: bool, device: Option<&super::CommunityDevice>, kind: &str) -> bool {
+    show_all || compatibility(device, kind) != LayoutCompatibility::Mismatch
+}
+pub(super) fn compatibility_caption(device: Option<&super::CommunityDevice>, kind: &str) -> &'static str {
+    match compatibility(device, kind) {
+        LayoutCompatibility::Match => t!("Matching controller type"),
+        LayoutCompatibility::Mismatch => t!("Different controller type"),
+        LayoutCompatibility::Unknown => t!("Controller type compatibility unknown"),
+    }
+}
+pub(super) fn current_device(picker: &super::Picker) -> Option<super::CommunityDevice> {
+    super::dpad_device_scope(picker.native_endpoint.as_ref()).filter(|d| d.5.is_some_and(|g| g != 0))
+}
+fn exact_row(rows: &[client::CommunityLayout], row: &client::CommunityLayout) -> bool {
+    let mut matches = rows.iter().filter(|r| r.id == row.id);
+    row.id != 0 && matches.next() == Some(row) && matches.next().is_none()
+}
+pub(super) fn reviewable(row: &client::CommunityLayout) -> bool {
+    row.id != 0 && row.download_version().is_some_and(|(_, _, time)| time.is_some_and(|v| v != 0))
+}
+
+type ReplyWriter<T> = Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Result<T, String>>>>>;
+pub(super) struct ScopedRead<T> {
+    scope: NativeCommunityScope,
+    device: super::CommunityDevice,
+    token: Arc<()>,
+    receiver: Option<std::sync::mpsc::Receiver<Result<T, String>>>,
+    started: std::time::Instant,
+    pub(super) result: Option<Result<T, String>>,
+}
+impl<T> ScopedRead<T> {
+    fn new(f: &Frame, visit: Visit, device: super::CommunityDevice) -> (Self, ReplyWriter<T>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Self { scope: LiveBrowse::current_scope(f, visit), device, token: Arc::new(()),
+            receiver: Some(rx), started: std::time::Instant::now(), result: None },
+            Arc::new(std::sync::Mutex::new(Some(tx))))
+    }
+    pub(super) fn current(&self, f: &Frame, visit: Visit, device: Option<&super::CommunityDevice>) -> bool {
+        self.scope == LiveBrowse::current_scope(f, visit) && device == Some(&self.device)
+            && self.scope.owner == f.app.state.steam_id && self.scope.login != 0
+            && f.app.state.account != "demo" && f.app.state.online()
+            && f.app.state.phase == client::state::Phase::LoggedIn
+    }
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(rx) = self.receiver.as_ref() else { return false; };
+        match rx.try_recv() {
+            Ok(value) => self.result = Some(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.result = Some(Err("Read unavailable".into())),
+            Err(std::sync::mpsc::TryRecvError::Empty) if self.started.elapsed() < std::time::Duration::from_secs(45) => return false,
+            Err(_) => self.result = Some(Err("Read timed out".into())),
+        }
+        self.receiver = None;
+        // Retire transport authority on all terminal reads.
+        self.token = Arc::new(());
+        true
+    }
+}
+pub(super) struct RemoteOpener {
+    pub(super) row: client::CommunityLayout,
+    query: client::CommunityQuery,
+    scope: NativeCommunityScope,
+    device: super::CommunityDevice,
+    show_all: bool,
+    pub(super) scroll: f32,
+}
+impl RemoteOpener {
+    pub(super) fn current(&self, f: &Frame, visit: Visit, query: &client::CommunityQuery,
+        device: Option<&super::CommunityDevice>, show_all: bool) -> bool {
+        self.scope == LiveBrowse::current_scope(f, visit) && &self.query == query
+            && device == Some(&self.device) && self.show_all == show_all
+            && compatible_visible(show_all, device, &self.row.controller_type)
+    }
+    pub(super) fn exact(&self, page: Option<&NativeCommunityPage>) -> bool {
+        page.is_some_and(|page| exact_row(&page.rows, &self.row))
+    }
+}
+pub(super) struct RemoteReview {
+    pub(super) opener: RemoteOpener,
+    pub(super) read: ScopedRead<client::LayoutDocument>,
+    pub(super) preview: Option<Preview>,
+}
+impl RemoteReview {
+    pub(super) fn begin(f: &mut Frame, visit: Visit, live: &LiveBrowse, row: client::CommunityLayout,
+        device: super::CommunityDevice, show_all: bool, scroll: f32) -> Option<Self> {
+        if !reviewable(&row) || !live.current(f, visit) || !compatible_visible(show_all, Some(&device), &row.controller_type)
+            || !f.app.state.online() || f.app.state.account == "demo"
+            || !live.snapshot(f, visit).is_some_and(|page| matches!(page.status,
+                crate::builtin::settings::NativeCommunityStatus::Ready | crate::builtin::settings::NativeCommunityStatus::Partial)
+                    && exact_row(&page.rows, &row)) { return None; }
+        let generation = device.5.filter(|g| *g != 0)?;
+        let (read, reply) = ScopedRead::new(f, visit, device.clone());
+        f.app.client.send(client::Command::ReviewCommunityLayout { owner: visit.owner, epoch: read.scope.login,
+            app_id: visit.game, device: (device.0.clone(), generation), visit: Arc::downgrade(&read.token),
+            row: row.clone(), reply });
+        Some(Self { opener: RemoteOpener { row, query: live.query.clone(), scope: read.scope,
+            device, show_all, scroll }, read, preview: None })
+    }
+    pub(super) fn poll(&mut self) -> bool {
+        if !self.read.poll() { return false; }
+        if let Some(Ok(document)) = self.read.result.as_ref() {
+            self.preview = Some(Preview::new(document.clone()));
+        }
+        true
+    }
+}
+pub(super) fn begin_official(f: &mut Frame, visit: Visit, device: super::CommunityDevice)
+    -> Option<ScopedRead<client::InputConfigReport>> {
+    let generation = device.5.filter(|g| *g != 0)?;
+    if !f.app.state.online() || f.app.state.account == "demo" || f.app.state.launch_epoch == 0 { return None; }
+    let (read, reply) = ScopedRead::new(f, visit, device.clone());
+    f.app.client.send(client::Command::ReadOfficialControllerSources { owner: visit.owner, epoch: read.scope.login,
+        app_id: visit.game, device: (device.0, generation), visit: Arc::downgrade(&read.token), reply });
+    Some(read)
+}
+pub(super) fn official_label(row: &client::BindingOption) -> String {
+    t!("Official Workshop #{id}", id = row.workshop_id.unwrap_or(0))
+}
+
+pub(super) struct OfficialOpener {
+    pub(super) row: client::BindingOption,
+    pub(super) scroll: f32,
+}
+impl OfficialOpener {
+    pub(super) fn exact(&self, report: Option<&client::InputConfigReport>, app: model::AppId) -> bool {
+        report.is_some_and(|r| official_rows(r,app).into_iter().any(|row| row == &self.row))
+    }
+}
+
+pub(super) fn official_rows(report: &client::InputConfigReport, app: model::AppId) -> Vec<&client::BindingOption> {
+    if app == 0 || report.app_id != app { return Vec::new(); }
+    report.available.iter().filter(|row| {
+        let client::BindingOrigin::Official(id) = &row.origin else { return false; };
+        *id != 0 && row.choice == BindingChoice::Workshop(*id) && row.workshop_id == Some(*id)
+            && report.available.iter().filter(|other|
+                other.origin == client::BindingOrigin::Official(*id)).count() == 1
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m29p_chooser_all_layouts_switch_tracks_attested_device() {
+        let device = |vendor, product, generation| ("fixture".into(), "SDL3", vendor, product, Some(0), generation);
+        let deck = device(0x28de, 0x1205, Some(1));
+        let xbox = device(0x045e, 0x0b12, Some(2));
+        let unproven = device(0x28de, 0x1205, None);
+        let rows = ["controller_neptune", "controller_xboxone", "unverified"];
+        let visible = |all, dev| rows.iter().map(|kind| compatible_visible(all, dev, kind)).collect::<Vec<_>>();
+        assert_eq!(visible(false, Some(&deck)), vec![true,false,true]);
+        assert_eq!(visible(true, Some(&deck)), vec![true,true,true]);
+        assert_eq!(visible(false, Some(&xbox)), vec![false,true,true]);
+        assert_eq!(visible(false, Some(&unproven)), vec![true,true,true]);
+        assert_eq!(visible(false, None), vec![true,true,true]);
+    }
+
+    #[test]
+    fn m29p_live_community_preview_is_read_only_and_returns_exact_card() {
+        let row = client::CommunityLayout { id: 42, author: 10, title: "Twin".into(), description: "fixture".into(),
+            controller_type: "controller_neptune".into(), votes_up: 0, votes_down: 0, sessions: 0,
+            content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, ..row.clone() };
+        let next_version = client::CommunityLayout { updated_at: Some(71), ..row.clone() };
+        assert!(reviewable(&row));
+        assert!(!reviewable(&client::CommunityLayout { updated_at: None, ..row.clone() }));
+        assert!(exact_row(&[twin.clone(),row.clone()], &row));
+        assert!(!exact_row(&[twin.clone(),next_version], &row));
+        assert!(!exact_row(&[row.clone(),row.clone()], &row));
+        assert!(!exact_row(&[twin], &row));
+    }
+
+    #[test]
+    fn m29p_official_chooser_uses_scoped_report_not_local_or_community_names() {
+        let row = |id, kind: &str| client::BindingOption { choice: BindingChoice::Workshop(id),
+            origin: client::BindingOrigin::Official(id), controller_type: kind.into(), label: "Twin".into(),
+            path: None, workshop_id: Some(id) };
+        let a = row(42,"controller_neptune");
+        let b = row(43,"controller_xboxone");
+        let community = client::BindingOption { choice: BindingChoice::Community(42),
+            origin: client::BindingOrigin::Community(42), ..a.clone() };
+        let mut report = client::InputConfigReport { app_id: 7, available: vec![a.clone(),b,community], ..Default::default() };
+        assert_eq!(official_rows(&report, 7).iter().map(|r| r.workshop_id.unwrap()).collect::<Vec<_>>(), vec![42,43]);
+        assert!(official_rows(&report, 8).is_empty());
+        let opener = OfficialOpener { row: a.clone(), scroll: 44.0 };
+        assert!(opener.exact(Some(&report),7));
+        assert!(!opener.exact(Some(&report),8));
+        report.available.push(a);
+        assert_eq!(official_rows(&report, 7).len(), 1);
+        assert!(!opener.exact(Some(&report),7));
+        assert!(report.document.is_none());
+    }
+
     #[test]
     fn w52_personal_copy_does_not_follow_a_twin_or_a_replaced_managed_body() {
         let choice = BindingChoice::Community(42);

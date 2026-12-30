@@ -545,7 +545,7 @@ impl NativeCommunityScope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum NativeCommunityStatus { Idle, Loading, Ready, Failed }
+pub(crate) enum NativeCommunityStatus { Idle, Loading, Ready, Failed, Partial }
 
 #[derive(Clone)]
 pub(crate) struct NativeCommunityPage {
@@ -557,6 +557,7 @@ pub(crate) struct NativeCommunityPage {
 struct NativeCommunityRead<C = CommunityCursor> {
     scope: NativeCommunityScope,
     visit: std::sync::Weak<()>,
+    query: Option<client::CommunityQuery>,
     rows: std::sync::Arc<Vec<CommunityLayout>>,
     cursor: Option<C>,
     request: Option<(LayoutRequest, bool)>,
@@ -566,7 +567,7 @@ struct NativeCommunityRead<C = CommunityCursor> {
 }
 impl<C: Clone> NativeCommunityRead<C> {
     fn new(scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> Self {
-        Self { scope, visit: std::sync::Arc::downgrade(visit), rows: Default::default(),
+        Self { scope, visit: std::sync::Arc::downgrade(visit), query: None, rows: Default::default(),
             cursor: None, request: None, status: NativeCommunityStatus::Idle,
             retry_first: true, started: None }
     }
@@ -610,15 +611,14 @@ impl<C: Clone> NativeCommunityRead<C> {
                         rows.push(item.clone());
                     }
                 }
-                // Bound the in-memory visit without claiming a truncated
-                // page is a complete result. Keep the previous page on error.
-                if rows.len() > 2048 {
-                    self.status = NativeCommunityStatus::Failed;
-                    return;
-                }
+                // Cap unique rows, retaining a truthful prefix and preventing
+                // an endless retry of the same overflow page.
+                let partial = rows.len() > 2048 || (rows.len() == 2048 && next.is_some());
+                rows.truncate(2048);
                 self.rows = std::sync::Arc::new(rows);
-                self.cursor = next;
-                self.status = NativeCommunityStatus::Ready;
+                self.cursor = if partial { None } else { next };
+                self.status = if partial { NativeCommunityStatus::Partial } else { NativeCommunityStatus::Ready };
+                if partial { self.retry_first = true; }
             }
             Err(_) => self.status = NativeCommunityStatus::Failed,
         }
@@ -673,6 +673,32 @@ fn native_community_fixture(id: u64) -> CommunityLayout {
         controller_type: "controller_xboxone".into(), votes_up: 0, votes_down: 0, sessions: 0,
         content_handle: Some(700), updated_at: Some(4) }
 }
+#[test]
+#[cfg(test)]
+fn m29p_community_page_budget_reports_partial_without_retry_loop() {
+    let (scope, _) = native_community_scope_fixture();
+    let visit = std::sync::Arc::new(());
+    let mut read = NativeCommunityRead::<u32>::new(scope, &visit);
+    let key = |request_id| LayoutRequest { account: model::account_id(scope.owner), app_id: scope.app, request_id };
+    let now = std::time::Instant::now();
+    let first: Vec<_> = (1..=2040).map(native_community_fixture).collect();
+    let more: Vec<_> = (2041..=2070).map(native_community_fixture).collect();
+    assert_eq!(read.begin(key(1), true, now), Some(None));
+    read.accept_page(key(1), Ok((&first, Some(2))));
+    assert_eq!(read.begin(key(2), false, now), Some(Some(2)));
+    read.accept_page(key(2), Ok((&more, Some(3))));
+    let page = read.snapshot();
+    assert_eq!(page.rows.len(), 2048);
+    assert_eq!(page.rows[2047].id, 2048);
+    assert_eq!(page.status, NativeCommunityStatus::Partial);
+    assert!(!page.more);
+    assert_eq!(read.begin(key(3), false, now), None);
+    assert_eq!(read.begin(key(4), true, now), Some(None));
+    read.accept_page(key(4), Ok((&more, None)));
+    assert_eq!(read.snapshot().rows.len(), 30);
+    assert_eq!(read.snapshot().status, NativeCommunityStatus::Ready);
+}
+
 #[cfg(test)]
 fn native_community_scope_fixture() -> (NativeCommunityScope, client::State) {
     let owner = model::account_to_steam_id(1);
@@ -1124,6 +1150,18 @@ impl ControllerPage {
         let cursor = read.begin(key, first, std::time::Instant::now())?;
         self.next_req_id = request_id;
         Some(Command::QueryControllerLayouts { key, cursor })
+    }
+
+    pub(super) fn native_community_request_scoped(&mut self, state: &client::State,
+        scope: NativeCommunityScope, visit: &std::sync::Arc<()>, first: bool,
+        query: client::CommunityQuery) -> Option<Command> {
+        if self.native_community.active.as_ref().is_some_and(|read|
+            read.matches(scope,visit) && read.query.as_ref().is_some_and(|old| old != &query)) { return None; }
+        let Command::QueryControllerLayouts { key, cursor } =
+            self.native_community_request(state, scope, visit, first)? else { return None; };
+        self.native_community.active.as_mut()?.query = Some(query.clone());
+        Some(Command::QueryControllerLayoutsScoped { key, cursor, owner: scope.owner,
+            epoch: scope.login, visit: std::sync::Arc::downgrade(visit), query })
     }
 
     fn next_request(&mut self, account: u32, app_id: AppId) -> LayoutRequest {
