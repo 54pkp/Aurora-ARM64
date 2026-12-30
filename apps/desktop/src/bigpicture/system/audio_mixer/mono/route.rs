@@ -123,12 +123,22 @@ impl Graph {
         let configured = get(CONFIGURED_KEY)?;
         Some(Self { rows, authority, default, configured })
     }
+    // A reused or torn object number/serial is not an identity. Every
+    // authority in the resolved path must have this property, not only nodes.
+    fn unique_object(&self, object: u32, birth: u64) -> bool {
+        self.rows.iter().filter(|r| id(r) == Some(object)).count() == 1
+            && self.rows.iter().filter(|r| serial(&props(r)["object.serial"]) == Some(birth)).count() == 1
+    }
+
     fn node_row(&self, name: &str) -> Option<&Value> {
         let row = unique(self.rows.iter().filter(|r| interface(r,"Node") && props(r)["node.name"] == name))?;
         let n = Node::parse(row)?;
-        // A reused or torn object number/serial is not an identity.
-        if self.rows.iter().filter(|r| id(r) == Some(n.id)).count() != 1
-            || self.rows.iter().filter(|r| serial(&props(r)["object.serial"]) == Some(n.serial)).count() != 1 {
+        // A valid idle/suspended sink is legitimate; an explicitly failed or
+        // still-creating node is not a current usable output. Older dumps can
+        // omit the state, in which case exact links remain the authority.
+        if !self.unique_object(n.id, n.serial)
+            || row["info"].get("state").is_some_and(|state|
+                !matches!(state.as_str(), Some("suspended" | "idle" | "running"))) {
             return None;
         }
         Some(row)
@@ -154,7 +164,7 @@ impl Graph {
             }
             let port = Port { id: id(row)?, serial: serial(&p["object.serial"])?, channel: channel.into() };
             if !seen_ids.insert(port.id) || !seen_channels.insert(port.channel.clone())
-                || self.rows.iter().filter(|r| id(r) == Some(port.id)).count() != 1 {
+                || !self.unique_object(port.id, port.serial) {
                 return None;
             }
             result.push(port);
@@ -174,12 +184,14 @@ impl Graph {
         // A real ALSA or Bluetooth playback device, not another virtual
         // sink whose output could lead back to our inlet.
         if !matches!(props(dev)["device.api"].as_str(), Some("alsa" | "bluez5")) { return None; }
+        let device_serial = serial(&props(dev)["object.serial"])?;
+        if !self.unique_object(device_id, device_serial) { return None; }
         let ports = self.ports(node.id, true)?;
         let channels = ports.iter().map(|p| p.channel.as_str()).collect::<BTreeSet<_>>();
         if channels != BTreeSet::from(["MONO"]) && !(channels.contains("FL") && channels.contains("FR") && !channels.contains("MONO")) {
             return None;
         }
-        Some(Target { node, device_id, device_serial: serial(&props(dev)["object.serial"])?, ports })
+        Some(Target { node, device_id, device_serial, ports })
     }
     fn no_bypass(&self, target: &Target, outlet: &Node) -> bool {
         // The default may have been selected but an existing playback stream
@@ -190,14 +202,13 @@ impl Graph {
         // while both default interfaces still report our inlet. Other idle
         // sinks and monitor/capture links are not a bypass. Inspect the graph
         // already sampled; never open, move or mute an external stream.
-        let devices: BTreeSet<_> = self.rows.iter()
-            .filter(|r| interface(r, "Device")
-                && matches!(props(r)["device.api"].as_str(), Some("alsa" | "bluez5")))
-            .filter_map(id).collect();
+        // A live edge to another nonvirtual playback sink is still a
+        // bypass when its device metadata disappears during hot unplug or
+        // re-enumeration. Requiring a fully resolved device here would turn
+        // that torn external output into a false affirmative Mono receipt.
         let hardware: BTreeSet<_> = self.rows.iter()
             .filter(|r| interface(r, "Node") && props(r)["media.class"] == "Audio/Sink"
-                && !flag(&props(r)["node.virtual"])
-                && integer(&props(r)["device.id"]).is_some_and(|d| devices.contains(&d)))
+                && !flag(&props(r)["node.virtual"]))
             .filter_map(id).collect();
         self.rows.iter().filter(|r| interface(r, "Link")).all(|link| {
             let info = &link["info"];
@@ -224,7 +235,8 @@ impl Graph {
         let owner = unique(self.rows.iter().filter(|r| interface(r,"Client") && id(r) == Some(client)))?;
         // Secure server-provided PID, never an application-supplied label.
         if integer(&props(owner)["pipewire.sec.pid"]) != Some(pid) { return None; }
-        serial(&props(owner)["object.serial"])?;
+        let owner_serial = serial(&props(owner)["object.serial"])?;
+        if !self.unique_object(client, owner_serial) { return None; }
         Node::parse(row)
     }
     fn pair(&self, plan: &Plan, pid: u32, target: &Target) -> Option<(Node,Node)> {
@@ -892,6 +904,71 @@ mod tests {
             Readback::Confirmed
         );
         assert!(fresh_attempt);
+    }
+
+    #[test]
+    fn w52_m24t_headset_route_refuses_failed_or_ambiguous_output_and_torn_other_sink() {
+        let mut rows = graph_rows();
+        let original = "alsa_output.card.stereo";
+        let plan = Plan::new(&graph(&rows, original).unwrap(), "headset-receipt").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan,44,&plan.target).unwrap();
+        let classify = |r: &[Value]| plan.readback(graph(r,&plan.inlet).as_ref(),44,Some(&inlet),Some(&outlet));
+        for state in ["idle", "suspended", "running"] {
+            let mut same = rows.clone();
+            same[4]["info"]["state"] = json!(state);
+            assert_eq!(classify(&same), Readback::Confirmed);
+        }
+        let mut failures = Vec::new();
+        for index in [4, 8, 9] {
+            let mut failed = rows.clone();
+            failed[index]["info"]["state"] = json!("error");
+            failures.push(failed);
+        }
+        let mut creating = rows.clone();
+        creating[4]["info"]["state"] = json!("creating");
+        failures.push(creating);
+        let mut unknown_state = rows.clone();
+        unknown_state[4]["info"]["state"] = json!(0);
+        failures.push(unknown_state);
+        let mut duplicate_device = rows.clone();
+        duplicate_device.push(json!({"id":66,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":40,"device.api":"bluez5"}}}));
+        failures.push(duplicate_device);
+        let mut duplicate_port = rows.clone();
+        duplicate_port.push(json!({"id":66,"type":"PipeWire:Interface:Port","info":{"props":{"object.serial":60,"node.id":77,"port.direction":"in","audio.channel":"FL"}}}));
+        failures.push(duplicate_port);
+        let mut duplicate_owner = rows.clone();
+        duplicate_owner.push(json!({"id":66,"type":"PipeWire:Interface:Client","info":{"props":{"object.serial":80,"pipewire.sec.pid":999}}}));
+        failures.push(duplicate_owner);
+        let mut torn_sink = rows.clone();
+        torn_sink.push(json!({"id":66,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":660,
+            "node.name":"bluez_output.headset","media.class":"Audio/Sink","device.id":67}}}));
+        assert_eq!(classify(&torn_sink), Readback::Confirmed); // idle unresolved endpoint alone is not a bypass
+        torn_sink.push(json!({"id":68,"type":"PipeWire:Interface:Link","info":{
+            "output-node-id":77,"output-port-id":78,"input-node-id":66,"input-port-id":69,"state":"paused"}}));
+        failures.push(torn_sink);
+        for failed in failures {
+            let mut authority = RestoreAuthority::default();
+            authority.published();
+            assert_eq!(authority.observe(classify(&failed)), Readback::Revoked);
+            assert!(authority.release_target(&plan,&active,44,Some(&inlet),Some(&outlet)).is_none());
+        }
+        // A fresh user request can bind the new output after the retired nodes
+        // are gone; it never inherits the old plan or touches speaker gains.
+        let mut next = graph_rows();
+        next[2]["metadata"][0]["value"]["name"] = json!("bluez_output.headset");
+        next[2]["metadata"][1]["value"]["name"] = json!("bluez_output.headset");
+        next[3]["info"]["props"]["device.api"] = json!("bluez5");
+        next[3]["info"]["props"]["object.serial"] = json!(400);
+        next[4]["info"]["props"]["node.name"] = json!("bluez_output.headset");
+        next[4]["info"]["props"]["object.serial"] = json!(500);
+        let next = Plan::new(&graph(&next,"bluez_output.headset").unwrap(),"new-headset").unwrap();
+        assert_eq!(next.target.node.serial,500);
+        assert_eq!(next.target.device_serial,400);
+        assert_ne!(next.inlet,plan.inlet);
+        assert!(!Plan::route_args(&next.inlet).unwrap().iter().any(|arg|
+            arg.contains("volume") || arg.contains("mute") || arg.contains("configured")));
     }
 
     #[test]

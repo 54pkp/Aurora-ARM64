@@ -101,7 +101,10 @@ fn description(actual: Observed, supported: bool, active_visit: bool) -> String 
         else if actual.pending { Some(t!("Pending").to_owned()) }
         else { match actual.failure {
             Some(MonoFailure::Activation) => Some(format!("{} · {}", t!("Failed"), t!("Try again"))),
-            Some(MonoFailure::Readback | MonoFailure::Cleanup) => Some(t!("Readback unavailable").to_owned()),
+            // An old endpoint has lost its receipt. Retry is a fresh
+            // explicit request against current output, not an auto-restore.
+            Some(MonoFailure::Readback) => Some(format!("{} · {}", t!("Readback unavailable"), t!("Try again"))),
+            Some(MonoFailure::Cleanup) => Some(t!("Readback unavailable").to_owned()),
             None => None,
         } };
     status.map_or_else(|| note.to_owned(), |status| format!("{note} · {status}"))
@@ -185,6 +188,27 @@ mod tests {
         let pending_off = gate.present(Some(visit()), 8, disabling, false, false).unwrap();
         assert!(pending_off.actual.enabled);
         assert_eq!(gate.accept(pending_off, disabling, true), None);
+    }
+
+    #[test]
+    fn w52_m24t_headset_failure_retires_old_ui_and_requires_fresh_retry() {
+        let mut gate = EdgeFence::default();
+        let on = Observed { enabled: true, input_epoch: 2, ..Default::default() };
+        gate.present(Some(visit()),1,on,false,false);
+        let before = gate.present(Some(visit()),2,on,true,true).unwrap();
+        let withdrawing = Observed { pending: true, input_epoch: 3, ..Default::default() };
+        let gone = gate.present(Some(visit()),3,withdrawing,true,false).unwrap();
+        assert!(!gone.actual.enabled && gone.blocked);
+        assert_eq!(gate.accept(before,withdrawing,true),None);
+        let failed = Observed { failure: Some(MonoFailure::Readback), input_epoch: 3, ..Default::default() };
+        let release = gate.present(Some(visit()),4,failed,false,true).unwrap();
+        assert!(release.blocked);
+        assert_eq!(gate.accept(release,failed,true),None);
+        assert!(description(failed,true,true).contains(t!("Try again")));
+        gate.present(Some(visit()),5,failed,false,false);
+        let fresh = gate.present(Some(visit()),6,failed,false,false).unwrap();
+        assert_eq!(gate.accept(fresh,failed,true),Some(true));
+        assert_eq!(gate.accept(fresh,failed,true),None);
     }
 
     #[test]
