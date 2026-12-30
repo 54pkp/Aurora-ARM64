@@ -519,6 +519,104 @@ enum View {
     Cart,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FullSearchKey {
+    term: String,
+    owner: model::SteamId,
+    login: u64,
+    connection: Option<u64>,
+    connection_floor: u64,
+    locale: (String, String),
+    wallet: Option<i32>,
+    platform: u8,
+    descriptors: Vec<u32>,
+    tags: RecommendationPreference,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FullTarget { App(AppId), Retry }
+
+#[derive(Clone)]
+struct FullPaint {
+    visit: u64,
+    frame: u64,
+    targets: Vec<FullTarget>,
+    visible: HashSet<FullTarget>,
+}
+
+struct FullSearchRead {
+    key: FullSearchKey,
+    native_visit: Option<u64>,
+    generation: u64,
+    slot: Shared<platform_filter::FullSearchPage>,
+    rated: HashSet<AppId>,
+    focus: Option<FullTarget>,
+    painted: Option<FullPaint>,
+}
+
+#[derive(Clone)]
+struct FullNativeInput {
+    term: String,
+    owner: model::SteamId,
+    login: u64,
+    visit: u64,
+    depth: usize,
+    frame: u64,
+    active: bool,
+    restricted: bool,
+    dir: Option<crate::bigpicture::Dir>,
+    confirm: bool,
+}
+
+#[derive(Clone)]
+struct FullReturnAnchor {
+    key: FullSearchKey,
+    visit: u64,
+    depth: usize,
+    app: AppId,
+    child_seen: bool,
+}
+
+fn full_return_after_route(mut a: FullReturnAnchor, term: Option<&str>, child: Option<AppId>,
+    owner: model::SteamId, login: u64, visit: u64, depth: usize, restricted: bool) -> Option<FullReturnAnchor> {
+    if restricted || a.key.owner != owner || a.key.login != login { return None; }
+    if child == Some(a.app) && depth == a.depth + 1 {
+        a.child_seen = true;
+        Some(a)
+    } else if term == Some(a.key.term.as_str()) && depth == a.depth && (a.visit == visit || a.child_seen) {
+        Some(a)
+    } else { None }
+}
+
+fn full_native_key() -> egui::Id { egui::Id::unique("bp-store-full-search-native") }
+fn full_return_key() -> egui::Id { egui::Id::unique("bp-store-full-search-return") }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullEmpty { Loading, Failed, Filtered, Empty }
+fn full_empty(source_had_hits: bool, source_zero: bool, unknown: bool,
+    waiting: bool, filtered: bool) -> FullEmpty {
+    if waiting { FullEmpty::Loading }
+    else if unknown || (!source_had_hits && !source_zero) { FullEmpty::Failed }
+    else if filtered || source_had_hits { FullEmpty::Filtered }
+    else { FullEmpty::Empty }
+}
+
+fn full_target_after_move(targets: &[FullTarget], focus: Option<FullTarget>,
+    dir: crate::bigpicture::Dir) -> Option<FullTarget> {
+    let i = focus.and_then(|target| targets.iter().position(|row| *row == target));
+    match dir {
+        crate::bigpicture::Dir::Up => i.map_or_else(|| targets.first().copied(), |i| targets.get(i.saturating_sub(1)).copied()),
+        crate::bigpicture::Dir::Down => i.map_or_else(|| targets.first().copied(), |i| targets.get((i+1).min(targets.len().saturating_sub(1))).copied()),
+        _ => focus,
+    }
+}
+
+fn full_confirm_target(previous: Option<&HashSet<FullTarget>>, target: FullTarget,
+    fully_visible: bool, focused: bool) -> bool {
+    fully_visible && focused && previous.is_some_and(|v| v.contains(&target))
+}
+
 pub struct Store {
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
@@ -597,6 +695,8 @@ pub struct Store {
     demo_wish_removed: HashSet<AppId>,
     demo_wish_added: Vec<(AppId, u64)>,
     search: Option<(View, Shared<Arc<[Item]>>)>,
+    full_search: Option<FullSearchRead>,
+    full_search_generation: u64,
     view: View,
     hero: usize,
     hero_changed: f64,
@@ -757,6 +857,8 @@ impl Store {
             native_search: None,
             native_search_generation: 0,
             search: None,
+            full_search: None,
+            full_search_generation: 0,
             view: View::Home,
             hero: 0,
             hero_changed: 0.0,
@@ -803,6 +905,7 @@ impl Store {
         self.page_starts = vec![0];
         self.page_filters = None;
         self.search = None;
+        self.full_search = None;
         self.tv_search = None;
         self.retire_native_search();
         let open = self.suggest.open;
@@ -1120,6 +1223,7 @@ impl Store {
         self.tv_search = None;
         self.retire_native_search();
         self.search = None;
+        self.full_search = None;
         let open = self.suggest.open;
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
@@ -1179,6 +1283,7 @@ impl Store {
         {
             self.front = None;
         }
+        self.full_search = None;
         if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.search = None;
         }
@@ -1338,6 +1443,7 @@ impl Store {
 
     pub(super) fn start_search(&mut self, q: String) {
         self.search = None;
+        self.full_search = None;
         self.open(View::Search(q));
     }
 
@@ -1424,6 +1530,7 @@ impl Store {
     /// A developer's or publisher's games, like their store page.
     fn open_creator(&mut self, kind: &str, name: &str) {
         self.search = None;
+        self.full_search = None;
         self.open(View::Creator(kind.to_string(), name.to_string()));
     }
 
@@ -2020,7 +2127,8 @@ impl Extension for Store {
         if matches!(event,client::Event::Wallet{..}|client::Event::AccountInfo{..}) {
             // Observe market boundaries while a wishlist batch exists, not
             // only on its next paint. A -> B -> A cannot inherit that quote.
-            if self.wish_items.is_some() { let _ = self.sync_locale(ctx); }
+            if self.wish_items.is_some() || self.full_search.is_some() { let _ = self.sync_locale(ctx); }
+            if self.full_search.as_ref().is_some_and(|read| read.key.wallet != ctx.state.wallet.map(|wallet| wallet.1)) { self.full_search = None; }
             self.reconcile_native_shelf_market(ctx);
         }
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
@@ -2360,7 +2468,7 @@ impl Extension for Store {
                         match view {
                             View::Home => self.home(ui, &t, ctx),
                             View::Section(id) => self.section(ui, &t, &id),
-                            View::Search(q) => self.search_results(ui, &t, &t!("Results for “{q}”", q = q)),
+                            View::Search(q) => self.full_search_results(ui, &t, ctx, &q),
                             View::Creator(kind, name) => {
                                 let title = if kind == "publisher" { t!("Published by {name}", name = name) } else { t!("Developed by {name}", name = name) };
                                 self.search_results(ui, &t, &title)
@@ -2400,6 +2508,7 @@ impl Extension for Store {
                     self.hidden.insert(*id);
                 }
                 self.retire_native_search();
+                self.full_search = None;
                 self.invalidate_native_shelf();
                 self.bump_cart_titles();
             }
@@ -2443,6 +2552,7 @@ impl Extension for Store {
             self.bump_cart_titles();
         }
         if self.hidden != excluded {
+            self.full_search = None;
             self.home_platforms.retire();
             self.micro.stop();
             self.retire_native_search();
@@ -2546,7 +2656,9 @@ impl Store {
         if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
             self.open(View::Points);
         }
-        if let Some((view, _)) = &self.search {
+        let search_view = self.search.as_ref().map(|(view, _)| view.clone())
+            .or_else(|| self.full_search.as_ref().map(|read| View::Search(read.key.term.clone())));
+        if let Some(view) = search_view.as_ref() {
             let label = match view {
                 View::Creator(_, name) => name.clone(),
                 View::Search(q) => format!("“{q}”"),
@@ -3167,7 +3279,6 @@ impl Store {
         }
         let api = self.api.clone();
         let slot = match self.view.clone() {
-            View::Search(q) => self.fetch(async move { api.search(&q).await.map(Arc::from) }),
             View::Creator(kind, name) => {
                 self.fetch(async move { api.creator(&kind, &name).await.map(Arc::from) })
             }
@@ -3188,6 +3299,249 @@ impl Store {
         }
     }
 
+    fn full_search_key(&mut self, ctx: &Ctx, term: &str) -> FullSearchKey {
+        let tags = match self.native_search_tag_ids(ctx) {
+            Some(ids) => RecommendationPreference::Known(ids),
+            None if self.recommendation_preference != RecommendationPreference::Public => RecommendationPreference::Awaiting,
+            None => RecommendationPreference::Public,
+        };
+        FullSearchKey { term: term.to_owned(), owner: ctx.state.steam_id, login: ctx.state.launch_epoch,
+            connection: ctx.state.connection_attempt, connection_floor: ctx.state.connection_attempt_floor,
+            locale: self.locale.clone(), wallet: ctx.state.wallet.map(|wallet| wallet.1),
+            platform: self.api.selection.mask(), descriptors: self.hidden.iter().copied().collect(),
+            tags, revision: ctx.state.store_preferences_revision }
+    }
+
+    /// Exact store search route only. The outer page owns B, app navigation,
+    /// PIN and every other Store surface as before.
+    pub(crate) fn route_native_full_search_input(ctx: &egui::Context, term: Option<&str>,
+        child: Option<AppId>, owner: model::SteamId, login: u64, visit: u64, depth: usize,
+        active: bool, restricted: bool, presses: &mut Vec<(crate::bigpicture::Press, bool)>)
+    {
+        use crate::bigpicture::Press;
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if let Some(a) = d.get_temp::<FullReturnAnchor>(full_return_key()) {
+                if let Some(a) = full_return_after_route(a,term,child,owner,login,visit,depth,restricted) {
+                    d.insert_temp(full_return_key(),a);
+                } else {
+                    d.remove::<FullReturnAnchor>(full_return_key());
+                }
+            }
+            d.remove::<FullNativeInput>(full_native_key());
+        });
+        let Some(term) = term else { return; };
+        let covered = presses.iter().any(|(p,_)| matches!(p, Press::Guide | Press::QuickAccess | Press::ToggleOsk | Press::Start));
+        let owns = active && !restricted && !covered;
+        let back = presses.iter().any(|(p,_)| *p == Press::B);
+        let active = owns && !back;
+        let dir = active.then(|| presses.iter().rev().find_map(|(p,_)|
+            if let Press::Move(dir) = *p { Some(dir) } else { None })).flatten();
+        let confirm = active && matches!(presses.as_slice(), [(Press::A, _)]);
+        // Keep B with the outer stack, but drain coincident A/Move so a
+        // returning/underlying page cannot inherit the result-list press.
+        if owns || restricted && !covered {
+            presses.retain(|(p,_)| !matches!(p, Press::Move(_) | Press::A));
+        }
+        ctx.data_mut(|d| d.insert_temp(full_native_key(), FullNativeInput {
+            term: term.to_owned(), owner, login, visit, depth, frame, active, restricted, dir, confirm,
+        }));
+    }
+
+    fn ensure_full_search<F>(&mut self, key: &FullSearchKey, native_visit: Option<u64>,
+        fetch: impl FnOnce(PlatformCatalog, String, Vec<u32>) -> F)
+    where F: Future<Output=store::Result<platform_filter::FullSearchPage>> + Send + 'static {
+        if self.full_search.as_ref().is_some_and(|read| &read.key == key && read.native_visit == native_visit) { return; }
+        let slot = self.fetch(fetch(self.api.clone(), key.term.clone(), key.descriptors.clone()));
+        self.full_search_generation = self.full_search_generation.wrapping_add(1);
+        self.full_search = Some(FullSearchRead { key: key.clone(), native_visit, generation: self.full_search_generation,
+            slot, rated: HashSet::new(), focus: None, painted: None });
+    }
+
+    fn current_full_search_result(&self, key: &FullSearchKey, native_visit: Option<u64>) -> Option<Result<platform_filter::FullSearchPage,String>> {
+        let read = self.full_search.as_ref().filter(|read| &read.key == key && read.native_visit == native_visit)?;
+        if self.view != View::Search(key.term.clone()) { return None; }
+        match &*read.slot.lock().unwrap() {
+            Load::Loading => None, Load::Ready(page) => Some(Ok(page.clone())), Load::Failed(err) => Some(Err(err.clone())),
+        }
+    }
+
+    fn project_full_search_rows(&mut self,key:&FullSearchKey,read:&mut FullSearchRead,
+        mut result: platform_filter::FullSearchPage) -> (Vec<Item>,FullEmpty) {
+        let mut rows=Vec::new();
+        let tag_unknown = match &key.tags {
+            RecommendationPreference::Known(tags) => result.page.project_account_excluded_tags(tags),
+            _ => false,
+        };
+        let mut known_filtered = result.source_had_hits && result.page.items.is_empty() && !tag_unknown;
+        let mut unknown = tag_unknown || result.platform_unknown;
+        let mut rating_unknown = false;
+        let mut seen = HashSet::new();
+        for item in result.page.items {
+            let id = item.app_id;
+            if id == 0 || !seen.insert(id) { continue; }
+            // At most one classification request for a missing row in
+            // this read, including while the shared batch is in flight.
+            let rating = if !self.hidden.is_empty() && read.rated.contains(&id)
+                && !self.allowed.contains(&id) && !self.ratings.lock().unwrap().contains_key(&id) {
+                None
+            } else {
+                let rating = self.safe(id);
+                if rating.is_none() { read.rated.insert(id); }
+                rating
+            };
+            match rating {
+                Some(true) => rows.push(item),
+                Some(false) => known_filtered = true,
+                None => { unknown = true; rating_unknown = true; },
+            }
+        }
+        let waiting = rating_unknown && (!self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap());
+        let filter_active = !key.descriptors.is_empty() || key.platform != 0
+            || matches!(&key.tags, RecommendationPreference::Known(tags) if !tags.is_empty());
+        let state = full_empty(result.source_had_hits,result.source_zero,unknown,waiting,known_filtered || filter_active);
+        (rows,state)
+    }
+
+    fn full_search_results(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx, term: &str) {
+        w::page_title(ui, t, &t!("Results for “{q}”", q = term), None);
+        let native = ui.ctx().data(|d| d.get_temp::<FullNativeInput>(full_native_key()))
+            .filter(|n| n.frame == ui.ctx().cumulative_frame_nr());
+        if native.as_ref().is_some_and(|n| n.term != term || n.owner != ctx.state.steam_id
+            || n.login != ctx.state.launch_epoch) {
+            self.full_search = None;
+            w::loading(ui,t,t!("Searching…"));
+            return;
+        }
+        if native.as_ref().is_some_and(|n| n.restricted) {
+            self.full_search = None;
+            w::empty(ui,t,icons::WARNING,t!("Restricted by Family View PIN"),"");
+            return;
+        }
+        if !ctx.state.online() {
+            self.full_search = None;
+            w::empty(ui,t,icons::WARNING,t!("Search failed"),t!("Offline"));
+            return;
+        }
+        if native.is_some() && (ctx.state.phase != client::state::Phase::LoggedIn
+            || ctx.state.steam_id == 0 || ctx.state.launch_epoch == 0
+            || ctx.state.store_preferences_connection().is_none()) {
+            self.full_search = None;
+            w::loading(ui,t,t!("Searching…"));
+            return;
+        }
+        let key = self.full_search_key(ctx, term);
+        if key.tags == RecommendationPreference::Awaiting {
+            self.full_search = None;
+            w::loading(ui,t,t!("Searching…"));
+            return;
+        }
+        let native_visit = native.as_ref().map(|n| n.visit);
+        self.ensure_full_search(&key, native_visit, |api,q,excluded| async move { api.full_search(&q,&excluded).await });
+        let result = self.current_full_search_result(&key,native_visit);
+        let mut read = self.full_search.take().expect("current scoped full search");
+        let (rows,state) = match result {
+            Some(Ok(result)) => self.project_full_search_rows(&key,&mut read,result),
+            Some(Err(_)) => (Vec::new(),FullEmpty::Failed),
+            None => (Vec::new(),FullEmpty::Loading),
+        };
+        let retry = state != FullEmpty::Loading || !rows.is_empty();
+        let mut targets = Vec::new();
+        if retry { targets.push(FullTarget::Retry); }
+        targets.extend(rows.iter().map(|item| FullTarget::App(item.app_id)));
+        let active = native.as_ref().is_some_and(|n| n.active && n.owner == key.owner && n.login == key.login)
+            && ui.is_enabled() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+        let stable = native.as_ref().zip(read.painted.as_ref()).is_some_and(|(n,paint)|
+            n.visit == paint.visit && paint.frame.checked_add(1) == Some(n.frame) && paint.targets == targets);
+        if !read.focus.is_some_and(|target| targets.contains(&target)) {
+            read.focus = rows.first().map(|item| FullTarget::App(item.app_id)).or_else(|| targets.first().copied());
+        }
+        // An exact child return may survive a fresh read, but only the
+        // current same-key row owns it. Missing/filtered AppID falls back
+        // to a safe current target, never the previous row ordinal.
+        let returning = native.as_ref().and_then(|n| ui.ctx().data(|d| d.get_temp::<FullReturnAnchor>(full_return_key()))
+            .filter(|a| a.child_seen && a.depth == n.depth && a.key.term == term));
+        let mut reveal = false;
+        if let Some(a) = returning.as_ref().filter(|_| !targets.is_empty()) {
+            if a.key == key && targets.contains(&FullTarget::App(a.app)) {
+                read.focus = Some(FullTarget::App(a.app));
+            } else { read.focus = retry.then_some(FullTarget::Retry); }
+            reveal = true;
+            ui.ctx().data_mut(|d| d.remove::<FullReturnAnchor>(full_return_key()));
+        }
+        if stable && active {
+            if let Some(dir) = native.as_ref().and_then(|n| n.dir) {
+                read.focus = full_target_after_move(&targets, read.focus, dir);
+                reveal = true;
+            }
+        }
+        let confirm = active && stable && returning.is_none() && native.as_ref().is_some_and(|n| n.confirm)
+            && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+        let previously_visible = read.painted.as_ref().map(|p| &p.visible);
+        let mut visible = HashSet::new();
+        let mut picked = None;
+        let mut retry_clicked = false;
+        if rows.is_empty() {
+            match state {
+                FullEmpty::Loading => w::loading(ui,t,t!("Searching…")),
+                FullEmpty::Failed => w::empty(ui,t,icons::WARNING,t!("Search failed"),t!("Try a different name.")),
+                FullEmpty::Filtered => w::empty(ui,t,icons::SEARCH,t!("No results"),t!("No items match your filters.")),
+                FullEmpty::Empty => w::empty(ui,t,icons::SEARCH,t!("No results"),t!("Try a different name.")),
+            };
+        }
+        if retry {
+                let r = ui.push_id(("full-search-retry",read.generation,native.as_ref().map(|n|n.visit)), |ui|
+                    w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Md)).inner;
+                let fully_visible = ui.clip_rect().contains_rect(r.rect);
+                if fully_visible { visible.insert(FullTarget::Retry); }
+                if native.is_some() && read.focus == Some(FullTarget::Retry) {
+                    ui.painter().rect_stroke(r.rect,t.corner(),egui::Stroke::new(2.0,t.accent),egui::StrokeKind::Inside);
+                    if reveal || confirm && !fully_visible { ui.scroll_to_rect(r.rect,Some(Align::Center)); }
+                }
+                retry_clicked = returning.is_none() && (native.is_none() || active) && fully_visible && (r.clicked()
+                    || confirm && full_confirm_target(previously_visible,FullTarget::Retry,fully_visible,read.focus == Some(FullTarget::Retry)));
+        }
+        for item in &rows {
+            let target = FullTarget::App(item.app_id);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),84.0),Sense::hover());
+            let id = ui.make_persistent_id(("store-full-search",read.generation,native.as_ref().map(|n|n.visit),item.app_id));
+            let resp = ui.interact(rect,id,Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let focused = native.is_some() && read.focus == Some(target);
+            let fully_visible = ui.clip_rect().contains_rect(rect);
+            if fully_visible { visible.insert(target); }
+            self.paint_search_result_row(ui,t,item,rect,&resp);
+            if focused {
+                ui.painter().rect_stroke(rect,t.corner(),egui::Stroke::new(2.0,t.accent),egui::StrokeKind::Inside);
+                if reveal || confirm && !fully_visible { ui.scroll_to_rect(rect,Some(Align::Center)); }
+                if confirm && fully_visible && !previously_visible.is_some_and(|v| v.contains(&target)) {
+                    ui.scroll_to_rect(rect,Some(Align::Center));
+                }
+            }
+            if returning.is_none() && (native.is_none() || active) && fully_visible && (resp.clicked()
+                || confirm && full_confirm_target(previously_visible,target,fully_visible,focused)) {
+                picked = Some(item.app_id);
+            }
+            ui.add_space(8.0);
+        }
+        read.painted = native.as_ref().filter(|_| active).map(|n| FullPaint {
+            visit:n.visit,frame:n.frame,targets,visible,
+        });
+        if retry_clicked {
+            self.full_search = None;
+            ui.ctx().request_repaint();
+        } else {
+            self.full_search = Some(read);
+            if let Some(app) = picked {
+                if let Some(n) = native.as_ref() {
+                    ui.ctx().data_mut(|d| d.insert_temp(full_return_key(),FullReturnAnchor {
+                        key,visit:n.visit,depth:n.depth,app,child_seen:false,
+                    }));
+                }
+                self.open(View::App(app));
+            }
+        }
+    }
+
     fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
         w::page_title(ui, t, title, None);
         self.ensure_search();
@@ -3203,25 +3557,7 @@ impl Store {
                 }
                 for item in &v {
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click());
-                    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-                    ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
-                    let img = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(137.0, 64.0));
-                    w::image_or_skeleton(ui, t, img, &item.header, t.corner_small());
-                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(img.right() + 16.0, rect.top()), rect.max - vec2(16.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-                    c.vertical(|ui| {
-                        ui.add_space(18.0);
-                        ui.label(w::text_semibold(&item.name, 16.0, t.text));
-                        if item.windows {
-                            ui.label(w::text(icons::WINDOWS, 13.0, t.text_faint));
-                        }
-                    });
-                    c.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.owned.contains(&item.app_id) {
-                            w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
-                        } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
-                            w::price_tag(ui, t, &label, original.as_deref(), discount);
-                        }
-                    });
+                    self.paint_search_result_row(ui,t,item,rect,&resp);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.open(View::App(item.app_id));
                     }
@@ -3229,6 +3565,28 @@ impl Store {
                 }
             }
         }
+    }
+
+    fn paint_search_result_row(&self, ui: &mut Ui, t: &Theme, item: &Item, rect: Rect, resp: &egui::Response) {
+        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+        ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
+        let img = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(137.0, 64.0));
+        w::image_or_skeleton(ui, t, img, &item.header, t.corner_small());
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(img.right() + 16.0, rect.top()), rect.max - vec2(16.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        c.vertical(|ui| {
+            ui.add_space(18.0);
+            ui.label(w::text_semibold(&item.name, 16.0, t.text));
+            if item.windows {
+                ui.label(w::text(icons::WINDOWS, 13.0, t.text_faint));
+            }
+        });
+        c.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if self.owned.contains(&item.app_id) {
+                w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
+            } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
+                w::price_tag(ui, t, &label, original.as_deref(), discount);
+            }
+        });
     }
 
     fn app_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
@@ -4285,6 +4643,7 @@ impl Store {
             self.home_platforms.retire();
             self.micro.stop();
             self.retire_native_search();
+            self.full_search = None;
             self.invalidate_native_shelf();
             self.bump_cart_titles();
         }
@@ -5348,23 +5707,110 @@ mod tests {
         assert!(store.query.is_none() && store.query_view.is_none());
     }
 
+    fn full_key_fixture(store: &super::Store, term: &str) -> super::FullSearchKey {
+        super::FullSearchKey { term: term.into(), owner: 7, login: 8, connection: None,
+            connection_floor: 2, locale: store.locale.clone(), wallet: Some(1), platform: 0,
+            descriptors: vec![], tags: super::RecommendationPreference::Known(std::sync::Arc::from([])), revision: 1 }
+    }
+
+    #[test]
+    fn m26l_full_search_empty_and_app_focus_are_evidence_bound() {
+        use super::{FullEmpty::*,FullTarget::*,full_empty,full_target_after_move,full_confirm_target};
+        use crate::bigpicture::Dir;
+        assert_eq!(full_empty(false,true,false,false,false),Empty);
+        assert_eq!(full_empty(true,false,false,false,true),Filtered);
+        assert_eq!(full_empty(true,false,true,true,true),Loading);
+        assert_eq!(full_empty(true,false,true,false,true),Failed);
+        assert_eq!(full_empty(false,false,false,false,false),Failed);
+        let targets=[Retry,App(7),App(9)];
+        assert_eq!(full_target_after_move(&targets,Some(App(7)),Dir::Down),Some(App(9)));
+        assert_eq!(full_target_after_move(&targets,Some(App(7)),Dir::Up),Some(Retry));
+        let prior=std::collections::HashSet::from([App(7)]);
+        assert!(full_confirm_target(Some(&prior),App(7),true,true));
+        assert!(!full_confirm_target(Some(&prior),App(9),true,true));
+        assert!(!full_confirm_target(Some(&prior),App(7),false,true));
+        assert!(!full_confirm_target(Some(&prior),App(7),true,false));
+    }
+
+    #[test]
+    fn m26l_full_search_real_decoder_combines_current_tag_and_descriptor_evidence() {
+        use super::{FullEmpty,RecommendationPreference,platform_filter::FullSearchPage};
+        let (_rt,mut store)=offline_store();
+        store.hidden.insert(3);
+        let mut key=full_key_fixture(&store,"same");
+        key.descriptors=vec![3];
+        key.tags=RecommendationPreference::Known(std::sync::Arc::from([7]));
+        store.ensure_full_search(&key,Some(1),|_,_,_|std::future::pending());
+        let mut read=store.full_search.take().unwrap();
+        let response=serde_json::json!({"response":{"metadata":{"total_matching_records":3},
+            "store_items":[
+                {"id":17,"appid":17,"item_type":0,"name":"A","tags":[{"tagid":7}]},
+                {"id":18,"appid":18,"item_type":0,"name":"B","tags":[{"tagid":11}]},
+                {"id":19,"appid":19,"item_type":0,"name":"C","tags":[{"tagid":11}]}
+            ]}}).to_string();
+        let page=store::query::decode_suggestion_response(response.as_bytes(),50).unwrap().0;
+        let candidate=FullSearchPage{page,source_had_hits:true,source_zero:false,platform_unknown:false};
+        {
+            let mut ratings=store.ratings.lock().unwrap();
+            ratings.insert(17,vec![1]);
+            ratings.insert(18,vec![3]);
+            ratings.insert(19,vec![1]);
+        }
+        let (rows,_)=store.project_full_search_rows(&key,&mut read,candidate.clone());
+        assert_eq!(rows.iter().map(|item|item.app_id).collect::<Vec<_>>(),[19]);
+        store.ratings.lock().unwrap().insert(19,vec![3]);
+        let (rows,state)=store.project_full_search_rows(&key,&mut read,candidate.clone());
+        assert!(rows.is_empty());
+        assert_eq!(state,FullEmpty::Filtered);
+        store.ratings.lock().unwrap().remove(&19);
+        let (rows,state)=store.project_full_search_rows(&key,&mut read,candidate);
+        assert!(rows.is_empty());
+        assert_eq!(state,FullEmpty::Loading);
+        let unknown=FullSearchPage{page:Default::default(),source_had_hits:true,source_zero:false,platform_unknown:true};
+        let (rows,state)=store.project_full_search_rows(&key,&mut read,unknown);
+        assert!(rows.is_empty());
+        assert_eq!(state,FullEmpty::Failed);
+    }
+
+    #[test]
+    fn m26l_native_search_return_observes_exact_child_and_never_consumes_back() {
+        use super::{FullReturnAnchor,FullNativeInput,full_return_key,full_native_key};
+        use crate::bigpicture::{Dir,Press};
+        let (_rt,store)=offline_store();
+        let ctx=egui::Context::default();
+        let key=full_key_fixture(&store,"same");
+        let mut input=vec![(Press::B,false),(Press::A,false),(Press::Move(Dir::Down),false)];
+        super::Store::route_native_full_search_input(&ctx,Some("same"),None,7,8,1,4,true,false,&mut input);
+        assert_eq!(input,vec![(Press::B,false)]);
+        assert!(!ctx.data(|d|d.get_temp::<FullNativeInput>(full_native_key()).unwrap()).confirm);
+        ctx.data_mut(|d|d.insert_temp(full_return_key(),FullReturnAnchor{key:key.clone(),visit:1,depth:4,app:99,child_seen:false}));
+        super::Store::route_native_full_search_input(&ctx,None,Some(99),7,8,2,5,true,false,&mut Vec::new());
+        assert!(ctx.data(|d|d.get_temp::<FullReturnAnchor>(full_return_key()).unwrap()).child_seen);
+        super::Store::route_native_full_search_input(&ctx,Some("same"),None,7,8,3,4,true,false,&mut Vec::new());
+        assert!(ctx.data(|d|d.get_temp::<FullReturnAnchor>(full_return_key())).is_some());
+        super::Store::route_native_full_search_input(&ctx,Some("same"),None,8,8,4,4,true,false,&mut Vec::new());
+        assert!(ctx.data(|d|d.get_temp::<FullReturnAnchor>(full_return_key())).is_none());
+    }
+
     #[test]
     fn locale_change_invalidates_results_and_keeps_creator_search_distinct() {
         let (_rt, mut store) = offline_store();
         store.start_search("developer:雪".into());
-        assert!(store.search.is_none());
+        assert!(store.search.is_none() && store.full_search.is_none());
         store.sync_locale_to("jp".into());
-        store.ensure_search();
-        let (view, pending) = store.search.as_ref().unwrap().clone();
-        assert!(view == View::Search("developer:雪".into()));
-        store.ensure_search();
-        assert!(std::sync::Arc::ptr_eq(&store.search.as_ref().unwrap().1, &pending));
+        let jp = full_key_fixture(&store,"developer:雪");
+        store.ensure_full_search(&jp, None, |_,_,_| std::future::pending());
+        let pending = store.full_search.as_ref().unwrap().slot.clone();
+        assert_eq!(store.full_search.as_ref().unwrap().key,jp);
+        store.ensure_full_search(&jp, None, |_,_,_| std::future::pending());
+        assert!(std::sync::Arc::ptr_eq(&store.full_search.as_ref().unwrap().slot, &pending));
         store.sync_locale_to("cn".into());
-        assert!(store.search.is_none());
-        store.ensure_search();
-        assert!(!std::sync::Arc::ptr_eq(&store.search.as_ref().unwrap().1, &pending));
+        assert!(store.search.is_none() && store.full_search.is_none());
+        let cn = full_key_fixture(&store,"developer:雪");
+        store.ensure_full_search(&cn, None, |_,_,_| std::future::pending());
+        assert!(!std::sync::Arc::ptr_eq(&store.full_search.as_ref().unwrap().slot,&pending));
         store.open_creator("developer", "雪");
-        assert!(store.search.is_none());
+        assert!(store.search.is_none() && store.full_search.is_none());
         store.ensure_search();
         assert!(store.search.unwrap().0 == View::Creator("developer".into(), "雪".into()));
     }
@@ -5454,7 +5900,8 @@ mod tests {
         store.free_pending.insert(570, super::FreeAttempt { owner: state.steam_id, epoch: state.launch_epoch, start_turn: 1, started: std::time::Instant::now() });
         store.wish.pending = Some(vec![570]);
         store.start_search("hades".into());
-        store.ensure_search();
+        let key=full_key_fixture(&store,"hades");
+        store.ensure_full_search(&key, None, |_,_,_| std::future::pending());
         let ready_slot = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(
             std::sync::Arc::new(super::Details { app_id: 10, name: "Cached".into(), ..Default::default() }),
         )));
@@ -5469,7 +5916,7 @@ mod tests {
         assert!(!store.discovery_wait && store.discovery_skip.is_none());
         assert!(store.free_pending.is_empty());
         assert!(store.wish.pending.is_none() && !store.wish.heart_pending);
-        assert!(store.search.is_none());
+        assert!(store.search.is_none() && store.full_search.is_none());
         assert!(store.details.contains_key(&10));
         assert!(!store.details.contains_key(&20));
 
@@ -5612,52 +6059,56 @@ mod tests {
         let login = client::Event::LoggedIn { steam_id: 9, account: "bob".into() };
         state.apply(&login);
         store.start_search("old".into());
+        let key=full_key_fixture(&store,"old");
+        store.ensure_full_search(&key, None, |_,_,_| std::future::pending());
         store.free_pending.insert(55, super::FreeAttempt { owner: state.steam_id, epoch: state.launch_epoch, start_turn: 1, started: std::time::Instant::now() });
         run_event(&mut store, &state, &login);
-        assert!(store.view == View::Home && store.search.is_none() && store.free_pending.is_empty());
+        assert!(store.view == View::Home && store.search.is_none() && store.full_search.is_none() && store.free_pending.is_empty());
     }
 
     #[test]
     fn stale_async_responses_never_overwrite_replaced_search_or_mismatched_detail_view() {
         let (rt, mut store) = offline_store();
-        let (tx_old, rx_old) = tokio::sync::oneshot::channel::<store::Result<std::sync::Arc<[super::Item]>>>();
-        let (tx_new, rx_new) = tokio::sync::oneshot::channel::<store::Result<std::sync::Arc<[super::Item]>>>();
-
+        type FullPage = super::platform_filter::FullSearchPage;
+        let (tx_old, rx_old) = tokio::sync::oneshot::channel::<store::Result<FullPage>>();
+        let (tx_new, rx_new) = tokio::sync::oneshot::channel::<store::Result<FullPage>>();
         store.view = View::Search("first".into());
-        let old_slot = store.fetch(async move { rx_old.await.unwrap() });
-        store.search = Some((View::Search("first".into()), old_slot.clone()));
-
-        // User switches to a new search before the first response arrives.
+        let first = full_key_fixture(&store,"first");
+        store.ensure_full_search(&first, None, |_,_,_| async move { rx_old.await.unwrap() });
+        let old_slot = store.full_search.as_ref().unwrap().slot.clone();
         store.view = View::Search("second".into());
-        // Mismatched cached key must not be exposed as the current search view.
-        assert!(store.current_search_items().is_none());
-
-        let new_slot = store.fetch(async move { rx_new.await.unwrap() });
-        store.search = Some((View::Search("second".into()), new_slot.clone()));
-        // Drop the local clone of old_slot so Store no longer owns it.
+        let second = full_key_fixture(&store,"second");
+        assert!(store.current_full_search_result(&first,None).is_none());
+        assert!(store.current_full_search_result(&second,None).is_none());
+        store.ensure_full_search(&second, None, |_,_,_| async move { rx_new.await.unwrap() });
         let old_weak = std::sync::Arc::downgrade(&old_slot);
         drop(old_slot);
         assert!(old_weak.upgrade().is_none());
-
-        // Deliver the stale response first, then the current response.
-        let item = |id, name: &str| super::Item {
-            app_id: id,
-            name: name.into(),
-            header: String::new(),
-            large: None,
-            price: store::Price::default(),
-            windows: true,
+        let page = |id, name: &str| FullPage {
+            page: store::query::SearchPage { items: vec![super::Item { app_id:id,name:name.into(),
+                header:String::new(),large:None,price:store::Price::default(),windows:true }], ..Default::default() },
+            source_had_hits:true,source_zero:false,platform_unknown:false,
         };
-        tx_old.send(Ok(std::sync::Arc::from(vec![item(1, "Stale")]))).unwrap();
-        tx_new.send(Ok(std::sync::Arc::from(vec![item(2, "Current")]))).unwrap();
+        assert!(tx_old.send(Ok(page(1,"Stale"))).is_ok());
+        assert!(tx_new.send(Ok(page(2,"Current"))).is_ok());
         rt.block_on(async {
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         });
-
-        let current = store.current_search_items().unwrap().unwrap();
-        assert_eq!(current.len(), 1);
-        assert_eq!((current[0].app_id, current[0].name.as_str()), (2, "Current"));
+        let current = store.current_full_search_result(&second,None).unwrap().unwrap().page.items;
+        assert_eq!(current.len(),1);
+        assert_eq!((current[0].app_id,current[0].name.as_str()),(2,"Current"));
+        // Same text / different current tag receipt cannot reuse a worker.
+        let mut tags_changed = second.clone();
+        tags_changed.tags = super::RecommendationPreference::Known(std::sync::Arc::from([17]));
+        let old_slot = store.full_search.as_ref().unwrap().slot.clone();
+        assert!(store.current_full_search_result(&tags_changed,None).is_none());
+        store.ensure_full_search(&tags_changed, None, |_,_,_| std::future::pending());
+        assert!(!std::sync::Arc::ptr_eq(&old_slot,&store.full_search.as_ref().unwrap().slot));
+        let older_visit = store.full_search.as_ref().unwrap().slot.clone();
+        store.ensure_full_search(&tags_changed, Some(99), |_,_,_| std::future::pending());
+        assert!(!std::sync::Arc::ptr_eq(&older_visit,&store.full_search.as_ref().unwrap().slot));
+        assert!(store.current_full_search_result(&tags_changed,None).is_none());
 
         // Bumping fetch_epoch (e.g. locale reset) also drops in-flight replies even if an Arc is held.
         let (tx_stale_epoch, rx_stale_epoch) = tokio::sync::oneshot::channel::<store::Result<u32>>();

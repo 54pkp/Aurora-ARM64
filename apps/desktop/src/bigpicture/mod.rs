@@ -11872,6 +11872,29 @@ impl BigPicture {
             crate::builtin::store::Store::route_native_points_input(&ctx,app.state.steam_id,
                 app.state.launch_epoch,self.page_focus_epoch,active,restricted,&mut presses);
         }
+        // Full native Store results are the exact search route only; the
+        // generic Embedded wheel/other pages and stack Back remain unchanged.
+        let full_store_term = match &page {
+            Page::Embedded(name, Some(arg)) if name == "store" && self.is_steam_skin() => arg.strip_prefix("search:"),
+            _ => None,
+        };
+        let full_store_child = match &page { Page::StoreApp(id) if self.is_steam_skin() => Some(*id), _ => None };
+        // The shared Store registry has moved to the App. A Back to the
+        // exact Embedded search must run its navigate callback again.
+        if full_store_child.is_some() && self.embedded.as_ref().is_some_and(|(name,arg)|
+            name == "store" && arg.as_deref().is_some_and(|a| a.starts_with("search:"))) {
+            self.embedded = None;
+        }
+        let full_store_restricted = self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store);
+        let full_store_active = full_store_term.is_some() && self.active && self.is_steam_skin() && !self.in_game()
+            && !drawer_open && !osk_active && !embedded_typing && !conflict_open && !activate_open
+            && !pin_open && !self.launch_dialog && self.menu.is_none() && !self.guide_chord_sheet
+            && !self.is_lock_screen_active() && handoff::focused(&ctx) && !app.exiting && !app.demo
+            && app.state.online() && app.state.phase == client::state::Phase::LoggedIn
+            && app.state.steam_id != 0 && app.state.launch_epoch != 0;
+        crate::builtin::store::Store::route_native_full_search_input(&ctx,full_store_term,full_store_child,
+            app.state.steam_id,app.state.launch_epoch,self.page_focus_epoch,self.stack.len(),
+            full_store_active,full_store_restricted,&mut presses);
         if family_owns_input {
             let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
             if !submodal && !embedded_typing && handoff::focused(&ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
