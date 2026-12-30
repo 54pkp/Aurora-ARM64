@@ -406,7 +406,16 @@ impl ProfileReadback {
             // An unlabeled global sample can be a delayed launcher update.
             // Only a new, explicitly matching override can prove this game.
             let floor = self.last_idle_sample.map_or(started, |idle| idle.max(started));
-            if *when <= floor || state.effective_override().is_none() {
+            if *when <= floor {
+                return None;
+            }
+            if state.effective_override().is_none() {
+                // A strictly newer daemon write after an active override means
+                // the override was withdrawn in-game (e.g. switched back to Global).
+                // Advance the watermark so pre-withdrawal override files cannot replay.
+                if self.last_override_write.is_some_and(|at| *when > at) {
+                    self.last_sample = Some((*when, state.clone()));
+                }
                 return None;
             }
         }
@@ -6107,5 +6116,59 @@ mod w22_profile_projection {
         assert_eq!(h.observe(Some(7), &a), None);
         assert_eq!(h.observe(None, &global("non-preset text")), None);
         assert_eq!(h.observe(None, &A::default()), None);
+    }
+
+    #[test]
+    fn m28c_in_game_per_game_global_return_fences_stale_override_and_accepts_fresh_return() {
+        use std::time::{Duration, Instant, SystemTime};
+        use client::perf_profile::{FpsLimit, LaunchFrameLimitSource as Src, NativePerfPhase as Phase};
+
+        let tick = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let now = Instant::now();
+        let mut panel = super::Panel::default();
+        panel.observe_readback_owner(Some((9, 21)));
+        panel.observe_playing_at(None, 30, now, tick(1));
+
+        let baseline = (tick(1), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&baseline), tick(1), now, tick(2)),
+            Some((S::Global, T::Balanced)));
+
+        // Game A launches with a Performance per-game override.
+        panel.observe_playing_at(Some(7), 31, now, tick(3));
+        let override_perf = (tick(4), active("7", "performance"));
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&override_perf), tick(3), now, tick(4)),
+            Some((S::Override, T::Performance)));
+
+        // User disables per-game profile in-game (returns to Global): daemon writes global at t=5.
+        let withdrawn_global = (tick(5), global("balanced"));
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&withdrawn_global), tick(3), now, tick(5)), None);
+
+        // A stale/replayed pre-withdrawal override sample at t=4 must NOT resurrect Performance.
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&override_perf), tick(3), now, tick(6)), None);
+
+        // User re-enables per-game profile in-game with Eco: only a strictly newer write at t=6 confirms it.
+        let override_eco = (tick(6), active("7", "eco"));
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&override_eco), tick(3), now, tick(6)),
+            Some((S::Override, T::Eco)));
+
+        // Exiting Game A requires a post-t=6 matching baseline write to confirm restoration.
+        panel.observe_playing_at(None, 32, now, tick(7));
+        assert_eq!(panel.profile_history.accept(None, Some(&withdrawn_global), tick(7), now, tick(7)), None);
+        assert_eq!(panel.profile_history.accept(None, Some(&override_eco), tick(7), now, tick(7)), None);
+        let restored = (tick(8), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&restored), tick(7), now, tick(8)),
+            Some((S::Restored, T::Balanced)));
+
+        // Frame-limit readback caption stays faithful to launch authority vs current selection.
+        let matched = super::frame_limit_caption(FpsLimit::Fps60, Some(Src::AuroraStaticRequest { fps: 60 }), Phase::Unavailable);
+        assert!(matched.contains("60 FPS"));
+        let mismatch = super::frame_limit_caption(FpsLimit::Fps40, Some(Src::AuroraStaticRequest { fps: 60 }), Phase::Unavailable);
+        assert!(mismatch.contains("60 FPS") && mismatch != matched);
+        let off_released = super::frame_limit_caption(FpsLimit::Off, Some(Src::NoKnownProcessRequest), Phase::Restored);
+        assert!(off_released.contains(i18n::t!("In-game frame pacing released")));
+        let paused_pending = super::frame_limit_caption(FpsLimit::Fps60, Some(Src::NoKnownProcessRequest), Phase::Pending);
+        assert!(paused_pending.contains(i18n::t!("Waiting for a runtime receipt")));
+        let external = super::frame_limit_caption(FpsLimit::Fps60, Some(Src::ExternalRequest), Phase::Unavailable);
+        assert!(external.contains(i18n::t!("Managed by another renderer or launch option")));
     }
 }
