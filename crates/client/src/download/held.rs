@@ -1,7 +1,10 @@
 //! User-visible, account-local downloads awaiting an explicit decision.
 //! Only typed transport failures receive a reconnect ticket. Persisted detail
 //! text, including an old transfer-only snapshot, never authorizes a retry.
-use super::{AppId, InstallRequest, PauseOrigin, odin::Target};
+use super::{
+    AppId, FreeToolLicenseProjection, FreeToolLicenseState, FrozenWorkerStage, InstallRequest,
+    PauseOrigin, odin::Target,
+};
 use super::auto_guard::{Release, blocked};
 use local::odin_storage::StorageError;
 use serde_json::Value;
@@ -205,6 +208,9 @@ struct Worker {
     job: u64,
     games: std::collections::BTreeSet<AppId>,
     pause_origin: Option<PauseOrigin>,
+    // Ephemeral session-only state; never serialized by Queue::encode.
+    frozen: Option<FrozenWorkerStage>,
+    persisted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -219,6 +225,9 @@ pub struct Queue {
     // Deduplicate non-storage failures for this login only.
     failed: BTreeMap<AppId, Option<Release>>,
     worker: Option<Worker>,
+    // Ephemeral, owner/login/row-scoped free-runtime license projection.
+    // Never serialized to disk, never grants ownership or retry authority.
+    free_tool_licenses: BTreeMap<AppId, FreeToolLicenseProjection>,
     // Ephemeral, like worker tickets. Never trust an AppId alone after requeue.
     queue_revision: u64,
     // Only this transient counter is shared between session and UI snapshots.
@@ -393,6 +402,7 @@ impl Queue {
 
     pub(crate) fn dismiss(&mut self, req: &InstallRequest) {
         self.suppress(req.app_id, frozen(req).cloned());
+        self.free_tool_licenses.remove(&req.app_id);
         self.retire_cancelled_reconnects(Some(req.app_id));
         self.prune_reconnect();
     }
@@ -498,7 +508,15 @@ impl Queue {
             mark.ticket = ticket(); // Keep row_id: it identifies the manual retry receipt.
         }
         self.refresh_queue_revision();
-        self.worker = Some(Worker { app_id: req.app_id, job: ticket(), games: Default::default(), pause_origin: None });
+        self.free_tool_licenses.remove(&req.app_id);
+        self.worker = Some(Worker {
+            app_id: req.app_id,
+            job: ticket(),
+            games: Default::default(),
+            pause_origin: None,
+            frozen: None,
+            persisted: false,
+        });
         true
     }
 
@@ -602,6 +620,38 @@ impl Queue {
         self.worker.as_ref().map(|w| (w.app_id, w.job))
     }
 
+    pub fn worker_frozen(&self) -> Option<FrozenWorkerStage> {
+        self.worker.as_ref().and_then(|w| w.frozen)
+    }
+
+    pub fn worker_persisted(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.frozen.is_none() && w.persisted)
+    }
+
+    /// True only when pausing this active worker can promise a resumable pause.
+    /// Frozen DLC/language jobs still in their unaccepted review window expire
+    /// at the review deadline instead of becoming an ordinary resumable pause.
+    pub fn worker_pause_allowed(&self, id: AppId) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| w.app_id == id && super::frozen_preparing_pause_allowed(w.frozen))
+    }
+
+    pub(crate) fn set_worker_frozen(&mut self, stage: Option<FrozenWorkerStage>) {
+        if let Some(w) = self.worker.as_mut() {
+            w.frozen = stage;
+            if stage.is_some() {
+                w.persisted = false;
+            }
+        }
+    }
+
+    pub(crate) fn set_worker_persisted(&mut self, persisted: bool) {
+        if let Some(w) = self.worker.as_mut() {
+            w.persisted = persisted && w.frozen.is_none();
+        }
+    }
+
     pub fn paused_for_game(&self, id: AppId) -> bool {
         self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::GameplayPolicy) && !w.games.is_empty())
     }
@@ -612,6 +662,9 @@ impl Queue {
 
     pub(crate) fn manual_control(&mut self, id: AppId, paused: bool) {
         if let Some(w) = self.worker.as_mut().filter(|w| w.app_id == id) {
+            if paused && !super::frozen_preparing_pause_allowed(w.frozen) {
+                return;
+            }
             w.games.clear();
             w.pause_origin = paused.then_some(PauseOrigin::Manual);
             if paused && let Some(batch) = &mut self.reconnect && batch.worker == Some((id, w.job)) {
@@ -622,8 +675,98 @@ impl Queue {
         }
     }
 
+    /// Synchronize the authoritative gameplay pause marker for this exact worker
+    /// job against the actor's real pause ownership and currently running games.
+    /// Never modifies another job, never steals `PauseOrigin::Manual`, and gives
+    /// storage/manual/sleep pauses precedence without unpausing any worker.
+    pub(crate) fn sync_game_pause(
+        &mut self,
+        job: u64,
+        owns_gameplay_pause: bool,
+        active_games: impl IntoIterator<Item = AppId>,
+    ) -> bool {
+        let Some(w) = self.worker.as_mut().filter(|w| w.job == job) else { return false };
+        let storage_paused = self.paused.is_some_and(|(app, _)| app == w.app_id);
+        if w.pause_origin == Some(PauseOrigin::Manual) {
+            return false;
+        }
+        if !owns_gameplay_pause || storage_paused {
+            if w.pause_origin == Some(PauseOrigin::GameplayPolicy) || !w.games.is_empty() {
+                if w.pause_origin == Some(PauseOrigin::GameplayPolicy) {
+                    w.pause_origin = None;
+                }
+                w.games.clear();
+                return true;
+            }
+            return false;
+        }
+        if w.pause_origin.is_some() && w.pause_origin != Some(PauseOrigin::GameplayPolicy) {
+            return false;
+        }
+        let next: std::collections::BTreeSet<AppId> = active_games
+            .into_iter()
+            .filter(|&game| game != 0)
+            .collect();
+        if next.is_empty() {
+            if w.pause_origin == Some(PauseOrigin::GameplayPolicy) || !w.games.is_empty() {
+                w.pause_origin = None;
+                w.games.clear();
+                return true;
+            }
+            return false;
+        }
+        let changed = w.pause_origin != Some(PauseOrigin::GameplayPolicy) || w.games != next;
+        w.pause_origin = Some(PauseOrigin::GameplayPolicy);
+        w.games = next;
+        changed
+    }
+
+    pub(crate) fn set_free_tool_license(&mut self, projection: FreeToolLicenseProjection) {
+        if projection.owner == 0 || projection.login_epoch == 0 || projection.app_id == 0 {
+            return;
+        }
+        self.free_tool_licenses.insert(projection.app_id, projection);
+    }
+
+    pub(crate) fn clear_free_tool_license(&mut self, owner: model::SteamId, app_id: AppId) -> bool {
+        if self.free_tool_licenses.get(&app_id).is_some_and(|p| p.owner == owner) {
+            self.free_tool_licenses.remove(&app_id).is_some()
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_all_free_tool_licenses(&mut self) -> bool {
+        let had = !self.free_tool_licenses.is_empty();
+        self.free_tool_licenses.clear();
+        had
+    }
+
+    pub fn free_tool_waiting_membership(&self, owner: model::SteamId, login_epoch: u64, app_id: AppId) -> bool {
+        self.free_tool_licenses.get(&app_id).is_some_and(|p| {
+            p.matches_scope(owner, login_epoch, app_id, None)
+                && p.state == FreeToolLicenseState::AwaitingMembership
+        })
+    }
+
+    pub fn free_tool_hold_state(
+        &self,
+        owner: model::SteamId,
+        login_epoch: u64,
+        row: &Row,
+    ) -> Option<FreeToolLicenseState> {
+        if !matches!(row.reason, Reason::NotReady) {
+            return None;
+        }
+        let projection = self.free_tool_licenses.get(&row.request.app_id)?;
+        projection
+            .matches_scope(owner, login_epoch, row.request.app_id, Some(row.row_id))
+            .then_some(projection.state)
+    }
+
     /// Only the exact worker actually paused for play may be resumed at
     /// game exit. User actions supersede all outstanding automatic pauses.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn game_pause(&mut self, job: u64, game: AppId, playing: bool, paused: bool) -> bool {
         let Some(w) = self.worker.as_mut().filter(|w| w.job == job) else { return false };
         if playing {
@@ -646,12 +789,13 @@ impl Queue {
         }
     }
 
-    pub(crate) fn hold(&mut self, mut request: InstallRequest, reason: Reason) {
+    pub(crate) fn hold(&mut self, mut request: InstallRequest, reason: Reason) -> u64 {
         if let Some(t) = request.target.as_mut() { t.retry = None; }
         let reason = if request.target.is_none() { Reason::Legacy } else { reason };
         let row_id = ticket();
         self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0, network_ticket: None });
         self.prune_reconnect();
+        row_id
     }
 
     pub(crate) fn load(input: std::io::Result<Vec<u8>>) -> Self {
@@ -907,7 +1051,11 @@ impl Queue {
                     row.reason = Reason::Storage(e.to_string());
                 } else {
                     row.request.target = Some(candidate.clone());
-                    queue.push_back(self.rows.remove(index).request);
+                    let confirmed = self.rows.remove(index);
+                    if self.free_tool_licenses.get(&id).is_some_and(|p| p.row_id == Some(confirmed.row_id)) {
+                        self.free_tool_licenses.remove(&id);
+                    }
+                    queue.push_back(confirmed.request);
                     // The caller commits this path without save_downloads.
                     self.refresh_queue_revision();
                     self.prune_reconnect();
@@ -2267,5 +2415,120 @@ mod tests {
             q.rows[0].reconnect_ticket().is_none(),
             "HTTP 407 proxy auth failure must never mint an automatic reconnect ticket"
         );
+    }
+
+    #[test]
+    fn m29d_sync_game_pause_handles_two_game_rotation_offline_exit_and_precedence() {
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        let (_, job) = q.worker().unwrap();
+
+        // Game 10 starts -> owns gameplay pause.
+        assert!(q.sync_game_pause(job, true, [10]));
+        assert!(q.paused_for_game(17));
+        assert!(!q.sync_game_pause(job, true, [10]));
+        // Game 11 also starts, then Game 10 exits -> still paused for Game 11.
+        assert!(q.sync_game_pause(job, true, [10, 11]));
+        assert!(q.sync_game_pause(job, true, [11]));
+        assert!(q.paused_for_game(17));
+        // Wrong job ID cannot modify or clear the marker.
+        assert!(!q.sync_game_pause(job + 1, false, []));
+        assert!(q.paused_for_game(17));
+        // Last game exits offline -> throttle transferred to NetworkLost -> marker clears.
+        assert!(q.sync_game_pause(job, false, []));
+        assert!(!q.paused_for_game(17));
+        assert!(!q.sync_game_pause(job, false, []));
+
+        // Storage pause takes precedence and clears any stale gameplay marker.
+        assert!(q.sync_game_pause(job, true, [12]));
+        assert!(q.paused_for_game(17));
+        q.paused = Some((17, StorageError::Full));
+        assert!(q.sync_game_pause(job, true, [12]));
+        assert!(!q.paused_for_game(17));
+        q.paused = None;
+
+        // Explicit manual pause is never stolen by gameplay start or cleared by game exit.
+        q.manual_control(17, true);
+        assert!(q.manually_paused(17));
+        assert!(!q.sync_game_pause(job, true, [13]));
+        assert!(!q.paused_for_game(17));
+        assert!(q.manually_paused(17));
+        assert!(!q.sync_game_pause(job, false, []));
+        assert!(q.manually_paused(17));
+    }
+
+    #[test]
+    fn m29d_frozen_worker_stage_and_persistence_never_serialize_and_block_preparing_pause() {
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        q.set_worker_frozen(Some(FrozenWorkerStage::ReviewPending));
+        q.set_worker_persisted(true);
+        assert_eq!(q.worker_frozen(), Some(FrozenWorkerStage::ReviewPending));
+        assert!(!q.worker_persisted());
+        assert!(!q.worker_pause_allowed(17));
+        // Manual pause must be refused during unaccepted frozen review.
+        q.manual_control(17, true);
+        assert!(!q.manually_paused(17));
+
+        // After acceptance: pause in-session is allowed, but worker is still never persisted.
+        q.set_worker_frozen(Some(FrozenWorkerStage::Accepted));
+        q.set_worker_persisted(true);
+        assert_eq!(q.worker_frozen(), Some(FrozenWorkerStage::Accepted));
+        assert!(!q.worker_persisted());
+        assert!(q.worker_pause_allowed(17));
+        q.manual_control(17, true);
+        assert!(q.manually_paused(17));
+
+        // Encoded JSON contains no frozen authorization and restart sees no frozen worker.
+        let bytes = q.encode(None, false, &VecDeque::new()).unwrap();
+        let reloaded = Queue::load(Ok(bytes));
+        assert!(reloaded.worker().is_none());
+        assert_eq!(reloaded.worker_frozen(), None);
+        assert!(!reloaded.worker_persisted());
+    }
+
+    #[test]
+    fn m29d_free_tool_license_projection_is_ephemeral_scoped_and_cleared_on_ownership_or_remove() {
+        let mut q = live();
+        let owner = 77;
+        let epoch = 9;
+        q.set_free_tool_license(FreeToolLicenseProjection {
+            owner,
+            login_epoch: epoch,
+            app_id: 17,
+            row_id: None,
+            state: FreeToolLicenseState::AwaitingMembership,
+        });
+        assert!(q.free_tool_waiting_membership(owner, epoch, 17));
+        assert!(!q.free_tool_waiting_membership(owner + 1, epoch, 17));
+        assert!(!q.free_tool_waiting_membership(owner, epoch + 1, 17));
+
+        let row_id = q.hold(request("public"), Reason::NotReady);
+        q.set_free_tool_license(FreeToolLicenseProjection {
+            owner,
+            login_epoch: epoch,
+            app_id: 17,
+            row_id: Some(row_id),
+            state: FreeToolLicenseState::TimedOut,
+        });
+        assert!(!q.free_tool_waiting_membership(owner, epoch, 17));
+        assert_eq!(
+            q.free_tool_hold_state(owner, epoch, &q.rows[0]),
+            Some(FreeToolLicenseState::TimedOut)
+        );
+        assert_eq!(q.free_tool_hold_state(owner + 1, epoch, &q.rows[0]), None);
+        assert_eq!(q.free_tool_hold_state(owner, epoch + 1, &q.rows[0]), None);
+
+        // Restart does not serialize ephemeral free-tool license projections.
+        let reloaded = restart(&q, &VecDeque::new());
+        assert_eq!(reloaded.free_tool_hold_state(owner, epoch, &reloaded.rows[0]), None);
+
+        // Clearing on independent ownership receipt keeps the held row intact for explicit review.
+        assert!(!q.clear_free_tool_license(owner + 1, 17));
+        assert!(q.clear_free_tool_license(owner, 17));
+        assert_eq!(q.rows.len(), 1);
+        assert_eq!(q.free_tool_hold_state(owner, epoch, &q.rows[0]), None);
     }
 }

@@ -10126,19 +10126,27 @@ impl SteamApp {
         if !self.confirm_exit {
             return;
         }
+        let frame = ctx.cumulative_frame_nr();
+        let review_changed = self.exit_confirm_state.sync_review(ExitDownloadReview::capture(&self.state), frame);
+        if review_changed {
+            ctx.request_repaint();
+        }
         let input = self.exit_confirm_state.read_frame(
             ctx,
             self.bigpicture.active.then_some(&mut self.bigpicture.queued),
         );
 
         let t = self.prefs.theme.clone();
-        let name = self
+        let primary_app = self
             .state
             .downloads
             .values()
             .find(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
             .map(|d| d.app_id)
-            .or_else(|| self.state.download_queue.first().copied())
+            .or_else(|| self.state.download_queue.first().copied());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let primary_app = primary_app.or_else(|| self.state.held.worker().map(|(app, _)| app));
+        let name = primary_app
             .and_then(|id| self.state.app_name(id).map(String::from))
             .unwrap_or_default();
         // No tray icon: the window minimizes instead.
@@ -10149,15 +10157,10 @@ impl SteamApp {
         };
         let stay_label = i18n::t!("Stay in Aurora");
         let exit_label = i18n::t!("Exit anyway");
-        let resume_note = i18n::t!("Active downloads will resume on next launch");
-        let body = if name.is_empty() {
-            resume_note.to_owned()
-        } else {
-            i18n::trf(
-                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
-                &[("game", name)],
-            )
-        };
+        let lang = i18n::language();
+        let continuity = exit_download_continuity(&self.state);
+        let (body, resume_note) = exit_download_copy(continuity, &name, lang);
+        let re_review = self.exit_confirm_state.re_review_notice.then(|| exit_re_review_notice(lang));
         let steam_modal = self.bigpicture.active
             && (self.bigpicture.is_steam_skin() || crate::bigpicture::is_steam_skin_ctx(ctx));
         let (mut exit, mut tray, mut cancel) = (false, false, false);
@@ -10191,10 +10194,26 @@ impl SteamApp {
                             .wrap(),
                     );
                     ui.add_space(6.0 * s);
+                    let note_color = if continuity == client::download::ExitDownloadContinuity::PersistedOrdinary {
+                        pal.accent_blue
+                    } else {
+                        pal.destructive_accent
+                    };
                     ui.add(
-                        egui::Label::new(ui::widgets::text(resume_note, (14.0 * s).max(13.0), pal.accent_blue))
+                        egui::Label::new(ui::widgets::text(resume_note, (14.0 * s).max(13.0), note_color))
                             .wrap(),
                     );
+                    if let Some(changed_notice) = re_review {
+                        ui.add_space(6.0 * s);
+                        ui.add(
+                            egui::Label::new(ui::widgets::text(
+                                changed_notice,
+                                (13.5 * s).max(12.5),
+                                pal.destructive_accent,
+                            ))
+                            .wrap(),
+                        );
+                    }
                     ui.add_space(20.0 * s);
                     for (choice, label, destructive) in [
                         (ExitDialogFocus::Stay, stay_label, false),
@@ -10252,7 +10271,16 @@ impl SteamApp {
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(ui::widgets::text(body, 14.0, t.text_dim)).wrap());
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(ui::widgets::text(resume_note, 13.0, t.accent)).wrap());
+                let note_color = if continuity == client::download::ExitDownloadContinuity::PersistedOrdinary {
+                    t.accent
+                } else {
+                    t.danger
+                };
+                ui.add(egui::Label::new(ui::widgets::text(resume_note, 13.0, note_color)).wrap());
+                if let Some(changed_notice) = re_review {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(ui::widgets::text(changed_notice, 12.5, t.danger)).wrap());
+                }
                 ui.add_space(22.0);
                 let focus = self.exit_confirm_state.focus;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -10278,7 +10306,7 @@ impl SteamApp {
                 });
             });
         }
-        match input.action(self.exit_confirm_state.focus, cancel, tray, exit) {
+        match input.action(self.exit_confirm_state.focus, cancel, tray, exit && !review_changed) {
             ExitDialogAction::Cancel => {
                 self.close_exit_confirm();
                 ctx.request_repaint();
@@ -10288,7 +10316,11 @@ impl SteamApp {
                 self.hide_to_tray(&ctx);
             }
             ExitDialogAction::Exit => {
-                if self.bigpicture.chat_exit_blocked() {
+                let current = ExitDownloadReview::capture(&self.state);
+                if review_changed || current != self.exit_confirm_state.reviewed {
+                    self.exit_confirm_state.sync_review(current, frame);
+                    ctx.request_repaint();
+                } else if self.bigpicture.chat_exit_blocked() {
                     self.toast(ctx.input(|i| i.time), i18n::t!("Chat"),
                         i18n::t!("Resolve unsaved drafts or unconfirmed sends before leaving.").to_owned());
                 } else {
@@ -10303,6 +10335,206 @@ impl SteamApp {
     }
 }
 
+/// Typed continuity projection shared by desktop exit confirmation and Big
+/// Picture quit confirmation. Only proven durable ordinary persistence may
+/// promise resume on next launch.
+pub(crate) fn exit_download_continuity(state: &client::State) -> client::download::ExitDownloadContinuity {
+    use client::download::{ExitContinuityInput, project_exit_continuity};
+    use model::DownloadPhase::{Done, Failed, Queued, Verifying};
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker = state.held.worker();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker: Option<(model::AppId, u64)> = None;
+
+    let mut has_active_row = false;
+    let mut has_verifying = false;
+    let mut has_unmatched_active_row = false;
+    for d in state.downloads.values() {
+        if matches!(d.phase, Done | Failed) {
+            continue;
+        }
+        has_active_row = true;
+        if d.phase == Verifying {
+            has_verifying = true;
+        } else if d.phase == Queued {
+            if !state.download_queue.contains(&d.app_id) {
+                has_unmatched_active_row = true;
+            }
+        } else if !worker.is_some_and(|(id, job)| id == d.app_id && job != 0) {
+            has_unmatched_active_row = true;
+        }
+    }
+    let has_queued = !state.download_queue.is_empty();
+    let has_active_or_queued = has_active_row || has_queued || worker.is_some();
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (worker_frozen, worker_persisted, queue_persisted, persistence_unsaved, persistence_unreadable) = (
+        state.held.worker_frozen(),
+        state.held.worker_persisted(),
+        state.held.queued_target().is_some(),
+        state.held.unsaved,
+        state.held.unreadable,
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (worker_frozen, worker_persisted, queue_persisted, persistence_unsaved, persistence_unreadable) =
+        (None, false, false, false, false);
+
+    project_exit_continuity(ExitContinuityInput {
+        authenticated: state.phase == Phase::LoggedIn && state.steam_id != 0 && state.launch_epoch != 0,
+        has_active_or_queued,
+        has_verifying,
+        worker,
+        worker_frozen,
+        worker_persisted,
+        has_unmatched_active_row,
+        has_queued,
+        queue_persisted,
+        persistence_unsaved,
+        persistence_unreadable,
+    })
+}
+
+/// Truthful, localized exit body and continuity note for each typed
+/// [`client::download::ExitDownloadContinuity`] state.
+pub(crate) fn exit_download_copy(
+    continuity: client::download::ExitDownloadContinuity,
+    game: &str,
+    lang: i18n::Lang,
+) -> (String, String) {
+    use client::download::ExitDownloadContinuity as C;
+    match continuity {
+        C::PersistedOrdinary => {
+            let note = i18n::tr_for_language(lang, "Active downloads will resume on next launch").to_owned();
+            let body = if game.is_empty() {
+                note.clone()
+            } else {
+                i18n::trf_for_language(
+                    lang,
+                    "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
+                    &[("game", game.to_owned())],
+                )
+            };
+            (body, note)
+        }
+        C::FrozenReviewPending => {
+            let (with_game, no_game, note) = match lang {
+                i18n::Lang::SimplifiedChinese => (
+                    "{game} 正在准备仅限本次会话的 DLC 或语言更改（尚未接受）。若现在退出，任务将中止且下次打开 Aurora 时不会恢复。",
+                    "有仅限本次会话的 DLC 或语言更改正在准备（尚未接受）。若现在退出，任务将中止且下次打开 Aurora 时不会恢复。",
+                    "准备阶段到期或退出后不会自动恢复，需重新审查并发起；保持 Aurora 在后台运行可继续本次会话任务。",
+                ),
+                i18n::Lang::French => (
+                    "{game} prépare une modification de DLC ou de langue propre à cette session (non encore acceptée). Si vous quittez, elle s’arrêtera et ne reprendra pas au prochain lancement.",
+                    "Une modification de DLC ou de langue propre à cette session est en préparation (non encore acceptée). Si vous quittez, elle s’arrêtera et ne reprendra pas au prochain lancement.",
+                    "Cette tâche expire si elle n’est pas terminée dans cette session et ne reprendra pas après la fermeture.",
+                ),
+                i18n::Lang::Spanish => (
+                    "{game} está preparando un cambio de DLC o idioma solo para esta sesión (aún no aceptado). Si sales, se detendrá y no se reanudará al abrir Aurora de nuevo.",
+                    "Un cambio de DLC o idioma solo para esta sesión está en preparación (aún no aceptado). Si sales, se detendrá y no se reanudará al abrir Aurora de nuevo.",
+                    "Esta tarea caduca si no se completa en esta sesión y no se reanudará tras salir.",
+                ),
+                i18n::Lang::Russian => (
+                    "{game} готовит изменение DLC или языка только для текущего сеанса (ещё не принято). При выходе задача остановится и не возобновится при следующем запуске Aurora.",
+                    "Изменение DLC или языка только для текущего сеанса ещё готовится (не принято). При выходе задача остановится и не возобновится при следующем запуске.",
+                    "Эта задача истекает в текущем сеансе и не возобновится после выхода.",
+                ),
+                i18n::Lang::English => (
+                    "{game} is preparing a session-only DLC or language change that has not been accepted yet. If you exit, it will stop and will not resume on next launch.",
+                    "A session-only DLC or language change is preparing and has not been accepted yet. If you exit, it will stop and will not resume on next launch.",
+                    "This task expires if not completed in this session and will not resume after exiting; keep Aurora running to continue it.",
+                ),
+            };
+            let body = if game.is_empty() {
+                no_game.to_owned()
+            } else {
+                with_game.replace("{game}", game)
+            };
+            (body, note.to_owned())
+        }
+        C::FrozenAccepted => {
+            let (with_game, no_game, note) = match lang {
+                i18n::Lang::SimplifiedChinese => (
+                    "{game} 正在执行已接受的本次会话 DLC 或语言更改。该任务不会保存到持久队列；若现在退出，任务将中止且下次打开 Aurora 时不会恢复。",
+                    "已接受的本次会话 DLC 或语言更改正在执行。该任务不会保存到持久队列；若现在退出，任务将中止且下次打开 Aurora 时不会恢复。",
+                    "保持 Aurora 运行（或最小化到后台）可继续完成；退出后下次启动不会自动恢复。",
+                ),
+                i18n::Lang::French => (
+                    "{game} applique une modification de DLC ou de langue acceptée pour cette session. Elle n’est pas enregistrée dans la file persistante ; si vous quittez, elle ne reprendra pas au prochain lancement.",
+                    "Une modification de DLC ou de langue acceptée pour cette session est en cours. Elle n’est pas enregistrée ; si vous quittez, elle ne reprendra pas au prochain lancement.",
+                    "Laissez Aurora ouvert ou en arrière-plan pour la terminer ; quitter ne la reprendra pas au prochain lancement.",
+                ),
+                i18n::Lang::Spanish => (
+                    "{game} está aplicando un cambio de DLC o idioma aceptado solo para esta sesión. No se guarda en la cola persistente; si sales, no se reanudará al abrir Aurora de nuevo.",
+                    "Un cambio de DLC o idioma aceptado solo para esta sesión está en curso. No se guarda en la cola persistente; si sales, no se reanudará al abrir Aurora de nuevo.",
+                    "Mantén Aurora abierto o en segundo plano para terminarlo; salir no reanudará esta tarea.",
+                ),
+                i18n::Lang::Russian => (
+                    "{game} применяет принятое изменение DLC или языка только для текущего сеанса. Оно не сохраняется в очередь; при выходе задача не возобновится при следующем запуске Aurora.",
+                    "Принятое изменение DLC или языка только для текущего сеанса выполняется и не сохраняется в очередь; при выходе оно не возобновится при следующем запуске.",
+                    "Оставьте Aurora запущенной или сверните в фон для завершения; при выходе задача не возобновится.",
+                ),
+                i18n::Lang::English => (
+                    "{game} is applying an accepted session-only DLC or language change. It is not saved to the resume queue; if you exit, it will stop and will not resume on next launch.",
+                    "An accepted session-only DLC or language change is running. It is not saved to the resume queue; if you exit, it will stop and will not resume on next launch.",
+                    "Keep Aurora running in the foreground or background to finish it; exiting will not resume this task on next launch.",
+                ),
+            };
+            let body = if game.is_empty() {
+                no_game.to_owned()
+            } else {
+                with_game.replace("{game}", game)
+            };
+            (body, note.to_owned())
+        }
+        C::Unknown => {
+            let (with_game, no_game, note) = match lang {
+                i18n::Lang::SimplifiedChinese => (
+                    "{game} 仍在进行，且 Aurora 无法确认其是否已成功保存以便下次启动恢复。若现在退出，任务可能会中断并需要重新开始。",
+                    "当前下载或校验仍在进行，且 Aurora 无法确认下次启动是否会恢复。若现在退出，任务可能会中断。",
+                    "无法确认下次启动时是否会自动恢复；保持 Aurora 在后台运行可继续当前任务。",
+                ),
+                i18n::Lang::French => (
+                    "{game} est toujours en cours et Aurora ne peut pas confirmer qu’il reprendra au prochain lancement. Si vous quittez, il pourrait être interrompu.",
+                    "Un téléchargement ou une vérification est en cours et Aurora ne peut pas confirmer sa reprise au prochain lancement. Si vous quittez, il pourrait être interrompu.",
+                    "La reprise au prochain lancement n’est pas confirmée.",
+                ),
+                i18n::Lang::Spanish => (
+                    "{game} sigue en curso y Aurora no puede confirmar si se guardó para reanudarse al abrir de nuevo. Si sales, podría interrumpirse.",
+                    "Hay una descarga o verificación en curso y Aurora no puede confirmar si se reanudará al abrir de nuevo. Si sales, podría interrumpirse.",
+                    "No se confirma la reanudación en el próximo inicio.",
+                ),
+                i18n::Lang::Russian => (
+                    "{game} ещё выполняется, и Aurora не может подтвердить, что задача сохранена для продолжения при следующем запуске. При выходе она может прерваться.",
+                    "Загрузка или проверка ещё выполняется, и Aurora не может подтвердить её возобновление при следующем запуске. При выходе она может прерваться.",
+                    "Возобновление при следующем запуске не подтверждено.",
+                ),
+                i18n::Lang::English => (
+                    "{game} is still active, and Aurora cannot confirm whether it is saved to resume on next launch. If you exit, it may be interrupted and need to be started again.",
+                    "A download or verification is active, and Aurora cannot confirm whether it will resume on next launch. If you exit, it may be interrupted.",
+                    "Resume on next launch is not confirmed.",
+                ),
+            };
+            let body = if game.is_empty() {
+                no_game.to_owned()
+            } else {
+                with_game.replace("{game}", game)
+            };
+            (body, note.to_owned())
+        }
+    }
+}
+
+fn exit_re_review_notice(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::SimplifiedChinese => "当前下载任务或续传状态已变化，请重新查看说明后再确认退出。",
+        i18n::Lang::French => "La tâche de téléchargement active a changé. Vérifiez les nouvelles informations avant de quitter.",
+        i18n::Lang::Spanish => "La descarga activa ha cambiado. Revisa la información actualizada antes de salir.",
+        i18n::Lang::Russian => "Активная задача загрузки изменилась. Проверьте обновлённое предупреждение перед выходом.",
+        i18n::Lang::English => "The active download changed. Review the updated exit impact before confirming exit.",
+    }
+}
+
 /// Returns a fresh confirmation for an active download; only the other path may close.
 fn begin_exit_request(
     state: &client::State,
@@ -10310,11 +10542,50 @@ fn begin_exit_request(
     exiting: &mut bool,
 ) -> Option<ExitConfirmState> {
     if has_active_downloads(state) {
-        Some(ExitConfirmState::opened())
+        Some(ExitConfirmState::opened(state))
     } else {
         *exiting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         None
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExitDownloadReview {
+    owner: model::SteamId,
+    login_epoch: u64,
+    worker: Option<(model::AppId, u64)>,
+    rows: Vec<(model::AppId, bool, u8)>,
+    queued: Vec<model::AppId>,
+    continuity: Option<client::download::ExitDownloadContinuity>,
+}
+
+impl ExitDownloadReview {
+    fn capture(state: &client::State) -> Self {
+        use model::DownloadPhase::{Done, Failed};
+        let mut rows: Vec<_> = state
+            .downloads
+            .values()
+            .filter(|d| !matches!(d.phase, Done | Failed))
+            .map(|d| (d.app_id, d.paused, d.phase as u8))
+            .collect();
+        rows.sort_unstable();
+        let mut queued = state.download_queue.clone();
+        queued.sort_unstable();
+        queued.dedup();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker = state.held.worker();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker = None;
+        let continuity = has_active_downloads(state).then(|| exit_download_continuity(state));
+        Self {
+            owner: state.steam_id,
+            login_epoch: state.launch_epoch,
+            worker,
+            rows,
+            queued,
+            continuity,
+        }
     }
 }
 
@@ -10323,11 +10594,31 @@ struct ExitConfirmState {
     needs_focus: bool,
     focus: ExitDialogFocus,
     opened_frame: Option<u64>,
+    reviewed: ExitDownloadReview,
+    re_review_notice: bool,
 }
 
 impl ExitConfirmState {
-    fn opened() -> Self {
-        Self { needs_focus: true, ..Self::default() }
+    fn opened(state: &client::State) -> Self {
+        Self {
+            needs_focus: true,
+            focus: ExitDialogFocus::Stay,
+            opened_frame: None,
+            reviewed: ExitDownloadReview::capture(state),
+            re_review_notice: false,
+        }
+    }
+
+    fn sync_review(&mut self, live: ExitDownloadReview, frame: u64) -> bool {
+        if self.reviewed == live {
+            return false;
+        }
+        self.reviewed = live;
+        self.focus = ExitDialogFocus::Stay;
+        self.opened_frame = Some(frame);
+        self.needs_focus = true;
+        self.re_review_notice = true;
+        true
     }
 
     fn read_frame(
@@ -10440,6 +10731,10 @@ enum ExitDialogAction {
 }
 
 fn has_active_downloads(state: &client::State) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if state.held.worker().is_some() {
+        return true;
+    }
     !state.download_queue.is_empty()
         || state
             .downloads
@@ -10700,6 +10995,7 @@ impl SteamApp {
         let row = self.state.downloads.get(&worker.0)?;
         (matches!(row.phase, Preparing | Checking | Downloading)
             && row.error.is_none()
+            && self.state.held.worker_pause_allowed(worker.0)
             && !self.state.held.paused_for_game(worker.0))
             .then_some((worker, row.paused))
     }
@@ -11928,7 +12224,7 @@ impl eframe::App for SteamApp {
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.downloading() {
             // Closing for real while something downloads: ask first.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.open_exit_confirm(ExitConfirmState::opened());
+            self.open_exit_confirm(ExitConfirmState::opened(&self.state));
         }
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
@@ -13407,6 +13703,128 @@ mod memory_trim_tests {
             super::resolve_exit_dialog_with_focus(false, false, false, false, Some(exit.to_action())),
             super::ExitDialogAction::Exit,
         );
+    }
+
+    #[test]
+    fn m29d_exit_continuity_copy_distinguishes_persisted_frozen_and_unknown() {
+        use client::download::ExitDownloadContinuity as C;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let (ord_body, ord_note) = super::exit_download_copy(C::PersistedOrdinary, "Hades", lang);
+            let (pend_body, pend_note) = super::exit_download_copy(C::FrozenReviewPending, "Hades", lang);
+            let (acc_body, acc_note) = super::exit_download_copy(C::FrozenAccepted, "Hades", lang);
+            let (unk_body, unk_note) = super::exit_download_copy(C::Unknown, "Hades", lang);
+
+            assert!(ord_body.contains("Hades") && pend_body.contains("Hades")
+                && acc_body.contains("Hades") && unk_body.contains("Hades"));
+            // All four continuity projections must produce distinct explanations.
+            let bodies = [&ord_body, &pend_body, &acc_body, &unk_body];
+            for i in 0..bodies.len() {
+                for j in (i + 1)..bodies.len() {
+                    assert_ne!(bodies[i], bodies[j], "continuity copy collided for {lang:?}");
+                }
+            }
+            // Only PersistedOrdinary may promise resume on next launch.
+            for (body, note) in [(&pend_body, &pend_note), (&acc_body, &acc_note), (&unk_body, &unk_note)] {
+                assert_ne!(body, &ord_body);
+                assert_ne!(note, &ord_note);
+            }
+            if lang == i18n::Lang::English {
+                assert!(ord_body.contains("continues the next time"));
+                assert!(pend_body.contains("will not resume") && pend_body.contains("not been accepted"));
+                assert!(acc_body.contains("not saved to the resume queue") && acc_body.contains("will not resume"));
+                assert!(unk_body.contains("cannot confirm") && unk_note.contains("not confirmed"));
+            } else {
+                assert!(ord_body.contains("将继续下载"));
+                assert!(pend_body.contains("尚未接受") && pend_body.contains("不会恢复"));
+                assert!(acc_body.contains("已接受") && acc_body.contains("不会恢复"));
+                assert!(unk_body.contains("无法确认"));
+            }
+        }
+    }
+
+    #[test]
+    fn m29d_exit_dialog_job_swap_requires_re_review_while_background_keep_still_works() {
+        use super::{ExitConfirmState, ExitDialogAction, ExitDialogFocus, ExitDownloadReview};
+        use crate::bigpicture::{focus::Dir, input::Press};
+
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 77;
+        state.launch_epoch = 3;
+        state.downloads.insert(
+            10,
+            model::DownloadStatus {
+                app_id: 10,
+                phase: model::DownloadPhase::Downloading,
+                ..Default::default()
+            },
+        );
+        let mut dialog = ExitConfirmState::opened(&state);
+        let mut queue = vec![Press::Move(Dir::Down), Press::Move(Dir::Down)];
+
+        // Frame 0: open dialog and move focus onto ExitAnyway.
+        let out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!dialog.sync_review(ExitDownloadReview::capture(&state), ui.ctx().cumulative_frame_nr()));
+            let _ = dialog.read_frame(ui.ctx(), Some(&mut queue));
+            assert_eq!(dialog.focus, ExitDialogFocus::ExitAnyway);
+        });
+        out0.drop_without_applying_deltas();
+
+        // Between frames: job swaps to a different app/job!
+        state.downloads.remove(&10);
+        state.downloads.insert(
+            20,
+            model::DownloadStatus {
+                app_id: 20,
+                phase: model::DownloadPhase::Preparing,
+                ..Default::default()
+            },
+        );
+
+        // Frame 1: user attempts to confirm ExitAnyway (A or click) after job swap.
+        // Must reset focus to Stay, disarm Exit on this frame, and flag re-review.
+        queue.push(Press::A);
+        let out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let changed = dialog.sync_review(ExitDownloadReview::capture(&state), frame);
+            assert!(changed);
+            assert_eq!(dialog.focus, ExitDialogFocus::Stay);
+            assert!(dialog.re_review_notice);
+            let input = dialog.read_frame(ui.ctx(), Some(&mut queue));
+            assert!(!input.confirm, "re-review frame must disarm A/Enter");
+            assert_eq!(
+                input.action(dialog.focus, false, false, !changed),
+                ExitDialogAction::KeepOpen
+            );
+            // Keeping Aurora in background/tray still works without blocking.
+            assert_eq!(
+                input.action(dialog.focus, false, true, false),
+                ExitDialogAction::HideToTray
+            );
+            // Staying in Aurora also still works.
+            assert_eq!(
+                input.action(dialog.focus, true, false, false),
+                ExitDialogAction::Cancel
+            );
+        });
+        out1.drop_without_applying_deltas();
+
+        // Frame 2: after seeing the updated copy for job 20, user explicitly re-selects ExitAnyway.
+        queue.extend([Press::Move(Dir::Down), Press::Move(Dir::Down), Press::A]);
+        let out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let changed = dialog.sync_review(ExitDownloadReview::capture(&state), frame);
+            assert!(!changed);
+            let input = dialog.read_frame(ui.ctx(), Some(&mut queue));
+            assert_eq!(dialog.focus, ExitDialogFocus::ExitAnyway);
+            assert!(input.confirm);
+            assert_eq!(
+                input.action(dialog.focus, false, false, false),
+                ExitDialogAction::Exit
+            );
+        });
+        out2.drop_without_applying_deltas();
     }
 }
 
