@@ -3061,7 +3061,7 @@ fn w52_soundtrack_album_real_row_touch_release_rejects_changed_projection(){
     let mut frame=|projection:Id,events:Vec<Event>,expected:Option<Id>|{
         time+=0.05;
         let mut found=None;
-        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui|{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui|{
             focus.begin(ui,None,false);
             let input=soundtrack_contact(ui);
             let mut gate=SoundtrackLease::observe(prior,projection,ui.ctx().cumulative_frame_nr(),input);
@@ -3076,7 +3076,7 @@ fn w52_soundtrack_album_real_row_touch_release_rejects_changed_projection(){
             }
             gate.finish(input);prior=Some(gate);
         });
-        out.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(found,expected);
     };
     let click=|pressed:bool|Event::PointerButton{pos:point,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
@@ -5376,7 +5376,7 @@ fn w34_news_image_terminal_state_is_static_local_and_preserves_article_geometry(
                 assert!((news_image(ui, &theme, s, left, y, width, OTHER, true)
                     - (y + rect.height() + 26.0 * s)).abs() < 0.01);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(*loader.calls.lock().unwrap(), expected, "one draw lookup per exact image/size");
             assert_eq!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
                 if t.galley.job.text == label && rect.contains(t.pos))), reason);
@@ -5401,7 +5401,7 @@ fn w34_news_image_terminal_state_is_static_local_and_preserves_article_geometry(
             assert!((news_image(ui, &theme, s, left, next, width, "", true)
                 - (next + rect.height() + 26.0 * s)).abs() < 0.01);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(loader.calls.lock().unwrap().len(), 1);
         assert!(out.shapes.iter().any(|c| texture(&c.shape, egui::TextureId::User(34_002))));
         assert!(!out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
@@ -5431,7 +5431,7 @@ fn w14_home_detail_news_intent_context_lock_regression() {
     let posts = vec![(11, 5, event("other")), (42, 7, event("detail")), (42, 8, event("second"))];
     let mut previous = None;
     for first in [true, false] {
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let frame = ctx.cumulative_frame_nr();
             if first {
@@ -5458,7 +5458,7 @@ fn w14_home_detail_news_intent_context_lock_regression() {
                 assert_ne!(home.frame, frame);
                 assert!(detail.entries.is_empty());
             }
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -14587,7 +14587,7 @@ fn m5_controller_host_only_navigates_to_the_original_controller_section_when_vis
                 id, "Inert game", 0, Some("Virtual preference only"), sample);
             action = intent;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(bp.focus.exists(settings_id(id)), "offscreen CTA must register for target reveal");
         assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerDeviceGear(None)));
         // The old gear is no longer a global navigation intent, including
@@ -14601,7 +14601,7 @@ fn m5_controller_host_only_navigates_to_the_original_controller_section_when_vis
         bp.focus.begin(ui,None,true);
         intent=controller_overview_from_snapshot(ui,&mut bp.focus,screen,0.0,1.0,id,"Synthetic game",0,None,None).1;
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert_eq!(intent,Some(ControllerOverviewAction::OpenControllerSettings));
     controller_settings_navigation(&mut bp,1.0);
     assert_eq!(bp.page(),Page::Settings);
@@ -14676,7 +14676,7 @@ fn w32_controller_overview_cached_mode_keeps_observed_view_target() {
                     assert_eq!(rect, want_rect);
                     assert_eq!(action, want);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let heading = if observed.is_some() { t!("No controllers detected") } else { t!("Input unavailable") };
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().starts_with(heading))));
@@ -19235,7 +19235,7 @@ fn w51_install_host_measures_long_header_and_warning_before_action_rows() {
             }
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
@@ -20249,7 +20249,7 @@ mod store_search_tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.ctx().request_repaint_after(wait);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(delay <= std::time::Duration::from_millis(600), "expected <=600ms wake, got {delay:?}");
 
@@ -20416,11 +20416,11 @@ mod w108_search_tests {
             publish_search_friend_y(&bp, ui, first, true);
             assert!(search_y_hint(&bp, ui).is_some());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(search_y_hint(&bp, ui).is_none(), "a previous egui pass cannot advertise Y");
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -24136,7 +24136,7 @@ mod re5_download_tests {
                     assert!(!close_download_options_on_back(&mut bp, ui.ctx(), 7));
                 }
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 
@@ -24193,7 +24193,7 @@ mod re5_download_tests {
                 assert!(focus.focused().is_some());
                 super::super::qa_state::begin_explicit_labels(false);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
 
         let mut row = Re5DownloadRow::new(queue, Some(212681), "Queued game".into(), String::new());
@@ -24231,7 +24231,7 @@ mod re5_download_tests {
                 }
                 super::super::qa_state::begin_explicit_labels(false);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
         assert_eq!(focus.current, Some(cancel_option));
     }
@@ -24305,7 +24305,7 @@ mod re5_download_tests {
                 assert!(galley.size().y + 17.0 * scale <= layout.row.height());
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -24386,7 +24386,7 @@ mod re5_download_tests {
                 assert_eq!(re5_download_hero_action_continuous(ui, &row, rect, true), continuous);
                 assert!(!re5_download_pointer_action(ui, &row, rect, true, false, false));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         };
         draw(old_key, scope, false);
         draw(old_key, scope, true);
@@ -24682,7 +24682,7 @@ mod re5_download_tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(fallback_seen, "narrow or long content must reflow rather than hide behind the Resume icon");
     }
 
@@ -24816,7 +24816,7 @@ mod re5_download_tests {
                 let hit=downloads_focus_item(&mut focus,ui,id,r,view,"Move down");
                 assert_eq!(re5_ordinary_option_intent(ui,id,r,view,action,"Move down",true,scrolling,false,false,&hit),want);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -24835,7 +24835,7 @@ mod re5_download_tests {
                 assert!(re5_ordinary_menu_first(0,Some(5),shown,6)+shown>5);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -24967,7 +24967,7 @@ mod re5_download_tests {
                 // Same production row art path, no account or network I/O.
                 paint_re5_download_header(ui, rect, title, 1.42, app_id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.as_slice(), [requested.as_str()], "one same-size lookup per draw");
             assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
@@ -25008,7 +25008,7 @@ mod re5_download_tests {
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         paint_re5_download_art_with_state(ui, rect, title, s, || { calls += 1; state });
                     });
-                    output.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                     assert_eq!(calls, 1);
                     let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                         egui::Shape::Text(text) if text.galley.job.text == title => {
@@ -25193,7 +25193,7 @@ mod re5_download_tests {
                     result = paint_re5_download_top_base(ui.painter(), top_rect, top, 1.0, i18n::Lang::English);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(result.is_none(), "unowned top must never grant input or an app hero");
             out.shapes
         };
@@ -25219,7 +25219,7 @@ mod re5_download_tests {
                 ui.set_clip_rect(screen);
                 paint_re5_download_empty_upcoming(ui.painter(), top, 24.0, 300.0, 852.0, 1.0);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             out.shapes
         };
         let label = i18n::steam_loc_or("#Downloads_NoTransfers", "There are no downloads in the queue");
@@ -25258,7 +25258,7 @@ mod re5_download_tests {
                     assert!(!re5_downloads_frame_observable(top, ui.is_enabled(), false, false));
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let is_transition = matches!(top, Re5DownloadTop::Transition);
             assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
                 if t.galley.job.text == "Getting download status…")), is_transition);
@@ -25395,7 +25395,7 @@ mod re5_download_tests {
                 "non-100% text scale must respect explicit scale: got {explicit_text}"
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -25566,7 +25566,7 @@ mod re5_download_tests {
                 bp.focus.begin(ui, None, false);
                 let _ = re5_download_row(&mut bp, ui, layout, &row, 1.0, true, false);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
                 egui::Shape::Rect(r) if r.rect == layout.row && r.fill == ssv::DOWNLOADS_FOCUS_ROW_BG)));
             assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
@@ -25760,7 +25760,7 @@ mod re5_download_tests {
                 let state = ui.data(|d| d.get_temp::<Re5DownloadReview>(re5_download_review_key(false)));
                 result = Some((action, state.map(|r| r.page)));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             result.unwrap()
         };
         let no_action = (Re5DownloadMenuOutcome::Open, None);
@@ -26000,7 +26000,7 @@ mod re5_download_tests {
                     _ => {}
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert!(menu.is_none());
         assert_eq!(confirmed_action, Some(Re5DownloadAction::Manage(391540)));
@@ -28342,8 +28342,7 @@ fn w52_friend_category_adjacent_b_returns_to_fresh_header_or_tab_and_current_geo
             assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
             restored = true;
         });
-        // Headless test has no renderer to upload egui textures; clear per-frame delta before drop.
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(restored);
     }
     // A current live member may have moved far from its old location. The
@@ -28761,7 +28760,7 @@ fn w52_chat_font_density_composer_and_transcript_use_the_actual_sized_content() 
             }
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 #[test]
@@ -28910,7 +28909,7 @@ fn w52_chat_editor_selected_unicode_and_caret_share_one_visible_clip() {
             }
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert!(receipts >= 27); // Egui may replay a safe sizing pass.
 }
 
@@ -28937,7 +28936,7 @@ fn paint_chat_partial_selection(
 fn w52_chat_galley_paints_only_the_selected_rows_of_the_unicode_draft() {
     let ctx = egui::Context::default();
     let mut witness = None;
-    ctx.run_ui(egui::RawInput::default(), |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
         if witness.is_some() { return; }
         let mut galley = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::simple(
             "甲e\u{301}\n👩‍💻乙\n末尾".into(), egui::FontId::proportional(18.0),
@@ -28949,7 +28948,7 @@ fn w52_chat_galley_paints_only_the_selected_rows_of_the_unicode_draft() {
         paint_chat_partial_selection(&mut galley, ui.visuals(), 1..7,
             egui::Color32::DARK_BLUE, egui::Color32::WHITE);
         witness = Some((before, counts(&galley)));
-    }).textures_delta.clear();
+    }));
     let (before, after) = witness.expect("composer galley was drawn");
     assert_eq!(before.len(), 3);
     assert_eq!(after, vec![before[0] + 6, before[1] + 6, before[2]]);
@@ -29064,7 +29063,7 @@ mod w22_chat_osk_tests {
             let actions = osk::draw_overlay(state, ui, &ui::Theme::default(), s, screen, now, "Send", input);
             frame = Some((bottom, osk::painted_keyboard_rect(ui.ctx()), actions));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let (bottom, painted, actions) = frame.expect("the overlay frame ran");
         let visible_ink = painted.is_some_and(|keyboard| out.shapes.iter().any(|shape|
             visible_q_legend(&shape.shape, shape.clip_rect, keyboard)));
@@ -31368,7 +31367,7 @@ mod store_and_market_bp_tests {
             state.cart_status = client::CartStatus::Ready(std::sync::Arc::new(()));
             bp.open(page.clone(), 1.0);
             let source = Id::unique(("actual-painted-source", action, bp.page_focus_epoch));
-            ctx.run_ui(Default::default(), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
                 super::start_store_review(&mut bp, ui, &state, action, source);
                 bp.back(2.0);
                 super::restore_store_origin(&mut bp, &state);
@@ -31387,9 +31386,7 @@ mod store_and_market_bp_tests {
                     }
                 );
                 assert!(bp.store_handoff.is_none() && bp.store_review_origin.is_none());
-            })
-            .textures_delta
-            .clear();
+            }));
         }
     }
 
@@ -31436,7 +31433,7 @@ mod store_and_market_bp_tests {
         let ctx = egui::Context::default();
         let mut bp = BigPicture { active: true, ..Default::default() };
         bp.open(Page::StoreApp(440), 1.0);
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let painted = Id::unique(("fixture-catalog-turn", 71)).with("gift");
             let scroll = bp.scroller("page");
             (scroll.pos, scroll.target) = (420.0, 425.0);
@@ -31452,7 +31449,7 @@ mod store_and_market_bp_tests {
             assert!(bp.store_handoff.is_none() && bp.active);
             assert!(state.cart.is_none());
         });
-        output.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let (title, url) = store_handoff_meta(gift);
         assert_eq!(title, i18n::t!("Buy as a gift…"));
         assert_eq!(url, "https://store.steampowered.com/app/440/");
@@ -31628,7 +31625,7 @@ mod store_and_market_bp_tests {
                         bp.focus.end(&[loading], loading);
                     });
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
             };
             draw_loading(&mut bp, 4.1, true, None, DiscoveryReturnFrame::Loading);
             assert_eq!(bp.focus.current, Some(loading), "real fallback must occur");
@@ -31670,7 +31667,7 @@ mod store_and_market_bp_tests {
                     bp.focus.end(&[next], next);
                 });
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             if mode == "neutral" {
                 assert_eq!(bp.focus.current, Some(opener));
                 assert_eq!(bp.page_focus_epoch, return_visit);
@@ -31939,7 +31936,7 @@ mod inventory_focus_tests {
         let item = Id::unique(("bp-inv-item", owner, 440u32, 2u64, 17u64, None::<bool>));
         let mut frame = |bp: &mut BigPicture, dir: Option<Dir>| {
             let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, dir, false);
                 for (id, x) in bars.into_iter().zip([24.0, 1080.0, 1210.0]) {
                     bp.focus.item(ui, id, Rect::from_min_size(pos2(x, 10.0), vec2(44.0, 44.0)), screen, Place::Bar);
@@ -31953,7 +31950,7 @@ mod inventory_focus_tests {
                 bp.focus.end(&[top], top_search_id());
                 assert_eq!(bp.focus.current_place(), Some(Place::Page));
                 assert!(actions.is_empty());
-            }).textures_delta.clear();
+            }));
             bp.focus.current
         };
         assert_eq!(frame(&mut bp, None), Some(top));
@@ -32007,7 +32004,7 @@ mod inventory_focus_tests {
                     assert!(used_h > 0.0);
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             focus.current
         };
 
@@ -32067,7 +32064,7 @@ mod inventory_focus_tests {
                 let (_, activated) = draw_inventory_focus_strip(&mut focus, ui, &theme, 1.0, area, &primary, &cards);
                 assert!(activated.is_none());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let (rect, place) = focus.focused().expect("registered item under D-pad focus");
             let label = qa_state::lookup_explicit_label(focus.current, rect);
             qa_state::begin_explicit_labels(false);
@@ -32265,7 +32262,7 @@ mod inventory_focus_tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             out.shapes
                 .iter()
                 .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
@@ -32902,7 +32899,7 @@ mod steam_skin_screens_tests {
                 assert!(focus.end(&preferred, Id::NULL));
                 assert_eq!(focus.current, Some(matches.unwrap_or(neutral)));
             });
-            first.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut first);
             let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true); // next synthetic A after open or a job replacement
                 let (preferred, safe) = entry.bind_focus(&mut focus, ui, neutral, top, None);
@@ -32913,7 +32910,7 @@ mod steam_skin_screens_tests {
                 focus.end(&preferred, Id::NULL);
                 assert_eq!(focus.current, Some(neutral));
             });
-            next.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut next);
         }
     }
 
@@ -33179,7 +33176,7 @@ mod steam_skin_screens_tests {
             clear_game_notes(ui.ctx());
             assert!(ui.ctx().data(|data| data.get_temp::<GameNotesAttempt>(slot)).is_none());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -33215,7 +33212,7 @@ mod steam_skin_screens_tests {
             record_game_note_back_paint(ctx, ticket, 7, row, close);
             assert_eq!(consume_game_note_back(ctx, scope, Some(row)), None);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let mut output = ctx.run_ui(frame_input(), |ui| {
             let ctx = ui.ctx();
             for other in [
@@ -33245,11 +33242,11 @@ mod steam_skin_screens_tests {
             begin_game_note_back_paint(ctx);
             assert_eq!(consume_game_note_back(ctx, scope, Some(row)), Some(GameNoteBack::Duplicate));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let mut output = ctx.run_ui(frame_input(), |ui| {
             assert_eq!(consume_game_note_back(ui.ctx(), scope, Some(row)), None);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
 
@@ -33545,7 +33542,7 @@ mod steam_skin_screens_tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
             let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
             (strokes, has_white_fill)

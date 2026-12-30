@@ -1748,7 +1748,7 @@ mod tests {
                 assert!(!row(ui,&Theme::default(),&mine,Some(&other),true,None,false,false,
                     RowPresentation{detail_page,show_rarity:true}));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let has_text=|label:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text==label));
             assert!(has_text(t!("Hidden achievement")));

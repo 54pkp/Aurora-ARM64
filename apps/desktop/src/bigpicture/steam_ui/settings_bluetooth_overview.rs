@@ -705,7 +705,7 @@ mod tests {
                         assert!(pane.contains_rect(focused_rect));
                         assert!(body.next_y > focused_rect.bottom());
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Rect(r)
                         if r.rect == focused_rect && r.stroke.color == SpPalette::FOCUS_BG
                             && r.stroke.width >= 1.5 && r.stroke_kind == egui::StrokeKind::Inside)).count(),
@@ -724,21 +724,21 @@ mod tests {
         let overview = DeviceOverview::default();
         let mut focus = Focus::default();
         let id = info_id("connected");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.current = Some(id);
             focus.begin(ui, None, false);
             assert_eq!(draw(ui, &mut focus, old, old.x_range(), old.top(), 1.0, true, Place::Page, &overview).action, None);
             assert!(old.contains_rect(focus.focused().unwrap().0));
             assert_eq!(draw(ui, &mut focus, old, old.x_range(), old.top(), 1.0, false, Place::Page, &overview).action, None);
             assert_eq!(focus.current, Some(id));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        }));
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             assert_eq!(draw(ui, &mut focus, next, next.x_range(), next.top(), 1.0, true, Place::Page, &overview).action, None);
             assert_eq!(focus.current, Some(id));
             assert!(!next.intersects(focus.focused().unwrap().0));
             assert!(focus.moved, "same active focus must reveal after actual viewport reflow");
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -807,12 +807,12 @@ mod tests {
                     back_registered = focus.exists(back_id());
                 },
             );
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let result = result.unwrap();
             assert_eq!(back_registered, active, "covered Steam child must leave the owner focus registry alone");
             assert_eq!(result.action, expected);
             assert!(result.next_y > 50.0 && result.next_y < screen.bottom());
             let mut anonymous_values = 0;
-            out.textures_delta.clear();
             for clipped in out.shapes {
                 visit_text(&clipped.shape, &mut |value| {
                     assert!(!value.contains(FIXTURE_ADDR) && !value.contains(FIXTURE_NAME));
@@ -936,7 +936,7 @@ fn w52_m27v_row_release_rejects_replacement_overlay_and_out_of_order_cancel() {
             egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
             |ui| { released |= current_row_release(ui, row, rect, screen, eligible); },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         released
     };
 

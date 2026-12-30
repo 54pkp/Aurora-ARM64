@@ -405,7 +405,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_recent_date_face(ui.painter(), strip, 1.0, focused, Some("Today"));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let fills: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect == strip => Some(r.fill),
                 _ => None,
@@ -434,7 +434,7 @@ mod tests {
                 }
                 assert!(paint_portrait(&p, card.translate(vec2(0.0, 60.0)), texture, dpr, false));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let art: Vec<_> = out.shapes.iter().filter(|shape| matches!(&shape.shape,
                 Shape::Mesh(m) if m.texture_id == texture.id)).collect();
             assert_eq!(art.len(), 1, "only the partially revealed real portrait contributes");
@@ -452,7 +452,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert!(paint_resting_portrait(ui.painter(), card, egui::load::SizedTexture::new(id, src), 1.42));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let mesh = out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Mesh(m) if m.texture_id == id => Some(m),
                 _ => None,
@@ -480,7 +480,7 @@ mod tests {
                         assert!(paint_resting_portrait(&ink, card, texture, dpr));
                     },
                 );
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let mut layers = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some((shape, mesh)),
                     _ => None,

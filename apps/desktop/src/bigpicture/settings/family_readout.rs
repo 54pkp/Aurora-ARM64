@@ -1520,7 +1520,7 @@ mod tests {
                 ui.painter(), egui::pos2(10.0, 20.0), 450.0, "Member 2", value, true, false,
             );
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         let painted = frame.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text.as_str() == value.as_str() => Some(text),
             _ => None,
@@ -1558,7 +1558,7 @@ mod tests {
                     game_label, game_status, false, false);
                 painted_rows = vec![(group, group_name.as_str()), (game, game_label.as_str()), (game, game_status.as_str())];
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for (rect, expected) in painted_rows {
                 let text = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == expected => Some(text),

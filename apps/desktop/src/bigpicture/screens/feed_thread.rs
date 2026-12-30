@@ -743,7 +743,7 @@ mod tests {
             assert!(Origin::of_page(&bp).is_none());
             let mut frames = 0;
             for _ in 0..4 {
-                ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
                     let ctx = ui.ctx();
                     assert_eq!(ctx.viewport_id(), egui::ViewportId::ROOT);
                     if ctx.current_pass_index() == 0 {
@@ -755,7 +755,7 @@ mod tests {
                             key(egui::ViewportId::ROOT))).is_none());
                         frames += 1;
                     }
-                }).textures_delta.clear();
+                }));
             }
             done.send(frames).unwrap();
         });
@@ -808,13 +808,13 @@ mod tests {
                     parent: Some(root), ..Default::default()
                 });
             }
-            ctx.run_ui(raw, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                 let actual = ui.ctx().viewport_id();
                 assert_eq!(actual, viewport);
                 let key = key(actual);
                 ui.ctx().data_mut(|data| data.insert_temp(key, marker));
                 assert_eq!(ui.ctx().data(|data| data.get_temp::<u32>(key)), Some(marker));
-            }).textures_delta.clear();
+            }));
         }
         assert_eq!(ctx.data(|data| data.get_temp::<u32>(root_key)), Some(1));
         assert_eq!(ctx.data(|data| data.get_temp::<u32>(secondary_key)), Some(2));

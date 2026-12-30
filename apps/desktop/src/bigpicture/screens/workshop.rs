@@ -4881,7 +4881,7 @@ mod tests {
                     let clipped = Rect::from_min_max(clip.min, pos2(clip.right(), clear.center().y));
                     assert!(!full_workshop_pill(clipped, &hit), "cropped Clear must not run");
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
             }
         }
     }
@@ -5064,8 +5064,8 @@ mod tests {
                             }
                         },
                     );
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     time += 0.12;
-                    out.textures_delta.clear();
                     (out.shapes, sent, canceled)
                 };
             let (shapes, sent, canceled) = draw(&mut focus, None, false, vec![], true, 77, None);
@@ -5941,7 +5941,7 @@ mod tests {
                 assert!(!dependency_full_response(DependencyRowScope { clip, ..scope }, &hit));
             });
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     fn w34_apply_signed_dependencies(
@@ -6322,7 +6322,7 @@ mod tests {
                 assert!(!list_full_response(pager.hit_scope(1,7,9,partial,&hit).unwrap(),&hit));
                 bp.focus.end(&[id], id);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 
@@ -7066,7 +7066,7 @@ mod tests {
             assert!(wide.title.as_ref().unwrap().rows.len()>1);
             assert_ne!(catalog_row_id(41,11,WorkshopTab::Subscribed,74),catalog_row_id(41,11,WorkshopTab::Subscribed,75));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -7085,7 +7085,7 @@ mod tests {
                 assert!(galley.size().y.is_finite() && galley.size().y > 3.0 * 19.0 * scale);
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]

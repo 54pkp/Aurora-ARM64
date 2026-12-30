@@ -379,8 +379,7 @@ fn w52_wrapped_reply_uses_the_current_osk_band_for_mixed_text() {
                 Some((end - 16)..(end - 2)), &mut scroll_y,
             );
         });
-        // This offline geometry fixture has no renderer to apply texture deltas.
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         offsets.push(scroll_y);
     }
     assert!(offsets[0] > 0.0 && offsets[1] >= offsets[0]);
@@ -646,7 +645,7 @@ fn w52_detail_thread_confirm_requires_new_full_painted_revision_at_all_scales() 
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }
@@ -684,7 +683,7 @@ fn w52_home_thread_confirm_touch_rejects_replaced_read_and_disabled_review_at_al
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }
@@ -716,7 +715,7 @@ fn w52_home_thread_confirm_needs_fresh_empty_repeat_and_new_painted_revision() {
                 assert!(bottom>=80.0+48.0*scale);
                 assert_eq!(accepted,expected); bp.focus.end(&[id],id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }

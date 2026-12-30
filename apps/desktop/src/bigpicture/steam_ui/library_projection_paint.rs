@@ -111,7 +111,8 @@ mod tests {
             );
             let id = TextureId::User(97);
             let mut root_clip = Rect::NOTHING;
-            let mut out = egui::Context::default().run_ui(
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(view), ..Default::default() },
                 |ui| {
                     root_clip = ui.painter().clip_rect();
@@ -123,10 +124,7 @@ mod tests {
                             flanks: [SteamGlyph::Lb,SteamGlyph::Rb], heading: "Collection", cards});
                 },
             );
-            // This synthetic test inspects shapes, never submits an egui
-            // frame to a renderer. Consume the unused atlas delta before any
-            // geometry assertion, including the failure path.
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
 
             // run_ui creates its root painter from viewport_rect(), which
             // deliberately rounds UI coordinates to egui's 1/32-point grid.
@@ -210,7 +208,7 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let mesh = out.shapes.iter().find_map(|shape| match &shape.shape {
                 Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
                 _ => None,
@@ -256,7 +254,7 @@ mod tests {
                 );
             },
         );
-        out_proj.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_proj);
         let proj_mesh = out_proj.shapes.iter().find_map(|s| match &s.shape {
             Shape::Mesh(m) if m.texture_id == id => Some(m.clone()),
             _ => None,
@@ -274,7 +272,7 @@ mod tests {
                 ));
             },
         );
-        out_direct.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_direct);
         let direct_mesh = out_direct.shapes.iter().find_map(|s| match &s.shape {
             Shape::Mesh(m) if m.texture_id == id => Some(m.clone()),
             _ => None,

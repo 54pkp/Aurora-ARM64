@@ -932,7 +932,7 @@ mod persistence_tests {
         // The same owner reauthenticating is a distinct presentation even
         // if the status labels and epoch have not yet visibly changed.
         let mut out=ctx.run_ui(Default::default(), |_| {});
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         open(&mut bp,ACCOUNT,row);
         assert!(bp.settings.listed_dropdown.is_open());
         let next_login=Event::LoggedIn{steam_id:7,account:"fixture".into()};
@@ -943,7 +943,7 @@ mod persistence_tests {
         assert_eq!(bp.focus.current,Some(nav_id(ACCOUNT)));
         // New actual frame, a nonpersonal picker must not be retired.
         let mut out=ctx.run_ui(Default::default(), |_| {});
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         bp.settings.section=SYSTEM;
         let other=Id::unique(("bp-set-row",SYSTEM,"gen-lang"));
         open(&mut bp,SYSTEM,other);

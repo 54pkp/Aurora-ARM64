@@ -904,7 +904,7 @@ mod tests {
             assert!(take_guide_index_hit(ui, row));
             assert!(!take_guide_index_hit(ui, row));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     fn text(doc: &Doc) -> String {

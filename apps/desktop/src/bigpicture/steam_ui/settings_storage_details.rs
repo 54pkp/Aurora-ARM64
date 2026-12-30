@@ -2008,7 +2008,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
         assert!(append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry, true, Default::default(), &Default::default()).is_empty());
         assert!(root_capacity(ui.ctx(), &key).is_none(), "wrong selected root retires same-pass paint");
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 }
 
 #[cfg(test)]
@@ -2951,7 +2951,7 @@ mod tests {
                 observed=Some(storage_detail_paint(ui.ctx(),scope,false,clip,1.0,1.0,
                     layout,origin,down,edge));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             observed.expect("actual frame")
         };
         assert_eq!(sample(first,a,0.0,false,false),(false,false,false));
@@ -3237,8 +3237,7 @@ mod tests {
                 frame = ui.ctx().cumulative_frame_nr();
                 assert_eq!(remembered_order(ui, sort_id(root).with("order"), frame), expected);
             });
-            // Headless: the frame output has no renderer to consume texture changes.
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!press, "the root UI ran this frame");
             if let Some(last) = last_frame {
                 assert_eq!(frame, last + 1, "each sort observation is a fresh frame");
@@ -3298,7 +3297,7 @@ mod tests {
                         assert_eq!(place, Place::Page);
                         bounds = rect;
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     (bounds, extent, accepted, out.shapes)
                 };
                 let (initial, extent, denied, first) = sample(0.0, true, Vec::new());
@@ -3389,7 +3388,7 @@ mod tests {
                             assert!(!result.back && !result.manage && result.media.is_none());
                             observed = Some((bounds, result.next_y, crumb_bottom, count_row.height(48.0, s)));
                         });
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         (observed.unwrap(), out.shapes)
                     };
 
@@ -3664,7 +3663,7 @@ mod tests {
                         paint_root_capacity(p, origin, width, scale, text_scale, path, &huge_model, true).0,
                     );
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.job.text == path)));
                 for i in [1, 3] {
@@ -3700,11 +3699,11 @@ mod tests {
                 assert!(title.bottom() < bar.top() && legend_box.top() > bar.bottom());
                 model.paint_text(p, card, Color32::WHITE, Color32::GRAY);
             });
+            crate::test_textures::finish_frame(&ctx, &mut output);
             for expected in [path, legend] {
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(glyphs) if glyphs.galley.job.text == expected)));
             }
-            output.textures_delta.clear();
         }
     }
 
@@ -3764,7 +3763,7 @@ mod tests {
                     assert!(items.iter().any(|item| item.title.rows.len() > 1));
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -3801,7 +3800,7 @@ mod tests {
                 let bottom = known.1.and_then(|r| paint_root_other_info(p, pane, r, Some(known.0), 1.0, text_scale));
                 seen = Some((known, draw(Some(0), true), draw(None, true), draw(Some(5), false), bottom));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let (known, zero, unknown, elsewhere, bottom) = seen.unwrap();
             let marker = known.1.expect("a positive same-volume measurement exposes real information");
             assert!(marker.height() >= 44.0 && marker.right() <= origin.x + width);
@@ -3828,7 +3827,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 result = root_other_hover_ready(ui.ctx(), interest.map(|r| (owner, r, 1.0)));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(result.map(|(r, _)| r), expected);
         }
     }
@@ -3858,7 +3857,7 @@ mod tests {
                 }
             }
         });
-        result.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut result);
     }
 
     #[test]
@@ -3883,7 +3882,7 @@ mod tests {
             root_sort_phase_option_key(Some(&fresh), 0, true));
 
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let viewport = ui.ctx();
             let model = RootCapacity {
                 volume: volume.clone(), frame: viewport.cumulative_frame_nr(),
@@ -3896,10 +3895,10 @@ mod tests {
             assert_eq!(actual.total, Some(40));
             assert!(root_capacity(viewport, &fresh).is_none());
             assert!(root_capacity(viewport, &replacement).is_none());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        }));
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(root_capacity(ui.ctx(), &volume).is_none());
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -4060,7 +4059,7 @@ mod tests {
                     if label == t!("Installed games") && value == t!("Unknown"))), !complete);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     fn w37_observed_entry(path: &str, free: u64, app: u32) -> StorageEntry {
@@ -4161,8 +4160,7 @@ mod tests {
                     if width == 1007.0 && scale == 1.0 { assert_eq!(boxes[3].top(), boxes[0].top()); }
                     layout.paint_text(ui.painter(), row, false);
                 });
-                // No renderer in this fixture: retire the texture delta but keep the shapes.
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 for value in ["Fixture", "99.1 GB"].into_iter().chain(facts.iter().map(|fact| fact.parts().1)) {
                     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if text.galley.job.text == value)),
@@ -4184,7 +4182,7 @@ mod tests {
                     tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
                     tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
                     egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
                 assert_eq!(stars, if preferred { 5 } else { 0 });
@@ -4262,7 +4260,7 @@ mod tests {
                 assert!(clip.contains_rect(title) && clip.contains_rect(meta.unwrap()) && clip.contains_rect(total));
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -4333,7 +4331,7 @@ mod tests {
                 assert!(clip.contains_rect(full_amount));
                 readout.paint_text(&p.with_clip_rect(clip), reader, false);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.job.text == name && !text.galley.elided)));
         }
@@ -4361,7 +4359,7 @@ mod tests {
                     assert!(!layout.title.elided && !layout.details.as_ref().unwrap().items[0].text.elided);
                     layout.paint_text(ui.painter(), row, false);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "184.39 GiB")));
             }
         }
@@ -4400,7 +4398,7 @@ mod tests {
                             assert!(crate::shell::painted_storage_capacity_rects(ui.ctx()).is_empty());
                         }
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
             }
         }
@@ -4430,7 +4428,7 @@ mod tests {
                     assert_eq!(layout.details.as_ref().unwrap().items[0].text.job.text, path);
                     layout.paint_text(ui.painter(), row, true);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == amount)));
             }
         }
@@ -4549,7 +4547,7 @@ mod tests {
                 if row_key == &root_sort_row_key(&key) && value.contains(t!("Unknown")))));
             assert_eq!(StorageRootFocusRows::from_rows(&rows).focus_after_change(Some(&after), Some(focus)), Some(focus));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -4626,12 +4624,12 @@ mod tests {
                 act: super::super::Act::InspectStorageCopy(copy), ..
             } if copy.app_id == 23)));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(root_capacity(ui.ctx(), &key_b).is_none());
             assert!(root_capacity(ui.ctx(), &replacement).is_none(), "prior frame capacity cannot leak");
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
 
@@ -4734,7 +4732,7 @@ mod tests {
                 Default::default(), &Default::default()).is_empty());
             assert_eq!(root_capacity(ctx, &replacement).unwrap().values[5], Some(100));
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
     }
 
 
@@ -4783,7 +4781,7 @@ mod tests {
                     assert!(result.next_y - scrolled <= pane.height());
                     assert!(!result.manage && result.media.is_none());
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 for copy in [t!("Storage changed"), t!("Refresh storage info")] {
                     let (painted, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(text) if text.galley.job.text == copy => Some((text, shape.clip_rect)),
@@ -4835,7 +4833,7 @@ mod tests {
                     measurement = (result.next_y - origin,
                         focus.focused().expect("pinned Back").0);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (measurement, out.shapes)
             };
             let ((extent, back), top) = draw_recovery(0.0, true, false);
@@ -4887,7 +4885,7 @@ mod tests {
                     result = Some((focus.focused().expect("real Back bounds").0,
                         focus.moved, body.next_y - origin, body.back));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result.expect("frame rendered")
             };
             let (pinned, _, recovery_extent, back) = sample(false, 0.0, true);
@@ -4947,7 +4945,7 @@ mod tests {
                 result = Some((focus.focused().expect("same media action").0,
                     focus.moved, body.next_y - origin, body.media));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (result.expect("frame rendered"), out.shapes)
         };
         let ((initial, _, _, _), shapes) = sample(1.0, 0.0, false);
@@ -5140,7 +5138,7 @@ mod tests {
                     assert!(card.height <= pane.height());
                     assert!(!title_r.intersect(total_r).is_positive());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
 
                 // Scroll to last (zero-usage long-name) item in details view, then activate Back.
                 let mut focus = Focus::default();
@@ -5157,7 +5155,7 @@ mod tests {
                     extent = res.next_y - pane.top();
                     initial_bounds = focus.focused().expect("last zero-usage game focused").0;
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let mut scroll = Scroller::default();
                 scroll.reveal(initial_bounds.top() - pane.top(), initial_bounds.bottom() - pane.top(),
                     pane.height(), 16.0 * s);
@@ -5172,7 +5170,7 @@ mod tests {
                     let visible = focus.focused().expect("revealed last item").0;
                     assert!(visible.bottom() <= pane.bottom() + 0.5);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
 
                 // Activating Back at scroll 0 returns cleanly (read-only, no manage/media).
                 focus.current = Some(back_id());
@@ -5185,7 +5183,7 @@ mod tests {
                         &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
                     back_triggered = res.back && !res.manage && res.media.is_none();
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(back_triggered);
             }
         }

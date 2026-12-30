@@ -4072,7 +4072,7 @@ mod tests {
                         pin_footer_clicked(ui, back, Id::new("fixture-back"), aim),
                     )
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 hits
             };
             assert_eq!(frame(vec![]), (false, false));
@@ -4117,7 +4117,7 @@ mod tests {
                 paint_pin_footer(ui, rect, label, hint, scale, Color32::WHITE);
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -4157,7 +4157,7 @@ mod tests {
                         pin_footer_clicked(ui, back, Id::new("w44-pin-back"), aim),
                     );
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 hits
             };
             assert_eq!(frame(before, vec![]), (false, false));
@@ -4180,7 +4180,7 @@ mod tests {
             assert_eq!(galley.text(), label);
             assert!(galley.size().y <= text.height() && galley.size().x <= text.width());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -4205,7 +4205,7 @@ mod tests {
                 assert!(full.size().x <= roomy.width() + 0.5 && full.size().y <= roomy.height());
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -4313,7 +4313,7 @@ mod tests {
                     assert_eq!(e, PinModalDrawEvents::default());
                     reviewed = ready;
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
             }
             assert!(reviewed, "the settled button remains present at both manual scales");
 
@@ -4685,7 +4685,7 @@ mod tests {
                 });
                 assert_eq!(events, Default::default());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(retired, should_retire);
             let expected = if should_retire { t!("Choose a 4-6 digit PIN") }
                 else { t!("Repeat the same digits to confirm") };
@@ -4815,10 +4815,7 @@ mod tests {
                     response = Some((body, draw_pin_modal_in(ui, full, body, 1.5, true, &spec,
                         PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 })));
                 });
-                // This offline fixture intentionally discards texture deltas.
-                // Clear before assertions so an actual assertion failure remains
-                // the first failure rather than aborting in the delta destructor.
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let (body, (events, ready)) = response.unwrap();
                 let selected = painted_pin_focus_rect(&out.shapes);
                 let mut size = 0.0;
@@ -4894,7 +4891,7 @@ mod tests {
                 outcome = Some(draw_pin_modal_in(ui, cover, body, 1.5, true, &spec,
                     PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 }));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                 if r.rect == full && r.fill == Color32::from_black_alpha(217))));
             outcome.unwrap()
@@ -4946,7 +4943,7 @@ mod tests {
                                 PinHostEntrance { opened_frame: 0, active: true, allow_motion: false,
                                     feedback_scroll: if frame >= 2 { 20.0 } else { 0.0 } }));
                         });
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         let (events, ready) = outcome.expect("painted PIN frame");
                         assert_eq!(events, Default::default());
                         let (clear, back) = pin_footer_targets(footer, scale).unwrap();
@@ -5036,7 +5033,7 @@ mod tests {
                         scale, true, if matches!(frame, 1 | 3) { 24.0 } else { 0.0 },
                     );
                 });
-                output.textures_delta.clear(); // No GPU texture upload in this offline fixture.
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let (shape, clip) = output.shapes.iter().find_map(|clipped| {
                     let egui::Shape::Text(shape) = &clipped.shape else { return None };
                     (shape.galley.job.text == *text).then_some((shape, clipped.clip_rect))
@@ -5094,7 +5091,7 @@ mod tests {
                         assert_eq!(events, Default::default());
                         ready = reviewed;
                     });
-                    output.textures_delta.clear(); // The offline fixture does not render textures.
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                     if !ready { continue; }
 
                     let find_text = |label: &str| output.shapes.iter().find_map(|shape| {
@@ -5216,7 +5213,7 @@ mod tests {
                     &p, label, text, w::font_bold(17.0 * requested), Color32::WHITE);
                 rects = Some([title, label]);
             });
-            output.textures_delta.clear(); // No GPU texture upload in this offline fixture.
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let rects = rects.unwrap();
             for rect in rects {
                 assert!(output.shapes.iter().any(|shape| match &shape.shape {

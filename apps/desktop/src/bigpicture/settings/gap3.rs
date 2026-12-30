@@ -1266,7 +1266,7 @@ pub(super) mod inventory {
                                 accepted |= activation != W21BodyActivation::None;
                                 bp.focus.end(&[], id);
                             });
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         if accepted { open_add(&mut bp, scope); }
                         accepted
                     };

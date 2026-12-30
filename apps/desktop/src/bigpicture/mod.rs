@@ -211,7 +211,7 @@ mod w21_download_and_settings_repaint_tests {
     #[test]
     fn w21_settings_body_confirm_consumes_fresh_stamp_at_most_once() {
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let key = Id::unique("w21-settings-body-confirm");
             let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
@@ -221,7 +221,7 @@ mod w21_download_and_settings_repaint_tests {
             ctx.data_mut(|data| data.insert_temp(key, stamp));
             assert!(w21_take_settings_body_confirm(ctx));
             assert!(!w21_take_settings_body_confirm(ctx));
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -702,7 +702,7 @@ mod w27_outer_controller_return_tests {
                     assert!(!hit.activated && hit.response.is_none());
                 });
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             bp.finish_controller_property_return(false);
             assert!(bp.controller_property_pending.is_none());
             assert!(!bp.prepare_controller_property_return(LIVE, 8, false));
@@ -1435,11 +1435,11 @@ fn w52_native_group_notice_requires_current_transcript_not_navigation_seed() {
     // Navigation and renderer target alone are not a completed transcript.
     bp.chat_for = Some(target);
     assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
-    ctx.run_ui(raw.clone(), |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw.clone(), |ui| {
         let (area, _) = ui.allocate_exact_size(vec2(400.0, 240.0), egui::Sense::hover());
         ui.painter().rect_filled(area, 0.0, egui::Color32::DARK_GRAY);
         bp.record_chat_notice(&state, ui, target, area);
-    }).textures_delta.clear();
+    }));
     assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
     assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 3), true));
     assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
@@ -1447,11 +1447,11 @@ fn w52_native_group_notice_requires_current_transcript_not_navigation_seed() {
     assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
     bp.chat_emoticon_picker = false;
     assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
-    ctx.run_ui(raw, |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
         let (area, _) = ui.allocate_exact_size(vec2(400.0, 240.0), egui::Sense::hover());
         ui.painter().rect_filled(area, 0.0, egui::Color32::DARK_GRAY);
         bp.record_chat_notice(&state, ui, target, area);
-    }).textures_delta.clear();
+    }));
     assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
     assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
@@ -9502,7 +9502,7 @@ mod reader_boundary_tests {
         let boundary = |(link, language): (client::Link, i18n::Lang)| {
             ReaderBoundary { link: link.into(), language, output_generation: 0 }
         };
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             effects.0 = observe_accessibility_reader_boundary(ctx, boundary(start));
             reader::begin(ctx, true);
@@ -9513,7 +9513,7 @@ mod reader_boundary_tests {
             reader::select_with_scope(ctx, Some(scope), Some(row));
             effects.1 = observe_accessibility_reader_boundary(ctx, boundary(drawn));
             effects.2 = end_accessibility_reader_pass(ctx, locale_at_end);
-        }).textures_delta.clear();
+        }));
         effects
     }
 
@@ -9530,7 +9530,7 @@ mod reader_boundary_tests {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             let first = ctx.current_pass_index() == 0;
             let mut boundary = |event| observe_reader_host_boundary(ctx, event, |event| events.push(event));
@@ -9557,7 +9557,7 @@ mod reader_boundary_tests {
             }
             if discard && first { ctx.request_discard("synthetic native reader boundary"); }
             effects.push(end_accessibility_reader_pass(ctx, i18n::Lang::English));
-        }).textures_delta.clear();
+        }));
         effects
     }
 
@@ -9628,12 +9628,12 @@ mod reader_boundary_tests {
             parent: Some(egui::ViewportId::ROOT), ..Default::default()
         });
         let mut observed_viewport = None;
-        ctx.run_ui(raw, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
             if observed_viewport.is_none() {
                 observed_viewport = Some(ui.ctx().viewport_id());
                 observe_reader_host_boundary(ui.ctx(), Resume, |event| events.push(event));
             }
-        }).textures_delta.clear();
+        }));
         assert_eq!(observed_viewport, Some(secondary));
         assert_eq!(events, [Suspend, Retire, Resume]);
         assert_eq!(host_public_frame(&ctx, &mut events, None, None, 90, false, false), quiet());
@@ -9649,7 +9649,7 @@ mod reader_boundary_tests {
         let boundary = |output_generation| ReaderBoundary { link: ReaderLink::Online, language: lang, output_generation };
         let frame = |before, after, discard| {
             let mut effects = Vec::new();
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 let first = ctx.current_pass_index() == 0;
                 let at_start = observe_accessibility_reader_boundary(ctx, boundary(if first { before } else { after }));
@@ -9664,7 +9664,7 @@ mod reader_boundary_tests {
                     ctx.request_discard("synthetic observed audio output change");
                 }
                 effects.push((at_start, at_end, end_accessibility_reader_pass(ctx, lang)));
-            }).textures_delta.clear();
+            }));
             effects
         };
         let fresh = || Effect::Speak("Public control".to_owned());
@@ -9776,7 +9776,7 @@ mod reader_boundary_tests {
             sink.consume(reader::select_public(ctx, Some(scope), logical, visible));
             sink.consume(end_accessibility_reader_pass(ctx, i18n::Lang::English));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         passes
     }
 
@@ -15128,7 +15128,7 @@ fn w52_quick_chat_home_keeps_root_event_order_and_other_keyboard_edges() {
             assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e,
                 Event::Key { key: Key::Home, pressed: true, .. }))));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     let ctx = egui::Context::default();
@@ -15142,7 +15142,7 @@ fn w52_quick_chat_home_keeps_root_event_order_and_other_keyboard_edges() {
         assert_eq!(input::keyboard_root(ctx, true, home), vec![Press::A, Press::Start, Press::QuickAccess]);
         assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))));
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 }
 
 #[cfg(test)]
@@ -15174,7 +15174,7 @@ fn w52_quick_chat_home_retires_on_cover_and_restores_only_fresh_root_press() {
         assert!(!contains_home(ctx));
         assert!(input::keyboard_root(ctx, false, home).is_empty());
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 
     for (event, expected) in [
         (home_key(true, true), vec![]), // held in the retired editor
@@ -15188,7 +15188,7 @@ fn w52_quick_chat_home_retires_on_cover_and_restores_only_fresh_root_press() {
             let home = input::route_quick_chat_home(ctx, false);
             assert_eq!(input::keyboard_root(ctx, false, home), expected);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 }
 
@@ -15452,7 +15452,7 @@ fn w112_top_level_mt01_disabled_body_prevents_focus_and_pointer_activation() {
             assert_eq!(hit.activated, expected, "frame {frame}");
             focus.end(&[id], id);
         });
-        result.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut result);
     }
 }
 
@@ -15552,7 +15552,7 @@ fn w52_library_veil_keeps_the_live_disabled_source_color_without_extra_dim_on_re
                 p.rect_filled(sheet, 0.0, sheet_ink);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut order = Vec::new();
         for entry in &out.shapes {
             match &entry.shape {
@@ -15927,7 +15927,7 @@ fn w52_launcher_soft_paste_scope_matches_current_real_field_visit_only() {
         bp.search_osk_open = false;
         assert!(launcher_paste_scope(&bp, &page, &state, ctx).is_none());
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 }
 
 fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
@@ -16444,7 +16444,7 @@ mod guide_tests {
                 assert!(bp.queued.is_empty());
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -16467,7 +16467,7 @@ mod guide_tests {
                 assert!(bp.launch_menu_handoff.is_none());
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -16851,7 +16851,7 @@ mod guide_tests {
             bp.focus.end(&[old], tab_id(Tab::Friends));
             assert_eq!(bp.focus.current, Some(old));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         // Arrival retired the previous page. The fallback was chosen by end(),
         // after its item was painted; it has not been shown as focused yet.
         let mut out = ctx.run_ui(frame(), |ui| {
@@ -16861,7 +16861,7 @@ mod guide_tests {
             assert!(!bp.focus.end(&[old], tab_id(Tab::Friends)));
             assert_eq!(bp.page(), Page::Tab(Tab::Friends));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // A fresh edge after that visible focused frame can open this row once.
         let mut out = ctx.run_ui(frame(), |ui| {
@@ -16878,7 +16878,7 @@ mod guide_tests {
             assert!(bp.retire_stale_page_focus_frame(&painted_page, epoch));
             assert!(bp.focus.current.is_none() && bp.focus.focused().is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         let mut out = ctx.run_ui(frame(), |ui| {
             bp.focus.begin(ui, None, false);
@@ -16890,7 +16890,7 @@ mod guide_tests {
             assert!(bp.focus.end(&[chat], tab_id(Tab::Friends)));
             assert_eq!(bp.focus.current, Some(chat));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // The fallback was assigned at end(), after Chat's previous item
         // painted. Register the restored opener visibly as focused before a
@@ -16904,7 +16904,7 @@ mod guide_tests {
             assert!(!bp.focus.end(&[chat], tab_id(Tab::Friends)));
             assert_eq!(bp.focus.current, Some(chat));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // Explicit gamepad navigation still reaches the invite; no auto-send
         // or real friend/account is involved in this geometry-only fixture.
@@ -16919,7 +16919,7 @@ mod guide_tests {
             bp.focus.begin(ui, Some(Dir::Left), false);
             assert_eq!(bp.focus.current, Some(invite)); // no old rect to step from
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -17099,7 +17099,7 @@ mod w25_editor_footer_tests {
         bp.drafts.bind(1);
         let ctx = egui::Context::default();
         let mut once = true;
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             if !std::mem::take(&mut once) { return; }
             let ctx = ui.ctx();
             for target in [ChatTarget::Friend(2), ChatTarget::Group(3, 4)] {
@@ -17144,7 +17144,7 @@ mod w25_editor_footer_tests {
             bp.chat_for = Some(voice);
             bp.drafts.select(Some(voice));
             assert!(!bp.launcher_chat_pinyin(&state, ctx, &page));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -17160,7 +17160,7 @@ mod w25_editor_footer_tests {
             bp.sync_modal_focus_arbitration();
             let visit = bp.page_focus_epoch;
             let mut first_pass = true;
-            ctx.run_ui(Default::default(), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
                 if !std::mem::take(&mut first_pass) { return; }
                 let ctx = ui.ctx();
                 ctx.input_mut(|input| input.events.extend([
@@ -17177,7 +17177,7 @@ mod w25_editor_footer_tests {
                     key(Key::F3, true, false, Modifiers::CTRL),
                 ]));
                 assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
-            }).textures_delta.clear();
+            }));
         }
         let library = Page::Tab(Tab::Library);
         assert!(BigPicture::editor_footer_bindings(&library).is_empty());
@@ -17213,14 +17213,14 @@ mod w25_editor_footer_tests {
             let mut events: Vec<_> = ime.into_iter().map(Event::Ime).collect();
             events.push(key(Key::F3, true, false, Modifiers::NONE));
             let mut first_pass = true;
-            ctx.run_ui(Default::default(), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
                 if !std::mem::take(&mut first_pass) { return; }
                 let ctx = ui.ctx();
                 ctx.input_mut(|input| input.events.append(&mut events));
                 let actual_fence = bp.observe_editor_footer_ime(ctx);
                 assert_eq!(actual_fence, fenced);
                 assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, actual_fence), (!fenced, false));
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -17236,7 +17236,7 @@ mod w25_editor_footer_tests {
         bp.osk.sync_target(screens::search_input_id(), &draft);
         let paste = "  newest \u{661f}\u{6cb3}  ";
         let mut first = true;
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
             if !std::mem::take(&mut first) { return; }
             let ctx = ui.ctx();
             ctx.input_mut(|i| i.events.extend([
@@ -17256,9 +17256,9 @@ mod w25_editor_footer_tests {
             BigPicture::reserve_native_search_ime_input(ctx, visit, false);
             assert!(!osk::edit_physical_segment(&mut bp.osk, &mut draft, ctx, false, false, true, false).0);
             assert_eq!(draft, paste);
-        }).textures_delta.clear();
+        }));
         let mut first = true;
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
             if !std::mem::take(&mut first) { return; }
             let ctx = ui.ctx();
             ctx.input_mut(|i| i.events.push(Event::Text("z".into())));
@@ -17266,7 +17266,7 @@ mod w25_editor_footer_tests {
             assert!(!BigPicture::native_search_replacement_frame(ctx, visit));
             assert!(osk::edit_physical_segment(&mut bp.osk, &mut draft, ctx, false, false, true, false).0);
             assert_eq!(draft, format!("{paste}z"));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -17278,7 +17278,7 @@ mod w25_editor_footer_tests {
         let visit = bp.page_focus_epoch;
         let ctx = egui::Context::default();
         let mut first_pass = true;
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
             if !std::mem::take(&mut first_pass) { return; }
             let ctx = ui.ctx();
             ctx.input_mut(|i| i.events.push(key(Key::F4, true, false, Modifiers::NONE)));
@@ -17300,7 +17300,7 @@ mod w25_editor_footer_tests {
             assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
             // The rejected presses have not been consumed from the actual owners.
             assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::F4, .. }))));
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -17339,7 +17339,7 @@ mod layout_tests {
     fn w19_reader_edges_and_dismissal_fence_do_not_replay() {
         let ctx = egui::Context::default();
         let mut passes = 0;
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             if passes == 0 {
                 assert!(take_direct_reader_edges(ctx));
@@ -17350,13 +17350,13 @@ mod layout_tests {
                 assert!(!take_direct_reader_edges(ctx));
             }
             passes += 1;
-        }).textures_delta.clear();
+        }));
         assert!(passes >= 2);
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| {
             assert!(!reader_frame_marked(ui.ctx(), "covered"));
             assert!(take_direct_reader_edges(ui.ctx()));
             assert!(!take_direct_reader_edges(ui.ctx()));
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -17380,7 +17380,7 @@ mod layout_tests {
                 (1.8, vec![], false, true, 1),
             ] {
                 let mut edge = Some(rt);
-                ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let Some(rt) = edge.take() else { return; };
                     let (edited, _) = osk::edit_physical_segment(
                         &mut osk, &mut text, ui.ctx(), true, false, true, false,
@@ -17394,7 +17394,7 @@ mod layout_tests {
                             writes += 1;
                         }
                     }
-                }).textures_delta.clear();
+                }));
                 assert_eq!(writes, expected_writes);
             }
         }
@@ -17507,7 +17507,7 @@ mod layout_tests {
                 // even when egui would treat duplicate downs as repeat.
                 bp.observe_steam_hint_input(&ctx);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
         assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
         observe(&mut bp,vec![keyboard(None)]);
@@ -17515,9 +17515,9 @@ mod layout_tests {
         assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
         // New Context avoids synthetic repetition of the previous fixture.
         let fresh=egui::Context::default();
-        fresh.run_ui(egui::RawInput{focused:true,events:vec![keyboard(Some(Key::ArrowDown))],..Default::default()},|_|{
+        crate::test_textures::finish_frame(&fresh, &mut fresh.run_ui(egui::RawInput{focused:true,events:vec![keyboard(Some(Key::ArrowDown))],..Default::default()},|_|{
             bp.observe_steam_hint_input(&fresh);
-        }).textures_delta.clear();
+        }));
         assert_eq!(bp.steam_hint_context,C::Keyboard);
         assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
         observe(&mut bp,vec![pointer.clone()]);
@@ -17528,9 +17528,9 @@ mod layout_tests {
             phase:TouchPhase::Start,pos:pos2(40.0,40.0),force:None},pointer];
         assert_eq!(C::observe(&raw,|_|true),Some(C::Touch));
         let touch=egui::Context::default();
-        touch.run_ui(egui::RawInput{focused:true,events:raw,..Default::default()},|_|{
+        crate::test_textures::finish_frame(&touch, &mut touch.run_ui(egui::RawInput{focused:true,events:raw,..Default::default()},|_|{
             bp.observe_steam_hint_input(&touch);
-        }).textures_delta.clear();
+        }));
         assert_eq!(bp.steam_hint_context,C::Touch);
         assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
         assert!(!bp.gap6_keyboard_hints(ButtonHintMode::Auto));
@@ -17566,7 +17566,7 @@ mod layout_tests {
             assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
             assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -18013,7 +18013,7 @@ mod layout_tests {
             instant_progress = motion_since(ui, 10.0, 0.32, true);
             normal_progress = motion_since(ui, 10.0, 0.32, false);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(instant_progress, 1.0);
         assert_eq!(normal_progress, 0.0);
 
@@ -18430,8 +18430,7 @@ mod layout_tests {
             }
             assert!(apply_launcher_field_edit(&mut bp, &page, Paste, ui.ctx()).unwrap().request_paste);
         });
-        // Headless fixture: no renderer consumes the font/texture changes.
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert_eq!(split_osk_field(&mut bp, &page).unwrap().1.as_str(), "synthetic");
         assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
     }
@@ -18454,7 +18453,7 @@ mod layout_tests {
             assert!(cut.copy && cut.cut && cut.changed && !cut.submitted);
         });
         // Inspect egui output commands without applying them to the host clipboard.
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert!(split_osk_field(&mut bp, &page).unwrap().1.is_empty());
         assert!(frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == "synthetic search")));
     }
@@ -18547,7 +18546,7 @@ mod layout_tests {
         bp.open(family.clone(), 1.1);
         let id = Id::unique("family-library-search-fixture");
         for composing in [true, false] {
-            let out = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 ctx.memory_mut(|m| m.request_focus(id));
                 let frame = ctx.cumulative_frame_nr();
                 ctx.data_mut(|d| {
@@ -18568,9 +18567,9 @@ mod layout_tests {
                     assert_eq!(bp.page(), family);
                 }
             });
-            out.drop_without_applying_deltas();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             // Another editor (rename/invite) never uses the search marker.
             let other = Id::unique("other-family-field");
             ctx.memory_mut(|m| m.request_focus(other));
@@ -18581,7 +18580,7 @@ mod layout_tests {
             bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.5, false);
             assert_eq!(bp.page(), Page::Settings);
         });
-        out.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -18597,22 +18596,22 @@ mod layout_tests {
         for repeat in [false, true] {
             let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true,
                 repeat, modifiers: egui::Modifiers::NONE };
-            let out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
                 // Host may have already converted raw Esc to B after egui
                 // removed focus. The actual prior editor still owns it.
                 bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.2, false);
                 assert_eq!(bp.page(), family);
                 assert!(bp.modal_keys.is_empty());
             });
-            out.drop_without_applying_deltas();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         let release = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false,
             repeat: false, modifiers: egui::Modifiers::NONE };
-        let out = ctx.run_ui(egui::RawInput { events: vec![release], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![release], ..Default::default() }, |ui| {
             bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.4, false);
             assert_eq!(bp.page(), Page::Settings);
         });
-        out.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -19144,7 +19143,7 @@ mod layout_tests {
                 suppress_clock_sync_ring_if_steam(&mut bp.focus, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &theme, 1.0, if steam_skin { 4.0 } else { 10.0 }, screen);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             output
                 .shapes
                 .iter()
@@ -19200,7 +19199,7 @@ mod layout_tests {
                 assert!(BigPicture::storage_shortcut_cue_once(ctx, true));
                 assert!(!BigPicture::storage_shortcut_cue_once(ctx, true));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 
@@ -20258,13 +20257,13 @@ mod qa_state {
                 let mut raw = egui::RawInput { focused: true, ..Default::default() };
                 raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
                 let mut pass = 0;
-                ctx.run_ui(raw, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                     let ctx = ui.ctx();
                     pass = ctx.cumulative_pass_nr();
                     stage_search_origin(ctx, search_origin(bp, true, true));
                     finish_search_origin(ctx, search_origin(bp, valid, true), emit);
                     if discard && ctx.current_pass_index() == 0 { ctx.request_discard("late cover"); }
-                }).textures_delta.clear();
+                }));
                 pass
             };
             let first = run(&bp, true, false);
@@ -20299,10 +20298,10 @@ mod qa_state {
                     index:ctx.current_pass_index(),visit:DownloadsStamp(1,0),row:EMPTY,sample:None }, kept);
                 if ctx.current_pass_index() == 0 { ctx.request_discard("after downloads publication"); }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(marks.len(),2);
             assert_eq!(ctx.data(|d| d.get_temp::<Vec<u64>>(egui::Id::unique("fixture-kept"))),Some(vec![marks[1]]));
-            let mut out = ctx.run_ui(Default::default(), |_| {}); out.textures_delta.clear();
+            let mut out = ctx.run_ui(Default::default(), |_| {}); crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(ctx.data(|d| d.get_temp::<Vec<u64>>(egui::Id::unique("fixture-kept"))),Some(vec![marks[1]]));
         }
 
@@ -20681,13 +20680,13 @@ mod qa_state {
 
                 let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
-                ctx.run_ui(raw, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                     chrome::publish_root_launcher_geometry_with_text(
                         ui.ctx(), screen, paint.committed, paint.picture, 1.0,
                     );
                     let root_chrome = chrome::root_launcher_geometry_scale(ui.ctx()).unwrap();
                     assert!((root_chrome * ppp - 1.42).abs() < 1e-4);
-                }).textures_delta.clear();
+                }));
 
                 // A mid-frame Settings text save must not skew this pass's readback.
                 bp.settings.publish_view_scale_config(cfg(auto, 130));
@@ -20729,13 +20728,13 @@ mod qa_state {
 
                 let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
-                ctx.run_ui(raw, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                     chrome::publish_root_launcher_geometry_with_text(
                         ui.ctx(), screen, manual_paint.committed, manual_paint.picture, 1.0,
                     );
                     let root_chrome = chrome::root_launcher_geometry_scale(ui.ctx()).unwrap();
                     assert!((root_chrome * ppp - expected_phys).abs() < 1e-4);
-                }).textures_delta.clear();
+                }));
 
                 // 3. Re-enabling Auto preserves the remembered manual restore value.
                 assert_eq!(manual.request_auto(true), Some(auto));
@@ -20758,7 +20757,7 @@ mod qa_state {
             settings_scale_preview: None,
         };
         for first in [true, false] {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 let pass = ctx.cumulative_pass_nr();
                 let viewport = ctx.viewport_id();
@@ -20774,7 +20773,7 @@ mod qa_state {
                 assert_eq!(stored.actual_page_scale, sample.actual_page_scale);
                 assert_eq!(stored.physical_page_scale, sample.physical_page_scale);
                 assert!(stored.root_policy_validated);
-            }).textures_delta.clear();
+            }));
         }
     }
 
@@ -21892,7 +21891,7 @@ mod qa_state {
                     bp.focus.item(ui, *id, ui.max_rect(), ui.max_rect(), Place::Page);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for (id, ref label) in friend_cases {
                 bp.focus.current = Some(id);
                 let j = witness(&bp);
@@ -21912,7 +21911,7 @@ mod qa_state {
                     bp.focus.item(ui, id, ui.max_rect(), ui.max_rect(), Place::Page);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for (id, label) in [(input, "chat_input"), (emo, "emoticons"), (send, "send")] {
                 bp.focus.current = Some(id);
                 let j = witness(&bp);
@@ -21957,7 +21956,7 @@ mod qa_state {
                 let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
                 raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
                 let mut snapshot = serde_json::Value::Null;
-                ctx.run_ui(raw, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                     clear_keyboard_focus(ui.ctx());
                     keyboard.focus.current = id;
                     let _ = osk::draw_overlay(keyboard, ui, &::ui::Theme::default(), 1.0, screen, now, "Insert text", OskInput::default());
@@ -21967,7 +21966,7 @@ mod qa_state {
                     // An unpainted second read cannot reuse the receipt.
                     let second = serde_json::to_value(drawer_frame(view, bp, &state, ui.ctx()).unwrap().snapshot).unwrap();
                     assert!(second["focused_id"].is_null() && second["focused_label"].is_null());
-                }).textures_delta.clear();
+                }));
                 snapshot
             };
             // Seed the actual layout, then observe the same registered key IDs
@@ -21992,7 +21991,7 @@ mod qa_state {
             // later pass even if its editor remains selected.
             let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(2.8), focused: true, ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-            ctx.run_ui(raw, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(raw, |ui| {
                 keyboard.focus.current = Some(q);
                 let _ = osk::draw_overlay(&mut keyboard, ui, &::ui::Theme::default(), 1.0, screen, 2.8, "Insert text", OskInput::default());
                 record_keyboard_focus(ui.ctx(), &keyboard, screen);
@@ -22003,8 +22002,8 @@ mod qa_state {
                 assert!(keyboard.extended_popup_cancel());
                 record_keyboard_focus(ui.ctx(), &keyboard, screen);
                 assert!(ui.ctx().data(|d| d.get_temp::<KeyboardFocus>(keyboard_focus_key())).is_some());
-            }).textures_delta.clear();
-            ctx.run_ui(Default::default(), |ui| assert!(take_keyboard_focus(ui.ctx()).is_none())).textures_delta.clear();
+            }));
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(Default::default(), |ui| assert!(take_keyboard_focus(ui.ctx()).is_none())));
             keyboard.focus.current = Some(q);
             keyboard.focus.pause_frame();
             record_keyboard_focus(&ctx, &keyboard, screen);
@@ -22064,7 +22063,7 @@ mod qa_state {
                 bp.focus.item(ui, chat, row, row, super::super::focus::Place::Page);
                 bp.focus.item(ui, invite, row, row, super::super::focus::Place::Page);
             });
-            output.textures_delta.clear(); // Projection-only fixture; nothing is rendered.
+            crate::test_textures::finish_frame(&ctx, &mut output);
             bp.focus.current = Some(chat);
             assert_eq!(present(&bp, DrawerView::Pages)["focused_label"], i18n::t!("Send a message").to_string());
             bp.focus.current = Some(invite);
@@ -22290,7 +22289,7 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
                 assert!(actions.is_empty());
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         projection
     }
 

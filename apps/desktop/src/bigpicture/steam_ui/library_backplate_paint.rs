@@ -1756,7 +1756,7 @@ mod tests {
             paint_recent_card_art(p, focused, id_b, [600, 800], true);
             paint_recent_card_art(p, later, TextureId::User(999), [0, 800], false);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let art: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             Shape::Mesh(mesh) if matches!(mesh.texture_id, TextureId::User(_)) => Some(mesh),
             _ => None,
@@ -1847,7 +1847,7 @@ mod tests {
                         slots.push((hit,clip));false
                     });
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert_eq!(slots.len(),n);
             assert!((slots[0].0.left()+slots[n-1].0.right()-1353.5).abs()<0.01);
             assert!(slots.iter().all(|(hit,clip)| (hit.height()-44.).abs()<0.01&&clip.contains_rect(*hit)));
@@ -1865,7 +1865,7 @@ mod tests {
                     idx==7
                 });
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -1912,7 +1912,7 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert_eq!(hits.len(), tabs.len());
             assert!(hits.windows(2).all(|w| w[0].right() <= w[1].left()));
             hits
@@ -1961,7 +1961,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), time: Some(6.04), ..Default::default() },
             |_| {},
         );
-        omitted.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut omitted);
         assert_eq!(sample(6.05, 7, enabled, crop), last);
         assert_eq!(sample(7.0, 0, enabled, crop), last);
         let new_visit = Some(scope.with("return"));
@@ -2014,7 +2014,7 @@ mod tests {
                 if sample { paint_library_footer_glass(ui.painter(), bar, true); }
                 else { paint_live_library_footer_glass(ui.painter(), bar); }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let has_base = out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
                 if r.rect == bar && r.fill == Color32::from_black_alpha(128)));
             let markers = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(cb)
@@ -2041,7 +2041,7 @@ mod tests {
                 painter.set_opacity(opacity);
                 paint_library_footer_glass(&painter, bar, true);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let markers: Vec<_> = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(cb)
                 if cb.rect == bar && cb.callback.is::<FooterBackdrop>())).collect();
             let washes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -2098,7 +2098,7 @@ mod tests {
                         focused, rim, badges: RecentBadgeState::default(), date: None, reserve_date_strip: false,
                     });
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let promoted = super::super::library_material_paint::focused_compositor_rect(card, dpr);
                 if (dpr - 1.0).abs() > 0.01 {
                     let meshes: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -2143,7 +2143,7 @@ mod tests {
             let bar = Rect::from_min_max(pos2(0.0, screen.bottom() - 41.5), screen.max);
             paint_library_footer_glass(ui.painter(), bar, true);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mark = out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Callback(cb) if cb.callback.is::<FooterBackdrop>() => Some((cb.rect, s.clip_rect)),
             _ => None,
@@ -2237,7 +2237,7 @@ mod tests {
                 |_, _| false,
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let texts: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
             _ => None,
@@ -2277,7 +2277,7 @@ mod tests {
                                 date: None, reserve_date_strip: false,
                             }, None, demo, raster);
                         });
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         let ribbons: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                             egui::Shape::Path(path) if path.fill == DEMO_RIBBON_COLOR =>
                                 Some((s.clip_rect, path)),
@@ -2360,7 +2360,7 @@ mod tests {
                 paint_recent_card_art(p, card, TextureId::User(453), [0, 450], true);
                 paint_recent_card_decorations(p, card, 1.0, decor());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let art: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Mesh(m) if m.texture_id == texture => Some(m), _ => None,
             }).collect();
@@ -2393,7 +2393,7 @@ mod tests {
             paint_recent_card_art(ui.painter(), card, tex, [300, 450], true);
             paint_recent_card_decorations(ui.painter(), card, 1.0, decor());
         });
-        with_art.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut with_art);
         let pill_meshes: Vec<_> = with_art.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Mesh(m) if m.texture_id == tex => Some(m),
             _ => None,
@@ -2406,7 +2406,7 @@ mod tests {
         let mut without_art = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_recent_card_decorations(ui.painter(), card, 1.0, decor());
         });
-        without_art.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut without_art);
         assert!(!without_art.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex)));
     }
 
@@ -2452,7 +2452,7 @@ mod tests {
                             true,
                         );
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     let visible = card.intersect(clip);
                     let s = bounded_badge_unit(visible, unit, true, true, true, true);
                     let ring = download_ring_rect(visible, s);
@@ -2492,7 +2492,7 @@ mod tests {
             assert!(!try_paint_recent_card_art(ui.painter(), card, TextureId::User(7), [0, 450], true));
             assert!(ui.ctx().data(|d| d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(ui.painter()))).is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.is_empty(), "unusable art must emit neither black textured mesh nor orphan shadow");
     }
 }

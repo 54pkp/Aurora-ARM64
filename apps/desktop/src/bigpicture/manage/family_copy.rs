@@ -3017,7 +3017,7 @@ mod tests {
                 assert_eq!(detail.text(), unbroken.as_str());
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -3303,7 +3303,7 @@ mod tests {
                         assert!(block_button_visible(ui, close, card, icons::X, t!("Close"), scale));
                     }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             });
         }
     }
@@ -3425,7 +3425,7 @@ mod tests {
                     pos2(card.right(), close.center().y)), icons::X, t!("Close"), s));
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -4038,7 +4038,7 @@ mod tests {
                 ui, body, Id::unique(("m27v-scroll", key)), rows, text_h, gap, 60.0, true, false, &mut sheet.offset,
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(scrolled && sheet.offset > 0.0);
 
         // Release copy 9 -> transitions to reviewable prompt and resets scroll offset.

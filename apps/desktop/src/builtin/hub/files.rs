@@ -2165,8 +2165,7 @@ mod tests {
                         hit = guide_tile(ui, &theme, &mut io, &guide, width);
                     });
                 });
-                // No renderer in this fixture; keep shapes for assertions.
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (out, rows, hit)
             };
             let _ = draw(Vec::new(), 0.0);

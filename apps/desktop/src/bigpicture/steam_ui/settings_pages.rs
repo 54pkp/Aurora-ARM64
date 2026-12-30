@@ -314,7 +314,7 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
                 assert_eq!(focus.current,Some(ids[2]));
                 assert_ne!(ids[2],ids[2].with(("storage-volume-readout",0usize)));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 }
@@ -361,7 +361,7 @@ fn w32_storage_footer_edge_requires_previous_current_complete_same_copy_and_canc
 
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     let frame = ctx.cumulative_frame_nr();
     let (key, prior, _) = storage_footer_keys(&ctx);
     let stamp_at = |id| ctx.data(|data| data.get_temp::<StorageFooterStamp>(id));
@@ -592,12 +592,12 @@ fn w52_reader_footer_requires_current_actual_rail_and_never_borrows_old_focus(){
             publish_reader_footer(ctx,ids[2],7,19,track,clip,(false,true));
             assert_eq!(read_reader_footer(ctx,ids[2],7,19),Some((false,true)));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut next=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert_eq!(read_reader_footer(ui.ctx(),ids[2],7,19),Some((false,false)));
             assert_eq!(read_reader_footer(ui.ctx(),ordinary,7,19),None);
         });
-        next.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut next);
     }
 }
 
@@ -689,7 +689,7 @@ fn w52_settings_scale_footer_only_reports_exact_current_rendered_steps() {
     }
     let ctx = egui::Context::default();
     let row = Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
-    ctx.run_ui(egui::RawInput::default(), |ui| {
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
         let ctx = ui.ctx();
         publish_scale_footer(ctx, row, host::DISPLAY, 5, 11, (true, false));
         assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), Some((true, false)));
@@ -697,14 +697,14 @@ fn w52_settings_scale_footer_only_reports_exact_current_rendered_steps() {
         assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 12), None);
         assert_eq!(read_scale_footer(ctx, row, host::ACCESSIBILITY, 5, 11), None);
         assert_eq!(read_scale_footer(ctx, row.with("old"), host::DISPLAY, 5, 11), None);
-    }).textures_delta.clear();
-    ctx.run_ui(egui::RawInput::default(), |ui| {
+    }));
+    crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
         let ctx = ui.ctx();
         assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), None);
         publish_scale_footer(ctx, row, host::DISPLAY, 5, 11, (false, false));
         clear_scale_footer(ctx);
         assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), None);
-    }).textures_delta.clear();
+    }));
 }
 
 #[cfg(test)]
@@ -736,7 +736,7 @@ fn w30_settings_audio_footer_receipt_is_current_pass_visit_and_row_only() {
     let other = Id::new("other row");
     let mut frame = 0;
     for _ in 0..2 {
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert_eq!(read_audio_footer(ui.ctx(), row, 9, 11), None, "old pass cannot grant new hint");
             publish_audio_footer(ui.ctx(), row, 9, 11, track, screen, (frame == 0, true));
             assert_eq!(read_audio_footer(ui.ctx(), row, 9, 11), Some((frame == 0, true)));
@@ -752,7 +752,7 @@ fn w30_settings_audio_footer_receipt_is_current_pass_visit_and_row_only() {
             clear_audio_footer(ui.ctx());
             assert_eq!(read_audio_footer(ui.ctx(), actual, 9, 11), None,
                 "new layout clears earlier same-pass real row proof");
-        }).textures_delta.clear();
+        }));
     }
 }
 
@@ -1606,16 +1606,16 @@ mod tests {
             host::SettingsPageLayout::remember_startup_movie_return(&ctx, scope, opener, Some(opener));
             assert!(take_startup_movie_return(&ctx).is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         for _ in 0..3 {
             let mut cover = ctx.run_ui(egui::RawInput::default(), |_| {});
-            cover.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut cover);
         }
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert_eq!(take_startup_movie_return(&ctx).map(|ticket| ticket.opener), Some(opener));
             assert!(take_startup_movie_return(&ctx).is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -1644,8 +1644,8 @@ mod tests {
                     host::SettingsPageLayout::paint_settings_action_field(ui.painter(), field,
                         ui::icons::EYE, &title, egui::Color32::WHITE, "Preview", true, scale);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 assert!(!output.shapes.is_empty());
-                output.textures_delta.clear();
             }
         }
     }
@@ -1676,7 +1676,7 @@ mod tests {
                         assert_eq!(face.paint(ui.painter(),row,true,u),button);
                         expected=Some(button);
                     });
-                    output.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut output);
                     let button=expected.unwrap();
                     let clip=|text:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
                         egui::Shape::Text(t) if t.galley.job.text==text => Some(shape.clip_rect),
@@ -2079,18 +2079,18 @@ mod tests {
                     assert!(scrolling.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
                     assert!(input(false, None).activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     assert!(input(false, Some(Dir::Down))
                         .activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let ready = input(false, None);
                     assert!(ready.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::Confirm);
                     assert!(ready.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
 
                 let too_short = rect(0.0, 36.0 * s, 300.0 * s, 12.0 * s);
                 assert!(SettingsPageLayout::display_scale_reveal_span(track, area, too_short, 0.0).is_none());
@@ -2180,18 +2180,18 @@ mod tests {
             assert_eq!(body.reveal.get(),Some((id,hidden)));
             assert!(body.activate(ui,id,&hit,visible,Some(core)) == A::None);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(input(true).activate(ui,id,&hit,visible,Some(core)) == A::None);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let body = input(false);
             let tall = rect(0.,-100.,240.,220.);
             assert!(body.activate(ui,id,&hit,tall,Some(core)) == A::Confirm);
             assert!(body.activate(ui,id,&hit,tall,Some(core)) == A::None);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -2214,7 +2214,7 @@ mod tests {
                     clip:screen, reveal:std::cell::Cell::new(None) };
                 accepted = input.pointer(ui,id,row,Some(&response),report_clicked);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             accepted
         };
         assert!(!paint(old,vec![Event::PointerMoved(at)],false));
@@ -2249,12 +2249,12 @@ mod tests {
             let input=body(false);
             assert!(input.activate(ui,old,&hit,hidden,Some(core))==A::None);
             assert!(input.activate(ui,old,&hit,row,Some(core))==A::None);
-        }); out.textures_delta.clear();
+        }); crate::test_textures::finish_frame(&ctx, &mut out);
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
             let input=body(false);
             assert!(input.activate(ui,old,&hit,row,Some(core))==A::Confirm);
             assert!(input.activate(ui,old,&hit,row,Some(core))==A::None);
-        }); out.textures_delta.clear();
+        }); crate::test_textures::finish_frame(&ctx, &mut out);
         let ctx=egui::Context::default(); let at=core.center();
         let click=|pressed|Event::PointerButton{pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
         let paint=|id,events,clicked|{
@@ -2262,7 +2262,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui|{
                 let response=ui.interact(core,id,Sense::click());
                 accepted=body(false).pointer(ui,id,core,Some(&response),clicked);
-            }); out.textures_delta.clear(); accepted
+            }); crate::test_textures::finish_frame(&ctx, &mut out); accepted
         };
         assert!(!paint(old,vec![Event::PointerMoved(at)],false));
         assert!(!paint(old,vec![click(true)],false));
@@ -2277,12 +2277,12 @@ mod tests {
         let screen=Rect::from_min_size(pos2(0.,0.),vec2(1000.,700.));
         let usage=recording_summary::Usage::from_snapshot(None);
         let mut geometry=None;
-        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let layout=recording_summary::Layout::measure(ui.painter(),pos2(20.,20.),680.,1.5,&usage,
                 "Manage recordings",None,egui::FontId::proportional(24.),egui::FontId::proportional(21.));
             geometry=Some((layout.card,layout.button));
             layout.paint_background(ui.painter());layout.paint(ui.painter(),false,false);
-        }).textures_delta.clear();
+        }));
         let (card,button)=geometry.unwrap();
         let id=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(33).as_str()));
         let other=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(34).as_str()));
@@ -2290,24 +2290,24 @@ mod tests {
         let body=|clip|W21BodyInput{native:true,active:true,scrolling:false,direction:None,clip,
             reveal:std::cell::Cell::new(None)};
         let hidden=Rect::from_min_max(screen.min,pos2(screen.right(),button.top()));
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(),|ui|{
             let input=body(hidden);
             assert!(input.activate(ui,id,&hit,button,Some(button))==A::None);
             assert_eq!(input.reveal.get(),Some((id,button)));
             assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        }));
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(),|ui|{
             assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::Confirm);
             assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
-        }).textures_delta.clear();
+        }));
 
         let click=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
         let paint=|id,events:Vec<Event>|{
             let mut accepted=false;
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
                 let response=ui.interact(button,id,Sense::click());
                 accepted=body(screen).pointer(ui,id,button,Some(&response),response.clicked_by(PointerButton::Primary));
-            }).textures_delta.clear();
+            }));
             accepted
         };
         let info=pos2(card.left()+20.,card.top()+20.);
@@ -3276,7 +3276,7 @@ mod w52_pad_device_glyph_tests {
                     SettingsPageLayout::paint_add_controller_field(ui.painter(),expanded,&long_title,Color32::WHITE,
                         long_button,focused,scale);
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 let clips=frame.shapes.iter().filter_map(|entry|if let egui::Shape::Text(t)=&entry.shape {
                     Some((t.galley.job.text.as_str(),entry.clip_rect))
                 }else{None}).collect::<Vec<_>>();
@@ -3325,8 +3325,7 @@ mod w52_pad_device_glyph_tests {
                     let legacy_primary = p.text(compact_icon, Align2::CENTER_CENTER, "G", w::font(20.0 * s), ink);
                     assert_eq!(paint_compact_inventory_gamepad(&p, compact_icon, "G", 20.0 * s, s, ink), legacy_primary);
                 });
-                // Inspection-only frames have no renderer to apply font atlas deltas.
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 let meshes: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Mesh(mesh) => Some((shape.clip_rect, mesh)),
                     _ => None,
@@ -3675,7 +3674,7 @@ mod row_renderer {
                 }
             }
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
     }
 
     #[test]
@@ -3750,7 +3749,7 @@ mod row_renderer {
                 }
             }
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
     }
 
     #[test]
@@ -3785,7 +3784,7 @@ mod row_renderer {
                 }
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -3845,7 +3844,7 @@ mod row_renderer {
                 assert_eq!(normal.top(), large.top());
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     // Keep the normal 36 CSS px band, allowing wrapped accessibility text
@@ -3903,8 +3902,7 @@ mod row_renderer {
                 assert!((idle.bottom() - scrolled.bottom() - 117.0).abs() < 0.01);
             }
         });
-        // This geometry-only frame has no renderer to apply the font atlas deltas.
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -3947,8 +3945,7 @@ mod row_renderer {
                 assert_eq!(power_group_focus_span(row, heading, 72.0 * unit), row);
                 assert_eq!(power_group_focus_span(row, (other, band.top()), view), row);
             });
-            // Geometry-only frames intentionally do not submit font textures.
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
         }
     }
 
@@ -4096,7 +4093,7 @@ mod row_renderer {
                     assert!(!bluetooth_button_identity_text(ui.painter(), 1.0, font, scale, Some("#123"),
                         &name, action, Some(5), Color32::WHITE, low).1);
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
             }
         }
     }
@@ -4126,7 +4123,7 @@ mod row_renderer {
                     assert!(result.parts.iter().any(|(g, _, _)| g.text() == action && !g.elided));
                     assert!(result.parts.iter().any(|(g, _, color)| g.text() == "5%" && !g.elided && *color == low));
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
             }
         }
     }
@@ -4271,12 +4268,12 @@ mod row_renderer {
             assert!(face.caption.rows.len() > 1 && face.height > 64.0 * 1.5);
             face.paint(ui.painter(), row, true);
         });
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text.galley.text()),
             _ => None,
         }).collect();
         assert_eq!(labels, ["Ajustar los colores de la pantalla"]);
-        frame.textures_delta.clear();
     }
 
     #[cfg(test)]
@@ -4303,6 +4300,7 @@ mod row_renderer {
                 measured = Some(face.caption.clone());
                 face.paint(ui.painter(), row, true);
             });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             let expected = measured.unwrap();
             let drawn: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some(&text.galley),
@@ -4313,7 +4311,6 @@ mod row_renderer {
             assert!(!drawn[0].elided);
             assert_eq!(drawn[0].size(), expected.size(), "paint must not re-layout the measured caption");
             assert_eq!(drawn[0].rows.len(), expected.rows.len());
-            frame.textures_delta.clear();
         }
     }
 
@@ -4327,35 +4324,35 @@ mod row_renderer {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 650.0));
             let id = Id::unique(("bp-set-row", DISPLAY, DISPLAY_COLOR_DISCLOSURE));
             let mut geometry = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let face = DisplayColorFace::measure(ui.painter(), "Adjust Display Colors", 460.0, scale, 1.5);
                 let row = Rect::from_min_size(pos2(80.0, 110.0), vec2(460.0, face.height));
                 geometry = Some((row, face.button(row)));
-            }).textures_delta.clear();
+            }));
             let (row, button) = geometry.unwrap();
             let focus = Hit { focused: true, activated: true, glow: 1.0, response: None };
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let cropped = Rect::from_min_max(pos2(screen.left(), row.top() + 1.0), screen.max);
                 let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                     clip: cropped, reveal: std::cell::Cell::new(None) };
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
                 assert_eq!(input.reveal.get(), Some((id, row)));
-            }).textures_delta.clear();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            }));
+            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                     clip: screen, reveal: std::cell::Cell::new(None) };
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::Confirm);
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
-            }).textures_delta.clear();
+            }));
             let frame = |at, event| {
                 let mut accepted = false;
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![event], ..Default::default() }, |ui| {
+                crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![event], ..Default::default() }, |ui| {
                     let response = ui.interact(row, id, Sense::click());
                     let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                         clip: screen, reveal: std::cell::Cell::new(None) };
                     assert!(input.visible(row, Some(button)) && row.contains(at));
                     accepted = input.pointer(ui, id, row, Some(&response), response.clicked());
-                }).textures_delta.clear();
+                }));
                 accepted
             };
             for at in [pos2(row.left() + 4.0, row.center().y), button.center()] {
@@ -4373,7 +4370,7 @@ mod row_renderer {
     fn w52_compact_os_update_readback_uses_own_real_wrapped_height() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [0.85, 1.0, 1.15, 1.42, 1.5] {
                 let gap = settings_paint::CARD_GAP * s;
                 for width in [240.0 * s, 450.0 * s, 1007.0 * s] {
@@ -4402,7 +4399,7 @@ mod row_renderer {
                     SettingsPageLayout::paint_steam_system_status(p, compact, large);
                 }
             }
-        }).textures_delta.clear();
+        }));
     }
 
     // SYSTEM primary OS update face, not a new action or provider.
@@ -4468,7 +4465,7 @@ mod row_renderer {
                 if width==1000.0 { assert!((b.width()-250.0*s).abs()<0.01); }
             }}
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -4533,7 +4530,7 @@ mod row_renderer {
                 assert!(height >= 47.0 * s);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -4563,7 +4560,7 @@ mod row_renderer {
                 SettingsPageLayout::paint_steam_system_status(ui.painter(), compact, status);
                 geometry = Some((row, btn, compact));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let (row, button, compact) = geometry.unwrap();
             let focus = Hit { focused: true, activated: true, glow: 1.0, response: None };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -4573,14 +4570,14 @@ mod row_renderer {
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
                 assert_eq!(input.reveal.get(), Some((id, row)));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let input = W21BodyInput { native:true, active:true, scrolling:false, direction:None,
                     clip:screen, reveal:std::cell::Cell::new(None) };
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::Confirm);
                 assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let click = |pos, pressed| Event::PointerButton {
                 pos, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE
             };
@@ -4592,7 +4589,7 @@ mod row_renderer {
                         clip:screen, reveal:std::cell::Cell::new(None) };
                     accepted = input.pointer(ui, id, row, Some(&response), response.clicked());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 accepted
             };
             // Neither a touch on the separate compact readout nor a held
@@ -4625,14 +4622,14 @@ mod row_renderer {
             settings_paint::publish_settings_scale_readback(ctx, None);
             assert_eq!(settings_paint::settings_scale_readback(ctx), None);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]
     fn w19_settings_large_wrapped_information_keeps_every_line_in_scroll_extent() {
         let ctx = egui::Context::default();
         let long = "first\nsecond\nthird\nfourth\nfifth\nlast visible line";
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(), |ui| {
             let font = |pct| settings_paint::with_text_scale(
                 egui::FontId::proportional(16.0), settings_paint::text_scale_factor(pct));
             let (label, large) = native_wrapped_info(ui.painter(), "Previewing text size", long, font(150), font(150), 180.0);
@@ -4640,14 +4637,14 @@ mod row_renderer {
             let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, large.size().y, 1.0);
             assert!(large.rows.len() >= 6 && large.size().y > normal.size().y);
             assert!(height > label.size().y + large.size().y);
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
     fn w52_store_typed_existing_native_info_wraps_all_four_scales_without_losing_text() {
         let ctx=egui::Context::default();
         ui::install_fonts(&ctx);
-        ctx.run_ui(egui::RawInput::default(),|ui| {
+        crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput::default(),|ui| {
             for pct in [100,120,140,150] {
                 let scale=settings_paint::text_scale_factor(pct);
                 let font=|size| settings_paint::with_text_scale(egui::FontId::proportional(size),scale);
@@ -4674,7 +4671,7 @@ mod row_renderer {
                     steam_skin_settings::paint_wrapped_settings_info(ui.painter(),row,pad,label_g,val_g,1.0);
                 }
             }
-        }).textures_delta.clear();
+        }));
     }
 
     #[test]
@@ -4698,7 +4695,7 @@ mod row_renderer {
                 steam_skin_settings::paint_wrapped_settings_info(ui.painter(), row, inset, label, body, 1.0);
             }
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
     }
 
     fn notification_matrix_track(cell: Rect, scale: f32) -> Rect {
@@ -4746,7 +4743,7 @@ mod row_renderer {
             assert!(g.cells[1].contains(right)&&!g.cells[0].contains(right));
             steam_skin_settings::paint_settings_toggle_text(ui.painter(),g.label,title,Some(reason),(ink,ink),scale);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[derive(Clone)]
@@ -4842,7 +4839,7 @@ mod row_renderer {
                 assert_eq!(super::audio_footer_steps(false, Some(50), 100, false, false, track, clip), (false, false));
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
@@ -9157,7 +9154,7 @@ mod columns {
                         assert!(actions.is_empty());
                         bp.focus.end(&[], nav_id(section));
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
                 if gap7 {
                     assert_ne!(app.prefs.bp_library_deck_badges, initial_badge);
@@ -10740,7 +10737,7 @@ mod wave89_settings_parity_tests {
             assert!(!status.stacked);
             compact_h = status.height;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!((compact_h - 66.74).abs() < 4.0, "expected single-line compact status ~66.7px, got {compact_h}");
         y += 64.0 * control + gap; // Updates policy card
         y += compact_h + gap; // System/driver owner compact card
@@ -10771,14 +10768,14 @@ mod wave89_settings_parity_tests {
             assert_eq!(current, Some(2.07));
             assert_eq!(settings_paint::calibrated_launcher_view_for_root(screen, view, 2.07, 1.42, current), view);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut next = ctx.run_ui(input(), |ui| {
             let current = chrome::root_launcher_geometry_scale(ui.ctx());
             assert_eq!(current, None);
             assert_eq!(settings_paint::calibrated_launcher_view_for_root(screen, view, 2.07, 1.42, current),
                 settings_paint::calibrated_launcher_view(screen, view, 2.07, 1.42));
         });
-        next.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut next);
     }
 
     #[test]
@@ -10796,11 +10793,11 @@ mod wave89_settings_parity_tests {
             crate::shell::protect_visible_clock_toggle(ui.ctx(), visible);
             assert_eq!(crate::shell::painted_clock_toggle(ui.ctx()), Some(visible));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut next = ctx.run_ui(input(), |ui| {
             assert!(crate::shell::painted_clock_toggle(ui.ctx()).is_none());
         });
-        next.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut next);
     }
 
     #[test]
