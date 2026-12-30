@@ -2623,10 +2623,126 @@ fn soundtrack_rect_bits(r:Rect)->[u32;4]{
     [r.left().to_bits(),r.top().to_bits(),r.right().to_bits(),r.bottom().to_bits()]
 }
 fn soundtrack_input_projection(
-    key: SoundtrackDetailKey, source: (u64, Id), playback: Option<(u64, bool, bool, bool)>,
+    key: SoundtrackDetailKey, source: (u64, Id), playback: impl std::hash::Hash,
     clip: Rect, row: Rect, row_height: f32,
 ) -> Id {
     Id::new((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
+}
+
+fn draw_soundtrack_repeat_shuffle_rows(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    key: SoundtrackDetailKey,
+    detail: Option<&super::soundtrack::DetailReadback>,
+    interactive: bool,
+    input: SoundtrackContact,
+    lease: &mut Option<SoundtrackLease>,
+    clip: Rect,
+    left: f32,
+    width: f32,
+    row_h: f32,
+    y: &mut f32,
+    s: f32,
+) -> Option<(u64, super::soundtrack::SettingChange)> {
+    use super::soundtrack::{DetailReadback, RepeatMode, SettingChange, Transport};
+    use super::steam_ui::primitives::{sp_row_action, sp_row_info};
+
+    let readback = match detail {
+        Some(DetailReadback::Ready(snapshot, _, settings)) => Some((snapshot.generation, *settings)),
+        _ => None,
+    };
+    let awaiting = matches!(detail, Some(DetailReadback::Awaiting(_)));
+    let mut chosen = None;
+
+    // Repeat row
+    let repeat_row = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    *y += row_h;
+    let repeat_id = Id::new(("bp-soundtrack-repeat", key));
+    if interactive && let Some((generation, Some(settings))) = readback {
+        let value = match settings.repeat {
+            RepeatMode::Off => t!("Off"),
+            RepeatMode::All => t!("Album"),
+            RepeatMode::One => t!("Track"),
+        };
+        let controller = bp.focus.controller_press_on(repeat_id);
+        let hit = sp_row_action(
+            ui, &mut bp.focus, repeat_id, repeat_row,
+            if clip.contains_rect(repeat_row) { clip } else { Rect::NOTHING },
+            t!("Repeat"), None, Some(value), false, s,
+        );
+        let (down, up) = soundtrack_row_witness(&hit, repeat_id, input);
+        if lease.as_mut().is_some_and(|lease| lease.accept(
+            input, repeat_id, repeat_row, clip.contains_rect(repeat_row),
+            down, up, controller && hit.focused, hit.activated,
+            bp.focus.moved || bp.focus.last_dir.is_some(),
+        )) {
+            chosen = Some((generation, SettingChange::Repeat { from: settings.repeat }));
+        }
+    } else {
+        let waiting = matches!(detail, Some(DetailReadback::Awaiting(Transport::Player(SettingChange::Repeat { .. }))));
+        if interactive && waiting && bp.focus.current == Some(repeat_id) {
+            let _ = bp.focus.item(ui, repeat_id, repeat_row, Rect::NOTHING, Place::Page);
+        }
+        if repeat_row.intersects(clip) {
+            let value = if awaiting {
+                ""
+            } else if let Some((_, Some(settings))) = readback {
+                match settings.repeat {
+                    RepeatMode::Off => t!("Off"),
+                    RepeatMode::All => t!("Album"),
+                    RepeatMode::One => t!("Track"),
+                }
+            } else {
+                t!("Unavailable")
+            };
+            sp_row_info(ui.painter(), repeat_row, t!("Repeat"), value, s);
+        }
+    }
+
+    // Shuffle row (requires album playback)
+    let shuffle_row = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    *y += row_h;
+    let shuffle_id = Id::new(("bp-soundtrack-shuffle", key));
+    if interactive && let Some((generation, Some(settings))) = readback
+        && settings.can_shuffle && settings.album
+    {
+        let value = if settings.shuffle { t!("On") } else { t!("Off") };
+        let controller = bp.focus.controller_press_on(shuffle_id);
+        let hit = sp_row_action(
+            ui, &mut bp.focus, shuffle_id, shuffle_row,
+            if clip.contains_rect(shuffle_row) { clip } else { Rect::NOTHING },
+            t!("Shuffle"), None, Some(value), false, s,
+        );
+        let (down, up) = soundtrack_row_witness(&hit, shuffle_id, input);
+        if chosen.is_none() && lease.as_mut().is_some_and(|lease| lease.accept(
+            input, shuffle_id, shuffle_row, clip.contains_rect(shuffle_row),
+            down, up, controller && hit.focused, hit.activated,
+            bp.focus.moved || bp.focus.last_dir.is_some(),
+        )) {
+            chosen = Some((generation, SettingChange::Shuffle { from: settings.shuffle }));
+        }
+    } else {
+        let waiting = matches!(detail, Some(DetailReadback::Awaiting(Transport::Player(SettingChange::Shuffle { .. }))));
+        if interactive && waiting && bp.focus.current == Some(shuffle_id) {
+            let _ = bp.focus.item(ui, shuffle_id, shuffle_row, Rect::NOTHING, Place::Page);
+        }
+        if shuffle_row.intersects(clip) {
+            let value = if awaiting {
+                ""
+            } else if let Some((_, Some(settings))) = readback {
+                if settings.can_shuffle && settings.album {
+                    if settings.shuffle { t!("On") } else { t!("Off") }
+                } else {
+                    t!("Album playback required")
+                }
+            } else {
+                t!("Unavailable")
+            };
+            sp_row_info(ui.painter(), shuffle_row, t!("Shuffle"), value, s);
+        }
+    }
+
+    chosen
 }
 
 fn soundtrack_time(ms:u64)->String{
@@ -2712,10 +2828,11 @@ fn draw_soundtrack_tracks(
     // targets under an in-flight pointer contact or pad focus.
     let detail = detail_readback(f.app, id, &album);
     let readback = match &detail {
-        Some(DetailReadback::Ready(snapshot, clock)) => Some((snapshot, clock)),
+        Some(DetailReadback::Ready(snapshot, clock, settings)) => Some((snapshot, clock, *settings)),
         _ => None,
     };
-    if let Some((snapshot, _)) = readback {
+    let awaiting = matches!(&detail, Some(DetailReadback::Awaiting(_)));
+    if let Some((snapshot, _, _)) = readback {
         // A title cannot identify a unique file across discs. Show the real
         // playback title once, not a guessed "playing" badge on every match.
         let title = soundtrack_caption(&snapshot.title);
@@ -2736,19 +2853,21 @@ fn draw_soundtrack_tracks(
         && real;
     let input=soundtrack_contact(ui);
     // Position ticks never invalidate the target. A transport generation,
-    // pause state or skip availability change retires an in-flight gesture.
-    let playback_guard = readback.map(|(snapshot, _)| (
+    // pause state, skip availability or repeat/shuffle change retires an in-flight gesture.
+    let playback_guard = readback.map(|(snapshot, _, settings)| (
         snapshot.generation, snapshot.paused, snapshot.can_previous, snapshot.can_next,
+        settings.map(|s| (s.repeat, s.shuffle, s.album, s.can_shuffle)),
     ));
     let mut lease=if interactive{
         source.map(|source|SoundtrackLease::observe(prior,
             soundtrack_input_projection(key, source, playback_guard, clip, rect_at(y), row_h),
             ui.ctx().cumulative_frame_nr(),input))
     }else{None};
-    let clock = readback.map(|(_, clock)| clock);
+    let clock = readback.map(|(_, clock, _)| clock);
     let mut play_album=false;
     let mut seek=None;
     let mut transport_control = None;
+    let mut player_setting = None;
     if player_available{
         let progress = clock.and_then(|clock| soundtrack_progress(clock.position_ms, clock.duration_ms));
         let elapsed = match (clock.and_then(|clock| clock.position_ms), progress) {
@@ -2771,7 +2890,7 @@ fn draw_soundtrack_tracks(
             }
         }
 
-        let (toggle, toggle_label) = if readback.is_some_and(|(snapshot, _)| snapshot.paused) {
+        let (toggle, toggle_label) = if readback.is_some_and(|(snapshot, _, _)| snapshot.paused) {
             (Transport::Resume, t!("Resume"))
         } else {
             (Transport::Pause, t!("Pause"))
@@ -2784,7 +2903,7 @@ fn draw_soundtrack_tracks(
             let row = rect_at(y);
             y += row_h;
             let target_id = Id::new((tag, key));
-            if interactive && let Some((snapshot, _)) = readback
+            if interactive && let Some((snapshot, _, _)) = readback
                 && snapshot.allows_detail_control(action)
             {
                 let controller = bp.focus.controller_press_on(target_id);
@@ -2806,7 +2925,7 @@ fn draw_soundtrack_tracks(
                     let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
                 }
                 if row.intersects(clip) {
-                    sp_row_info(ui.painter(), row, unavailable_label, if waiting { "" } else { t!("Unavailable") }, s);
+                    sp_row_info(ui.painter(), row, unavailable_label, if awaiting { "" } else { t!("Unavailable") }, s);
                 }
             }
         }
@@ -2846,10 +2965,14 @@ fn draw_soundtrack_tracks(
                     let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
                 }
                 if row.intersects(clip) {
-                    sp_row_info(ui.painter(), row, &label, if waiting { "" } else { t!("Unavailable") }, s);
+                    sp_row_info(ui.painter(), row, &label, if awaiting { "" } else { t!("Unavailable") }, s);
                 }
             }
         }
+        player_setting = draw_soundtrack_repeat_shuffle_rows(
+            bp, ui, key, detail.as_ref(), interactive, input, &mut lease,
+            clip, left, width, row_h, &mut y, s,
+        );
     }
     let mut selected = None;
     for (index, track) in album.tracks.iter().enumerate() {
@@ -2859,7 +2982,7 @@ fn draw_soundtrack_tracks(
         let name = soundtrack_caption(&track.title);
         let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
         let mut format = track.format.extension().to_uppercase();
-        if let Some((snapshot, clock)) = readback
+        if let Some((snapshot, clock, _)) = readback
             && clock.matches_track(&album.root_dir, &track.path) {
             format.push_str(" · ");
             format.push_str(if snapshot.paused{t!("Paused")}else{t!("Listening")});
@@ -2889,7 +3012,7 @@ fn draw_soundtrack_tracks(
         lease.finish(input);
         if real{ui.ctx().data_mut(|d|d.insert_temp(lease_key,lease));}
     }
-    if interactive && (selected.is_some() || play_album || seek.is_some() || transport_control.is_some()) {
+    if interactive && (selected.is_some() || play_album || seek.is_some() || transport_control.is_some() || player_setting.is_some()) {
         // Recheck live binding and exact playback generation before dispatch.
         // A successful queued request is not a playback/position receipt.
         let live_rows=soundtrack_detail_rows(f.app,id);
@@ -2899,9 +3022,18 @@ fn draw_soundtrack_tracks(
             &&soundtrack_album_still_visible(ui.ctx(),key,&album){
             let accepted = if let Some((shown, action)) = transport_control {
                 super::soundtrack::transport_detail_control(f.app, id, &album, shown, action)
+            } else if let Some((generation, change)) = player_setting {
+                match detail_readback(f.app, id, &album) {
+                    Some(DetailReadback::Ready(_, live, Some(live_settings)))
+                        if live.generation == generation && change.admits(live_settings) =>
+                    {
+                        super::soundtrack::transport(f.app, generation, Transport::Player(change))
+                    }
+                    _ => false,
+                }
             } else if let Some((generation, duration, forward)) = seek {
                 match detail_readback(f.app, id, &album) {
-                    Some(DetailReadback::Ready(_, live)) if live.generation == generation
+                    Some(DetailReadback::Ready(_, live, _)) if live.generation == generation
                         && live.duration_ms == duration => live.seek_target(forward)
                             .is_some_and(|target| super::soundtrack::transport(f.app, generation, Transport::Seek(target))),
                     _ => false,
@@ -3134,6 +3266,171 @@ fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
     assert!(!soundtrack_detail_can_activate(clip, current, true));
     assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 120.0)), false));
     assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 220.0)), false));
+}
+
+#[test]
+fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_shuffle() {
+    use egui::{Event, Modifiers, PointerButton};
+    use super::soundtrack::{
+        DetailReadback, PlayerMix, PlayerSettings, RepeatMode, SettingChange, Snapshot,
+        TrackClockView, Transport,
+    };
+
+    // 1. Actor-level Active::detail_view verification for Transport::Player(Repeat/Shuffle/Volume/Mute).
+    super::soundtrack::assert_detail_view_player_settings_awaiting();
+
+    // 2. Headless detail-page Repeat/Shuffle interaction, awaiting focus retention,
+    //    and non-album disabled state across zh-CN/en and 100%/150% scales.
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let key = SoundtrackDetailKey { owner: 3, login: 5, app: 8, visit: 13, sources: Id::new("fixture") };
+    let source = (4_u64, Id::new("album-manifest"));
+    let repeat_id = Id::new(("bp-soundtrack-repeat", key));
+    let shuffle_id = Id::new(("bp-soundtrack-shuffle", key));
+    let snap = Snapshot {
+        app_id: 8,
+        title: "Synthetic Track".into(),
+        paused: false,
+        can_next: true,
+        can_previous: true,
+        generation: 6,
+    };
+    let clock = TrackClockView::synthetic_for_test(6);
+    let album_settings = PlayerSettings {
+        mix: PlayerMix { volume: Some(80), muted: Some(false) },
+        repeat: RepeatMode::Off,
+        shuffle: false,
+        album: true,
+        can_shuffle: true,
+    };
+    let single_settings = PlayerSettings {
+        album: false,
+        can_shuffle: false,
+        ..album_settings
+    };
+
+    let mut time = 1.0_f64;
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        crate::builtin::with_language(lang, || {
+            for scale in [1.0_f32, 1.5_f32] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                let left = 40.0 * scale;
+                let width = 600.0 * scale;
+                let row_h = paint::row_height(56.0, scale);
+                let start_y = 80.0 * scale;
+                let repeat_center = pos2(left + width * 0.5, start_y + row_h * 0.5);
+                let shuffle_center = pos2(left + width * 0.5, start_y + row_h * 1.5);
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                let mut prior: Option<SoundtrackLease> = None;
+
+                let mut step = |bp: &mut BigPicture,
+                                detail: Option<&DetailReadback>,
+                                events: Vec<Event>|
+                 -> (Option<(u64, SettingChange)>, Vec<String>) {
+                    time += 0.05;
+                    let mut chosen = None;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(time),
+                            focused: true,
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            bp.focus.begin(ui, None, false);
+                            let input = soundtrack_contact(ui);
+                            let guard = match detail {
+                                Some(DetailReadback::Ready(s, _, ps)) => Some((
+                                    s.generation, s.paused, s.can_previous, s.can_next,
+                                    ps.map(|p| (p.repeat, p.shuffle, p.album, p.can_shuffle)),
+                                )),
+                                _ => None,
+                            };
+                            let proj = soundtrack_input_projection(
+                                key, source, guard, screen,
+                                Rect::from_min_size(pos2(left, start_y), vec2(width, row_h)),
+                                row_h,
+                            );
+                            let mut lease = Some(SoundtrackLease::observe(
+                                prior, proj, ui.ctx().cumulative_frame_nr(), input,
+                            ));
+                            let mut y = start_y;
+                            chosen = draw_soundtrack_repeat_shuffle_rows(
+                                bp, ui, key, detail, true, input, &mut lease,
+                                screen, left, width, row_h, &mut y, scale,
+                            );
+                            if let Some(mut lease) = lease {
+                                lease.finish(input);
+                                prior = Some(lease);
+                            }
+                            bp.focus.end(&[], repeat_id);
+                        },
+                    );
+                    let texts: Vec<String> = out.shapes.iter().filter_map(|c| match &c.shape {
+                        egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                        _ => None,
+                    }).collect();
+                    textures.finish(&mut out);
+                    (chosen, texts)
+                };
+
+                let click = |pos: egui::Pos2, pressed: bool| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+
+                // Album playback: both Repeat and Shuffle are interactive via SoundtrackLease.
+                let ready_album = DetailReadback::Ready(snap.clone(), clock.clone(), Some(album_settings));
+                let (c, texts) = step(&mut bp, Some(&ready_album), vec![]);
+                assert!(c.is_none());
+                assert!(texts.iter().any(|txt| txt == t!("Repeat")));
+                assert!(texts.iter().any(|txt| txt == t!("Shuffle")));
+                let (c, _) = step(&mut bp, Some(&ready_album), vec![Event::PointerMoved(repeat_center), click(repeat_center, true)]);
+                assert!(c.is_none());
+                let (c, _) = step(&mut bp, Some(&ready_album), vec![click(repeat_center, false)]);
+                assert_eq!(c, Some((6, SettingChange::Repeat { from: RepeatMode::Off })));
+
+                let (c, _) = step(&mut bp, Some(&ready_album), vec![Event::PointerMoved(shuffle_center), click(shuffle_center, true)]);
+                assert!(c.is_none());
+                let (c, _) = step(&mut bp, Some(&ready_album), vec![click(shuffle_center, false)]);
+                assert_eq!(c, Some((6, SettingChange::Shuffle { from: false })));
+
+                // Awaiting Repeat/Shuffle retains focus on the waiting row and never flashes Unavailable.
+                let awaiting_repeat = DetailReadback::Awaiting(Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }));
+                bp.focus.current = Some(repeat_id);
+                let (c, texts) = step(&mut bp, Some(&awaiting_repeat), vec![]);
+                assert!(c.is_none());
+                assert_eq!(bp.focus.current, Some(repeat_id));
+                assert!(!texts.iter().any(|txt| txt == t!("Unavailable")));
+
+                let awaiting_shuffle = DetailReadback::Awaiting(Transport::Player(SettingChange::Shuffle { from: false }));
+                bp.focus.current = Some(shuffle_id);
+                let (c, texts) = step(&mut bp, Some(&awaiting_shuffle), vec![]);
+                assert!(c.is_none());
+                assert_eq!(bp.focus.current, Some(shuffle_id));
+                assert!(!texts.iter().any(|txt| txt == t!("Unavailable")));
+
+                // Non-album playback: Shuffle is non-interactive and displays "Album playback required",
+                // while Repeat remains interactive (Off -> One).
+                let ready_single = DetailReadback::Ready(snap.clone(), clock.clone(), Some(single_settings));
+                let (c, texts) = step(&mut bp, Some(&ready_single), vec![]);
+                assert!(c.is_none());
+                assert!(texts.iter().any(|txt| txt == t!("Album playback required")));
+                let (c, _) = step(&mut bp, Some(&ready_single), vec![Event::PointerMoved(shuffle_center), click(shuffle_center, true)]);
+                assert!(c.is_none());
+                let (c, _) = step(&mut bp, Some(&ready_single), vec![click(shuffle_center, false)]);
+                assert!(c.is_none(), "Shuffle must remain non-interactive in non-album playback");
+                let (c, _) = step(&mut bp, Some(&ready_single), vec![Event::PointerMoved(repeat_center), click(repeat_center, true)]);
+                assert!(c.is_none());
+                let (c, _) = step(&mut bp, Some(&ready_single), vec![click(repeat_center, false)]);
+                assert_eq!(c, Some((6, SettingChange::Repeat { from: RepeatMode::Off })));
+            }
+        });
+    }
 }
 
 pub(super) fn game_notes_scope(

@@ -2101,6 +2101,7 @@ impl BigPicture {
 
     fn install_pin_modal(&mut self, modal: pin_modal::PinLockModal) {
         self.discard_pin_modal();
+        self.qam_soundtrack_return = None;
         self.close_m3_overlays();
         self.menu = None;
         self.quick_access = None;
@@ -2179,6 +2180,7 @@ impl BigPicture {
     pub(crate) fn retire_pin_session(&mut self) {
         let had_pin = self.pin_modal.is_some()
             || self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required());
+        self.qam_soundtrack_return = None;
         self.discard_pin_modal();
         self.pin_session_scope = None;
         if let Some(ctrl) = &mut self.pin_controller {
@@ -2251,6 +2253,7 @@ impl BigPicture {
             ctrl.engage_mandatory(system::family_pin::MandatoryPinTrigger::Login, self.pin_session_scope)
         });
         if should_lock {
+            self.qam_soundtrack_return = None;
             self.discard_pin_modal();
             self.retire_pin_input();
             self.ensure_mandatory_pin_prompt(now_secs);
@@ -2269,6 +2272,7 @@ impl BigPicture {
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {
+        self.qam_soundtrack_return = None;
         client::voice::local_monitor::revoke_all();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {

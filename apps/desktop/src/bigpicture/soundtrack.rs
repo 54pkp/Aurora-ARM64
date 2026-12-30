@@ -51,7 +51,7 @@ pub(crate) enum SettingChange {
     Volume { from: u8, to: u8 }, Mute { from: bool }, Repeat { from: RepeatMode }, Shuffle { from: bool },
 }
 impl SettingChange {
-    fn admits(self, state: PlayerSettings) -> bool {
+    pub(super) fn admits(self, state: PlayerSettings) -> bool {
         match self {
             Self::Volume { from, to } => state.mix.volume == Some(from) && to <= 100 && from != to,
             Self::Mute { from } => state.mix.muted == Some(from),
@@ -192,6 +192,19 @@ pub(crate) struct TrackClockView {
     seen:ClockStamp,
 }
 impl TrackClockView {
+    #[cfg(test)]
+    pub(super) fn synthetic_for_test(generation: u64) -> Self {
+        Self {
+            generation,
+            position_ms: Some(15_000),
+            duration_ms: Some(180_000),
+            seekable: true,
+            root: PathBuf::from("synthetic"),
+            relative: PathBuf::from("01.flac"),
+            seen: ClockStamp::now(),
+        }
+    }
+
     pub(crate) fn matches_track(&self,root:&Path,path:&Path)->bool{
         self.root.as_path()==root&&path.strip_prefix(root).ok()==Some(self.relative.as_path())
     }
@@ -209,7 +222,7 @@ impl TrackClockView {
 // The standalone detail page observes state and timing from one actor lock.
 // Waiting is focus-only: it exposes neither actionable state nor old timing.
 pub(super) enum DetailReadback {
-    Ready(Snapshot, TrackClockView),
+    Ready(Snapshot, TrackClockView, Option<PlayerSettings>),
     Awaiting(Transport),
 }
 
@@ -224,7 +237,7 @@ impl DetailReadback {
     // A ready control belongs to the exact painted actor receipt, not just
     // a row or track number. Waiting never carries actionable state.
     pub(super) fn confirms_detail_control(&self, shown: &Snapshot, action: Transport) -> bool {
-        matches!(self, Self::Ready(current, _) if current == shown && current.allows_detail_control(action))
+        matches!(self, Self::Ready(current, _, _) if current == shown && current.allows_detail_control(action))
     }
 }
 
@@ -456,13 +469,17 @@ impl Active {
         let snapshot = self.published_view_at(now).cloned();
         let clock = self.clock.as_ref().filter(|clock| now.fresh_since(clock.seen) && contains(clock))?;
         if let Some(snapshot) = snapshot {
+            let settings = self.settings.and_then(|(g, settings, seen)| {
+                (g == clock.generation && seen == clock.seen && now.fresh_since(seen))
+                    .then_some(settings)
+            });
             return (snapshot.generation == clock.generation)
-                .then(|| DetailReadback::Ready(snapshot, clock.clone()));
+                .then(|| DetailReadback::Ready(snapshot, clock.clone(), settings));
         }
         let pending = self.pending?;
         (pending.generation == clock.generation
             && matches!(pending.action, Transport::Previous | Transport::Pause | Transport::Resume
-                | Transport::Next | Transport::Seek(_)))
+                | Transport::Next | Transport::Seek(_) | Transport::Player(_)))
             .then_some(DetailReadback::Awaiting(pending.action))
     }
 
@@ -1056,6 +1073,111 @@ fn request_play(
 }
 
 #[cfg(test)]
+pub(super) fn assert_detail_view_player_settings_awaiting() {
+    let grant = Grant {
+        owner: 1,
+        epoch: 2,
+        catalog_turn: 3,
+        app_id: 4,
+        root: "synthetic".into(),
+        installed: (1, None, None),
+    };
+    let mut active = Active::new(grant.clone(), 5);
+    let start = active.grant_seen_at;
+    let stamp = |ms| ClockStamp::from(start + Duration::from_millis(ms));
+    let path = Path::new("disc-a/track.flac");
+    let in_album = |clock: &TrackClockView| clock.matches_track(&grant.root, &grant.root.join(path));
+    let snap = Snapshot {
+        app_id: 4,
+        title: "Fixture Track".into(),
+        paused: false,
+        can_next: true,
+        can_previous: true,
+        generation: 6,
+    };
+    let clock_vals = ClockValues::new(Some(12_000), Some(120_000), true);
+    let base_settings = PlayerSettings {
+        mix: PlayerMix { volume: Some(40), muted: Some(false) },
+        repeat: RepeatMode::Off,
+        shuffle: false,
+        album: true,
+        can_shuffle: true,
+    };
+
+    assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(clock_vals), stamp(1)));
+    // Without matching settings, Ready carries None.
+    assert!(matches!(
+        active.detail_view(4, in_album, stamp(2)),
+        Some(DetailReadback::Ready(_, _, None))
+    ));
+    // Mismatched timestamp or generation must not be exposed.
+    active.settings = Some((6, base_settings, stamp(0)));
+    assert!(matches!(
+        active.detail_view(4, in_album, stamp(2)),
+        Some(DetailReadback::Ready(_, _, None))
+    ));
+    active.settings = Some((7, base_settings, stamp(1)));
+    assert!(matches!(
+        active.detail_view(4, in_album, stamp(2)),
+        Some(DetailReadback::Ready(_, _, None))
+    ));
+    // Same-generation, same-stamp fresh settings are exposed on Ready.
+    active.settings = Some((6, base_settings, stamp(1)));
+    assert!(matches!(
+        active.detail_view(4, in_album, stamp(2)),
+        Some(DetailReadback::Ready(ref s, _, Some(got))) if s.generation == 6 && got == base_settings
+    ));
+
+    let cases = [
+        (
+            SettingChange::Repeat { from: RepeatMode::Off },
+            PlayerSettings { repeat: RepeatMode::All, ..base_settings },
+        ),
+        (
+            SettingChange::Shuffle { from: false },
+            PlayerSettings { shuffle: true, ..base_settings },
+        ),
+        (
+            SettingChange::Volume { from: 40, to: 42 },
+            PlayerSettings { mix: PlayerMix { volume: Some(42), ..base_settings.mix }, ..base_settings },
+        ),
+        (
+            SettingChange::Mute { from: false },
+            PlayerSettings { mix: PlayerMix { muted: Some(true), ..base_settings.mix }, ..base_settings },
+        ),
+    ];
+    let mut t = 10_u64;
+    for (change, reached) in cases {
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(clock_vals), stamp(t)));
+        active.settings = Some((6, base_settings, stamp(t)));
+        t += 1;
+        let action = Transport::Player(change);
+        active.pending = Some(PendingTransport {
+            generation: 6,
+            action,
+            queued_at: stamp(t).mono,
+            started_at: None,
+        });
+        assert!(active.begin_pending_at(6, action, stamp(t)));
+        // While awaiting player setting readback, detail_view returns Awaiting instead of None.
+        assert!(active.published_view_at(stamp(t)).is_none());
+        assert!(matches!(
+            active.detail_view(4, in_album, stamp(t)),
+            Some(DetailReadback::Awaiting(Transport::Player(c))) if c == change
+        ));
+        // Once fresh readback confirms the new setting, detail_view returns Ready with updated settings.
+        t += 5;
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(clock_vals), stamp(t)));
+        active.settings = Some((6, reached, stamp(t)));
+        assert!(matches!(
+            active.detail_view(4, in_album, stamp(t + 1)),
+            Some(DetailReadback::Ready(_, _, Some(got))) if got == reached && change.reached(got)
+        ));
+        t += 5;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1287,7 +1409,7 @@ mod tests {
                     Some(DetailReadback::Awaiting(Transport::Seek(q))) if q == target));
                 assert!(sample(&mut active, 6, target));
                 assert!(matches!(active.detail_view(4, inside, at(6)),
-                    Some(DetailReadback::Ready(view, clock))
+                    Some(DetailReadback::Ready(view, clock, _))
                         if view.paused == paused && clock.position_ms == Some(target)));
             }
         }
@@ -1373,13 +1495,13 @@ mod tests {
         assert!(active.published_view_at(stamp(90)).unwrap().paused);
         assert_eq!(active.clock_view(stamp(90)).unwrap().position_ms, Some(22_000));
         assert!(matches!(active.detail_view(4, in_album, stamp(90)),
-            Some(DetailReadback::Ready(snapshot, clock))
+            Some(DetailReadback::Ready(snapshot, clock, _))
                 if snapshot.paused && clock.position_ms == Some(22_000)));
         assert!(active.detail_view(99, in_album, stamp(90)).is_none());
         assert!(active.detail_view(4, |_| false, stamp(90)).is_none());
         // Returning to the same album can only read the current confirmed pair.
         assert!(matches!(active.detail_view(4, in_album, stamp(91)),
-            Some(DetailReadback::Ready(snapshot, clock))
+            Some(DetailReadback::Ready(snapshot, clock, _))
                 if snapshot.paused && snapshot.generation == clock.generation));
         assert!(admit(&mut active, 6, Transport::Resume, 91));
         assert!(sample(&mut active, 6, a, false, 59_990, 92));
