@@ -121,6 +121,32 @@ pub(crate) fn gpu_notch_target(legal_mhz: &[u16], index: usize) -> Option<u16> {
     (gpu_exact_notch(legal_mhz, value) == Some(index)).then_some(value)
 }
 
+/// Read-only driver/provider facts. A provider value only has a meaning
+/// alongside its reported mode; a kernel sample is never a target or an
+/// apply receipt. A real zero-Hz sample is distinct from a missing sample.
+pub(crate) fn gpu_clock_readback_notes(
+    mode: Option<bool>,
+    provider_mhz: Option<u16>,
+    measured_hz: Option<u64>,
+) -> [Option<String>; 3] {
+    [
+        mode.map(|manual| {
+            (if manual { t!("GPU: manual") } else { t!("GPU: auto") }).to_owned()
+        }),
+        mode.zip(provider_mhz.filter(|&target| target != 0)).map(|(manual, target)| {
+            let value = format!("{target} MHz");
+            if manual {
+                t!("Provider GPU target: {value}", value = value)
+            } else {
+                t!("Stored auto-mode target (not the measured clock): {value}", value = value)
+            }
+        }),
+        measured_hz
+            .filter(|&hz| hz <= u64::from(u16::MAX) * 1_000_000)
+            .map(|hz| t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz))),
+    ]
+}
+
 /// Reuse the installed Steam locale; clean installs without that bundle keep
 /// the existing application translation. No embedded Steam dictionary.
 pub(crate) fn battery_full_label() -> String {
@@ -2490,6 +2516,32 @@ mod tests {
 #[cfg(test)]
 mod w14_gpu_discrete_paint_contract {
     use super::*;
+    #[test]
+    fn m26o_gpu_driver_facts_keep_mode_target_and_physical_sample_separate() {
+        let manual = gpu_clock_readback_notes(Some(true), Some(724), Some(583_680_000));
+        let manual_value = "724 MHz";
+        let manual_hz = "583.68 MHz";
+        assert_eq!(manual, [
+            Some(t!("GPU: manual").to_owned()),
+            Some(t!("Provider GPU target: {value}", value = manual_value)),
+            Some(t!("Measured GPU frequency: {value}", value = manual_hz)),
+        ]);
+
+        let automatic = gpu_clock_readback_notes(Some(false), Some(724), Some(0));
+        let auto_hz = "0 MHz";
+        assert_eq!(automatic, [
+            Some(t!("GPU: auto").to_owned()),
+            Some(t!("Stored auto-mode target (not the measured clock): {value}", value = manual_value)),
+            Some(t!("Measured GPU frequency: {value}", value = auto_hz)),
+        ]);
+
+        // A target alone does not tell us which policy is active. A missing
+        // target also does not invalidate an explicit Auto mode readback.
+        assert_eq!(gpu_clock_readback_notes(None, Some(724), None), [None, None, None]);
+        assert_eq!(gpu_clock_readback_notes(Some(false), Some(0), Some(u64::MAX)),
+            [Some(t!("GPU: auto").to_owned()), None, None]);
+    }
+
     #[test]
     fn exact_sparse_notches_never_round_and_physical_hz_preserves_units() {
         let legal = [259,345,515,645,724,796,900,975,1075,1150];
