@@ -2435,6 +2435,8 @@ mod tests {
         let t_cut = at(base, 40);
         let mut part = playout.staged.fill_checked(&mut ch1_pull, &signal, &source, 0, true, &mut small, || t_cut);
         playout.prepare_submit(&signal, &source, t_cut, &mut part, &mut small);
+        assert!(small.iter().all(|&v| v == 16_384)); // actual nonzero Channel 1 prefix
+        assert_eq!(playout.staged.cursor, 256);
         // Channel switch / disconnect races right before complete_submit, and
         // capture immediately rearms Channel 2's scope.
         control.discard_pcm();
@@ -2487,15 +2489,30 @@ mod tests {
             assert!(chunk.media_ok && chunk.contiguous);
             playout.prepare_submit(&signal, &source, t, &mut chunk, &mut full);
             assert!(playout.complete_submit(&signal, &source, &chunk, &full, FRAME, 1_001_000_000 + ms * 1_000_000, t).unwrap());
+            if step < 2 {
+                assert!(source.try_copy(scope(15), t, &mut out).is_none());
+            }
         }
+        // At 240 ms the first proven window starts at the reconnect boundary:
+        // one full muted mixer frame (256 submitted + 704 staged), then new voice.
+        // Read it now: the single-slot reference holds only the latest window.
+        let first_at = at(base, 240);
+        assert!(source.try_copy(scope(14), first_at, &mut out).is_none());
+        let first = source.try_copy(scope(15), first_at, &mut out).unwrap();
+        assert_eq!(first.origin, scope(15));
+        assert!(out[..FRAME].iter().all(|&v| v == 0.0));
+        assert!(out[FRAME..].iter().all(|&v| v == -0.25));
+
         let mut c_pub = report(260);
         c_pub.queued = 256; c_pub.buffered = 0;
         playout.observe_clock(Some((c_pub, at(base, 260), at(base, 260))), &source);
         assert!(source.try_copy(scope(14), at(base, 260), &mut out).is_none());
         let receipt = source.try_copy(scope(15), at(base, 260), &mut out).unwrap();
         assert_eq!(receipt.origin, scope(15));
-        assert!(out[..FRAME].iter().all(|&v| v == 0.0));
-        assert!(out[FRAME..].iter().all(|&v| v == -0.25));
+        assert_eq!(receipt.sequence, first.sequence + 1);
+        assert_eq!(elapsed(receipt.window_ended, first.window_ended), Some(Duration::from_millis(20)));
+        assert!(out.iter().all(|&v| v == -0.25));
+        assert!(source.try_copy(scope(15), at(base, 260), &mut out).is_none());
 
         // Full circuit-break seals the old stream permanently without leaking into
         // an unverified replacement stream.

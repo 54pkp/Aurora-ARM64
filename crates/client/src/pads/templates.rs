@@ -1696,9 +1696,11 @@ mod tests {
         let mut other = scope.clone();
         other.device.id = "fixture-b".into();
         let mut source = crate::LayoutDocument::automatic();
-        source.set_title("Original");
         source.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
         source.add_action_set("Driving").unwrap();
+        // set_title appends the field. Use the same title position in the
+        // fixture so restoring it checks full ordered material equality.
+        source.set_title("Original");
         let raw = source.write();
         let origin = PersonalOrigin { choice: crate::BindingChoice::Community(42), revision: 7, document: raw.clone() };
         let payload = PersonalContent::Document(raw.clone());
