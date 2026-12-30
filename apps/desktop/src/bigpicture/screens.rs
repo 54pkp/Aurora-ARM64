@@ -2383,6 +2383,11 @@ fn soundtrack_caption(label: &str) -> String {
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
 }
 
+fn soundtrack_time(ms:u64)->String{
+    let seconds=ms/1000;
+    format!("{}:{:02}",seconds/60,seconds%60)
+}
+
 fn draw_soundtrack_tracks(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, top: f32, can_dispatch: bool,
 ) -> f32 {
@@ -2432,7 +2437,7 @@ fn draw_soundtrack_tracks(
     // Always reserve one heading row so backend readback cannot move the
     // targets under an in-flight pointer contact or pad focus.
     let readback = super::soundtrack::snapshot(f.app).filter(|snapshot| snapshot.app_id == id);
-    if let Some(snapshot) = readback {
+    if let Some(snapshot) = readback.as_ref() {
         // A title cannot identify a unique file across discs. Show the real
         // playback title once, not a guessed "playing" badge on every match.
         let title = soundtrack_caption(&snapshot.title);
@@ -2449,6 +2454,47 @@ fn draw_soundtrack_tracks(
         && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
         && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    // Stable QAM transport witness and fresh exact clock are independent.
+    // An asynchronous sample from another app, track or install cannot mark
+    // a same-name row or authorize a seek. Reserve every control row while
+    // the local player is supported, even when duration is not known yet.
+    let clock=super::soundtrack::track_clock(f.app).filter(|clock|
+        readback.as_ref().is_some_and(|read|read.generation==clock.generation)
+        && album.tracks.iter().any(|track|clock.matches_track(&album.root_dir,&track.path)));
+    let mut play_album=false;
+    let mut seek=None;
+    if player_available{
+        let progress=clock.as_ref().and_then(|clock|clock.position_ms.zip(clock.duration_ms))
+            .map(|(position,duration)|format!("{} / {}",soundtrack_time(position),soundtrack_time(duration)))
+            .unwrap_or_default();
+        info(&mut y,t!("Progress"),&progress);
+        let row=rect_at(y);
+        y+=row_h;
+        if interactive{
+            let hit=sp_row_action(ui,&mut bp.focus,Id::new(("bp-soundtrack-play-album",key)),row,
+                if clip.contains_rect(row){clip}else{Rect::NOTHING},t!("Play Album"),None,None,false,s);
+            play_album=hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some());
+        }else if row.intersects(clip){
+            sp_row_info(ui.painter(),row,t!("Play Album"),"",s);
+        }
+        for (forward,tag,label) in [(false,"back",format!("{} −10 s",t!("Seek"))),
+            (true,"forward",format!("{} +10 s",t!("Seek")))]{
+            let row=rect_at(y);
+            y+=row_h;
+            if interactive && let Some(clock)=clock.as_ref()
+                && let Some(target)=clock.seek_target(forward) {
+                let target_id=Id::new(("bp-soundtrack-seek",key,tag,clock.generation,clock.duration_ms));
+                let value=soundtrack_time(target);
+                let hit=sp_row_action(ui,&mut bp.focus,target_id,row,
+                    if clip.contains_rect(row){clip}else{Rect::NOTHING},&label,None,Some(&value),false,s);
+                if hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some()){
+                    seek=Some((clock.generation,clock.duration_ms,forward));
+                }
+            }else if row.intersects(clip){
+                sp_row_info(ui.painter(),row,&label,t!("Unavailable"),s);
+            }
+        }
+    }
     let mut selected = None;
     for (index, track) in album.tracks.iter().enumerate() {
         let row = rect_at(y);
@@ -2456,7 +2502,12 @@ fn draw_soundtrack_tracks(
         let Ok(relative) = track.path.strip_prefix(&album.root_dir) else { continue; };
         let name = soundtrack_caption(&track.title);
         let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
-        let format = track.format.extension().to_uppercase();
+        let mut format = track.format.extension().to_uppercase();
+        if clock.as_ref().is_some_and(|clock|clock.matches_track(&album.root_dir,&track.path))
+            && let Some(snapshot)=readback.as_ref() {
+            format.push_str(" · ");
+            format.push_str(if snapshot.paused{t!("Paused")}else{t!("Listening")});
+        }
         if interactive {
             let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
             let hit = sp_row_action(ui, &mut bp.focus, soundtrack_track_focus(key, relative),
@@ -2473,14 +2524,22 @@ fn draw_soundtrack_tracks(
             sp_row_info(ui.painter(), row, &label, &format, s);
         }
     }
-    if let Some(track) = selected {
-        // Recheck the live binding before requesting audio. An accepted
-        // request is not a playback receipt; only the service snapshot is.
-        let live_rows = soundtrack_detail_rows(f.app, id);
-        if soundtrack_detail_key(bp, f.app, id, &live_rows) == Some(key)
-            && !super::soundtrack::play(f.app, id, &album, track)
-        {
-            f.actions.push(Action::Toast(t!("Unavailable").into()));
+    if selected.is_some()||play_album||seek.is_some(){
+        // Recheck live binding and exact playback generation before dispatch.
+        // A successful queued request is not a playback/position receipt.
+        let live_rows=soundtrack_detail_rows(f.app,id);
+        if soundtrack_detail_key(bp,f.app,id,&live_rows)==Some(key){
+            let accepted=if let Some((generation,duration,forward))=seek{
+                super::soundtrack::track_clock(f.app).filter(|live|live.generation==generation
+                    &&live.duration_ms==duration&&album.tracks.iter().any(|track|live.matches_track(&album.root_dir,&track.path)))
+                    .and_then(|live|live.seek_target(forward))
+                    .is_some_and(|target|super::soundtrack::transport(f.app,generation,super::soundtrack::Transport::Seek(target)))
+            }else if play_album{
+                super::soundtrack::play_album(f.app,id,&album)
+            }else{
+                selected.is_some_and(|track|super::soundtrack::play(f.app,id,&album,track))
+            };
+            if !accepted{f.actions.push(Action::Toast(t!("Unavailable").into()));}
         }
     }
     y - top + 16.0 * s
@@ -2509,6 +2568,15 @@ fn soundtrack_detail_jobs_never_adopt_a_prior_owner_visit_or_copy() {
         soundtrack_track_focus(key, std::path::Path::new("Disc 2/Silent.wav")));
 }
 
+#[test]
+fn w52_soundtrack_time_and_duplicate_title_rows_are_not_interchangeable() {
+    let key=SoundtrackDetailKey{owner:3,login:5,app:8,visit:13,sources:Id::new("virtual album")};
+    assert_eq!(soundtrack_time(0),"0:00");
+    assert_eq!(soundtrack_time(65_432),"1:05");
+    assert_eq!(soundtrack_time(3_665_000),"61:05");
+    assert_ne!(soundtrack_track_focus(key,std::path::Path::new("Disc1/Same.flac")),
+        soundtrack_track_focus(key,std::path::Path::new("Disc2/Same.flac")));
+}
 #[test]
 fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
     let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
