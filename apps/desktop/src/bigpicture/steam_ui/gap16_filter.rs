@@ -59,6 +59,7 @@ pub(super) struct Navigation {
     anchors: [Option<Id>; 6],
     choice_order: [Vec<Id>; 6],
     layout_anchor: Option<(Id, f32)>,
+    language_locale: Option<i18n::Lang>,
     steamos_taps: [SteamosRadioTap; 3],
     live_scope: Option<FilterDrawerScope>,
     live_input: FilterDrawerInput,
@@ -1509,9 +1510,13 @@ fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, scale: f32, row: &Ch
     row_h.max(row_text_height(p, layout.label.width(), &row.label, 14.0 * scale, 6.0 * scale))
 }
 
-fn centered_groups(m: &LibraryModel, selection: &FilterValues) -> Vec<(Group, Vec<Choice>)> {
+fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
+    -> Vec<(Group, Vec<Choice>)>
+{
     Group::ALL.into_iter().map(|group| {
-        let mut rows = choices(group, m, selection).into_iter().filter(|row|
+        let options = if group == Group::Language { language_names::choices(m, selection, lang) }
+            else { choices(group, m, selection) };
+        let mut rows = options.into_iter().filter(|row|
             !matches!(&row.action, Some(LibraryAction::ToggleCategory(44))) || row.checked
         ).collect::<Vec<_>>();
         if group == Group::Status {
@@ -1739,6 +1744,12 @@ fn apply_anchor_reflow(scroll: &mut Scroller, shift: f32, content: f32, view: f3
 
 pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,
     scale:f32,m:&LibraryModel)->(Option<LibraryAction>,bool) {
+    draw_centered_live_for_language(state, ui, screen, scale, m, i18n::language())
+}
+
+fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mut Ui,
+    screen: Rect, scale: f32, m: &LibraryModel, lang: i18n::Lang) -> (Option<LibraryAction>, bool)
+{
     if !primitives::rect_is_finite(screen){return (None,false);}
     let scope = FilterDrawerScope::of(m);
     if let Some(prior) = &state.gap16.live_scope {
@@ -1773,9 +1784,15 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let first_pass = ui.ctx().current_pass_index() == 0;
     let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
         && ui.is_visible() && ui.opacity() >= 0.99;
-    let suppress_input = first_pass && std::mem::take(&mut state.gap16.suppress_input);
+    let locale_changed = first_pass && active
+        && state.gap16.language_locale.replace(lang).is_some_and(|old| old != lang);
+    let suppress_input = (first_pass && std::mem::take(&mut state.gap16.suppress_input))
+        || locale_changed;
     if first_pass {
         state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
+        // Caption changes retire old input even if this catalog happens
+        // to sort into the same order and its hit rectangles are unchanged.
+        if locale_changed { state.gap16.live_input.retire_layer(); }
     }
     let inset=(width*0.059).max(12.0*s).min(width*0.13);
     let viewport=Rect::from_min_max(panel.min+vec2(inset,18.0*s),
@@ -1856,7 +1873,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.gap16.footer_front_frame=front.then_some(frame);
     }
 
-    let groups = centered_groups(m, &selection);
+    let groups = centered_groups(m, &selection, lang);
     // begin_drawer walks the preceding paint's registration order. A
     // catalog re-rank or collapse must publish the new order before a
     // direction edge (or hover at the old row position) can claim it.
@@ -1930,7 +1947,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     state.focus.begin_drawer(&body,step_direction,
         !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,
         |id| Navigation::pad_skips(edit, &groups, id), false);
-    if manual_wheel || touch.blocks_tap || reconcile {
+    if manual_wheel || touch.blocks_tap || reconcile || locale_changed {
         // Keep clipped hit geometry registered for the next fresh tap,
         // but do not let this frame claim a click or its focus cue.
         state.focus.retire_drawer_pointer_for_repaint();
@@ -2285,7 +2302,7 @@ mod w40_library_filter_tests {
         let mut selected = FilterValues::from_model(&m, None);
         selected.categories.insert(24);
         selected.ready = Some(false);
-        let groups = centered_groups(&m, &selected);
+        let groups = centered_groups(&m, &selected, i18n::language());
         let modes = &groups[0].1;
         let [single, local] = player_filter_labels(i18n::language());
         assert_eq!(modes.len(), 4);
@@ -2375,7 +2392,7 @@ mod w40_library_filter_tests {
         selected.ready=Some(true);
         for install in [InstallScope::All,InstallScope::InstalledLocal] {
             selected.install=install;
-            let groups=centered_groups(&m,&selected);
+            let groups=centered_groups(&m,&selected,i18n::language());
             assert_eq!(groups[0].0,Group::Mode);
             assert_eq!(groups[1].0,Group::Status);
             let rows=&groups[1].1;
@@ -2390,10 +2407,10 @@ mod w40_library_filter_tests {
         }
         m.active_tab=LibraryTab::Installed;
         selected.install=InstallScope::All;
-        let groups=centered_groups(&m,&selected);
+        let groups=centered_groups(&m,&selected,i18n::language());
         assert!(groups[1].1[1].checked && groups[1].1[1].action.is_none());
         selected.ready=None;
-        assert_eq!(centered_groups(&m,&selected)[1].1[0].id,drawer_scope_id(InstallScope::InstalledLocal));
+        assert_eq!(centered_groups(&m,&selected,i18n::language())[1].1[0].id,drawer_scope_id(InstallScope::InstalledLocal));
     }
 
     #[test]
@@ -3707,8 +3724,11 @@ mod w40_library_filter_tests {
         let english=language_names::choices(&m,&selection,i18n::Lang::English);
         let lookup=|rows:&[Choice],key|rows.iter().find(|row|row.id==key).cloned().unwrap();
         assert_eq!(chinese.len(),english.len());
-        assert_eq!(chinese.iter().map(|row|row.id).collect::<Vec<_>>(),
-            english.iter().map(|row|row.id).collect::<Vec<_>>());
+        let identities = |rows: &[Choice]| rows.iter().map(|row| row.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(identities(&chinese), identities(&english));
+        assert_ne!(chinese.iter().map(|row| row.id).collect::<Vec<_>>(),
+            english.iter().map(|row| row.id).collect::<Vec<_>>());
         assert_eq!(lookup(&chinese,id).label,"乌克兰语");
         assert_eq!(lookup(&english,id).label,"Ukrainian");
         let choice=lookup(&chinese,id);
@@ -3763,6 +3783,93 @@ mod w40_library_filter_tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m25j_live_language_reorder_retires_old_press_and_restores_the_raw_choice() {
+        use i18n::Lang::{English, French, SimplifiedChinese};
+        let mut m = model(LibraryTab::AllGames, "");
+        let rtl = "\u{0644}\u{063a}\u{0629} \u{0645}\u{062d}\u{0644}\u{064a}\u{0629} ".repeat(9);
+        m.gap16_languages = ["german", "english", "french", "zh-cn", "schinese"]
+            .map(str::to_owned).to_vec();
+        m.gap16_languages.push(rtl.clone());
+        let id = |key: &str| Id::unique(("gap16-language", key));
+        let all = Id::unique("gap16-all-languages");
+        let selection = FilterValues::from_model(&m, None);
+        for lang in [English, French, SimplifiedChinese] {
+            let rows = language_names::choices(&m, &selection, lang);
+            assert_eq!(rows[0].id, all);
+            assert!(rows[1..].windows(2).all(|pair|
+                pair[0].label.to_lowercase() <= pair[1].label.to_lowercase()));
+            let unknown = rows.iter().find(|row| row.id == id(rtl.trim())).unwrap();
+            assert_eq!(unknown.label, rtl.trim());
+            assert_eq!(unknown.action, Some(LibraryAction::SetFacetLanguage(Some(rtl.trim().into()))));
+            let same_caption: Vec<_> = rows.iter().filter(|row|
+                row.id == id("zh-cn") || row.id == id("schinese")).collect();
+            assert_eq!(same_caption[0].id, id("schinese"));
+            assert_eq!(same_caption[1].id, id("zh-cn"));
+            assert_eq!(same_caption[0].label, same_caption[1].label);
+        }
+
+        // Drive the actual centered drawer at narrow width and 150%.
+        // A stale press from the old captions cannot clear the selected English key.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 510.0));
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let mut now = 1.0;
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, lang| {
+            now += 0.1;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+            }, |ui| {
+                assert_eq!(draw_centered_live_for_language(drawer, ui, screen, 1.5, &m, lang),
+                    (None, false));
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut drawer, English);
+        drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("english".into())));
+        drawer.focus.current = Some(Group::Language.id());
+        for _ in 0..4 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, English);
+        }
+        assert!(drawer.gap16.live_input.painted.contains_key(&Group::Language.id()));
+        assert!(!drawer.handle_press(Press::A, 1.6));
+        frame(&mut drawer, English);
+        assert_eq!(drawer.gap16.edit, Some(Group::Language));
+        assert_eq!(drawer.focus.current, Some(id("english")));
+        for _ in 0..4 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, English);
+        }
+        assert!(drawer.gap16.live_input.painted.contains_key(&id("english")));
+
+        assert!(!drawer.handle_press(Press::A, 2.1));
+        frame(&mut drawer, French);
+        assert_eq!(drawer.focus.current, Some(id("english")));
+        assert_eq!(drawer.draft_for_live(&m, None).unwrap().gap16_facets.language.as_deref(),
+            Some("english"));
+        for _ in 0..4 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, French);
+        }
+        assert!(drawer.gap16.live_input.painted.contains_key(&id("english")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Up), 2.6));
+        frame(&mut drawer, French);
+        assert_eq!(drawer.focus.current, Some(id("german")), "fresh direction uses translated order");
+        assert!(!drawer.handle_press(Press::B, 2.7));
+        assert_eq!(drawer.focus.current, Some(Group::Language.id()));
+        for _ in 0..4 {
+            drawer.scroll.pos = drawer.scroll.target;
+            frame(&mut drawer, SimplifiedChinese);
+        }
+        assert!(!drawer.handle_press(Press::A, 3.1));
+        frame(&mut drawer, SimplifiedChinese);
+        assert_eq!(drawer.focus.current, Some(id("german")), "reopening restores the raw anchor");
+        assert_eq!(drawer.draft_for_live(&m, None).unwrap().gap16_facets.language.as_deref(),
+            Some("english"));
     }
 
     #[test]
