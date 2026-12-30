@@ -263,6 +263,7 @@ pub(super) fn paint_tab_bar(
         glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
         x = lb_rect.right() + flank_gap;
     }
+    let mut registered = Vec::with_capacity(tabs.len());
     for (idx, (tab, m)) in tabs.iter().zip(&measured).enumerate() {
         let right = (x + fit.width(m.pill_w)).min(rect.right());
         if right <= x {
@@ -279,8 +280,16 @@ pub(super) fn paint_tab_bar(
             pos2(pill_rect.right(), cy + hit_h * 0.5),
         ).intersect(rect);
         x = right + fit.gap;
-        let TabState { focused, glow } = state(idx, hit_rect, clipped);
-
+        registered.push((idx, tab, m, pill_rect, state(idx, hit_rect, clipped)));
+    }
+    // Focus registration is sequential: a later real pointer target can
+    // replace the earlier controller target in this very pass. Paint only
+    // the final reported focus; the logical active tab still belongs to
+    // the caller, and every hit target was registered exactly once.
+    let focused_idx = registered.iter().rposition(|(_, _, _, _, hit)| hit.focused);
+    for (index, (idx, tab, m, pill_rect, hit)) in registered.into_iter().enumerate() {
+        let focused = focused_idx == Some(index);
+        let glow = hit.glow;
         let selected = idx == active_idx;
         if focused {
             let drop = Shadow {
@@ -576,10 +585,15 @@ pub(super) fn paint_detail_tab_strip(
         }
     }
 
+    let mut registered = Vec::with_capacity(tabs.len());
     for (i, (tab, width)) in tabs.iter().zip(widths).enumerate() {
         let hit_rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
         x += width + gap;
-        let hit = state(i, hit_rect, clipped);
+        registered.push((i, tab, width, hit_rect, state(i, hit_rect, clipped)));
+    }
+    let focused_idx = registered.iter().rposition(|(_, _, _, _, hit)| hit.focused);
+    for (index, (i, tab, width, hit_rect, mut hit)) in registered.into_iter().enumerate() {
+        hit.focused = focused_idx == Some(index);
         let h = (face_units * s).min(hit_rect.height());
         let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
         let radius = primitives::corner_radius(h * 0.5);
@@ -781,6 +795,44 @@ mod w37_tab_band_tests {
             let original = sample(band, 1, 2);
             assert_eq!(sample(cropped, 2, 1), original);
             assert_eq!(sample(cropped, 1, 2), original);
+        }
+    }
+
+    #[test]
+    fn w52_tab_band_later_touch_focus_replaces_early_focus_in_one_paint() {
+        use egui::epaint::Shape;
+        let tabs = ["One", "Two", "Three", "Four"].map(|label| SpTabItem {
+            id: Id::new(label),label,count:None,unread_dot:false,
+        });
+        for scale in [1.0,1.5] {
+            let ctx=egui::Context::default();
+            let band=Rect::from_min_size(pos2(18.0,40.0),vec2(600.0,60.0*scale));
+            for detail in [false,true] {
+                let mut hits=Vec::new();
+                let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                    let state=|idx, rect, _| {
+                        hits.push(rect);
+                        // Focus::item can report the earlier controller item
+                        // before the later real touch target moves focus.
+                        TabState{focused:idx==0||idx==3,glow:0.0}
+                    };
+                    if detail {
+                        paint_detail_tab_strip(ui.painter(),band,band,&tabs,1,GlyphFamily::SteamDeck,
+                            DetailTabStyle{scale,high_contrast:false,native_rail:true},None,state);
+                    } else {
+                        paint_tab_bar(ui.painter(),band,&tabs,1,GlyphFamily::SteamDeck,scale,None,
+                            SpTabStyle::Standard,false,[SteamGlyph::Lb,SteamGlyph::Rb],state);
+                    }
+                });
+                assert_eq!(hits.len(),4);
+                let faces:Vec<_>=output.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill==SpPalette::FOCUS_BG=>Some(r.rect),
+                    _=>None,
+                }).collect();
+                assert_eq!(faces.len(),1);
+                assert!((faces[0].center().x-hits[3].center().x).abs()<0.01);
+                output.textures_delta.clear();
+            }
         }
     }
 
