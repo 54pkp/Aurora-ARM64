@@ -19,6 +19,7 @@ use std::{
 pub(crate) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_SIDE: u32 = 8192;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn bounded_dimensions(width: u32, height: u32) -> bool {
     width != 0 && height != 0 && width <= MAX_SIDE && height <= MAX_SIDE
@@ -554,11 +555,63 @@ pub(crate) fn verified_art_dimensions(path: &Path, max_bytes: u64) -> Option<(u3
     }
 }
 
-// Disk, full bytes, and decoder header validation belong to the source worker.
-// Preserve all original local-only and same-file checks on that exact handle.
+fn expected_format(ext: &str) -> Option<image::ImageFormat> {
+    match ext {
+        "png" => Some(image::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
+        "webp" => Some(image::ImageFormat::WebP),
+        _ => None,
+    }
+}
+
+fn complete_image_envelope(bytes: &[u8], format: image::ImageFormat) -> bool {
+    match format {
+        // Reject truncated or trailing-corrupted streams even when a decoder
+        // tolerates partial scanlines; full decode still verifies the pixels.
+        image::ImageFormat::Png => bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82"),
+        image::ImageFormat::Jpeg => bytes.ends_with(b"\xff\xd9"),
+        image::ImageFormat::WebP => bytes.get(4..8).and_then(|size| {
+            Some(u32::from_le_bytes(size.try_into().ok()?))
+        }).is_some_and(|len| u64::from(len) + 8 == bytes.len() as u64),
+        _ => false,
+    }
+}
+
+fn decode_validated_dimensions(bytes: &[u8], expected: image::ImageFormat) -> Option<(u32, u32)> {
+    if !complete_image_envelope(bytes, expected) {
+        return None;
+    }
+    let reader = || {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format().ok()?;
+        if reader.format() != Some(expected) {
+            return None;
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC);
+        reader.limits(limits);
+        Some(reader)
+    };
+    let (width, height) = reader()?.into_dimensions().ok()?;
+    if !bounded_dimensions(width, height) {
+        return None;
+    }
+    let decoded = reader()?.decode().ok()?;
+    if (decoded.width(), decoded.height()) != (width, height) {
+        return None;
+    }
+    Some((width, height))
+}
+
+// Disk, full bytes, envelope, and bounded pixel-decode validation belong to the
+// source worker (never the UI thread). Preserve all original local-only and
+// same-file checks on that exact handle.
 fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: u64) -> Option<Source> {
     let kind = approved_kind(kind)?;
     let ext = approved_ext(ext)?;
+    let expected = expected_format(ext)?;
     if app == 0 || !root.is_absolute() || root.file_name()?.to_str()? != "custom-art" {
         return None;
     }
@@ -579,11 +632,7 @@ fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: 
     {
         return None;
     }
-    let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format().ok()?.into_dimensions().ok()?;
-    if !bounded_dimensions(dims.0, dims.1) {
-        return None;
-    }
+    let dims = decode_validated_dimensions(&bytes, expected)?;
     let identity = Registered { path, app, kind, ext, stamp: before };
     Some(Source {
         uri: token(&identity, revision), identity, body: Bytes::from(bytes),
@@ -1498,6 +1547,85 @@ mod tests {
         for raw in ["file:///tmp/capsule.png", "file://attacker/share/a.png", "file:///aurora-local-art/guess.png"] {
             assert!(ctx.try_load_bytes(raw).is_err());
         }
+    }
+
+    fn encoded(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3).write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn w53_local_art_read_source_rejects_truncated_and_corrupt_frames_and_accepts_valid() {
+        let app = 896_201;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom-art");
+        let dir = root.join(app.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_png = encoded(image::ImageFormat::Png);
+        let valid_jpg = encoded(image::ImageFormat::Jpeg);
+        let valid_webp = encoded(image::ImageFormat::WebP);
+
+        // Valid samples across all supported extensions register with exact bytes and dimensions.
+        for (kind, ext, bytes) in [
+            ("capsule", "png", &valid_png),
+            ("hero", "jpg", &valid_jpg),
+            ("hero", "jpeg", &valid_jpg),
+            ("logo", "webp", &valid_webp),
+        ] {
+            std::fs::write(dir.join(format!("{kind}.{ext}")), bytes).unwrap();
+            let source = read_source(&root, app, kind, ext, 1).unwrap();
+            assert!(source.uri.starts_with(PREFIX));
+            assert_eq!(source.size, egui::vec2(2.0, 3.0));
+            assert_eq!(source.body.as_ref(), bytes.as_slice());
+        }
+
+        // Truncated tails: headers and into_dimensions() remain valid, but envelopes are incomplete.
+        let truncated_png = valid_png[..valid_png.len() - 4].to_vec();
+        let truncated_jpg = valid_jpg[..valid_jpg.len() - 2].to_vec();
+        let truncated_webp = valid_webp[..valid_webp.len() - 2].to_vec();
+
+        // Corrupt frames: headers, into_dimensions(), and envelopes stay valid, but pixel decode fails.
+        let mut corrupt_png = valid_png.clone();
+        let idat = corrupt_png.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt_png[idat + 4..idat + 7].fill(0);
+
+        let sos = valid_jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        let mut corrupt_jpg = valid_jpg[..sos].to_vec();
+        corrupt_jpg.extend_from_slice(&[0xff, 0xd9]);
+
+        let mut corrupt_webp = valid_webp.clone();
+        assert!(corrupt_webp.len() > 25);
+        corrupt_webp[25..].fill(0xff);
+
+        assert!(complete_image_envelope(&corrupt_png, image::ImageFormat::Png));
+        assert!(complete_image_envelope(&corrupt_jpg, image::ImageFormat::Jpeg));
+        assert!(complete_image_envelope(&corrupt_webp, image::ImageFormat::WebP));
+
+        for (ext, bad_bytes) in [
+            ("png", truncated_png),
+            ("png", corrupt_png),
+            ("jpg", truncated_jpg.clone()),
+            ("jpeg", truncated_jpg),
+            ("jpg", corrupt_jpg),
+            ("webp", truncated_webp),
+            ("webp", corrupt_webp),
+        ] {
+            let dims = image::ImageReader::new(std::io::Cursor::new(&bad_bytes))
+                .with_guessed_format().unwrap().into_dimensions().unwrap();
+            assert_eq!(dims, (2, 3));
+            std::fs::write(dir.join(format!("capsule.{ext}")), &bad_bytes).unwrap();
+            assert!(read_source(&root, app, "capsule", ext, 2).is_none());
+        }
+
+        // When only a corrupt custom file exists on disk, read_current_source returns None
+        // so callers immediately fall back to official default artwork.
+        let fallback_app = 896_202;
+        let fallback_dir = root.join(fallback_app.to_string());
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::write(fallback_dir.join("hero.png"), &valid_png[..valid_png.len() - 4]).unwrap();
+        assert!(read_current_source(&root, fallback_app, "hero", 3).is_none());
     }
 
     #[cfg(target_os = "linux")]
