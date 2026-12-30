@@ -1001,6 +1001,8 @@ pub struct ManageState {
     family_details: Option<(model::SteamId, AppId)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_copy: family_copy::Panel,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    family_block_sheet: Option<family_copy::BlockSheet>,
     runtime: runtime_ui::Panel,
     #[cfg(target_os = "linux")]
     pub(crate) gap5_tools: Option<Gap5Tools>,
@@ -1699,6 +1701,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         return h;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if family_copy::show_block_sheet(bp, ui, f, id) {
+        return f.view.height(); // No actionable Properties rows behind the sheet.
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let opened_copy = bp.installation(f.app,id).cloned().map(|g|{
         let volume=local::odin_storage::scanned_library(&g.library).ok(); (g,volume)
     });
@@ -2169,8 +2175,9 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
             icons::USERS, t!("Steam Family"), &row_status).activated {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            bp.manage.family_copy.clear_view();
-            bp.manage.family_details = (!open).then_some(key);
+            bp.set_family_copy_panel(ui.ctx(), &f.app.state, key, !open);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { bp.manage.family_details = (!open).then_some(key); }
         }
         y += row_step;
         if bp.manage.family_details == Some(key) {
