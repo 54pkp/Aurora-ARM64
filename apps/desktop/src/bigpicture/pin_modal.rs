@@ -5794,6 +5794,7 @@ mod tests {
                         let (body, footer) = pin_host_layout(full, footer_scale, None);
                         let (clear_rect, back_rect) = pin_footer_targets(footer, 1.0).unwrap();
                         let spec = PinModalViewSpec {
+                            mandatory: false,
                             purpose: PinModalPurpose::Unlock,
                             confirm_second_stage: false,
                             input_mode: PinInputMode::Numeric,
@@ -5922,6 +5923,7 @@ mod tests {
             settings_paint::publish_native_text_scale(&ctx, 150);
             let (body, _) = pin_host_layout(full, 1.5, None);
             let spec = PinModalViewSpec {
+                mandatory: false,
                 purpose: PinModalPurpose::Unlock,
                 confirm_second_stage: false,
                 input_mode: PinInputMode::Numeric,
