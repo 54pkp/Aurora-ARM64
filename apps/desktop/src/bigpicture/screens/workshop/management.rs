@@ -15,6 +15,10 @@ pub(super) struct Unconfirmed {
 }
 
 impl Unconfirmed {
+    pub(super) fn is_unsubscribe(self) -> bool {
+        !self.request.subscribe
+    }
+
     pub(super) fn notice(self) -> &'static str {
         if self.request.subscribe {
             t!("Subscribe result not confirmed.")

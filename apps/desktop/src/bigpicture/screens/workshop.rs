@@ -113,12 +113,28 @@ enum DependencyCoverage {
     Incomplete,
 }
 
+const CHANGE_NOTES_LIMIT: usize = 10;
+const CHANGE_NOTE_TEXT_LIMIT: usize = 240;
+const CHANGE_NOTE_RAW_LIMIT: usize = 1024;
+const DETAIL_VISIBLE_CHANGE_NOTES: usize = 3;
+const MISSING_DEP_TITLE_LIMIT: usize = 48;
+const MISSING_DEP_LINE_CHARS: usize = 72;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ChangeNoteRecord {
+    time: u64,
+    text: String,
+}
+
 #[derive(Default)]
 struct Record {
     app: AppId,
     title: String,
     description: String,
     size: u64,
+    updated: u64,
+    change_total: u32,
+    change_notes: Vec<ChangeNoteRecord>,
     creator: SteamId,
     public_votes: Option<CommunityVotes>,
     related: Vec<(u64, String)>,
@@ -1097,16 +1113,28 @@ fn workshop_detail_header_layout(
     p.layout_job(job)
 }
 
-fn subscription_action_display(observed: Option<bool>, pending_subscribe: Option<bool>) -> (bool, &'static str) {
+fn subscription_action_display(
+    observed: Option<bool>,
+    pending_subscribe: Option<bool>,
+    unconfirmed: Option<Unconfirmed>,
+) -> (bool, &'static str) {
     // A live detail or list reply may independently observe the new state
-    // before the exact mutation receipt. The disabled in-flight control must
-    // describe the requested attempt, not invert it based on that readback.
+    // before the exact mutation receipt. The disabled in-flight or
+    // unconfirmed control must preserve the requested attempt direction,
+    // never inverting a failed Unsubscribe back to Subscribe.
     match pending_subscribe {
         Some(true) => (false, t!("Subscribing…")),
         Some(false) => (true, t!("Unsubscribing…")),
-        None if observed == Some(true) => (true, t!("Unsubscribe")),
-        None => (false, t!("Subscribe")),
+        None => match unconfirmed {
+            Some(original) => (original.is_unsubscribe(), original.notice()),
+            None if observed == Some(true) => (true, t!("Unsubscribe")),
+            None => (false, t!("Subscribe")),
+        },
     }
+}
+
+fn valid_workshop_timestamp(unix: u64) -> bool {
+    unix != 0 && u32::try_from(unix).is_ok()
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1126,7 +1154,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn clean_description(s: &str) -> String {
+fn clean_bounded_text(s: &str, limit: usize) -> String {
     let clean: String = s
         .chars()
         .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
@@ -1137,14 +1165,128 @@ fn clean_description(s: &str) -> String {
                     '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        .take(DESCRIPTION_LIMIT + 1)
+        .take(limit + 1)
         .collect();
-    let cut = clean.char_indices().nth(DESCRIPTION_LIMIT).map(|(index, _)| index);
-    let mut text = clean[..cut.unwrap_or(clean.len())].split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = clean.char_indices().nth(limit).map(|(index, _)| index);
+    let mut text = clean[..cut.unwrap_or(clean.len())]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if cut.is_some() && !text.is_empty() {
         text.push('…');
     }
     text
+}
+
+fn clean_description(s: &str) -> String {
+    clean_bounded_text(s, DESCRIPTION_LIMIT)
+}
+
+fn clean_change_note_text(raw: &str) -> String {
+    use ui::steam_text::{Mode, Piece};
+    let prefix: String = raw.chars().take(CHANGE_NOTE_RAW_LIMIT + 1).collect();
+    if prefix.is_empty() {
+        return String::new();
+    }
+    let raw_truncated = prefix.chars().nth(CHANGE_NOTE_RAW_LIMIT).is_some();
+    let mut plain = String::new();
+    for piece in ui::steam_text::parse(&prefix, Mode::Markup) {
+        match piece {
+            Piece::Text(text, style) | Piece::Emoji(_, text, style)
+                if !style.spoiler && !style.faint => plain.push_str(&text),
+            Piece::Break | Piece::Rule => plain.push(' '),
+            _ => {}
+        }
+    }
+    let mut plain = clean_bounded_text(&plain, CHANGE_NOTE_TEXT_LIMIT);
+    if raw_truncated && !plain.is_empty() && !plain.ends_with('…') {
+        plain.push('…');
+    }
+    plain
+}
+
+fn clean_change_notes(notes: &[hub::ChangeNote]) -> Vec<ChangeNoteRecord> {
+    let mut cleaned = Vec::new();
+    for note in notes.iter().take(CHANGE_NOTES_LIMIT * 4) {
+        if cleaned.len() >= CHANGE_NOTES_LIMIT {
+            break;
+        }
+        let time = if valid_workshop_timestamp(note.time) { note.time } else { 0 };
+        let text = clean_change_note_text(&note.text);
+        if time == 0 && text.is_empty() {
+            continue;
+        }
+        cleaned.push(ChangeNoteRecord { time, text });
+    }
+    cleaned
+}
+
+fn format_updated_summary(updated: u64) -> Option<String> {
+    valid_workshop_timestamp(updated).then(|| t!("Updated {date}", date = ui::date(updated)))
+}
+
+fn format_change_history_lines(change_total: u32, notes: &[ChangeNoteRecord]) -> Vec<String> {
+    let total = change_total.max(notes.len() as u32);
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::with_capacity(1 + notes.len().min(DETAIL_VISIBLE_CHANGE_NOTES));
+    lines.push(format!("{} · {}", t!("CHANGE NOTES"), t!("{n} in total", n = total)));
+    for note in notes.iter().take(DETAIL_VISIBLE_CHANGE_NOTES) {
+        match (valid_workshop_timestamp(note.time), !note.text.is_empty()) {
+            (true, true) => lines.push(format!("{} — {}", t!("Update: {date}", date = ui::date(note.time)), note.text)),
+            (true, false) => lines.push(t!("Update: {date}", date = ui::date(note.time))),
+            (false, true) => lines.push(note.text.clone()),
+            (false, false) => {}
+        }
+    }
+    lines
+}
+
+fn format_missing_dependency_entry(id: u64, name: &str) -> String {
+    let clean = clean_bounded_text(name, MISSING_DEP_TITLE_LIMIT);
+    if clean.is_empty() {
+        format!("#{id}")
+    } else {
+        format!("#{id} ({clean})")
+    }
+}
+
+fn missing_dependency_summary_lines(
+    missing_ids: &BTreeSet<u64>,
+    related: &[(u64, String, &'static str)],
+) -> Vec<String> {
+    if missing_ids.is_empty() {
+        return Vec::new();
+    }
+    let entries: Vec<String> = missing_ids
+        .iter()
+        .map(|&id| {
+            let name = related
+                .iter()
+                .find(|(child, _, _)| *child == id)
+                .map_or("", |(_, name, _)| name.as_str());
+            format_missing_dependency_entry(id, name)
+        })
+        .collect();
+    let mut lines = Vec::new();
+    let mut group: Vec<&str> = Vec::new();
+    let mut group_chars = 0usize;
+    for entry in &entries {
+        let len = entry.chars().count();
+        let next_chars = if group.is_empty() { len } else { group_chars + 2 + len };
+        if !group.is_empty() && (group.len() >= 3 || next_chars > MISSING_DEP_LINE_CHARS) {
+            lines.push(t!("Missing required item IDs: {ids}", ids = group.join(", ")));
+            group.clear();
+            group_chars = 0;
+        }
+        group_chars = if group.is_empty() { len } else { group_chars + 2 + len };
+        group.push(entry.as_str());
+    }
+    if !group.is_empty() {
+        lines.push(t!("Missing required item IDs: {ids}", ids = group.join(", ")));
+    }
+    lines
 }
 
 const DESCRIPTION_LIMIT: usize = 4096;
@@ -1289,6 +1431,10 @@ impl History {
         for row in self.items.values_mut() {
             row.title.clear();
             row.description.clear();
+            for note in &mut row.change_notes {
+                note.text.clear();
+            }
+            row.change_notes.retain(|note| valid_workshop_timestamp(note.time));
             for (_, name) in &mut row.related {
                 name.clear();
             }
@@ -2000,6 +2146,8 @@ impl History {
             }
         }
         let positive = item.subscribed && self.subscription_read_fresh(app, file_id, issued);
+        let change_notes = clean_change_notes(&item.change_notes);
+        let change_total = item.change_total.max(change_notes.len() as u32);
         let row = self.items.get_or_default(file_id);
         row.app = e.app_id;
         let fresh_title = title(&e.title);
@@ -2010,6 +2158,11 @@ impl History {
         if e.size > 0 {
             row.size = e.size;
         }
+        if valid_workshop_timestamp(e.updated) {
+            row.updated = e.updated;
+        }
+        row.change_total = change_total;
+        row.change_notes = change_notes;
         row.creator = e.creator;
         row.public_votes = CommunityVotes::reported(e.votes_up, e.votes_down);
         row.detail_cached = true;
@@ -2434,21 +2587,85 @@ impl History {
         }
     }
 
+    fn detail_status_label(&self, app: AppId, id: u64) -> &'static str {
+        if let Some(original) = self.unconfirmed(app, id) {
+            return original.notice();
+        }
+        let detail = self.detail(app, id);
+        if let Some(notice) = detail.and_then(Record::change_error_notice) {
+            return notice;
+        }
+        match self.is_subscribed_in_view(app, id) {
+            Some(true) => t!("Subscribed"),
+            Some(false) if detail.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
+            Some(false) => t!("Unsubscribed"),
+            None => t!("Subscription unknown"),
+        }
+    }
+
+    fn catalog_row_hint(
+        &self,
+        app: AppId,
+        entry: &WorkshopEntry,
+        dependency: Option<DependencyEvidence>,
+    ) -> String {
+        if let Some(notice) = self.unconfirmed(app, entry.id)
+            .map(Unconfirmed::notice)
+            .or_else(|| self.detail(app, entry.id).and_then(Record::change_error_notice))
+        {
+            return notice.to_owned();
+        }
+        let size_str = format_bytes(entry.size);
+        let mut hint = if self.is_subscribed_in_view(app, entry.id) == Some(true) {
+            if size_str.is_empty() {
+                t!("Subscribed").to_owned()
+            } else {
+                format!("{} · {size_str}", t!("Subscribed"))
+            }
+        } else {
+            size_str
+        };
+        if let Some(evidence) = dependency {
+            if !hint.is_empty() {
+                hint.push_str(" · ");
+            }
+            hint.push_str(evidence.label());
+        }
+        hint
+    }
+
+    fn history_row_hint(&self, app: AppId, id: u64) -> &'static str {
+        if let Some(original) = self.unconfirmed(app, id) {
+            original.notice()
+        } else if let Some(item) = self.detail(app, id) {
+            item.summary()
+        } else {
+            t!("Installed locally")
+        }
+    }
+
     fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str)> {
         self.visible_dependencies(app, id)
             .map(|(child, name)| {
                 let cached = self.detail(app, child);
                 let label = cached.map_or(name, |r| r.display_title(name)).to_owned();
                 let local = self.local_inventory.snapshot(app).and_then(|disk| disk.state(child));
-                let state = match (self.is_subscribed_in_view(app, child), local) {
-                    (Some(false), _) if cached.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
-                    (Some(false), _) => t!("Unsubscribed"),
-                    (Some(true), Some(false)) => t!("Subscribed; awaiting download or sync"),
-                    (Some(true), Some(true)) => t!("Subscribed and installed locally"),
-                    (Some(true), None) => t!("Subscribed; local installation unconfirmed"),
-                    (None, Some(false)) => t!("Not installed locally; subscription unknown"),
-                    (None, Some(true)) => t!("Installed locally"),
-                    (None, None) => cached.map_or(t!("Details not cached"), Record::summary),
+                let state = if let Some(notice) = self.unconfirmed(app, child)
+                    .map(Unconfirmed::notice)
+                    .or_else(|| cached.and_then(Record::change_error_notice))
+                {
+                    notice
+                } else {
+                    match (self.is_subscribed_in_view(app, child), local) {
+                        (Some(false), _) if cached.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
+                        (Some(false), _) => t!("Unsubscribed"),
+                        (Some(true), Some(false)) => t!("Subscribed; awaiting download or sync"),
+                        (Some(true), Some(true)) => t!("Subscribed and installed locally"),
+                        (Some(true), None) => t!("Subscribed; local installation unconfirmed"),
+                        (None, Some(false)) => t!("Not installed locally; subscription unknown"),
+                        (None, Some(true)) => t!("Installed locally"),
+                        (None, None) => cached.map_or(t!("Details not cached"), Record::summary),
+                    }
                 };
                 (child, label, state)
             })
@@ -3962,12 +4179,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let catalog = bp.workshop.catalog_entry(app, id).cloned();
         let detail = bp.workshop.detail(app, id);
         let sub_state = bp.workshop.is_subscribed_in_view(app, id);
-        let status_label = match sub_state {
-            Some(true) => t!("Subscribed"),
-            Some(false) if detail.is_some_and(|r| r.kept_files) => t!("Unsubscribed. Local files were kept."),
-            Some(false) => t!("Unsubscribed"),
-            None => t!("Subscription unknown"),
-        };
+        let status_label = bp.workshop.detail_status_label(app, id);
 
         let display_name = detail
             .map(|item| {
@@ -3983,6 +4195,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .map(|d| d.size)
             .filter(|&sz| sz > 0)
             .or_else(|| catalog.as_ref().map(|c| c.size))
+            .unwrap_or(0);
+        let updated_unix = detail
+            .map(|d| d.updated)
+            .filter(|&ts| valid_workshop_timestamp(ts))
+            .or_else(|| catalog.as_ref().map(|c| c.updated).filter(|&ts| valid_workshop_timestamp(ts)))
             .unwrap_or(0);
         let desc_text = detail.filter(|d| d.detail_cached)
             .map(|d| d.description.clone())
@@ -4020,6 +4237,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     caption(ui, f, &mut y, &t!("By {name}", name = name));
                 }
             }
+            if let Some(updated_line) = format_updated_summary(updated_unix) {
+                caption(ui, f, &mut y, &updated_line);
+            }
             if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
                 caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
             }
@@ -4039,9 +4259,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let target = UnsubscribeTarget { owner, app, item: id };
             let sub_btn_id = subscription_row(target);
             let pending = detail.and_then(|r| r.pending).map(|ticket| ticket.subscribe);
-            let available = mutation_ready && pending.is_none() && bp.workshop.unconfirmed(app, id).is_none()
+            let unconfirmed = bp.workshop.unconfirmed(app, id);
+            let available = mutation_ready && pending.is_none() && unconfirmed.is_none()
                 && bp.workshop.actionable_item(app, id);
-            let (is_unsub, btn_label) = subscription_action_display(sub_state, pending);
+            let (is_unsub, btn_label) = subscription_action_display(sub_state, pending, unconfirmed);
             let (btn_icon, btn_kind) = if is_unsub {
                 (Some(icons::MINUS), if available { paint::Kind::Danger } else { paint::Kind::Muted })
             } else {
@@ -4169,11 +4390,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed)
                     };
                     caption(ui, f, &mut y, &summary);
-                    // Keep every bounded dependency ID accessible, without
-                    // feeding an entire long list into one three-line caption.
-                    let missing: Vec<_> = missing_ids.iter().map(u64::to_string).collect();
-                    for group in missing.chunks(3) {
-                        caption(ui, f, &mut y, &t!("Missing required item IDs: {ids}", ids = group.join(", ")));
+                    // Keep every bounded dependency ID and resolved title accessible,
+                    // without feeding an entire long list into one three-line caption.
+                    for line in missing_dependency_summary_lines(&missing_ids, &related) {
+                        caption(ui, f, &mut y, &line);
                     }
                 } else {
                     caption(
@@ -4276,6 +4496,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             } else {
                 bp.workshop.description_page = None;
             }
+        }
+        let change_lines = bp.workshop.detail(app, id)
+            .filter(|d| d.detail_cached)
+            .map(|item| format_change_history_lines(item.change_total, &item.change_notes))
+            .unwrap_or_default();
+        for line in &change_lines {
+            caption(ui, f, &mut y, line);
         }
         return finish_detail(bp, ui.ctx(), chosen_dependency, f.now, y - top + 24.0 * s);
     }
@@ -4501,24 +4728,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 for (index,entry) in entries.iter().enumerate() {
                     let clean_name = title(&entry.title);
                     let label = format_item_label(entry.id, &clean_name);
-                    let size_str = format_bytes(entry.size);
-                    let mut hint = if let Some(sub) = bp.workshop.is_subscribed_in_view(app, entry.id) {
-                        if sub {
-                            if size_str.is_empty() {
-                                t!("Subscribed").to_owned()
-                            } else {
-                                format!("{} · {size_str}", t!("Subscribed"))
-                            }
-                        } else {
-                            size_str
-                        }
-                    } else {
-                        size_str
-                    };
-                    if let Some(evidence) = dependencies.get(&entry.id) {
-                        if !hint.is_empty() { hint.push_str(" · "); }
-                        hint.push_str(evidence.label());
-                    }
+                    let hint = bp.workshop.catalog_row_hint(app, entry, dependencies.get(&entry.id).copied());
                     let row_id=catalog_row_id(owner,app,tab,entry.id);
                     let layout=workshop_item_layout(ui.painter(),rw,s,&label,&hint,f.is_steam_skin());
                     let bounds=Rect::from_min_size(pos2(x,y),vec2(rw,layout.height));
@@ -4719,14 +4929,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             bp.workshop.history_focus_index=None;
             let mut focused_geometry = None;
             for (index,&id) in ids.iter().enumerate().skip((page - 1) as usize * CATALOG_PAGE_SIZE as usize).take(CATALOG_PAGE_SIZE as usize) {
-                let (label, hint) = if let Some(original) = bp.workshop.unconfirmed(app, id) {
-                    let name = bp.workshop.detail(app, id).map_or("", |item| item.title.as_str());
-                    (format_item_label(id, name), original.notice())
-                } else if let Some(item) = bp.workshop.detail(app, id) {
-                    (format_item_label(id, &item.title), item.summary())
-                } else {
-                    (format_item_label(id, ""), t!("Installed locally"))
-                };
+                let name = bp.workshop.detail(app, id).map_or("", |item| item.title.as_str());
+                let label = format_item_label(id, name);
+                let hint = bp.workshop.history_row_hint(app, id);
                 let item_key = item_row_id(owner, app, id);
                 if first_item {
                     bp.preferred = Some(item_key);
@@ -7146,12 +7351,12 @@ mod tests {
     #[test]
     fn w51_subscription_action_describes_exact_pending_direction_not_interleaved_readback() {
         for observed in [None, Some(false), Some(true)] {
-            assert_eq!(subscription_action_display(observed, Some(true)), (false, t!("Subscribing…")));
-            assert_eq!(subscription_action_display(observed, Some(false)), (true, t!("Unsubscribing…")));
+            assert_eq!(subscription_action_display(observed, Some(true), None), (false, t!("Subscribing…")));
+            assert_eq!(subscription_action_display(observed, Some(false), None), (true, t!("Unsubscribing…")));
         }
-        assert_eq!(subscription_action_display(Some(true), None), (true, t!("Unsubscribe")));
-        assert_eq!(subscription_action_display(Some(false), None), (false, t!("Subscribe")));
-        assert_eq!(subscription_action_display(None, None), (false, t!("Subscribe")));
+        assert_eq!(subscription_action_display(Some(true), None, None), (true, t!("Unsubscribe")));
+        assert_eq!(subscription_action_display(Some(false), None, None), (false, t!("Subscribe")));
+        assert_eq!(subscription_action_display(None, None, None), (false, t!("Subscribe")));
     }
 
     #[test]
@@ -8268,6 +8473,531 @@ mod tests {
         assert_eq!(bp.page(), list);
         assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, WorkshopTab::Subscribed, 20)));
         assert!(!bp.focus.by_pointer);
+    }
+
+    #[test]
+    fn w53_m29s_detail_persists_sanitizes_updated_changelog_and_clears_on_language_switch() {
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        h.reset_catalog_for_app(visit.app);
+
+        let mut notes = vec![
+            hub::ChangeNote {
+                time: 1_700_000_000,
+                text: "[b]v2.0[/b]\n\t[spoiler]hidden_secret[/spoiler] \u{202e}[url=https://bad.example]Fixed crash[/url]".into(),
+            },
+            hub::ChangeNote {
+                time: 1_699_500_000,
+                text: "改".repeat(CHANGE_NOTE_TEXT_LIMIT + 40),
+            },
+            hub::ChangeNote {
+                time: 1_699_000_000,
+                text: "   \n\t\u{202e}  ".into(),
+            },
+            hub::ChangeNote {
+                time: 0,
+                text: "   \u{200f}\t ".into(),
+            },
+            hub::ChangeNote {
+                time: u64::MAX,
+                text: "No valid timestamp".into(),
+            },
+        ];
+        for i in 0..12u64 {
+            notes.push(hub::ChangeNote {
+                time: 1_698_000_000 - i * 86_400,
+                text: format!("Release note {i}"),
+            });
+        }
+
+        let ticket = h.start_detail_read(visit, now).unwrap();
+        let item = Item {
+            entry: FileEntry { updated: 1_700_000_000, ..file(7, 11) },
+            subscribed: true,
+            change_total: 16,
+            change_notes: notes,
+            ..Default::default()
+        };
+        h.queue_detail_reply(&ticket, &Ok(item), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+
+        let row = h.detail(11, 7).unwrap();
+        assert_eq!(row.updated, 1_700_000_000);
+        assert_eq!(row.change_total, 16);
+        assert_eq!(row.change_notes.len(), CHANGE_NOTES_LIMIT);
+        assert_eq!(row.change_notes[0], ChangeNoteRecord {
+            time: 1_700_000_000,
+            text: "v2.0 Fixed crash".into(),
+        });
+        assert!(!row.change_notes[0].text.contains("hidden_secret"));
+        assert!(!row.change_notes[0].text.contains("bad.example"));
+        assert!(!row.change_notes[0].text.contains('\u{202e}'));
+        assert!(row.change_notes[1].text.ends_with('…'));
+        assert_eq!(row.change_notes[1].text.chars().count(), CHANGE_NOTE_TEXT_LIMIT + 1);
+        assert_eq!(row.change_notes[2], ChangeNoteRecord {
+            time: 1_699_000_000,
+            text: String::new(),
+        });
+        // Completely blank note (time=0, blank text) was dropped; invalid u64::MAX
+        // timestamp normalized to 0 while keeping valid text.
+        assert_eq!(row.change_notes[3], ChangeNoteRecord {
+            time: 0,
+            text: "No valid timestamp".into(),
+        });
+
+        let updated_line = format_updated_summary(row.updated).unwrap();
+        assert!(updated_line.contains(&ui::date(1_700_000_000)));
+        assert!(format_updated_summary(0).is_none());
+        assert!(format_updated_summary(u64::MAX).is_none());
+
+        let lines = format_change_history_lines(row.change_total, &row.change_notes);
+        assert_eq!(lines.len(), 1 + DETAIL_VISIBLE_CHANGE_NOTES);
+        assert!(lines[0].contains("16"));
+        assert!(lines[1].contains("v2.0 Fixed crash"));
+        assert!(lines[1].contains(&ui::date(1_700_000_000)));
+        assert!(lines[3].contains(&ui::date(1_699_000_000)));
+        assert!(lines.iter().all(|line| !line.contains("No valid timestamp")));
+
+        // Switching UI language clears localized change-note text and prunes
+        // timestamp-less entries so zero stale-language text leaks.
+        h.set_language("schinese");
+        let cleared = h.detail(11, 7).unwrap();
+        assert!(cleared.title.is_empty());
+        assert!(cleared.description.is_empty());
+        assert_eq!(cleared.updated, 1_700_000_000);
+        assert_eq!(cleared.change_total, 16);
+        assert!(cleared.change_notes.iter().all(|n| n.text.is_empty() && valid_workshop_timestamp(n.time)));
+        assert_eq!(cleared.change_notes.len(), CHANGE_NOTES_LIMIT - 1);
+
+        // Pre-switch English reply is ignored; fresh schinese reply repopulates
+        // localized change notes and promotes change_total when total was 0.
+        let zh_visit = DetailVisit { language: "schinese", ..visit };
+        h.align_detail_visit(Some(zh_visit));
+        let zh_ticket = h.start_detail_read(zh_visit, now).unwrap();
+        let stale_en = WorkshopItemTicket { language: "english".into(), ..zh_ticket.clone() };
+        h.queue_detail_reply(&stale_en, &Ok(Item {
+            entry: FileEntry { updated: 1_701_000_000, ..file(7, 11) },
+            change_notes: vec![hub::ChangeNote { time: 1_701_000_000, text: "Late English".into() }],
+            ..Default::default()
+        }), now);
+        assert!(h.poll_detail_read(zh_visit, now).is_some());
+        assert!(h.detail(11, 7).unwrap().change_notes.iter().all(|n| n.text.is_empty()));
+
+        h.queue_detail_reply(&zh_ticket, &Ok(Item {
+            entry: FileEntry { updated: 0, ..file(7, 11) },
+            change_total: 0,
+            change_notes: vec![
+                hub::ChangeNote { time: 1_702_000_000, text: "修复崩溃".into() },
+                hub::ChangeNote { time: 1_701_500_000, text: "优化性能".into() },
+            ],
+            ..Default::default()
+        }), now);
+        assert!(h.poll_detail_read(zh_visit, now).is_none());
+        let refreshed = h.detail(11, 7).unwrap();
+        assert_eq!(refreshed.updated, 1_700_000_000, "zero updated in partial reply keeps prior valid timestamp");
+        assert_eq!(refreshed.change_total, 2);
+        assert_eq!(refreshed.change_notes.len(), 2);
+        assert_eq!(refreshed.change_notes[0].text, "修复崩溃");
+        assert_eq!(refreshed.change_notes[1].text, "优化性能");
+        assert!(format_change_history_lines(0, &[]).is_empty());
+    }
+
+    #[test]
+    fn w53_m29s_related_rows_prioritize_unconfirmed_and_missing_summary_includes_titles() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(11);
+        let parent = Item {
+            entry: file(7, 11),
+            subscribed: true,
+            required: vec![
+                FileEntry { title: "Core Framework".into(), ..file(8, 11) },
+                FileEntry { title: "Audio \u{202e}Patch".into(), ..file(9, 11) },
+                FileEntry { title: "   ".into(), ..file(10, 11) },
+                FileEntry { title: "VeryLongDependencyTitle".repeat(4), ..file(11, 11) },
+            ],
+            ..Default::default()
+        };
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(), file_id: 7, result: Ok(parent.clone()),
+        }));
+        // Seed child 8 (unsubscribed/not installed) and child 9 (subscribed/installed).
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(), file_id: 8,
+            result: Ok(Item { entry: FileEntry { title: "Core Framework".into(), ..file(8, 11) }, subscribed: false, ..Default::default() }),
+        }));
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(), file_id: 9,
+            result: Ok(Item { entry: FileEntry { title: "Audio Patch".into(), ..file(9, 11) }, subscribed: true, ..Default::default() }),
+        }));
+        h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
+        h.local_inventory.ready = true;
+        h.local_inventory.result = Some(LocalInventory {
+            installed: [9].into_iter().collect(),
+            entries: [9].into_iter().collect(),
+            incomplete: false,
+        });
+        assert_eq!(h.local_inventory.snapshot(11).unwrap().state(8), Some(false));
+        assert_eq!(h.local_inventory.snapshot(11).unwrap().state(9), Some(true));
+
+        // Child 8 fails Subscribe (local = Some(false)); child 9 fails Unsubscribe (local = Some(true)).
+        h.fixture_receipt(11, 8, true, Err("timeout".into()));
+        h.fixture_receipt(11, 9, false, Err("disconnected".into()));
+        assert_eq!(h.is_subscribed_in_view(11, 8), None);
+        assert_eq!(h.is_subscribed_in_view(11, 9), None);
+
+        let rows = h.related_rows(11, 7);
+        assert_eq!(rows[0], (8, "Core Framework".into(), t!("Subscribe result not confirmed.")));
+        assert_eq!(rows[1], (9, "Audio Patch".into(), t!("Unsubscribe result not confirmed.")));
+        assert_eq!(rows[2], (10, String::new(), t!("Not installed locally; subscription unknown")));
+
+        // Even if the child's Record was cleared across a same-owner reconnect
+        // while the unconfirmed barrier survived, related_rows still surfaces
+        // the unconfirmed notice rather than falling back to local disk copy.
+        h.event(&Event::Link(client::Link::Offline));
+        h.event(&Event::Link(client::Link::Online));
+        h.reset_catalog_for_app(11);
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(), file_id: 7, result: Ok(parent),
+        }));
+        h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
+        h.local_inventory.ready = true;
+        h.local_inventory.result = Some(LocalInventory {
+            installed: [9].into_iter().collect(),
+            entries: [9].into_iter().collect(),
+            incomplete: false,
+        });
+        assert!(h.detail(11, 8).is_none() && h.detail(11, 9).is_none());
+        let after_reconnect = h.related_rows(11, 7);
+        assert_eq!(after_reconnect[0].2, t!("Subscribe result not confirmed."));
+        assert_eq!(after_reconnect[1].2, t!("Unsubscribe result not confirmed."));
+
+        // Missing dependency summary carries resolved titles alongside IDs,
+        // sanitizes BiDi/control characters, bounds oversized titles, and falls
+        // back cleanly to bare #id when unnamed.
+        let mut missing_ids = BTreeSet::from([8u64, 9, 10]);
+        let lines = missing_dependency_summary_lines(&missing_ids, &rows);
+        let joined = lines.join(" | ");
+        assert!(joined.contains("#8 (Core Framework)"), "missing title for 8: {joined}");
+        assert!(joined.contains("#9 (Audio Patch)"), "missing sanitized title for 9: {joined}");
+        assert!(joined.contains("#10"), "missing fallback ID 10: {joined}");
+        assert!(!joined.contains('\u{202e}'));
+
+        missing_ids.insert(11);
+        let bounded_lines = missing_dependency_summary_lines(&missing_ids, &rows);
+        assert!(bounded_lines.len() >= 2, "long missing title splits onto bounded lines");
+        assert!(bounded_lines.iter().any(|l| l.contains("#11 (") && l.contains('…')));
+        assert!(missing_dependency_summary_lines(&BTreeSet::new(), &rows).is_empty());
+
+        // Re-caching child 8 and verifying membership restores normal local+subscription notice.
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(), file_id: 8,
+            result: Ok(Item { entry: FileEntry { title: "Core Framework".into(), ..file(8, 11) }, ..Default::default() }),
+        }));
+        let unconfirmed_8 = h.unconfirmed(11, 8).unwrap();
+        assert!(h.apply_verified_membership(unconfirmed_8, true));
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Subscribed; awaiting download or sync"));
+    }
+
+    #[test]
+    fn w53_m29s_unconfirmed_subscribe_and_unsubscribe_display_consistent_across_all_views() {
+        let entry = |id| WorkshopEntry {
+            id, title: format!("Mod {id}"), size: 4096, ..Default::default()
+        };
+
+        // Scenario 1: Unsubscribe failure (prior = Some(true)) via error,
+        // timeout, and disconnect keeps Unsubscribe direction across all views.
+        for trigger in ["error", "timeout", "disconnect"] {
+            let mut h = History::default();
+            h.bind(41);
+            h.set_language("english");
+            h.reset_catalog_for_app(11);
+            h.fixture_item(&Event::Hub(Response::Item {
+                language: "english".into(), file_id: 7,
+                result: Ok(Item { entry: FileEntry { size: 4096, ..file(7, 11) }, subscribed: true, ..Default::default() }),
+            }));
+            let row_entry = entry(7);
+            let ticket = h.fixture_attempt(11, 7, false);
+            match trigger {
+                "error" => h.event(&Event::WorkshopMutationResult { ticket, result: Err("lost reply".into()) }),
+                "timeout" => h.poll_subscription_deadlines(Instant::now() + Duration::from_secs(61), &egui::Context::default()),
+                "disconnect" => h.event(&Event::Link(client::Link::Offline)),
+                _ => unreachable!(),
+            }
+            let unconfirmed = h.unconfirmed(11, 7).expect("unconfirmed receipt");
+            assert_eq!(unconfirmed.prior.subscription, Some(true));
+            assert!(unconfirmed.is_unsubscribe());
+            assert_eq!(h.is_subscribed_in_view(11, 7), None);
+
+            let expected = t!("Unsubscribe result not confirmed.");
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), expected, "Browse row ({trigger})");
+            assert_eq!(h.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Unknown)), expected, "Subscribed row ({trigger})");
+            assert_eq!(h.history_row_hint(11, 7), expected, "History row ({trigger})");
+            assert_eq!(h.detail_status_label(11, 7), expected, "Detail header ({trigger})");
+            assert_eq!(h.detail(11, 7).unwrap().summary(), expected);
+            assert_eq!(
+                subscription_action_display(h.is_subscribed_in_view(11, 7), None, Some(unconfirmed)),
+                (true, expected),
+                "Detail action button must stay in Unsubscribe direction ({trigger})"
+            );
+
+            // Reconnect before verifying in the disconnect branch.
+            if trigger == "disconnect" {
+                h.event(&Event::Link(client::Link::Online));
+                h.reset_catalog_for_app(11);
+                h.fixture_item(&Event::Hub(Response::Item {
+                    language: "english".into(), file_id: 7,
+                    result: Ok(Item { entry: FileEntry { size: 4096, ..file(7, 11) }, subscribed: true, ..Default::default() }),
+                }));
+            }
+            let current_unconfirmed = h.unconfirmed(11, 7).unwrap();
+            assert!(h.apply_verified_membership(current_unconfirmed, true));
+            assert!(h.unconfirmed(11, 7).is_none());
+            assert_eq!(h.detail_status_label(11, 7), t!("Subscribed"));
+            assert_eq!(h.history_row_hint(11, 7), t!("Subscribed"));
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), format!("{} · 4 KB", t!("Subscribed")));
+            assert_eq!(
+                h.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Ready)),
+                format!("{} · 4 KB · {}", t!("Subscribed"), DependencyEvidence::Ready.label())
+            );
+            assert_eq!(
+                subscription_action_display(h.is_subscribed_in_view(11, 7), None, h.unconfirmed(11, 7)),
+                (true, t!("Unsubscribe"))
+            );
+        }
+
+        // Scenario 2: Subscribe failure (prior = None and prior = Some(false) with kept_files).
+        for prior_unsub in [false, true] {
+            let mut h = History::default();
+            h.bind(41);
+            h.set_language("english");
+            h.reset_catalog_for_app(11);
+            h.fixture_item(&Event::Hub(Response::Item {
+                language: "english".into(), file_id: 8,
+                result: Ok(Item { entry: FileEntry { size: 4096, ..file(8, 11) }, subscribed: prior_unsub, ..Default::default() }),
+            }));
+            if prior_unsub {
+                h.fixture_receipt(11, 8, false, Ok(()));
+                assert_eq!(h.is_subscribed_in_view(11, 8), Some(false));
+                assert!(h.detail(11, 8).unwrap().kept_files);
+            } else {
+                assert_eq!(h.is_subscribed_in_view(11, 8), None);
+            }
+
+            let row_entry = entry(8);
+            h.fixture_receipt(11, 8, true, Err("timeout".into()));
+            let unconfirmed = h.unconfirmed(11, 8).unwrap();
+            assert!(!unconfirmed.is_unsubscribe());
+            assert_eq!(unconfirmed.prior.subscription, if prior_unsub { Some(false) } else { None });
+
+            let expected = t!("Subscribe result not confirmed.");
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), expected);
+            assert_eq!(h.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Unknown)), expected);
+            assert_eq!(h.history_row_hint(11, 8), expected);
+            assert_eq!(h.detail_status_label(11, 8), expected);
+            assert_eq!(h.detail(11, 8).unwrap().summary(), expected);
+            assert_eq!(
+                subscription_action_display(h.is_subscribed_in_view(11, 8), None, Some(unconfirmed)),
+                (false, expected)
+            );
+
+            // Verified still unsubscribed restores normal Subscribe button and
+            // preserves prior Keep-files receipt only when prior was confirmed false+kept.
+            assert!(h.apply_verified_membership(unconfirmed, false));
+            assert!(h.unconfirmed(11, 8).is_none());
+            let expected_restored = if prior_unsub {
+                t!("Unsubscribed. Local files were kept.")
+            } else {
+                t!("Unsubscribed")
+            };
+            assert_eq!(h.detail_status_label(11, 8), expected_restored);
+            assert_eq!(h.history_row_hint(11, 8), expected_restored);
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), "4 KB");
+            assert_eq!(
+                h.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Unknown)),
+                format!("4 KB · {}", DependencyEvidence::Unknown.label())
+            );
+            assert_eq!(
+                subscription_action_display(h.is_subscribed_in_view(11, 8), None, h.unconfirmed(11, 8)),
+                (false, t!("Subscribe"))
+            );
+
+            // Cross-account switch never leaks unconfirmed state.
+            h.fixture_receipt(11, 8, true, Err("offline".into()));
+            assert!(h.unconfirmed(11, 8).is_some());
+            h.bind(42);
+            assert!(h.unconfirmed(11, 8).is_none());
+            assert_eq!(h.detail_status_label(11, 8), t!("Subscription unknown"));
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), "4 KB");
+        }
+    }
+
+    #[test]
+    fn w53_m29s_headless_unconfirmed_button_and_changelog_scaling_frames() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        #[derive(Default)]
+        struct LocalFrameTextures {
+            images: BTreeMap<egui::TextureId, std::sync::Arc<egui::ColorImage>>,
+        }
+        impl LocalFrameTextures {
+            fn with_frame<R>(
+                &mut self,
+                output: &mut egui::FullOutput,
+                inspect: impl FnOnce(&BTreeMap<egui::TextureId, std::sync::Arc<egui::ColorImage>>, &egui::FullOutput) -> R,
+            ) -> R {
+                for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+                    for delta in deltas {
+                        let egui::ImageData::Color(patch) = delta.image;
+                        match delta.pos {
+                            None => {
+                                self.images.insert(id, patch);
+                            }
+                            Some([x, y]) => {
+                                let base = self.images.get_mut(&id).expect("partial update requires resident texture");
+                                let base_img = std::sync::Arc::make_mut(base);
+                                let [bw, bh] = base_img.size;
+                                let [pw, ph] = patch.size;
+                                assert!(x.checked_add(pw).is_some_and(|r| r <= bw));
+                                assert!(y.checked_add(ph).is_some_and(|b| b <= bh));
+                                for row in 0..ph {
+                                    let dst = (y + row) * bw + x;
+                                    let src = row * pw;
+                                    base_img.pixels[dst..dst + pw].copy_from_slice(&patch.pixels[src..src + pw]);
+                                }
+                            }
+                        }
+                    }
+                }
+                let result = inspect(&self.images, output);
+                for id in std::mem::take(&mut output.textures_delta.free) {
+                    self.images.remove(&id);
+                }
+                result
+            }
+        }
+
+        let theme = ui::Theme::default();
+        let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
+        let row_entry = WorkshopEntry { id: 7, title: "Lighting Overhaul".into(), size: 8192, updated: 1_700_000_000, ..Default::default() };
+
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let mut textures = LocalFrameTextures::default();
+            let mut time = 1.0;
+
+            for (scale, width) in [(1.0_f32, 920.0_f32), (1.5_f32, 340.0_f32)] {
+                let mut bp = BigPicture::default();
+                bp.workshop.bind(41);
+                bp.workshop.set_language("english");
+                bp.workshop.reset_catalog_for_app(11);
+                bp.workshop.fixture_item(&Event::Hub(Response::Item {
+                    language: "english".into(),
+                    file_id: 7,
+                    result: Ok(Item {
+                        entry: FileEntry { title: "Lighting Overhaul".into(), updated: 1_700_000_000, size: 8192, ..file(7, 11) },
+                        subscribed: true,
+                        required: vec![FileEntry { title: "Core Framework".into(), ..file(8, 11) }],
+                        change_total: 4,
+                        change_notes: vec![
+                            hub::ChangeNote { time: 1_700_000_000, text: "[b]Fix[/b] shadows".into() },
+                        ],
+                        ..Default::default()
+                    }),
+                }));
+                bp.workshop.fixture_receipt(11, 7, false, Err("timeout".into()));
+                let sub_btn_id = subscription_row(target);
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width + 40.0, 900.0));
+                let steam = skin == ActiveSkin::SteamGameMode;
+
+                // Frame 1 (warmup + unconfirmed unsubscribe state) and Frame 2
+                // (verified recovery state) reuse the same Context & texture table.
+                for verified_recovery in [false, true] {
+                    if verified_recovery {
+                        let pending = bp.workshop.unconfirmed(11, 7).unwrap();
+                        assert!(bp.workshop.apply_verified_membership(pending, true));
+                    }
+                    bp.workshop.qa_frame(true);
+                    bp.workshop.qa_page(41, 11, Some(7), true);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let unconfirmed = bp.workshop.unconfirmed(11, 7);
+                        let sub_state = bp.workshop.is_subscribed_in_view(11, 7);
+                        let hint = bp.workshop.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Unknown));
+                        let list_layout = workshop_item_layout(ui.painter(), width, scale, "#7  Lighting Overhaul", &hint, steam);
+                        assert!(list_layout.height.is_finite() && list_layout.height >= (64.0 * scale).max(44.0));
+
+                        let status = bp.workshop.detail_status_label(11, 7);
+                        let header = format_detail_header(7, status, "Lighting Overhaul");
+                        let header_galley = workshop_detail_header_layout(ui.painter(), width, scale, &header, egui::Color32::WHITE);
+                        assert!(header_galley.size().x <= width + 1.0 && header_galley.size().y.is_finite());
+
+                        let (is_unsub, btn_label) = subscription_action_display(sub_state, None, unconfirmed);
+                        assert!(is_unsub, "unconfirmed and verified-subscribed states both stay in Unsubscribe direction");
+                        let btn_kind = if unconfirmed.is_none() { paint::Kind::Danger } else { paint::Kind::Muted };
+                        let (slot, hit) = workshop_pill(
+                            &mut bp, ui, &theme, scale, sub_btn_id, pos2(20.0, 20.0), width,
+                            Some(icons::MINUS), btn_label, btn_kind, QaAction::Unsubscribe,
+                        );
+                        assert!(slot.width() <= width + 0.01 && slot.height().is_finite());
+                        assert_eq!(bp.focus.exists(sub_btn_id), verified_recovery);
+                        assert_eq!(hit.response.is_some(), verified_recovery);
+
+                        let mut y = slot.bottom() + 12.0 * scale;
+                        let item = bp.workshop.detail(11, 7).unwrap();
+                        let updated_line = format_updated_summary(item.updated).unwrap();
+                        let updated_rect = paint::wrapped(ui.painter(), pos2(20.0, y), &updated_line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
+                        assert!(updated_rect.width() <= width + 1.0 && updated_rect.height().is_finite());
+                        y += updated_rect.height() + 8.0 * scale;
+                        let missing_lines = missing_dependency_summary_lines(&BTreeSet::from([8]), &bp.workshop.related_rows(11, 7));
+                        for line in &missing_lines {
+                            let r = paint::wrapped(ui.painter(), pos2(20.0, y), line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
+                            assert!(r.width() <= width + 1.0);
+                            y += r.height() + 8.0 * scale;
+                        }
+                        for line in format_change_history_lines(item.change_total, &item.change_notes) {
+                            let r = paint::wrapped(ui.painter(), pos2(20.0, y), &line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
+                            assert!(r.width() <= width + 1.0);
+                            y += r.height() + 8.0 * scale;
+                        }
+                    });
+                    textures.with_frame(&mut out, |images, output| {
+                        assert!(!images.is_empty(), "egui font atlas must be uploaded via real texture consumer");
+                        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+                            match shape {
+                                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                                egui::Shape::Vec(items) => {
+                                    for item in items {
+                                        collect_text(item, out);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut painted = Vec::new();
+                        for clipped in &output.shapes {
+                            collect_text(&clipped.shape, &mut painted);
+                        }
+                        let joined = painted.join("\n");
+                        if verified_recovery {
+                            assert!(joined.contains(t!("Unsubscribe")), "recovered pill label missing: {joined}");
+                            assert!(!joined.contains(t!("Unsubscribe result not confirmed.")));
+                        } else {
+                            assert!(joined.contains(t!("Unsubscribe result not confirmed.")), "unconfirmed pill label missing: {joined}");
+                            assert!(!joined.contains(icons::PLUS), "failed unsubscribe must never paint Subscribe '+' icon");
+                        }
+                        assert!(joined.contains("Core Framework"), "resolved missing dependency title must paint");
+                        assert!(joined.contains("Fix shadows"), "sanitized changelog note must paint");
+                    });
+                    time += 0.12;
+                }
+            }
+        }
     }
 }
 
