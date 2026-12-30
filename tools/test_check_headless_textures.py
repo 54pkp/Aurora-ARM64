@@ -273,6 +273,199 @@ class TextureLintTests(unittest.TestCase):
             self.assertIn("4 Rust files; 4 frame calls; 4 total violations", out.getvalue())
             self.assertNotIn("vendor/egui", out.getvalue())
 
+    def test_finish_frame_with_ctx_and_mut_output_compatible(self):
+        self.assertEqual(codes("""fn test() {
+          let mut textures = FrameTextures::default();
+          let mut warm = ctx.run_ui(Default::default(), |_| {});
+          textures.finish_frame(&ctx, &mut warm);
+          let mut second = ctx.end_pass();
+          finish_frame(&ctx, &mut second);
+          let mut third = ctx.run_ui(Default::default(), |ui| paint(ui));
+          textures.with_frame(&mut third, |frame, output| {
+              assert!(frame.image(id).is_some());
+              assert!(!output.shapes.is_empty());
+          });
+          let mut fourth = ctx.end_pass();
+          textures.finish(&mut fourth);
+        }"""), [])
+
+    def test_free_clear_and_mem_take_direct_discard_variants(self):
+        self.assertEqual(codes("""fn fixture() {
+          let mut a = ctx.end_pass();
+          a.textures_delta.free.clear();
+          let mut b = ctx.end_pass();
+          b.textures_delta.set.clear();
+          ctx.run_ui(Default::default(), |_| {}).textures_delta.free.clear();
+          let mut c = ctx.end_pass();
+          let _ = std::mem::take(&mut c.textures_delta);
+          let mut d = ctx.end_pass();
+          std::mem::take(&mut d.textures_delta);
+          let mut e = ctx.end_pass();
+          drop(std::mem::take(&mut e.textures_delta));
+          let mut f = ctx.end_pass();
+          let delta = std::mem::take(&mut f.textures_delta);
+          drop(delta);
+          let mut g = ctx.end_pass();
+          let unused_delta = std::mem::take(&mut g.textures_delta);
+          let mut h = ctx.end_pass();
+          let _ = std::mem::take(&mut h.textures_delta.set);
+          let _ = std::mem::take(&mut h.textures_delta.free);
+          let mut k = ctx.end_pass();
+          let sets = std::mem::take(&mut k.textures_delta.set);
+          let frees = std::mem::take(&mut k.textures_delta.free);
+          drop(sets);
+          drop(frees);
+          let mut m = ctx.end_pass();
+          let unused_sets = std::mem::take(&mut m.textures_delta.set);
+          let unused_frees = std::mem::take(&mut m.textures_delta.free);
+          let mut n = ctx.end_pass();
+          std::mem::take(&mut n.textures_delta).clear();
+        }"""), [
+            "bare-clear",
+            "bare-clear",
+            "bare-clear",
+            "explicit-discard",
+            "explicit-discard",
+            "explicit-discard",
+            "explicit-discard",
+            "unconsumed-output",
+            "explicit-discard",
+            "explicit-discard",
+            "unconsumed-output",
+            "explicit-discard",
+        ])
+
+    def test_mem_take_legitimate_renderer_consumers_not_flagged(self):
+        self.assertEqual(codes("""fn renderer_consumers() {
+          let mut a = ctx.run_ui(Default::default(), |_| {});
+          renderer.upload(std::mem::take(&mut a.textures_delta));
+          let mut b = ctx.end_pass();
+          let delta = std::mem::take(&mut b.textures_delta);
+          if !delta.is_empty() {
+              renderer.upload(delta);
+          }
+          let mut c = ctx.end_pass();
+          let mut delta2 = std::mem::take(&mut c.textures_delta);
+          renderer.apply(&mut delta2);
+          let mut d = ctx.end_pass();
+          self.pending = std::mem::take(&mut d.textures_delta);
+          let mut e = ctx.end_pass();
+          let sets = std::mem::take(&mut e.textures_delta.set);
+          let frees = std::mem::take(&mut e.textures_delta.free);
+          renderer.apply_parts(sets, frees);
+        }"""), [])
+
+    def test_cli_changed_only_dedup_crlf_rename_hidden_untracked_and_same_fn(self):
+        with tempfile.TemporaryDirectory(prefix="lint-changed-") as tmp:
+            root = Path(tmp)
+            f1 = root / FILE
+            f2 = root / "apps/desktop/src/clean.rs"
+            f1.parent.mkdir(parents=True)
+            old1 = (
+                "fn a() {\n"
+                "    let helper = 1;\n"
+                "    let keep = helper + 2;\n"
+                "    ctx.run_ui(Default::default(), |_| {});\n"
+                "}\n"
+            )
+            old2 = "fn ok() { let mut out = ctx.end_pass(); textures.finish(&mut out); }\n"
+            f1.write_text(old1, encoding="utf-8")
+            f2.write_text(old2, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            git("add", FILE, "apps/desktop/src/clean.rs")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+            base = git("rev-parse", "HEAD")
+
+            # Requires full --base
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only"]), 2)
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only", "--base", base[:8]]), 2)
+                self.assertEqual(lint.main(["--root", str(root), "--changed-only", "--base", "f" * 40]), 2)
+
+            # Identical files -> 0 changed scanned, exit 0
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # CRLF-only checkout difference -> deduplicated via blob_matches
+            f1.write_bytes(old1.replace("\n", "\r\n").encode("utf-8"))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # Line shift only -> scanned, 0 new violations
+            f1.write_text("// shifted\n" + old1, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 1 changed scanned; 1 frame calls; 0 new violations", out.getvalue())
+
+            # Same-function duplicate new violation with CRLF + hidden assume-unchanged
+            f1.write_bytes(
+                old1.replace(
+                    "    ctx.run_ui(Default::default(), |_| {});\n",
+                    "    ctx.run_ui(Default::default(), |_| {});\n    ctx.run_ui(Default::default(), |_| {});\n",
+                ).replace("\n", "\r\n").encode("utf-8")
+            )
+            git("update-index", "--assume-unchanged", FILE)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("2 files compared; 1 changed scanned; 2 frame calls; 1 new violations", out.getvalue())
+            git("update-index", "--no-assume-unchanged", FILE)
+            f1.write_text(old1, encoding="utf-8")
+
+            # Untracked file with violation
+            untracked = f1.parent / "untracked.rs"
+            untracked.write_text("fn u() { ctx.end_pass(); }\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("3 files compared; 1 changed scanned; 1 frame calls; 1 new violations", out.getvalue())
+            untracked.unlink()
+
+            # Renamed file with identical content -> 0 changed scanned, exit 0
+            git("mv", FILE, "apps/desktop/src/moved.rs")
+            moved = root / "apps/desktop/src/moved.rs"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 0)
+            self.assertIn("2 files compared; 0 changed scanned; 0 frame calls; 0 new violations", out.getvalue())
+
+            # Renamed file with added new violation -> 1 changed scanned, 1 new violation
+            moved.write_text(
+                old1.replace(
+                    "    ctx.run_ui(Default::default(), |_| {});\n",
+                    "    ctx.run_ui(Default::default(), |_| {});\n    ctx.end_pass();\n",
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 1)
+            self.assertIn("2 files compared; 1 changed scanned; 2 frame calls; 1 new violations", out.getvalue())
+
+            # Broken syntax in changed file -> exit 2 (never green)
+            moved.write_text("fn broken() { ctx.end_pass(); ", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 2)
+
+    def test_cli_changed_only_empty_repo_and_subdir_fail(self):
+        with tempfile.TemporaryDirectory(prefix="lint-empty-git-") as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("empty\n", encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            git("add", "README.md")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init")
+            base = git("rev-parse", "HEAD")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(root), "--base", base, "--changed-only"]), 2)
+            sub = root / "apps"
+            sub.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(lint.main(["--root", str(sub), "--base", base, "--changed-only"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
