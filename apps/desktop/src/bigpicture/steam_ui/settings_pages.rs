@@ -1496,6 +1496,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_theme_points_single_card_real_right_button_and_long_scale_geometry() {
+        use host::account::chat_filter::ManageCard;
+        assert!(host::theme_points_card_copy(host::KEYBOARD,"startup-movie-points-shop").is_none());
+        assert!(host::theme_points_card_copy(host::APPEARANCE,"osk-points-shop").is_none());
+        assert!(host::theme_points_card_copy(host::KEYBOARD,"unrelated").is_none());
+        for (section,key,label,has_note) in [
+            (host::KEYBOARD,"osk-points-shop","Find more keyboard themes for the current interface",true),
+            (host::APPEARANCE,"startup-movie-points-shop","Find more startup movies for the current interface",false),
+        ] {
+            let (note,caption)=host::theme_points_card_copy(section,key).unwrap();
+            assert_eq!(!note.is_empty(),has_note);
+            assert!(!caption.is_empty());
+            for u in [1.0,1.25,1.42,1.5] {
+                for width in [1429.9,370.0,180.0] {
+                    let ctx=egui::Context::default();
+                    let mut expected=None;
+                    let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                        let face=ManageCard::measure(ui.painter(),width,u,label,&note,&caption,
+                            egui::FontId::proportional(16.0*u),egui::FontId::proportional(12.0*u));
+                        let row=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,face.height));
+                        let button=face.button(row);
+                        assert!(row.contains_rect(button) && button.is_positive());
+                        assert_eq!(face.paint(ui.painter(),row,true,u),button);
+                        expected=Some(button);
+                    });
+                    output.textures_delta.clear();
+                    let button=expected.unwrap();
+                    let clip=|text:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==text => Some(shape.clip_rect),
+                        _=>None,
+                    }).expect("actual card text");
+                    assert!(!clip(label).intersect(button).is_positive());
+                    if has_note {assert!(!clip(&note).intersect(button).is_positive());}
+                    assert!(button.contains_rect(clip(&caption)));
+                    if width>=336.0*u {
+                        assert!((button.width()-(160.0*u).min(width*0.42)).abs()<0.01);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w51_auto_hides_only_the_manual_slider_and_retargets_its_retired_focus() {
         let manual = egui::Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
         let auto = egui::Id::unique(("bp-set-row", host::DISPLAY, "disp-auto-ui-scale"));
@@ -6269,6 +6312,27 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher
+                            && let Some((note, caption))=host::theme_points_card_copy(section,&key)
+                        {
+                            // The two native theme entry rows are one official
+                            // card: title/optional description and actual CTA.
+                            let face=account::chat_filter::ManageCard::measure(&q,width,control_scale,
+                                &label,&note,&caption,field_label_font.clone(),field_note_font.clone());
+                            let r=column.next(&mut y,face.height,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,
+                                &mut first_row,&mut reveal,&key,r,&label);
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,
+                                    child.is_enabled()&&!skin_overlay,format!("{label} · {caption}")));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let button=face.paint(&p,shown,hit.focused&&!skin_overlay,control_scale);
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,button,Some(button),
+                                !skin_overlay&&child.is_enabled()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==FRIENDS_CHAT
                             && key==account::chat_filter::MANAGE
                         {
