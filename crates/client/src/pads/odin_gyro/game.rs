@@ -135,7 +135,7 @@ impl GameBias {
             *self = Self::Idle;
             return false;
         }
-        self.report(reports.single_source(), now);
+        self.report(events.current_sample(generation, now).is_some(), now);
         true
     }
 
