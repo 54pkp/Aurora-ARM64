@@ -4994,7 +4994,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         super::fence_recording_inactive(app);
     }
     let requested_recording_key = armed_recording_key(app);
-    let keyboard_clip = app.overlay.recording_keys.update(requested_recording_key, &app._rt, main);
+    let (keyboard_clip, recording_key_failed) =
+        app.overlay.recording_keys.update(requested_recording_key, &app._rt, main);
     // Resolve the real non-Steam launch independently from the Steam state.
     // No default AppId, input, recording, audio or stop target is inferred.
     let shortcut_lease = current_shortcut_hud_lease(app, main);
@@ -5501,6 +5502,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let shot_cover_edge = buttons.iter().any(|(key, _, _, _, _)| matches!(*key, Press::B | Press::ForceQuitPrompt) || overlay_trigger(*key).is_some());
     // Keep authenticated keyboard events separate from raw pad presses.
     // Never forge a guard socket epoch, and never race a cover or pad action.
+    if recording_key_failed && requested_recording_key.is_some()
+        && requested_recording_key == armed_recording_key(app)
+        && recording_visible && odin_session && !probe && !shot_cover_edge
+    {
+        app.toast(main_now, i18n::t!("Game Recording"),
+            i18n::t!("The recording shortcut is unavailable."));
+    }
     if let Some(stamp) = keyboard_clip {
         let allowed = super::recording_batch_entry_allowed(
             recording_visible && odin_session && !probe && !app.bigpicture.odin.paused
