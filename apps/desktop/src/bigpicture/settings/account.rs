@@ -431,6 +431,12 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
             }
         }
     };
+    // The native Accessibility control is the layout preference, not the
+    // independent text enhancement. Auto's remembered manual size is not
+    // its active multiplier; show the neutral responsive input instead.
+    if paint.is_some() && bp.settings.section == ACCESSIBILITY {
+        return accessibility_view_slider(shown.expect("observed read confirmed"), StepAct { menu: None, run: Box::new(run) });
+    }
     if paint.is_some() && bp.settings.section == DISPLAY {
         return display_view_slider(bp_scale, is_auto, StepAct { menu: None, run: Box::new(run) });
     }
@@ -450,12 +456,37 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
     )
 }
 
+pub(super) fn accessibility_view_slider(view: crate::bigpicture::system::display_ergonomics::ViewScalePreference, step: StepAct) -> Row {
+    let mut row = display_view_slider(view.effective_multiplier(), view.is_auto(), step);
+    if let Row::Choice { label, value, slider_fraction, wide_slider: Some(slider),
+        at_start, at_end, .. } = &mut row
+    {
+        *label = display::accessibility_view_label();
+        slider.kind = WideSliderKind::AccessibilityViewScale;
+        if view.is_auto() {
+            // Auto's multiplier is an input to responsive layout, not a
+            // measured CSS scale or a selected manual detent. The separate
+            // Auto row displays its real effective layout readback.
+            *value = t!("Automatic").into();
+            *slider_fraction = None;
+            *at_start = true;
+            *at_end = true;
+        }
+    }
+    row
+}
+
 // Preserve a legacy value between the actual neighbours of the six uneven percentages.
-fn display_view_slider(current: f32, auto: bool, step: StepAct) -> Row {
+pub(super) fn view_slider_fraction(current: f32) -> f32 {
     let last = SIZES.len() - 1;
     let lower = SIZES.partition_point(|&size| size < current).saturating_sub(1).min(last - 1);
     let along = (current - SIZES[lower]) / (SIZES[lower + 1] - SIZES[lower]);
-    let fraction = (lower as f32 + along) / last as f32;
+    (lower as f32 + along) / last as f32
+}
+
+fn display_view_slider(current: f32, auto: bool, step: StepAct) -> Row {
+    let last = SIZES.len() - 1;
+    let fraction = view_slider_fraction(current);
     let row = choice("gen-scale", t!("Interface size"), "", format!("{}%", (current * 100.0).round() as u32),
         current <= SIZES[0], current >= SIZES[last], step);
     use_wide_slider(row, WideSlider { kind: WideSliderKind::ViewScale, steps: SIZES.len(), enabled: !auto }, fraction)
@@ -485,6 +516,45 @@ fn w51_display_view_slider_round_trips_all_manual_detents_and_legacy_values() {
         display_view_slider(1.23, false, step_act(|_,_,_,_| {})) else { unreachable!() };
     assert_eq!(value, "123%");
     assert!((0.4..0.6).contains(&fraction));
+}
+
+#[test]
+fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+    let field = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(500., 28.));
+    for (i, manual) in SIZES.into_iter().enumerate() {
+        let saved = View::Manual(manual);
+        let Row::Choice { label, value, wide_slider: Some(slider), slider_fraction: Some(fraction),
+            at_start, at_end, .. } = accessibility_view_slider(saved, step_act(|_,_,_,_| {}))
+            else { panic!("actual Accessibility view slider") };
+        assert_eq!(label, display::accessibility_view_label());
+        assert_eq!(value, format!("{}%", (manual * 100.0).round() as u32));
+        assert_eq!(slider.kind, WideSliderKind::AccessibilityViewScale);
+        assert_eq!(slider.steps, SIZES.len());
+        assert!(slider.enabled);
+        assert_eq!((at_start, at_end), (i == 0, i + 1 == SIZES.len()));
+        assert!((fraction - i as f32 / (SIZES.len() - 1) as f32).abs() < 1e-5);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
+            for j in 0..SIZES.len() {
+                let x = travel.left() + travel.width() * j as f32 / (SIZES.len() - 1) as f32;
+                assert_eq!(settings_wide_slider_pick(slider, Some(fraction), field, scale, x),
+                    (i != j).then_some(j));
+            }
+        }
+        let auto = saved.request_auto(true).unwrap();
+        let Row::Choice { value, wide_slider: Some(locked), slider_fraction, at_start, at_end, .. } =
+            accessibility_view_slider(auto, step_act(|_,_,_,_| {})) else { unreachable!() };
+        assert_eq!(value, t!("Automatic"));
+        assert!(slider_fraction.is_none() && !locked.enabled && at_start && at_end);
+        assert_eq!(settings_wide_slider_pick(locked, None, field, 1.0, field.center().x), None);
+        assert_eq!(auto.request_auto(false), Some(saved));
+    }
+    assert!((view_slider_fraction(DEFAULT_BP_SCALE) - 0.2).abs() < 1e-5);
+    let Row::Choice { value, slider_fraction: Some(fraction), .. } =
+        accessibility_view_slider(View::Manual(1.42), step_act(|_,_,_,_| {})) else { unreachable!() };
+    assert_eq!(value, "142%");
+    assert!((0.8..1.0).contains(&fraction));
 }
 
 /// Shared host rows: no new preference names, backend or duplicated mutation.
