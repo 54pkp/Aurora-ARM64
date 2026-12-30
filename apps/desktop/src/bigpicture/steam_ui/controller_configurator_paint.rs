@@ -2076,6 +2076,34 @@ pub(crate) fn paint_binding_row_card(
     )
 }
 
+// Fit a wrapped two-line caption or value inside its own lane, stepping down
+// before falling back to single-line truncation on CJK or high-scale layouts.
+fn fit_two_line_galley(
+    p: &Painter,
+    bounds: Rect,
+    scale: f32,
+    label: &str,
+    ink: Color32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    let mut fallback = None;
+    for css in [14.0_f32, 12.0, 11.0] {
+        let mut job = LayoutJob::simple(label.to_owned(), w::font(css * scale), ink, bounds.width());
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        if galley.size().y <= bounds.height() {
+            if !galley.elided {
+                return Some(galley);
+            }
+            if fallback.is_none() {
+                fallback = Some(galley);
+            }
+        }
+    }
+    fallback
+}
+
 // Keep the standard one-line layout exactly when it fits. Longer labels may
 // use two lines within the existing control, never the adjoining chevron,
 // gear, or adjacent row. The read-only preview retains the full binding text.
@@ -2110,12 +2138,7 @@ fn paint_binding_value(
         paint::line(&p, anchor, align, label, font, ink, bounds.width());
         return;
     }
-    let mut job = LayoutJob::simple(label.to_owned(), w::font(14.0 * s), ink, bounds.width());
-    job.wrap.max_rows = 2;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    if galley.size().y <= bounds.height() {
+    if let Some(galley) = fit_two_line_galley(&p, bounds, s, label, ink) {
         paint::line_galley(&p, pos2(x, bounds.center().y), align, label, galley, ink);
     } else {
         paint::line(&p, anchor, align, label, font, ink, bounds.width());
@@ -2134,12 +2157,7 @@ fn paint_editor_caption(p: &Painter, bounds: Rect, scale: f32, label: &str, ink:
         paint::line(&p, anchor, Align2::LEFT_CENTER, label, font, ink, bounds.width());
         return;
     }
-    let mut job = LayoutJob::simple(label.to_owned(), w::font(14.0 * s), ink, bounds.width());
-    job.wrap.break_anywhere = true;
-    job.wrap.max_rows = 2;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    if galley.size().y <= bounds.height() {
+    if let Some(galley) = fit_two_line_galley(&p, bounds, s, label, ink) {
         paint::line_galley(&p, bounds.left_center(), Align2::LEFT_CENTER, label, galley, ink);
     } else {
         paint::line(&p, anchor, Align2::LEFT_CENTER, label, font, ink, bounds.width());
@@ -2973,6 +2991,45 @@ mod tests {
         assert!(!label.galley.elided);
         assert!(clip.is_positive());
         assert!(clip.right() < expected.primary_btn.left());
+    }
+
+    #[test]
+    fn m28j_large_scale_multi_command_binding_card_fits_two_lines_and_distinct_gear_hit() {
+        let ctx = egui::Context::default();
+        let caption = "Right Trigger Full Pull";
+        for (width, s, value) in [
+            (1920.0, 1.42_f32, "Commands (3): Long press + Sub"),
+            (1920.0, 1.5, "Commands (3): Long press + Sub"),
+            (800.0, 1.25, "Commands (3): Long"),
+            (800.0, 1.5, "Commands (3): Long"),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+            let shell = EditorShellLayout::compute(screen, s);
+            let card = shell.card_rect(shell.first_content_y(), EDITOR_CARD_H_CSS);
+            let expected = BindingRowControlLayout::compute(card, s);
+            assert!(expected.primary_btn.width() >= paint::MIN_HIT_TARGET_PX);
+            assert!(expected.primary_btn.height() >= paint::MIN_HIT_TARGET_PX);
+            assert!(expected.gear_btn.width() >= paint::MIN_HIT_TARGET_PX);
+            assert!(expected.gear_btn.height() >= paint::MIN_HIT_TARGET_PX);
+            assert!(expected.primary_btn.right() < expected.gear_btn.left());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let actual = paint_binding_row_card_icon(
+                    ui.painter(), card, s, true,
+                    Some(ConfiguratorIcon::Glyph(glyphs::SteamGlyph::Rt)), paint::GlyphFamily::SteamDeck,
+                    caption, value, false, ControlVisualState::Focused, ControlVisualState::Normal,
+                );
+                assert_eq!(actual, expected);
+            });
+            out.textures_delta.clear();
+            let (clip, text) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == value => Some((shape.clip_rect, t)),
+                _ => None,
+            }).expect("binding value text");
+            assert!(expected.primary_btn.contains_rect(clip));
+            assert!(!text.galley.elided, "expected full value at width={width} scale={s}");
+            assert!(text.galley.size().y <= expected.primary_btn.height() + 0.5);
+            assert!(text.galley.rows.len() <= 2);
+        }
     }
 
     #[test]

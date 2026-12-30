@@ -8,7 +8,7 @@ use i18n::t;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Slot { New, Main(u32), AddSub(u32), Sub(u32, usize) }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Page { List, Main(u32), Sub(u32, usize), Target(Slot), Activator(u32), Timing(u32) }
+enum Page { List, Discard, Main(u32), Sub(u32, NativeTarget), Target(Slot), Activator(u32), Timing(u32) }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Row {
@@ -25,6 +25,8 @@ pub(super) enum Decision { Continue, Cancel, Unchanged, Save(NativeCommandEdit) 
 pub(super) struct Draft {
     original: NativeCommandEdit,
     edit: NativeCommandEdit,
+    // Non-program fallback preserved when all commands are removed from a draft.
+    empty_edit: NativeCommandEdit,
     // Draft-local values, keyed by stable command ID and activation kind.
     // Switching kinds must not reset a previously configured duration.
     remembered_timings: Vec<(u32, NativeActivator)>,
@@ -64,10 +66,15 @@ pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,InputPass) {
         let live=i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
             && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false)));
         let touch=i.raw.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Start|egui::TouchPhase::Move,..}));
+        let pressed_event=i.raw.events.iter().any(|e|match e {
+            egui::Event::PointerButton{pressed:true,..}=>true,
+            egui::Event::Key{key,pressed:true,..}=>keys.contains(key),
+            _=>false,
+        });
         let pass = if !live { InputPass::Unfocused } else if repeating {
             InputPass::Repeated
         } else { InputPass::Live };
-        (live && pad_neutral && !i.pointer.any_down() && !touch && keys.iter().all(|&k|!i.key_down(k)),pass)
+        (live && pad_neutral && !i.pointer.any_down() && !touch && !pressed_event && keys.iter().all(|&k|!i.key_down(k)),pass)
     })
 }
 
@@ -142,12 +149,17 @@ impl Draft {
             (None,None)=>NativeCommandEdit::Inherit,
             _=>return None,
         };
+        let empty_edit=match &edit {
+            NativeCommandEdit::Unbound=>NativeCommandEdit::Unbound,
+            _=>NativeCommandEdit::Inherit,
+        };
         let next_id=match &edit {NativeCommandEdit::Program(p)=>next_command_id(
             p.commands.iter().map(|c|c.id).max().unwrap_or(0), &p.commands, &[]),_=>1};
-        Some(Self{original:edit.clone(),edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
+        Some(Self{original:edit.clone(),edit,empty_edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
+    pub(super) fn awaiting_paint(&self)->bool {self.before_first_paint}
     pub(super) fn retire_input(&mut self) {
         if !self.before_first_paint || self.armed {
             self.revision=self.revision.saturating_add(1);
@@ -210,13 +222,28 @@ impl Draft {
 
     pub(super) fn back(&mut self)->bool {
         match self.page {
+            // Never silently discard edited commands on accidental B/Esc/outside tap.
+            Page::List if self.changed()=>self.go(Page::Discard,Some(Row::Back)),
             Page::List=>return false,
+            Page::Discard=>self.go(Page::List,Some(Row::Save)),
             Page::Main(id)=>self.go(Page::List,Some(Row::Main(id))),
-            Page::Sub(id,i)=>self.go(Page::Main(id),Some(Row::OpenSub(id,i))),
+            Page::Sub(id,target)=>{
+                let focus=self.command(id)
+                    .and_then(|c|c.subcommands.iter().position(|&t|t==target))
+                    .map(|i|Row::OpenSub(id,i))
+                    .unwrap_or(Row::AddSub(id));
+                self.go(Page::Main(id),Some(focus));
+            }
             Page::Target(Slot::New)=>self.go(Page::List,Some(Row::AddMain)),
             Page::Target(Slot::Main(id))=>self.go(Page::Main(id),Some(Row::EditTarget(Slot::Main(id)))),
             Page::Target(Slot::AddSub(id))=>self.go(Page::Main(id),Some(Row::AddSub(id))),
-            Page::Target(Slot::Sub(id,i))=>self.go(Page::Sub(id,i),Some(Row::EditTarget(Slot::Sub(id,i)))),
+            Page::Target(Slot::Sub(id,i))=>{
+                if let Some(target)=self.command(id).and_then(|c|c.subcommands.get(i).copied()){
+                    self.go(Page::Sub(id,target),Some(Row::EditTarget(Slot::Sub(id,i))));
+                }else{
+                    self.go(Page::Main(id),Some(Row::AddSub(id)));
+                }
+            }
             Page::Activator(id)=>self.go(Page::Main(id),Some(Row::EditActivator(id))),
             Page::Timing(id)=>self.go(Page::Main(id),Some(Row::EditTiming(id))),
         }
@@ -242,13 +269,25 @@ impl Draft {
         let mut rows=Vec::new();
         let title=match self.page {
             Page::List=>{
-                for c in self.commands() {rows.push((Main(c.id),command_label(c)));}
+                let multi=self.commands().len()>1;
+                for (idx,c) in self.commands().iter().enumerate() {
+                    let label=if multi{format!("{}. {}",idx+1,command_label(c))}else{command_label(c)};
+                    rows.push((Main(c.id),label));
+                }
                 if self.commands().len()<MAX_NATIVE_COMMANDS {rows.push((AddMain,t!("Add command").into()));}
                 rows.push((Inherit,t!("Use layout default").into()));
                 rows.push((Unbound,t!("Clear this source binding").into()));
                 rows.push((Save,t!("Save").into()));
                 rows.push((Cancel,t!("Cancel").into()));
                 t!("Edit binding commands")
+            }
+            Page::Discard=>{
+                if !matches!(&self.edit,NativeCommandEdit::Program(p) if !p.valid()){
+                    rows.push((Save,t!("Save").into()));
+                }
+                rows.push((Back,t!("Back").into()));
+                rows.push((Cancel,t!("Discard").into()));
+                t!("Discard unsaved changes?")
             }
             Page::Main(id)=>{
                 if let Some(c)=self.command(id) {
@@ -268,8 +307,10 @@ impl Draft {
                 rows.push((Back,t!("Back").into()));
                 t!("Edit command")
             }
-            Page::Sub(id,i)=>{
-                if let Some(c)=self.command(id) && let Some(target)=c.subcommands.get(i){
+            Page::Sub(id,target)=>{
+                if let Some(c)=self.command(id)
+                    && let Some(i)=c.subcommands.iter().position(|&t|t==target)
+                {
                     rows.push((EditTarget(Slot::Sub(id,i)),format!("{}: {}",t!("Select binding"),target.label())));
                     if i>0{rows.push((MoveSub(id,i,false),t!("Move up").into()));}
                     if i+1<c.subcommands.len(){rows.push((MoveSub(id,i,true),t!("Move down").into()));}
@@ -321,8 +362,8 @@ impl Draft {
             Cancel=>return Decision::Cancel,
             Save=>return if !self.changed(){Decision::Unchanged}else if matches!(&self.edit,
                 NativeCommandEdit::Program(p) if !p.valid()){Decision::Continue}else{Decision::Save(self.edit.clone())},
-            Inherit=>{self.edit=NativeCommandEdit::Inherit;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
-            Unbound=>{self.edit=NativeCommandEdit::Unbound;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
+            Inherit=>{self.empty_edit=NativeCommandEdit::Inherit;self.edit=NativeCommandEdit::Inherit;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
+            Unbound=>{self.empty_edit=NativeCommandEdit::Unbound;self.edit=NativeCommandEdit::Unbound;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
             Main(id)=>self.go(Page::Main(id),None),
             AddMain=>self.go(Page::Target(Slot::New),None),
             EditTarget(slot)=>{
@@ -342,7 +383,11 @@ impl Draft {
                 self.go(Page::Timing(id),selected);
             },
             AddSub(id)=>self.go(Page::Target(Slot::AddSub(id)),None),
-            OpenSub(id,i)=>self.go(Page::Sub(id,i),None),
+            OpenSub(id,i)=>{
+                if let Some(target)=self.command(id).and_then(|c|c.subcommands.get(i).copied()){
+                    self.go(Page::Sub(id,target),None);
+                }
+            }
             Back=>{self.back();}
             ChooseTarget(target)=>if let Page::Target(slot)=self.page {
                 match slot {
@@ -369,7 +414,7 @@ impl Draft {
                     }
                     Slot::Sub(id,i)=>{
                         if let Some(t)=self.command_mut(id).and_then(|c|c.subcommands.get_mut(i)){*t=target;}
-                        self.go(Page::Sub(id,i),Some(EditTarget(slot)));
+                        self.go(Page::Sub(id,target),Some(EditTarget(slot)));
                     }
                 }
             },
@@ -409,15 +454,16 @@ impl Draft {
                     neighbor=cs.get(i).or_else(||i.checked_sub(1).and_then(|j|cs.get(j))).map(|c|Main(c.id));
                 }
                 self.remembered_timings.retain(|(command,_)|*command!=id);
-                if self.commands().is_empty(){self.edit=NativeCommandEdit::Inherit;}
+                if self.commands().is_empty(){self.edit=self.empty_edit.clone();}
                 self.go(Page::List,neighbor.or(Some(AddMain)));
             }
             MoveSub(id,i,down)=>{
                 let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
                 if let Some(c)=self.command_mut(id) && let Some(j)=j.filter(|&j|i<c.subcommands.len()&&j<c.subcommands.len()){
                     c.subcommands.swap(i,j);
+                    let target=c.subcommands[j];
                     let still=if down{j+1<c.subcommands.len()}else{j>0};
-                    self.go(Page::Sub(id,j),Some(MoveSub(id,j,if still{down}else{!down})));
+                    self.go(Page::Sub(id,target),Some(MoveSub(id,j,if still{down}else{!down})));
                 }
             }
             RemoveSub(id,i)=>{
@@ -856,5 +902,205 @@ mod tests {
         let mut d=Draft::new(None,None).unwrap();
         assert_eq!(d.choose(Unbound),Decision::Continue);
         assert_eq!(d.choose(Save),Decision::Save(NativeCommandEdit::Unbound));
+    }
+
+    #[test]
+    fn m28j_multiple_bindings_remove_previous_and_discard_guard_keep_exact_target_and_edits() {
+        use NativeTarget as T;
+        use Row::*;
+        let saved = NativeCommandProgram { commands: vec![
+            NativeCommand { id: 10, target: T::A, activator: NativeActivator::Press, subcommands: vec![] },
+            NativeCommand { id: 20, target: T::A, activator: NativeActivator::LongPress { hold_ms: 500 },
+                subcommands: vec![T::B, T::X, T::Y] },
+            NativeCommand { id: 30, target: T::Lt, activator: NativeActivator::DoublePress { window_ms: 300 },
+                subcommands: vec![T::Rb] },
+        ] };
+        let mut draft = Draft::new(None, Some(&saved)).unwrap();
+        let selected = |d: &Draft| { let (_, rows, i) = d.options(); rows[i].0 };
+        // Unchanged root closes immediately on Back.
+        assert!(!draft.back());
+        // Multiple commands are numbered distinctly even when targets match.
+        let (_, list_rows, _) = draft.options();
+        assert!(list_rows[0].1.starts_with("1. ") && list_rows[1].1.starts_with("2. ") && list_rows[2].1.starts_with("3. "));
+        // Removing item 1 selects surviving command 20 without shifting IDs.
+        assert_eq!(draft.choose(Main(10)), Decision::Continue);
+        assert_eq!(draft.choose(RemoveMain(10)), Decision::Continue);
+        assert_eq!(selected(&draft), Main(20));
+        // Edit command 20's subcommands: remove subcommand 0 (B), then verify
+        // Page::Sub resolves by exact target rather than stale positional index.
+        assert_eq!(draft.choose(Main(20)), Decision::Continue);
+        assert_eq!(draft.choose(OpenSub(20, 0)), Decision::Continue);
+        assert_eq!(draft.choose(RemoveSub(20, 0)), Decision::Continue);
+        assert_eq!(selected(&draft), OpenSub(20, 0));
+        assert_eq!(draft.choose(OpenSub(20, 0)), Decision::Continue);
+        let (_, sub_rows, _) = draft.options();
+        assert!(sub_rows[0].1.contains(T::X.label()));
+        // If Page::Sub ever holds a removed target, it fails closed to Back only.
+        draft.page = Page::Sub(20, T::B);
+        let (_, stale_rows, _) = draft.options();
+        assert_eq!(stale_rows.len(), 1);
+        assert_eq!(stale_rows[0].0, Back);
+        assert!(draft.back());
+        assert_eq!(selected(&draft), AddSub(20));
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Main(20));
+        // Accidental B/Esc/outside dismissal with unsaved edits opens Discard
+        // focused on Back rather than dropping edits; a second B returns to List.
+        assert!(draft.changed());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Back);
+        assert_eq!(draft.options().0, t!("Discard unsaved changes?"));
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Save);
+        assert!(draft.changed());
+        let Decision::Save(NativeCommandEdit::Program(out)) = draft.choose(Save)
+            else { panic!("save after keeping edits"); };
+        assert!(out.valid());
+        assert_eq!(out.commands.iter().map(|c| c.id).collect::<Vec<_>>(), vec![20, 30]);
+        assert_eq!(out.commands[0].subcommands, vec![T::X, T::Y]);
+        assert_eq!(out.commands[1].activator, NativeActivator::DoublePress { window_ms: 300 });
+        // Explicit Discard on the guard cancels cleanly.
+        assert!(draft.back());
+        assert_eq!(draft.choose(Cancel), Decision::Cancel);
+        // Removing the sole added command on an Unbound source preserves Unbound.
+        let mut unbound = Draft::new(Some(T::Unbound), None).unwrap();
+        assert_eq!(unbound.choose(AddMain), Decision::Continue);
+        assert_eq!(unbound.choose(ChooseTarget(T::X)), Decision::Continue);
+        assert_eq!(unbound.choose(RemoveMain(1)), Decision::Continue);
+        assert!(!unbound.changed());
+        assert_eq!(unbound.choose(Save), Decision::Unchanged);
+    }
+
+    #[test]
+    fn m28j_command_dropdown_b_touch_and_one_frame_tap_preserve_draft_at_high_scale() {
+        use crate::bigpicture::{focus::Focus, paint, steam_ui::primitives::{sp_dropdown_overlay_owned, SpDropdownOutcome}};
+        use egui::{Context, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
+            let mut focus = Focus::default();
+            let mut draft = Draft::new(Some(NativeTarget::X), None).unwrap();
+            let mut now = 1.0;
+            let mut frame = |d: &mut Draft, events: Vec<Event>, confirm: bool| {
+                now += 0.05;
+                let mut result = (SpDropdownOutcome::Open, false, None);
+                let (title, rows, selected) = d.options();
+                let labels: Vec<_> = rows.iter().map(|(_, name)| name.as_str()).collect();
+                let owner = Id::new(("m28j-cmd-draft", d.revision()));
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                    focused: true, events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, confirm);
+                    let (neutral, pass) = raw_neutral(ui, true);
+                    let allow = d.allow_pass(ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard(), neutral, pass);
+                    if !allow { focus.take_press(); }
+                    let outcome = sp_dropdown_overlay_owned(ui, &mut focus, screen, title, &labels,
+                        selected, scale, owner, Id::new("m28j-origin"), false);
+                    let hit = focus.current.and_then(|id| ui.ctx().read_response(id)).map(|r| r.interact_rect);
+                    result = (outcome, allow, hit);
+                });
+                out.textures_delta.clear();
+                result
+            };
+            let click = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            // A same-frame down+up tap on the replacement paint must not arm neutral.
+            let p = pos2(450.0, 250.0);
+            assert!(!frame(&mut draft, vec![click(p, true), click(p, false)], false).1);
+            assert!(!frame(&mut draft, vec![], false).1, "needs a real neutral frame to arm");
+            assert!(frame(&mut draft, vec![], false).1);
+            // Make an edit: add a second command with Long Press + subcommand.
+            assert_eq!(draft.choose(Row::AddMain), Decision::Continue);
+            assert_eq!(draft.choose(Row::ChooseTarget(NativeTarget::Y)), Decision::Continue);
+            assert_eq!(draft.choose(Row::EditActivator(2)), Decision::Continue);
+            assert_eq!(draft.choose(Row::ChooseActivator(NativeActivator::LongPress { hold_ms: 500 })), Decision::Continue);
+            assert_eq!(draft.choose(Row::AddSub(2)), Decision::Continue);
+            assert_eq!(draft.choose(Row::ChooseTarget(NativeTarget::B)), Decision::Continue);
+            assert!(draft.back());
+            assert!(draft.changed());
+            assert!(!frame(&mut draft, vec![], false).1);
+            // Outside click / Esc on dirty root triggers Discard guard, not loss.
+            let esc = Event::Key { key: Key::Escape, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE };
+            let esc_up = Event::Key { key: Key::Escape, physical_key: None, pressed: false,
+                repeat: false, modifiers: Modifiers::NONE };
+            let cancelled = frame(&mut draft, vec![esc], false);
+            assert_eq!(cancelled.0, SpDropdownOutcome::Cancelled);
+            assert!(cancelled.1);
+            assert!(draft.back(), "dirty root opens discard confirmation instead of closing");
+            assert_eq!(draft.options().0, t!("Discard unsaved changes?"));
+            // Held Escape does not arm Discard; releasing Escape drains then arms.
+            assert!(!frame(&mut draft, vec![], false).1);
+            assert!(!frame(&mut draft, vec![esc_up], false).1);
+            // Confirming default focused Back returns to List with edits intact.
+            let keep = frame(&mut draft, vec![], true);
+            assert!(keep.1);
+            let SpDropdownOutcome::Selected(idx) = keep.0 else { panic!("keep editing"); };
+            assert_eq!(draft.choose(draft.options().1[idx].0), Decision::Continue);
+            assert!(draft.changed());
+            assert_eq!(draft.options().1[draft.options().2].0, Row::Save);
+            let Decision::Save(NativeCommandEdit::Program(saved)) = draft.choose(Row::Save)
+                else { panic!("expected saved program"); };
+            assert_eq!(saved.commands.len(), 2);
+            assert_eq!(saved.commands[1].subcommands, vec![NativeTarget::B]);
+        }
+    }
+
+    #[test]
+    fn m29e_command_draft_awaiting_paint_and_subcommand_return_position_across_back() {
+        use NativeTarget as T;
+        use Row::*;
+
+        let saved = NativeCommandProgram { commands: vec![
+            NativeCommand {
+                id: 3, target: T::X,
+                activator: NativeActivator::LongPress { hold_ms: 500 },
+                subcommands: vec![T::A, T::B, T::Y],
+            },
+        ] };
+        let mut draft = Draft::new(None, Some(&saved)).unwrap();
+        let selected = |d: &Draft| { let (_, rows, i) = d.options(); rows[i].0 };
+        assert!(draft.awaiting_paint());
+        // Discarded / non-real pass must not clear awaiting_paint.
+        assert!(!draft.allow_pass(false, true, InputPass::Live));
+        assert!(draft.awaiting_paint());
+        // First real neutral paint clears awaiting_paint and arms the page.
+        assert!(!draft.allow_pass(true, true, InputPass::Live));
+        assert!(!draft.awaiting_paint());
+        assert!(draft.allow_pass(true, false, InputPass::Live));
+        // Losing window focus retires input and requires a fresh paint again.
+        draft.retire_input();
+        assert!(draft.awaiting_paint());
+        assert!(!draft.allow_pass(true, true, InputPass::Live));
+        assert!(!draft.awaiting_paint());
+
+        // Enter subcommand 2 (Y), move it up to slot 1, edit its target to Rb,
+        // and verify Back restores exact positions at every level and guards Discard.
+        assert_eq!(draft.choose(Main(3)), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(OpenSub(3, 2)), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(MoveSub(3, 2, false)), Decision::Continue);
+        assert_eq!(selected(&draft), MoveSub(3, 1, false));
+        assert_eq!(draft.choose(EditTarget(Slot::Sub(3, 1))), Decision::Continue);
+        assert!(draft.awaiting_paint());
+        assert_eq!(draft.choose(ChooseTarget(T::Rb)), Decision::Continue);
+        assert_eq!(selected(&draft), EditTarget(Slot::Sub(3, 1)));
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), OpenSub(3, 1));
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Main(3));
+        assert!(draft.awaiting_paint());
+        assert!(draft.changed());
+        assert!(draft.back());
+        assert_eq!(draft.options().0, t!("Discard unsaved changes?"));
+        assert_eq!(selected(&draft), Back);
+        assert!(draft.awaiting_paint());
+        assert!(draft.back());
+        assert_eq!(selected(&draft), Save);
+        assert!(draft.awaiting_paint());
     }
 }

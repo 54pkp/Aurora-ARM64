@@ -2350,6 +2350,16 @@ impl R5Page {
             Some(Self::Menu)
         }
     }
+
+    fn gap9_row(self) -> Option<usize> {
+        match self {
+            Self::Trigger => Some(0),
+            Self::Main => Some(1),
+            Self::Sub => Some(5),
+            Self::Timing => Some(6),
+            Self::Menu => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4380,6 +4390,8 @@ pub(in crate::bigpicture) struct Picker {
     key_draft: Option<LayoutDocument>,
     key_failed: bool,
     key_device: Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)>,
+    key_action_set: Option<(usize, Option<serde_json::Value>)>,
+    key_endpoint: Option<Option<NativeEndpoint>>,
     key_return: Option<(client::Control, bool)>,
     help_return: bool,
     preview_kind: VirtualMenuPreviewKind,
@@ -4850,8 +4862,41 @@ impl Picker {
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
+    fn key_scope_snapshot(cfg: &GameControllerConfig) -> (usize, Option<serde_json::Value>) {
+        (cfg.active_action_set, cfg.action_set_scope.clone())
+    }
+
+    fn clear_key_draft(&mut self) {
+        self.key_base = None;
+        self.key_draft = None;
+        self.key_device = None;
+        self.key_action_set = None;
+        self.key_endpoint = None;
+        self.key_failed = false;
+    }
+
+    fn key_scope_matches(&self, cfg: &GameControllerConfig, endpoint: Option<&NativeEndpoint>) -> bool {
+        self.key_action_set.as_ref().is_none_or(|expected| *expected == Self::key_scope_snapshot(cfg))
+            && self.key_endpoint.as_ref().is_none_or(|expected| expected.as_ref() == endpoint)
+    }
+
+    fn cancel_stale_key_draft(&mut self) {
+        let personal = self.personal_edit.take();
+        self.clear_key_draft();
+        self.key_return = None;
+        if let Some(personal) = personal {
+            self.switch(View::PersonalTemplates);
+            self.personal_record = Some(personal.record);
+        } else {
+            self.switch(View::Browse);
+        }
+    }
+
     fn open_key(&mut self, key: client::Control, gear: bool, saved: &BindingChoice, root: &Path, scope: Visit) {
+        let cfg = controller_config(scope.game);
         self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope(self.native_endpoint.as_ref()) } else { None };
+        self.key_action_set = Some(Self::key_scope_snapshot(&cfg));
+        self.key_endpoint = Some(self.native_endpoint.clone());
         self.key_base = key_source(root, scope, saved);
         self.key_draft = self.key_base.clone();
         self.key_failed = false;
@@ -4866,7 +4911,10 @@ impl Picker {
             self.record_controller_save(false);
             return;
         }
+        let cfg = controller_config(scope.game);
         self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope(self.native_endpoint.as_ref()) } else { None };
+        self.key_action_set = Some(Self::key_scope_snapshot(&cfg));
+        self.key_endpoint = Some(self.native_endpoint.clone());
         self.key_base = base;
         self.key_draft = self.key_base.clone();
         self.key_failed = false;
@@ -5125,7 +5173,13 @@ impl Picker {
             self.personal_delete = false;
             self.personal_confirm = false;
         }
-        if !matches!(view, View::KeyBinding(..)) { self.personal_edit = None; }
+        if !matches!(view, View::KeyBinding(..)) {
+            self.personal_edit = None;
+            self.clear_key_draft();
+        }
+        if view != View::Browse {
+            self.key_return = None;
+        }
         self.template_copy = None;
         self.template_copy_return = None;
         self.personal_rename = None;
@@ -5159,6 +5213,9 @@ impl Picker {
             (View::R5(child), View::R5(R5Page::Menu)) if child.parent() == Some(R5Page::Menu) => Some(child),
             _ => None,
         };
+        if let Some(row) = self.rear_menu_return.and_then(R5Page::gap9_row) {
+            self.gap9_menu_row = row;
+        }
         if view == View::R5(R5Page::Menu) && !matches!(self.view, View::R5(_)) {
             self.gap9_menu_row = 0;
         }
@@ -5229,6 +5286,9 @@ impl Picker {
         }
         if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
         let epoch = self.epoch;
+        // Retire any open command draft before stepping out of ConfigChoice so
+        // device/roster changes never drop into a subpage or Discard prompt.
+        self.command_draft = None;
         if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice
             | View::PrivateActionSetEdit | View::KeyBinding(..))
             || (self.view == View::Loading && self.verifying)
@@ -5265,9 +5325,7 @@ impl Picker {
         self.return_from_undo = false;
         self.return_keep = None;
         self.return_to_entry = true;
-        self.key_base = None;
-        self.key_draft = None;
-        self.key_device = None;
+        self.clear_key_draft();
         self.key_return = None;
         self.help_return = false;
         self.overview_r5 = false;
@@ -5314,7 +5372,11 @@ impl Picker {
             return true;
         }
         if self.view==View::ConfigChoice {
-            if self.command_draft.as_mut().is_some_and(command_editor::Draft::back){return true;}
+            if let Some(draft)=self.command_draft.as_mut() {
+                // Consume duplicate hardware Back before a replacement command
+                // subpage or Discard confirmation has painted once.
+                if draft.awaiting_paint() || draft.back() { return true; }
+            }
             self.command_draft=None;
             let review=self.config_review.take();
             let origin=review.as_ref().map(|r|r.origin);
@@ -5342,10 +5404,7 @@ impl Picker {
         }
         if let View::KeyBinding(key, gear) = self.view {
             let personal = self.personal_edit.take();
-            self.key_base = None;
-            self.key_draft = None;
-            self.key_device = None;
-            self.key_failed = false;
+            self.clear_key_draft();
             if let Some(personal) = personal {
                 self.switch(View::PersonalTemplates);
                 self.personal_record = Some(personal.record);
@@ -6887,6 +6946,13 @@ fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) 
         if !select_device_from_fresh(&mut picker.native_endpoint, endpoint, current) { return false; }
         picker.native_view_cache = None;
     }
+    // Switching editing controller target retires any stale draft/return anchor.
+    picker.command_draft = None;
+    picker.clear_key_draft();
+    picker.key_return = None;
+    picker.config_return = None;
+    picker.native_command_return = None;
+    picker.action_set_focus_return = None;
     true
 }
 
@@ -6992,6 +7058,10 @@ fn draw_steam_configurator_editor(
             picker.private_set_return = None;
             picker.private_return_drain = false;
         }
+        picker.key_return = None;
+        picker.config_return = None;
+        picker.native_command_return = None;
+        picker.action_set_focus_return = None;
         picker.steam_nav_tab = Some(tab);
         picker.steam_section = section_for_nav_tab(tab);
         picker.editor_tab_frame = Some(frame);
@@ -7106,8 +7176,17 @@ fn draw_steam_configurator_editor(
      -> (bool, bool) {
         let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let p_hit = bp.focus.item(ui, row_key("prim", idx), controls.primary_btn, body_clip, Place::Page);
-        let g_hit = bp.focus.item(ui, row_key("gear", idx), controls.gear_btn, body_clip, Place::Page);
+        let p_id = row_key("prim", idx);
+        let g_id = row_key("gear", idx);
+        if bp.preferred == Some(p_id) || bp.preferred == Some(g_id) {
+            let scroll = bp.scroller("page");
+            if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, card, body_clip) {
+                scroll.reveal(start, end, body_clip.height(), 4.0 * cs);
+                ui.ctx().request_repaint();
+            }
+        }
+        let p_hit = bp.focus.item(ui, p_id, controls.primary_btn, body_clip, Place::Page);
+        let g_hit = bp.focus.item(ui, g_id, controls.gear_btn, body_clip, Place::Page);
         let row_focused = p_hit.focused || g_hit.focused;
         if row_focused {
             bp.focus.hide_ring();
@@ -7144,8 +7223,17 @@ fn draw_steam_configurator_editor(
                                   is_dropdown: bool|
      -> (bool, bool) {
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let p_hit = bp.focus.item(ui, row_key("iprim", idx), controls.primary_btn, body_clip, Place::Page);
-        let g_hit = bp.focus.item(ui, row_key("igear", idx), controls.gear_btn, body_clip, Place::Page);
+        let p_id = row_key("iprim", idx);
+        let g_id = row_key("igear", idx);
+        if bp.preferred == Some(p_id) || bp.preferred == Some(g_id) {
+            let scroll = bp.scroller("page");
+            if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, card, body_clip) {
+                scroll.reveal(start, end, body_clip.height(), 4.0 * cs);
+                ui.ctx().request_repaint();
+            }
+        }
+        let p_hit = bp.focus.item(ui, p_id, controls.primary_btn, body_clip, Place::Page);
+        let g_hit = bp.focus.item(ui, g_id, controls.gear_btn, body_clip, Place::Page);
         let row_focused = p_hit.focused || g_hit.focused;
         if row_focused {
             bp.focus.hide_ring();
@@ -7374,6 +7462,8 @@ fn draw_steam_configurator_editor(
                 if (primary || gear) && !bp.focus.moved {
                     if BUMPER_KEYS.contains(&control) {
                         picker.key_device = None;
+                        picker.key_action_set = Some(Picker::key_scope_snapshot(cfg));
+                        picker.key_endpoint = Some(picker.native_endpoint.clone());
                         picker.key_base = shoulder_source.clone();
                         picker.key_draft = picker.key_base.clone();
                         picker.key_failed = false;
@@ -12139,10 +12229,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 heading(ui, f, &mut y, &format!("{} · {}", control.name(),
                     if gear { t!("Binding settings") } else { t!("Edit binding") }));
                 let dpad_index = DPAD_KEYS.iter().position(|&key| key == control);
-                if dpad_index.is_some() && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref()) || (client::STANDALONE_ARM && picker.key_device.is_none())) {
-                    picker.back();
+                let live_cfg = controller_config(id);
+                let stale_dpad = dpad_index.is_some()
+                    && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref())
+                        || (client::STANDALONE_ARM && picker.key_device.is_none()));
+                let stale_scope = !picker.key_scope_matches(&live_cfg, picker.native_endpoint.as_ref());
+                if stale_dpad || stale_scope {
+                    picker.cancel_stale_key_draft();
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
                     ui.ctx().request_repaint();
-                }
+                } else {
                 let dpad = dpad_index.map(|_| DpadRows::read(picker.key_base.as_ref()));
                 let native_dpad = dpad_index.zip(dpad.as_ref()).is_some_and(|(i, d)| d.native[i]);
                 let native_shoulder = BUMPER_KEYS.contains(&control)
@@ -12190,6 +12287,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if save && !picker.key_failed {
                     use personal_save::CopySave;
                     let result = personal_guard(input.as_ref(), wake, || {
+                        if !picker.key_scope_matches(&controller_config(id), picker.native_endpoint.as_ref()) {
+                            return None;
+                        }
                         let proof = picker.personal_proof.as_ref()?;
                         if let Some(edit) = picker.personal_edit.as_ref() {
                             if &edit.proof != proof.as_ref()
@@ -12224,8 +12324,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     });
                     match result {
                         Some(CopySave::Saved(record)) => {
-                            picker.key_base = None;
-                            picker.key_draft = None;
+                            picker.clear_key_draft();
                             picker.catalog_opener = None;
                             picker.switch(View::PersonalTemplates);
                             picker.notice = Some(Notice::TemplateApplied);
@@ -12239,6 +12338,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     bp.focus.take_press();
                     bp.focus.moved = true;
                     ui.ctx().request_repaint();
+                }
                 }
             }
             View::Failed => {
@@ -13619,6 +13719,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         .filter(|doc| doc.native_actions().is_empty()) {
                                         picker.switch(View::KeyBinding(control, false));
                                         picker.key_device = None;
+                                        picker.key_action_set = None;
+                                        picker.key_endpoint = Some(picker.native_endpoint.clone());
                                         picker.key_base = Some(doc.clone());
                                         picker.key_draft = Some(doc);
                                         picker.key_failed = false;
@@ -17327,5 +17429,183 @@ fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
         }).expect("ring row text paint");
         assert!(text_clip(caption).right()<=expected.primary_btn.left());
         assert!(expected.primary_btn.contains_rect(text_clip(command)));
+    }
+}
+
+#[cfg(test)]
+mod m29e_command_recall_tests {
+    use super::*;
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    use client::pads::{NativeActivator, NativeCommand};
+
+    #[test]
+    fn m29e_command_draft_prepaint_back_guard_and_device_retire_close_cleanly() {
+        let visit = Visit { owner: 7, game: 42, opened: 1 };
+        let (source, origin) = native_card(Tab::Triggers, 2, true).unwrap();
+        let mut draft = command_editor::Draft::new(Some(NativeTarget::X), None).unwrap();
+        // Edit draft so Page::List becomes dirty (triggers Discard guard on Back).
+        assert_eq!(draft.choose(command_editor::Row::AddMain), command_editor::Decision::Continue);
+        assert_eq!(draft.choose(command_editor::Row::ChooseTarget(NativeTarget::Y)), command_editor::Decision::Continue);
+        assert!(draft.back()); // Page::Main(2) -> Page::List
+        assert!(draft.changed());
+        assert!(draft.awaiting_paint());
+
+        let make_review = || ConfigReview {
+            kind: ReviewKind::Native(source, true), origin, scope: visit, saved: BindingChoice::Auto,
+            revision: 0, expected: Default::default(), devices: vec![], document: None, sets: None,
+            native_scope: None, endpoint: None, axis_ticket: None, native_epochs: (0, 0, 0),
+            virtual_pref: None, deadzone: DeadzoneReadback::Unavailable, trigger_committed: false,
+        };
+        let mut picker = Picker {
+            view: View::ConfigChoice,
+            config_review: Some(make_review()),
+            command_draft: Some(draft),
+            ..Default::default()
+        };
+        // Pre-paint hardware Back cannot skip directly into Discard before Page::List paints once.
+        let before_rev = picker.command_draft.as_ref().unwrap().revision();
+        assert!(picker.back());
+        assert!(picker.view == View::ConfigChoice);
+        assert_eq!(picker.command_draft.as_ref().unwrap().revision(), before_rev);
+
+        // Once painted, Back opens Page::Discard instead of silently dropping edits.
+        let d = picker.command_draft.as_mut().unwrap();
+        assert!(!d.allow_pass(true, true, command_editor::InputPass::Live));
+        assert!(!d.awaiting_paint());
+        assert!(picker.back());
+        assert!(picker.view == View::ConfigChoice);
+        assert_eq!(picker.command_draft.as_ref().unwrap().options().0, t!("Discard unsaved changes?"));
+        // Duplicate Back before Page::Discard paints is consumed.
+        let discard_rev = picker.command_draft.as_ref().unwrap().revision();
+        assert!(picker.back());
+        assert_eq!(picker.command_draft.as_ref().unwrap().revision(), discard_rev);
+
+        // Device/roster retirement must immediately close ConfigChoice and drop the draft,
+        // never opening or stepping back inside Discard and never retaining stale return targets.
+        picker.retire_device_inputs();
+        assert!(picker.view == View::Browse);
+        assert!(picker.command_draft.is_none());
+        assert!(picker.config_review.is_none());
+        assert!(picker.config_return.is_none());
+        assert!(picker.native_command_return.is_none());
+
+        // Same forced retirement when nested deep inside a subcommand editor page.
+        let saved = NativeCommandProgram {
+            commands: vec![NativeCommand {
+                id: 5, target: NativeTarget::A, activator: NativeActivator::Press,
+                subcommands: vec![NativeTarget::B],
+            }],
+        };
+        let mut nested = command_editor::Draft::new(None, Some(&saved)).unwrap();
+        assert_eq!(nested.choose(command_editor::Row::Main(5)), command_editor::Decision::Continue);
+        assert_eq!(nested.choose(command_editor::Row::OpenSub(5, 0)), command_editor::Decision::Continue);
+        let mut picker = Picker {
+            view: View::ConfigChoice,
+            config_review: Some(make_review()),
+            command_draft: Some(nested),
+            ..Default::default()
+        };
+        picker.retire_device_inputs();
+        assert!(picker.view == View::Browse);
+        assert!(picker.command_draft.is_none());
+        assert!(picker.config_review.is_none());
+        assert!(picker.native_command_return.is_none());
+    }
+
+    #[test]
+    fn m29e_key_draft_cancels_on_action_set_or_target_switch_and_view_leave() {
+        let mut cfg_walk = GameControllerConfig::default();
+        cfg_walk.active_action_set = 0;
+        cfg_walk.action_set_scope = Some(serde_json::json!({"set": "Walk", "index": 0}));
+        let mut cfg_drive = cfg_walk.clone();
+        cfg_drive.active_action_set = 1;
+        cfg_drive.action_set_scope = Some(serde_json::json!({"set": "Drive", "index": 1}));
+
+        let base = LayoutDocument::automatic();
+        let mut edited = base.clone();
+        edited.set_binding(client::Control::A, &client::Output::Pad(client::Control::X));
+        let mut picker = Picker {
+            view: View::KeyBinding(client::Control::A, false),
+            key_base: Some(base.clone()),
+            key_draft: Some(edited.clone()),
+            key_action_set: Some(Picker::key_scope_snapshot(&cfg_walk)),
+            key_endpoint: Some(None),
+            ..Default::default()
+        };
+        assert!(picker.key_scope_matches(&cfg_walk, None));
+        assert!(!picker.key_scope_matches(&cfg_drive, None));
+        // Switching action set cancels the stale key draft without leaving key_return.
+        picker.cancel_stale_key_draft();
+        assert!(picker.view == View::Browse);
+        assert!(picker.key_base.is_none() && picker.key_draft.is_none());
+        assert!(picker.key_action_set.is_none() && picker.key_endpoint.is_none());
+        assert!(picker.key_return.is_none());
+
+        // Switching away from View::KeyBinding clears draft state automatically.
+        let mut picker = Picker {
+            view: View::KeyBinding(client::Control::LB, true),
+            key_base: Some(base.clone()),
+            key_draft: Some(edited.clone()),
+            key_action_set: Some(Picker::key_scope_snapshot(&cfg_walk)),
+            key_endpoint: Some(None),
+            key_failed: true,
+            ..Default::default()
+        };
+        picker.switch(View::Browse);
+        assert!(picker.key_base.is_none() && picker.key_draft.is_none());
+        assert!(picker.key_action_set.is_none() && picker.key_endpoint.is_none());
+        assert!(!picker.key_failed);
+
+        // Device/target retirement closes View::KeyBinding and drops draft and return anchor.
+        let mut picker = Picker {
+            view: View::KeyBinding(client::Control::Up, false),
+            key_base: Some(base),
+            key_draft: Some(edited),
+            key_action_set: Some(Picker::key_scope_snapshot(&cfg_walk)),
+            key_endpoint: Some(None),
+            key_return: Some((client::Control::Up, false)),
+            ..Default::default()
+        };
+        picker.retire_device_inputs();
+        assert!(picker.view == View::Browse);
+        assert!(picker.key_base.is_none() && picker.key_draft.is_none());
+        assert!(picker.key_action_set.is_none() && picker.key_endpoint.is_none());
+        assert!(picker.key_return.is_none());
+
+        // Entering ConfigChoice (e.g. ActionSet switch) drops stale key_return.
+        picker.key_return = Some((client::Control::A, false));
+        picker.switch(View::ConfigChoice);
+        assert!(picker.key_return.is_none());
+    }
+
+    #[test]
+    fn m29e_r5_subcommand_editor_restores_exact_gap9_and_list_row_even_from_timeline() {
+        let mut picker = Picker::default();
+        picker.switch(View::R5(R5Page::Menu));
+        assert_eq!(picker.gap9_menu_row, 0);
+        // Simulate opening Timing (row 6), jumping directly to Sub via gap11::Action::Open(Sub),
+        // then pressing Back: both gap9_menu_row and rear_menu_return must land on Sub (row 5).
+        picker.gap9_menu_row = 6;
+        picker.switch(View::R5(R5Page::Timing));
+        picker.switch(View::R5(R5Page::Sub));
+        assert!(picker.back() && picker.view == View::R5(R5Page::Menu));
+        assert!(picker.rear_menu_return == Some(R5Page::Sub));
+        assert_eq!(picker.gap9_menu_row, 5);
+        let rows = rear_rows(RearKey::R5, R5Page::Menu, R5Program::default());
+        let list_idx = rear_menu_return_row(&rows, picker.rear_menu_return.unwrap()).unwrap();
+        assert!(matches!(rows[list_idx].2, R5Edit::Open(R5Page::Sub)));
+
+        // Every R5 child page maps back to its exact gap9 slot.
+        for (child, expected_slot) in [
+            (R5Page::Trigger, 0usize),
+            (R5Page::Main, 1),
+            (R5Page::Sub, 5),
+            (R5Page::Timing, 6),
+        ] {
+            picker.switch(View::R5(child));
+            assert!(picker.back() && picker.view == View::R5(R5Page::Menu));
+            assert!(picker.rear_menu_return == Some(child));
+            assert_eq!(picker.gap9_menu_row, expected_slot);
+        }
     }
 }
