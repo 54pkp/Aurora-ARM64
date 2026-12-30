@@ -5873,13 +5873,14 @@ mod tests {
         for wanted in [ReceiptField::Name, ReceiptField::AppId] {
             for input in 0..3 {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut panel = receipt_editor_fixture();
                 let mut focus = Focus::default();
                 let theme = ui::Theme::default();
                 let mut time = 1.0;
                 let mut draw = |panel: &mut TechPanel, focus: &mut Focus, dir, press, events| {
                     time += 0.1;
-                    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
                         let keyboard = crate::bigpicture::input::keyboard(ui.ctx(), false);
                         focus.begin_drawer(ui, dir, press || keyboard.contains(&Press::A), |_| false, false);
                         let mut rows = DrawerRows {
@@ -5888,6 +5889,7 @@ mod tests {
                         };
                         panel.receipt_fields(&mut rows, 69);
                     });
+                    textures.finish(&mut out);
                 };
                 draw(&mut panel, &mut focus, None, false, vec![]);
                 if input == 2 {
@@ -5959,12 +5961,13 @@ mod tests {
     fn p08_receipt_physical_events_do_not_reach_qam_or_a_new_text_owner() {
         use egui::{Event, Key, Modifiers};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut panel = receipt_editor_fixture();
         let target = ReceiptTextTarget { owner: 42, view: panel.view_token, receipt: 69, field: ReceiptField::Name };
         let mut edit = ReceiptTextEdit::new(target, panel.rename.clone(), 0);
         let ctrl_a = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
         let key = |k| receipt_key(k, Modifiers::NONE);
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![
                 receipt_key(Key::A, ctrl_a),
                 key(Key::Q), Event::Text("q".into()), key(Key::E), Event::Text("e".into()),
@@ -5981,6 +5984,7 @@ mod tests {
             assert_eq!(edit.keyboard.caret, 1);
             assert!(edit.physical_events.is_empty());
         });
+        textures.finish(&mut out);
         assert_eq!(panel.rename, "Initial");
         panel.text_edit = Some(edit);
         assert_eq!(panel.finish_text(42, true), Some(ReceiptField::Name.id()));
@@ -5988,7 +5992,7 @@ mod tests {
         assert_eq!(panel.receipts.issued[&69].name, "Initial");
 
         let mut edit = ReceiptTextEdit::new(target, "No write".into(), 0);
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: vec![key(Key::Escape), Event::Text("stale".into())], ..Default::default()
         }, |ui| {
             capture_receipt_text_keys(ui.ctx(), Some(&mut edit));
@@ -5996,6 +6000,7 @@ mod tests {
             assert_eq!(edit.frame(ui, ui.max_rect(), 1.0, &ui::Theme::default(), 2.0), Some(false));
             assert!(crate::bigpicture::input::keyboard(ui.ctx(), false).is_empty());
         });
+        textures.finish(&mut out);
         panel.text_edit = Some(edit);
         assert_eq!(panel.finish_text(42, false), Some(ReceiptField::Name.id()));
         assert_eq!(panel.rename, "qe");
@@ -6021,12 +6026,13 @@ mod tests {
             assert_eq!(tech.receipts.issued[&69].appids, std::collections::BTreeSet::from([570]));
         }
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut panel = Panel::default();
         let mut tech = receipt_editor_fixture();
         let target = ReceiptTextTarget { owner: 42, view: tech.view_token, receipt: 69, field: ReceiptField::Name };
         tech.text_edit = Some(ReceiptTextEdit::new(target, "Reject".into(), 0));
         panel.tech_review = Some(tech);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             // The shared call sites pass no owner on seat/window blur or a
             // higher-priority sheet. Still consume the old frame.
             assert!(panel.capture_receipt_text(ui.ctx(), None, false));
@@ -6034,13 +6040,15 @@ mod tests {
             assert_eq!(panel.tech_review.as_ref().unwrap().rename, "Initial");
             assert!(!panel.capture_receipt_text(ui.ctx(), None, false));
         });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn p08_non_receipt_input_is_left_for_existing_host_and_qam_mapping() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut panel = Panel::default();
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             events: [egui::Key::Q, egui::Key::E].into_iter()
                 .map(|k| receipt_key(k, egui::Modifiers::NONE)).collect(),
             ..Default::default()
@@ -6048,6 +6056,7 @@ mod tests {
             assert!(!panel.capture_receipt_text(ui.ctx(), Some(42), false));
             assert_eq!(crate::bigpicture::input::keyboard(ui.ctx(), false), [Press::Lb, Press::Rb]);
         });
+        textures.finish(&mut out);
     }
 
     const W21_LOADER_LABEL: &str = "Decky Loader v3.3.1";
@@ -6240,15 +6249,17 @@ mod tests {
         plugin.version = Some(version.into());
         for (width, scale) in [(360.0, 1.0), (420.0, 1.25), (300.0, 1.2)] {
             let ctx = wave10_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 360.0));
             let mut focus = Focus::default();
             let theme = ui::Theme::default();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: size,
                     span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
                 assert!(!plugin_row(&mut rows, &plugin, true, &mut RowMetrics::default()));
             });
+            textures.finish(&mut out);
             // G2 (RE-2): Steam root picker renders compact single-row 46px flat rows
             // with full unelided plugin name and no version/status clutter.
             let hit = ctx.read_response(plugin_id(&plugin)).expect("steam plugin row").interact_rect;
@@ -6263,12 +6274,13 @@ mod tests {
                 egui::Shape::Text(t) if t.galley.text() == version || t.galley.text() == t!("Loaded"))));
 
             // AuroraDefault retains full 70px two-line row with both name and version.
-            let out_aurora = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+            let mut out_aurora = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, false, |_| false, true);
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: size,
                     span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
                 assert!(!plugin_row(&mut rows, &plugin, false, &mut RowMetrics::default()));
             });
+            textures.finish(&mut out_aurora);
             assert!(out_aurora.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.text() == name)));
             assert!(out_aurora.shapes.iter().any(|shape| matches!(&shape.shape,
@@ -7395,6 +7407,7 @@ mod tests {
 
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let ctx = wave10_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 320.0));
             let theme = ui::Theme::default();
             let plugin = loaded_plugin("Restored");
@@ -7406,7 +7419,7 @@ mod tests {
 
             for expected_hit in [false, true] {
                 let mut activated = false;
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                     section.focus.begin_drawer(ui, None, true, |_| false, false);
                     let mut rows = DrawerRows {
                         ui, theme: &theme, focus: &mut section.focus, clip: viewport,
@@ -7419,6 +7432,7 @@ mod tests {
                         steam_plugin_row(body, &plugin, &mut RowMetrics { quarantined: Some(false) })
                     });
                 });
+                textures.finish(&mut out);
                 assert_eq!(activated, expected_hit, "scale {scale}");
                 assert_eq!(section.focus.current, Some(id));
                 let sticky = super::super::take_steam_sticky_header(&ctx).unwrap();
@@ -7632,10 +7646,11 @@ mod tests {
         for lang in i18n::Lang::ALL {
             crate::builtin::with_language(lang, || {
                 let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
                 let mut focus = Focus::default();
                 let theme = ui::Theme::default();
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
                     focus.begin_drawer(ui, None, false, |_| false, true);
                     let mut rows = DrawerRows {
                         ui, theme: &theme, focus: &mut focus, clip: size, span: size.x_range(),
@@ -7643,6 +7658,7 @@ mod tests {
                     };
                     assert!(quarantine_view(&mut rows, &plugin, health, None, false).is_none());
                 });
+                textures.finish(&mut out);
                 let notice = i18n::tr(health_guard::QUARANTINE_NOTICE_KEY);
                 let retry = t!("Retry (un-quarantine)");
                 let counts = t!(
@@ -8199,6 +8215,7 @@ mod tests {
         ] {
             crate::builtin::with_language(lang, || {
                 let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let theme = ui::Theme::default();
                 let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(420.0, 720.0));
                 let mut focus = Focus::default();
@@ -8206,7 +8223,7 @@ mod tests {
 
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 paint::qa_begin_frame(true);
-                let _ = ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(viewport),
                         ..Default::default()
@@ -8243,6 +8260,7 @@ mod tests {
                         );
                     },
                 );
+                textures.finish(&mut out);
 
                 // Every Decky root header icon button resolves to its exact localized QA label.
                 for (key, expected) in [
