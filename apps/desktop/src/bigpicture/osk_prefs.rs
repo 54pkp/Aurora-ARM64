@@ -137,11 +137,16 @@ pub enum OskInputLanguage {
     DeDeQwertz,
     FrFrAzerty,
     EsEsQwerty,
+    DaDkQwerty,
+    NbNoQwerty,
+    SvSeQwerty,
+    FiFiQwerty,
 }
 
 impl OskInputLanguage {
-    pub const ALL: [Self; 6] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu,
-        Self::DeDeQwertz, Self::FrFrAzerty, Self::EsEsQwerty];
+    pub const ALL: [Self; 10] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu,
+        Self::DeDeQwertz, Self::FrFrAzerty, Self::EsEsQwerty,
+        Self::DaDkQwerty, Self::NbNoQwerty, Self::SvSeQwerty, Self::FiFiQwerty];
 
     pub const fn bcp47(self) -> &'static str {
         match self {
@@ -151,6 +156,10 @@ impl OskInputLanguage {
             Self::DeDeQwertz => "de-DE",
             Self::FrFrAzerty => "fr-FR",
             Self::EsEsQwerty => "es-ES",
+            Self::DaDkQwerty => "da-DK",
+            Self::NbNoQwerty => "nb-NO",
+            Self::SvSeQwerty => "sv-SE",
+            Self::FiFiQwerty => "fi-FI",
         }
     }
 
@@ -162,16 +171,24 @@ impl OskInputLanguage {
             Self::DeDeQwertz => "DE",
             Self::FrFrAzerty => "FR",
             Self::EsEsQwerty => "ES",
+            Self::DaDkQwerty => "DA",
+            Self::NbNoQwerty => "NB",
+            Self::SvSeQwerty => "SV",
+            Self::FiFiQwerty => "FI",
         }
     }
 
-    /// These three new direct layouts use their native self-names in every
+    /// The European direct layouts use their native self-names in every
     /// UI locale. Existing translated layout names retain their exact keys.
     pub const fn native_name(self) -> Option<&'static str> {
         match self {
             Self::DeDeQwertz => Some("Deutsch (QWERTZ)"),
             Self::FrFrAzerty => Some("Français (AZERTY)"),
             Self::EsEsQwerty => Some("Español (QWERTY)"),
+            Self::DaDkQwerty => Some("Dansk (QWERTY)"),
+            Self::NbNoQwerty => Some("Norsk bokmål (QWERTY)"),
+            Self::SvSeQwerty => Some("Svenska (QWERTY)"),
+            Self::FiFiQwerty => Some("Suomi (QWERTY)"),
             _ => None,
         }
     }
@@ -184,6 +201,10 @@ impl OskInputLanguage {
             Self::DeDeQwertz => "Deutsch (QWERTZ)",
             Self::FrFrAzerty => "Français (AZERTY)",
             Self::EsEsQwerty => "Español (QWERTY)",
+            Self::DaDkQwerty => "Dansk (QWERTY)",
+            Self::NbNoQwerty => "Norsk bokmål (QWERTY)",
+            Self::SvSeQwerty => "Svenska (QWERTY)",
+            Self::FiFiQwerty => "Suomi (QWERTY)",
         }
     }
 
@@ -810,7 +831,7 @@ mod tests {
         assert_eq!(unknown.current_layout, None);
         assert_eq!(OskPreferences::from_json(r#"{"position":"DockTop"}"#).enabled_languages,
                    OskPreferences::default_enabled_languages());
-        for layout in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+        for layout in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             for lang in i18n::Lang::ALL {
                 assert_eq!(layout.display_name(lang), layout.native_name().unwrap());
                 assert!(!layout.bcp47().is_empty() && !layout.short_label().is_empty());
@@ -1077,4 +1098,38 @@ fn w52_layout_set_confirmed_uses_isolated_file_and_keeps_external_fields_on_conf
     std::fs::write(&path,"{bad").unwrap();
     assert!(OskPreferences::save_layout_set_confirmed_at(&path,&next,&before).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(),"{bad");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_nordic_layout_opt_in_exact_isolated_readback_and_globe_preserve_legacy() {
+    use OskInputLanguage::*;
+    assert_eq!(&OskInputLanguage::ALL[..6], &[ZhCnPinyin, EnUsQwerty, RuRu, DeDeQwertz, FrFrAzerty, EsEsQwerty]);
+    let nordic = [DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty];
+    assert_eq!(&OskInputLanguage::ALL[6..], &nordic);
+    assert_eq!(nordic.map(OskInputLanguage::bcp47), ["da-DK", "nb-NO", "sv-SE", "fi-FI"]);
+    assert_eq!(nordic.map(OskInputLanguage::short_label), ["DA", "NB", "SV", "FI"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let raw = r#"{"enabled_languages":["ZhCnPinyin","EnUsQwerty"],"current_layout":"EnUsQwerty","opacity_pct":88,"future":{"retain":true}}"#;
+    std::fs::write(&path, raw).unwrap();
+    let before = OskPreferences::try_from_json(raw).unwrap();
+    assert_eq!(before.enabled_languages, OskPreferences::default_enabled_languages());
+    let mut next = before.clone();
+    for lang in nordic { next.enable_language(lang); }
+    assert_eq!(&next.enabled_languages[2..], &nordic);
+    assert!(next.select_layout(DaDkQwerty));
+    OskPreferences::save_layout_set_confirmed_at(&path, &before, &next).unwrap();
+    for lang in [NbNoQwerty, SvSeQwerty, FiFiQwerty, DaDkQwerty] {
+        let old = next.clone();
+        next = OskPreferences::save_globe_layout_confirmed_at(&path, &old, lang).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(next.confirms_exact_readback(&disk));
+        assert_eq!(next.current_layout, Some(lang));
+        assert_eq!(next.selected_layout_for_field(false), Some(lang));
+        assert_eq!(next.enabled_languages, old.enabled_languages);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap()["future"], serde_json::json!({"retain":true}));
+        assert_eq!(next.opacity_pct, 88);
+        assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &old, lang).is_err());
+    }
 }

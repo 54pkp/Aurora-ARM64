@@ -57,6 +57,44 @@ const ES: Matrix = Matrix {
         ("n", "N"), ("m", "M"), (",", ";"), (".", ":"), ("-", "_")],
 };
 
+
+// Public Nordic QWERTY conventions projected into the existing virtual
+// matrix. The Danish/Norwegian home-row orders are intentionally different;
+// Swedish and Finnish share faces, not their persisted layout identity.
+const NORDIC_Q: [(&str, &str, f32); 13] = weighted([
+    ("q", "Q"), ("w", "W"), ("e", "E"), ("r", "R"), ("t", "T"),
+    ("y", "Y"), ("u", "U"), ("i", "I"), ("o", "O"), ("p", "P"),
+    ("å", "Å"), ("¨", "^"), ("'", "*"),
+]);
+const NORDIC_Z: [Pair; 10] = [
+    ("z", "Z"), ("x", "X"), ("c", "C"), ("v", "V"), ("b", "B"),
+    ("n", "N"), ("m", "M"), (",", ";"), (".", ":"), ("-", "_"),
+];
+const DK: Matrix = Matrix {
+    row0: [("½", "§"), ("1", "!"), ("2", "\""), ("3", "#"), ("4", "¤"), ("5", "%"),
+        ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("+", "?"), ("´", "`")],
+    row1: NORDIC_Q,
+    row2: [("a", "A"), ("s", "S"), ("d", "D"), ("f", "F"), ("g", "G"),
+        ("h", "H"), ("j", "J"), ("k", "K"), ("l", "L"), ("æ", "Æ"), ("ø", "Ø")],
+    row3: NORDIC_Z,
+};
+const NO: Matrix = Matrix {
+    row0: [("|", "§"), ("1", "!"), ("2", "\""), ("3", "#"), ("4", "¤"), ("5", "%"),
+        ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("+", "?"), ("\\", "`")],
+    row1: NORDIC_Q,
+    row2: [("a", "A"), ("s", "S"), ("d", "D"), ("f", "F"), ("g", "G"),
+        ("h", "H"), ("j", "J"), ("k", "K"), ("l", "L"), ("ø", "Ø"), ("æ", "Æ")],
+    row3: NORDIC_Z,
+};
+const SE_FI: Matrix = Matrix {
+    row0: [("§", "½"), ("1", "!"), ("2", "\""), ("3", "#"), ("4", "¤"), ("5", "%"),
+        ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("+", "?"), ("´", "`")],
+    row1: NORDIC_Q,
+    row2: [("a", "A"), ("s", "S"), ("d", "D"), ("f", "F"), ("g", "G"),
+        ("h", "H"), ("j", "J"), ("k", "K"), ("l", "L"), ("ö", "Ö"), ("ä", "Ä")],
+    row3: NORDIC_Z,
+};
+
 // Keep the 3×8 symbol panel and its ten digit positions. The remaining
 // cells cover every ASCII punctuation character absent from any of these
 // layouts, plus the two common European currency symbols. Both native surfaces
@@ -67,8 +105,25 @@ pub(super) const SYMBOLS: [[char; 8]; 3] = [
     ['1', '2', '3', '#', '~', '`', '€', '£'],
 ];
 
-pub(super) fn compact_symbols() -> [String; 4] {
-    let chars: Vec<_> = SYMBOLS.into_iter().flatten().collect();
+
+// Nordic Shift+4 emits ¤; keep $ reachable without changing the older
+// layouts or the shared 24-cell surface.
+const NORDIC_SYMBOLS: [[char; 8]; 3] = [
+    ['7', '8', '9', '0', '<', '>', '[', ']'],
+    ['4', '5', '6', '{', '}', '\\', '|', '@'],
+    ['1', '2', '3', '$', '~', '`', '€', '£'],
+];
+
+pub(super) fn symbols(lang: OskInputLanguage) -> &'static [[char; 8]; 3] {
+    match lang {
+        OskInputLanguage::DaDkQwerty | OskInputLanguage::NbNoQwerty
+        | OskInputLanguage::SvSeQwerty | OskInputLanguage::FiFiQwerty => &NORDIC_SYMBOLS,
+        _ => &SYMBOLS,
+    }
+}
+
+pub(super) fn compact_symbols(lang: OskInputLanguage) -> [String; 4] {
+    let chars: Vec<_> = symbols(lang).iter().flatten().copied().collect();
     std::array::from_fn(|i| chars[i * 6..(i + 1) * 6].iter().collect())
 }
 
@@ -77,6 +132,9 @@ pub(super) fn matrix(lang: OskInputLanguage) -> Option<&'static Matrix> {
         OskInputLanguage::DeDeQwertz => Some(&DE),
         OskInputLanguage::FrFrAzerty => Some(&FR),
         OskInputLanguage::EsEsQwerty => Some(&ES),
+        OskInputLanguage::DaDkQwerty => Some(&DK),
+        OskInputLanguage::NbNoQwerty => Some(&NO),
+        OskInputLanguage::SvSeQwerty | OskInputLanguage::FiFiQwerty => Some(&SE_FI),
         _ => None,
     }
 }
@@ -105,7 +163,7 @@ mod tests {
 
     #[test]
     fn w52_native_direct_matrix_dimensions_cases_and_symbols() {
-        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             let matrix = matrix(lang).unwrap();
             for (shift, caps) in [(false, false), (true, false), (false, true), (true, true)] {
                 let rows = matrix.compact_rows(shift, caps);
@@ -116,11 +174,11 @@ mod tests {
             assert!(('a'..='z').all(|ch| base.contains(ch)), "{lang:?}");
             let shifted = matrix.compact_rows(true, false).concat();
             assert!(('0'..='9').all(|ch| base.contains(ch) || shifted.contains(ch)), "{lang:?}");
-            let symbols = compact_symbols().concat();
-            assert_eq!(symbols.chars().count(), 24);
-            assert!(SYMBOLS.into_iter().flatten().all(|ch| symbols.contains(ch)));
+            let rendered = compact_symbols(lang).concat();
+            assert_eq!(rendered.chars().count(), 24);
+            assert!(symbols(lang).iter().flatten().all(|&ch| rendered.contains(ch)));
             assert!(('!'..='~').filter(|ch| ch.is_ascii_punctuation())
-                .all(|ch| base.contains(ch) || shifted.contains(ch) || symbols.contains(ch)), "{lang:?}");
+                .all(|ch| base.contains(ch) || shifted.contains(ch) || rendered.contains(ch)), "{lang:?}");
         }
         assert_eq!(matrix(DeDeQwertz).unwrap().compact_rows(false, false)[1], "qwertzuiopü+#");
         assert_eq!(matrix(FrFrAzerty).unwrap().compact_rows(false, false)[1], "azertyuiop^$*");
@@ -130,6 +188,32 @@ mod tests {
         assert_eq!(legends("ñ", "Ñ", false, true).0, "Ñ");
         assert_eq!(legends("ñ", "Ñ", true, true).0, "ñ");
         assert_eq!(legends("ß", "?", false, true).0, "ẞ");
+    }
+
+    #[test]
+    fn w52_nordic_direct_rows_have_native_order_cases_and_currency() {
+        for (lang, home, upper) in [
+            (DaDkQwerty, "asdfghjklæø", "ASDFGHJKLÆØ"),
+            (NbNoQwerty, "asdfghjkløæ", "ASDFGHJKLØÆ"),
+            (SvSeQwerty, "asdfghjklöä", "ASDFGHJKLÖÄ"),
+            (FiFiQwerty, "asdfghjklöä", "ASDFGHJKLÖÄ"),
+        ] {
+            let m = matrix(lang).unwrap();
+            let base = m.compact_rows(false, false);
+            let shift = m.compact_rows(true, false);
+            assert_eq!(&base[1], "qwertyuiopå¨'");
+            assert_eq!(&base[2], home);
+            assert_eq!(&shift[2], upper);
+            assert_eq!(&m.compact_rows(false, true)[2], upper);
+            assert_eq!(&m.compact_rows(true, true)[2], home);
+            assert_eq!(shift[1].chars().nth(10), Some('Å'));
+            assert_eq!(shift[0].chars().nth(4), Some('¤'));
+            assert!(compact_symbols(lang).concat().contains('$'));
+            assert_eq!(m.compact_rows(false, true)[0], base[0]);
+        }
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+            assert_eq!(symbols(lang), &SYMBOLS);
+        }
     }
 }
 
