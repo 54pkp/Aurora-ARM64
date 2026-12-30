@@ -109,9 +109,24 @@ pub(crate) const MAX_PAD_RESCAN_ATTEMPTS: usize = 4;
 #[cfg(test)]
 pub(crate) const BTN_A: u32 = 1 << 0;
 #[cfg(test)]
+pub(crate) const BTN_B: u32 = 1 << 1;
+#[cfg(test)]
 pub(crate) const BTN_X: u32 = 1 << 2;
 #[cfg(test)]
+pub(crate) const BTN_LB: u32 = 1 << 4;
+#[cfg(test)]
 pub(crate) const BTN_GUIDE: u32 = 1 << 10;
+
+/// Analog trigger press/release hysteresis thresholds for post-wake per-source
+/// input reconstruction and Guide+trigger long-press gating.
+#[cfg(test)]
+pub(crate) const TRIGGER_PRESS_THRESHOLD: f32 = 0.5;
+#[cfg(test)]
+pub(crate) const TRIGGER_RELEASE_THRESHOLD: f32 = 0.15;
+
+/// Minimum continuous hold duration for a fresh `Guide + LT/RT` long-press.
+#[cfg(test)]
+pub(crate) const GUIDE_TRIGGER_LONG_PRESS: Duration = Duration::from_millis(350);
 
 /// Structural invariant: Aurora never toggles DPMS or output power on Odin 3 DSI.
 pub(crate) const ALLOW_USERLAND_DPMS_TOGGLE: bool = false;
@@ -316,6 +331,40 @@ pub(crate) struct FilteredControllerInput {
     pub fresh_presses_mask: u32,
     pub guide_chord_buttons: u32,
     pub suppressed_mask: u32,
+}
+
+/// Digital left/right analog trigger state derived with press/release hysteresis.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TriggerMask {
+    pub left: bool,
+    pub right: bool,
+}
+
+/// One physical/logical controller source sample fed into post-wake per-source
+/// input reconstruction.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SourcePadInput {
+    pub device_id: String,
+    pub raw_buttons_mask: u32,
+    pub lt: f32,
+    pub rt: f32,
+}
+
+/// Filtered output for one controller source across suspend/wake boundaries.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FilteredSourceInput {
+    pub effective_held_mask: u32,
+    pub fresh_presses_mask: u32,
+    pub guide_chord_buttons: u32,
+    pub suppressed_mask: u32,
+    pub effective_triggers: TriggerMask,
+    pub fresh_triggers: TriggerMask,
+    pub suppressed_triggers: TriggerMask,
+    pub guide_trigger_long_press: TriggerMask,
+    pub baseline_only: bool,
 }
 
 /// Physical/virtual transport of a connected controller.
@@ -707,51 +756,347 @@ enum ReconnectStep {
     Exhausted,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+struct SourceControllerState {
+    effective_held_mask: u32,
+    awaiting_release_mask: u32,
+    last_raw_mask: u32,
+    effective_lt: bool,
+    effective_rt: bool,
+    awaiting_lt_release: bool,
+    awaiting_rt_release: bool,
+    last_raw_lt: bool,
+    last_raw_rt: bool,
+    guide_chord_armed: bool,
+    guide_lt_hold_started: Option<Instant>,
+    guide_rt_hold_started: Option<Instant>,
+    #[cfg(test)]
+    guide_lt_hold_fired: bool,
+    #[cfg(test)]
+    guide_rt_hold_fired: bool,
+    #[cfg(test)]
+    needs_post_wake_baseline: bool,
+}
+
+impl SourceControllerState {
+    fn clear_for_boundary(&mut self) -> (u32, bool, u32) {
+        let cleared = self.effective_held_mask;
+        let disarmed = self.guide_chord_armed
+            || self.guide_lt_hold_started.is_some()
+            || self.guide_rt_hold_started.is_some();
+        self.awaiting_release_mask |= self.effective_held_mask | self.last_raw_mask;
+        self.awaiting_lt_release |= self.effective_lt | self.last_raw_lt;
+        self.awaiting_rt_release |= self.effective_rt | self.last_raw_rt;
+        self.effective_held_mask = 0;
+        self.effective_lt = false;
+        self.effective_rt = false;
+        self.guide_chord_armed = false;
+        self.guide_lt_hold_started = None;
+        self.guide_rt_hold_started = None;
+        #[cfg(test)]
+        {
+            self.guide_lt_hold_fired = false;
+            self.guide_rt_hold_fired = false;
+        }
+        (cleared, disarmed, self.awaiting_release_mask)
+    }
+
+    #[cfg(test)]
+    fn has_pending_release(&self) -> bool {
+        self.awaiting_release_mask != 0 || self.awaiting_lt_release || self.awaiting_rt_release
+    }
+
+    #[cfg(test)]
+    fn observe(
+        &mut self,
+        sample: &SourcePadInput,
+        now: Instant,
+        sleeping: bool,
+        baseline_only: bool,
+    ) -> FilteredSourceInput {
+        let raw_lt = if self.last_raw_lt || self.awaiting_lt_release {
+            sample.lt > TRIGGER_RELEASE_THRESHOLD
+        } else {
+            sample.lt >= TRIGGER_PRESS_THRESHOLD
+        };
+        let raw_rt = if self.last_raw_rt || self.awaiting_rt_release {
+            sample.rt > TRIGGER_RELEASE_THRESHOLD
+        } else {
+            sample.rt >= TRIGGER_PRESS_THRESHOLD
+        };
+        self.last_raw_mask = sample.raw_buttons_mask;
+        self.last_raw_lt = raw_lt;
+        self.last_raw_rt = raw_rt;
+
+        if sleeping {
+            self.awaiting_release_mask |= sample.raw_buttons_mask | self.effective_held_mask;
+            self.awaiting_lt_release |= raw_lt | self.effective_lt;
+            self.awaiting_rt_release |= raw_rt | self.effective_rt;
+            self.effective_held_mask = 0;
+            self.effective_lt = false;
+            self.effective_rt = false;
+            self.guide_chord_armed = false;
+            self.guide_lt_hold_started = None;
+            self.guide_rt_hold_started = None;
+            self.guide_lt_hold_fired = false;
+            self.guide_rt_hold_fired = false;
+            return FilteredSourceInput {
+                suppressed_mask: sample.raw_buttons_mask & self.awaiting_release_mask,
+                suppressed_triggers: TriggerMask {
+                    left: raw_lt && self.awaiting_lt_release,
+                    right: raw_rt && self.awaiting_rt_release,
+                },
+                baseline_only: true,
+                ..Default::default()
+            };
+        }
+
+        if baseline_only || self.needs_post_wake_baseline {
+            self.needs_post_wake_baseline = false;
+            self.awaiting_release_mask |= sample.raw_buttons_mask | self.effective_held_mask;
+            self.awaiting_lt_release |= raw_lt | self.effective_lt;
+            self.awaiting_rt_release |= raw_rt | self.effective_rt;
+            self.effective_held_mask = 0;
+            self.effective_lt = false;
+            self.effective_rt = false;
+            self.guide_chord_armed = false;
+            self.guide_lt_hold_started = None;
+            self.guide_rt_hold_started = None;
+            self.guide_lt_hold_fired = false;
+            self.guide_rt_hold_fired = false;
+            return FilteredSourceInput {
+                suppressed_mask: sample.raw_buttons_mask & self.awaiting_release_mask,
+                suppressed_triggers: TriggerMask {
+                    left: raw_lt && self.awaiting_lt_release,
+                    right: raw_rt && self.awaiting_rt_release,
+                },
+                baseline_only: true,
+                ..Default::default()
+            };
+        }
+
+        // Lift per-control release fences only on an actual physical release.
+        self.awaiting_release_mask &= sample.raw_buttons_mask;
+        self.awaiting_lt_release &= raw_lt;
+        self.awaiting_rt_release &= raw_rt;
+
+        // While Guide from pre-sleep is still unreleased on this source, never
+        // allow a Guide chord partner or trigger to turn into a bare press or
+        // phantom Guide+trigger long-press even if Guide lifts first.
+        if self.awaiting_release_mask & BTN_GUIDE != 0 {
+            self.awaiting_release_mask |= sample.raw_buttons_mask & (BTN_A | BTN_X | BTN_LB);
+            self.awaiting_lt_release |= raw_lt;
+            self.awaiting_rt_release |= raw_rt;
+        }
+
+        let suppressed_mask = sample.raw_buttons_mask & self.awaiting_release_mask;
+        let allowed_mask = sample.raw_buttons_mask & !self.awaiting_release_mask;
+        let fresh_presses_mask = allowed_mask & !self.effective_held_mask;
+        self.effective_held_mask = allowed_mask;
+
+        let suppressed_lt = raw_lt && self.awaiting_lt_release;
+        let suppressed_rt = raw_rt && self.awaiting_rt_release;
+        let allowed_lt = raw_lt && !self.awaiting_lt_release;
+        let allowed_rt = raw_rt && !self.awaiting_rt_release;
+        let fresh_lt = allowed_lt && !self.effective_lt;
+        let fresh_rt = allowed_rt && !self.effective_rt;
+        self.effective_lt = allowed_lt;
+        self.effective_rt = allowed_rt;
+
+        if fresh_presses_mask & BTN_GUIDE != 0 {
+            self.guide_chord_armed = true;
+        }
+        if allowed_mask & BTN_GUIDE == 0 {
+            self.guide_chord_armed = false;
+            self.guide_lt_hold_started = None;
+            self.guide_rt_hold_started = None;
+            self.guide_lt_hold_fired = false;
+            self.guide_rt_hold_fired = false;
+        }
+
+        let guide_active = self.guide_chord_armed && (allowed_mask & BTN_GUIDE != 0);
+        let guide_chord_buttons = if guide_active {
+            fresh_presses_mask & !BTN_GUIDE
+        } else {
+            0
+        };
+
+        let step_trigger_hold = |allowed: bool,
+                                 fresh: bool,
+                                 started: &mut Option<Instant>,
+                                 fired: &mut bool|
+         -> bool {
+            if guide_active && allowed {
+                if started.is_none() && fresh {
+                    *started = Some(now);
+                    *fired = false;
+                }
+                if let Some(since) = *started
+                    && !*fired
+                    && now.saturating_duration_since(since) >= GUIDE_TRIGGER_LONG_PRESS
+                {
+                    *fired = true;
+                    return true;
+                }
+                false
+            } else {
+                *started = None;
+                *fired = false;
+                false
+            }
+        };
+
+        let long_lt = step_trigger_hold(
+            allowed_lt,
+            fresh_lt,
+            &mut self.guide_lt_hold_started,
+            &mut self.guide_lt_hold_fired,
+        );
+        let long_rt = step_trigger_hold(
+            allowed_rt,
+            fresh_rt,
+            &mut self.guide_rt_hold_started,
+            &mut self.guide_rt_hold_fired,
+        );
+
+        FilteredSourceInput {
+            effective_held_mask: allowed_mask,
+            fresh_presses_mask,
+            guide_chord_buttons,
+            suppressed_mask,
+            effective_triggers: TriggerMask {
+                left: allowed_lt,
+                right: allowed_rt,
+            },
+            fresh_triggers: TriggerMask {
+                left: fresh_lt,
+                right: fresh_rt,
+            },
+            suppressed_triggers: TriggerMask {
+                left: suppressed_lt,
+                right: suppressed_rt,
+            },
+            guide_trigger_long_press: TriggerMask {
+                left: long_lt,
+                right: long_rt,
+            },
+            baseline_only: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct ControllerGuard {
     effective_held_mask: u32,
     awaiting_release_mask: u32,
     guide_chord_armed: bool,
     last_reset: ControllerSleepReset,
+    sources: std::collections::BTreeMap<String, SourceControllerState>,
+    #[cfg(test)]
+    wake_continuity_active: bool,
 }
 
 impl ControllerGuard {
+    fn register_known_source(&mut self, device_id: &str) {
+        if device_id.trim().is_empty() {
+            return;
+        }
+        self.sources.entry(device_id.to_owned()).or_default();
+    }
+
+    fn retire_continuity(&mut self) {
+        #[cfg(test)]
+        {
+            self.wake_continuity_active = true;
+            for src in self.sources.values_mut() {
+                src.needs_post_wake_baseline = true;
+            }
+        }
+    }
+
     fn clear_for_sleep_entry(&mut self) -> ControllerSleepReset {
-        let cleared = self.effective_held_mask;
-        let disarmed = self.guide_chord_armed;
+        #[cfg(test)]
+        {
+            self.wake_continuity_active = true;
+        }
+        let mut cleared = self.effective_held_mask;
+        let mut disarmed = self.guide_chord_armed;
         self.awaiting_release_mask |= cleared;
         self.effective_held_mask = 0;
         self.guide_chord_armed = false;
+        let mut awaiting = self.awaiting_release_mask;
+        for src in self.sources.values_mut() {
+            let (c, d, a) = src.clear_for_boundary();
+            cleared |= c;
+            disarmed |= d;
+            awaiting |= a;
+        }
         let reset = ControllerSleepReset {
             cleared_buttons_mask: cleared,
             disarmed_chord: disarmed,
-            awaiting_release_mask: self.awaiting_release_mask,
+            awaiting_release_mask: awaiting,
         };
         self.last_reset = reset;
         reset
     }
 
     fn clear_for_wake_boundary(&mut self, fresh_cycle: bool) -> ControllerSleepReset {
-        let cleared = self.effective_held_mask;
-        let disarmed = self.guide_chord_armed;
+        #[cfg(test)]
+        {
+            self.wake_continuity_active = true;
+        }
+        let mut cleared = self.effective_held_mask;
+        let mut disarmed = self.guide_chord_armed;
         self.awaiting_release_mask |= cleared;
         self.effective_held_mask = 0;
         self.guide_chord_armed = false;
+        let mut awaiting = self.awaiting_release_mask;
+        for src in self.sources.values_mut() {
+            let (c, d, a) = src.clear_for_boundary();
+            cleared |= c;
+            disarmed |= d;
+            awaiting |= a;
+        }
         let reset = if fresh_cycle {
             ControllerSleepReset {
                 cleared_buttons_mask: cleared,
                 disarmed_chord: disarmed,
-                awaiting_release_mask: self.awaiting_release_mask,
+                awaiting_release_mask: awaiting,
             }
         } else {
             ControllerSleepReset {
                 cleared_buttons_mask: self.last_reset.cleared_buttons_mask | cleared,
                 disarmed_chord: self.last_reset.disarmed_chord || disarmed,
-                awaiting_release_mask: self.awaiting_release_mask,
+                awaiting_release_mask: awaiting,
             }
         };
         self.last_reset = reset;
         reset
+    }
+
+    #[cfg(test)]
+    fn any_awaiting_release(&self) -> bool {
+        self.awaiting_release_mask != 0
+            || self.sources.values().any(SourceControllerState::has_pending_release)
+    }
+
+    #[cfg(test)]
+    fn observe_source(
+        &mut self,
+        sample: &SourcePadInput,
+        now: Instant,
+        sleeping: bool,
+        baseline_only: bool,
+    ) -> FilteredSourceInput {
+        let needs_baseline = self.wake_continuity_active;
+        let entry = self
+            .sources
+            .entry(sample.device_id.clone())
+            .or_insert_with(|| SourceControllerState {
+                needs_post_wake_baseline: needs_baseline,
+                ..Default::default()
+            });
+        entry.observe(sample, now, sleeping, baseline_only)
     }
 
     #[cfg(test)]
@@ -853,6 +1198,59 @@ impl PadRebindReconciler {
         observed: &[PadDeviceSnapshot],
     ) -> Vec<PadSlotBinding> {
         assign_pad_slots(previous, observed)
+    }
+
+    /// Snapshot connected pad bindings when a consecutive second suspend occurs
+    /// before the previous wake's pad rebind settled. Keeps unresolved pre-sleep
+    /// slot reservations intact so late BT/USB pads cannot swap slots after Wake #2.
+    fn begin_sleep_preserving_pending(
+        &self,
+        observed: &[PadDeviceSnapshot],
+    ) -> Vec<PadSlotBinding> {
+        let mut used = [false; 256];
+        let mut bindings = Vec::new();
+        for prev in &self.reservations {
+            if used[usize::from(prev.slot)] {
+                continue;
+            }
+            used[usize::from(prev.slot)] = true;
+            let transport = observed
+                .iter()
+                .find(|p| {
+                    p.connected
+                        && !p.device_id.trim().is_empty()
+                        && p.device_id == prev.device_id
+                })
+                .map_or(prev.transport, |p| p.transport);
+            bindings.push(PadSlotBinding {
+                slot: prev.slot,
+                device_id: prev.device_id.clone(),
+                transport,
+            });
+        }
+        let mut free = used
+            .iter()
+            .enumerate()
+            .filter(|(_, occupied)| !**occupied)
+            .map(|(n, _)| n as u8);
+        for pad in observed
+            .iter()
+            .filter(|p| p.connected && !p.device_id.trim().is_empty())
+        {
+            if bindings.iter().any(|b| b.device_id == pad.device_id) {
+                continue;
+            }
+            let Some(slot) = free.next() else {
+                break;
+            };
+            bindings.push(PadSlotBinding {
+                slot,
+                device_id: pad.device_id.clone(),
+                transport: pad.transport,
+            });
+        }
+        bindings.sort_unstable_by_key(|b| b.slot);
+        bindings
     }
 
     fn new(now: Instant, pre_sleep_bindings: Vec<PadSlotBinding>) -> Self {
@@ -1612,6 +2010,12 @@ impl Recovery {
     /// reconnection preserves slot bindings cleanly.
     pub(crate) fn observe_connected_pads(&mut self, pads: &[PadDeviceSnapshot]) {
         if self.phase != Phase::Sleeping && self.pad_rebind.is_none() {
+            for pad in pads
+                .iter()
+                .filter(|p| p.connected && !p.device_id.trim().is_empty())
+            {
+                self.controller.register_known_source(&pad.device_id);
+            }
             self.pad_bindings = assign_pad_slots(&self.pad_bindings, pads);
         }
     }
@@ -1625,6 +2029,25 @@ impl Recovery {
     ) -> FilteredControllerInput {
         self.controller
             .observe(raw_held_mask, self.phase == Phase::Sleeping)
+    }
+
+    /// Reconstruct post-wake controller input per physical/logical source
+    /// (`device_id`), preserving Guide+trigger long-press fences, per-control
+    /// release barriers, and first-real-button admission across BT/USB swaps
+    /// and consecutive suspends.
+    #[cfg(test)]
+    pub(crate) fn observe_source_input(
+        &mut self,
+        sample: &SourcePadInput,
+        now: Instant,
+        baseline_only: bool,
+    ) -> FilteredSourceInput {
+        self.controller.observe_source(
+            sample,
+            now,
+            self.phase == Phase::Sleeping,
+            baseline_only,
+        )
     }
 
     /// Handle `logind` `PrepareForSleep(true)`.
@@ -1653,7 +2076,17 @@ impl Recovery {
 
     /// Snapshot connected pads right before releasing the `logind` sleep delay inhibitor.
     pub(crate) fn begin_sleep_pads(&mut self, pads: &[PadDeviceSnapshot]) {
-        self.pad_bindings = PadRebindReconciler::begin_sleep(&self.pad_bindings, pads);
+        for pad in pads
+            .iter()
+            .filter(|p| p.connected && !p.device_id.trim().is_empty())
+        {
+            self.controller.register_known_source(&pad.device_id);
+        }
+        self.pad_bindings = if let Some(reconciler) = &self.pad_rebind {
+            reconciler.begin_sleep_preserving_pending(pads)
+        } else {
+            PadRebindReconciler::begin_sleep(&self.pad_bindings, pads)
+        };
     }
 
     /// Handle `logind` `PrepareForSleep(false)`.
@@ -1672,6 +2105,7 @@ impl Recovery {
         // A monitor gap is not a confirmed sleep/wake. Unless there was a
         // genuine prepare snapshot, only the current mode may seed work;
         // a coalesced MonitorLost/Reconnected can bypass on_monitor_lost().
+        self.controller.retire_continuity();
         self.pending_reconcile = None;
         self.pad_rebind = None;
         if self.pre_sleep.is_none() {
@@ -1684,6 +2118,7 @@ impl Recovery {
     /// always clears held input latches, and never infers a wake-up or DPMS change.
     pub(crate) fn on_monitor_lost(&mut self) {
         self.controller.clear_for_sleep_entry();
+        self.controller.retire_continuity();
         // An observation gap retires all bounded old focus/rebind work.
         // Preserve the real explicit prepare snapshot (if any) for a later
         // verified current awake snapshot, but never replay a prior wake.
@@ -2015,7 +2450,7 @@ impl Recovery {
     /// from falsely triggering destructive actions.
     #[cfg(test)]
     pub(crate) fn is_destructive_input_suppressed(&self, now: Instant) -> bool {
-        if self.phase == Phase::Sleeping || self.controller.awaiting_release_mask != 0 {
+        if self.phase == Phase::Sleeping || self.controller.any_awaiting_release() {
             return true;
         }
         self.last_wake_at.is_some_and(|wake_at| {
@@ -3239,5 +3674,407 @@ mod tests {
             let unknown_client = audio_snapshot(AUDIO_SPEAKERS, &input);
             assert_eq!(confirm_pactl_orphan_move(&unknown_client, &unknown_client, 43), None);
         }
+    }
+
+    fn pad_sample(
+        device_id: &str,
+        raw_buttons_mask: u32,
+        lt: f32,
+        rt: f32,
+    ) -> SourcePadInput {
+        SourcePadInput {
+            device_id: device_id.into(),
+            raw_buttons_mask,
+            lt,
+            rt,
+        }
+    }
+
+    #[test]
+    fn w52_m27r_guide_trigger_long_press_and_partial_release_across_sleep() {
+        let t0 = Instant::now();
+        let mut recovery = Recovery::default();
+        let home = big_picture_state(None, true);
+        let builtin = PadDeviceSnapshot {
+            device_id: "odin-builtin-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        let bt = PadDeviceSnapshot {
+            device_id: "bt-dualsense-2".into(),
+            transport: PadTransport::Bluetooth,
+            connected: true,
+        };
+        recovery.observe_connected_pads(&[builtin.clone(), bt.clone()]);
+
+        // Start a Guide+RT hold before sleep (before the 350ms long-press threshold).
+        let g0 = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.0),
+            t0,
+            false,
+        );
+        assert_eq!(g0.fresh_presses_mask, BTN_GUIDE);
+        let g1 = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+            t0 + Duration::from_millis(20),
+            false,
+        );
+        assert!(g1.fresh_triggers.right);
+        assert!(!g1.guide_trigger_long_press.right);
+
+        // Suspend disarms the in-progress Guide+RT hold and fences both controls.
+        recovery.begin_sleep_pads(&[builtin, bt]);
+        recovery.on_prepare_for_sleep(home.as_snapshot());
+        assert!(recovery.last_controller_reset().disarmed_chord);
+        assert_eq!(recovery.last_controller_reset().awaiting_release_mask, BTN_GUIDE);
+
+        let wake_t = t0 + Duration::from_secs(2);
+        let _ = recovery.on_wake(wake_t, home, false);
+
+        // Holding Guide+RT across wake past GUIDE_TRIGGER_LONG_PRESS must NOT fire.
+        for offset in [0u64, 200, 450] {
+            let held = recovery.observe_source_input(
+                &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+                wake_t + Duration::from_millis(offset),
+                false,
+            );
+            assert_eq!(held.effective_held_mask, 0);
+            assert_eq!(held.fresh_presses_mask, 0);
+            assert_eq!(held.guide_chord_buttons, 0);
+            assert!(!held.effective_triggers.right);
+            assert!(!held.guide_trigger_long_press.right);
+            assert_eq!(held.suppressed_mask, BTN_GUIDE);
+            assert!(held.suppressed_triggers.right);
+        }
+
+        // Meanwhile, neutral BT source's first real button press is NOT swallowed,
+        // and Guide on builtin + RT on BT never combines into a cross-source chord.
+        let bt_first = recovery.observe_source_input(
+            &pad_sample("bt-dualsense-2", BTN_A, 0.0, 0.9),
+            wake_t + Duration::from_millis(460),
+            false,
+        );
+        assert_eq!(bt_first.fresh_presses_mask, BTN_A);
+        assert_eq!(bt_first.guide_chord_buttons, 0);
+        assert!(bt_first.fresh_triggers.right);
+        assert!(!bt_first.guide_trigger_long_press.right);
+
+        // Pulling LT while pre-sleep Guide is still unreleased must also fence LT,
+        // even if Guide releases before LT (never turns into a bare LT press).
+        let pull_lt = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.85, 0.0),
+            wake_t + Duration::from_millis(500),
+            false,
+        );
+        assert!(pull_lt.suppressed_triggers.left);
+        assert!(!pull_lt.effective_triggers.left);
+        let lift_guide_first = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", 0, 0.85, 0.0),
+            wake_t + Duration::from_millis(520),
+            false,
+        );
+        assert!(lift_guide_first.suppressed_triggers.left);
+        assert!(!lift_guide_first.effective_triggers.left);
+        assert!(!lift_guide_first.fresh_triggers.left);
+
+        // Full physical release clears fences; a fresh Guide+RT long-press fires ONCE.
+        let neutral = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", 0, 0.0, 0.0),
+            wake_t + Duration::from_millis(550),
+            false,
+        );
+        assert_eq!(neutral.suppressed_mask, 0);
+        assert!(!neutral.suppressed_triggers.left && !neutral.suppressed_triggers.right);
+
+        let fresh_start = wake_t + Duration::from_millis(600);
+        let f0 = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+            fresh_start,
+            false,
+        );
+        assert_eq!(f0.fresh_presses_mask, BTN_GUIDE);
+        assert!(f0.fresh_triggers.right);
+        assert!(!f0.guide_trigger_long_press.right);
+
+        let f_mid = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+            fresh_start + Duration::from_millis(200),
+            false,
+        );
+        assert!(!f_mid.guide_trigger_long_press.right);
+
+        let f_fire = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+            fresh_start + GUIDE_TRIGGER_LONG_PRESS,
+            false,
+        );
+        assert!(f_fire.guide_trigger_long_press.right);
+
+        let f_repeat = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.0, 0.9),
+            fresh_start + GUIDE_TRIGGER_LONG_PRESS + Duration::from_millis(100),
+            false,
+        );
+        assert!(!f_repeat.guide_trigger_long_press.right, "long-press must fire only once per hold");
+    }
+
+    #[test]
+    fn w52_m27r_swapped_bt_usb_reconnect_preserves_slots_and_per_source_first_input() {
+        let t0 = Instant::now();
+        let mut recovery = Recovery::default();
+        let home = big_picture_state(None, true);
+        let builtin = PadDeviceSnapshot {
+            device_id: "odin-builtin-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        let usb = PadDeviceSnapshot {
+            device_id: "usb-xbox-1".into(),
+            transport: PadTransport::Usb,
+            connected: true,
+        };
+        let bt = PadDeviceSnapshot {
+            device_id: "bt-dualsense-2".into(),
+            transport: PadTransport::Bluetooth,
+            connected: true,
+        };
+        let guest = PadDeviceSnapshot {
+            device_id: "usb-guest-9".into(),
+            transport: PadTransport::Usb,
+            connected: true,
+        };
+        recovery.observe_connected_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+
+        // USB holds BTN_A before sleep; BT is completely neutral.
+        let pre_usb = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+            t0,
+            false,
+        );
+        assert_eq!(pre_usb.fresh_presses_mask, BTN_A);
+
+        recovery.begin_sleep_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+        recovery.on_prepare_for_sleep(home.as_snapshot());
+
+        let wake_t = t0 + Duration::from_secs(1);
+        let _ = recovery.on_wake(wake_t, home, false);
+
+        // BT reconnects BEFORE USB (swapped order) alongside an unseen guest pad.
+        let step1 = recovery
+            .tick_pad_rebind(wake_t, false, false, || {
+                vec![bt.clone(), builtin.clone(), guest.clone()]
+            })
+            .expect("expected rebind step");
+        match step1 {
+            PadRebindStep::Rebind { bindings, .. } => {
+                assert_eq!(
+                    bindings
+                        .iter()
+                        .map(|b| (b.slot, b.device_id.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![(0, "odin-builtin-0"), (2, "bt-dualsense-2"), (3, "usb-guest-9")]
+                );
+            }
+            other => panic!("expected Rebind step, got {other:?}"),
+        }
+
+        // Known-neutral BT presses BTN_A immediately after wake -> MUST NOT be swallowed.
+        let bt_press = recovery.observe_source_input(
+            &pad_sample("bt-dualsense-2", BTN_A, 0.0, 0.0),
+            wake_t + Duration::from_millis(20),
+            false,
+        );
+        assert_eq!(bt_press.fresh_presses_mask, BTN_A);
+        assert_eq!(bt_press.suppressed_mask, 0);
+
+        // Unknown guest pad arrives with BTN_X already held -> baseline only, no spurious press.
+        let guest_arrived = recovery.observe_source_input(
+            &pad_sample("usb-guest-9", BTN_X, 0.0, 0.0),
+            wake_t + Duration::from_millis(25),
+            false,
+        );
+        assert!(guest_arrived.baseline_only);
+        assert_eq!(guest_arrived.fresh_presses_mask, 0);
+        assert_eq!(guest_arrived.suppressed_mask, BTN_X);
+
+        // Late USB reconnects second -> slot 1 preserved!
+        let step2 = recovery
+            .tick_pad_rebind(wake_t + FAST_PROBE_INTERVAL, false, false, || {
+                vec![bt.clone(), usb.clone(), guest.clone(), builtin.clone()]
+            })
+            .expect("expected settled step");
+        assert_eq!(
+            step2,
+            PadRebindStep::Settled {
+                bindings: vec![
+                    PadSlotBinding { slot: 0, device_id: "odin-builtin-0".into(), transport: PadTransport::BuiltIn },
+                    PadSlotBinding { slot: 1, device_id: "usb-xbox-1".into(), transport: PadTransport::Usb },
+                    PadSlotBinding { slot: 2, device_id: "bt-dualsense-2".into(), transport: PadTransport::Bluetooth },
+                    PadSlotBinding { slot: 3, device_id: "usb-guest-9".into(), transport: PadTransport::Usb },
+                ],
+            }
+        );
+
+        // Late USB still holds pre-sleep BTN_A -> suppressed; unrelated BTN_B still works.
+        let usb_stuck = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", BTN_A | BTN_B, 0.0, 0.0),
+            wake_t + Duration::from_millis(110),
+            false,
+        );
+        assert_eq!(usb_stuck.suppressed_mask, BTN_A);
+        assert_eq!(usb_stuck.fresh_presses_mask, BTN_B);
+
+        // Clean release on USB then fresh BTN_A -> admitted.
+        let _ = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", 0, 0.0, 0.0),
+            wake_t + Duration::from_millis(140),
+            false,
+        );
+        let usb_fresh = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+            wake_t + Duration::from_millis(160),
+            false,
+        );
+        assert_eq!(usb_fresh.fresh_presses_mask, BTN_A);
+        assert_eq!(usb_fresh.suppressed_mask, 0);
+    }
+
+    #[test]
+    fn w52_m27r_consecutive_second_suspend_preserves_unsettled_slots_and_fences() {
+        let t0 = Instant::now();
+        let mut recovery = Recovery::default();
+        let home = big_picture_state(None, true);
+        let builtin = PadDeviceSnapshot {
+            device_id: "odin-builtin-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        let usb = PadDeviceSnapshot {
+            device_id: "usb-xbox-1".into(),
+            transport: PadTransport::Usb,
+            connected: true,
+        };
+        let bt = PadDeviceSnapshot {
+            device_id: "bt-dualsense-2".into(),
+            transport: PadTransport::Bluetooth,
+            connected: true,
+        };
+        recovery.observe_connected_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+
+        // Before Suspend #1: USB holds BTN_A, BT holds Guide+RT, builtin is neutral.
+        let _ = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+            t0,
+            false,
+        );
+        let _ = recovery.observe_source_input(
+            &pad_sample("bt-dualsense-2", BTN_GUIDE, 0.0, 0.9),
+            t0,
+            false,
+        );
+        recovery.begin_sleep_pads(&[builtin.clone(), usb.clone(), bt.clone()]);
+        recovery.on_prepare_for_sleep(home.as_snapshot());
+
+        // Wake #1: only builtin is back; USB & BT have NOT re-enumerated yet.
+        let wake1_t = t0 + Duration::from_secs(1);
+        let _ = recovery.on_wake(wake1_t, home, false);
+        let step_w1 = recovery
+            .tick_pad_rebind(wake1_t, false, false, || vec![builtin.clone()])
+            .expect("expected Wake #1 rebind");
+        assert!(matches!(step_w1, PadRebindStep::Rebind { .. }));
+
+        // During Wake #1, builtin starts an in-progress Guide+LT hold (not yet 350ms).
+        let b_w1 = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.9, 0.0),
+            wake1_t + Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(b_w1.fresh_presses_mask, BTN_GUIDE);
+        assert!(b_w1.fresh_triggers.left);
+        assert!(!b_w1.guide_trigger_long_press.left);
+
+        // Consecutive Suspend #2 BEFORE USB & BT settled in Wake #1!
+        // begin_sleep_pads sees only [builtin], but must preserve USB(1) and BT(2) reservations.
+        recovery.begin_sleep_pads(&[builtin.clone()]);
+        recovery.on_prepare_for_sleep(home.as_snapshot());
+        assert!(recovery.last_controller_reset().disarmed_chord);
+        assert_eq!(
+            recovery.last_controller_reset().awaiting_release_mask,
+            BTN_A | BTN_GUIDE
+        );
+
+        // Wake #2: BT and USB reconnect in swapped order -> exact original slots preserved!
+        let wake2_t = wake1_t + Duration::from_millis(400);
+        let _ = recovery.on_wake(wake2_t, home, false);
+        let settled = recovery
+            .tick_pad_rebind(wake2_t, false, false, || {
+                vec![bt.clone(), usb.clone(), builtin.clone()]
+            })
+            .expect("expected Wake #2 settled");
+        assert_eq!(
+            settled,
+            PadRebindStep::Settled {
+                bindings: vec![
+                    PadSlotBinding { slot: 0, device_id: "odin-builtin-0".into(), transport: PadTransport::BuiltIn },
+                    PadSlotBinding { slot: 1, device_id: "usb-xbox-1".into(), transport: PadTransport::Usb },
+                    PadSlotBinding { slot: 2, device_id: "bt-dualsense-2".into(), transport: PadTransport::Bluetooth },
+                ],
+            }
+        );
+
+        // Unreleased fences from BOTH Suspend #1 and Suspend #2 must still suppress.
+        let usb_w2 = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", BTN_A, 0.0, 0.0),
+            wake2_t + Duration::from_millis(20),
+            false,
+        );
+        assert_eq!(usb_w2.suppressed_mask, BTN_A);
+        assert_eq!(usb_w2.fresh_presses_mask, 0);
+
+        let bt_w2 = recovery.observe_source_input(
+            &pad_sample("bt-dualsense-2", BTN_GUIDE, 0.0, 0.9),
+            wake2_t + Duration::from_millis(400),
+            false,
+        );
+        assert_eq!(bt_w2.suppressed_mask, BTN_GUIDE);
+        assert!(bt_w2.suppressed_triggers.right);
+        assert!(!bt_w2.guide_trigger_long_press.right);
+
+        let builtin_w2 = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_GUIDE, 0.9, 0.0),
+            wake2_t + Duration::from_millis(400),
+            false,
+        );
+        assert_eq!(builtin_w2.suppressed_mask, BTN_GUIDE);
+        assert!(builtin_w2.suppressed_triggers.left);
+        assert!(!builtin_w2.guide_trigger_long_press.left);
+
+        // Clean release on builtin then first real BTN_A -> admitted, not swallowed.
+        let _ = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", 0, 0.0, 0.0),
+            wake2_t + Duration::from_millis(420),
+            false,
+        );
+        let first_real = recovery.observe_source_input(
+            &pad_sample("odin-builtin-0", BTN_A, 0.0, 0.0),
+            wake2_t + Duration::from_millis(440),
+            false,
+        );
+        assert_eq!(first_real.fresh_presses_mask, BTN_A);
+        assert_eq!(first_real.suppressed_mask, 0);
+
+        // Destructive input stays suppressed while USB/BT still await release.
+        assert!(recovery.is_destructive_input_suppressed(wake2_t + POST_WAKE_INPUT_SETTLE + Duration::from_secs(1)));
+        let _ = recovery.observe_source_input(
+            &pad_sample("usb-xbox-1", 0, 0.0, 0.0),
+            wake2_t + Duration::from_millis(450),
+            false,
+        );
+        let _ = recovery.observe_source_input(
+            &pad_sample("bt-dualsense-2", 0, 0.0, 0.0),
+            wake2_t + Duration::from_millis(450),
+            false,
+        );
+        assert!(!recovery.is_destructive_input_suppressed(wake2_t + POST_WAKE_INPUT_SETTLE + Duration::from_secs(1)));
     }
 }

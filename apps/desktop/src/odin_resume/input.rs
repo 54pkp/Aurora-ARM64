@@ -173,7 +173,7 @@ impl WakeSampleTrack {
         if boundary == self.current {
             self.last_raw = Some(boundary);
             self.seen_current = true;
-            return Some(dispatch_ready && !published.sampled_before_output);
+            return Some(dispatch_ready && !published.sampled_before_output && !boundary.blocks_input());
         }
         if !self.seen_current && self.current.accepts_baseline_from(boundary)
             && self.last_raw.is_none_or(|old| boundary.accepts_baseline_from(old))
@@ -547,6 +547,48 @@ mod tests {
         assert_eq!(reader.observe(stamp, false), Some(false));
         assert_eq!(reader.observe(old, true), None);
         assert_eq!(reader.observe(stamp, true), Some(true));
+    }
+
+    #[test]
+    fn w52_m27r_consecutive_second_suspend_blocks_prepare_and_admits_first_real_wake2_sample() {
+        let at = std::time::Instant::now();
+        let mut stamp = InputStamp::default();
+        let mut output = WakeOutputState::default();
+        let mut reader = WakeSampleTrack::default();
+        assert_eq!(reader.observe(stamp, true), Some(true));
+
+        // Cycle 1: sleep -> wake, pre-ready sample arrives before output witness.
+        stamp.invalidate(Action::PrepareForSleep);
+        let sleep1 = stamp;
+        assert!(reader.transition(sleep1));
+        assert_eq!(reader.observe(sleep1, true), Some(false), "blocking PrepareForSleep stamp must never dispatch");
+        stamp.invalidate(Action::Resume);
+        let wake1 = stamp;
+        assert!(reader.transition(wake1));
+        output.clean(wake1, at);
+        let mut wake1_pre_ready = wake1;
+        wake1_pre_ready.sampled_before_output = true;
+        assert_eq!(reader.observe(wake1_pre_ready, true), Some(false));
+
+        // Consecutive second suspend before Wake #1 output becomes ready.
+        stamp.invalidate(Action::PrepareForSleep);
+        let sleep2 = stamp;
+        assert!(reader.transition(sleep2));
+        assert_eq!(reader.observe(sleep2, true), Some(false));
+        stamp.invalidate(Action::Resume);
+        let wake2 = stamp;
+        assert!(reader.transition(wake2), "baseline from Wake #1 pre-ready sample stays continuous");
+        output.clean(wake2, at);
+        output.witness(wake1, true, false);
+        assert!(!output.permits(wake2, at), "stale Wake #1 witness cannot open Wake #2");
+        output.witness(wake2, true, false);
+        assert!(output.permits(wake2, at));
+
+        // Delayed Wake #1 sample can only baseline, never dispatch; Wake #2 first real sample dispatches.
+        assert_eq!(reader.observe(wake1, true), Some(false));
+        assert_eq!(reader.observe(wake2, true), Some(true));
+        // Once a Wake #2 sample is observed, any even later Wake #1 sample is discarded.
+        assert_eq!(reader.observe(wake1, true), None);
     }
 
 }
