@@ -4989,6 +4989,7 @@ pub(in crate::bigpicture) struct Gallery {
     card_thumbs: CardThumbCache,
     preview_visit: Option<u64>,
     clip_versions: ClipVersions,
+    shot_thumb_versions: ClipVersions,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
     failed: bool,
@@ -5604,6 +5605,57 @@ impl Gallery {
         }
     }
 
+    // Renew only the previous/current clipped window, using the same bounded
+    // metadata lease as video cards. Do not reopen arbitrary pathnames,
+    // decode the image every tick or walk an account's album on paint.
+    fn poll_visible_shot_versions(&mut self, app: &SteamApp, ctx: &egui::Context,
+        window: &[(usize, &CardThumbKey)])
+    {
+        for (_, key) in window {
+            if supported(&key.path) { self.shot_thumb_versions.note_visible(key); }
+        }
+        let album = self.album.as_ref();
+        let wake = ctx.clone();
+        let revoked = self.shot_thumb_versions.advance(None, Instant::now(), ctx, |keys, tx| {
+            let requests: Vec<_> = keys.into_iter().map(|key| {
+                let dir = window.iter().find(|(_, visible)| *visible == &key)
+                    .and_then(|(i, _)| album?.entry_dir_handle(*i))
+                    .filter(|(_, root)| Some(*root) == key.path.parent())
+                    .map(|(dir, _)| Arc::clone(dir));
+                (key, dir)
+            }).collect();
+            app._rt.spawn_blocking(move || {
+                let mut checked = Vec::with_capacity(requests.len());
+                for (key, dir) in requests {
+                    if tx.is_closed() { return; }
+                    let at = Instant::now();
+                    let live = dir.as_deref().zip(key.path.parent())
+                        .is_some_and(|(held, root)| current_card_key(root, held, &key));
+                    checked.push((key, live.then_some(at)));
+                }
+                if tx.send(checked).is_ok() { wake.request_repaint(); }
+            });
+        });
+        for key in &revoked { self.card_thumbs.revoke(key); }
+        if !revoked.is_empty() { self.refresh = true; }
+    }
+
+    fn retire_changed_screenshot(&mut self) -> bool {
+        if self.texture.is_some() && self.album.as_ref().is_some_and(|a|
+            a.current_kind() == Some(MediaKind::Screenshot) && !a.current_screenshot_preview())
+        {
+            self.texture = None;
+            self.shot_error = Some(ShotError::Missing);
+            self.refresh = true;
+            if let Some(a) = &mut self.album {
+                a.inspected = None;
+                a.selected_id = None;
+            }
+            return true;
+        }
+        false
+    }
+
     fn presented_local_texture(&self) -> Option<&egui::TextureHandle> {
         let texture = self.texture.as_ref()?;
         if let Some(album) = &self.album {
@@ -5634,7 +5686,11 @@ impl Gallery {
                 ctx.request_repaint();
             }
             status
-        } else { ClipVersion::Current };
+        } else {
+            let status = self.shot_thumb_versions.status(key, Instant::now());
+            if status == ClipVersion::Revoked { return CardThumb::Failed(CardThumbError::Unreadable); }
+            status
+        };
         let album = self.album.as_ref();
         let thumb = self.card_thumbs.get_or_try_request(key, |tx| {
             let dir = album.and_then(|a| a.entry_dir_handle(row.index)).map(|(dir, _)| Arc::clone(dir));
@@ -5733,6 +5789,7 @@ impl Gallery {
     fn open_local_steam_fullscreen(&mut self, focus: &mut super::super::focus::Focus,
         origin: Id, login: u64, visit: u64)
     {
+        if self.retire_changed_screenshot() { focus.take_press(); return; }
         self.open_fullscreen(focus, origin);
         self.remember_asset_return(login, visit);
     }
@@ -5968,11 +6025,7 @@ impl Gallery {
         if let Some(crop) = self.crop.take() {
             let target = crop.return_focus;
             drop(crop); // revoke any not-yet-published crop before returning
-            self.step = 0;
-            self.page_step = 0;
-            self.select_index = None;
-            self.pending_focus = Some(target);
-            self.trim_child_return_edge = true;
+            crop_review::restore_opener(self, Some(target));
             return true;
         }
         if self.game_picker_keyboard && self.steam_overlay == Some(SteamMediaOverlay::SelectGame) {
@@ -6532,6 +6585,7 @@ impl Gallery {
         self.page_paint = None;
         self.texture = None;
         self.card_thumbs = Default::default();
+        self.shot_thumb_versions = Default::default();
         self.recording_seen.clear();
         self.recording_receipts_seeded = false;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
@@ -7154,8 +7208,9 @@ impl Gallery {
                     if steam && passive && wanted.is_none() && !fresh && !switch && !tab_changed
                         && (previously_inspected || rejected_previous)
                     {
+                        // Passive refresh is not a Viewer Next/Previous instruction.
                         let target = passive_origin.as_ref().and_then(|origin|
-                            origin.exact_or_distinct(&a, prev_at));
+                            origin.for_passive_preview(&a, prev_at, front));
                         let (image, _) = if front {
                             a.load_gallery_selection_while(target.as_ref(), &current)
                         } else { a.load_gallery_selection(target.as_ref()) };
@@ -7431,6 +7486,36 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
     { let _ = (scope, f, ctx, id); false }
 }
 
+impl BigPicture {
+    // A saved receipt dirties only the gallery already looking at that account
+    // and game. It is not a View ticket, a path, or permission to open a page.
+    pub(crate) fn note_local_screenshot_saved(&mut self, owner: u64, login: u64,
+        root: &Path, game: AppId, path: &Path)
+    {
+        let Page::Media(page) = self.page() else { return; };
+        if self.active && !self.pin_modal_open() && !self.launch_dialog
+            && self.quick_access.is_none() && self.menu.is_none()
+            && !self.is_surface_pin_restricted(super::super::system::family_pin::RestrictedSurface::Settings)
+            && self.media.admits_capture_refresh(owner, login, root, game, path, page, self.page_focus_epoch)
+        {
+            self.media.refresh = true;
+        }
+    }
+}
+
+impl Gallery {
+    fn admits_capture_refresh(&self, owner: u64, login: u64, root: &Path, game: AppId,
+        path: &Path, page: AppId, visit: u64) -> bool
+    {
+        login != 0 && visit != 0 && self.preview_visit == Some(visit)
+            && supported(path) && location(root, owner, game).as_deref()
+                .is_some_and(|parent| Some(parent) == path.parent())
+            && (page == 0 || page == game) && self.matches_login(owner, page, root, login)
+            && !self.shared && self.tab != MediaTab::Clips && self.storage_visit.is_none()
+            && self.explicit_replay.is_none() && !self.replay_destination_failed
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
@@ -7443,6 +7528,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
     if visit_changed {
+        gallery.shot_thumb_versions = Default::default();
         gallery.retire_viewer_preview();
         gallery.viewer_index = None;
         gallery.crop = None;
@@ -7495,11 +7581,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.media.steam_shelf_return = None;
             bp.media.pending_focus = None;
         }
+        if bp.media.fullscreen && bp.media.cloud_fullscreen.is_none() { bp.media.retire_changed_screenshot(); }
         bp.media.poll_clip_versions(f.app, ui.ctx());
         bp.media.apply_pending_focus(&mut bp.focus);
     }
     if !steam_skin {
-        if bp.media.crop.take().is_some() { bp.focus.take_press(); }
+        if bp.media.crop.take().is_some() {
+            bp.media.asset_return = None;
+            bp.media.asset_return_pending = false;
+            bp.focus.take_press();
+        }
         if bp.media.clip_export.take().is_some() { bp.focus.take_press(); }
         bp.media.d01_cancel_edge = false;
         bp.media.steam_shelf_return = None;
@@ -8267,6 +8358,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             || cloud.is_none() && same && bp.media.pending.is_none() && bp.media.texture.is_none()
                 && !bp.media.refresh
         {
+            if cloud.is_none() && same && steam_skin
+                && bp.media.asset_return.as_ref().is_some_and(|a| supported(&a.path))
+            {
+                // End a vanished or failed local preview with feedback, not an
+                // indefinite Loading frame or the title of a surviving neighbor.
+                f.app.toast(f.now, t!("Preview unavailable"), "");
+            }
             bp.media.close_fullscreen(&mut bp.focus);
             ui.ctx().request_repaint();
         } else {
@@ -8319,7 +8417,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 if let Some(shot) = &cloud {
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER,
                         &shot.title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
-                } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
+                } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()
+                    && (!steam_skin || a.current_kind() != Some(MediaKind::Screenshot) || a.inspected.is_some())) {
                     let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
                         Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
@@ -8795,6 +8894,14 @@ impl MediaD01Origin {
     fn requested_index(&self, album: &Album) -> Option<usize> {
         self.path.as_ref()?;
         self.find(album)
+    }
+
+    fn for_passive_preview(&self, album: &Album, previous: usize, front: bool) -> Option<Self> {
+        if front && self.path.as_deref().is_some_and(supported) {
+            self.requested_index(album).map(|_| self.clone())
+        } else {
+            self.exact_or_distinct(album, previous)
+        }
     }
 
     fn exact_or_distinct(&self, album: &Album, previous: usize) -> Option<Self> {
@@ -9837,6 +9944,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let window: Vec<_> = visible_positions.into_iter()
         .filter_map(|i| page_items.get(i).and_then(|row| row.thumb.as_ref().map(|key| (row.index, key))))
         .collect();
+    bp.media.poll_visible_shot_versions(f.app, ui.ctx(), &window);
     let keys: Vec<_> = window.iter().map(|(_, key)| *key).collect();
     bp.media.card_thumbs.begin_window(bp.page_focus_epoch, &keys);
     let album = bp.media.album.as_ref();
@@ -11164,6 +11272,88 @@ mod tests {
             scope.tab, None, None, &mut dirs, &|| true).unwrap().unwrap();
         let index = ViewerIndex { scope, dirs, assets: Default::default(), receipt_dir: None };
         (path, album, index)
+    }
+
+    #[test]
+    fn w52_capture_receipt_refreshes_matching_open_shelf_without_choosing_a_photo() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let owner = model::account_to_steam_id(7);
+        let path = location(root, owner, 42).unwrap().join("quick.png");
+        let mut g = Gallery { scope: Some((owner, 0, root.into())), scope_login_epoch: 8,
+            preview_visit: Some(9), ..Default::default() };
+        assert!(g.admits_capture_refresh(owner, 8, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 9, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 0, 10));
+        assert!(!g.admits_capture_refresh(owner + 1, 8, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 43, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &root.join("quick.png"), 0, 9));
+        g.scope = Some((owner, 42, root.into()));
+        assert!(g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 41, 9));
+        g.shared = true;
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        g.shared = false;
+        g.tab = MediaTab::Clips;
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        assert!(g.select_index.is_none() && g.pending_focus.is_none());
+    }
+
+    #[test]
+    fn w52_screenshot_preview_and_crop_keep_the_original_across_insert_and_replacement() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = location(root, 7, 42).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let png = |name: &str, color: [u8; 4]| {
+            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(path.join(name)).unwrap();
+        };
+        let scan = || {
+            let mut dirs = ViewerDirs::default();
+            scan_filtered_while(root, 7, 42, false, SortOrder::Name, MediaTab::Screenshots,
+                None, None, &mut dirs, &|| true).unwrap().unwrap()
+        };
+        png("b.png", [220, 0, 0, 255]);
+        png("c.png", [0, 0, 220, 255]);
+        let mut album = scan();
+        let origin = MediaD01Origin::capture(&album, 0).unwrap();
+        let red = album.load_d01_target(&origin).unwrap().unwrap();
+        assert_eq!(red.pixels[0], egui::Color32::from_rgb(220, 0, 0));
+        let old_key = CardThumbKey { path: path.join("b.png"), stamp: album.inspected.unwrap() };
+        let opener = album.tile_focus_id(0);
+        let mut g = Gallery { scope: Some((7, 42, root.into())), scope_login_epoch: 8,
+            preview_visit: Some(9), album: Some(album), steam_grid_offset: 730.0,
+            steam_shelf_anchor: Some((opener, 0.25)), ..Default::default() };
+        g.remember_asset_return(8, 9);
+        png("a.png", [0, 220, 0, 255]);
+        let mut reordered = scan();
+        let exact = origin.for_passive_preview(&reordered, 0, true).unwrap();
+        assert_eq!(exact.requested_index(&reordered), Some(1));
+        assert_eq!(reordered.load_d01_target(&exact).unwrap().unwrap().pixels[0], red.pixels[0]);
+        assert_eq!(crop_review::restore_opener(&mut g, Some(opener)), shot_focus_id());
+        let pose = g.asset_return.as_ref().unwrap();
+        assert!(g.asset_return_pending && g.refresh && g.trim_child_return_edge);
+        assert_eq!((pose.resolve(&reordered), pose.offset, pose.anchor_fraction), (Some(1), 730.0, Some(0.25)));
+
+        // The pathname and format are unchanged, but new pixels live in a new file.
+        png("replacement.png", [0, 220, 0, 255]);
+        std::fs::rename(path.join("replacement.png"), &old_key.path).unwrap();
+        let mut changed = scan();
+        let (dir, parent) = changed.entry_dir(1).unwrap();
+        assert!(!current_card_key(parent, dir, &old_key));
+        let fresh = MediaD01Origin::capture(&changed, 1).unwrap();
+        assert_ne!(fresh.stamp, Some(old_key.stamp));
+        assert!(origin.for_passive_preview(&changed, 1, true).is_none());
+        assert_ne!(pose.resolve(&changed), Some(1)); // Back may focus a distinct verified neighbor
+        let (missing, prepared) = changed.load_gallery_selection(None);
+        assert!(matches!(missing, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(changed.inspected.is_none() && changed.selected_id.is_none());
+        let new_image = changed.load_d01_target(&fresh).unwrap().unwrap();
+        assert_eq!(new_image.pixels[0], egui::Color32::from_rgb(0, 220, 0));
+        crop_review::restore_opener(&mut g, None);
+        assert!(g.asset_return.is_none() && !g.asset_return_pending);
     }
 
     #[test]
