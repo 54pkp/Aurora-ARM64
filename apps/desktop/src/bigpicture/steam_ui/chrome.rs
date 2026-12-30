@@ -2737,6 +2737,18 @@ fn adjust_launcher_search_field(bp: &mut BigPicture, ctx: &egui::Context, screen
 
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
+    draw_top_bar_with_clock(bp, ui, f, screen, |settings, system_hm| {
+        settings.gap2_session_clock(system_hm)
+    });
+}
+
+fn draw_top_bar_with_clock(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame<'_>,
+    screen: Rect,
+    project_clock: impl FnOnce(&super::super::settings::SettingsState, &str) -> Option<String>,
+) {
     let s = f.s;
     let steam_skin = bp.is_steam_skin();
     let route_page = bp.page();
@@ -2777,8 +2789,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let text_factor = launcher_header_text_factor(ui.ctx(), standard_chrome_s);
     // Measure the exact same current reading before layout, then reuse that
     // owned reading for this frame's paint even if focus changes its route.
-    let clock_text = if !bp.in_game() && !high_contrast && steam_skin {
-        bp.settings.gap2_session_clock(&bp.sys_status.clock)
+    // High contrast only controls chrome color/layout, never discarding the
+    // launcher clock preference or introducing a stale localtime fallback.
+    let clock_text = if !bp.in_game() && steam_skin {
+        project_clock(&bp.settings, &bp.sys_status.clock)
     } else { None }.unwrap_or_else(|| bp.sys_status.clock.clone());
     let interactive = ui.is_enabled() && ui.is_visible()
         && !bp.controller_view_chrome_active()
@@ -2849,10 +2863,22 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let download_amount = dl_summary.and_then(|summary| summary.amount)
         .and_then(|(done, total)| observed_download_fraction(done, total))
         .map(|(fraction, percent)| (fraction, format!("{percent}%")));
+    let bar_height = header_height_with_text(screen, chrome_s, text_factor);
+    let nominal = re5_header_nominal_unit(chrome_s, bar_height);
+    let text_unit = nominal * text_factor;
+    let ink_width = |label: String, font: FontId| frame_ctx.fonts_mut(|fonts| {
+        let g = fonts.layout_no_wrap(label, font, SpPalette::HIGH_EMPHASIS);
+        primitives::chrome_galley_bounds(&g).width()
+    });
+    let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
+        .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
+    let battery_ink_width = header_battery_reserved_ink(
+        &frame_ctx, battery.visible(), battery_text, text_factor, text_unit);
+    let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
+        matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
+        .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
+            w::font_bold((SpTypography::BADGE_TINY + 1.5) * text_unit)))).flatten();
     let frame_layout = |page: &Page, group, overview_title: Option<&str>| {
-        let bar_height = header_height_with_text(screen, chrome_s, text_factor);
-        let nominal = re5_header_nominal_unit(chrome_s, bar_height);
-        let text_unit = nominal * text_factor;
         let reason_width = scaled_header_reason_width(
             &frame_ctx, group, shell_label.as_deref(), chrome_s, nominal, text_factor, bar_height,
         );
@@ -2861,18 +2887,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         } else {
             re5_left(page, group, signed_in, false, None)
         };
-        let ink_width = |label: String, font: FontId| frame_ctx.fonts_mut(|fonts| {
-            let g = fonts.layout_no_wrap(label, font, SpPalette::HIGH_EMPHASIS);
-            primitives::chrome_galley_bounds(&g).width()
-        });
-        let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
-            .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
-        let battery_ink_width = header_battery_reserved_ink(
-            &frame_ctx, battery.visible(), battery_text, text_factor, text_unit);
-        let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
-            matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
-            .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
-                w::font_bold((SpTypography::BADGE_TINY + 1.5) * text_unit)))).flatten();
         let mut l = re5_header_layout_with_text(
             screen, chrome_s, left,
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
@@ -9547,6 +9561,294 @@ mod tests {
                 && matches!(&s.shape, egui::Shape::Circle(c) if Some(c.fill) == expected_ink));
             assert_eq!(painted_dot, expected_ink.is_some(), "mark mismatch for {kind:?} {percent:?}");
         }
+    }
+
+    #[test]
+    fn m29yg_clock_hour_cycle_preserves_preference_across_high_contrast() {
+        use crate::bigpicture::{
+            menu::Menu,
+            steam_skin_switch::ActiveSkin,
+            system::accessibility::AccessibilityConfig,
+        };
+
+        const CHILD: &str = "AURORA_M29YG_CLOCK_TOP_FIXTURE";
+        const DONE: &str = "m29yg-clock-top-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact", exact, "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login",
+                ])
+                .env(CHILD, "1")
+                .env("RUST_MIN_STACK", "8388608")
+                .output()
+                .expect("launch offline top-bar clock contrast fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        struct HighContrastGuard<'a> {
+            bp: &'a mut BigPicture,
+            previous: AccessibilityConfig,
+        }
+        impl<'a> HighContrastGuard<'a> {
+            fn enter(bp: &'a mut BigPicture, high_contrast: bool) -> Self {
+                let previous = bp.settings.ensure_accessibility_loaded().clone();
+                let mut next = previous.clone();
+                next.high_contrast = high_contrast;
+                bp.settings.set_accessibility_for_test(next);
+                Self { bp, previous }
+            }
+        }
+        impl Drop for HighContrastGuard<'_> {
+            fn drop(&mut self) {
+                self.bp.settings.set_accessibility_for_test(self.previous.clone());
+            }
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap()
+            .expect("private preview profile");
+        store::disable_for_preview().unwrap();
+
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1353.5, 704.0));
+        let mut now = 1.0;
+
+        // Follow-system 12-hour projection matching `steam_launcher_clock_text`
+        // for `use_24h = false, zone = 0`: formats valid `HH:MM` and returns
+        // `None` for stale `--:--` without consulting host localtime.
+        let project_12h_follow_system = |hm: &str| -> Option<String> {
+            let (h, m) = hm.split_once(':')?;
+            let hour: u8 = h.parse().ok()?;
+            let minute: u8 = m.parse().ok()?;
+            if hour > 23 || minute > 59 {
+                return None;
+            }
+            let suffix = if hour < 12 { t!("AM") } else { t!("PM") };
+            Some(format!("{}:{minute:02} {suffix}", (hour + 11) % 12 + 1))
+        };
+
+        let mut render_top_bar = |bp: &mut BigPicture, scale: f32, expect_projection_calls: usize| {
+            now += 1.0 / 60.0;
+            let mut calls = 0usize;
+            let mut standard_scale_present = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    let hc = chrome_high_contrast(bp);
+                    standard_scale_present = standard_launcher_chrome_scale(
+                        bp, ui, screen, scale, bp.is_steam_skin(), hc,
+                    )
+                    .is_some();
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app: &mut app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: scale,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lt: false,
+                        rt: false,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    draw_top_bar_with_clock(bp, ui, &mut f, screen, |_settings, system_hm| {
+                        calls += 1;
+                        project_12h_follow_system(system_hm)
+                    });
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(
+                calls, expect_projection_calls,
+                "clock projection must be sampled once per launcher frame"
+            );
+            let texts: Vec<String> = collect_shapes(&out.shapes)
+                .into_iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let has_opaque_black_band = collect_shapes(&out.shapes).into_iter().any(|shape| {
+                matches!(
+                    shape,
+                    egui::Shape::Rect(r)
+                        if r.fill == SpPalette::FOOTER_QAM_BG
+                            && r.rect.width() >= screen.width() - 1.0
+                            && r.rect.height() >= 30.0
+                )
+            });
+            (texts, has_opaque_black_band, standard_scale_present)
+        };
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let expected_12h = format!("1:07 {}", t!("PM"));
+                assert_ne!(expected_12h, "13:07");
+
+                for scale in [1.0, 1.25] {
+                    // Bidirectional high-contrast RAII restoration:
+                    // (false -> true -> false) and (true -> false -> true).
+                    for (initial_hc, toggled_hc) in [(false, true), (true, false)] {
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                        bp.menu = Some(Menu::new(0.0));
+                        bp.sys_status.clock = "13:07".into();
+
+                        let mut base_acc = bp.settings.ensure_accessibility_loaded().clone();
+                        base_acc.high_contrast = initial_hc;
+                        bp.settings.set_accessibility_for_test(base_acc);
+                        assert_eq!(chrome_high_contrast(&mut bp), initial_hc);
+
+                        let (before_texts, before_opaque, before_std) =
+                            render_top_bar(&mut bp, scale, 1);
+                        assert_eq!(
+                            before_texts.iter().filter(|text| *text == &expected_12h).count(),
+                            1,
+                            "initial hc={initial_hc} lang={lang:?} scale={scale} must paint 12h projection once"
+                        );
+                        assert!(
+                            !before_texts.iter().any(|text| text == "13:07"),
+                            "initial hc={initial_hc} must not fall back to raw 24h sys_status.clock"
+                        );
+                        assert_eq!(before_opaque, initial_hc);
+                        assert_eq!(before_std, !initial_hc);
+
+                        {
+                            let mut guard = HighContrastGuard::enter(&mut bp, toggled_hc);
+                            assert_eq!(chrome_high_contrast(guard.bp), toggled_hc);
+
+                            let (toggled_texts, toggled_opaque, toggled_std) =
+                                render_top_bar(guard.bp, scale, 1);
+                            assert_eq!(
+                                toggled_texts.iter().filter(|text| *text == &expected_12h).count(),
+                                1,
+                                "toggled hc={toggled_hc} lang={lang:?} scale={scale} must keep 12h projection"
+                            );
+                            assert!(
+                                !toggled_texts.iter().any(|text| text == "13:07"),
+                                "toggled hc={toggled_hc} must not jump from 12h projection to raw 13:07"
+                            );
+                            assert_eq!(toggled_opaque, toggled_hc);
+                            assert_eq!(toggled_std, !toggled_hc);
+
+                            // Stale readback remains `--:--` in both contrast modes (no localtime fallback).
+                            guard.bp.sys_status.clock = "--:--".into();
+                            let (stale_texts, stale_opaque, _) =
+                                render_top_bar(guard.bp, scale, 1);
+                            assert_eq!(
+                                stale_texts.iter().filter(|text| text.as_str() == "--:--").count(),
+                                1,
+                                "stale clock must remain --:-- under hc={toggled_hc}"
+                            );
+                            assert!(
+                                !stale_texts.iter().any(|text| text.contains(t!("AM")) || text.contains(t!("PM"))),
+                                "stale clock must not fabricate AM/PM localtime fallback"
+                            );
+                            assert_eq!(stale_opaque, toggled_hc);
+                            guard.bp.sys_status.clock = "13:07".into();
+                        }
+
+                        // RAII guard restored exact prior accessibility state.
+                        assert_eq!(chrome_high_contrast(&mut bp), initial_hc);
+                        let (restored_texts, restored_opaque, restored_std) =
+                            render_top_bar(&mut bp, scale, 1);
+                        assert_eq!(
+                            restored_texts.iter().filter(|text| *text == &expected_12h).count(),
+                            1,
+                            "restored hc={initial_hc} must keep 12h projection"
+                        );
+                        assert_eq!(restored_opaque, initial_hc);
+                        assert_eq!(restored_std, !initial_hc);
+
+                        // In-game chrome retains raw system clock without invoking launcher projection.
+                        let mut ingame = BigPicture::game_drawer();
+                        ingame.skin.set_skin(ActiveSkin::SteamGameMode);
+                        ingame.menu = Some(Menu::new(0.0));
+                        ingame.sys_status.clock = "13:07".into();
+                        assert!(ingame.in_game());
+                        let (ingame_texts, _, _) = render_top_bar(&mut ingame, scale, 0);
+                        assert_eq!(
+                            ingame_texts.iter().filter(|text| text.as_str() == "13:07").count(),
+                            1,
+                            "in-game top bar keeps raw sys_status.clock"
+                        );
+                    }
+                }
+            });
+        }
+
+        // Exercise the public `draw_top_bar` wrapper directly under high contrast
+        // for both live and stale readbacks without host writes.
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.menu = Some(Menu::new(0.0));
+        for clock in ["13:07", "--:--"] {
+            bp.sys_status.clock = clock.into();
+            let mut guard = HighContrastGuard::enter(&mut bp, true);
+            now += 1.0 / 60.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app: &mut app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: 1.25,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lt: false,
+                        rt: false,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    draw_top_bar(guard.bp, ui, &mut f, screen);
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(collect_shapes(&out.shapes).into_iter().any(|shape| {
+                matches!(shape, egui::Shape::Text(t) if t.galley.job.text == clock)
+            }));
+        }
+
+        println!("{DONE}");
     }
 
 }
