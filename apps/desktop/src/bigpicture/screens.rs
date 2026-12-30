@@ -11110,6 +11110,9 @@ pub(crate) fn build_game_detail_model(
     }
     let ach_failed = matches!(cached_ach, Some(Err(_)))
         || (cached_ach.is_some() && f.app.state.achievement_refresh_failed.contains(&id));
+    let ach_freshness = crate::builtin::achievement_summary::SyncFreshness::from_read_state(
+        online, ach_failed,
+    );
     let mut ach_entries: Vec<crate::builtin::achievement_summary::AchievementEntry> = Vec::new();
     let mut ach_list: Vec<DetailAchievementItem> = match cached_ach {
         Some(Ok(rows)) => {
@@ -11125,26 +11128,21 @@ pub(crate) fn build_game_detail_model(
                 .collect();
             // The full cache above still drives counts and read state. Only
             // disclosed rows can spend one of the twelve teaser slots.
-            crate::builtin::achievement_summary::achievement_teaser(rows)
+            crate::builtin::achievement_summary::achievement_teaser(rows, ach_freshness)
                 .map(|a| DetailAchievementItem::from_cached(id, a, online))
                 .collect()
         }
         _ => Vec::new(),
     };
-    let ach_freshness = if f.app.state.online() && !ach_failed {
-        crate::builtin::achievement_summary::SyncFreshness::LiveSynced
-    } else {
-        crate::builtin::achievement_summary::SyncFreshness::CachedOffline
-    };
     let ach_summary =
         crate::builtin::achievement_summary::summarize_achievements(&ach_entries, ach_freshness);
-    let (achievements_unlocked, achievements_total) = if ach_summary.total_count > 0 {
-        (ach_summary.unlocked_count, ach_summary.total_count)
-    } else {
-        personal.then(|| f.app.state.achievements.get(&id)).flatten()
-            .map(|&(g, tot)| (g as usize, tot as usize))
-            .unwrap_or((0, 0))
-    };
+    let (achievements_unlocked, achievements_total) =
+        crate::builtin::achievement_summary::resolved_achievement_progress(
+            matches!(cached_ach, Some(Ok(_))).then_some((
+                ach_summary.unlocked_count, ach_summary.total_count,
+            )),
+            personal.then(|| f.app.state.achievements.get(&id).copied()).flatten(),
+        ).unwrap_or((0, 0));
     let mut ach_activity_highlights: Vec<DetailActivityItem> = Vec::new();
     if !soundtrack && ach_summary.total_count > 0 {
         if let Some(badge) = ach_summary.perfect_game_badge() {
