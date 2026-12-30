@@ -3874,8 +3874,11 @@ impl QuickAccess {
         if self.preset_owns_input() {
             // QA observes the same actual child witness as the footer and
             // Reader, never the obscured parent or a speculative row id.
-            return self.preset_presented().map_or((tab,None,None,None),|proof|
-                (tab,Some(proof.id),Some(proof.rect),None));
+            return if let Some(proof) = self.preset_presented() {
+                (tab,Some(proof.id),Some(proof.rect),None)
+            } else {
+                (tab,None,None,None)
+            };
         }
         let f=self.active_focus();
         if self.steam_mode && self.body_input_gate.blocked() {
