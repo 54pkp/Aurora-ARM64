@@ -7681,3 +7681,4 @@
 "{n} conflicting file · Review before syncing" = "{n} fichier en conflit · Examiner avant de synchroniser"
 "Rename not confirmed. Review the current collection to try again." = "Le renommage n’a pas été confirmé. Vérifiez la collection actuelle avant de réessayer."
 "Rename not confirmed. The original collection was removed." = "Le renommage n’a pas été confirmé. La collection d’origine a été supprimée."
+"Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "Impossible de transférer en toute sécurité les affectations ou sélections de manette de ce contexte vers une nouvelle version de la configuration."

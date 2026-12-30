@@ -281,22 +281,23 @@ pub(super) fn copy_allowed(ctx:&ActionSetContext, cfg:&GameControllerConfig, par
             other!=&identity && other.get("layout_sha256")==identity.get("layout_sha256"))
 }
 
-// Pending DOT_SCOPE authorization for crates/i18n/locales/{zh-CN,fr,ru,es}.toml
-// before wrapping this diagnostic string in `t!(...)` (checked by
-// `i18n::tests::every_language_covers_all_strings`).
-fn copy_disabled_reason() -> &'static str {
-    "Existing scoped controller bindings or selections cannot be safely carried to a new layout revision."
+fn copy_disabled_reason(lang: i18n::Lang) -> &'static str {
+    t!("Existing scoped controller bindings or selections cannot be safely carried to a new layout revision.", @lang lang)
 }
 
 pub(super) fn copy_row(ctx:&ActionSetContext,cfg:&GameControllerConfig)->Option<(Operation,String,bool)>{
+    copy_row_for_language(ctx, cfg, i18n::language())
+}
+
+fn copy_row_for_language(ctx: &ActionSetContext, cfg: &GameControllerConfig, lang: i18n::Lang) -> Option<(Operation, String, bool)> {
     if !matches!(ctx.choice,BindingChoice::Custom(_)){return None;}
     let index=ctx.selected(cfg)?;
     let parent=&ctx.sets.get(index)?.name;
     let enabled=copy_allowed(ctx,cfg,parent);
-    let mut label=format!("{}: {}", t!("Action Set"),ctx.overview_set_label(index)?);
+    let mut label=format!("{}: {}", t!("Action Set", @lang lang),ctx.overview_set_label(index)?);
     if !enabled {
         label.push('\n');
-        label.push_str(copy_disabled_reason());
+        label.push_str(copy_disabled_reason(lang));
     }
     Some((Operation::CopyBase{parent:parent.clone()},label,enabled))
 }
@@ -648,18 +649,21 @@ mod tests{
         cfg.action_set_history.push(ctx_data.identity(0).unwrap());
         let (op, disabled_caption, is_enabled) = copy_row(&ctx_data, &cfg).unwrap();
         assert!(!is_enabled && op == Operation::CopyBase { parent: "Drive".into() });
-        assert!(disabled_caption.contains(copy_disabled_reason()));
+        assert!(disabled_caption.contains(copy_disabled_reason(i18n::language())));
 
         let egui_ctx = egui::Context::default();
         ui::install_fonts(&egui_ctx);
         let mut textures = LocalFrameTextures::default();
         for scale in [1.0_f32, 1.25, 1.5] {
             for lang in i18n::Lang::ALL {
-                let caption = format!(
-                    "{}: Drive\n{}",
-                    i18n::tr_for_language(lang, "Action Set"),
-                    copy_disabled_reason(),
-                );
+                // Render the production row, not a reconstructed English caption.
+                let (op, caption, enabled) = copy_row_for_language(&ctx_data, &cfg, lang).unwrap();
+                assert!(!enabled && op == Operation::CopyBase { parent: "Drive".into() });
+                let reason = copy_disabled_reason(lang);
+                assert_eq!(caption.lines().last(), Some(reason));
+                if lang != i18n::Lang::English {
+                    assert_ne!(reason, copy_disabled_reason(i18n::Lang::English));
+                }
                 let button = i18n::tr_for_language(lang, "Copy");
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 960.0));
                 let mut out = egui_ctx.run_ui(egui::RawInput {
