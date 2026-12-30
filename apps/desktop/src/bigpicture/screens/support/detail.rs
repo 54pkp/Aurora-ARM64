@@ -119,6 +119,25 @@ pub(super) fn expanded(saved: Option<Panel>, live: Panel, active: bool) -> bool 
     active && saved == Some(live)
 }
 
+/// Presentation-only snapshot for the same continuously painted detail.
+#[derive(Clone, Copy)]
+pub(super) struct OpenPanel {
+    pub(super) panel: Panel,
+    pub(super) opener_fraction: Option<f32>,
+    pub(super) last_seen: u64,
+}
+
+impl OpenPanel {
+    pub(super) fn current(self, live: Panel, active: bool, frame: u64) -> bool {
+        expanded(Some(self.panel), live, active)
+            && frame.checked_sub(self.last_seen).is_some_and(|age| age <= 1)
+    }
+}
+
+pub(super) fn can_recheck(install: Option<InstallState>, found: Option<bool>, in_game: bool) -> bool {
+    !in_game && install.is_some_and(super::complete_manifest) && found == Some(false)
+}
+
 pub(super) fn control(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -127,15 +146,18 @@ pub(super) fn control(
     y: &mut f32,
     icon: &str,
     label: &str,
-) -> bool {
+) -> (bool, Rect) {
     let top = *y;
     let hit = super::support_row(bp, ui, f, id, y, icon, label, "");
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let gap = (12.0 * f.s).max(8.0);
     let row = Rect::from_min_max(pos2(left, top), pos2(left + width, *y - gap));
-    hit.activated && row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(),
-        ui.ctx().will_discard())
+    (
+        hit.activated && row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(),
+            ui.ctx().will_discard()),
+        row,
+    )
 }
 
 fn row_reachable(row: Rect, clip: Rect, visible: bool, sizing: bool, discard: bool) -> bool {
@@ -207,6 +229,64 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn installed_folder_retry_is_local_result_scoped() {
+        for install in [
+            None, Some(InstallState::Unknown), Some(InstallState::Downloading),
+            Some(InstallState::Installed), Some(InstallState::UpdateRequired),
+        ] {
+            for found in [None, Some(false), Some(true)] {
+                for in_game in [false, true] {
+                    let retry = matches!(install, Some(InstallState::Installed | InstallState::UpdateRequired))
+                        && found == Some(false) && !in_game;
+                    assert_eq!(can_recheck(install, found, in_game), retry);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_support_back_stays_on_parent_and_never_reuses_invalid_receipt() {
+        let scope = (7, Some(42));
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(42), 1.0);
+        bp.open(Page::Support(scope.0, scope.1), 2.0);
+        let visit = bp.page_focus_epoch;
+        let panel = Panel { scope, epoch: 9, visit, install: Some(InstallIssue::Incomplete), failure: None };
+        let saved = OpenPanel { panel, opener_fraction: Some(0.5), last_seen: 100 };
+        for frame in [99, 100, 101, 102] {
+            assert_eq!(saved.current(panel, true, frame), matches!(frame, 100 | 101));
+        }
+        for changed in [
+            Panel { scope: (8, scope.1), ..panel },
+            Panel { scope: (scope.0, Some(43)), ..panel },
+            Panel { epoch: 10, ..panel },
+            Panel { visit: visit.wrapping_add(1), ..panel },
+            Panel { install: None, ..panel },
+        ] {
+            assert!(!saved.current(changed, true, 101));
+        }
+        assert!(!saved.current(panel, false, 101));
+        bp.support_local_detail_back = Some((scope, visit, false));
+        for _ in 0..2 {
+            bp.back(3.0);
+            assert_eq!(bp.page(), Page::Support(scope.0, scope.1));
+            assert_eq!(bp.support_local_detail_back, Some((scope, visit, true)));
+            assert!(bp.support_pending.is_none());
+        }
+        // Simulate the actual parent paint consuming the one-shot close;
+        // only a subsequent fresh B goes to the prior page.
+        bp.support_local_detail_back = None;
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Game(42));
+        bp.open(Page::Support(scope.0, scope.1), 5.0);
+        assert_ne!(bp.page_focus_epoch, visit);
+        bp.support_local_detail_back = Some((scope, visit, false));
+        bp.back(6.0);
+        assert_eq!(bp.page(), Page::Game(42));
+        assert!(bp.support_local_detail_back.is_none());
     }
 
     #[test]

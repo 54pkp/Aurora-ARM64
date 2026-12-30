@@ -18,6 +18,9 @@ fn advice(state: Option<InstallState>, found: Option<bool>) -> &'static str {
     match state {
         None | Some(InstallState::Unknown) => t!("Installation not confirmed. Check the library and storage before installing again."),
         Some(InstallState::Downloading) => t!("Check Downloads for a paused or incomplete download before launching."),
+        Some(InstallState::Installed) if found.is_none() => {
+            t!("Installation not confirmed. Check the library and storage before installing again.")
+        }
         Some(_) if found == Some(false) => {
             t!("The last library check could not confirm the game folder. Check that the storage is connected.")
         }
@@ -158,13 +161,12 @@ fn support_return_target(row: Rect, clip: Rect, painted_scroll: f32, fraction: f
 
 fn restore_opener_placement(
     bp: &mut BigPicture,
-    scope: (SteamId, Option<AppId>),
-    topic: SupportTopic,
+    opener: Id,
     clip: Rect,
     painted_scroll: f32,
     fraction: f32,
 ) -> bool {
-    if bp.focus.current != Some(support_key(scope, topic.row())) {
+    if bp.focus.current != Some(opener) {
         return false;
     }
     let Some((row, Place::Page)) = bp.focus.focused() else {
@@ -464,9 +466,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     let detail_id = Id::unique("support-local-detail");
     if f.app.demo || super::super::identity::viewer(state) != Some(owner) || app == Some(0) {
         bp.support_pending = None;
+        bp.support_local_detail_back = None;
         ui.data_mut(|d| {
             d.remove::<SupportReview>(review_id);
-            d.remove::<detail::Panel>(detail_id);
+            d.remove::<detail::OpenPanel>(detail_id);
         });
         bp.back(f.now);
         return 0.0;
@@ -504,11 +507,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         *y = r.bottom() + 14.0 * s;
     };
     let key = |tag: &'static str| support_key(scope, tag);
-    let saved_detail = ui.data(|d| d.get_temp::<detail::Panel>(detail_id));
+    let saved_detail = ui.data(|d| d.get_temp::<detail::OpenPanel>(detail_id));
     let active_detail = page_active && !bp.in_game() && bp.support_pending.is_none()
         && app.is_some() && !app.is_some_and(|id| state.playing == Some(id) || state.launching == Some(id));
-    if saved_detail.is_some() && !active_detail {
-        ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
+    if !active_detail || saved_detail.is_none() {
+        bp.support_local_detail_back = None;
+        ui.data_mut(|d| d.remove::<detail::OpenPanel>(detail_id));
     }
     // Global B clears the latch before this page draws. Consume its UI-only
     // record once to restore the real opener and let the host reveal that row.
@@ -662,7 +666,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             scope, epoch: login_epoch, visit: bp.page_focus_epoch,
             install: install_issue, failure: failure.map(|(scope, _)| scope),
         };
-        let opened = detail::expanded(saved_detail, panel, active_detail);
+        let route = bp.support_local_detail_back.filter(|(owner, visit, _)| {
+            *owner == scope && *visit == bp.page_focus_epoch
+        });
+        let current_detail = saved_detail
+            .filter(|saved| route.is_some() && saved.current(panel, active_detail, frame));
+        let back_requested = route.is_some_and(|(_, _, closing)| closing);
+        let returning_local = current_detail.filter(|_| back_requested);
+        let opened = current_detail.is_some() && !back_requested;
+        if !opened {
+            bp.support_local_detail_back = None;
+        }
         if !opened && let Some(label) = &topic {
             line(&mut y, label);
         }
@@ -674,12 +688,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         } else {
 
             if saved_detail.is_some() && !opened {
-                ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
-                if active_detail && bp.focus.current == Some(key("local-details-back")) {
+                ui.data_mut(|d| d.remove::<detail::OpenPanel>(detail_id));
+                if returning_local.is_some() {
+                    detail::restore_local_focus(bp, key("local-details"));
+                } else if page_active && bp.focus.current == Some(key("local-details-back")) {
                     detail::restore_local_focus(bp, key("back"));
                 }
             }
-            if opened {
+            if let Some(mut saved) = current_detail.filter(|_| opened) {
+                saved.last_seen = frame;
                 if let Some((_, raw)) = failure {
                     line(&mut y, t!("Launch failed"));
                     if let Some(advice) = detail::launch_advice(raw) {
@@ -689,26 +706,58 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 if let Some(issue) = install_issue {
                     line(&mut y, issue.advice());
                 }
-                // Same page scroller, with a second Back after the last line.
-                // The top Back and normal B still return to the prior page.
-                if detail::control(bp, ui, f, key("local-details-back"), &mut y,
-                    icons::CARET_LEFT, t!("Close")) && can_act
-                {
-                    ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
-                    detail::restore_local_focus(bp, key("local-details"));
+                // Both real B and the painted Close return through the same
+                // parent paint; no browser handoff or other action is armed.
+                let (close, _) = detail::control(bp, ui, f, key("local-details-back"), &mut y,
+                    icons::CARET_LEFT, t!("Close"));
+                if close && can_act {
+                    bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, true));
+                    bp.focus.take_press();
+                    bp.focus.suppress_drawer_pointer();
                     ui.ctx().request_repaint();
+                } else {
+                    bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, false));
                 }
+                ui.data_mut(|d| d.insert_temp(detail_id, saved));
                 return y - top + 20.0 * s;
             }
             line(&mut y, advice(install, found));
-            if active_detail && (install_issue.is_some() || failure.is_some())
-                && detail::control(bp, ui, f, key("local-details"), &mut y, icons::INFO, t!("Details"))
-                && can_act
-            {
-                ui.data_mut(|d| d.insert_temp(detail_id, panel));
-                bp.focus.take_press();
-                ui.ctx().request_repaint();
-                return y - top + 20.0 * s;
+            if !bp.in_game() && install.is_some_and(complete_manifest) && found.is_none() {
+                line(&mut y, t!("Scanning…"));
+            }
+            if active_detail && (install_issue.is_some() || failure.is_some()) {
+                let opener = key("local-details");
+                let (pressed, row) =
+                    detail::control(bp, ui, f, opener, &mut y, icons::INFO, t!("Details"));
+                if let Some(saved) = returning_local {
+                    if let Some(fraction) = saved.opener_fraction
+                        && restore_opener_placement(bp, opener, ui.clip_rect(), f.view.top() - top, fraction)
+                    {
+                        ui.ctx().request_repaint();
+                    }
+                } else if pressed && can_act {
+                    let saved = detail::OpenPanel {
+                        panel,
+                        opener_fraction: support_opener_fraction(row, ui.clip_rect()),
+                        last_seen: frame,
+                    };
+                    ui.data_mut(|d| d.insert_temp(detail_id, saved));
+                    bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, false));
+                    bp.focus.take_press();
+                    ui.ctx().request_repaint();
+                    return y - top + 20.0 * s;
+                }
+            }
+            if detail::can_recheck(install, found, bp.in_game()) {
+                let (recheck, _) = detail::control(bp, ui, f, key("local-recheck"), &mut y,
+                    icons::INFO, t!("Recheck install folders"));
+                if recheck && can_act && returning_local.is_none() {
+                    // Use Library's existing local-only scope and fresh
+                    // result cell. An older worker cannot overwrite it.
+                    ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+                    detail::restore_local_focus(bp, key("back"));
+                    ui.ctx().request_repaint();
+                }
             }
             let soundtrack = is_soundtrack_app(state, &f.app.local, id);
             local_action = local_game_action(id, install, found, soundtrack, bp.in_game());
@@ -789,7 +838,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Unavailable")));
     }
     if let Some((kind, fraction)) = returning
-        && restore_opener_placement(bp, scope, kind, ui.clip_rect(), f.view.top() - top, fraction)
+        && restore_opener_placement(bp, key(kind.row()), ui.clip_rect(), f.view.top() - top, fraction)
     {
         ui.ctx().request_repaint();
     }
@@ -1034,10 +1083,10 @@ mod tests {
                 let from_review = 200.0;
                 bp.scroller("page").pos = from_review;
                 let source_place = support_opener_fraction(bounds, clip).unwrap();
-                assert!(!restore_opener_placement(&mut bp, scope, topic, clip, from_review, source_place));
+                assert!(!restore_opener_placement(&mut bp, opener, clip, from_review, source_place));
                 let shifted = bounds.translate(vec2(0.0, -40.0));
                 assert!(!bp.focus.item(ui, opener, shifted, clip, Place::Page).activated);
-                assert!(restore_opener_placement(&mut bp, scope, topic, clip, from_review, source_place));
+                assert!(restore_opener_placement(&mut bp, opener, clip, from_review, source_place));
                 assert_eq!(bp.focus.current, Some(opener));
                 assert!((bp.scroller("page").target - 160.0).abs() < 0.01);
                 assert_eq!(bp.scroller("page").pos, from_review);
