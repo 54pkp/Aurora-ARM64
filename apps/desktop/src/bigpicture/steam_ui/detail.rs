@@ -2965,7 +2965,8 @@ fn observe_family_review_binding(
 
 #[derive(Clone, Copy, Default)]
 struct DetailPrimaryGesture {
-    frame: u64,
+    // Frame zero is a real presentation. None alone means never observed.
+    frame: Option<u64>,
     visible: Option<Id>,
     pressed: Option<Id>,
 }
@@ -2973,7 +2974,7 @@ struct DetailPrimaryGesture {
 impl DetailPrimaryGesture {
     fn observe(&mut self, frame: u64, visible: Option<Id>, press: bool,
         inside: bool, down: bool, release: bool, clicked: bool, activation: bool) -> bool {
-        if frame > self.frame.saturating_add(1) {
+        if self.frame.is_some_and(|last| frame > last.saturating_add(1)) {
             self.visible = None;
             self.pressed = None;
         }
@@ -2990,7 +2991,7 @@ impl DetailPrimaryGesture {
         };
         if release || !down { self.pressed = None; }
         self.visible = visible;
-        self.frame = frame;
+        self.frame = Some(frame);
         accepted
     }
 
@@ -3002,9 +3003,9 @@ impl DetailPrimaryGesture {
         navigation_batch: bool) -> bool
     {
         let stable = visible.is_some() && self.visible == visible
-            && self.frame.checked_add(1) == Some(frame);
+            && self.frame.is_some_and(|last| last.checked_add(1) == Some(frame));
         if !stable || navigation_batch { self.pressed = None; }
-        if self.frame == frame {
+        if self.frame == Some(frame) {
             self.visible = None;
             self.pressed = None;
             return false;
@@ -3012,6 +3013,22 @@ impl DetailPrimaryGesture {
         self.observe(frame, visible, press, inside && stable && !navigation_batch,
             down, release, clicked, stable && !navigation_batch && activation)
     }
+}
+
+#[test]
+fn w53_m29rl_frame_zero_witness_and_wrong_scope_release() {
+    let a = Some(Id::new("held-primary-a"));
+    let b = Some(Id::new("replacement-primary-b"));
+    let mut g = DetailPrimaryGesture::default();
+    // Opening input cannot act, but the first real paint can witness a later down.
+    assert!(!g.observe_presented(0, a, false, false, false, false, false, true, false));
+    assert!(!g.observe_presented(1, a, true, true, true, false, false, false, false));
+    assert!(!g.observe_presented(2, a, false, true, true, false, false, false, false));
+    assert!(g.observe_presented(3, a, false, true, false, true, true, true, false));
+    assert!(!g.observe_presented(3, a, false, true, false, true, true, true, false));
+    assert!(!g.observe_presented(4, a, false, false, false, false, false, false, false));
+    assert!(!g.observe_presented(5, a, true, true, true, false, false, false, false));
+    assert!(!g.observe_presented(6, b, false, true, false, true, true, true, false));
 }
 
 fn primary_release_id(ui: &Ui) -> Id {
@@ -3053,7 +3070,7 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
     ui.ctx().data_mut(|d| {
         let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
         let stable = visible.is_some() && gesture.visible == visible
-            && gesture.frame.checked_add(1) == Some(frame);
+            && gesture.frame.is_some_and(|last| last.checked_add(1) == Some(frame));
         let accepted = gesture.observe(frame, visible, press, inside && stable, down,
             release, clicked, stable && hit.activated && (clicked || controller_eligible));
         d.insert_temp(key, gesture);
@@ -3195,7 +3212,7 @@ pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app
     let key = private_ui_id(("detail-secondary-gesture", id, viewport));
     let frame = ctx.cumulative_frame_nr_for(viewport);
     Some(ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
-        receipt.frame == frame && receipt.visible.is_some())))
+        receipt.frame == Some(frame) && receipt.visible.is_some())))
 }
 
 // Like the primary CTA, an intent needs a live visible witness. A secondary
@@ -4092,6 +4109,9 @@ fn draw_inner_observed(
             bp.focus.take_press();
             bp.focus.current = bp.preferred;
         }
+        // sp_row_action consumes the focused edge. Sample its owner first,
+        // then require both the widget activation and the painted lease below.
+        let recheck_controller = detail_secondary_controller(bp, recheck_id);
         let mut inert_recheck_focus = super::super::focus::Focus::default();
         let recheck_focus = if recheck_enabled || recheck_waiting_focus {
             &mut bp.focus
@@ -4120,7 +4140,6 @@ fn draw_inner_observed(
             note_family_availability_paint(ui.ctx(), paint);
         }
         let recheck_binding = input.secondary_scope.map(|view_scope| private_ui_id((view_scope, paint.binding)));
-        let recheck_controller = detail_secondary_controller(bp, recheck_id);
         let recheck_accepted = if fixture {
             recheck_enabled && recheck_hit.activated
         } else {
@@ -13986,6 +14005,7 @@ mod tests {
         let recheck = detail_family_recheck_id(app);
         let visit = Id::new(("w53-m29p-multicopy-visit", app));
 
+        let draw_frame = std::cell::Cell::new(0_u64);
         let mut run_frame = |state: &client::State,
                              model: &GameDetailModel,
                              screen: Rect,
@@ -14017,6 +14037,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    draw_frame.set(ui.ctx().cumulative_frame_nr());
                     ui.set_clip_rect(view);
                     if let Some(id) = selected {
                         bp.focus.current = Some(id);
@@ -14161,10 +14182,14 @@ mod tests {
         assert_eq!(press_recheck.1, Some(DetailAuxiliary::RecheckFamilyAvailability(paint)));
         assert_eq!(press_recheck.9, None, "Recheck must not claim primary_release_id");
         let cell = family_availability_cell(&ctx, false).expect("availability cell exists");
-        assert!(
-            cell.lock().unwrap().may_issue(ctx.cumulative_frame_nr(), paint, visit, &offer),
-            "painted multi-copy Recheck row satisfies may_issue fence"
-        );
+        {
+            let lease = cell.lock().unwrap();
+            let frame = draw_frame.get();
+            assert!(lease.may_issue(frame, paint, visit, &offer),
+                "painted multi-copy Recheck row satisfies may_issue fence");
+            assert!(!lease.may_issue(frame, paint, visit.with("other-detail-visit"), &offer));
+            assert!(!lease.may_issue(frame + 1, paint, visit, &offer));
+        }
 
         // Pointer press on Recheck row is retired by license-ABA turn change before release.
         let at = recheck_rect.center();
