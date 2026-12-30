@@ -1503,8 +1503,7 @@ impl OskState {
         self.ignore_pointer_release = true;
     }
 
-    /// Suppress the underlying focus witness without exposing the popup's text.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    /// Suppress underlying focus and editor confirmation without exposing popup text.
     pub(super) fn has_extended_popup(&self) -> bool {
         self.extended_popup.is_some() || self.emoji_tint_popup.is_some()
     }
