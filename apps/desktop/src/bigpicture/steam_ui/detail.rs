@@ -624,6 +624,37 @@ fn status_draft_read_id(scope: StatusScope, serial: u64, revision: u64, index: u
     private_ui_id(("detail-status-draft-read", scope, serial, revision, index))
 }
 
+// A friends/feed refresh can move a stationary gamepad-focused control out
+// from under the fixed tab strip. Follow only a control visible on the last
+// real paint, never undo an intentional scroll or acquire a new draft/action.
+#[derive(Clone, Copy)]
+struct StatusRowPaint {
+    frame: u64, binding: Id, clip: Rect, scroll: f32, scale: f32, visible: bool,
+}
+
+fn follow_refreshed_status_row(bp: &mut BigPicture, ui: &Ui, app: AppId, binding: Id, rect: Rect, clip: Rect) {
+    let ctx = ui.ctx();
+    let Some(view) = detail_reveal(ctx, &Page::Game(app), bp.page_focus_epoch) else { return; };
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    let clip = clip.intersect(ui.clip_rect());
+    let now = StatusRowPaint { frame: ctx.cumulative_frame_nr(), binding, clip,
+        scroll: view.painted_scroll, scale: view.scale, visible: clip.contains_rect(rect) };
+    let key = private_ui_id(("detail-focused-status-row-paint", ctx.viewport_id()));
+    let displaced = ctx.data_mut(|d| {
+        let previous = d.get_temp::<StatusRowPaint>(key);
+        d.insert_temp(key, now);
+        previous.is_some_and(|p| p.frame.checked_add(1) == Some(now.frame)
+            && p.binding == now.binding && p.clip == now.clip && p.scale == now.scale
+            && p.scroll == now.scroll && p.visible && !now.visible)
+    });
+    if displaced && ui.input(|i| i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down()
+        && !i.pointer.any_pressed() && !i.pointer.any_released()) {
+        // The root's existing DetailReveal measures and clamps this exact row.
+        // This requests scrolling only; it never creates an activation.
+        bp.focus.moved = true;
+    }
+}
+
 /// Both surfaces render the same native draft/preview. Post is a separate row
 /// below the full wrapped body, never the OSK submit key or the edit row.
 /// Prior visible geometry and the non-content scope/revision bind every press.
@@ -692,8 +723,17 @@ fn draw_status_composer_scoped(
             if bp.focus.current == Some(id) { bp.focus.take_press(); }
             super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
         };
-        if entry && let Some(response) = &hit.response {
+        let binding = scope.map(|scope| Id::new((scope, serial, revision, id)));
+        if detail && let Some(response) = &hit.response {
+            // Only the visible, public command label. Never expose draft text.
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        }
+        if let (Some(app), Some(binding)) = (app_id, binding)
+            && hit.focused && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
+            && enabled && interactive && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && super::super::handoff::focused(ui.ctx())
+        {
+            follow_refreshed_status_row(bp, ui, app, binding, rect, clip);
         }
         if rect.intersects(clip) {
             let focused = hit.focused && enabled;
@@ -705,7 +745,6 @@ fn draw_status_composer_scoped(
             p.galley(pos2(rect.left() + 12.0 * s, label_top), galley, ink);
             if focused { bp.focus.ring_around(rect, if entry { 4.0 * s } else { 0.0 }); }
         }
-        let binding = scope.map(|scope| Id::new((scope, serial, revision, id)));
         // A newly revealed row, old pointer press, focus move, occlusion or
         // previous draft generation can never authorize this action.
         let accepted = observe_detail_gesture(ui, ("status-action", id), binding, rect, clip, &hit,
@@ -8684,6 +8723,76 @@ mod tests {
             });
             output.textures_delta.clear();
             assert_eq!(bp.detail_status.as_ref().unwrap().text, "Synthetic draft 界");
+        }
+    }
+
+    #[test]
+    fn m27y_detail_draft_follows_refresh_not_manual_scroll_at_edit_and_discard() {
+        use super::super::super::focus::Scroller;
+        let app = 42;
+        let scope = StatusScope { language: detail_language(), ..status_fixture(Some(app)) };
+        let page = Page::Game(app);
+        let opener = status_editor_id(app);
+        let discard = Id::unique(("status-discard", Some(app)));
+        for scale in [1.0, 1.5] {
+            for focus in [opener, discard] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 360.0));
+                let clip = Rect::from_min_max(pos2(0.0, 54.0), pos2(680.0, 302.0));
+                let mut bp = BigPicture::default();
+                bp.stack.push(page.clone());
+                bp.page_focus_epoch = scope.visit;
+                bp.steam_detail_tab = DetailTab::Activity;
+                assert!(bp.open_status_draft(scope));
+                let text = "Synthetic mixed 文本 / long note.\n".repeat(24);
+                bp.detail_status.as_mut().unwrap().text.clone_from(&text);
+                assert!(bp.close_osk()); // B from the OSK preserves the text, not a publish permission.
+                assert_eq!(bp.focus.current, Some(opener));
+                bp.focus.current = Some(focus);
+                let mut paint = |document_top: f32, scroll: f32| {
+                    let mut sample = None;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                        ui.set_clip_rect(clip);
+                        let g = DetailReveal { app, pass: ctx.cumulative_pass_nr(), viewport: ctx.viewport_id(),
+                            epoch: scope.visit, foreground: screen, body: clip, pinned_body_top: clip.top(),
+                            pinned: true, painted_scroll: scroll, scale };
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), g));
+                        bp.focus.begin(ui, None, false);
+                        let area = Rect::from_min_size(pos2(16.0, document_top - scroll), vec2(254.0, 1.0));
+                        let (height, opened) = draw_status_composer(&mut bp, ui, area, clip, Some(app),
+                            Some(scope), "Fixture field", scale);
+                        let (rect, _) = bp.focus.focused().expect("real scoped composer row");
+                        let mut sc = Scroller::default();
+                        sc.pos = scroll;
+                        sc.target = scroll;
+                        if bp.focus.moved { g.reveal(&mut sc, focus, rect); }
+                        // A long real feed continues below the draft.
+                        sc.clamp(document_top + height + 1200.0, screen.height());
+                        sample = Some((rect, bp.focus.moved, sc.target));
+                        assert!(!opened && bp.status_intent.is_none());
+                        bp.focus.end(&[opener], opener);
+                    }).textures_delta.clear();
+                    sample.unwrap()
+                };
+                let top = 172.0;
+                let (first, _, _) = paint(top, 0.0);
+                let at_row = first.top() - clip.top() - 22.0;
+                let (visible, _, _) = paint(top, at_row);
+                assert!(clip.contains_rect(visible));
+                let (hidden, followed, _) = paint(top, at_row + 480.0);
+                assert!(!hidden.intersects(clip) && !followed, "manual scroll is not undone");
+                let (back, followed, _) = paint(top, at_row);
+                assert!(clip.contains_rect(back) && !followed);
+                let (displaced, followed, target) = paint(top + 510.0, at_row);
+                assert!(!displaced.intersects(clip) && followed && target > at_row);
+                let (restored, _, _) = paint(top + 510.0, target);
+                assert!(clip.contains_rect(restored), "same focused command is usable after refresh");
+                assert_eq!(bp.focus.current, Some(focus));
+                let draft = bp.detail_status.as_ref().unwrap();
+                assert_eq!(draft.text, text);
+                assert!(!draft.editing && !draft.can_confirm());
+            }
         }
     }
 
