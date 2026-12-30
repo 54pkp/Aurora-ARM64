@@ -7378,8 +7378,20 @@ mod row_renderer {
                             && let Some(card) = super::startup_movie_cards::MovieCard::from_key(&key)
                             && (steam_skin || !card.enabled())
                         {
+                            let authenticated = !f.app.demo && !f.app.exiting &&
+                                f.app.state.phase == client::state::Phase::LoggedIn;
+                            let current = if authenticated {
+                                f.app.state.owned_startup_movies()
+                            } else { None };
+                            use crate::bigpicture::startup_movie::CardSourceStatus;
+                            let status = card.id().map_or(CardSourceStatus::Unknown, |id|
+                                bp.startup_movie.card_source_status(f.app.state.steam_id,
+                                    f.app.state.launch_epoch, id, current, std::time::Instant::now()));
+                            if let CardSourceStatus::RecentFailure(remaining) = status {
+                                child.ctx().request_repaint_after_for(remaining, egui::ViewportId::ROOT);
+                            }
                             let layout = super::startup_movie_cards::Layout::new(
-                                &q, width, control_scale, &label, card.note(),
+                                &q, width, control_scale, &label, card.note(status),
                                 field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let focused = if card.enabled() {
@@ -7400,11 +7412,6 @@ mod row_renderer {
                                     Color32::from_rgb(35,38,46));
                                 false
                             };
-                            let authenticated = !f.app.demo && !f.app.exiting &&
-                                f.app.state.phase == client::state::Phase::LoggedIn;
-                            let current = if authenticated {
-                                f.app.state.owned_startup_movies()
-                            } else { None };
                             layout.paint(&child, &q, r, card, checked, focused, current);
                             continue;
                         }

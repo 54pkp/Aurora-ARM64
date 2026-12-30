@@ -42,21 +42,29 @@ impl MovieCard {
         let mut matching = inventory?.iter().filter(|item| item.id == id);
         let item = matching.next()?;
         if matching.next().is_some() { return None; }
-        let public = model::art::startup_movie_art_url(item.app_id, &item.image)?;
-        // Cache misses are terminal, never emitted as network requests.
-        Some(format!("{}{public}", crate::image_cache::CACHED_ART_PREFIX))
+        // This is the exact public poster from the live owned receipt. The
+        // normal managed image loader probes its disk cache first, schedules
+        // a bounded fetch on a cold miss, and memoizes pending/ready/failure.
+        // Cache-only would strand a new item forever on a placeholder.
+        crate::bigpicture::startup_movie::public_thumbnail(item)
     }
 
-    pub(super) fn note(self) -> String {
-        match self {
-            Self::Default => t!("Default").into(),
-            Self::Owned(_) => format!("{} · {}", i18n::steam_loc_or(
-                "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"),
-                t!("Download status unknown")),
-            Self::Unavailable(_) => format!("{} · {}", i18n::steam_loc_or(
-                "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"),
-                t!("Unavailable: no verified playable startup movie.")),
+    pub(super) fn id(self) -> Option<u64> {
+        match self { Self::Default => None, Self::Owned(id) | Self::Unavailable(id) => Some(id) }
+    }
+
+    pub(super) fn note(self, status: crate::bigpicture::startup_movie::CardSourceStatus) -> String {
+        use crate::bigpicture::startup_movie::CardSourceStatus;
+        if self == Self::Default {
+            return t!("Default").into();
         }
+        let status = match status {
+            CardSourceStatus::Unknown => t!("Download status unknown"),
+            CardSourceStatus::Missing => t!("Unavailable: no verified playable startup movie."),
+            CardSourceStatus::RecentFailure(_) => t!("Could not play startup movie."),
+        };
+        format!("{} · {}", i18n::steam_loc_or(
+            "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"), status)
     }
 }
 
@@ -262,8 +270,9 @@ impl Thumbnail {
     }
 }
 
-/// Only the admitted local URI is polled. The existing cache owns retry timing
-/// and repaint; never bypass its backoff or borrow a prior row's texture.
+/// Only the admitted public poster URI is polled through the existing managed
+/// cache. It owns disk-first prewarming, retries and repaint; never do I/O in
+/// this painter or borrow a prior row's texture.
 fn paint_thumbnail(
     p: &Painter,
     art: Rect,
@@ -324,6 +333,7 @@ mod tests {
     #[test]
     fn w52_m27i_intro_paints_title_help_and_status_in_separate_measured_lanes() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "Startup Movie";
         let help = "Choose a custom movie when Steam starts.\nLoading inventory…";
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -338,7 +348,7 @@ mod tests {
                 layout.paint(ui.painter(), r, Color32::WHITE, Color32::GRAY);
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let painted = output.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text),
             _ => None,
@@ -357,6 +367,7 @@ mod tests {
         use egui::{RawInput, Shape, TextureId, load::SizedTexture};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let item = model::ProfileItemChoice { id: 7, app_id: 42,
             image: "items/42/poster.png".into(), ..Default::default() };
         let inventory = [item];
@@ -370,7 +381,7 @@ mod tests {
             texture: SizedTexture { id, size },
         }));
         let pending = Thumbnail::from_poll(Ok(egui::load::TexturePoll::Pending { size: None }));
-        let frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
+        let mut frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
                      expected_uri: Option<&str>, response: Thumbnail,
                      expected_texture: Option<TextureId>, has_brand: bool| {
             let mut requested = false;
@@ -383,7 +394,7 @@ mod tests {
                     response
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(requested, expected_uri.is_some());
             let mut painted = Vec::new();
             let mut bg = None;
@@ -412,12 +423,12 @@ mod tests {
         frame(MovieCard::Default, Some(&inventory), Some(ui::brand::LOGO_URI), Thumbnail::Missing, None, true);
         frame(MovieCard::Default, None, Some(ui::brand::LOGO_URI),
             ready(logo, vec2(64.0, 64.0)), Some(logo), true);
-        // A real current receipt may show only its own locally cached still.
+        // A real current receipt may show only its own managed public still.
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
             ready(poster, vec2(640.0, 360.0)), Some(poster), false);
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), Thumbnail::Missing, None, false);
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), pending, None, false);
-        // Once local retry delivers valid art, only the matching receipt paints.
+        // Once the managed retry delivers valid art, only the matching receipt paints.
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
             ready(poster, vec2(640.0, 360.0)), Some(poster), false);
         frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
@@ -433,6 +444,93 @@ mod tests {
         frame(MovieCard::Owned(8), Some(&switched), Some(&other_cached), pending, None, false);
         frame(MovieCard::Owned(8), Some(&switched), Some(&other_cached),
             ready(other_poster, vec2(640.0, 360.0)), Some(other_poster), false);
+    }
+
+    #[test]
+    fn m29u_owned_poster_real_layout_managed_route_cold_ready_and_scope_switch() {
+        use crate::test_textures::FrameTextures;
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+        use crate::bigpicture::startup_movie::CardSourceStatus;
+
+        const ONE: &str = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/one.png";
+        const TWO: &str = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/43/two.png";
+        struct OfflinePoster {
+            phase: AtomicU8,
+            requests: Mutex<Vec<String>>,
+            first: SizedTexture,
+            second: SizedTexture,
+        }
+        impl TextureLoader for OfflinePoster {
+            fn id(&self) -> &str { "m29u-offline-managed-poster" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.requests.lock().unwrap().push(uri.into());
+                let texture = match uri {
+                    ONE => self.first,
+                    TWO => self.second,
+                    _ => return Err(LoadError::NotSupported),
+                };
+                // Simulate the managed loader's admission and eventual
+                // completion. No file/network access or real poster material.
+                match self.phase.load(Ordering::Relaxed) {
+                    0 => Ok(TexturePoll::Pending { size: None }),
+                    1 => Ok(TexturePoll::Ready { texture }),
+                    _ => Err(LoadError::Loading("synthetic miss".into())),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let first = ctx.load_texture("m29u-one", egui::ColorImage::filled([8, 5], Color32::RED), egui::TextureOptions::LINEAR);
+        let second = ctx.load_texture("m29u-two", egui::ColorImage::filled([8, 5], Color32::BLUE), egui::TextureOptions::LINEAR);
+        let loader = Arc::new(OfflinePoster {
+            phase: AtomicU8::new(0), requests: Mutex::new(Vec::new()),
+            first: SizedTexture::new(first.id(), vec2(8.0, 5.0)),
+            second: SizedTexture::new(second.id(), vec2(8.0, 5.0)),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let old = [model::ProfileItemChoice { id: 7, app_id: 42, image: "items/42/one.png".into(),
+            movie: "items/42/movie.mp4".into(), ..Default::default() }];
+        let swapped = [model::ProfileItemChoice { id: 8, app_id: 43, image: "".into(),
+            large: "items/43/two.png".into(), movie: "items/43/movie.mp4".into(), ..Default::default() }];
+        let replaced = [model::ProfileItemChoice { id: 7, ..swapped[0].clone() }];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+        let mut frame = |card: MovieCard, inventory: Option<&[model::ProfileItemChoice]>,
+            phase, expected_uri: Option<&str>, expected: Option<(egui::TextureId, Color32)>| {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.requests.lock().unwrap().clear();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let layout = Layout::new(ui.painter(), 560.0, 1.5, "Synthetic startup movie",
+                    card.note(CardSourceStatus::Unknown), FontId::proportional(20.0), FontId::proportional(16.0));
+                let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(560.0, layout.height));
+                layout.paint(ui, ui.painter(), r, card, false, false, inventory);
+            });
+            textures.with_frame(&mut output, |resident, output| {
+                let seen = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Mesh(mesh) if [first.id(), second.id()].contains(&mesh.texture_id) => Some(mesh.texture_id),
+                    egui::Shape::Rect(rect) => rect.brush.as_ref().map(|b| b.fill_texture_id)
+                        .filter(|id| [first.id(), second.id()].contains(id)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(seen, expected.map(|(id, _)| id).into_iter().collect::<Vec<_>>());
+                if let Some((id, color)) = expected {
+                    assert_eq!(resident.image(id).expect("real synthetic upload").pixels[0], color);
+                }
+            });
+            let requests = loader.requests.lock().unwrap();
+            assert_eq!(requests.as_slice(), expected_uri.into_iter().map(str::to_owned).collect::<Vec<_>>().as_slice());
+        };
+        frame(MovieCard::Owned(7), Some(&old), 0, Some(ONE), None);
+        frame(MovieCard::Owned(7), Some(&old), 1, Some(ONE), Some((first.id(), Color32::RED)));
+        frame(MovieCard::Owned(7), None, 1, None, None); // sign-out
+        frame(MovieCard::Owned(7), Some(&swapped), 1, None, None); // another owner/item
+        frame(MovieCard::Owned(8), Some(&swapped), 0, Some(TWO), None);
+        frame(MovieCard::Owned(8), Some(&swapped), 1, Some(TWO), Some((second.id(), Color32::BLUE)));
+        frame(MovieCard::Owned(7), Some(&replaced), 0, Some(TWO), None); // reused id, new source
+        frame(MovieCard::Owned(7), Some(&replaced), 2, Some(TWO), None);
     }
 
     #[test]
@@ -458,7 +556,7 @@ mod tests {
         let item = model::ProfileItemChoice { id:7, app_id:42,
             image:"items/42/poster.png".into(), ..Default::default() };
         let uri = MovieCard::Owned(7).art(Some(&[item.clone()])).unwrap();
-        assert!(uri.starts_with(crate::image_cache::CACHED_ART_PREFIX));
+        assert_eq!(uri, "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/poster.png");
         assert!(uri.ends_with("/items/42/poster.png"));
         assert!(MovieCard::Owned(7).art(None).is_none());
         assert!(MovieCard::Owned(8).art(Some(&[item.clone()])).is_none());
@@ -466,6 +564,13 @@ mod tests {
         assert!(MovieCard::Default.art(Some(&[item.clone()])).is_none());
         let mut bad=item;
         bad.image="https://fixture.invalid/items/42/poster.png".into();
+        assert!(MovieCard::Owned(7).art(Some(&[bad.clone()])).is_none());
+        bad.large = "items/42/large-poster.jpg".into();
+        assert_eq!(MovieCard::Owned(7).art(Some(&[bad.clone()])).as_deref(),
+            Some("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/large-poster.jpg"));
+        bad.large = "items/43/foreign-poster.jpg".into();
+        assert!(MovieCard::Owned(7).art(Some(&[bad.clone()])).is_none());
+        bad.large = "items/42/clip.webm".into();
         assert!(MovieCard::Owned(7).art(Some(&[bad])).is_none());
     }
 
@@ -514,6 +619,7 @@ mod tests {
     #[test]
     fn m29l_intro_and_movie_cards_stay_compact_and_non_overlapping_across_scales_and_states() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "Startup Movie";
         let ready_help = "Choose a custom movie to play when Steam starts.";
         let loading_help = format!("{ready_help}\n{}", t!("Loading…"));
@@ -524,6 +630,7 @@ mod tests {
                 app_id: 42,
                 name: long_name.clone(),
                 image: "items/42/poster.png".into(),
+                movie: "items/42/movie.mp4".into(),
                 ..Default::default()
             },
             model::ProfileItemChoice {
@@ -570,7 +677,8 @@ mod tests {
                         ];
                         let mut y = ready_rect.bottom() + 8.0;
                         for (card, label, checked, focused) in cards {
-                            let layout = Layout::new(&painter, width, scale, label, card.note(), tf.clone(), hf.clone());
+                            let status = card.id().map_or(crate::bigpicture::startup_movie::CardSourceStatus::Unknown, |id| crate::bigpicture::startup_movie::Runtime::default().card_source_status(7, 1, id, Some(&inventory), std::time::Instant::now()));
+                            let layout = Layout::new(&painter, width, scale, label, card.note(status), tf.clone(), hf.clone());
                             let row = Rect::from_min_size(pos2(origin.x, y), vec2(width, layout.height));
                             let art = layout.geo.art(row);
                             assert!(row.contains_rect(art));
@@ -580,7 +688,7 @@ mod tests {
                         }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
 
                 // Ready intro aligns flush-left with the column origin.
                 let intro_title = out.shapes.iter().find_map(|s| match &s.shape {
