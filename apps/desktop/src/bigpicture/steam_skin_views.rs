@@ -960,6 +960,128 @@ pub(crate) struct ActiveTopSectionData {
     pub paused: bool,
 }
 
+/// Legend strings are already sampled, localized and unit-converted by the
+/// active transfer. Never parse, round again, or synthesize a missing rate.
+fn download_legend_stats(data: &ActiveTopSectionData) -> [(String, &str); 3] {
+    [
+        (i18n::steam_loc_upper("#Downloads_Legend_Network", "NETWORK"), &data.net_rate_text),
+        (i18n::steam_loc_upper("#Downloads_Stats_PeakRate", "PEAK"), &data.peak_rate_text),
+        (i18n::steam_loc_upper("#Downloads_Legend_Disk", "DISK USAGE"), &data.disk_rate_text),
+    ]
+}
+
+/// Exact read-only copy for the active transfer's existing controller Options.
+pub(crate) fn download_legend_readout(data: &ActiveTopSectionData) -> String {
+    let [(network, net), (peak, max), (disk, io)] = download_legend_stats(data);
+    format!("{network}: {net}\n{peak}: {max}\n{disk}: {io}")
+}
+
+fn download_legend_marker(p: &Painter, rect: Rect, network: bool, s: f32) {
+    if network {
+        paint_bar_graph_icon(p, rect, Color32::from_rgba_unmultiplied(26, 159, 255, 230));
+    } else {
+        let h = (2.0 * s).max(1.5).min(rect.height());
+        let line = safe_rect(pos2(rect.left(), rect.center().y - h * 0.5), vec2(rect.width(), h));
+        p.rect_filled(line, CornerRadius::ZERO, STEAM_DOWNLOAD_DISK_GREEN);
+    }
+}
+
+/// The original three equal cells stay unchanged when all values fit. On
+/// narrow surfaces the same band holds three rows sharing its full width.
+/// Measure the actual glyphs, not a character count or viewport breakpoint.
+fn paint_download_legend(
+    p: &Painter,
+    layout: &ActiveTopSectionLayout,
+    data: &ActiveTopSectionData,
+    s: f32,
+) -> bool {
+    let stats = download_legend_stats(data);
+    let rate_font = w::font_bold(12.0 * s);
+    let cells_fit = layout.stat_cells.iter().zip(&stats).all(|(cell, (_, rate))| {
+        let icon = (14.0 * s).min(cell.width() * 0.30).min(cell.height() * 0.45);
+        let gap = (6.0 * s).min(cell.width() * 0.12);
+        let x = if cell.width() < 80.0 * s { cell.left() } else { cell.left() + icon + gap };
+        let y = cell.top() + (14.0 * s).min(cell.height() * 0.45) + 2.0 * s;
+        let g = p.layout_no_wrap((*rate).to_owned(), rate_font.clone(), STEAM_TEXT_PRIMARY);
+        x + g.size().x <= cell.right().min(p.clip_rect().right())
+            && x >= p.clip_rect().left()
+            && y + g.size().y <= cell.bottom()
+    });
+
+    if cells_fit {
+        for (i, (cell, (label, rate))) in layout.stat_cells.iter().zip(stats).enumerate() {
+            if cell.width() <= 2.0 || cell.height() <= 2.0 {
+                continue;
+            }
+            let cell_p = p.with_clip_rect(cell.intersect(p.clip_rect()));
+            let legend = (14.0 * s).min(cell.width() * 0.30).min(cell.height() * 0.45);
+            let gap = (6.0 * s).min(cell.width() * 0.12);
+            let icon = safe_rect(cell.min, vec2(legend, legend));
+            download_legend_marker(&cell_p, icon, i != 2, s);
+            let label_x = cell.left() + legend + gap;
+            paint::line(&cell_p, pos2(label_x, icon.center().y), Align2::LEFT_CENTER, &label,
+                w::font_bold(10.0 * s), STEAM_TEXT_SECONDARY, (cell.right() - label_x).max(1.0));
+            let x = if cell.width() < 80.0 * s { cell.left() } else { label_x };
+            let y = cell.top() + (14.0 * s).min(cell.height() * 0.45) + 2.0 * s;
+            let g = cell_p.layout_no_wrap(rate.to_owned(), rate_font.clone(), STEAM_TEXT_PRIMARY);
+            paint::line_galley(&cell_p, pos2(x, y), Align2::LEFT_TOP, rate, g, STEAM_TEXT_PRIMARY);
+        }
+        return false;
+    }
+
+    let band = layout.stat_cells[0].union(layout.stat_cells[2]);
+    let left = band.left().max(p.clip_rect().left());
+    let right = band.right().min(p.clip_rect().right());
+    if right - left <= 2.0 || band.height() <= 3.0 {
+        return true;
+    }
+    let short = [i18n::t!("Network"), i18n::t!("Peak"), i18n::t!("Disk")];
+    let h = band.height() / 3.0;
+    let mut needs_readout = false;
+    for (i, ((full, rate), short)) in stats.into_iter().zip(short).enumerate() {
+        let row = Rect::from_min_size(pos2(left, band.top() + i as f32 * h), vec2(right - left, h));
+        let row_p = p.with_clip_rect(row.intersect(p.clip_rect()));
+        let gap = (4.0 * s).min(row.width() * 0.07);
+        let marker = (9.0 * s).min(h * 0.70);
+        // Try the full label, the localized short label, then omit the marker
+        // if that alone makes the exact number and unit fit.
+        let mut fitted = None;
+        for size in [12.0_f32, 11.0, 10.0, 9.0, 8.0, 7.5] {
+            let rate_g = row_p.layout_no_wrap(rate.to_owned(), w::font_bold(size * s), STEAM_TEXT_PRIMARY);
+            if rate_g.size().y > h {
+                continue;
+            }
+            for (label, icon) in [(full.as_str(), true), (short, true), (short, false)] {
+                let label_g = row_p.layout_no_wrap(label.to_owned(), w::font_bold(size.min(10.0) * s), STEAM_TEXT_SECONDARY);
+                let inset = if icon { marker + gap } else { 0.0 };
+                if label_g.size().y <= h && inset + label_g.size().x + gap + rate_g.size().x <= row.width() {
+                    fitted = Some((label, label_g, rate_g.clone(), inset));
+                    break;
+                }
+            }
+            if fitted.is_some() {
+                break;
+            }
+        }
+        if let Some((label, label_g, rate_g, inset)) = fitted {
+            if inset > 0.0 {
+                let rect = safe_rect(pos2(row.left(), row.center().y - marker * 0.5), vec2(marker, marker));
+                download_legend_marker(&row_p, rect, i != 2, s);
+            }
+            paint::line_galley(&row_p, row.left_center() + vec2(inset, 0.0), Align2::LEFT_CENTER,
+                label, label_g, STEAM_TEXT_SECONDARY);
+            paint::line_galley(&row_p, row.right_center(), Align2::RIGHT_CENTER, rate, rate_g, STEAM_TEXT_PRIMARY);
+        } else {
+            needs_readout = true;
+            // No misleading, unitless fragment. The same three exact values
+            // remain available via Options even for a heavily clipped band.
+            paint::line(&row_p, row.left_center(), Align2::LEFT_CENTER, short,
+                w::font_bold(8.0 * s), STEAM_TEXT_SECONDARY, row.width());
+        }
+    }
+    needs_readout
+}
+
 /// Paint the official `ActiveItemRightColumn` (`45%` right column inside `240 CSS px` `TopSection`):
 /// 1. Strictly 3 legend stats (`#Downloads_Legend_Network`, `#Downloads_Stats_PeakRate`, `#Downloads_Legend_Disk`)
 /// 2. Dual stacked Network (`#1A9FFF`) + Disk (`#59BF40`) progress bars
@@ -984,65 +1106,13 @@ pub(crate) fn paint_downloads_top_progress(
     scale: f32,
     preparing_motion: Option<f64>,
     paused_percent: Option<u8>,
-) {
+) -> bool {
     if !rect_is_finite(layout.right_rect) || !layout.right_rect.is_positive() {
-        return;
+        return false;
     }
     let s = clamp_scale(scale);
 
-    // 1. Strictly 3 legend stats (NO "Current"/"当前", NO "TOTAL"/"总计"!).
-    let net_label = i18n::steam_loc_upper("#Downloads_Legend_Network", "NETWORK");
-    let peak_label = i18n::steam_loc_upper("#Downloads_Stats_PeakRate", "PEAK");
-    let disk_label = i18n::steam_loc_upper("#Downloads_Legend_Disk", "DISK USAGE");
-    let stats = [
-        (true, &net_label, &data.net_rate_text),
-        (true, &peak_label, &data.peak_rate_text),
-        (false, &disk_label, &data.disk_rate_text),
-    ];
-    let net_icon_col = Color32::from_rgba_unmultiplied(26, 159, 255, 230);
-    for (cell, (is_net, label, rate)) in layout.stat_cells.iter().zip(stats.iter()) {
-        if cell.width() <= 2.0 || cell.height() <= 2.0 {
-            continue;
-        }
-        let cell_p = p.with_clip_rect(cell.intersect(p.clip_rect()));
-        let compact = cell.width() < 80.0 * s;
-        let legend_box = (14.0 * s).min(cell.width() * 0.30).min(cell.height() * 0.45);
-        let legend_gap = (6.0 * s).min(cell.width() * 0.12);
-        let icon_rect = safe_rect(cell.min, vec2(legend_box, legend_box));
-        if *is_net {
-            paint_bar_graph_icon(&cell_p, icon_rect, net_icon_col);
-        } else {
-            let line_h = (2.0 * s).max(1.5).min(icon_rect.height());
-            let bar_r = safe_rect(
-                pos2(icon_rect.left(), icon_rect.center().y - line_h * 0.5),
-                vec2(icon_rect.width(), line_h),
-            );
-            cell_p.rect_filled(bar_r, CornerRadius::ZERO, STEAM_DOWNLOAD_DISK_GREEN);
-        }
-        let text_x = cell.left() + legend_box + legend_gap;
-        let text_w = (cell.right() - text_x).max(1.0);
-        paint::line(
-            &cell_p,
-            pos2(text_x, icon_rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            w::font_bold(10.0 * s),
-            STEAM_TEXT_SECONDARY,
-            text_w,
-        );
-        // Very small legend columns use the entire second line for the
-        // measured rate; no icon padding can push it into another series.
-        let rate_x = if compact { cell.left() } else { text_x };
-        paint::line(
-            &cell_p,
-            pos2(rate_x, cell.top() + (14.0 * s).min(cell.height() * 0.45) + 2.0 * s),
-            Align2::LEFT_TOP,
-            rate,
-            w::font_bold(12.0 * s),
-            STEAM_TEXT_PRIMARY,
-            (cell.right() - rate_x).max(1.0),
-        );
-    }
+    let legend_needs_readout = paint_download_legend(p, layout, data, s);
 
     // 2. Optional throttle notice.
     if let (Some(tr), Some(txt)) = (layout.throttle_rect, data.throttle_text.as_deref())
@@ -1197,6 +1267,7 @@ pub(crate) fn paint_downloads_top_progress(
         };
         paint_download_action_icon(p, icon_rect, icon, ink);
     }
+    legend_needs_readout
 }
 
 /// Paint the official right-column paused mini-progress bar (`Fe` in `sp.js:14031200`,
@@ -3354,6 +3425,86 @@ mod tests {
                 assert_eq!(bars, 4, "actual observations must not vanish behind the fixed CSS mask");
                 assert_eq!(lines, 2, "missing observation must not bridge the disk trace");
             }
+        }
+    }
+
+    #[test]
+    fn w53_download_legend_preserves_number_unit_and_pad_readout_at_narrow_scale() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 620.0));
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                for s in [1.0, 1.42, 1.5] {
+                    for width in [320.0, 420.0, 540.0] {
+                        let top = Rect::from_min_size(pos2(13.0, 42.0), vec2(width, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+                        let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+                        let legend = layout.stat_cells[0].union(layout.stat_cells[2]);
+                        for (bits, paused) in [(false, false), (true, false), (true, true)] {
+                            let rate = |bps| crate::builtin::downloads::download_rate::observed_rate_label_in(bps, bits, lang);
+                            let data = ActiveTopSectionData {
+                                net_rate_text: rate(106_250_000),
+                                peak_rate_text: rate(850_000_000),
+                                disk_rate_text: rate(741_250_000),
+                                throttle_text: None,
+                                net_bar: Some(ActiveNetBarData {
+                                    label: "Download".into(), bytes_text: "8 MB / 30 MB".into(), fraction: 0.28,
+                                }),
+                                disk_bar: Some(ActiveDiskBarData {
+                                    label: "Install".into(), percent: 28, fraction: 0.28, indeterminate: false,
+                                }),
+                                fallback_status: None, eta_text: Some("3 min".into()), paused,
+                            };
+                            let mut needs_readout = false;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), ..Default::default()
+                            }, |ui| {
+                                needs_readout = paint_downloads_top_progress(ui.painter(), &layout, &data, true, s, None, None);
+                            });
+                            textures.finish(&mut out);
+                            let mut rate_bounds = Vec::new();
+                            for expected in [&data.net_rate_text, &data.peak_rate_text, &data.disk_rate_text] {
+                                let bound = out.shapes.iter().find_map(|clipped| {
+                                    let Shape::Text(text) = &clipped.shape else { return None; };
+                                    let glyphs: String = text.galley.rows.iter()
+                                        .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                                    if glyphs.as_str() != expected.as_str() { return None; }
+                                    assert!(!text.galley.elided);
+                                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                                    assert_contains_rect(clipped.clip_rect, ink, "full rate glyphs and unit");
+                                    assert_contains_rect(legend, ink, "rate inside legend");
+                                    Some(ink)
+                                }).unwrap_or_else(|| panic!("missing {expected} at {width} pt, {s} scale, {lang:?}"));
+                                rate_bounds.push(bound);
+                            }
+                            for (i, bound) in rate_bounds.iter().enumerate() {
+                                assert!(!layout.action_btn.intersects(*bound));
+                                assert!(!layout.eta_rect.intersects(*bound));
+                                assert!(rate_bounds[..i].iter().all(|other| !other.intersects(*bound)));
+                            }
+                            assert!(!needs_readout, "supported width must paint all three rates");
+                            // A clipped sliver cannot draw an intact number plus unit.
+                            // Require the real painter to signal the existing Options fallback.
+                            let mut clipped_fallback = false;
+                            let mut clipped_out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), ..Default::default()
+                            }, |ui| {
+                                let sliver = Rect::from_min_size(legend.min, vec2(13.0, legend.height()));
+                                let p = ui.painter().with_clip_rect(sliver);
+                                clipped_fallback = paint_download_legend(&p, &layout, &data, s);
+                            });
+                            textures.finish(&mut clipped_out);
+                            assert!(clipped_fallback);
+                            let exact = download_legend_readout(&data);
+                            let lines: Vec<_> = exact.lines().collect();
+                            assert_eq!(lines.len(), 3);
+                            for (line, expected) in lines.iter().zip([&data.net_rate_text, &data.peak_rate_text, &data.disk_rate_text]) {
+                                assert!(line.ends_with(expected.as_str()));
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 
