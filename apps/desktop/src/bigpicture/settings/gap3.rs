@@ -1006,9 +1006,20 @@ pub(super) mod inventory {
         true
     }
 
+    // Valve's public controller page uses different localization tokens for
+    // the field title and the actual short action. Keep the existing local
+    // title fallback and resolve the exact short action token independently.
+    pub(in crate::bigpicture::settings) fn add_title() -> String {
+        i18n::steam_loc_or("#Settings_Controller_AddANewController", t!("Add a controller"))
+    }
+
+    pub(in crate::bigpicture::settings) fn add_button_label() -> String {
+        i18n::steam_loc_or("#Settings_Controller_AddANewController_Button", t!("Add Controller"))
+    }
+
     pub(in crate::bigpicture::settings) fn root_actions() -> [Row; 2] {
         [
-            action_row(ADD, "", t!("Add a controller"), act(|bp, f, ctx| {
+            action_row(ADD, "", &add_title(), act(|bp, f, ctx| {
                 if !f.app.exiting && !f.app.demo && super::super::super::handoff::focused(ctx) && !ctx.will_discard() {
                     open_add(bp, AddControllerScope::current(bp, f, ctx));
                     ctx.request_repaint();
@@ -1043,9 +1054,10 @@ pub(super) mod inventory {
 
     pub(in crate::bigpicture::settings) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
         match key {
-            // The public controller inventory presents one Add Controller
-            // button, not a settings-navigation button.
-            ADD => Some(("", t!("Add a controller"))),
+            // The root row carries the localized field title. The button is
+            // a separate short caption on the same semantic row, not another
+            // navigation target. The painter resolves its official token.
+            ADD => Some((label, t!("Add Controller"))),
             key if key.starts_with("ctrl-w13-device-") => Some((label, t!("Details"))),
             ADVANCED => Some((label, t!("Show advanced settings"))),
             _ => None,
@@ -1221,13 +1233,20 @@ pub(super) mod inventory {
         fn w52_add_controller_native_body_accepts_a_or_fresh_touch_at_each_scale() {
             use crate::bigpicture::settings::dropdowns::{W21BodyActivation, W21BodyInput};
             let id = controller_calibration_row_id(ADD);
-            for scale in [1.0_f32, 1.25, 1.5] {
+            for scale in [1.0_f32, 1.25, 1.42, 1.5] {
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 500.0));
                 let row = Rect::from_min_size(pos2(310.0, 120.0), vec2(550.0, 64.0 * scale));
-                let field = gap18_inventory_field(row, scale, None).expect("Add action field");
+                let field = gap18_add_inventory_field(row, scale, None, 0.0).expect("Add action field");
                 assert!(field.button.is_positive() && row.contains_rect(field.button));
+                assert!(field.title.is_positive() && row.contains_rect(field.title));
                 assert!(field.title.right() <= field.button.left());
-                assert_eq!(action(ADD, "old label"), Some(("", t!("Add a controller"))));
+                let actions=root_actions();
+                let Row::Button {key,label,..}=&actions[0] else {panic!("real Add row")};
+                assert_eq!(key,ADD);
+                assert!(!label.is_empty());
+                assert_eq!(label,&add_title());
+                assert_eq!(action(ADD,label),Some((label.as_str(),t!("Add Controller"))));
+                assert!(!add_button_label().is_empty());
                 for touch in [false, true] {
                     let ctx = egui::Context::default();
                     let mut bp = root();
@@ -1256,6 +1275,15 @@ pub(super) mod inventory {
                             pressed, modifiers: egui::Modifiers::NONE },
                     ];
                     assert!(!frame(false, vec![]));
+                    // A click on the restored title is not a second button.
+                    let title_pointer=|pressed|vec![
+                        egui::Event::PointerMoved(field.title.center()),
+                        egui::Event::PointerButton {pos:field.title.center(),button:egui::PointerButton::Primary,
+                            pressed,modifiers:egui::Modifiers::NONE},
+                    ];
+                    assert!(!frame(false,title_pointer(true)));
+                    assert!(!frame(false,title_pointer(false)));
+                    assert!(!frame(false,vec![]));
                     if touch { assert!(!frame(false, pointer(true))); }
                     assert!(frame(!touch, if touch { pointer(false) } else { vec![] }));
                     assert_eq!(bp.settings.section, BLUETOOTH);
@@ -1381,6 +1409,22 @@ pub(super) fn gap18_inventory_field(row: Rect, s: f32, unit: Option<f32>) -> Opt
         // Layout relative to the scrolling row; do not move the original hit target.
         field.button = Rect::from_min_size(row.min + vec2(dx,dy), vec2(w,h));
         field.title.max.x = field.button.left() - w*(12.0/304.0);
+    }
+    Some(field)
+}
+
+/// The Add Controller card has a real text field but no device glyph or
+/// transport. Preserve the existing button's width and horizontal target;
+/// only grow it vertically when the measured localized caption needs room.
+pub(super) fn gap18_add_inventory_field(
+    row: Rect, scale: f32, unit: Option<f32>, button_min_height:f32,
+) -> Option<SettingsActionField> {
+    let mut field=gap18_inventory_field(row,scale,unit)?;
+    field.title.min.x=row.left()+steam_skin_settings::settings_field_inset(row.width(),scale);
+    if !field.title.is_positive() { return None; }
+    if button_min_height.is_finite() && button_min_height>field.button.height() {
+        let height=button_min_height.min(row.height());
+        field.button=Rect::from_center_size(field.button.center(),vec2(field.button.width(),height));
     }
     Some(field)
 }

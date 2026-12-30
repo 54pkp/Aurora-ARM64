@@ -2948,6 +2948,20 @@ impl SettingsPageLayout {
             ink, (field.button.width() - 16.0 * s).max(0.0));
     }
 
+    /// Only the Add Controller field is iconless and can need two lines in
+    /// its localized short button. One field and one painted action target.
+    fn paint_add_controller_field(
+        p:&Painter,field:SettingsActionField,title:&std::sync::Arc<egui::Galley>,
+        title_color:Color32,button:&str,focused:bool,s:f32,
+    ) {
+        Self::paint_settings_action_title(p,field,SettingsActionLead::Text(""),title,title_color,s);
+        let ink=settings_paint::paint_action_button_face(p,field.button,focused,s);
+        let p=p.with_clip_rect(field.button.intersect(p.clip_rect()));
+        let galley=Self::layout_wrapped(&p,button,w::font(16.0*s),ink,(field.button.width()-16.0*s).max(1.0),2);
+        let pos=pos2(field.button.center().x-galley.size().x*0.5,field.button.center().y-galley.size().y*0.5);
+        p.galley(pos,galley,ink);
+    }
+
     fn paint_settings_action_title(
         p: &Painter, field: SettingsActionField, lead: SettingsActionLead<'_>, title: &std::sync::Arc<egui::Galley>,
         title_color: Color32, s: f32,
@@ -3013,6 +3027,59 @@ mod w52_pad_device_glyph_tests {
             [16.45, 8.9], [12.0, 18.5],
         ] {
             assert!(!covers(pos2(x, y)), "transparent at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn w52_pad_add_field_paints_distinct_title_and_short_cta_without_device_glyph() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(2400.0,1200.0));
+        let title=host::gap18_inventory::add_title();
+        let button=host::gap18_inventory::add_button_label();
+        assert!(!title.is_empty()&&!button.is_empty());
+        for scale in [1.0,1.25,1.42,1.5,1.42*1.5] {
+            for focused in [false,true] {
+                let row=Rect::from_min_size(pos2(80.0,100.0),vec2(420.0*scale,96.0*scale));
+                let baseline=host::gap18_inventory_field(row,scale,None).unwrap();
+                let field=host::gap3::gap18_add_inventory_field(row,scale,None,0.0).unwrap();
+                assert_eq!(field.button,baseline.button);
+                assert!(row.contains_rect(field.title)&&row.contains_rect(field.button));
+                assert!(field.title.left()<baseline.title.left());
+                assert!(field.title.right()<field.button.left());
+                let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let p=ui.painter().with_clip_rect(row);
+                    let label=SettingsPageLayout::layout_wrapped(&p,&title,w::font(19.0*scale),Color32::WHITE,
+                        field.title.width(),4);
+                    SettingsPageLayout::paint_add_controller_field(&p,field,&label,Color32::WHITE,&button,focused,scale);
+                    let long="Ajouter un nouveau contrôleur avec un nom très long";
+                    let long_button="Ajouter un contrôleur";
+                    let probe=row.translate(vec2(0.0,200.0*scale));
+                    let provisional=host::gap3::gap18_add_inventory_field(probe,scale,None,0.0).unwrap();
+                    let caption=SettingsPageLayout::layout_wrapped(ui.painter(),long_button,w::font(16.0*scale),
+                        Color32::WHITE,provisional.button.width()-16.0*scale,2);
+                    let long_title=SettingsPageLayout::layout_wrapped(ui.painter(),long,w::font(21.0*scale),
+                        Color32::WHITE,provisional.title.width(),4);
+                    let required=caption.size().y+6.0*scale;
+                    let growth=if required>provisional.button.height(){required}else{0.0};
+                    let h=host::settings_action_card_height(long_title.size().y.max(growth),scale);
+                    let long_row=Rect::from_min_size(probe.min,vec2(probe.width(),h));
+                    let expanded=host::gap3::gap18_add_inventory_field(long_row,scale,None,required).unwrap();
+                    assert!(expanded.title.right()<expanded.button.left()&&long_row.contains_rect(expanded.button));
+                    assert_eq!(expanded.button.left(),provisional.button.left());
+                    assert!(expanded.button.height()+0.01>=caption.size().y);
+                    assert!(expanded.title.height()+0.01>=long_title.size().y);
+                    SettingsPageLayout::paint_add_controller_field(ui.painter(),expanded,&long_title,Color32::WHITE,
+                        long_button,focused,scale);
+                });
+                frame.textures_delta.clear();
+                let clips=frame.shapes.iter().filter_map(|entry|if let egui::Shape::Text(t)=&entry.shape {
+                    Some((t.galley.job.text.as_str(),entry.clip_rect))
+                }else{None}).collect::<Vec<_>>();
+                assert!(clips.iter().any(|(text,clip)|*text==title.as_str()&&*clip==field.title));
+                assert!(clips.iter().any(|(text,clip)|*text==button.as_str()&&*clip==field.button));
+                assert!(frame.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Rect(r) if r.rect==field.button)));
+            }
         }
     }
 
@@ -6832,11 +6899,15 @@ mod row_renderer {
                                 y = heading.bottom();
                             }
                         }
+                        let add_controller_field=gap18_inventory && key==gap18_inventory::ADD;
+                        let add_button=add_controller_field.then(gap18_inventory::add_button_label);
                         let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
                             // The real global route previews templates; do not promise a desktop editor.
                             Some((t!("Button layout"), t!("View")))
                         } else if controller_inventory {
-                            gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
+                            gap18_inventory::action(&key, &label)
+                                .map(|(title,button)|(title,add_button.as_deref().unwrap_or(button)))
+                                .or_else(|| controller_action_field(&key, &label, &act))
                         } else if steam_skin && section == APPEARANCE
                             && super::startup_movie_cards::preview_key(&key) {
                             Some((label.as_str(), t!("Preview")))
@@ -6858,9 +6929,11 @@ mod row_renderer {
                         } else { None };
                         let transport_font = w::font(16.0 * control_scale);
                         let transport_width = transport.map(|caption| q.layout_no_wrap(caption.to_owned(), transport_font.clone(), c).size().x);
-                        let action_field = |rect: Rect| {
-                            let mut field = gap18_inventory_field(rect, control_scale, gap18_unit)?;
-                            if gap18_inventory && icon.is_empty() && transport.is_none() {
+                        let action_field = |rect: Rect,button_min_height:f32| {
+                            let mut field = if add_controller_field {
+                                gap3::gap18_add_inventory_field(rect,control_scale,gap18_unit,button_min_height)?
+                            }else{gap18_inventory_field(rect, control_scale, gap18_unit)?};
+                            if !add_controller_field && gap18_inventory && icon.is_empty() && transport.is_none() {
                                 field.title.min.x = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), control_scale);
                             }
                             let connection = transport_width.map(|width| {
@@ -6873,31 +6946,42 @@ mod row_renderer {
                         if let Some((title, button)) = affordance
                             && let Some((field, connection)) = action_field(Rect::from_min_size(
                                 pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale)),
-                            ))
+                            ),0.0)
                         {
-                            let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
+                            let title_rows=if add_controller_field{4}else{2};
+                            let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), title_rows);
                             let connection_height = connection.zip(transport).map_or(0.0, |(rect, caption)| {
                                 layout_wrapped(&q, caption, transport_font.clone(), c, rect.width().max(1.0), 2).size().y
                             });
-                            let h = settings_action_card_height(label_g.size().y.max(connection_height), control_scale);
+                            let button_min_height=if add_controller_field {
+                                let label=layout_wrapped(&q,button,w::font(16.0*control_scale),c,
+                                    (field.button.width()-16.0*control_scale).max(1.0),2);
+                                label.size().y+6.0*control_scale
+                            }else{0.0};
+                            let button_growth=if button_min_height>field.button.height(){button_min_height}else{0.0};
+                            let h = settings_action_card_height(label_g.size().y.max(connection_height).max(button_growth), control_scale);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                            let field = action_field(shown);
+                            let field = action_field(shown,button_min_height);
                             let primary = field.as_ref().map(|(field, _)| field.button);
                             if let Some((field, connection)) = field {
                                 let title_col = if steam_skin && !danger && hit.focused {
-                                    label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), 2);
+                                    label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), title_rows);
                                     SpPalette::HIGH_EMPHASIS
                                 } else {
                                     c
                                 };
-                                match action_lead {
-                                    SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
-                                        &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
-                                    ),
-                                    lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
-                                        &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
-                                    ),
+                                if add_controller_field {
+                                    SettingsPageLayout::paint_add_controller_field(&q,field,&label_g,title_col,button,hit.focused,control_scale);
+                                }else{
+                                    match action_lead {
+                                        SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
+                                            &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                        lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
+                                            &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                    }
                                 }
                                 if let Some((rect, caption)) = connection.zip(transport) {
                                     let galley = layout_wrapped(&q, caption, transport_font.clone(), title_col, rect.width().max(1.0), 2);
