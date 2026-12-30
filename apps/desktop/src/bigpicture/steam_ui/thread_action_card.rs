@@ -80,6 +80,20 @@ impl Actions {
         self.advance();
     }
     pub(in crate::bigpicture) fn focus(&self,scope: Id) -> Id { scope.with(("thread-action-card", self.return_tag.unwrap_or("reply"))) }
+    pub(super) fn retired_focus(&self, scope: Id, focus: Option<Id>, visible: bool) -> bool {
+        let Some(focus) = focus else { return false; };
+        let (can_post, rating) = self.availability;
+        let rows = if let Some(offer) = self.offer.as_ref() {
+            [false, false, false, offer.is_live(), true]
+        } else if self.pending.is_some() {
+            [false, false, false, false, true]
+        } else {
+            [can_post == Some(true), can_post == Some(true) && valid_reply(&self.draft),
+                rating.is_some(), false, !self.draft.is_empty()]
+        };
+        ["reply", "prepare", "rating", "confirm", "cancel"].into_iter().zip(rows)
+            .any(|(tag, present)| focus == scope.with(("thread-action-card", tag)) && !(visible && present))
+    }
     pub(in crate::bigpicture) fn set_return(&mut self, choice:Choice) {
         self.return_tag=Some(if matches!(choice,Choice::PrepareRating(_)) {"rating"} else {"reply"});
     }
@@ -259,6 +273,9 @@ fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'sta
     let controller=super::detail_secondary_controller(bp,id);
     if !enabled && bp.focus.current==Some(id) { bp.focus.take_press(); }
     let hit=bp.focus.item(ui,id,rect,if visible {bounds} else {Rect::NOTHING},Place::Page);
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    }
     let activated=super::observe_detail_gesture(ui, ("thread-action-card",id),
         Some(scope.with((tag,rev))),rect,bounds,&hit,visible,controller);
     p.rect_filled(rect,0.0,if hit.focused && enabled {Color32::from_rgb(68,100,135)} else {Color32::from_rgb(42,52,68)});
@@ -363,6 +380,28 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,autho
         if can_post!=Some(true) { y=text(bp,y,&format!("{}: {}",t!("Reply"),t!("Unavailable"))); }
     }
     (y+12.0*s,choice)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m24s_detail_status_retired_action_is_never_the_next_focus() {
+    let scope = Id::new("fixture-visit");
+    let focus = |tag| Some(scope.with(("thread-action-card", tag)));
+    let mut actions = Actions::default();
+    actions.availability.0 = Some(true);
+    actions.draft = "Entwurf".into();
+    assert!(!actions.retired_focus(scope, focus("reply"), true));
+    assert!(!actions.retired_focus(scope, focus("prepare"), true));
+    assert!(!actions.retired_focus(scope, focus("cancel"), true));
+    assert!(actions.retired_focus(scope, focus("confirm"), true));
+    assert!(actions.retired_focus(scope, focus("prepare"), false));
+    actions.cancel();
+    assert!(actions.retired_focus(scope, focus("cancel"), true));
+    actions.availability.0 = None;
+    assert!(actions.retired_focus(scope, focus("reply"), true));
+    assert!(!actions.retired_focus(scope, Some(scope.with("heading")), false));
+    let other = Id::new("replacement-visit");
+    assert!(!actions.retired_focus(other, focus("reply"), true));
 }
 
 #[cfg(test)]

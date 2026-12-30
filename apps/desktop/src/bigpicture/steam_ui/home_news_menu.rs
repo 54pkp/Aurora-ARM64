@@ -162,6 +162,7 @@ struct State {
     prior: Vec<Witness>,
     drawn: Vec<Witness>,
     menu: Option<Menu>,
+    back_restore: Option<(u64, Menu)>,
     prefs: Preference,
     pending: Option<PendingEdit>,
     restore: Option<(Rect, u64)>,
@@ -173,7 +174,7 @@ struct State {
 }
 impl State {
     fn new(scope: Scope, frame: u64, prefs: Preference) -> Self {
-        Self { scope, frame, prior: Vec::new(), drawn: Vec::new(), menu: None,
+        Self { scope, frame, prior: Vec::new(), drawn: Vec::new(), menu: None, back_restore: None,
             prefs, pending: None, restore: None, previous_restore: None,
             start: false, fresh: false, retired: false, hidden_in_feed: false }
     }
@@ -534,7 +535,10 @@ pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Conte
     if !super::super::super::handoff::focused(ctx)
         || !back_matches(&state, scope(bp, app).as_ref(), ctx.cumulative_frame_nr()) { return false; }
     let menu = state.menu.take().expect("checked menu");
-    close_menu(bp, &menu, true);
+    // The model for this frame has not been seen yet. Quarantine input now,
+    // but only restore the original card once begin() rechecks its witness.
+    close_menu(bp, &menu, false);
+    state.back_restore = Some((ctx.cumulative_frame_nr(), menu));
     state.retired = true;
     // B is handled before Home's draw; keep this retirement through the pass.
     state.frame = ctx.cumulative_frame_nr();
@@ -578,10 +582,17 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
         bp.recording_fresh_a);
     // A reordered, removed or ambiguous card is not the old menu. Never
     // select a new card by its previous ordinal.
+    let matches_card = |menu: &Menu| {
+        model.news.iter().filter(|card| !state.prefs.value.as_ref().is_some_and(|v|
+            v.entries.contains(&NewsKey(card.app_id, card.gid.clone())))).nth(menu.card.order)
+            .is_some_and(|card| card.post_index == menu.card.index
+                && live.and_then(|l| card_key(l, card)).as_ref() == Some(&menu.card.key))
+    };
+    if let Some((back_frame, menu)) = state.back_restore.take() {
+        close_menu(bp, &menu, frame == back_frame && matches_card(&menu) && !f.lb && !f.rb);
+    }
     if let Some(menu) = state.menu.as_ref() {
-        let current = model.news.iter().filter(|card| !state.prefs.value.as_ref().is_some_and(|v|
-            v.entries.contains(&NewsKey(card.app_id, card.gid.clone())))).nth(menu.card.order).is_some_and(|card| card.post_index == menu.card.index
-            && live.and_then(|l| card_key(l, card)).as_ref() == Some(&menu.card.key));
+        let current = matches_card(menu);
         if !current || f.lb || f.rb {
             let menu = state.menu.take().expect("checked menu");
             close_menu(bp, &menu, current);
@@ -706,6 +717,137 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     rect.bottom() - top
 }
 
+struct NewsMenuLayout {
+    panel: Rect,
+    heading: Rect,
+    rows: [Rect; 3],
+    labels: [Arc<egui::Galley>; 3],
+    pad: f32,
+    icon: f32,
+}
+
+fn news_menu_layout(painter: &egui::Painter, view: Rect, s: f32, title: &str, text: [&str; 3],
+    available: [bool; 3]) -> Option<NewsMenuLayout>
+{
+    let width = (620.0 * s).min(view.width());
+    if !view.is_finite() || !view.is_positive() || width < paint::MIN_HIT_TARGET_PX {
+        return None;
+    }
+    let pad = (12.0 * s).min(width / 8.0);
+    let icon = (16.0 * s).min(width / 6.0);
+    let labels: [_; 3] = std::array::from_fn(|i| {
+        let color = if available[i] { SpPalette::HIGH_EMPHASIS } else { SpPalette::LABEL_SUBTEXT };
+        let icon_gutter = if i == 0 { icon + pad } else { 0.0 };
+        let mut job = egui::text::LayoutJob::simple(text[i].to_owned(), w::font(18.0 * s),
+            color, width - 2.0 * pad - icon_gutter);
+        job.wrap.break_anywhere = true;
+        painter.layout_job(job)
+    });
+    let normal = labels.each_ref().map(|galley| (52.0 * s)
+        .max(paint::MIN_HIT_TARGET_PX).max(galley.size().y + 12.0 * s).ceil());
+    let heights = if normal.iter().sum::<f32>() + 24.0 * s <= view.height() { normal } else {
+        labels.each_ref().map(|galley| paint::MIN_HIT_TARGET_PX.max(galley.size().y + 8.0 * s).ceil())
+    };
+    let controls: f32 = heights.iter().sum();
+    if controls > view.height() {
+        // Do not register clipped actions with different visual semantics.
+        return None;
+    }
+    let mut title_job = egui::text::LayoutJob::simple(title.to_owned(), w::font_semibold(17.0 * s),
+        SpPalette::HIGH_EMPHASIS, width - 2.0 * pad);
+    title_job.wrap.break_anywhere = true;
+    title_job.wrap.max_rows = 2;
+    let heading_height = (painter.layout_job(title_job).size().y + 12.0 * s)
+        .min(view.height() - controls);
+    let panel = Rect::from_center_size(view.center(), vec2(width, controls + heading_height));
+    let heading = Rect::from_min_size(panel.min, vec2(width, heading_height));
+    let mut y = heading.bottom();
+    let rows = heights.map(|height| {
+        let row = Rect::from_min_size(pos2(panel.left(), y), vec2(width, height));
+        y = row.bottom();
+        row
+    });
+    Some(NewsMenuLayout { panel, heading, rows, labels, pad, icon })
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m24s_home_news_layout_wraps_actions_and_reserves_icon_at_150_percent() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let strings = ["Spieldetails in der Bibliothek anzeigen",
+        "Diesen Beitrag auf diesem Gerät ausblenden",
+        "Abbrechen"];
+    let mut exercised = 0;
+    for (width, height) in [(310.0, 390.0), (430.0, 300.0)] {
+        let view = Rect::from_min_size(pos2(9.0, 13.0), vec2(width, height));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            let layout = news_menu_layout(ui.painter(), view, 1.5,
+                "Ein besonders langer Titel für die Nachricht", strings, [true; 3]).unwrap();
+            assert!(view.contains_rect(layout.panel));
+            assert!(layout.labels[0].rows.len() > 1);
+            assert!(layout.labels[1].rows.len() > 1);
+            assert!(layout.rows.windows(2).all(|pair| pair[0].bottom() == pair[1].top()));
+            for (i, (row, galley)) in layout.rows.iter().zip(&layout.labels).enumerate() {
+                assert!(view.contains_rect(*row));
+                assert!(!galley.elided && galley.size().y < row.height());
+                assert!(row.height() >= paint::MIN_HIT_TARGET_PX);
+                let content_right = row.left() + layout.pad + galley.size().x;
+                let reserved = if i == 0 { layout.icon + layout.pad } else { 0.0 };
+                assert!(content_right <= row.right() - layout.pad - reserved + 0.5);
+            }
+            let too_short = Rect::from_min_size(view.min, vec2(width, 70.0));
+            assert!(news_menu_layout(ui.painter(), too_short, 1.5, "Fixture", strings, [true; 3]).is_none());
+            exercised += 1;
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(exercised, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m24s_home_news_row_retires_touch_across_presentation_and_geometry() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
+    let ctx = egui::Context::default();
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 320.0));
+    let before = Rect::from_min_size(pos2(10.0, 10.0), vec2(360.0, 70.0));
+    let after = before.translate(vec2(0.0, 1.0));
+    let point = before.center();
+    let pointer = |pressed| Event::PointerButton {
+        pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let down = || vec![Event::PointerMoved(point), pointer(true)];
+    let up = || vec![pointer(false)];
+    let id = Id::unique("exact-menu-row");
+    for (frame, (rect, presentation, events, controller, accepted)) in [
+        (before, 1, vec![], false, false),
+        (before, 1, down(), false, false),
+        (before, 2, up(), false, false),
+        (before, 2, vec![], false, false),
+        (before, 2, down(), false, false),
+        (after, 2, up(), false, false),
+        (after, 2, vec![], false, false),
+        (after, 2, down(), false, false),
+        (after, 2, up(), false, true),
+        (after, 2, vec![], true, true),
+    ].into_iter().enumerate() {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), events, focused: true,
+            time: Some(frame as f64 * 0.06), ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            ui.set_clip_rect(view);
+            let response = ui.interact(rect, id, Sense::click());
+            let hit = Hit { focused: true, glow: 0.0,
+                activated: response.clicked() || controller, response: Some(response) };
+            assert_eq!(super::super::detail::thread_action_card::home_reader_control(
+                ui, Id::unique(presentation), 0, id, rect, view, &hit, true, controller),
+                accepted, "frame {frame}");
+        });
+        out.textures_delta.clear();
+    }
+}
+
 pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel) -> Option<HomeAction> {
     let ctx = ui.ctx();
     let id = state_id(ctx);
@@ -725,19 +867,27 @@ pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeMod
     // Exact source still bound by begin(). No server priority pseudo-actions.
     let can_hide = state.prefs.value.as_ref().is_some_and(|v|
         v.entries.len() < MAX_HIDDEN && !v.entries.contains(&menu.card.key));
-    let rows = [t!("View game details"), t!("Hide this news on this device"), t!("Cancel")];
     let can_detail = f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&menu.card.key.0))
         || f.app.local.games.iter().any(|game| game.app_id == menu.card.key.0);
     let available = [can_detail, can_hide, true];
+    let labels = [
+        if can_detail { t!("View game details") } else { t!("Game details unavailable") },
+        if can_hide { t!("Hide this news on this device") }
+            else if state.prefs.value.as_ref().is_some_and(|v| v.entries.len() >= MAX_HIDDEN) {
+                t!("Hidden news limit reached")
+            } else { t!("Local news preferences unavailable") },
+        t!("Cancel"),
+    ];
     let view = f.view.intersect(ui.clip_rect());
     let scale = primitives::sanitize_scale(f.s);
-    let row_h = (52.0*scale).max(32.0).min(view.height()/4.0);
-    let width = (620.0*scale).min(view.width());
-    if !view.is_finite() || width <= 0.0 || row_h <= 0.0 {
+    let p = ui.painter().with_clip_rect(view);
+    let Some(layout) = news_menu_layout(&p, view, scale, &card.title, labels, available) else {
         close_menu(bp, &menu, true);
+        state.retired = true;
+        ctx.data_mut(|d| d.insert_temp(id, state));
         return None;
-    }
-    let rect = Rect::from_center_size(view.center(), vec2(width, 4.0*row_h));
+    };
+    let rect = layout.panel;
     let current = menu.opened != state.frame && menu.painted.saturating_add(1) == state.frame
         && menu.painted_rect == Some(rect);
     if current && let Some(dir) = bp.focus.last_dir {
@@ -755,34 +905,41 @@ pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeMod
     bp.focus.by_pointer = false;
     bp.focus.moved = false;
     if !current || bp.focus.last_dir.is_some() { bp.focus.take_press(); }
-    let p = ui.painter().with_clip_rect(view);
     p.rect_filled(view, CornerRadius::ZERO, Color32::from_black_alpha(170));
     p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-    let header = Rect::from_min_size(rect.min, vec2(width, row_h));
-    paint::wrapped(&p.with_clip_rect(header), pos2(header.left()+12.0*scale, header.top()+6.0*scale),
-        &card.title, w::font_semibold(17.0*scale), SpPalette::HIGH_EMPHASIS,
-        (header.width()-24.0*scale).max(1.0), 2);
+    let header = layout.heading;
+    if header.height() >= 24.0 * scale {
+        paint::wrapped(&p.with_clip_rect(header), pos2(header.left()+layout.pad, header.top()+6.0*scale),
+            &card.title, w::font_semibold(17.0*scale), SpPalette::HIGH_EMPHASIS,
+            (header.width()-2.0*layout.pad).max(1.0), 2);
+    }
     let mut chosen = None;
-    for (i, label) in rows.into_iter().enumerate() {
-        let row = Rect::from_min_size(pos2(rect.left(), rect.top()+(i+1) as f32*row_h), vec2(width,row_h));
-        let row_id = row_id(&menu, i);
-        let controller = bp.focus.controller_press_on(row_id);
-        let hit = bp.focus.item(ui, row_id, row, view, Place::Bar);
+    // Binding includes the opening visit and exact presented row. Resizing,
+    // a refreshed title/availability, or leaving the menu retires a contact.
+    let presentation = crate::bigpicture::screens::private_ui_id(("home-news-context", menu.card.id, menu.opened,
+        &card.title, labels, available));
+    for (i, ((row, galley), text)) in layout.rows.into_iter().zip(layout.labels).zip(labels).enumerate() {
+        let id = row_id(&menu, i);
+        let controller = bp.focus.controller_press_on(id);
+        let hit = bp.focus.item(ui, id, row, if available[i] { view } else { Rect::NOTHING }, Place::Bar);
         if hit.focused && available[i] { menu.selection = i; }
-        if hit.focused { p.rect_filled(row, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8); }
-        let text = if i == 0 && !can_detail { t!("Game details unavailable") }
-            else if i == 1 && !can_hide {
-                if state.prefs.value.as_ref().is_some_and(|v| v.entries.len() >= MAX_HIDDEN) {
-                    t!("Hidden news limit reached")
-                } else { t!("Local news preferences unavailable") }
-            } else { label };
-        paint::line(&p, pos2(row.left()+12.0*scale, row.center().y), Align2::LEFT_CENTER,
-            text, w::font(18.0*scale), if available[i] { SpPalette::HIGH_EMPHASIS } else { SpPalette::LABEL_SUBTEXT },
-            (row.width()-24.0*scale).max(1.0));
-        if let Some(r) = &hit.response { r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, available[i], text)); }
-        if current && bp.focus.last_dir.is_none() && available[i] && hit.activated && (!controller || state.fresh) && chosen.is_none() {
-            chosen = Some(i);
+        if hit.focused && available[i] { p.rect_filled(row, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8); }
+        let ink = if available[i] { SpPalette::HIGH_EMPHASIS } else { SpPalette::LABEL_SUBTEXT };
+        paint::line_galley(&p, pos2(row.left()+layout.pad, row.center().y), Align2::LEFT_CENTER,
+            text, galley, ink);
+        if i == 0 {
+            // This marks navigation, not another hit target over the label.
+            let center = pos2(row.right() - layout.pad - 0.5 * layout.icon, row.center().y);
+            let r = layout.icon * 0.28;
+            let stroke = egui::Stroke::new((1.5 * scale).max(1.0), ink);
+            p.line_segment([center + vec2(-r, -r), center + vec2(r, 0.0)], stroke);
+            p.line_segment([center + vec2(r, 0.0), center + vec2(-r, r)], stroke);
         }
+        if let Some(r) = &hit.response { r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, available[i], text)); }
+        let stable = available[i] && bp.focus.last_dir.is_none();
+        let accepted = super::super::detail::thread_action_card::home_reader_control(ui, presentation,
+            0, id, row, view, &hit, stable, controller && state.fresh);
+        if current && accepted && chosen.is_none() { chosen = Some(i); }
     }
     let mut action = None;
     if let Some(i) = chosen {

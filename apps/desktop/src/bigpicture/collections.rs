@@ -192,6 +192,36 @@ struct MembershipSeen {
 struct MembershipInput {
     frame: Option<u64>,
     painted: BTreeMap<u64, MembershipSeen>,
+    menus: BTreeMap<u64, MembershipSeen>,
+}
+
+// The menu can be a physical secondary button or egui's synthesized long
+// touch. Keep it separate from primary membership toggles: only the exact
+// original contact on the exact presented card may open Options.
+fn membership_menu_contact(
+    events: &[egui::Event], rect: Rect, prior: Option<super::RecordingContactDown>,
+) -> (Option<super::RecordingContactDown>, bool) {
+    use egui::{Event, PointerButton};
+    let touch = events.iter().any(|event| matches!(event, Event::Touch { .. }))
+        || prior.is_some_and(|p| matches!(p.contact, super::RecordingContact::Touch(..)));
+    if touch {
+        return super::recording_contact_edges(events, rect, prior, true);
+    }
+    // A primary mouse press is a different action. Never carry it into a
+    // right-click review or treat it as the menu's starting contact.
+    if events.iter().any(|event| matches!(event, Event::PointerButton {
+        button: PointerButton::Primary, .. }))
+    { return (None, false); }
+    if prior.is_none() && !events.iter().any(|event| matches!(event, Event::PointerButton {
+        button: PointerButton::Secondary, pressed: true, .. }))
+    { return (None, false); }
+    let mapped: Vec<_> = events.iter().map(|event| match event {
+        Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers } =>
+            Event::PointerButton { pos: *pos, button: PointerButton::Primary,
+                pressed: *pressed, modifiers: *modifiers },
+        _ => event.clone(),
+    }).collect();
+    super::recording_contact_edges(&mapped, rect, prior, true)
 }
 
 impl MembershipInput {
@@ -201,6 +231,35 @@ impl MembershipInput {
         }
         self.frame = Some(frame);
         true
+    }
+
+    fn clear(&mut self) {
+        self.painted.clear();
+        self.menus.clear();
+    }
+
+    fn retain_frame(&mut self, frame: u64) {
+        self.painted.retain(|_, old| old.frame == frame);
+        self.menus.retain(|_, old| old.frame == frame);
+    }
+
+    fn options(
+        &mut self, frame: u64, card: MembershipCard, shown: bool, focused: bool,
+        controller: bool, secondary: bool, events: &[egui::Event],
+    ) -> bool {
+        let key = card.target.key;
+        if !shown || !super::recording_full_rect(card.rect, card.clip) {
+            self.menus.remove(&key);
+            return false;
+        }
+        let previous = self.menus.get(&key).copied().filter(|old|
+            old.frame.checked_add(1) == Some(frame) && old.card == card);
+        let (down, released) = previous.map_or((None, false), |old|
+            membership_menu_contact(events, card.rect, old.down));
+        let touch_held = down.is_some_and(|p| matches!(p.contact, super::RecordingContact::Touch(..)));
+        self.menus.insert(key, MembershipSeen { card, frame, focused, down });
+        previous.is_some_and(|old| (controller && focused && old.focused)
+            || (secondary && (released || touch_held)))
     }
 
     fn card(
@@ -291,7 +350,7 @@ impl Local {
         self.rule_editor = None;
         self.rename_editor = None;
         self.delete_target = None;
-        self.membership_input.painted.clear();
+        self.membership_input.clear();
         self.preview_input = PreviewInput::default();
         self.hidden_preview = Default::default();
         // Only the page transition retiring a real visit gets a one-shot
@@ -1345,7 +1404,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let s = f.s;
     let steam_skin = f.is_steam_skin();
     if !steam_skin {
-        bp.local_groups.membership_input.painted.clear();
+        bp.local_groups.membership_input.clear();
     }
     if !steam_skin && matches!(mode, Mode::Rules(_)) {
         // The fallback page uses this same text buffer for static creation.
@@ -1415,7 +1474,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             bp.focus.take_press();
         }
         if !browse {
-            bp.local_groups.membership_input.painted.clear();
+            bp.local_groups.membership_input.clear();
         }
         let tab_bottom = super::screens::draw_steam_library_collections_tab_bar(
             bp, ui, f, top, browse && !restoring, vs,
@@ -1498,8 +1557,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let sc = bp.scroller("page");
             !manual_scroll && sc.pos == sc.target
         };
-        let sample_grid = first_draw && settled && !restoring && !options_key && !f.y && !f.lb && !f.rb
+        let sample_options = first_draw && settled && !restoring && !f.y && !f.lb && !f.rb
             && membership_surface(bp, ui, f, visit);
+        let sample_grid = sample_options && !options_key;
         let card_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
         let restore_ready = browse && settled && !pointer_busy && !bp.focus.moved
             && !options_key && !f.y && !f.lb && !f.rb && card_clip.is_positive()
@@ -1592,12 +1652,39 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let secondary_or_hold = tile_hit.response.as_ref().is_some_and(|r| {
                 r.enabled() && r.secondary_clicked()
             });
-            let controller_options = tile_hit.focused && open_opts_key;
+            let controller_options = tile_hit.focused && open_opts_key && !pointer_busy;
             let options_requested = secondary_or_hold || controller_options
                 || (dynamic && tile_hit.activated && !bp.focus.moved);
+            let target = MembershipTarget { visit, key: *key, member: *member, generation };
+            let card = MembershipCard { target, rect: tile_r, clip: card_clip };
+            let response = tile_hit.response.as_ref();
+            let complete = response.is_some_and(|r| {
+                r.enabled() && r.rect == tile_r && r.interact_rect == tile_r
+            });
+            let directional = bp.focus.last_dir.is_some();
+            let hit = MembershipHit {
+                focused: tile_hit.focused,
+                activated: tile_hit.activated,
+                fresh_a: controller && bp.recording_fresh_a && !bp.focus.moved && !directional
+                    && !pointer_busy && !repeated_confirm,
+                allow_contact: !controller && !bp.recording_fresh_a && !directional && !secondary_or_hold,
+                primary_click: response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
+            };
+            let (menu_proof, primary_proof) = if grid_open && first_draw {
+                ui.input(|input| {
+                    let observer = &mut bp.local_groups.membership_input;
+                    let menu = observer.options(frame, card, sample_options && complete,
+                        tile_hit.focused, controller_options, secondary_or_hold, &input.events);
+                    // Dynamic cards may open their options, never apply a
+                    // membership toggle. They still need the original same
+                    // painted card/physical A or touch release proof.
+                    let primary = observer.card(frame, card, sample_grid && complete,
+                        hit, &input.events);
+                    (menu, primary)
+                })
+            } else { (false, false) };
             if grid_open && first_draw && settled && options_requested
-                && membership_surface(bp, ui, f, visit)
-                && super::recording_full_rect(tile_r, card_clip)
+                && (menu_proof || (dynamic && primary_proof))
             {
                 bp.local_groups.mode = Mode::Options(*key);
                 bp.focus.current = Some(item(collection_options_entry(facet, dynamic), *key));
@@ -1615,26 +1702,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.focus.redirect_direction(id);
                 ui.ctx().request_repaint();
             } else if grid_open && !dynamic && first_draw && !secondary_or_hold {
-                let target = MembershipTarget { visit, key: *key, member: *member, generation };
-                let card = MembershipCard { target, rect: tile_r, clip: card_clip };
-                let response = tile_hit.response.as_ref();
-                let shown = sample_grid && response.is_some_and(|r| {
-                    r.enabled() && r.rect == tile_r && r.interact_rect == tile_r
-                });
-                let directional = bp.focus.last_dir.is_some();
-                let fresh_a = controller && bp.recording_fresh_a && !bp.focus.moved && !directional
-                    && !pointer_busy && !repeated_confirm;
-                let hit = MembershipHit {
-                    focused: tile_hit.focused,
-                    activated: tile_hit.activated,
-                    fresh_a,
-                    allow_contact: !controller && !bp.recording_fresh_a && !directional,
-                    primary_click: response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
-                };
-                let accepted = ui.input(|input| bp.local_groups.membership_input.card(
-                    frame, card, shown, hit, &input.events,
-                ));
-                if accepted && membership.is_none() {
+                if primary_proof && membership.is_none() {
                     membership = Some(target);
                 } else if controller && tile_hit.activated && !pointer_busy && !directional
                     && !manual_scroll && !options_key && !f.y
@@ -1649,9 +1717,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
         }
         if !grid_open {
-            bp.local_groups.membership_input.painted.clear();
+            bp.local_groups.membership_input.clear();
         } else if first_draw {
-            bp.local_groups.membership_input.painted.retain(|_, old| old.frame == frame);
+            bp.local_groups.membership_input.retain_frame(frame);
         }
         let total_slots = groups.len() + 1;
         let total_rows = total_slots.div_ceil(cols);
@@ -2038,7 +2106,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             {
                 edit = target.confirmed_edit(membership_visit(bp, f, owner, app), shelf);
             }
-            bp.local_groups.membership_input.painted.clear();
+            bp.local_groups.membership_input.clear();
         }
         if let Some(Edit::Rename(key, draft)) = &edit {
             apply_rename(bp, f, owner, *key, draft, item(1, 0));
@@ -4252,6 +4320,61 @@ mod tests {
         assert!(!input.card(2, card, true, click(false), &[pointer(true)]));
         assert!(input.card(3, card, true, click(true), &[pointer(false)]));
         assert!(!input.card(4, card, true, click(true), &[pointer(false)]));
+    }
+
+    #[test]
+    fn m24s_collection_options_requires_exact_stable_contact_and_fresh_controller() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let card = member_card(1);
+        let mut input = MembershipInput::default();
+        let right = |pressed| Event::PointerButton { pos: card.rect.center(),
+            button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let touch = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1), phase, pos, force: None };
+        let start = touch(TouchPhase::Start, card.rect.center());
+        let end = touch(TouchPhase::End, card.rect.center());
+        for moved in [
+            MembershipCard { target: MembershipTarget { key: 2, ..card.target }, ..card },
+            MembershipCard { target: MembershipTarget { generation: 5, ..card.target }, ..card },
+            MembershipCard { target: MembershipTarget { visit: MembershipVisit {
+                login: 6, ..card.target.visit }, ..card.target }, ..card },
+            MembershipCard { rect: card.rect.translate(vec2(1.0, 0.0)), ..card },
+            MembershipCard { clip: card.clip.translate(vec2(1.0, 0.0)), ..card },
+        ] {
+            input.clear();
+            assert!(!input.options(1, card, true, true, false, false, &[]));
+            assert!(!input.options(2, card, true, true, false, false, &[start.clone()]));
+            assert!(!input.options(3, moved, true, true, false, true, &[end.clone()]));
+        }
+        input.clear();
+        assert!(!input.options(1, card, true, true, true, false, &[]), "unpainted controller");
+        assert!(input.options(2, card, true, true, true, false, &[]));
+        assert!(!input.options(2, card, true, true, true, false, &[]), "repeat pass");
+        input.clear();
+        assert!(!input.options(1, card, true, true, false, false, &[]));
+        assert!(!input.options(2, card, true, true, false, false, &[right(true)]));
+        assert!(input.options(3, card, true, true, false, true, &[right(false)]));
+        assert!(!input.options(4, card, true, true, false, true, &[right(false)]), "no replay");
+        input.clear();
+        assert!(!input.options(1, card, true, true, false, false, &[]));
+        assert!(!input.options(2, card, true, true, false, false, &[start.clone()]));
+        assert!(!input.options(3, card, true, true, false, false, &[]));
+        assert!(input.options(4, card, true, true, false, true, &[end.clone()]));
+        input.clear();
+        assert!(!input.options(1, card, true, true, false, false, &[]));
+        assert!(!input.options(2, card, true, true, false, false, &[start.clone()]));
+        assert!(input.options(3, card, true, true, false, true, &[]), "egui held long-touch pulse");
+        input.clear();
+        assert!(!input.options(1, card, true, true, false, false, &[]));
+        assert!(!input.options(2, card, true, true, false, false, &[start.clone()]));
+        assert!(!input.options(3, card, false, true, false, false, &[]), "manual scroll/filter");
+        assert!(!input.options(4, card, true, true, false, true, &[end.clone()]));
+        input.clear();
+        assert!(!input.options(1, card, true, true, false, false, &[]));
+        assert!(!input.options(2, card, true, true, false, false, &[start]));
+        let drag = touch(TouchPhase::Move, card.rect.center() + vec2(0.0, 14.0));
+        assert!(!input.options(3, card, true, true, false, false, &[drag]));
+        assert!(!input.options(4, card, true, true, false, true, &[end]));
     }
 
     #[test]

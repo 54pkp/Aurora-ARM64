@@ -95,6 +95,21 @@ pub(crate) fn osk_snap_caret(text: &str, caret: usize) -> usize {
         .filter(|&(start, _)| start < caret).map_or(caret, |(_, end)| end)
 }
 
+/// Horizontal placement shared by the expanded search painter and its inverse.
+/// Use the actual visible text band, rather than the unclipped field width.
+/// The caret remains at its real shaped glyph boundary, not a painted clamp
+/// that could point to a different insertion position when touched.
+pub(crate) fn visible_single_line_origin(nominal_x: f32, caret_x: f32,
+    clip: egui::Rect, stroke: f32, trailing_pad: f32) -> f32 {
+    if !clip.is_positive() || !clip.is_finite() || !caret_x.is_finite() {
+        return nominal_x;
+    }
+    let margin = (stroke.max(0.0) * 0.5).min(clip.width() * 0.5);
+    let left = clip.left() + margin;
+    let right = (clip.right() - trailing_pad.max(margin)).max(left);
+    nominal_x.min(right - caret_x).max(left - caret_x)
+}
+
 /// Invert the live galley positions in the same Unicode scalar coordinate
 /// space as the existing OSK editor. A combining/emoji cluster is one stop.
 pub(crate) fn launcher_caret_from_paint(
@@ -125,6 +140,38 @@ pub(crate) fn launcher_caret_from_paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m24s_long_search_replacement_caret_tracks_exact_clipped_galley_at_all_scales() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = format!("{}\u{1f469}\u{200d}\u{1f680}\u{4eba}Z", "\u{4f60}\u{597d}".repeat(60));
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let galley = ui.painter().layout_no_wrap(text.clone(),
+                    egui::FontId::proportional(18.0 * scale), egui::Color32::WHITE);
+                let clip = egui::Rect::from_min_max(egui::pos2(82.0 * scale, 4.0),
+                    egui::pos2(220.0 * scale, 60.0 * scale));
+                for raw in [0, 1, 61, 121, 122, text.chars().count()] {
+                    let scalar = osk_snap_caret(&text, raw);
+                    let caret = galley.pos_from_cursor(egui::text::CCursor::new(scalar)).min.x;
+                    let stroke = (2.0 * scale).clamp(1.0, 3.0);
+                    let origin = egui::pos2(visible_single_line_origin(40.0 * scale, caret,
+                        clip, stroke, 4.0 * scale), clip.center().y - galley.size().y * 0.5);
+                    let x = origin.x + caret;
+                    // A floating-point epsilon is permitted at the stroke edge.
+                    assert!(x - stroke * 0.5 >= clip.left() - 0.01);
+                    assert!(x + stroke * 0.5 <= clip.right() + 0.01);
+                    let picked = launcher_caret_from_paint(&text, &galley, origin,
+                        egui::pos2(x, clip.center().y));
+                    let picked_x = galley.pos_from_cursor(egui::text::CCursor::new(picked)).min.x;
+                    assert!((picked_x - caret).abs() < 0.05,
+                        "the actual shaped insertion boundary, not a visual-only clamp");
+                    assert_eq!(osk_snap_caret(&text, picked), picked);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn w33_shared_launcher_caret_reads_multibyte_scalar_not_byte_offsets() {
