@@ -57,7 +57,11 @@ pub(crate) fn paint_passive_library_projection(
     {
         return;
     }
-    let p = p.with_clip_rect(screen.intersect(p.clip_rect()));
+    let clip = screen.intersect(p.clip_rect());
+    if !clip.is_finite() || !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
     gallery::paint_recent_backplate(&p, screen, unit, true);
     gallery::paint_recent_rail(
         &p,
@@ -90,6 +94,41 @@ pub(crate) fn paint_passive_library_projection(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape, TextureId, vec2};
+
+    #[test]
+    fn mixed_projection_clips_an_unrepacked_sparse_tail_at_150_percent_and_auto() {
+        use gallery::RecentRailCategory as C;
+        let tabs = [C::SteamOsCompatible, C::AllGames, C::Installed, C::Favorites,
+            C::Collections, C::NonSteam, C::Soundtracks]
+            .map(|category| gallery::RailTab { category, label: "Tab", count: None });
+        for unit in [1.50, 1.10] {
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5) * unit);
+            let card = gallery::captured_card_rect(view.min, unit, 7, false);
+            let footer = Rect::from_min_max(
+                egui::pos2(view.left(), 30.0 * unit),
+                egui::pos2(view.right(), card.center().y),
+            );
+            let id = TextureId::User(97);
+            let out = egui::Context::default().run_ui(
+                egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                |ui| {
+                    let painter = ui.painter().with_clip_rect(footer);
+                    let mut cards = [None; 12];
+                    cards[7] = Some(SizedTexture::new(id, vec2(300.0, 450.0)));
+                    paint_passive_library_projection(&painter, view, unit, 1.42,
+                        PassiveLibraryProjection {tabs, active: 4, family: GlyphFamily::SteamDeck,
+                            flanks: [SteamGlyph::Lb,SteamGlyph::Rb], heading: "Collection", cards});
+                },
+            );
+            let (clip, mesh) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == id => Some((shape.clip_rect, mesh)),
+                _ => None,
+            }).expect("sparse final art keeps its measured ordinal");
+            assert_eq!(clip, footer);
+            assert!(mesh.vertices.iter().all(|vertex| card.expand(1.0).contains(vertex.pos)));
+            assert!(mesh.vertices.iter().any(|vertex| vertex.pos.y > footer.bottom()));
+        }
+    }
 
     #[test]
     fn staged_projection_rejects_non_portraits_and_preserves_the_slot_origin() {
