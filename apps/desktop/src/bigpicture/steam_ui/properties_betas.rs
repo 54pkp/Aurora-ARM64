@@ -430,6 +430,21 @@
 
     type BetaChoiceVisit=(Option<model::SteamId>,u64,(u64,u64));
 
+    fn beta_readback_current(viewer: Option<model::SteamId>, state_owner: model::SteamId,
+        login: u64, app: AppId, managed_app: Option<AppId>) -> bool {
+        state_owner != 0 && viewer == Some(state_owner) && login != 0
+            && app != 0 && managed_app == Some(app)
+    }
+
+    #[cfg(test)]
+    fn w52_m24f_beta_readback_retires_unbound_same_app() {
+        assert!(beta_readback_current(Some(7),7,2,42,Some(42)));
+        assert!(!beta_readback_current(Some(8),7,2,42,Some(42)));
+        assert!(!beta_readback_current(None,7,2,42,Some(42)));
+        assert!(!beta_readback_current(Some(7),7,0,42,Some(42)));
+        assert!(!beta_readback_current(Some(7),7,2,42,Some(43)));
+    }
+
     #[derive(Clone)]
     struct BetaChoiceRows {
         visit:BetaChoiceVisit,
@@ -1303,6 +1318,7 @@
             w52_beta_manual_scale_missing_readbacks();
             w52_beta_manual_scale_footer_reflow();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
+            w52_m24f_beta_readback_retires_unbound_same_app();
             let mut depot = model::DepotInfo {
                 manifests: vec![("public".to_owned(), 10, 0), ("branch".to_owned(), 0, 20)],
                 ..Default::default()
@@ -1774,13 +1790,20 @@
             }
 
 
-    let installed_branch =
-        crate::builtin::library::display_branch("", &bp.manage.installed_build.1).to_owned();
-    let chosen = crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned();
-    let proven_installed = (installed.as_ref().is_some_and(|copy| copy.app_id == id)
+    // A synthetic demo may supply a valid synthetic identity for read-only paint; mutation remains separately forbidden.
+    let readback_current = !f.app.exiting
+        && beta_readback_current(super::super::identity::viewer(state), state.steam_id,
+            state.launch_epoch, id, bp.manage.app_id);
+    let installed_branch = if readback_current {
+        crate::builtin::library::display_branch("", &bp.manage.installed_build.1).to_owned()
+    } else { String::new() };
+    let chosen = if readback_current {
+        crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned()
+    } else { String::new() };
+    let proven_installed = (readback_current && installed.as_ref().is_some_and(|copy| copy.app_id == id)
         && bp.manage.installed_build.0 != 0).then_some(installed_branch.as_str());
-    let saved_choice = (has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
-    let mut public_branches = owned.as_ref()
+    let saved_choice = (readback_current && has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
+    let mut public_branches = owned.as_ref().filter(|o| readback_current && o.app_id == id)
         .map(|o| beta_table_rows(&o.branches, &installed_branch, &chosen, steam_launcher))
         .unwrap_or_default();
     sort_public_versions(&mut public_branches);
@@ -1808,7 +1831,7 @@
     }));
     let visibility_ok = property_view_clear(bp, ui, id,
         bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() || bp.manage.dlc_plan.is_some());
-    let switch_id = installed.as_ref().filter(|_| chosen != installed_branch).map(|g| {
+    let switch_id = installed.as_ref().filter(|_| readback_current && chosen != installed_branch).map(|g| {
         manage::switch_id(id, &bp.manage.installed_build, &chosen, &public_branches)
             .unwrap_or_else(|| Id::unique(("w18-unavailable-switch", id, &chosen)))
             .with((&g.library, &g.install_dir))

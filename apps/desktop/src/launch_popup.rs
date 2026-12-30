@@ -929,6 +929,12 @@ fn native_failure_owner_current(popup: &LaunchPopup, state: &client::State) -> b
     if popup.copy_pending.is_some() {
         return true;
     }
+    // Windows/desktop ordinary actor failures can have a scoped safe copy
+    // without a NativeFailureOrigin or ReviewFailureOrigin. A later login or
+    // same-App turn must retire the entire old card, not merely sanitize it.
+    if popup.scoped_failure_message.is_some() && current_scoped_failure_copy(popup, state).is_none() {
+        return false;
+    }
     popup.review_failure.is_some()
         || popup.native_failure.is_none_or(|origin| origin.current(popup, state))
 }
@@ -4914,6 +4920,12 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     settle_copy_admission(app, ctx.input(|i| i.time), None);
     let now=ctx.input(|i| i.time);
     sync_cancel_presentation(app, now);
+    if retire_stale_review_failure(&mut app.launch_popup, &app.state)
+        || retire_stale_ordinary_failure(&mut app.launch_popup, &app.state)
+    {
+        ctx.request_repaint();
+        return;
+    }
     if let Some(p)=app.launch_popup.as_mut(){p.cancel_request.expire(now);}
     let Some(p) = &app.launch_popup else { return };
     // The same receipt-aware deadline applies even to this desktop card.
@@ -5111,6 +5123,35 @@ mod tests {
             assert_eq!(state.launch_scope,Some(next));
             let mut replacement=Some(LaunchPopup::new(42,"Fixture".into(),2.0));
             assert!(!retire_stale_review_failure(&mut replacement,&state));
+        }
+    }
+
+    #[test]
+    fn w52_m24f_scoped_desktop_failure_retires_on_same_app_new_session() {
+        use client::{LaunchOutcome,LaunchPhase,LaunchScope};
+        let scope=LaunchScope {owner:7,login_epoch:2,app_id:42,turn:3,phase:LaunchPhase::Prepare};
+        for change in 0..4 {
+            let mut state=client::State::default();
+            state.phase=client::state::Phase::LoggedIn;
+            state.steam_id=scope.owner; state.launch_epoch=scope.login_epoch;
+            state.launch_scope=Some(scope);
+            state.launch_outcome=Some(LaunchOutcome::Failed("fixture failure".into()));
+            let mut popup=LaunchPopup::new(42,"Fixture".into(),1.0);
+            popup.stage=Stage::Failed {message:"Safe current failure".into(),preformatted:true};
+            popup.scoped_failure_message=Some((scope,"Safe current failure".into()));
+            let instance=popup.instance;
+            let mut slot=Some(popup);
+            assert!(failure_action_owner(slot.as_ref().unwrap(),&state,42,instance,None));
+            assert!(!retire_stale_ordinary_failure(&mut slot,&state));
+            match change {
+                0=>state.launch_epoch+=1,
+                1=>state.steam_id+=1,
+                2=>state.launch_scope=Some(LaunchScope {turn:4,..scope}),
+                _=>state.launch_outcome=Some(LaunchOutcome::Begun),
+            }
+            assert!(!failure_action_owner(slot.as_ref().unwrap(),&state,42,instance,None));
+            assert!(retire_stale_ordinary_failure(&mut slot,&state));
+            assert!(slot.is_none());
         }
     }
 

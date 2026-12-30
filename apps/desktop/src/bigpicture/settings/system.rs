@@ -10382,8 +10382,13 @@ pub(super) fn network_details_root(bp: &BigPicture) -> bool {
     available
 }
 
+fn network_details_visit(bp: &BigPicture) -> (u64,u64) {
+    (bp.page_since.to_bits(),bp.page_focus_epoch)
+}
+
 pub(super) fn network_details_open(bp: &BigPicture) -> bool {
     network_details_root(bp) && bp.settings.network_details.is_open()
+        && bp.settings.network_details.current_visit(network_details_visit(bp))
 }
 
 pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
@@ -10394,6 +10399,8 @@ pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
     if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
         return false;
     }
+    let visit=network_details_visit(bp);
+    bp.settings.network_details.bind_visit(visit);
     bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
     let scroller = bp.scroller("network-details");
     scroller.pos = 0.0;
@@ -10416,6 +10423,12 @@ pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
 
 pub(super) fn apply_network_transition_focus(bp: &mut BigPicture) {
     if let Some((row, index)) = bp.settings.network_transition_focus.take() {
+        if !network_details_root(bp) || !bp.settings.network_details.current_visit(network_details_visit(bp)) {
+            bp.focus.take_press();
+            bp.settings.network_details.clear();
+            bp.settings.rows_paused=None;
+            return;
+        }
         if row == network_details::entry_id() {
             // A root receipt can rewrap while its details child is open.
             // Restore the saved scroll pose first, then let the root's actual
@@ -10439,6 +10452,11 @@ fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
     let entry = network_details::entry_id();
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 640.0));
+    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.open(Page::Settings,1.0);
+    bp.settings.section=INTERNET;
+    let visit=network_details_visit(&bp);
+    bp.settings.network_details.bind_visit(visit);
     bp.settings.network_transition_focus = Some((entry, Some(0)));
     bp.settings.rows_paused = Some(entry);
     bp.scroller("rows").pos = 31.0;
@@ -10464,6 +10482,24 @@ fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
         assert!(scroll.target <= top && scroll.target + 180.0 >= bottom);
     });
     output.textures_delta.clear();
+}
+
+#[test]
+fn w52_m24f_network_return_does_not_retarget_new_settings_visit() {
+    let mut bp=BigPicture::default();
+    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.open(Page::Settings,1.0);
+    bp.settings.section=INTERNET;
+    let visit=network_details_visit(&bp);
+    bp.settings.network_details.bind_visit(visit);
+    bp.settings.network_transition_focus=Some((network_details::entry_id(),Some(0)));
+    bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
+    let unrelated=Id::unique("new settings target");
+    bp.focus.current=Some(unrelated);
+    apply_network_transition_focus(&mut bp);
+    assert_eq!(bp.focus.current,Some(unrelated));
+    assert!(bp.settings.network_transition_focus.is_none());
+    assert!(!bp.settings.network_details.current_visit(visit));
 }
 
 pub(super) fn bluetooth_overview_scope(bp: &BigPicture) -> bool {

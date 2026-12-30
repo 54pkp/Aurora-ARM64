@@ -41,6 +41,7 @@ pub(super) struct ReturnFocus {
 #[derive(Default)]
 pub(super) struct Navigation {
     parent: Option<ReturnFocus>,
+    visit: Option<(u64,u64)>,
 }
 
 fn finite_scroll(value: f32) -> f32 {
@@ -73,12 +74,21 @@ impl Navigation {
         true
     }
 
+    pub(super) fn bind_visit(&mut self, visit: (u64,u64)) {
+        self.visit=Some(visit);
+    }
+
+    pub(super) fn current_visit(&self, visit: (u64,u64)) -> bool {
+        self.visit==Some(visit)
+    }
+
     pub(super) fn back(&mut self) -> Option<ReturnFocus> {
         self.parent.take()
     }
 
     pub(super) fn clear(&mut self) {
         self.parent = None;
+        self.visit = None;
     }
 }
 
