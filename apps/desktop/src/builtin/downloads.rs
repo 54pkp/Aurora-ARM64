@@ -1182,9 +1182,7 @@ pub struct Downloads {
     region_probe: RegionProbe,
     preferences: PreferenceAttempts,
     settings: DownloadSettings,
-    /// Network and disk speed (bytes/s), one sample a second, for the graph.
-    history: std::collections::VecDeque<(u64, u64)>,
-    last_sample: Option<std::time::Instant>,
+    throughput: DesktopThroughput,
     cancel_review: Option<DesktopCancelReview>,
     /// Queued game being dragged to a new place.
     dragging: Option<model::AppId>,
@@ -1566,6 +1564,7 @@ pub(crate) fn live_rates(d: &model::DownloadStatus, online: bool) -> (u64, u64) 
     }
 }
 
+#[cfg(test)]
 fn throughput_now<'a>(rows: impl Iterator<Item = &'a model::DownloadStatus>, online: bool) -> (u64, u64) {
     rows.map(|d| live_rates(d, online)).fold((0u64, 0u64), |(net, disk), (n, w)|
         (net.saturating_add(n), disk.saturating_add(w)))
@@ -1585,6 +1584,71 @@ fn record_rates(
     *last = Some(now);
     history.push_back(rates);
     if history.len() > HISTORY { history.pop_front(); }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DesktopRateScope {
+    owner: model::SteamId,
+    epoch: u64,
+    link: client::Link,
+    worker: Option<(model::AppId, u64)>,
+    rows: Vec<(model::AppId, model::DownloadPhase, bool)>,
+}
+
+#[derive(Default)]
+struct DesktopThroughput {
+    scope: Option<DesktopRateScope>,
+    // Each concurrent row must supply its own post-boundary event. An event
+    // for the next task is not evidence of another row's cached rate.
+    current: std::collections::BTreeMap<model::AppId, (std::time::Instant, (u64, u64))>,
+    history: std::collections::VecDeque<(u64, u64)>,
+    last_sample: Option<std::time::Instant>,
+    revision: u64,
+}
+
+impl DesktopThroughput {
+    fn reset(&mut self) {
+        *self = Self { revision: self.revision.wrapping_add(1), ..Self::default() };
+    }
+
+    fn set_scope(&mut self, scope: Option<DesktopRateScope>) {
+        if self.scope != scope {
+            self.reset();
+            self.scope = scope;
+        }
+    }
+
+    fn row_rates(&self, scope: &DesktopRateScope, app: model::AppId, now: std::time::Instant)
+        -> Option<(u64, u64)> {
+        if self.scope.as_ref() != Some(scope) { return None; }
+        let (_, _, paused) = scope.rows.iter().find(|(id, _, _)| *id == app)?;
+        if *paused { return Some((0, 0)); }
+        let &(at, rates) = self.current.get(&app)?;
+        (now.checked_duration_since(at)? <= NATIVE_RATE_FRESHNESS).then_some(rates)
+    }
+
+    fn rates(&self, scope: &DesktopRateScope, now: std::time::Instant) -> Option<(u64, u64)> {
+        scope.rows.iter().try_fold((0u64, 0u64), |(net, disk), &(app, _, _)| {
+            let (n, d) = self.row_rates(scope, app, now)?;
+            Some((net.saturating_add(n), disk.saturating_add(d)))
+        })
+    }
+
+    fn record(&mut self, app: model::AppId, now: std::time::Instant, rates: (u64, u64)) {
+        let Some(scope) = self.scope.as_ref() else { return; };
+        if !scope.rows.iter().any(|(id, _, _)| *id == app)
+            || self.current.get(&app).is_some_and(|(at, _)| now < *at)
+        { return; }
+        let rates = (if scope.link == client::Link::Online { rates.0 } else { 0 }, rates.1);
+        self.current.insert(app, (now, rates));
+        let live = self.rates(scope, now);
+        // Do not connect a later measurement through an unobserved interval.
+        if self.last_sample.is_some_and(|at| now.saturating_duration_since(at) > NATIVE_RATE_FRESHNESS) {
+            self.history.clear();
+            self.last_sample = None;
+        }
+        record_rates(&mut self.history, &mut self.last_sample, now, live);
+    }
 }
 
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
@@ -2029,6 +2093,14 @@ fn all_paused(active: &[&model::DownloadStatus]) -> bool {
         })
 }
 
+fn desktop_download_link_text(link: client::Link) -> Option<String> {
+    match link {
+        client::Link::Online => None,
+        client::Link::Offline => Some(t!("Offline").to_owned()),
+        client::Link::Reconnecting { .. } => Some(t!("Reconnecting…").to_owned()),
+    }
+}
+
 /// Downloads that are still running (not queued, finished, or failed).
 fn running(state: &client::State) -> impl Iterator<Item = &model::DownloadStatus> {
     state.downloads.values().filter(|d| is_running(d))
@@ -2051,7 +2123,7 @@ impl Downloads {
             queue_owner: 0,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_revision: 0,
-            history: Default::default(), last_sample: None, cancel_review: None, dragging: None, pending_order: None,
+            throughput: Default::default(), cancel_review: None, dragging: None, pending_order: None,
             page_cache: PageListCache::default() }
     }
 
@@ -2429,12 +2501,93 @@ impl Downloads {
         self.dragging = None;
     }
 
-    /// Record the current speeds once a second while anything runs; the
-    /// graph starts over when downloads stop.
-    fn sample(&mut self, ctx: &Ctx) {
-        let active = running(ctx.state).next().is_some();
-        let live = active.then(|| throughput_now(ctx.state.downloads.values(), ctx.state.online()));
-        record_rates(&mut self.history, &mut self.last_sample, std::time::Instant::now(), live);
+    fn desktop_rate_scope(&self, state: &client::State) -> Option<DesktopRateScope> {
+        if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+            || state.account == "demo"
+        { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let frame = self.native_queue_frame(state)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker = frame.worker;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker = None;
+        let mut rows = Vec::new();
+        for (&id, d) in &state.downloads {
+            if id == 0 || id != d.app_id || !is_running(d) || d.error.is_some()
+                || (!d.verifying() && state.download_queue.contains(&id))
+            { continue; }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let paused = if d.verifying() {
+                false
+            } else if let Some(current) = frame.current.as_ref().filter(|j| j.app == id) {
+                matches!(current.metrics.phase, client::download::TransferActivity::Paused(_))
+            } else {
+                // A raw AppID row cannot adopt the new worker's graph.
+                continue;
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let paused = d.paused;
+            rows.push((id, d.phase, paused));
+        }
+        rows.sort_unstable_by_key(|&(app, _, _)| app);
+        (!rows.is_empty()).then_some(DesktopRateScope {
+            owner: state.steam_id, epoch: state.launch_epoch, link: state.link, worker, rows,
+        })
+    }
+
+    fn desktop_download_activity(
+        d: &model::DownloadStatus,
+        link: client::Link,
+        rates: Option<(u64, u64)>,
+    ) -> String {
+        match d.phase {
+            model::DownloadPhase::Finishing => t!("Finishing…").to_owned(),
+            model::DownloadPhase::Downloading if !d.paused && d.error.is_none() => {
+                desktop_download_link_text(link).unwrap_or_else(|| match rates {
+                    Some((net, _)) if net > 50_000 => t!("Downloading").to_owned(),
+                    Some((_, disk)) if disk > 0 => t!("Writing to disk").to_owned(),
+                    Some(_) => t!("Waiting for content servers…").to_owned(),
+                    None => t!("Unknown").to_owned(),
+                })
+            }
+            _ => i18n::tr_dyn(d.activity()).to_string(),
+        }
+    }
+
+    fn observe_desktop_rates(&mut self, event: &client::Event, state: &client::State) {
+        use client::Event;
+        match event {
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
+            | Event::LoginCancelled | Event::ConnectionError { .. } => {
+                self.throughput.reset();
+                return;
+            }
+            Event::Link(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. }
+            | Event::VerifyFinished { .. } | Event::Download(_) => {}
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::HeldDownloads { .. } => {}
+            _ => return,
+        }
+        let scope = self.desktop_rate_scope(state);
+        self.throughput.set_scope(scope);
+        let Event::Download(d) = event else { return; };
+        let Some(current) = state.downloads.get(&d.app_id) else { return; };
+        if current.app_id != d.app_id || current.phase != d.phase || current.install_dir != d.install_dir
+            || current.paused != d.paused
+        { return; }
+        let rates = live_rates(d, state.online());
+        if rates != live_rates(current, state.online()) { return; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let rates = if d.verifying() {
+            rates
+        } else {
+            let Some(rates) = self.native_queue_frame(state).and_then(|f| f.current)
+                .filter(|j| j.app == d.app_id)
+                .and_then(|j| self.native_throughput(state, &j))
+                .and_then(|v| v.rates) else { return; };
+            rates
+        };
+        self.throughput.record(d.app_id, std::time::Instant::now(), rates);
     }
 }
 
@@ -2455,6 +2608,7 @@ impl Extension for Downloads {
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.observe_capsule(event, ctx.state);
+        self.observe_desktop_rates(event, ctx.state);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             // Accepted/progress/terminal are actual actor publications.
@@ -2498,16 +2652,12 @@ impl Extension for Downloads {
         self.observe_preference_scope(ctx.state);
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.reset_preference_requests();
-            self.history.clear();
-            self.last_sample = None;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             if self.queue_owner != ctx.state.steam_id {
                 self.queue_owner = ctx.state.steam_id;
                 self.invalidate_queue();
-                self.history.clear();
-                self.last_sample = None;
             } else if matches!(event, client::Event::DownloadQueue(_)) {
                 self.invalidate_queue();
             }
@@ -2518,8 +2668,6 @@ impl Extension for Downloads {
             | client::Event::LoginFailed(_)
             | client::Event::ConnectionError { .. } => {
                 self.reset_preference_requests();
-                self.history.clear();
-                self.last_sample = None;
                 self.pending_order = None;
                 self.dragging = None;
             }
@@ -2538,9 +2686,6 @@ impl Extension for Downloads {
             client::Event::Regions(receipt) => {
                 self.accept_region_receipt(ctx.state, receipt, std::time::Instant::now());
             }
-            client::Event::Download(_) => {
-                self.sample(ctx);
-            }
             _ => {}
         }
         self.sync_limits(ctx);
@@ -2556,7 +2701,6 @@ impl Extension for Downloads {
             return;
         }
         self.sync_limits(ctx);
-        self.sample(ctx);
         let summary = TransferSummary::from_state(ctx.state);
         if summary.exit_safety(false).requires_confirmation() {
             // Keep the speed and graph moving while active, starting, or queued transfers exist.
@@ -2966,6 +3110,8 @@ impl Downloads {
         let visit = held_ui::enter(ui.ctx(), ctx.state, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !visit.continued { self.invalidate_queue(); }
+        let scope = self.desktop_rate_scope(ctx.state);
+        let now = std::time::Instant::now();
         let mut running: Vec<model::DownloadStatus> = running(ctx.state).cloned().collect();
         running.sort_by_key(|d| d.app_id);
         if !running.is_empty() || !ctx.state.download_queue.is_empty() {
@@ -2980,12 +3126,10 @@ impl Downloads {
                     w::image_or_skeleton(ui, t, r, &art::header(d.app_id), t.corner_small());
                     ui.vertical(|ui| {
                         ui.label(w::text_bold(&name, 17.0, t.text));
-                        // Downloading / Writing to disk / Checking existing files…
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let activity = held_ui::activity(d);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let activity = d.activity();
-                        ui.label(w::text_semibold(i18n::tr_dyn(activity), 13.5, t.accent));
+                        let rates = scope.as_ref()
+                            .and_then(|scope| self.throughput.row_rates(scope, d.app_id, now));
+                        let activity = Self::desktop_download_activity(d, ctx.state.link, rates);
+                        ui.label(w::text_semibold(activity, 13.5, t.accent));
                         let width = (ui.available_width() - 120.0).max(80.0);
                         // Like Steam: an update shows only its own size (0 / 6 GB),
                         // a verification how much of the game it has checked.
@@ -2995,15 +3139,16 @@ impl Downloads {
                             format!("{} / {}   ·   {}%", ui::bytes(done), ui::bytes(total), (d.fraction() * 100.0) as u32)
                         } else {
                             let left = d.download_total.saturating_sub(d.downloaded);
-                            let (net, disk) = throughput_now(std::iter::once(d), ctx.state.online());
-                            let eta = if net > 0 && left > 0 { ui::playtime(left.div_ceil(net).div_ceil(60)) } else { "—".into() };
+                            let (net, disk) = rates.map_or((None, None), |(net, disk)| (Some(net), Some(disk)));
+                            let eta = net.filter(|&rate| rate > 0 && left > 0)
+                                .map_or_else(|| "—".into(), |rate| ui::playtime(left.div_ceil(rate).div_ceil(60)));
                             format!(
                                 "{} / {}   ·   {}   ·   {}   ·   {}",
                                 ui::bytes(done),
                                 ui::bytes(total),
-                                t!("network {rate}", rate = self.rate(net)),
+                                t!("network {rate}", rate = net.map_or_else(|| "—".into(), |rate| self.rate(rate))),
                                 // Disk in MB/s like Steam; network in the unit picked in settings.
-                                t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))),
+                                t!("disk {rate}", rate = disk.map_or_else(|| "—".into(), |rate| format!("{}/s", ui::bytes(rate)))),
                                 t!("{time} left", time = eta)
                             )
                         };
@@ -3020,16 +3165,28 @@ impl Downloads {
                             }
                         }
                     });
-                    let layout = egui::UiBuilder::new().layout(Layout::right_to_left(Align::Center));
+                    let layout = egui::UiBuilder::new().layout(Layout::right_to_left(Align::Center))
+                        .id_salt(("desktop-download", d.app_id, self.throughput.revision, d.phase as u8, d.paused));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let layout = layout.id_salt(visit.control_key(d, ctx.state.held.worker()));
+                    let layout = layout.id_salt((visit.control_key(d, ctx.state.held.worker()),
+                        self.throughput.revision, d.phase as u8));
                     ui.scope_builder(layout, |ui| {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let send = |cmd| { visit.send(cmd, |cmd| ctx.send(cmd)); };
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let send = |cmd| ctx.send(cmd);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let controls = transfer_controls(d, ctx.state.held.worker(), true);
+                        let controls = {
+                            let mut controls = transfer_controls(d, ctx.state.held.worker(), true);
+                            if !d.verifying() {
+                                let current = self.native_queue_frame(ctx.state).and_then(|f| f.current)
+                                    .filter(|j| j.app == d.app_id);
+                                controls.can_pause &= current.as_ref().is_some_and(|j| j.pausable);
+                                controls.can_resume &= current.as_ref().is_some_and(|j| j.resumable);
+                                controls.can_cancel &= current.as_ref().is_some_and(|j| j.cancellable);
+                            }
+                            controls
+                        };
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let controls = transfer_controls(d, None, false);
                         if !controls.any() { return; }
@@ -3266,13 +3423,17 @@ impl Downloads {
             t!("{n} games · {m} soundtracks · {size}", n = installed.games, m = installed.soundtracks, size = ui::bytes(total))
         };
         let active: Vec<&model::DownloadStatus> = running(ctx.state).collect();
-        let (speed, disk) = throughput_now(active.iter().copied(), ctx.state.online());
+        let now = std::time::Instant::now();
+        let scope = self.desktop_rate_scope(ctx.state);
+        let rates = scope.as_ref().and_then(|scope| self.throughput.rates(scope, now));
+        let (speed, disk) = rates.map_or((None, None), |(n, d)| (Some(n), Some(d)));
+        let history = &self.throughput.history;
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                w::stat(ui, t, t!("Current speed"), &self.rate(speed));
+                w::stat(ui, t, t!("Current speed"), &speed.map_or_else(|| "—".into(), |rate| self.rate(rate)));
                 ui.add_space(28.0);
-                w::stat(ui, t, t!("Disk"), &format!("{}/s", ui::bytes(disk)));
+                w::stat(ui, t, t!("Disk"), &disk.map_or_else(|| "—".into(), |rate| format!("{}/s", ui::bytes(rate))));
                 ui.add_space(28.0);
                 w::stat(ui, t, t!("Installed"), &installed_label);
                 ui.add_space(28.0);
@@ -3309,17 +3470,17 @@ impl Downloads {
                     let _ = resp.on_hover_text(tip);
                 }
             }
-            let message = (!ctx.state.online()).then(|| t!("Offline").to_owned())
+            let message = desktop_download_link_text(ctx.state.link)
                 .or_else(|| summary.speed_card_message().map(str::to_string)).or_else(|| {
                 all_paused(&active).then(|| t!("Paused").to_string())
             });
-            if self.history.len() >= 2 && message.is_none() {
-                let peak = self.history.iter().map(|(n, d)| (*n).max(*d)).max().unwrap_or(0).max(1_000_000) as f32;
+            if history.len() >= 2 && rates.is_some() && message.is_none() {
+                let peak = history.iter().map(|(n, d)| (*n).max(*d)).max().unwrap_or(0).max(1_000_000) as f32;
                 let inner = rect.shrink2(vec2(0.0, 6.0));
-                let x_of = |i: usize| rect.right() - (self.history.len() - 1 - i) as f32 * rect.width() / (HISTORY - 1) as f32;
+                let x_of = |i: usize| rect.right() - (history.len() - 1 - i) as f32 * rect.width() / (HISTORY - 1) as f32;
                 let y_of = |v: u64| inner.bottom() - inner.height() * (v as f32 / peak);
                 let line = |pick: fn(&(u64, u64)) -> u64| -> Vec<egui::Pos2> {
-                    self.history.iter().enumerate().map(|(i, s)| egui::pos2(x_of(i), y_of(pick(s)))).collect()
+                    history.iter().enumerate().map(|(i, s)| egui::pos2(x_of(i), y_of(pick(s)))).collect()
                 };
                 let net = line(|s| s.0);
                 // Filled area under the network line, one quad per sample.
@@ -3335,11 +3496,9 @@ impl Downloads {
                 // Checking files (no transfer yet) shows what it is doing.
                 let text = message.unwrap_or_else(|| {
                     active.first().map(|d| {
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let act = held_ui::activity(d);
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        let act = d.activity();
-                        i18n::tr_dyn(act).to_string()
+                        let rates = scope.as_ref().and_then(|scope|
+                            self.throughput.row_rates(scope, d.app_id, now));
+                        Self::desktop_download_activity(d, ctx.state.link, rates)
                     }).unwrap_or_default()
                 });
                 p.text(rect.center(), egui::Align2::CENTER_CENTER, text, w::font(12.5), t.text_faint);
@@ -4248,6 +4407,61 @@ mod download_policy_tests {
         assert_eq!(live_rates(&row(P::Finishing, false, 75, 9), true), (0, 9));
         assert_eq!(throughput_now(rows.iter(), false), (0, 5));
         assert_eq!(throughput_now([&row(P::Downloading, false, u64::MAX, u64::MAX), &rows[0]].into_iter(), true), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn w52_desktop_download_rates_follow_job_pause_phase_and_link_lifetime() {
+        use model::DownloadPhase::{Checking, Downloading};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let active = DesktopRateScope { owner: 7, epoch: 3, link: client::Link::Online,
+            worker: Some((11, 5)), rows: vec![(11, Downloading, false), (12, Downloading, false)] };
+        let mut rates = DesktopThroughput::default();
+        rates.set_scope(Some(active.clone()));
+        rates.record(11, at(0), (90, 9));
+        assert_eq!(rates.rates(&active, at(0)), None); // row 12 not observed
+        rates.record(12, at(0), (30, 3));
+        rates.record(11, at(1000), (99, 9));
+        assert_eq!(rates.rates(&active, at(1000)), Some((129, 12)));
+        assert_eq!(rates.history.len(), 2);
+
+        let mut paused = active.clone();
+        paused.rows[0].2 = true;
+        let first_revision = rates.revision;
+        rates.set_scope(Some(paused.clone()));
+        assert_ne!(rates.revision, first_revision);
+        assert_eq!(rates.row_rates(&paused, 11, at(1010)), Some((0, 0)));
+        rates.set_scope(Some(active.clone()));
+        assert_eq!(rates.row_rates(&active, 11, at(1020)), None);
+        assert!(rates.history.is_empty());
+
+        let verifying = DesktopRateScope { rows: vec![(11, Checking, false)], ..active.clone() };
+        rates.set_scope(Some(verifying.clone()));
+        rates.record(11, at(1200), (0, 19));
+        assert_eq!(rates.rates(&verifying, at(1200)), Some((0, 19)));
+
+        let successor = DesktopRateScope { worker: Some((12, 6)),
+            rows: vec![(12, Downloading, false)], ..active.clone() };
+        assert_eq!(rates.rates(&successor, at(1201)), None); // paint can't certify it
+        rates.set_scope(Some(successor.clone()));
+        rates.record(11, at(1201), (99, 9)); // retired head
+        assert!(rates.history.is_empty());
+        rates.record(12, at(1202), (5, 2));
+        assert_eq!(rates.rates(&successor, at(1202)), Some((5, 2)));
+
+        let offline = DesktopRateScope { link: client::Link::Offline, ..successor.clone() };
+        rates.set_scope(Some(offline.clone()));
+        rates.record(12, at(1250), (99, 1)); // disk only while offline
+        assert_eq!(rates.rates(&offline, at(1250)), Some((0, 1)));
+        rates.set_scope(Some(successor.clone()));
+        assert_eq!(rates.rates(&successor, at(1300)), None);
+        assert!(rates.history.is_empty());
+        for second in 0..125 {
+            rates.record(12, at(1300 + second * 1000), (2, 1));
+        }
+        assert_eq!(rates.history.len(), 120);
+        assert_eq!(rates.rates(&successor, at(1300 + 127_000)), None);
     }
 
     #[test]
