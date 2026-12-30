@@ -28,6 +28,64 @@ def codes(body: str):
 
 
 class TextureLintTests(unittest.TestCase):
+    def test_extracted_helper_uses_caller_cache(self):
+        # Frozen library_search_entry regression: refactoring the frame loop
+        # into a sibling fn left the cache declaration in its original caller.
+        body = """mod tests {
+            fn long_header() {
+                let ctx = search_paint_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let title = localized_title();
+                exercise(&ctx, &title);
+            }
+            fn exercise(ctx: &egui::Context, title: &str) {
+                for s in scales() {
+                    let mut out = ctx.run_ui(input(s), |ui| paint(ui, title));
+                    textures.with_frame(&mut out, |frame, output| inspect(frame, output));
+                }
+            }
+        }"""
+        self.assertEqual([(f.code, f.line) for f in findings(body)], [("misplaced-frame-cache", 11)])
+        simpler = body.replace("ctx.run_ui(input(s), |ui| paint(ui, title))", "ctx.end_pass()")
+        self.assertEqual(codes(simpler.replace("with_frame(&mut out, |frame, output| inspect(frame, output))",
+                                               "finish(&mut out)")), ["misplaced-frame-cache"])
+        # Two unused callers do not multiply one unbound use; old diagnostics
+        # on a separate frame remain observable.
+        self.assertEqual(codes(body.replace("fn exercise(", "fn second() { let textures = "
+                              "FrameTextures::default(); exercise(&ctx, &title); } fn exercise(")
+                              .replace("for s in scales()", "ctx.end_pass(); for s in scales()")),
+                         ["discarded-call", "misplaced-frame-cache"])
+
+    def test_extracted_helper_legitimate_bindings(self):
+        decl = "let mut atlas = FrameTextures::default(); "
+        call = "draw(&ctx);"
+        caller = "fn test() { " + decl + call + " } "
+        frame = "let mut out = ctx.end_pass(); "
+        finish = "atlas.finish(&mut out);"
+        helper = "fn draw(ctx: &Context) { " + frame + finish + " }"
+        for src in [
+            "fn test() { " + decl + frame + finish + " }",                        # same fn
+            "fn test() { " + decl + "let mut draw = || { " + frame + finish + " }; draw(); }",
+            caller.replace(call, "draw(&ctx, &mut atlas);")
+            + helper.replace("ctx: &Context", "ctx: &Context, atlas: &mut FrameTextures"),
+            caller + helper.replace(frame, decl + frame),                         # retained local
+            caller + helper.replace(frame, "let atlas = &mut owner.cache; " + frame),
+            caller + helper.replace(frame, "let (atlas, _) = current_pair(); " + frame),
+            caller + helper.replace(frame + finish, "each(|atlas| { " + frame + finish + " });"),
+            caller + helper.replace("atlas.finish", "harness.atlas.finish"),
+            caller + helper.replace("atlas.finish", "current::atlas.finish"),
+            caller.replace(decl, "use other_helpers::*; " + decl) + helper,
+            caller + helper.replace(frame, "use resources::*; " + frame),
+            "use resources::{current as atlas}; " + caller + helper,
+            caller.replace(call, "other(&ctx);") + helper,                        # not its helper
+            caller.replace("fn test()", "fn test(draw: impl Fn(&Context))") + helper,
+            "mod a { " + caller + " } mod b { " + helper + " }",                  # sibling modules
+            caller + helper.replace("atlas.finish", "paint_cache.finish"),
+            caller + helper.replace("ctx.end_pass()", "next_packet()"),           # not a frame
+        ]:
+            with self.subTest(src=src):
+                self.assertNotIn("misplaced-frame-cache", codes(src))
+
     def test_loop_local_cache_consumes_outer_context(self):
         alloc = "let mut tex = crate::test_textures::FrameTextures::default();"
         frame = "let mut img = surface.run_ui(input, |_| {});"
