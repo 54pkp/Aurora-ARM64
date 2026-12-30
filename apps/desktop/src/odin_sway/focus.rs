@@ -1503,18 +1503,21 @@ pub(super) fn recording_candidate(
     walk(tree, false, None, name, &mut focused);
     let [(node, true, Some(workspace))] = focused.as_slice() else { return None; };
     let view = View::from(node)?;
-    // An explicit competing window (or missing visibility for one) on this
-    // workspace makes even the weaker top-level candidate ambiguous. Layers
-    // remain invisible to this API, hence this still cannot grant capture.
-    fn competing(node: &Value, ws: Option<u64>, wanted: u64, view: u64) -> bool {
+    // A second window on this workspace, or a sticky/global window from
+    // another workspace, precludes exclusivity unless explicitly hidden.
+    // Layers remain invisible to this API; this still cannot grant capture.
+    fn competing(node: &Value, ws: Option<u64>, wanted: u64, target: &Value) -> bool {
         let ws = if node["type"] == "workspace" { node["id"].as_u64() } else { ws };
-        if ws == Some(wanted) && node["pid"].is_number()
-            && node["id"].as_u64() != Some(view) && node["visible"] != false { return true; }
+        let can_cover = ws == Some(wanted) || node["sticky"] == true || node["fullscreen_mode"] == 2;
+        let window = !node["pid"].is_null() || !node["shell"].is_null() || !node["window"].is_null();
+        if can_cover && window && !std::ptr::eq(node, target) && node["visible"] != false {
+            return true;
+        }
         ["nodes","floating_nodes"].into_iter().flat_map(|key| node[key].as_array().into_iter().flatten())
-            .any(|child| competing(child,ws,wanted,view))
+            .any(|child| competing(child, ws, wanted, target))
     }
     if unique_game_workspace(tree, view)?["id"].as_u64() != Some(*workspace)
-        || competing(tree, None, *workspace, view.id)
+        || competing(tree, None, *workspace, node)
     { return None; }
     if view.id != seat_focus || node["shell"] != "xdg_shell" || node["visible"] != true
         || node["fullscreen_mode"] != 1 || node["rect"] != *out_rect
