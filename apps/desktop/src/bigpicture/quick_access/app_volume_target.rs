@@ -3994,7 +3994,11 @@ mod tests {
     // Offline command fixture, including both stable sink identities. It
     // never opens audio, changes the default sink or touches a real process.
     fn hotplug_tracks(raw:&str)->Vec<AppAudioStream>{
-        let sinks=format!("{W15_SINK}Sink #11\n    Properties:\n        object.serial = \"502\"\n");
+        named_hotplug_tracks(raw, "bluez.fixture.first")
+    }
+
+    fn named_hotplug_tracks(raw: &str, name: &str) -> Vec<AppAudioStream> {
+        let sinks=format!("{W15_SINK}Sink #11\n    Name: {name}\n    Properties:\n        object.serial = \"502\"\n");
         observe_pulse_tracks(&mut |tool,args|match(tool,args){
             ("pactl",["info"])=>Some(W15_INFO.into()),
             ("pactl",["list","sink-inputs"])=>Some(raw.to_owned()),
@@ -4026,6 +4030,69 @@ mod tests {
         let fresh = gate.reduce(5, Some(&binding), pressed, false, Some(50)).unwrap();
         assert_eq!(fresh.authorize(publication), Some(("41", TrackChange::Volume(50))));
         assert!(!Arc::ptr_eq(&old.visit, &fresh.visit));
+    }
+
+    #[test]
+    fn m27z_same_pid_outlet_gap_and_bluetooth_rebuild_require_a_fresh_game_step() {
+        use crate::bigpicture::system::audio_mixer::route_change::lost_proven_track;
+
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let sibling = w37_secure_game_track(41, 74, 19, 38);
+        let target = w37_secure_game_track(42, 75, 19, 21);
+        let clean = hotplug_tracks(&format!("{sibling}{target}"));
+        let initial = w37_live_game(&clean);
+        let id = select_stream(Some(42), initial, &clean[1]).unwrap().row_id();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+        let mut gate = Gate::default();
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), initial, 0, vec![]).is_none());
+        let old = draw(&ctx, &mut focus, &mut gate, Some(42), initial, 1, vec![]).unwrap();
+        assert_eq!(old.authorize(initial), Some(("42", TrackChange::Volume(26))));
+
+        // Both streams still share PID, game and label. Only the target's
+        // node properties are torn. Neither property order may make the
+        // internal outlet a game control or promote the sibling in its place.
+        let group = "aurora.accessibility.mono.313-4";
+        for (field, value, other) in [
+            ("node.name", format!("{group}.out"), format!("node.group = \"{group}\"")),
+            ("node.group", group.to_owned(), format!("node.name = \"{group}.out\"")),
+        ] {
+            for (a, b) in [(value.as_str(), "other"), ("other", value.as_str())] {
+                let props = format!("\t\t{field} = \"{a}\"\n\t\t{other}\n\t\t{field} = \"{b}\"\n");
+                let raw = format!("{target}{props}{sibling}");
+                let gap = hotplug_tracks(&raw);
+                let seen = &gap[0];
+                assert_eq!(seen.stream_id, "42");
+                assert_eq!((seen.observed_pulse_volume(), seen.observed_pulse_mute()), (None, None));
+                assert!(!parse_pulse_stream_sample(&raw).gains.contains_key("42"));
+                assert_eq!(gap[1].observed_pulse_volume(), Some(38));
+                assert!(old.authorize(w37_live_game(&gap)).is_none());
+                assert!(lost_proven_track(&clean, &gap));
+                assert!(!lost_proven_track(&gap, &clean));
+            }
+        }
+        // The monitor saw the gap and advances the route revision, even if
+        // no paint occurred in it. The old ticket cannot reach any backend.
+        gate.retire_route_gestures();
+        assert!(!old.active());
+        assert!(!execute_pulse(&old, 100, || true, |_, _| panic!("retired gesture touched provider")));
+
+        let new_row = w37_secure_game_track(42, 91, 19, 63).replace("Sink: 9\n", "Sink: 11\n");
+        let rebuilt = hotplug_tracks(&format!("{new_row}{sibling}"));
+        assert!(lost_proven_track(&clean, &rebuilt));
+        let current = w37_live_game(&rebuilt);
+        let new_id = select_stream(Some(42), current, &rebuilt[0]).unwrap().row_id();
+        assert_ne!(new_id, id);
+        focus.current = Some(new_id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), current, 0, vec![]).is_none());
+        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), current, 1, vec![]).unwrap();
+        assert_eq!(fresh.authorize(current), Some(("42", TrackChange::Volume(68))));
+        assert!(fresh.authorize(initial).is_none());
+        let renamed = named_hotplug_tracks(&format!("{sibling}{new_row}"), "bluez.fixture.renamed");
+        assert!(!lost_proven_track(&rebuilt, &renamed));
+        assert_eq!(fresh.authorize(w37_live_game(&renamed)), Some(("42", TrackChange::Volume(68))));
     }
 
     #[test]

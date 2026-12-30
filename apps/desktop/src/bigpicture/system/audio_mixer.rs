@@ -901,6 +901,9 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         // An invalid/conflicting process claim may keep a row in the inventory,
         // but its levels cannot be published as evidence for an app.
         let level_identity_ok = !internal
+            // A torn name/group can conceal an internal routing outlet. Keep
+            // its index/PID/game as competition, but publish no editable level.
+            && node_name != Some(None) && node_group != Some(None)
             // A conflicting or malformed game claim is not an untagged track.
             // Keep its label and competition evidence, but no gain/mute proof.
             && explicit_game != Some(None)
