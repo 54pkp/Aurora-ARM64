@@ -644,6 +644,21 @@ impl Focus {
         self.pointer_moved = false;
     }
 
+    /// Pure geometry for reading stops/cropped links. Keep the whole D-pad
+    /// order without exposing a pointer widget or animating every hidden id.
+    /// A focused/entering stop still runs the normal reveal and press fences.
+    pub(super) fn passive_page_geometry(&mut self, ui: &Ui, stops: impl Iterator<Item = (Id, Rect)>) {
+        for (id, rect) in stops {
+            if !rect.is_positive() || !rect_is_finite(rect) { continue; }
+            if self.current == Some(id) || self.enter_first_page_row {
+                if self.current == Some(id) { self.take_press(); }
+                if self.item(ui, id, rect, Rect::NOTHING, Place::Page).focused { self.hide_ring(); }
+            } else {
+                self.items.push(Item { id, rect, place: Place::Page, pointer_rect: None });
+            }
+        }
+    }
+
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {

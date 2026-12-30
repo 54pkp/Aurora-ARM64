@@ -198,6 +198,173 @@ pub(in crate::bigpicture) fn comment_link_id(scope: Id, revision: u64, row: &Fri
     scope.with(("detail-comment-link", revision, row.id, Id::new(&row.text), link, fragment))
 }
 
+// Per viewport, retain one verified visit's numeric geometry only. No strings,
+// destinations, galleys, or access/gesture witnesses live in this cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetricKey {
+    scope: Id,
+    revision: u64,
+    count: usize,
+    width: u32,
+    scale: u32,
+    pixels_per_point: u32,
+    read_step: u32,
+    linked: bool,
+}
+
+struct RowMetric {
+    top: f32,
+    height: f32,
+    after: f32,
+    first_stop: usize,
+    first_link: usize,
+    has_links: bool,
+}
+
+struct ThreadGeometry {
+    key: MetricKey,
+    // Weak identities preserve the exact ordered fallback faces (including
+    // changes at equal size), without keeping a replaced custom font alive.
+    faces: Vec<std::sync::Weak<egui::FontData>>,
+    rows: Vec<RowMetric>,
+    stops: Vec<(Id, Rect)>,
+    height: f32,
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+struct RowWork { measured: usize, layouts: usize, painted: usize, pointers: usize }
+
+#[cfg(test)]
+thread_local! { static ROW_WORK: std::cell::Cell<RowWork> = std::cell::Cell::new(RowWork::default()); }
+
+macro_rules! row_work {
+    ($field:ident) => {
+        #[cfg(test)]
+        ROW_WORK.with(|c| { let mut n = c.get(); n.$field += 1; c.set(n); });
+    };
+}
+
+// The root readers advance revision on content receipts and include identity,
+// language and the exact visit in scope. Their existing admission independently
+// supplies an empty slice when the lease isn't current; nothing here grants it.
+fn thread_geometry(ui: &Ui, p: &egui::Painter, key: MetricKey,
+    rows: &[FriendThreadComment], width: f32, s: f32, step: f32,
+) -> std::sync::Arc<ThreadGeometry> {
+    use std::sync::{Arc, Weak};
+    let cache = Id::unique(("expanded-thread-row-geometry", ui.ctx().viewport_id()));
+    let faces = ui.ctx().fonts(|f| {
+        let d = f.definitions();
+        d.families.get(&egui::FontFamily::Proportional).into_iter().flatten()
+            .filter_map(|name| d.font_data.get(name)).map(Arc::downgrade).collect::<Vec<_>>()
+    });
+    if let Some(g) = ui.ctx().data(|d| d.get_temp::<Arc<ThreadGeometry>>(cache))
+        && g.key == key && g.faces.len() == faces.len()
+        && g.faces.iter().zip(&faces).all(|(a,b)| Weak::ptr_eq(a,b))
+    {
+        return g;
+    }
+    let mut g = ThreadGeometry { key, faces, rows: Vec::with_capacity(rows.len()),
+        stops: Vec::new(), height: 0.0 };
+    for row in rows {
+        let top = g.height;
+        let links = if key.linked { comment_links(row) } else { Vec::new() };
+        row_work!(measured);
+        let galley = if links.is_empty() {
+            paint::wrapped_galley(p, &row.text, w::font(22.0*s), Color32::WHITE, width, usize::MAX)
+        } else {
+            linked_galley(p, &row.text, &links, width, s)
+        };
+        row_work!(layouts);
+        let height = galley.size().y;
+        let first_stop = g.stops.len();
+        let mut at = 0.0;
+        let mut part = 0;
+        while at < height {
+            let h = (height-at).min(step);
+            g.stops.push((key.scope.with((row.id, part)),
+                Rect::from_min_size(pos2(0.0,top+at), vec2(width,h))));
+            at += h;
+            part += 1;
+        }
+        let first_link = g.stops.len();
+        for link in &links {
+            for (fragment, rect) in link_fragments(&galley, &row.text, link, pos2(0.0, top)).into_iter().enumerate() {
+                g.stops.push((comment_link_id(key.scope,key.revision,row,link,fragment), rect));
+            }
+        }
+        g.height = top + height + 18.0*s + 14.0*s;
+        g.rows.push(RowMetric { top, height, after: g.height, first_stop, first_link, has_links: !links.is_empty() });
+    }
+    let g = Arc::new(g);
+    // Both production readers cap pages at 240 validated, bounded-length rows.
+    // Never retain a larger ad hoc input, or reuse a saturated revision.
+    ui.ctx().data_mut(|d| {
+        if rows.len() <= 240 && key.revision != u64::MAX { d.insert_temp(cache, g.clone()); }
+        else { d.remove::<Arc<ThreadGeometry>>(cache); }
+    });
+    g
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_comment_rows(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, s: f32, bounds: Rect,
+    scope: Id, revision: u64, linked: bool, active: bool, rows: &[FriendThreadComment],
+    activate: &mut impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
+    let p = ui.painter().with_clip_rect(bounds);
+    let step = (bounds.height()*0.45).max(24.0*s);
+    let key = MetricKey { scope, revision, count: rows.len(), width: width.to_bits(),
+        scale: s.to_bits(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(), read_step: step.to_bits(), linked };
+    let g = thread_geometry(ui, &p, key, rows, width, s, step);
+    let (first, end) = if bounds.is_positive() && left <= bounds.right() && left+width >= bounds.left() {
+        (g.rows.partition_point(|r| r.after < bounds.top()-top),
+         g.rows.partition_point(|r| r.top <= bounds.bottom()-top))
+    } else { (0,0) };
+    let stop_at = |i| g.rows.get(i).map_or(g.stops.len(), |r: &RowMetric| r.first_stop);
+    let offset = vec2(left,top);
+    let passive = |bp: &mut BigPicture, stops: &[(Id,Rect)]| {
+        bp.focus.passive_page_geometry(ui, stops.iter().map(|&(id,r)| (id,r.translate(offset))));
+    };
+    passive(bp, &g.stops[..stop_at(first)]);
+    let mut output = None;
+    for (i, row) in (first..end).zip(&rows[first..end]) {
+        let metric = &g.rows[i];
+        let origin = pos2(left, top+metric.top);
+        passive(bp, &g.stops[metric.first_stop..metric.first_link]);
+        if metric.has_links {
+            // Only visible current text can supply an action; geometry is not
+            // an authorization nor a cache of comment bodies/URLs.
+            let links = comment_links(row);
+            let galley = linked_galley(&p, &row.text, &links, width, s);
+            row_work!(layouts);
+            p.galley(origin,galley.clone(),Color32::WHITE);
+            for link in links {
+                let fragments = link_fragments(&galley,&row.text,&link,origin);
+                let fully_visible = !fragments.is_empty() && fragments.iter().all(|r| bounds.contains_rect(*r));
+                for (fragment,rect) in fragments.into_iter().enumerate() {
+                    let id = comment_link_id(scope,revision,row,&link,fragment);
+                    if link_hit(bp,ui,id,rect,bounds,&row.text[link.start..link.end],
+                        active && fully_visible,activate) && output.is_none() {
+                        output = Some(Action::Link(link.clone()));
+                    }
+                }
+            }
+        } else {
+            paint::wrapped(&p, origin, &row.text, w::font(22.0*s), Color32::WHITE, width, usize::MAX);
+            row_work!(layouts);
+        }
+        row_work!(painted);
+        p.hline(left..=left+width, origin.y+metric.height+18.0*s,
+            egui::Stroke::new(1.0, Color32::from_white_alpha(36)));
+    }
+    // Offscreen links have logical D-pad coordinates but no interact/gesture
+    // call. Detail's existing contiguous-frame, exact-geometry witness rejects
+    // a release after any missing frame (even at the same scroll position).
+    passive(bp, &g.stops[stop_at(end)..]);
+    (top+g.height, output)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn link_hit(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, bounds: Rect,
     label: &str, active: bool,
@@ -209,6 +376,7 @@ pub(in crate::bigpicture) fn link_hit(bp: &mut BigPicture, ui: &Ui, id: Id, rect
         && bp.focus.last_dir.is_none() && !bp.focus.moved;
     if !enabled && bp.focus.current == Some(id) { bp.focus.take_press(); }
     let hit = bp.focus.item(ui,id,rect,if enabled { bounds } else { Rect::NOTHING },Place::Page);
+    if enabled && hit.response.is_some() { row_work!(pointers); }
     if let Some(response)=&hit.response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, enabled, label));
     }
@@ -344,45 +512,9 @@ fn draw_with_prefix(
     reader_stop(bp, ui, id, Rect::from_min_max(header.min, pos2(left + width, header.bottom())));
     bp.preferred = Some(id);
     let mut y = prefix(bp, ui, f, left, width, header.bottom() + 24.0 * s, bounds);
-    let mut output = None;
-    for row in rows {
-        let links = if detail_links && stage.has_verified_content() { comment_links(row) } else { Vec::new() };
-        let origin = pos2(left,y);
-        let galley = (!links.is_empty()).then(|| linked_galley(&p,&row.text,&links,width,s));
-        let text = if let Some(galley) = &galley {
-            p.galley(origin,galley.clone(),Color32::WHITE);
-            Rect::from_min_size(origin,galley.size())
-        } else {
-            // Home and ordinary/unverified text keep the exact passive reader.
-            paint::wrapped(&p, origin, &row.text, w::font(22.0 * s), Color32::WHITE, width, usize::MAX)
-        };
-        let step = (bounds.height() * 0.45).max(24.0 * s);
-        let mut at = 0.0;
-        let mut part = 0;
-        while at < text.height() {
-            let h = (text.height() - at).min(step);
-            reader_stop(bp, ui, scope.with((row.id, part)),
-                Rect::from_min_size(pos2(left, y + at), vec2(width, h)));
-            at += h;
-            part += 1;
-        }
-        if let Some(galley) = &galley {
-            for link in links {
-                let fragments = link_fragments(galley,&row.text,&link,origin);
-                let fully_visible = !fragments.is_empty() && fragments.iter().all(|r| bounds.contains_rect(*r));
-                for (fragment,rect) in fragments.into_iter().enumerate() {
-                    let id = comment_link_id(scope,revision,row,&link,fragment);
-                    if link_hit(bp,ui,id,rect,bounds,&row.text[link.start..link.end],
-                        active && fully_visible,&mut activate) && output.is_none() {
-                        output = Some(Action::Link(link.clone()));
-                    }
-                }
-            }
-        }
-        y = text.bottom() + 18.0 * s;
-        p.hline(left..=left + width, y, egui::Stroke::new(1.0, Color32::from_white_alpha(36)));
-        y += 14.0 * s;
-    }
+    let (bottom, mut output) = draw_comment_rows(bp,ui,left,y,width,s,bounds,scope,revision,
+        detail_links && stage.has_verified_content(),active,rows,&mut activate);
+    y = bottom;
     let control = if stage.retryable() { Some((Action::Retry, t!("Retry").into())) }
         else if has_next && matches!(stage, Stage::Ready | Stage::Filtered) {
             Some((Action::Older, i18n::tr_dyn("Load older comments")))
@@ -473,5 +605,154 @@ fn w52_m27y_status_thread_controls_respect_min_hit_target_and_inactive_guard() {
             });
             textures.finish(&mut out);
         }
+    }
+}
+
+// Kept beside the shared production row painter; Detail's test supplies its
+// actual private gesture admission, not a synthetic "always accepts" closure.
+#[cfg(test)]
+pub(super) fn replay_bounded_comment_stream(
+    mut admit: impl FnMut(&Ui, Id, u64, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) {
+    use crate::bigpicture::focus::Dir;
+    struct Seen {
+        height: f32, current: Option<Id>, rect: Option<Rect>,
+        links: Vec<(Id,Rect)>, action: Option<Action>, work: RowWork,
+    }
+
+    for s in [1.0_f32,1.42,1.5] {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let mut rows: Vec<_> = (1_u64..=240).map(|id| {
+            let link = if id == 1 { "https://store.steampowered.com/app/42/\n" }
+                else if id % 8 == 0 { "steam://open/games/details/43\n" }
+                else { "" };
+            FriendThreadComment { id, author: 1, timestamp: id as _,
+                text: format!("{link}{id} {}\nhttps://example.invalid/literal",
+                    "Long mixed \u{4e2d}\u{6587} lecture longue \u{0447}\u{0438}\u{0442}\u{0430}\u{0442}\u{044c} words ".repeat(4 + id as usize % 7)) }
+        }).collect();
+        let scope = Id::new(("fixture-visit",1));
+        let other = Id::new(("fixture-visit",2));
+        let view = Rect::from_min_size(egui::Pos2::ZERO,vec2(390.0,710.0));
+        let width = 354.0;
+        // Independent all-row reference: the old reading extent used actual
+        // mixed galleys, not a count/average-height placeholder.
+        let mut expected = 0.0;
+        let mut reference = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            expected = 0.0;
+            for r in &rows {
+                let links = comment_links(r);
+                let g = if links.is_empty() {
+                    paint::wrapped_galley(ui.painter(), &r.text, w::font(22.0*s), Color32::WHITE,width,usize::MAX)
+                } else { linked_galley(ui.painter(), &r.text, &links, width, s) };
+                expected = expected + g.size().y + 18.0*s + 14.0*s;
+            }
+        });
+        textures.finish(&mut reference);
+
+        let mut replay = |data: &[FriendThreadComment], visit: Id, rev: u64, w: f32, y: f32, linked: bool,
+            target: Option<Id>, direction: Option<Dir>, events: Vec<egui::Event>| {
+            if let Some(target) = target { bp.focus.current = Some(target); }
+            let mut seen = Seen { height:0.0,current:None,rect:None,links:vec![],action:None,work:RowWork::default() };
+            ROW_WORK.with(|c| c.set(RowWork::default()));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(view),focused:true,events,..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.by_pointer=false;
+                bp.recording_fresh_a=false;
+                bp.focus.begin(ui,direction,false);
+                seen.links.clear();
+                let (bottom, action) = draw_comment_rows(&mut bp,ui,16.0,y,w,s,view,visit,rev,linked,true,data,
+                    &mut |_,ui,id,r,clip,hit,enabled,controller| {
+                        if enabled && hit.response.is_some() {
+                            assert!(clip.contains_rect(r));
+                            seen.links.push((id,r));
+                        }
+                        admit(ui,visit,rev,id,r,clip,hit,enabled,controller)
+                    });
+                if action.is_some() { seen.action = action; }
+                seen.height=bottom-y;
+                if let Some(first)=data.first() {
+                    let first=visit.with((first.id,0));
+                    let last=visit.with((data.last().unwrap().id,0));
+                    assert!(bp.focus.exists(first) && bp.focus.exists(last), "full logical geometry");
+                    bp.focus.end(&[first],last);
+                }
+                seen.current=bp.focus.current;
+                seen.rect=bp.focus.focused().map(|(r,_)|r);
+            });
+            textures.finish(&mut out);
+            seen.work=ROW_WORK.with(|c| c.get());
+            seen
+        };
+        let cold=replay(&rows,scope,1,width,8.0,true,None,None,vec![]);
+        assert_eq!(cold.work.measured,rows.len());
+        assert!((cold.height-expected).abs()<0.125);
+        let warm=replay(&rows,scope,1,width,8.0,true,None,None,vec![]);
+        let bounded=|r:&Seen| {
+            assert_eq!(r.work.measured,0);
+            assert!(r.work.painted>0 && r.work.painted<20, "{:?}",r.work);
+            assert_eq!(r.work.layouts,r.work.painted);
+            assert!(r.work.pointers<20, "{:?}",r.work);
+        };
+        bounded(&warm);
+        assert!(warm.work.pointers>0 && !warm.links.is_empty());
+        let (old_id,button)=warm.links[0];
+        let click=|pressed| egui::Event::PointerButton { pos:button.center(),button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE };
+        let down=replay(&rows,scope,1,width,8.0,true,None,None,
+            vec![egui::Event::PointerMoved(button.center()),click(true)]);
+        assert!(down.action.is_none());
+        let tail_id=scope.with((240_u64,0));
+        let off=replay(&rows,scope,1,width,8.0,true,Some(tail_id),None,vec![]);
+        assert_eq!(off.current,Some(tail_id));
+        let off_rect=off.rect.expect("offscreen target still has coordinates");
+        assert!(off_rect.top()>view.bottom());
+        let up=replay(&rows,scope,1,width,8.0,true,None,Some(Dir::Up),vec![]);
+        assert_ne!(up.current,Some(tail_id));
+        assert!(up.rect.unwrap().center().y<off_rect.center().y);
+        let tail_y=8.0+24.0-off_rect.top();
+        let tail=replay(&rows,scope,1,width,tail_y,true,Some(tail_id),None,vec![]);
+        bounded(&tail);
+        assert!((tail.height-warm.height).abs()<0.125);
+        assert!((tail.rect.unwrap().top()-24.0).abs()<0.125);
+        assert!(!tail.links.iter().any(|&(id,_)|id==old_id));
+        let up_after_gap=replay(&rows,scope,1,width,8.0,true,None,None,vec![click(false)]);
+        assert!(up_after_gap.action.is_none(),"old contact left the viewport");
+        let down=replay(&rows,scope,1,width,8.0,true,None,None,vec![click(true)]);
+        assert!(down.action.is_none());
+        let fresh=replay(&rows,scope,1,width,8.0,true,None,None,vec![click(false)]);
+        let Some(Action::Link(link))=fresh.action else {panic!("fresh complete link press/release")};
+        assert_eq!(link.destination(),("store","app:42"));
+        assert!(link.is_current(&rows));
+
+        // A reflow, a new same-length revision, and the same contents on a
+        // new visit must each invalidate the numeric index. No old URL is kept.
+        let narrow=replay(&rows,scope,1,218.0,8.0,true,None,None,vec![]);
+        assert_eq!(narrow.work.measured,240);
+        assert!(narrow.height>warm.height);
+        rows[0].text="replacement words for a multiline literal ".repeat(42);
+        let changed=replay(&rows,scope,2,218.0,8.0,true,None,None,vec![]);
+        assert_eq!(changed.work.measured,240);
+        assert_ne!(changed.height,narrow.height);
+        assert!(!link.is_current(&rows));
+        assert!(!changed.links.iter().any(|&(id,_)| id==old_id));
+        let new_visit=replay(&rows,other,2,218.0,8.0,true,None,None,vec![]);
+        assert_eq!(new_visit.work.measured,240);
+        assert_eq!(new_visit.height,changed.height);
+        // Home draws all text as literal and never installs Detail link hits.
+        let home=replay(&rows,other,2,width,8.0,false,None,None,vec![]);
+        let home_tail_id=other.with((240_u64,0));
+        let home_warm=replay(&rows,other,2,width,8.0,false,Some(home_tail_id),None,vec![]);
+        bounded(&home_warm);
+        assert_eq!(home_warm.work.pointers,0);
+        let home_tail=replay(&rows,other,2,width,32.0-home_warm.rect.unwrap().top(),false,Some(home_tail_id),None,vec![]);
+        bounded(&home_tail);
+        assert!(home_tail.links.is_empty() && home_tail.action.is_none());
+        assert!((home_tail.height-home.height).abs()<0.125);
+        let hidden=replay(&[],other,2,width,8.0,false,None,None,vec![]);
+        assert_eq!((hidden.work.painted,hidden.work.pointers),(0,0));
+        assert_eq!(hidden.height,0.0);
     }
 }
