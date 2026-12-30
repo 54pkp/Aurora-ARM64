@@ -125,6 +125,7 @@ impl ObservedRect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GeometryWitness {
     output_id:u64,
+    output_ipc_id:Option<u64>,
     output_rect:ObservedRect,
     output_mode_px:(u32,u32),
     output_scale_bits:u64,
@@ -172,8 +173,17 @@ impl GeometryWitness {
             || node["focused"] != true || node["visible"] != true { return None; }
         let container_rect=ObservedRect::parse(&node["rect"])?;
         if container_rect!=output_rect { return None; }
+        let output_id=tree_output["id"].as_u64().filter(|&id| id>0)?;
+        // GET_TREE and GET_OUTPUTS are separate IPC replies. A hotplug can
+        // recreate the same connector name and geometry between them. When
+        // GET_OUTPUTS exposes the output node ID, insist on the same identity.
+        // Preserve the older schema that omits it, never treat invalid IDs as absent.
+        let output_ipc_id=match output.get("id") {
+            Some(value)=>Some(value.as_u64().filter(|&id| id>0 && id==output_id)?),
+            None=>None,
+        };
         Some(Self {
-            output_id:tree_output["id"].as_u64().filter(|&id| id>0)?,
+            output_id,output_ipc_id,
             output_rect,output_mode_px:(mode_width,mode_height),output_scale_bits:scale.to_bits(),output_transform:transform.to_owned(),
             container_rect,window_rect:ObservedRect::parse(&node["window_rect"])?,
             natural_geometry:ObservedRect::parse(&node["geometry"])?,
@@ -183,7 +193,7 @@ impl GeometryWitness {
     #[cfg(test)]
     pub(super) fn synthetic() -> Self {
         let rect=ObservedRect { x:0,y:0,width:640,height:480 };
-        Self { output_id:1,output_rect:rect.clone(),output_mode_px:(640,480),output_scale_bits:1.0f64.to_bits(),output_transform:"normal".into(),
+        Self { output_id:1,output_ipc_id:None,output_rect:rect.clone(),output_mode_px:(640,480),output_scale_bits:1.0f64.to_bits(),output_transform:"normal".into(),
             container_rect:rect.clone(),window_rect:rect.clone(),natural_geometry:rect }
     }
 }
@@ -329,13 +339,14 @@ pub(crate) fn begin_game_audio_intent(
     scope: &RecordingScope,
     explicitly_allowed: bool,
     still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm:Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>,
 ) -> io::Result<RecordingAudioIntent> {
     if !explicitly_allowed || !still_allowed() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "game audio requires current confirmation"));
     }
     let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?
-        .begin_audio_intent(scope, still_allowed)
+        .begin_audio_intent_with_fence(scope,still_allowed,Some(manual_pcm))
 }
 
 pub(crate) fn unavailable_reason() -> &'static str {
@@ -456,6 +467,37 @@ mod tests {
         assert!(observe(&tree,&incomplete).is_none());
         let mut inconsistent=tree.clone();inconsistent["nodes"][0]["rect"]["x"]=json!(2);
         assert!(observe(&inconsistent,&outputs).is_none());
+    }
+
+    #[test]
+    fn w52_m27e_capture_geometry_rejects_same_name_cross_snapshot_output_incarnation() {
+        let (mut tree, mut outputs, seats) = fixture();
+        tree["nodes"][0]["id"] = json!(11);
+        tree["nodes"][0]["nodes"][0]["nodes"][0]["window_rect"] =
+            json!({"x":0,"y":0,"width":1920,"height":1080});
+        outputs[0]["scale"] = json!(1.0);
+        outputs[0]["transform"] = json!("normal");
+        outputs[0]["id"] = json!(11);
+        let observe = |tree:&serde_json::Value, outputs:&serde_json::Value| {
+            let candidate = focus::recording_candidate(tree, outputs, &seats, 10, 7,
+                |pid| (pid==20).then(||focus::Process::test_game("user.slice/app-aurora-game7-10.scope",55)))?;
+            GeometryWitness::from_scene(tree, outputs, &candidate)
+        };
+        let first = observe(&tree, &outputs).unwrap();
+        assert_eq!(first.output_ipc_id, Some(11));
+        let mut resized = outputs.clone();
+        resized[0]["id"] = json!(12);
+        assert!(observe(&tree, &resized).is_none()); // same name/mode/rect, stale tree
+        tree["nodes"][0]["id"] = json!(12);
+        assert_ne!(first, observe(&tree, &resized).unwrap());
+        for bad in [json!(null), json!(0), json!("12"), json!(13)] {
+            resized[0]["id"] = bad;
+            assert!(observe(&tree, &resized).is_none());
+        }
+        // A legacy reply genuinely missing the optional field can still
+        // establish a witness, but cannot renew the prior complete one.
+        resized[0].as_object_mut().unwrap().remove("id");
+        assert_ne!(first, observe(&tree, &resized).unwrap());
     }
 
     #[test]

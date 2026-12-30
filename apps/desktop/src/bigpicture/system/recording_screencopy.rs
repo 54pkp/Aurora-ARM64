@@ -139,7 +139,8 @@ impl Capture {
     }
     pub(super) fn audio_expected(&self)->bool{self.expects_audio}
     pub(super) fn ready(&self)->bool{
-        self.ready.load(Ordering::Acquire) && self.wake.ensure_current().is_ok()
+        !self.stop.load(Ordering::Acquire) && self.ready.load(Ordering::Acquire)
+            && self.running()
     }
     pub(super) fn encoder_readback(&self) -> Option<RecordingEncoderReadback> {
         if !self.ready() || !self.running() { return None; }
@@ -295,21 +296,54 @@ impl Spec {
     }
     fn geometry(self,other:Self)->bool{(self.format,self.width,self.height)==(other.format,other.width,other.height)}
 }
+// Scratch belongs to a single admitted frame layout. Keep no retired
+// allocation on resize, failed/partial reads, or stale frame rejection.
 #[derive(Default)]
-struct FrameOrder(Option<(u64,u64,u64,u64)>);
+struct FrameScratch(Vec<u8>);
+impl FrameScratch {
+    fn retire(&mut self) { self.0 = Vec::new(); }
+    fn read(&mut self, bytes: usize, read: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        if bytes == 0 || bytes > MAX_FRAME {
+            self.retire();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.0.len() != bytes {
+            self.retire();
+            self.0.resize(bytes, 0);
+        }
+        let result = read(&mut self.0);
+        if result.is_err() { self.retire(); }
+        result
+    }
+    fn pixels(&self) -> &[u8] { &self.0 }
+}
+
+#[derive(Default)]
+struct FrameOrder {
+    last: Option<(u64,u64,u64,u64)>,
+    retired: bool,
+}
 impl FrameOrder {
     fn accept(&mut self, epoch:u64,seq:u64,commit:u64,pts:u64)->bool{
-        if epoch==0||seq==0||commit==0||pts==0||self.0.is_some_and(|(e,s,c,p)|
+        if self.retired||epoch==0||seq==0||commit==0||pts==0||self.last.is_some_and(|(e,s,c,p)|
             epoch!=e||seq<=s||commit<=c||pts<=p){return false;}
-        self.0=Some((epoch,seq,commit,pts));true
+        self.last=Some((epoch,seq,commit,pts));true
     }
     fn admitted_size(&mut self, baseline: Option<Spec>, spec: Spec, id: (u64, u64, u64, u64)) -> Result<usize> {
-        if !self.accept(id.0, id.1, id.2, id.3) { return Err(io::Error::other("game stream identity changed")); }
-        let size = spec.size()?;
-        if baseline.is_some_and(|initial| !initial.geometry(spec)) {
-            return Err(io::Error::other("approved game changed layout"));
-        }
-        Ok(size)
+        let result = (|| {
+            let size = spec.size()?;
+            if baseline.is_some_and(|initial| !initial.geometry(spec)) {
+                return Err(io::Error::other("approved game changed layout"));
+            }
+            if !self.accept(id.0, id.1, id.2, id.3) {
+                return Err(io::Error::other("game stream identity changed"));
+            }
+            Ok(size)
+        })();
+        // A malformed descriptor is terminal for this encoder generation.
+        // A later matching layout or epoch must use a new observation/grant.
+        if result.is_err() { self.retired = true; }
+        result
     }
 }
 fn now_monotonic_ns()->Result<u64>{
@@ -332,6 +366,12 @@ impl GameStream {
         match self.0.lock() {
             Ok(game) => game.close(),
             Err(error) => { error.into_inner().close(); StreamStatus::Lost }
+        }
+    }
+    fn lose_source(&self) {
+        match self.0.lock() {
+            Ok(game) => game.lose_source(),
+            Err(error) => error.into_inner().lose_source(),
         }
     }
     fn next_frame(&self)->Result<Option<GameFrame>>{
@@ -1409,14 +1449,79 @@ impl ReplayAudioReadback {
     }
 }
 
+// An explicitly fenced tail can only contain complete stereo sample frames
+// already buffered by the original receiver. Clip to the final *completed*
+// video watermark, never prime, wait for further video, or move timestamps.
+fn plan_manual_pcm_tail(packet:&mut recording_audio::TimestampedPcm,epoch:u64,
+    previous:u64,previous_ms:Option<u64>,clock:&PcmVideoClock)->Result<Option<(u64,u64)>>{
+    check_pcm_packet(packet,epoch,previous)?;
+    let video=clock.completed();
+    let Some(available)=video.checked_sub(packet.pts_ns)else{packet.pcm.fill(0);return Ok(None);};
+    let frames=(u128::from(available)*48_000/1_000_000_000)
+        .min((packet.pcm.len()/4) as u128) as usize;
+    let bytes=frames*4;
+    packet.pcm[bytes..].fill(0);
+    packet.pcm.truncate(bytes);
+    if bytes==0{return Ok(None);}
+    let end=packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp"))?;
+    if end>video{return Err(io::Error::other("game audio/video phase diverged"));}
+    clock.validate_pcm_episode(packet.pts_ns,end,packet.source_generation)?;
+    let PcmPlacement::Packet(ms)=clock.pcm_placement(packet.pts_ns,end,previous_ms,false)?
+        else{return Err(io::Error::other("unproven game PCM coverage"));};
+    Ok(Some((ms,end)))
+}
+
+fn flush_manual_pcm_tail(source:&mut GameAudio,pipe:&mut File,grant:&CaptureGrant,game:&GameStream,
+    epoch:u64,clock:&PcmVideoClock,wake:WakeFence,previous:u64,previous_ms:Option<u64>,
+    sent_header:bool,partial:&mut bool,proof_fault:&mut bool)->Result<()> {
+    if !grant.explicit_pcm_tail_current() || !source.stop_tail_current()
+        || game.status()!=StreamStatus::Live{return Err(cancelled());}
+    wake.ensure_current()?;
+    let Some(mut packet)=source.finish_stop_tail()?else{return Ok(());};
+    let result=(||{
+        let Some((ms,end))=plan_manual_pcm_tail(&mut packet,epoch,previous,previous_ms,clock)?
+            else{return Ok(());};
+        let prefix=packet_prefix(ms,packet.pcm.len());
+        let header=if sent_header{Vec::new()}else{packet_header(None)?};
+        let until=Instant::now()+Duration::from_nanos(FRESH_NS);
+        write_packet_chunks([header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()],partial,|bytes,_|{
+            if Instant::now()>=until || !source.stop_tail_current() || game.status()!=StreamStatus::Live {
+                return Err(cancelled());
+            }
+            wake.ensure_current()?;
+            // Source fence first, then the same bounded raw-read/stop gate.
+            // Neither callback reopens a receiver or extends its deadline.
+            let attempt=source.submit_if_source_unbroken(packet.source_generation,true,||
+                grant.manual_pcm.write_tail(||write_live_pcm(packet.pts_ns,now_monotonic_ns,proof_fault,
+                    ||pipe_write_once(||pipe.write(bytes)))));
+            match attempt{
+                Ok(PipeWriteAttempt::Written(0))=>Err(io::ErrorKind::WriteZero.into()),
+                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+                    poll(pipe.as_raw_fd(),libc::POLLOUT)?;Ok(PipeWriteAttempt::Retry)
+                },
+                other=>other,
+            }
+        })?;
+        wake.ensure_current()?;
+        if game.status()!=StreamStatus::Live || !source.stop_tail_current(){return Err(cancelled());}
+        source.submit_if_source_unbroken(packet.source_generation,true,||
+            grant.manual_pcm.write_tail(||clock.note_pcm_episode(packet.pts_ns,end,packet.source_generation)))?;
+        *partial=false;
+        Ok(())
+    })();
+    packet.pcm.fill(0);
+    result
+}
+
 struct PcmFeed {
-    stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
+    stop:Arc<AtomicBool>,tail_requested:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
     playback_loss: recording_audio::PlaybackLossReadback,
 }
 impl PcmFeed {
     fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,
         clock:Arc<PcmVideoClock>,wake:WakeFence)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+        let tail_requested=Arc::new(AtomicBool::new(false));let tail=tail_requested.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
         let playback_loss=source.playback_loss_readback();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
@@ -1437,7 +1542,7 @@ impl PcmFeed {
                     let Some(mut packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
                         proof_fault |= expected();
                     })? else {continue;};
-                    if !current(&source){return Err(cancelled());}
+                    if !current(&source){packet.pcm.fill(0);return Err(cancelled());}
                     if source.superseded_packet(packet.source_generation){packet.pcm.fill(0);continue;}
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
                     pcm_proof(check_pcm_packet(&packet,epoch,previous),&mut proof_fault)?;
@@ -1520,6 +1625,28 @@ impl PcmFeed {
                 }
                 Ok(())
             })();
+            // Stop the read loop immediately at the fence, then await only
+            // the owner's final completed-video signal under the original
+            // deadline. A source failure never receives this permission.
+            if !partial && !proof_fault && !source.source_lost()
+                && grant.explicit_pcm_tail_current() && source.stop_tail_current() {
+                while !flag.load(Ordering::Acquire) && grant.explicit_pcm_tail_current()
+                    && source.stop_tail_current() && game.status()==StreamStatus::Live
+                    && wake.ensure_current().is_ok(){
+                    thread::sleep(Duration::from_millis(2));
+                }
+                if flag.load(Ordering::Acquire) && tail.load(Ordering::Acquire)
+                    && grant.explicit_pcm_tail_current() && source.stop_tail_current()
+                    && game.status()==StreamStatus::Live {
+                    if flush_manual_pcm_tail(&mut source,&mut pipe,&grant,&game,epoch,&clock,wake,
+                        previous,previous_ms,sent_header,&mut partial,&mut proof_fault).is_err(){
+                        // Never turn a failed or partial tail write into a
+                        // certified close. The previously valid packet count
+                        // is retained only as private evidence.
+                        proof_fault=true;
+                    }
+                }
+            }
             if pcm_feed_failed(partial,proof_fault || source.source_lost()
                 || pcm_video_source_unbroken(game.status()).is_err(),expected()) {
                 status.store(2,Ordering::Release);
@@ -1538,12 +1665,16 @@ impl PcmFeed {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
         })?;
-        Ok(Self{stop,state,worker:Some(worker),playback_loss})
+        Ok(Self{stop,tail_requested,state,worker:Some(worker),playback_loss})
     }
     fn ready(&self)->bool{self.state.load(Ordering::Acquire)==1}
     fn failed(&self)->bool{self.state.load(Ordering::Acquire)==2}
     fn failure_reason(&self)->Option<&'static str>{
         pcm_feed_failure(self.failed(), || self.playback_loss.reason())
+    }
+    fn finish_for_manual_tail(&mut self)->bool{
+        self.tail_requested.store(true,Ordering::Release);
+        self.finish()
     }
     fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
@@ -1597,9 +1728,21 @@ fn clean_capture_stop(result: &Result<()>, requested: bool) -> bool {
 // previously observed source/write failure cannot become success on a Stop.
 fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault: bool, why: &'static str) {
     if fault {
-        if let Some(ledger) = ledger { ledger.fail(why); }
         ready.store(false, Ordering::Release);
+        if let Some(ledger) = ledger { ledger.fail(why); }
     }
+}
+
+// Concrete source metadata/read/payload faults are not grant cancellation or
+// ordinary cover. Invalidate ready and any admitted replay readers before
+// unwinding a held descriptor or waiting for the transport and mux children.
+fn retire_surface_fault<T>(result: Result<T>, ledger: Option<&ReplayLedger>, ready: &AtomicBool,
+    retire: impl FnOnce()) -> Result<T> {
+    if result.is_err() {
+        latch_capture_fault(ledger, ready, true, "Replay capture ended unsuccessfully");
+        retire();
+    }
+    result
 }
 
 // A known failed stage writes only a fixed category to the same ring's
@@ -1660,7 +1803,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let result=(||{
         // Release the (up to MAX_FRAME) source scratch before joining audio
         // or waiting for encoder flush, on both loss and ordinary stop.
-        let mut pixels=Vec::new();
+        let mut pixels=FrameScratch::default();
+        let ledger=target.replay().map(Arc::as_ref);
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
@@ -1703,10 +1847,15 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // before the compositor processes a wake. Do not read that frame.
             wake.ensure_current()?;
             let spec = Spec::of(&frame);
-            let size = order.admitted_size(admitted, spec, (frame.epoch, frame.seq, frame.commit, frame.pts_ns))?;
+            let layout = order.admitted_size(admitted, spec, (frame.epoch, frame.seq, frame.commit, frame.pts_ns));
+            if layout.is_err() { pixels.retire(); }
+            let size = retire_surface_fault(layout, ledger, ready, || game.lose_source())?;
             match input_current(&game,grant,&stop,frame.pts_ns) {
                 Ok(())=>{},
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 Err(e)=>return Err(e),
             }
             if codec.is_none(){
@@ -1756,17 +1905,24 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                         &target, grant, &stop, wake, "Game audio recording failed")?);
                 }
             }
-            pixels.resize(size,0);
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 result=>result?,
             }
             wake.ensure_current()?;
-            read_continuous_surface(clock.completed(), frame.pts_ns, ||
-                frame.file().read_exact_at(&mut pixels,0))?; // exact immutable read-only snapshot
+            let read = read_continuous_surface(clock.completed(), frame.pts_ns, ||
+                pixels.read(size, |bytes| frame.file().read_exact_at(bytes, 0)));
+            if read.is_err() { pixels.retire(); }
+            retire_surface_fault(read, ledger, ready, || game.lose_source())?;
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => {
+                    pixels.retire();
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
                 result=>result?,
             }
             let captured_at=Instant::now();
@@ -1775,7 +1931,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let row=spec.row()?;
             let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
-            let payload=spec.payload(&pixels)?;
+            let payload=retire_surface_fault(spec.payload(pixels.pixels()), ledger, ready, || game.lose_source())?;
             // Only the initial candidate opens a bounded one-block PCM
             // priming window. Later video watermarks advance after full writes.
             if frames==0 { clock.publish(start,frame.pts_ns,||{}); }
@@ -1836,6 +1992,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
+            if manual_tail && grant.explicit_pcm_tail_current() && game.status()==StreamStatus::Live
+                && ready.load(Ordering::Acquire) && wake.ensure_current().is_ok(){
+                if let Some(feed)=audio.as_mut(){let _=feed.finish_for_manual_tail();}
+            }
             frame.recycle(grant, || game.can_recycle(&stop, wake));
             last_frame=Instant::now();
             if manual_tail {break;}
@@ -1848,30 +2008,48 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         }
         Ok(())
     })();
+    // Retire presentation immediately upon leaving the source loop. The
+    // already observed first-frame witness is private to finalization;
+    // flushing a previous source must not keep its live ready bit visible.
+    let first_frame = ready.swap(false, Ordering::AcqRel);
     // Unexpected transport death while authorization is still live is not
     // ordinary Stop. Do not publish a purported successful final replay.
     // Previously authorized ordinary fence/user stop remains separate.
-    let status = game.close();
+    let observed = game.status();
     let (expected, allow_occluded_end) = close_intent();
-    let result = capture_stream_result(result, expected, allow_occluded_end, status);
+    let result = capture_stream_result(result, expected, allow_occluded_end, observed);
     let initial_wake = wake.ensure_current();
     let initial_wake_failed = initial_wake.is_err();
     let result = initial_wake.and(result);
     let ledger = target.replay().map(Arc::as_ref);
-    let first_frame = ready.load(Ordering::Acquire);
     let initial_fault = partial || !first_frame || !clean_capture_stop(&result, expected);
     latch_capture_fault(ledger, ready, initial_fault, if initial_wake_failed {
         "Replay source crossed suspend or wake generation"
     } else if !first_frame && !partial {
         "No first approved recording frame"
     } else { "Replay capture ended unsuccessfully" });
-    let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
+    // Only a clean, explicit current manual stop can drain the donor's
+    // already buffered partial PCM before closing its real game identity.
+    // Every other exit closes first and hard-retires the tail gate.
+    let tail_allowed=!initial_fault && target.replay().is_none()
+        && grant.explicit_pcm_tail_current() && observed==StreamStatus::Live;
+    let (status,audio_ok)=if tail_allowed{
+        let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish_for_manual_tail()&&clock.audio_tail_proven());
+        grant.manual_pcm.retire();
+        (game.close(),audio_ok)
+    }else{
+        grant.manual_pcm.retire();
+        let status=game.close();
+        let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
+        (status,audio_ok)
+    };
+    let result=capture_stream_result(result,expected,allow_occluded_end,status);
     // A complete ordinary stop may flush its admitted packets, but no failed
     // software or Iris pipeline can certify additional closes after a fault.
     let before_flush = wake.ensure_current();
     let wake_failed = initial_wake_failed || before_flush.is_err();
     let result = before_flush.and(result);
-    let fault = initial_fault || wake_failed || !audio_ok;
+    let fault = initial_fault || wake_failed || !audio_ok || !clean_capture_stop(&result,expected);
     latch_capture_fault(ledger, ready, fault, if wake_failed {
         "Replay source crossed suspend or wake generation"
     } else if !audio_ok {
@@ -1962,6 +2140,63 @@ mod tests{
             assert!(padded.payload(wrong).is_err());
         }
         assert!(order.admitted_size(Some(first), first, (7, 1, 1, 1)).is_err());
+    }
+
+    #[test]
+    fn w52_m27e_damaged_or_resized_surface_retires_before_manual_or_replay_finalization() -> Result<()> {
+        use std::cell::Cell;
+        let layout = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..layout };
+        let rotated = Spec { width: 1, height: 4, stride: 4, ..layout };
+        for replay in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let ledger = ReplayLedger::new(directory.path().to_owned(), "ring_1700000010_".into());
+            let ledger = replay.then_some(&ledger);
+            let ready = AtomicBool::new(true);
+            let retired = Cell::new(false);
+            let mut order = FrameOrder::default();
+            let mut scratch = FrameScratch::default();
+
+            let size = order.admitted_size(None, layout, (7, 1, 1, 1))?;
+            scratch.read(size, |bytes| { bytes.fill(4); Ok(()) })?;
+            let size = order.admitted_size(Some(layout), padded, (7, 2, 2, 2))?;
+            scratch.read(size, |bytes| {
+                assert!(bytes.iter().all(|&b| b == 0)); // new stride, not old storage
+                bytes[..8].fill(1);
+                bytes[12..20].fill(2);
+                Ok(())
+            })?;
+            assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+                [1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2]);
+            let damaged = scratch.read(size, |bytes| {
+                bytes[..3].fill(9); // short/damaged input, never reuse untouched previous rows
+                Err(io::ErrorKind::UnexpectedEof.into())
+            });
+            assert!(scratch.pixels().is_empty());
+            assert_eq!(scratch.0.capacity(), 0);
+            let failed = retire_surface_fault(damaged, ledger, &ready, || {
+                assert!(!ready.load(Ordering::Acquire));
+                if let Some(ledger) = ledger {
+                    assert_eq!(ledger.failure_reason(), Some("Replay capture ended unsuccessfully"));
+                }
+                retired.set(true);
+            });
+            assert!(retired.get());
+            assert!(!clean_capture_stop(&failed, true));
+            assert!(capture_end(failed, true, false, true).is_err());
+
+            // Same number of bytes is not the same source; reject the
+            // resize and the late old-geometry callback even with higher IDs.
+            let mut order = FrameOrder::default();
+            order.admitted_size(None, layout, (7, 1, 1, 1))?;
+            assert_eq!(rotated.size()?, layout.size()?);
+            assert!(order.admitted_size(Some(layout), rotated, (7, 2, 2, 2)).is_err());
+            assert!(order.admitted_size(Some(layout), layout, (7, 3, 3, 3)).is_err());
+            // Only a newly admitted source has its own geometry+ordering state.
+            let mut replacement = FrameOrder::default();
+            assert_eq!(replacement.admitted_size(None, rotated, (8, 1, 1, 4))?, rotated.size()?);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2216,7 +2451,7 @@ mod tests{
         assert_eq!(rotated.size()?,surface.len());
         let mut reads=0;
         for (spec,pts) in [(rotated,end+PCM_PRIME_NS),(layout,end+FRESH_NS+1)] {
-            let mut branch=FrameOrder(order.0); // independent terminal outcomes from the same good tail
+            let mut branch=FrameOrder {last:order.last,retired:order.retired}; // independent terminal outcomes from the same good tail
             let result=branch.admitted_size(Some(layout),spec,(7,2257,2257,pts)).and_then(|_|
                 read_continuous_surface(clock.completed(),pts,||{reads+=1; Ok(())}));
             assert!(result.is_err());
@@ -2250,6 +2485,31 @@ mod tests{
         // Future compositor PTS must also fail without touching the writer.
         assert!(with_fresh_video(pts,||Ok(pts-1),||->Result<()> {panic!("future frame")}).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn m27u_pcm_tail_keeps_only_complete_frames_at_frozen_video_watermark(){
+        let c=PcmVideoClock::default();
+        let start=5_000_000_000;
+        c.publish(start,start,||{});
+        c.complete(start+35_000_000);
+        c.note_pcm(start,start+20_000_000).unwrap();
+        let mut tail=recording_audio::TimestampedPcm{epoch:7,source_generation:0,pts_ns:start+20_000_000,
+            pcm:vec![9;960*4]};
+        let Some((ms,end))=plan_manual_pcm_tail(&mut tail,7,start,Some(0),&c).unwrap()else{panic!("complete partial tail")};
+        assert_eq!(ms,20);
+        assert_eq!(end,start+35_000_000);
+        assert_eq!(tail.pcm.len(),720*4);
+        assert_eq!(c.pcm_end.load(Ordering::Acquire),start+20_000_000); // plan alone no credit
+        c.note_pcm_episode(tail.pts_ns,end,tail.source_generation).unwrap();
+        assert!(c.audio_tail_proven());
+        let mut future=recording_audio::TimestampedPcm{epoch:7,source_generation:0,pts_ns:end+1,
+            pcm:vec![8;16]};
+        assert!(plan_manual_pcm_tail(&mut future,7,tail.pts_ns,Some(ms),&c).unwrap().is_none());
+        assert!(future.pcm.iter().all(|&sample|sample==0));
+        let mut foreign=recording_audio::TimestampedPcm{epoch:8,source_generation:0,pts_ns:end+1,
+            pcm:vec![1;16]};
+        assert!(plan_manual_pcm_tail(&mut foreign,7,tail.pts_ns,Some(ms),&c).is_err());
     }
 
     #[test]

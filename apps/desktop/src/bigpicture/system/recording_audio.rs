@@ -8,6 +8,45 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// One original recording's raw read/explicit-stop fence. Tail state can
+/// never authorize a read or renew a lease. Only already buffered bytes
+/// may be drained, until the *original* deadline, with the existing route,
+/// owner, source and wake checks. Holding the lock spans one nonblocking
+/// read/write only, not a process probe or join.
+#[derive(Debug,Default)]
+pub(crate) struct ManualPcmFence {
+    phase: std::sync::atomic::AtomicU8, // 0 live, 1 bounded tail, 2 retired
+    deadline: Mutex<Option<Instant>>,
+}
+impl ManualPcmFence {
+    pub(crate) fn live(&self)->bool {self.phase.load(Ordering::Acquire)==0}
+    pub(crate) fn begin_tail(&self, now:Instant, deadline:Instant)->bool {
+        let Ok(mut slot)=self.deadline.lock()else{return false;};
+        if !self.live() || now>=deadline {return false;}
+        *slot=Some(deadline);self.phase.store(1,Ordering::Release);true
+    }
+    pub(crate) fn tail_current(&self)->bool {
+        self.phase.load(Ordering::Acquire)==1 && self.deadline.lock().is_ok_and(|slot|
+            slot.is_some_and(|until|Instant::now()<until)) && self.phase.load(Ordering::Acquire)==1
+    }
+    pub(crate) fn retire(&self) {
+        let _slot=self.deadline.lock().unwrap_or_else(|e|e.into_inner());
+        self.phase.store(2,Ordering::Release);
+    }
+    fn read_live<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let _slot=self.deadline.lock().map_err(|_|io::ErrorKind::Interrupted)?;
+        if !self.live(){return Err(io::ErrorKind::Interrupted.into());}
+        action()
+    }
+    pub(super) fn write_tail<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let slot=self.deadline.lock().map_err(|_|io::ErrorKind::Interrupted)?;
+        if self.phase.load(Ordering::Acquire)!=1 || !slot.is_some_and(|until|Instant::now()<until){
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        action()
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 use std::sync::atomic::AtomicU64;
 
@@ -45,6 +84,10 @@ impl InputLayout {
     fn frame_bytes(self) -> usize { self.channels() * 2 }
 
     fn chunk_bytes(self) -> usize { 960 * self.frame_bytes() }
+
+    fn complete_raw_bytes(self, raw: usize) -> usize {
+        (raw / self.frame_bytes()) * self.frame_bytes()
+    }
 
     // SampleClock sees the normalized stereo output, never the byte-rate of
     // the input pipe. An odd mono byte is not a completed sample.
@@ -185,14 +228,21 @@ mod evidence {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 mod delivery {
-    use super::{Admission, evidence, io};
+    use super::{Admission, SampleClock, TimestampedPcm, evidence, io};
 
     pub(super) fn verify(
         grant: &Admission,
         verify_owner: impl FnOnce() -> io::Result<()>,
         clock: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<u64> {
-        if !grant.current(grant.epoch) || grant.source_fence.observed_reason().is_some() {
+        verify_with(grant, || grant.current(grant.epoch), verify_owner, clock)
+    }
+
+    fn verify_with(
+        grant:&Admission, current:impl Fn()->bool,
+        verify_owner:impl FnOnce()->io::Result<()>, clock:impl FnOnce()->io::Result<u64>,
+    )->io::Result<u64>{
+        if !current() || grant.source_fence.observed_reason().is_some() {
             return Err(grant.error());
         }
         verify_owner()?;
@@ -215,7 +265,7 @@ mod delivery {
         }
         // Invalidation may race a read or the clock. Do not let that
         // packet out even if the preceding process/graph check succeeded.
-        if !grant.current(grant.epoch) || grant.route_evidence.is_retired() {
+        if !current() || grant.route_evidence.is_retired() {
             return Err(grant.error());
         }
         // A detected break can latch Lost before the monitor finishes
@@ -251,6 +301,68 @@ mod delivery {
             io::ErrorKind::BrokenPipe => "isolated game audio receiver disappeared",
             _ => "managed game audio owner or recording scope disappeared or changed",
         }
+    }
+
+    pub(super) fn finish_stop_tail(
+        grant: &Admission,
+        clock_generation: u64,
+        sample_clock: &mut SampleClock,
+        verify_owner: impl FnOnce() -> io::Result<()>,
+        clock: impl FnOnce() -> io::Result<u64>,
+        mut take_or_clear: impl FnMut(bool) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<Option<TimestampedPcm>> {
+        // An ordinary stop may commit only already-buffered complete frames
+        // from an unbroken, unrevoked, freshly evidenced active generation.
+        // Route loss, mute, pause, or revocation scrubs buffered bytes instead.
+        let current=||grant.current(grant.epoch)||grant.stop_tail_current();
+        let now = match verify_with(grant, current, verify_owner, clock) {
+            Ok(now) => now,
+            Err(error) => {
+                sample_clock.retire();
+                let _ = take_or_clear(false);
+                if current() {
+                    grant.source_fence.retire(true);
+                } else {
+                    grant.source_fence.retire(false);
+                }
+                grant.route_evidence.retire();
+                return Err(error);
+            }
+        };
+        let result = grant.source_fence.finish_ordinary_stop(clock_generation, || {
+            if !current() || grant.route_evidence.is_retired() {
+                sample_clock.retire();
+                let _ = take_or_clear(false);
+                grant.route_evidence.retire();
+                return Err(grant.error());
+            }
+            if !evidence::fresh(grant.route_evidence.load(), now) {
+                sample_clock.retire();
+                let _ = take_or_clear(false);
+                grant.route_evidence.retire();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "game audio graph observation expired",
+                ));
+            }
+            grant.route_evidence.retire();
+            match take_or_clear(true)? {
+                Some(pcm) => {
+                    let mut packet = sample_clock.finish_tail(grant.epoch, now, pcm)?;
+                    packet.source_generation = clock_generation;
+                    Ok(Some(packet))
+                }
+                None => {
+                    sample_clock.retire_at(grant.epoch, now)?;
+                    Ok(None)
+                }
+            }
+        });
+        if result.is_err() {
+            sample_clock.retire();
+            let _ = take_or_clear(false);
+        }
+        result
     }
 }
 
@@ -761,6 +873,46 @@ impl PcmSourceFence {
         }
         result
     }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn finish_ordinary_stop<T>(
+        &self,
+        generation: u64,
+        take: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut state = self.0.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        match state.state {
+            PcmSourceState::Lost(reason) => {
+                return Err(invalid(reason.unwrap_or("game PCM source generation was lost")));
+            }
+            PcmSourceState::Paused { .. } => {
+                state.state = PcmSourceState::Lost(None);
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            PcmSourceState::Stopped => return Err(io::ErrorKind::Interrupted.into()),
+            PcmSourceState::Current if state.generation != generation => {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            PcmSourceState::Current => {}
+        }
+        match take() {
+            Ok(value) => {
+                state.state = PcmSourceState::Stopped;
+                Ok(value)
+            }
+            Err(error) => {
+                state.state = if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::PermissionDenied
+                ) {
+                    PcmSourceState::Stopped
+                } else {
+                    PcmSourceState::Lost(None)
+                };
+                Err(error)
+            }
+        }
+    }
 }
 
 struct Admission {
@@ -768,6 +920,7 @@ struct Admission {
     epoch: u64,
     owner: GamePlaybackOwner,
     still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm:Option<Arc<ManualPcmFence>>,
     used: AtomicBool,
     stopped: AtomicBool,
     source_fence: PcmSourceFence,
@@ -784,6 +937,13 @@ struct Admission {
 
 impl Admission {
     fn current(&self, epoch: u64) -> bool {
+        self.manual_pcm.as_ref().is_none_or(|gate|gate.live()) && self.authority_current(epoch)
+    }
+    fn stop_tail_current(&self)->bool{
+        self.manual_pcm.as_ref().is_some_and(|gate|gate.tail_current())
+            && self.authority_current(self.epoch)
+    }
+    fn authority_current(&self, epoch: u64)->bool{
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         if self.wake_fence.epoch != crate::odin_resume::recovery::global_wake_epoch() {
             return false;
@@ -798,6 +958,7 @@ impl Admission {
         // Retire before closing the private receiver. Its expected shutdown
         // must not be confused with a previously observed generation loss.
         self.source_fence.retire(false);
+        if let Some(gate)=&self.manual_pcm{gate.retire();}
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
         self.route_evidence.retire();
         self.stopped.store(true, Ordering::Release);
@@ -839,7 +1000,15 @@ impl RecordingAudioReceipt {
         explicitly_allowed: bool,
         still_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> io::Result<Self> {
-        if !explicitly_allowed || epoch == 0 || !still_current() {
+        Self::confirm_with_manual_fence(scope,epoch,owner,explicitly_allowed,still_current,None)
+    }
+
+    pub(crate) fn confirm_with_manual_fence<S:RecordingAudioScope+?Sized>(
+        scope:&S,epoch:u64,owner:GamePlaybackOwner,explicitly_allowed:bool,
+        still_current:Arc<dyn Fn()->bool+Send+Sync>,manual_pcm:Option<Arc<ManualPcmFence>>,
+    )->io::Result<Self>{
+        if !explicitly_allowed || epoch==0 || !still_current()
+            || manual_pcm.as_ref().is_some_and(|gate|!gate.live()) {
             return Err(denied("game audio needs a current, explicit confirmation"));
         }
         Ok(Self(Arc::new(Admission {
@@ -847,6 +1016,7 @@ impl RecordingAudioReceipt {
             epoch,
             owner,
             still_current,
+            manual_pcm,
             used: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             source_fence: PcmSourceFence::default(),
@@ -937,6 +1107,21 @@ impl SampleClock {
         !self.retired && epoch == self.epoch && now_ns >= self.last_observed_ns
     }
 
+    fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    fn retire_at(&mut self, epoch: u64, now_ns: u64) -> io::Result<()> {
+        let valid = self.clock_order_is_current(epoch, now_ns)
+            && now_ns.abs_diff(self.next_pts_ns) <= self.drift_limit();
+        self.retired = true;
+        if !valid {
+            return Err(invalid("game audio clock discontinuity at PCM stop"));
+        }
+        self.last_observed_ns = now_ns;
+        Ok(())
+    }
+
     fn wait_for_more(&mut self, epoch: u64, now_ns: u64, buffered: usize) -> io::Result<()> {
         // EAGAIN means the missing part isn't in the pipe at this observation.
         // Compare with the complete frames actually held, not the hypothetical
@@ -986,14 +1171,28 @@ impl SampleClock {
         Ok(step)
     }
 
-    fn packet(&mut self, epoch: u64, now_ns: u64, mut pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
+    fn commit_packet(
+        &mut self,
+        epoch: u64,
+        now_ns: u64,
+        mut pcm: Vec<u8>,
+        allow_partial: bool,
+    ) -> io::Result<TimestampedPcm> {
         let pts_ns = self.next_pts_ns;
-        let end = self.end_for_bytes(pcm.len()).filter(|end| {
-            self.clock_order_is_current(epoch, now_ns)
-                && pcm.len() == CHUNK_BYTES
-                && now_ns >= pts_ns
-                && now_ns.abs_diff(*end) <= self.drift_limit()
-        });
+        let len_ok = if allow_partial {
+            !pcm.is_empty() && pcm.len() < CHUNK_BYTES && pcm.len() % FRAME_BYTES == 0
+        } else {
+            pcm.len() == CHUNK_BYTES
+        };
+        let end = len_ok
+            .then(|| self.end_for_bytes(pcm.len()))
+            .flatten()
+            .filter(|end| {
+                self.clock_order_is_current(epoch, now_ns)
+                    && *end > pts_ns
+                    && now_ns >= pts_ns
+                    && now_ns.abs_diff(*end) <= self.drift_limit()
+            });
         let Some(end) = end else {
             self.retired = true;
             pcm.fill(0);
@@ -1002,7 +1201,20 @@ impl SampleClock {
         self.next_pts_ns = end;
         self.last_observed_ns = now_ns;
         self.first = false;
-        Ok(TimestampedPcm { epoch, source_generation:0, pts_ns, pcm })
+        if allow_partial {
+            // A stop-edge partial block is terminal: no further packet can
+            // follow it or accumulate sub-nanosecond frame rounding.
+            self.retired = true;
+        }
+        Ok(TimestampedPcm { epoch, source_generation: 0, pts_ns, pcm })
+    }
+
+    fn packet(&mut self, epoch: u64, now_ns: u64, pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
+        self.commit_packet(epoch, now_ns, pcm, false)
+    }
+
+    fn finish_tail(&mut self, epoch: u64, now_ns: u64, pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
+        self.commit_packet(epoch, now_ns, pcm, true)
     }
 }
 
@@ -1032,6 +1244,48 @@ impl PcmChunks {
         self.0.clear();
     }
 
+    fn into_stereo(layout: InputLayout, mut input: Vec<u8>) -> Vec<u8> {
+        let aligned = layout.complete_raw_bytes(input.len());
+        match layout {
+            InputLayout::Mono => {
+                // The proven private mono pipe provides one actual
+                // S16LE sample per frame. Duplicate bytes unchanged;
+                // never treat a missing stereo side as a sample.
+                let frames = aligned / layout.frame_bytes();
+                let mut stereo = Vec::with_capacity(frames * FRAME_BYTES);
+                for sample in input[..aligned].chunks_exact(2) {
+                    stereo.extend_from_slice(sample);
+                    stereo.extend_from_slice(sample);
+                }
+                input.fill(0);
+                stereo
+            }
+            InputLayout::Stereo => {
+                input[aligned..].fill(0);
+                input.truncate(aligned);
+                input
+            }
+        }
+    }
+
+    // Drain only complete input frames already buffered before an ordinary
+    // stop. Trailing sub-frame bytes are scrubbed and dropped without silence.
+    fn take_stop_tail(&mut self) -> Option<Vec<u8>> {
+        let limit = self.1.chunk_bytes();
+        if self.0.len() >= limit {
+            self.clear();
+            return None;
+        }
+        let aligned = self.1.complete_raw_bytes(self.0.len());
+        if aligned == 0 {
+            self.clear();
+            return None;
+        }
+        let input = std::mem::take(&mut self.0);
+        let stereo = Self::into_stereo(self.1, input);
+        (!stereo.is_empty()).then_some(stereo)
+    }
+
     fn read_from(&mut self, reader: &mut impl io::Read) -> io::Result<PcmRead> {
         let mut bytes = [0; CHUNK_BYTES];
         let limit = self.1.chunk_bytes();
@@ -1048,21 +1302,8 @@ impl PcmChunks {
             Ok(n) => {
                 self.0.extend_from_slice(&bytes[..n]);
                 Ok(if self.0.len() == limit {
-                    let mut input = std::mem::replace(&mut self.0, Vec::with_capacity(limit));
-                    if self.1 == InputLayout::Mono {
-                        // The proven private mono pipe provides one actual
-                        // S16LE sample per frame. Duplicate bytes unchanged;
-                        // never treat a missing stereo side as a sample.
-                        let mut stereo = Vec::with_capacity(CHUNK_BYTES);
-                        for sample in input.chunks_exact(2) {
-                            stereo.extend_from_slice(sample);
-                            stereo.extend_from_slice(sample);
-                        }
-                        input.fill(0);
-                        PcmRead::Packet(stereo)
-                    } else {
-                        PcmRead::Packet(input)
-                    }
+                    let input = std::mem::replace(&mut self.0, Vec::with_capacity(limit));
+                    PcmRead::Packet(Self::into_stereo(self.1, input))
                 } else {
                     PcmRead::Partial
                 })
@@ -1158,6 +1399,7 @@ impl GameAudio {
 
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
+            if epoch==self.grant.epoch && self.grant.stop_tail_current(){return false;}
             self.grant.stop("game audio scope, capture epoch or wake generation changed");
             return false;
         }
@@ -1178,6 +1420,9 @@ impl GameAudio {
         {
             match self.backend.next(&self.grant, deadline) {
                 Ok(packet) => Ok(packet),
+                Err(error) if matches!(error.kind(),io::ErrorKind::PermissionDenied|io::ErrorKind::Interrupted)
+                    && self.grant.stop_tail_current()
+                    && self.grant.source_fence.active_stamp().is_ok_and(|stamp|stamp.is_some())=>Ok(None),
                 Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)
                     && linux::pause_current(&self.grant).is_ok()=>Ok(None),
                 Err(error) => {
@@ -1196,6 +1441,32 @@ impl GameAudio {
                 io::ErrorKind::Unsupported,
                 "isolated PipeWire capture unavailable",
             ))
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn stop_tail_current(&self)->bool {self.grant.stop_tail_current()}
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn finish_stop_tail(&mut self) -> io::Result<Option<TimestampedPcm>> {
+        #[cfg(target_endian = "little")]
+        {
+            if !self.grant.stop_tail_current(){return Err(self.grant.error());}
+            // The monitor may still be unwinding a pre-fence probe. Do not
+            // let it refresh proof or race a completed buffered-tail claim.
+            self.backend.join_monitor();
+            match self.backend.finish_stop_tail(&self.grant) {
+                Ok(packet) => Ok(packet),
+                Err(error) => {
+                    self.grant.stop(delivery::stop_reason(&error));
+                    Err(error)
+                }
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let _ = self;
+            Ok(None)
         }
     }
 
@@ -1790,7 +2061,7 @@ mod linux {
         // Drain the original private pipe to empty only after all the same
         // identities are freshly re-proved active. Count already buffered
         // partial bytes in the alignment witness; never re-label those bytes.
-        fn drain_setup(&mut self,until:Instant)->io::Result<()> {
+        fn drain_setup(&mut self,until:Instant,gate:Option<&ManualPcmFence>)->io::Result<()> {
             let mut discarded=self.paused_partial+self.chunks.0.len();
             self.paused_partial=0;
             let frame_bytes=self.chunks.1.frame_bytes();
@@ -1799,7 +2070,10 @@ mod linux {
             let mut discard=[0u8;CHUNK_BYTES];
             loop {
                 if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
-                match pipe.read(&mut discard) {
+                if gate.is_some_and(|gate|!gate.live()){return Err(io::ErrorKind::Interrupted.into());}
+                let mut read=||pipe.read(&mut discard);
+                let result=if let Some(gate)=gate{gate.read_live(read)}else{read()};
+                match result {
                     Ok(0)=>return Err(denied("receiver exited during setup")),
                     Ok(n)=>{
                         discard[..n].fill(0);
@@ -1820,6 +2094,12 @@ mod linux {
                 return Err(denied("isolated receiver closed"));
             };
             self.chunks.read_from(pipe)
+        }
+
+        fn take_stop_tail(&mut self) -> Option<Vec<u8>> {
+            self.paused_partial = 0;
+            self.pipe.take();
+            self.chunks.take_stop_tail()
         }
     }
 
@@ -1866,11 +2146,14 @@ mod linux {
     }
 
     fn verify_owner(grant: &Admission) -> io::Result<()> {
-        if !grant.current(grant.epoch) {
+        verify_owner_if(grant,||grant.current(grant.epoch))
+    }
+    fn verify_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
+        if !current() {
             return Err(grant.error());
         }
         grant.owner.verify_live().inspect_err(|_| grant.source_fence.retire(true))?;
-        if !grant.current(grant.epoch) {
+        if !current() {
             return Err(grant.error());
         }
         Ok(())
@@ -2141,39 +2424,40 @@ mod linux {
         // both required, without recreating the stream or accepting a sink.
         if !grant.source_fence.can_resume(now){return Err(invalid("game audio pause could not be verified"));}
         grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?
-            .drain_setup(Instant::now()+Duration::from_millis(100))?;
+            .drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())?;
         let anchor=current_mono_ns(grant)?;
         authorized(grant)?;
         evidence::publish(grant,observed.proof,||current_mono_ns(grant))?;
         grant.source_fence.resume(anchor)
     }
 
+    fn verify_receiver_owner(grant: &Admission) -> io::Result<()> {
+        verify_receiver_owner_if(grant,||grant.current(grant.epoch))
+    }
+    fn verify_receiver_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
+        verify_owner_if(grant,current)?;
+        let mut slot = grant
+            .child
+            .lock()
+            .map_err(|_| io::Error::other("isolated receiver slot unavailable"))?;
+        let ended = match slot.as_mut() {
+            Some(child) => child.try_wait().inspect_err(|_| grant.source_fence.retire(true))?.is_some(),
+            None => true,
+        };
+        if ended {
+            grant.source_fence.retire(true);
+            // A closed producer can leave previously buffered PCM.
+            // Never obtain or forward it after producer loss.
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "isolated game audio receiver disappeared",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn delivery_time(grant: &Admission) -> io::Result<u64> {
-        delivery::verify(
-            grant,
-            || {
-                verify_owner(grant)?;
-                let mut slot = grant
-                    .child
-                    .lock()
-                    .map_err(|_| io::Error::other("isolated receiver slot unavailable"))?;
-                let ended = match slot.as_mut() {
-                    Some(child) => child.try_wait().inspect_err(|_| grant.source_fence.retire(true))?.is_some(),
-                    None => true,
-                };
-                if ended {
-                    grant.source_fence.retire(true);
-                    // A closed producer can leave previously buffered PCM.
-                    // Never obtain or forward it after producer loss.
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "isolated game audio receiver disappeared",
-                    ));
-                }
-                Ok(())
-            },
-            || current_mono_ns(grant),
-        )
+        delivery::verify(grant, || verify_receiver_owner(grant), || current_mono_ns(grant))
     }
 
     pub(super) struct Backend {
@@ -2266,7 +2550,7 @@ mod linux {
                     .pcm
                     .lock()
                     .map_err(|_| denied("receiver buffer unavailable"))?;
-                pcm.drain_setup(Instant::now()+Duration::from_millis(100))?;
+                pcm.drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())?;
             }
             // Anchor immediately after the verified setup drain. A delayed
             // first read must not re-label pre-encoder buffered bytes as live.
@@ -2291,7 +2575,12 @@ mod linux {
                             return;
                         }
                     }
-                    monitor_grant.stop("game audio no longer authorized");
+                    // An explicit stop owns only pre-fence buffered bytes and
+                    // old route evidence. Do not probe/publish new proof, and
+                    // do not purge them merely because live reads were fenced.
+                    if !monitor_grant.stop_tail_current() {
+                        monitor_grant.stop("game audio no longer authorized");
+                    }
                 })?;
             Ok(Self { clock, clock_generation:0, monitor: Some(monitor) })
         }
@@ -2327,7 +2616,8 @@ mod linux {
                 let step=grant.source_fence.observe_generation(Some(generation),||{
                     if grant.stopped.load(Ordering::Acquire)||grant.route_evidence.is_retired(){return Err(io::ErrorKind::Interrupted.into());}
                     match self.clock.observe_read(grant.epoch,before_read,||{
-                        grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?.read_step()
+                        let read=||grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?.read_step();
+                        if let Some(gate)=&grant.manual_pcm{gate.read_live(read)}else{read()}
                     }){
                         Err(error) if error.kind()==io::ErrorKind::TimedOut&&self.clock.retired=>Ok(PcmRead::Stalled),
                         result=>result,
@@ -2358,6 +2648,31 @@ mod linux {
                         .min(IO_TICK),
                 );
             }
+        }
+
+        pub(super) fn finish_stop_tail(
+            &mut self,
+            grant: &Admission,
+        ) -> io::Result<Option<TimestampedPcm>> {
+            delivery::finish_stop_tail(
+                grant,
+                self.clock_generation,
+                &mut self.clock,
+                || verify_receiver_owner_if(grant,||grant.current(grant.epoch)||grant.stop_tail_current()),
+                || current_mono_ns(grant),
+                |admit| {
+                    let mut pcm = grant
+                        .pcm
+                        .lock()
+                        .map_err(|_| invalid("receiver buffer unavailable"))?;
+                    if admit {
+                        Ok(pcm.take_stop_tail())
+                    } else {
+                        pcm.purge();
+                        Ok(None)
+                    }
+                },
+            )
         }
     }
 
@@ -3701,5 +4016,721 @@ mod tests {
         assert!(unique_game_playback_hint(&[stream.clone(), contender], 7).is_none());
         stream.pulse_receipt.as_mut().unwrap().game = None;
         assert!(unique_game_playback_hint(&[stream], 7).is_none());
+    }
+
+    #[test]
+    fn m27u_explicit_tail_gate_preserves_only_pre_fence_buffer_and_current_route(){
+        let gate=Arc::new(ManualPcmFence::default());
+        let start=Instant::now();
+        let owner=GamePlaybackOwner::new(42,678,"/synthetic/game".to_owned()).unwrap();
+        let receipt=RecordingAudioReceipt::confirm_with_manual_fence(&Scope(1,7,8,"synthetic-output"),
+            2,owner,true,Arc::new(||true),Some(gate.clone())).unwrap();
+        let grant=&receipt.0;
+        let origin=5_000_000_000;
+        let evidence=evidence::sample_route(||Ok(origin),||Ok(()),||Ok(())).unwrap();
+        evidence::publish(grant,evidence,||Ok(origin)).unwrap();
+        let mut clock=SampleClock::after_drain(2,origin).unwrap();
+        let raw=vec![7u8;FRAME_BYTES*24];
+        let mut chunks=PcmChunks::for_layout(InputLayout::Stereo);
+        let mut input=raw.as_slice();
+        assert!(matches!(gate.read_live(||delivery::read_if_admitted(grant,||
+            clock.observe_read(2,origin+1_000_000,||chunks.read_from(&mut input)))).unwrap(),PcmRead::Partial));
+        assert!(gate.begin_tail(start,start+std::time::Duration::from_millis(500)));
+        assert!(!grant.current(2)&&grant.stop_tail_current());
+        assert!(gate.read_live::<()>(||panic!("post-fence read")).is_err());
+        assert!(!gate.begin_tail(start,start+std::time::Duration::from_secs(10)));
+        let tail=delivery::finish_stop_tail(grant,0,&mut clock,||Ok(()),||Ok(origin+2_000_000),
+            |admit|if admit{Ok(chunks.take_stop_tail())}else{chunks.clear();Ok(None)}).unwrap().unwrap();
+        assert_eq!(tail.pcm,raw);
+        assert!(chunks.0.is_empty());
+        assert!(grant.source_fence.submit_generation(0,true,||gate.write_tail(||Ok(()))).is_ok());
+        assert!(grant.source_fence.submit_generation(0,false,||Ok(())).is_err());
+        gate.retire();
+        assert!(!grant.stop_tail_current());
+        assert!(gate.write_tail::<()>(||panic!("retired tail cannot write")).is_err());
+    }
+
+    #[test]
+    fn w52_m27l_ordinary_stop_flushes_aligned_partial_tail_across_thirty_seconds() {
+        let synth_raw = |layout: InputLayout, frames: usize, seed: u32, trailing: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(frames * layout.frame_bytes() + trailing.len());
+            for frame in 0..frames {
+                let left = (frame as u32)
+                    .wrapping_mul(73)
+                    .wrapping_add(seed.wrapping_mul(97))
+                    .wrapping_add(1) as i16;
+                out.extend_from_slice(&left.to_le_bytes());
+                if layout == InputLayout::Stereo {
+                    let right = left.wrapping_neg().wrapping_sub(3);
+                    out.extend_from_slice(&right.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(trailing);
+            out
+        };
+        let expected_stereo = |layout: InputLayout, raw: &[u8], frames: usize| -> Vec<u8> {
+            let mut stereo = Vec::with_capacity(frames * FRAME_BYTES);
+            match layout {
+                InputLayout::Stereo => stereo.extend_from_slice(&raw[..frames * FRAME_BYTES]),
+                InputLayout::Mono => {
+                    for sample in raw[..frames * 2].chunks_exact(2) {
+                        stereo.extend_from_slice(sample);
+                        stereo.extend_from_slice(sample);
+                    }
+                }
+            }
+            stereo
+        };
+        let run_full_blocks = |grant: &Admission,
+                               layout: InputLayout,
+                               clock: &mut SampleClock,
+                               chunks: &mut PcmChunks,
+                               start_ns: u64,
+                               blocks: usize,
+                               generation: u64|
+         -> u64 {
+            let mut pts = start_ns;
+            let mut last_proof = start_ns;
+            for block in 0..blocks {
+                if pts - last_proof >= 400_000_000 {
+                    let sample = evidence::sample_route(|| Ok(pts), || Ok(()), || Ok(())).unwrap();
+                    evidence::publish(grant, sample, || Ok(pts)).unwrap();
+                    last_proof = pts;
+                }
+                let raw = synth_raw(layout, 960, (block as u32) + (generation as u32 * 5000), &[]);
+                let cut = if layout == InputLayout::Mono {
+                    if block % 2 == 0 { 19 } else { 1451 }
+                } else if block < 750 {
+                    17
+                } else {
+                    1023
+                };
+                assert!(matches!(
+                    delivery::read_if_admitted(grant, || {
+                        clock.observe_read(2, pts + 1, || chunks.read_from(&mut &raw[..cut]))
+                    })
+                    .unwrap(),
+                    PcmRead::Partial
+                ));
+                assert!(matches!(
+                    delivery::read_if_admitted(grant, || {
+                        clock.observe_read(2, pts + 2, || {
+                            chunks.read_from(&mut PipeSignal(io::ErrorKind::Interrupted))
+                        })
+                    })
+                    .unwrap(),
+                    PcmRead::Interrupted
+                ));
+                let PcmRead::Empty(buffered) = delivery::read_if_admitted(grant, || {
+                    clock.observe_read(2, pts + 10_000_000, || {
+                        chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))
+                    })
+                })
+                .unwrap() else {
+                    panic!("incomplete block must not be emitted");
+                };
+                assert_eq!(buffered, layout.buffered_stereo_bytes(cut));
+                let now = pts + 20_000_000;
+                let PcmRead::Packet(pcm) = delivery::read_if_admitted(grant, || {
+                    clock.observe_read(2, now, || chunks.read_from(&mut &raw[cut..]))
+                })
+                .unwrap() else {
+                    panic!("complete block must be emitted");
+                };
+                assert_eq!(pcm, expected_stereo(layout, &raw, 960));
+                let packet = clock.packet(2, now, pcm).unwrap();
+                assert_eq!(packet.pts_ns, pts);
+                pts = packet.end_ns().unwrap();
+            }
+            let sample = evidence::sample_route(|| Ok(pts), || Ok(()), || Ok(())).unwrap();
+            evidence::publish(grant, sample, || Ok(pts)).unwrap();
+            pts
+        };
+
+        let origin = 9_000_000_000;
+        for layout in [InputLayout::Stereo, InputLayout::Mono] {
+            let trailing: &[u8] = match layout {
+                InputLayout::Stereo => &[0xee, 0xdd, 0xcc],
+                InputLayout::Mono => &[0xee],
+            };
+            for (full_blocks, tail_frames) in [(1499usize, 959usize), (1500, 1), (1500, 17), (1500, 480)] {
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"),
+                    2,
+                    owner(),
+                    true,
+                    Arc::new(|| true),
+                )
+                .unwrap();
+                let grant = &receipt.0;
+                let initial = evidence::sample_route(|| Ok(origin), || Ok(()), || Ok(())).unwrap();
+                evidence::publish(grant, initial, || Ok(origin)).unwrap();
+                let mut clock = SampleClock::after_drain(2, origin).unwrap();
+                let mut chunks = PcmChunks::for_layout(layout);
+
+                let last_full_end = run_full_blocks(grant, layout, &mut clock, &mut chunks, origin, full_blocks, 0);
+                let tail_raw = synth_raw(layout, tail_frames, 90_001, trailing);
+                let split = tail_raw.len() / 2;
+                if split > 0 {
+                    assert!(matches!(
+                        delivery::read_if_admitted(grant, || {
+                            clock.observe_read(2, last_full_end + 1_000_000, || {
+                                chunks.read_from(&mut &tail_raw[..split])
+                            })
+                        })
+                        .unwrap(),
+                        PcmRead::Partial
+                    ));
+                }
+                assert!(matches!(
+                    delivery::read_if_admitted(grant, || {
+                        clock.observe_read(2, last_full_end + 2_000_000, || {
+                            chunks.read_from(&mut &tail_raw[split..])
+                        })
+                    })
+                    .unwrap(),
+                    PcmRead::Partial
+                ));
+                let PcmRead::Empty(buffered) = delivery::read_if_admitted(grant, || {
+                    clock.observe_read(2, last_full_end + 3_000_000, || {
+                        chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))
+                    })
+                })
+                .unwrap() else {
+                    panic!("partial tail stays buffered until ordinary stop");
+                };
+                assert_eq!(buffered, layout.buffered_stereo_bytes(tail_raw.len()));
+
+                let expected_tail_ns = pcm_frames_ns(tail_frames).unwrap();
+                let stop_now = last_full_end + expected_tail_ns.max(3_000_000) + 1_000_000;
+                let tail = delivery::finish_stop_tail(
+                    grant,
+                    0,
+                    &mut clock,
+                    || Ok(()),
+                    || Ok(stop_now),
+                    |admit| {
+                        if admit {
+                            Ok(chunks.take_stop_tail())
+                        } else {
+                            chunks.clear();
+                            Ok(None)
+                        }
+                    },
+                )
+                .unwrap()
+                .expect("ordinary stop must not swallow buffered valid frames");
+
+                assert_eq!(tail.epoch, 2);
+                assert_eq!(tail.source_generation, 0);
+                assert_eq!(tail.pts_ns, last_full_end);
+                assert_eq!(tail.pcm.len(), tail_frames * FRAME_BYTES);
+                assert!(tail.pcm.len() < CHUNK_BYTES);
+                assert_eq!(tail.pcm, expected_stereo(layout, &tail_raw, tail_frames));
+                let total_frames = full_blocks * 960 + tail_frames;
+                assert_eq!(
+                    tail.end_ns(),
+                    Some(origin + pcm_frames_ns(total_frames).unwrap()),
+                    "layout={layout:?} full={full_blocks} tail={tail_frames}"
+                );
+                assert!(chunks.0.is_empty());
+                assert!(clock.retired);
+                assert!(clock.packet(2, stop_now + 20_000_000, vec![0; CHUNK_BYTES]).is_err());
+                assert!(clock.finish_tail(2, stop_now + 1_000_000, vec![1; FRAME_BYTES]).is_err());
+                assert!(!grant.source_fence.lost());
+                assert!(grant.source_fence.submit_generation(0, true, || Ok(())).is_ok());
+                assert!(grant.source_fence.submit_generation(0, false, || Ok(())).is_err());
+                assert_eq!(grant.source_fence.readback_generation(true, || false), Ok(Some(0)));
+                assert_eq!(grant.source_fence.readback_generation(false, || true), Ok(None));
+                assert!(
+                    delivery::finish_stop_tail(
+                        grant,
+                        0,
+                        &mut clock,
+                        || Ok(()),
+                        || Ok(stop_now + 1),
+                        |admit| {
+                            assert!(!admit, "second stop flush must never admit");
+                            chunks.clear();
+                            Ok(None)
+                        },
+                    )
+                    .is_err()
+                );
+            }
+
+            // Sub-frame leftover bytes or an empty boundary across 30s must not
+            // fabricate silence or fail an ordinary stop.
+            for sub_frame_len in 0..layout.frame_bytes() {
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"),
+                    2,
+                    owner(),
+                    true,
+                    Arc::new(|| true),
+                )
+                .unwrap();
+                let grant = &receipt.0;
+                let initial = evidence::sample_route(|| Ok(origin), || Ok(()), || Ok(())).unwrap();
+                evidence::publish(grant, initial, || Ok(origin)).unwrap();
+                let mut clock = SampleClock::after_drain(2, origin).unwrap();
+                let mut chunks = PcmChunks::for_layout(layout);
+                let at_30s = run_full_blocks(grant, layout, &mut clock, &mut chunks, origin, 1500, 0);
+                assert_eq!(at_30s - origin, 30_000_000_000);
+                if sub_frame_len > 0 {
+                    let junk = vec![0x7a; sub_frame_len];
+                    assert!(matches!(
+                        delivery::read_if_admitted(grant, || {
+                            clock.observe_read(2, at_30s + 1_000_000, || chunks.read_from(&mut junk.as_slice()))
+                        })
+                        .unwrap(),
+                        PcmRead::Partial
+                    ));
+                }
+                let stop_now = at_30s + 2_000_000;
+                let result = delivery::finish_stop_tail(
+                    grant,
+                    0,
+                    &mut clock,
+                    || Ok(()),
+                    || Ok(stop_now),
+                    |admit| {
+                        if admit {
+                            Ok(chunks.take_stop_tail())
+                        } else {
+                            chunks.clear();
+                            Ok(None)
+                        }
+                    },
+                )
+                .unwrap();
+                assert!(result.is_none(), "sub-frame bytes must not emit silence");
+                assert!(chunks.0.is_empty());
+                assert!(clock.retired);
+                assert!(!grant.source_fence.lost());
+                assert_eq!(grant.source_fence.readback_generation(true, || false), Ok(Some(0)));
+            }
+
+            // A verified pause/rejoin episode crossing 30s binds the stop tail
+            // strictly to the rejoined generation; old generation 0 cannot flush.
+            let receipt = RecordingAudioReceipt::confirm(
+                &Scope(1, 7, 8, "test-output"),
+                2,
+                owner(),
+                true,
+                Arc::new(|| true),
+            )
+            .unwrap();
+            let grant = &receipt.0;
+            let initial = evidence::sample_route(|| Ok(origin), || Ok(()), || Ok(())).unwrap();
+            evidence::publish(grant, initial, || Ok(origin)).unwrap();
+            let mut gen0_clock = SampleClock::after_drain(2, origin).unwrap();
+            let mut chunks = PcmChunks::for_layout(layout);
+            let before_pause = run_full_blocks(grant, layout, &mut gen0_clock, &mut chunks, origin, 750, 0);
+            let pause_at = before_pause + 10_000_000;
+            assert!(
+                grant
+                    .source_fence
+                    .pause(pause_at, true, Some(0), || grant.route_evidence.suspend(pause_at))
+                    .unwrap()
+            );
+            let anchor = pause_at + 400_000_000;
+            let rejoined_proof = evidence::sample_route(|| Ok(anchor), || Ok(()), || Ok(())).unwrap();
+            evidence::publish(grant, rejoined_proof, || Ok(anchor)).unwrap();
+            grant.source_fence.resume(anchor).unwrap();
+            let mut gen1_clock = SampleClock::after_drain(2, anchor).unwrap();
+            let at_rejoined_30s =
+                run_full_blocks(grant, layout, &mut gen1_clock, &mut chunks, anchor, 1500, 1);
+            let tail_raw = synth_raw(layout, 333, 42_000, trailing);
+            assert!(matches!(
+                delivery::read_if_admitted(grant, || {
+                    gen1_clock.observe_read(2, at_rejoined_30s + 2_000_000, || {
+                        chunks.read_from(&mut tail_raw.as_slice())
+                    })
+                })
+                .unwrap(),
+                PcmRead::Partial
+            ));
+            let stop_now = at_rejoined_30s + pcm_frames_ns(333).unwrap() + 1_000_000;
+            let mut stale_chunks = PcmChunks::for_layout(layout);
+            stale_chunks.0.extend_from_slice(&tail_raw);
+            assert!(
+                delivery::finish_stop_tail(
+                    grant,
+                    0,
+                    &mut gen0_clock,
+                    || Ok(()),
+                    || Ok(stop_now),
+                    |admit| {
+                        assert!(!admit, "stale generation must not take live episode tail");
+                        stale_chunks.clear();
+                        Ok(None)
+                    },
+                )
+                .is_err()
+            );
+            assert!(stale_chunks.0.is_empty());
+            let tail = delivery::finish_stop_tail(
+                grant,
+                1,
+                &mut gen1_clock,
+                || Ok(()),
+                || Ok(stop_now),
+                |admit| {
+                    if admit {
+                        Ok(chunks.take_stop_tail())
+                    } else {
+                        chunks.clear();
+                        Ok(None)
+                    }
+                },
+            )
+            .unwrap()
+            .expect("rejoined episode flushes aligned partial tail");
+            assert_eq!(tail.source_generation, 1);
+            assert_eq!(tail.pts_ns, at_rejoined_30s);
+            assert_eq!(tail.pcm, expected_stereo(layout, &tail_raw, 333));
+            assert_eq!(
+                tail.end_ns(),
+                Some(anchor + pcm_frames_ns(1500 * 960 + 333).unwrap())
+            );
+            assert!(grant.source_fence.submit_generation(0, true, || Ok(())).is_err());
+            assert!(grant.source_fence.submit_generation(1, true, || Ok(())).is_ok());
+        }
+    }
+
+    #[test]
+    fn w52_m27l_route_loss_mute_and_revocation_never_drain_partial_stop_tail() {
+        use crate::bigpicture::system::audio_mixer::{AppAudioStream, PulseStreamReceipt};
+
+        const START: u64 = 9_000_000_000;
+        let base_stream = AppAudioStream {
+            stream_id: "91".into(),
+            app_name: "fixture-game".into(),
+            binary_name: "fixture".into(),
+            app_id: Some(7),
+            secure_pid: Some(42),
+            pulse_receipt: Some(PulseStreamReceipt {
+                sink: 99,
+                serial: 110,
+                game: Some(7),
+                process_pid: None,
+                secure_pid: Some(42),
+                observed_gain: true,
+                observed_mute: Some(false),
+                track_owner: None,
+            }),
+            volume_pct: 100,
+            muted: false,
+        };
+        let expected_hint = exact_pulse_hint(std::slice::from_ref(&base_stream), 7, 42).unwrap();
+
+        let faults = [
+            "muted",
+            "mute_unverified",
+            "output_changed",
+            "stream_missing",
+            "identity_changed",
+            "graph_replaced",
+            "revoked",
+            "scope_revoked",
+            "scope_raced_clock",
+            "owner_reused",
+            "receiver_dead",
+            "paused",
+            "evidence_expired",
+            "wake_crossed",
+            "clock_stale",
+            "clock_rollback",
+            "future_pts",
+            "empty_clock_stalled",
+        ];
+
+        for layout in [InputLayout::Stereo, InputLayout::Mono] {
+            let partial_bytes: Vec<u8> = match layout {
+                InputLayout::Stereo => (0..480 * 4 + 3).map(|i| ((i % 251) + 1) as u8).collect(),
+                InputLayout::Mono => (0..480 * 2 + 1).map(|i| ((i % 251) + 1) as u8).collect(),
+            };
+            for fault in faults {
+                let live = Arc::new(AtomicBool::new(true));
+                let observed = live.clone();
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"),
+                    2,
+                    owner(),
+                    true,
+                    Arc::new(move || observed.load(Ordering::Acquire)),
+                )
+                .unwrap();
+                let grant = &receipt.0;
+                let sample = evidence::sample_route(|| Ok(START), || Ok(()), || Ok(())).unwrap();
+                evidence::publish(grant, sample, || Ok(START)).unwrap();
+
+                let mut clock = SampleClock::after_drain(2, START).unwrap();
+                let mut chunks = PcmChunks::for_layout(layout);
+                // Advance one complete block so steady-state drift rules apply.
+                let full_raw = vec![0x23u8; layout.chunk_bytes()];
+                let PcmRead::Packet(first_pcm) = delivery::read_if_admitted(grant, || {
+                    clock.observe_read(2, START + 20_000_000, || chunks.read_from(&mut full_raw.as_slice()))
+                })
+                .unwrap() else {
+                    panic!("initial full block");
+                };
+                let first = clock.packet(2, START + 20_000_000, first_pcm).unwrap();
+                let after_first = first.end_ns().unwrap();
+                assert_eq!(after_first, START + 20_000_000);
+
+                if fault != "empty_clock_stalled" {
+                    assert!(matches!(
+                        delivery::read_if_admitted(grant, || {
+                            clock.observe_read(2, after_first + 10_000_000, || {
+                                chunks.read_from(&mut partial_bytes.as_slice())
+                            })
+                        })
+                        .unwrap(),
+                        PcmRead::Partial
+                    ));
+                    assert!(!chunks.0.is_empty());
+                }
+
+                let mut stop_now = after_first + 12_000_000;
+                let mut expect_lost = true;
+                match fault {
+                    "muted" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().observed_mute = Some(true);
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                    }
+                    "mute_unverified" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().observed_mute = None;
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                    }
+                    "output_changed" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().sink = 100;
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                    }
+                    "stream_missing" => {
+                        assert!(observe_pulse_route(grant, &[], Some(expected_hint), true).is_err());
+                    }
+                    "identity_changed" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().serial = 111;
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                    }
+                    "graph_replaced" => {
+                        let mut entries = match layout {
+                            InputLayout::Stereo => fixture(),
+                            InputLayout::Mono => mono_graph_fixture(),
+                        };
+                        let g = graph_from(&entries);
+                        let src = g.playback(42, 1000, 110).unwrap();
+                        let dst = g.receiver(64, 1000, "isolated").unwrap();
+                        let fmt = g.source_format(src).unwrap();
+                        let links = g.check_links(src, dst, layout.channels()).unwrap().serials;
+                        mono_entry(&mut entries, 24)["info"]["props"]["object.serial"] = json!(999);
+                        assert!(
+                            verify_pinned_graph_observation(&grant.source_fence, true, || {
+                                graph_from(&entries).check_pinned_format_state(src, dst, fmt.as_ref(), links)
+                            })
+                            .is_err()
+                        );
+                    }
+                    "revoked" => {
+                        receipt.revoke();
+                        expect_lost = false;
+                    }
+                    "scope_revoked" => {
+                        live.store(false, Ordering::Release);
+                        expect_lost = false;
+                    }
+                    "scope_raced_clock" => {
+                        expect_lost = false;
+                    }
+                    "paused" => {
+                        assert!(
+                            grant
+                                .source_fence
+                                .pause(after_first + 11_000_000, true, Some(0), || {
+                                    grant.route_evidence.suspend(after_first + 11_000_000)
+                                })
+                                .unwrap()
+                        );
+                    }
+                    "evidence_expired" => {
+                        stop_now = START + 650_000_001;
+                    }
+                    "clock_stale" => {
+                        stop_now = after_first + 10_000_000 + MAX_CLOCK_DRIFT_NS + 1;
+                    }
+                    "clock_rollback" => {
+                        stop_now = after_first + 9_999_999;
+                    }
+                    "future_pts" => {
+                        // Seed a clock whose next_pts_ns is still ahead of now.
+                        let mut early_clock = SampleClock::after_drain(2, START).unwrap();
+                        let early_pcm = early_clock
+                            .packet(2, START + 15_000_000, vec![0x11; CHUNK_BYTES])
+                            .unwrap();
+                        assert_eq!(early_pcm.end_ns(), Some(START + 20_000_000));
+                        clock = early_clock;
+                        stop_now = START + 18_000_000;
+                    }
+                    "empty_clock_stalled" => {
+                        stop_now = after_first + MAX_CLOCK_DRIFT_NS + 1;
+                    }
+                    _ => {}
+                }
+
+                let err = delivery::finish_stop_tail(
+                    grant,
+                    0,
+                    &mut clock,
+                    || match fault {
+                        "owner_reused" => grant
+                            .owner
+                            .verify_observed(|| Some(679), || Ok("0::/user.slice/synthetic-game.scope".into())),
+                        "receiver_dead" => Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "isolated game audio receiver disappeared",
+                        )),
+                        _ => Ok(()),
+                    },
+                    || match fault {
+                        "scope_raced_clock" => {
+                            live.store(false, Ordering::Release);
+                            Ok(stop_now)
+                        }
+                        "wake_crossed" => Err(denied("game audio crossed suspend or wake generation")),
+                        _ => Ok(stop_now),
+                    },
+                    |admit| {
+                        if admit {
+                            Ok(chunks.take_stop_tail())
+                        } else {
+                            chunks.clear();
+                            Ok(None)
+                        }
+                    },
+                )
+                .err()
+                .expect(fault);
+
+                assert!(!err.to_string().is_empty(), "layout={layout:?} fault={fault}");
+                assert!(chunks.0.is_empty(), "buffered tail not scrubbed for {layout:?}/{fault}");
+                assert!(clock.retired, "clock not retired for {layout:?}/{fault}");
+                assert!(grant.route_evidence.is_retired(), "evidence not retired for {layout:?}/{fault}");
+                assert_eq!(
+                    grant.source_fence.lost(),
+                    expect_lost,
+                    "unexpected fence loss state for {layout:?}/{fault}"
+                );
+                if expect_lost {
+                    assert!(
+                        grant
+                            .source_fence
+                            .submit_generation(0, true, || -> io::Result<()> {
+                                panic!("lost/muted source {fault} must not submit old PCM")
+                            })
+                            .is_err()
+                    );
+                }
+            }
+
+            // Even after an ordinary stop cleanly takes the partial tail, a
+            // late observed mute or route replacement overrides Stopped and
+            // blocks submission of that tail block to the muxer.
+            for late_fault in ["muted", "output_changed", "graph_replaced"] {
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"),
+                    2,
+                    owner(),
+                    true,
+                    Arc::new(|| true),
+                )
+                .unwrap();
+                let grant = &receipt.0;
+                let sample = evidence::sample_route(|| Ok(START), || Ok(()), || Ok(())).unwrap();
+                evidence::publish(grant, sample, || Ok(START)).unwrap();
+                let mut clock = SampleClock::after_drain(2, START).unwrap();
+                let mut chunks = PcmChunks::for_layout(layout);
+                assert!(matches!(
+                    delivery::read_if_admitted(grant, || {
+                        clock.observe_read(2, START + 10_000_000, || {
+                            chunks.read_from(&mut partial_bytes.as_slice())
+                        })
+                    })
+                    .unwrap(),
+                    PcmRead::Partial
+                ));
+                let tail = delivery::finish_stop_tail(
+                    grant,
+                    0,
+                    &mut clock,
+                    || Ok(()),
+                    || Ok(START + 11_000_000),
+                    |admit| {
+                        if admit {
+                            Ok(chunks.take_stop_tail())
+                        } else {
+                            chunks.clear();
+                            Ok(None)
+                        }
+                    },
+                )
+                .unwrap()
+                .expect("ordinary stop tail");
+                assert_eq!(tail.pcm.len(), 480 * FRAME_BYTES);
+
+                let expected_reason = match late_fault {
+                    "muted" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().observed_mute = Some(true);
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                        "game playback is muted"
+                    }
+                    "output_changed" => {
+                        let mut changed = base_stream.clone();
+                        changed.pulse_receipt.as_mut().unwrap().sink = 100;
+                        assert!(observe_pulse_route(grant, &[changed], Some(expected_hint), true).is_err());
+                        "game playback changed audio output"
+                    }
+                    _ => {
+                        let mut entries = match layout {
+                            InputLayout::Stereo => fixture(),
+                            InputLayout::Mono => mono_graph_fixture(),
+                        };
+                        let g = graph_from(&entries);
+                        let src = g.playback(42, 1000, 110).unwrap();
+                        let dst = g.receiver(64, 1000, "isolated").unwrap();
+                        let fmt = g.source_format(src).unwrap();
+                        let links = g.check_links(src, dst, layout.channels()).unwrap().serials;
+                        mono_entry(&mut entries, 24)["info"]["props"]["object.serial"] = json!(999);
+                        assert!(
+                            verify_pinned_graph_observation(&grant.source_fence, true, || {
+                                graph_from(&entries).check_pinned_format_state(src, dst, fmt.as_ref(), links)
+                            })
+                            .is_err()
+                        );
+                        "game audio route generation changed"
+                    }
+                };
+                assert!(grant.source_fence.lost());
+                assert_eq!(grant.source_fence.observed_reason(), Some(expected_reason));
+                assert_eq!(
+                    grant.source_fence.readback_generation(true, || false),
+                    Err(expected_reason)
+                );
+                assert!(
+                    grant
+                        .source_fence
+                        .submit_generation(tail.source_generation, true, || -> io::Result<()> {
+                            panic!("late {late_fault} must block tail submission")
+                        })
+                        .is_err()
+                );
+            }
+        }
     }
 }

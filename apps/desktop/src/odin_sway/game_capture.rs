@@ -265,6 +265,7 @@ pub(crate) struct RecordingAudioIntent {
     binding: CaptureBinding,
     expires: Instant,
     still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm: Option<Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>>,
 }
 
 // Shared ownership of the existing one-slot receiver lets the observer
@@ -377,11 +378,17 @@ impl Worker {
 
     pub(super) fn begin_audio_intent(&self, scope: &RecordingScope,
         still_allowed: Arc<dyn Fn() -> bool + Send + Sync>) -> io::Result<RecordingAudioIntent> {
+        self.begin_audio_intent_with_fence(scope,still_allowed,None)
+    }
+    pub(super) fn begin_audio_intent_with_fence(&self,scope:&RecordingScope,
+        still_allowed:Arc<dyn Fn()->bool+Send+Sync>,
+        manual_pcm:Option<Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>>,
+    )->io::Result<RecordingAudioIntent>{
         let binding = self.binding(scope)?;
         if self.claimed.load(Ordering::Acquire) || self.audio_intended.swap(true, Ordering::AcqRel) {
             return Err(invalid());
         }
-        Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed })
+        Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed, manual_pcm })
     }
 
     /// Only called with the observer mutex held, shared with open and
@@ -450,6 +457,10 @@ impl GameFrames {
     }
     pub(crate) fn is_live(&self) -> bool { self.status() == StreamStatus::Live }
     pub(crate) fn cancel(&self) { self.retire(StreamStatus::Closed); }
+    /// Consumer discovered a concrete malformed layout or unreadable frame.
+    /// Retire only its original binding; unlike a normal close, never classify
+    /// known source failure as successful manual or replay finalization.
+    pub(crate) fn lose_source(&self) { self.retire(StreamStatus::Lost); }
     pub(crate) fn close(&self) -> StreamStatus {
         // Revalidate first, then atomically close and read the terminal state:
         // a source fault won just before close must prevent finalization.
@@ -463,7 +474,7 @@ impl GameFrames {
     /// for an offline codec probe. It grants no audio and is never reopened.
     pub(crate) fn confirm_game_audio(&mut self, intent: RecordingAudioIntent,
         first_encoded_frame: &GameFrame) -> io::Result<RecordingAudioReceipt> {
-        let RecordingAudioIntent { binding, expires, still_allowed } = intent;
+        let RecordingAudioIntent { binding, expires, still_allowed, manual_pcm } = intent;
         let epoch = self.binding.eligible.epoch;
         if std::mem::replace(&mut self.audio_consumed, true) { return Err(invalid()); }
         if Instant::now() >= expires || !self.binding.same_stream(&binding)
@@ -481,7 +492,7 @@ impl GameFrames {
             }
             latched.load(Ordering::Acquire)
         });
-        RecordingAudioReceipt::confirm(&self.binding.scope, epoch, owner, true, still_current)
+        RecordingAudioReceipt::confirm_with_manual_fence(&self.binding.scope,epoch,owner,true,still_current,manual_pcm)
     }
     pub(crate) fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<GameFrame>> {
         let end = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
@@ -1420,6 +1431,24 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(new.status(), StreamStatus::Lost);
         assert!(new.delivered.is_none());
+    }
+
+    #[test]
+    fn w52_m27e_consumer_surface_fault_drops_queued_descriptor_without_releasing_old_epoch() {
+        let (mut worker, scope) = fixture_worker();
+        let (commands, incoming) = mpsc::channel();
+        worker.commands = commands;
+        let mut stream = worker.open(&scope).unwrap();
+        let Command::Start { frames, .. } = incoming.try_recv().unwrap() else { panic!("one start"); };
+        let mut old = fixture_frame(&stream.binding);
+        old.commands = worker.commands.clone();
+        frames.send(old).unwrap();
+        stream.lose_source();
+        assert_eq!(stream.close(), StreamStatus::Lost);
+        assert_eq!(stream.next_frame(Duration::ZERO).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(stream.frames.receiver.lock().unwrap().is_none());
+        assert!(worker.scope().is_none());
+        assert!(incoming.try_recv().is_err());
     }
 
     #[test]

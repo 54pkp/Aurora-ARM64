@@ -338,6 +338,7 @@ struct CaptureGrant {
     // Stop may finish an already admitted private in-memory packet.
     // This never permits acquisition of another packet.
     ordinary_cover:Arc<std::sync::atomic::AtomicBool>,
+    manual_pcm:Arc<super::recording_audio::ManualPcmFence>,
     max_bytes:Arc<AtomicU64>,
     storage_ceiling:Arc<AtomicU64>,
     ring_limits:Arc<Mutex<(usize,u64)>>,
@@ -350,7 +351,7 @@ struct CaptureGrant {
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),manual_pcm:Arc::new(super::recording_audio::ManualPcmFence::default()),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
         #[cfg(target_os = "linux")]
         replay_source: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "linux")]
@@ -402,6 +403,7 @@ impl CaptureGrant {
             self.clock.1.store(expires,Ordering::Release);true
         } else {
             *last = None;
+            self.manual_pcm.retire();
             self.clock.1.store(0, Ordering::Release);
             drop(last);
             #[cfg(target_os = "linux")]
@@ -431,7 +433,8 @@ impl CaptureGrant {
         }
     }
     fn revoke(&self) {
-        if let Ok(mut s)=self.seen.lock(){*s=None;}
+        if let Ok(mut s)=self.seen.lock(){*s=None;self.manual_pcm.retire();}
+        else{self.manual_pcm.retire();}
         self.clock.1.store(0,Ordering::Release);
         #[cfg(target_os = "linux")]
         self.stop_replay_source();
@@ -445,16 +448,29 @@ impl CaptureGrant {
         // Synchronized with submit_if_current: no packet can gain admission
         // after this point. A writer with an accepted prefix owns private bytes.
         self.ordinary_cover.store(true,Ordering::Release);
+        self.manual_pcm.retire(); // ordinary cover never grants a new PCM tail
         *seen=None;self.clock.1.store(0,Ordering::Release);true
     }
     #[cfg(target_os="linux")]
     fn fence_manual_stop(&self, scope: &RecordingScope) -> bool {
-        // Only the live manual source can use the bounded private drain.
-        // Never turn a hard replay/source revocation into an ordinary drain.
-        &self.scope == scope && self.budget() > 0
-            && self.replay_source.lock().is_ok_and(|slot|slot.is_none())
-            && self.fence_ordinary_cover()
+        if &self.scope!=scope || self.budget()==0
+            || !self.replay_source.lock().is_ok_and(|slot|slot.is_none()){return false;}
+        let Ok(mut seen)=self.seen.lock()else{return false;};
+        let now=Instant::now();
+        let Some(deadline)=seen.and_then(|at|at.checked_add(Duration::from_millis(CAPTURE_LEASE_MS)))
+            .filter(|&until|now<until) else{return false;};
+        // Freeze the raw reader before revoking the live clock. A separate
+        // one-shot tail-only state never renews the original grant.
+        if !self.manual_pcm.begin_tail(now,deadline){return false;}
+        self.ordinary_cover.store(true,Ordering::Release);
+        *seen=None;self.clock.1.store(0,Ordering::Release);true
     }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn explicit_pcm_tail_current(&self)->bool{
+        self.audio_intent.is_some() && self.manual_pcm.tail_current()
+    }
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    fn explicit_pcm_tail_current(&self)->bool{false}
     /// Freeze the live source and its verified closes in the same critical
     /// section. Unlike manual cover, even a partially submitted frame gets no
     /// ordinary-cover exception. The retained bytes are only closed fragments.
@@ -477,6 +493,7 @@ impl CaptureGrant {
             return None;
         }
         *seen = None;
+        self.manual_pcm.retire();
         self.clock.1.store(0, Ordering::Release);
         ledger.commit_source_stop(&mut state);
         Some((now, state))
@@ -496,11 +513,13 @@ impl CaptureGrant {
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     fn with_audio_intent(&mut self)->Result<(),&'static str>{
         let clock=self.clock.clone();
+        let gate=self.manual_pcm.clone();
         let still_allowed=Arc::new(move||{
             let deadline=clock.1.load(Ordering::Acquire);
-            deadline!=0&&clock.0.elapsed().as_millis()<=u128::from(deadline)
+            (deadline!=0&&clock.0.elapsed().as_millis()<=u128::from(deadline))
+                || gate.tail_current()
         });
-        let intent=crate::odin_sway::recording_scope::begin_game_audio_intent(&self.scope,true,still_allowed)
+        let intent=crate::odin_sway::recording_scope::begin_game_audio_intent(&self.scope,true,still_allowed,self.manual_pcm.clone())
             .map_err(|_|"Game audio confirmation unavailable")?;
         self.audio_intent=Some(Arc::new(Mutex::new(Some(intent))));Ok(())
     }
@@ -1232,11 +1251,14 @@ pub(crate) struct RecordingSaveReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>,Option<Arc<SaveJobControl>>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>,Option<Arc<SaveJobControl>>,Option<Arc<super::recording_audio::ManualPcmFence>>);
 impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
     fn through(until:Option<Instant>)->Self{
-        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)),None)
+        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)),None,None)
+    }
+    fn for_manual_pcm_tail(mut self,gate:Option<Arc<super::recording_audio::ManualPcmFence>>)->Self{
+        self.5=gate;self
     }
     fn for_managed_save(mut self) -> Self {
         debug_assert!(self.4.is_none());
@@ -1262,11 +1284,14 @@ impl PublicationPermit {
     fn try_cancel_save_job(&self) -> bool {
         // This is the existing short one-shot permit mutex, never a worker I/O lock.
         let Ok(open) = self.0.try_lock() else { return false; };
-        *open && self.not_expired()
-            && self.4.as_ref().is_some_and(|job| job.has_worker() && job.request_cancel())
+        let accepted=*open && self.not_expired()
+            && self.4.as_ref().is_some_and(|job| job.has_worker() && job.request_cancel());
+        if accepted && let Some(gate)=&self.5{gate.retire();}
+        accepted
     }
     pub(crate) fn revoke(&self){
         self.3.store(true,Ordering::Release);
+        if let Some(gate)=&self.5{gate.retire();}
         if let Ok(mut valid)=self.0.lock(){*valid=false;}
     }
     pub(crate) fn valid(&self)->bool{
@@ -1329,6 +1354,17 @@ struct AsyncSaveStatus {
 impl AsyncSaveStatus {
     fn delivery_ready(&self, job: u64) -> bool {
         self.cancel_exits.get(&job).is_none_or(|worker| worker.worker_exited())
+    }
+
+    // Actual joined worker exit, not a cancelled request or phase hint.
+    // Collect identities while locked, then consume via the normal one-shot
+    // terminal path after dropping this lock. No file is read or removed.
+    fn unreported_worker_exits(&self) -> Vec<(u64,RecordingScope)> {
+        self.scoped_pending.iter().filter_map(|(&id,scope)| {
+            let control=self.save_permits.get(&id)?.4.as_ref()?;
+            (control.worker_exited() && !self.completed.contains_key(&id))
+                .then(||(id,scope.clone()))
+        }).collect()
     }
 
     fn job_permit(&self, scope: &RecordingScope, job: u64) -> Option<&PublicationPermit> {
@@ -1691,6 +1727,18 @@ impl ReplayLedgerState {
         Ok((!window.covers(origin,begin,end,requested,false)).then_some(window.generation))
     }
 
+    // A stopped/failed ledger still contains immutable closed receipts.
+    // Do not erase those receipts (a previously accepted job may hold them),
+    // but never present them as current live source or current ready duration.
+    fn live_projection(&self) -> bool {
+        !self.source_stopped && !self.ended && self.error.is_none() && self.capture_wake_current()
+    }
+
+    fn fresh_live_projection(&self, now: Instant) -> bool {
+        self.live_projection() && self.last_frame.is_some_and(|seen|
+            now.checked_duration_since(seen).is_some_and(|age|age<=Duration::from_millis(MAX_CAPTURE_GAP_MS)))
+    }
+
     fn capture_wake_current(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.capture_wake.map_or(cfg!(test), |wake| wake.ensure_current().is_ok()) }
@@ -2041,7 +2089,7 @@ fn recent_closed_replay_end(state: &ReplayLedgerState) -> Option<u64> {
 
 #[cfg(any(target_os="linux",test))]
 fn current_recently_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
-    if recent_closed_replay_end(state).is_none() { return 0; }
+    if !state.live_projection() || recent_closed_replay_end(state).is_none() { return 0; }
     current_closed_replay_ms(state)
 }
 
@@ -2464,7 +2512,12 @@ impl RingCapture {
 
     fn healthy(&self) -> bool {
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        self.ledger.healthy() && !children.is_empty() && children.iter_mut().all(Capture::running)
+        // The process can remain alive while an old surface is being
+        // closed or while its real timeline is stale. Running != ready.
+        !self.stop_flag.load(Ordering::Acquire)
+            && self.ledger.state.lock().is_ok_and(|state|state.fresh_live_projection(Instant::now()))
+            && !children.is_empty() && children.iter_mut().all(Capture::running)
+            && children.iter().all(Capture::ready)
     }
 
     fn terminal_failure(&self) -> Option<&'static str> {
@@ -4352,6 +4405,16 @@ impl RecordingManager {
     /// Synchronize `self.state` when a background save worker has finished.
     fn sync_async_state(&mut self) {
         self.poll_ring_start();
+        // A panic/early worker exit must not leave an immortal scoped save
+        // across a source handoff. Receipts queued by a live worker win. A
+        // verified exit with no terminal is unknown, never a saved receipt;
+        // any real private/published object and recovery journal are untouched.
+        let exited=self.async_save.lock().unwrap_or_else(|e|e.into_inner())
+            .unreported_worker_exits();
+        for (job,scope) in exited {
+            record_scoped_save_receipt(&self.async_save,job,Some(scope.app_id),None,Some(scope),
+                Err("Recording save not confirmed"),None,None);
+        }
         #[cfg(target_os="linux")]
         if let Some(reason) = self.ring.as_ref().and_then(RingCapture::terminal_failure) {
             let scope = self.current_ring_issue_scope();
@@ -5464,7 +5527,10 @@ impl RecordingManager {
         let admitted_budget=self.consent.as_ref().map_or(0,CaptureGrant::budget);
         #[cfg(target_os="linux")]
         let admitted_total=self.consent.as_ref().map_or(0,CaptureGrant::storage_ceiling);
-        if let Some(g)=self.consent.take(){g.revoke();}
+        let manual_tail=if let Some(g)=self.consent.take(){
+            if allow_publish && g.explicit_pcm_tail_current(){Some(g.manual_pcm.clone())}
+            else{g.revoke();None}
+        }else{None};
         self.state = RecordingState::Saving;
 
         let output = self.active_output.take();
@@ -5490,7 +5556,7 @@ impl RecordingManager {
         let expected = output.clone();
         let receipt_path = expected.clone();
         let job_id = next_recording_save_job();
-        let permit=PublicationPermit::new();
+        let permit=PublicationPermit::new().for_manual_pcm_tail(manual_tail);
         let permit = if allow_publish && receipt_scope.is_some() { permit.for_managed_save() } else { permit };
         if !allow_publish{permit.revoke();}
         let job_control = permit.4.clone();
@@ -6253,6 +6319,8 @@ fn record_scoped_save_receipt(
                 (Err("Recording result duration disagrees with admitted interval"), None, recovery_path)
             }
         }
+        Err(reason) => (Err(reason),None,recovery_path),
+        Ok(None) => (Ok(None),None,recovery_path),
         result => (result, duration_ms, recovery_path),
     };
     guard.scoped_pending.remove(&job_id);guard.save_permits.remove(&job_id);
@@ -6278,6 +6346,41 @@ fn record_scoped_save_receipt(
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
     }
+}
+
+#[test]
+fn m27u_unreported_worker_exit_consumes_only_its_exact_pending_job() {
+    let scope=RecordingScope{account:1,app_id:2,session:3,output:"synthetic-output".into()};
+    let ended=PublicationPermit::new().for_managed_save();
+    let live=PublicationPermit::new().for_managed_save();
+    let other=PublicationPermit::new().for_managed_save();
+    let (send,wait)=std::sync::mpsc::channel();
+    ended.4.as_ref().unwrap().attach_worker(std::thread::spawn(||{}));
+    live.4.as_ref().unwrap().attach_worker(std::thread::spawn(move||{let _=wait.recv();}));
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while !ended.4.as_ref().unwrap().worker_exited() && Instant::now()<deadline {
+        std::thread::yield_now();
+    }
+    assert!(ended.4.as_ref().unwrap().worker_exited());
+    let mut jobs=AsyncSaveStatus{in_flight:3,..Default::default()};
+    for (id,permit) in [(11,ended),(12,live),(13,other)] {
+        jobs.scoped_pending.insert(id,scope.clone());jobs.save_permits.insert(id,permit);
+    }
+    let jobs=Mutex::new(jobs);
+    let retired=jobs.lock().unwrap().unreported_worker_exits();
+    assert_eq!(retired,vec![(11,scope.clone())]);
+    for (id,scope) in retired {
+        record_scoped_save_receipt(&jobs,id,Some(scope.app_id),None,Some(scope),
+            Err("Recording save not confirmed"),Some(99_999),None);
+    }
+    let state=jobs.lock().unwrap();
+    assert_eq!(state.in_flight,2);
+    assert_eq!(state.completed[&11].result,Err("Recording save not confirmed"));
+    assert!(state.completed[&11].duration_ms.is_none() && state.completed[&11].recovery_path.is_none());
+    assert_eq!(state.pending_delivery.len(),1);
+    assert!(state.scoped_pending.contains_key(&12)&&state.scoped_pending.contains_key(&13));
+    assert!(state.unreported_worker_exits().is_empty());
+    drop(state);send.send(()).unwrap();
 }
 
 #[test]
@@ -10738,6 +10841,49 @@ mod ui_w10_rolling_replay_tests{
 
     #[cfg(target_os="linux")]
     #[test]
+    fn m27u_fault_and_same_visible_scope_return_retire_live_duration_without_erasing_close() {
+        let tmp=tempfile::tempdir().unwrap();
+        // Only synthetic metadata / frozen child. No media bytes or encoder.
+        let (mut m,owner,old,grant)=w50_cover_setup(tmp.path(),None);
+        {
+            let mut state=old.state.lock().unwrap();
+            state.closed.push_back(memory_segment(0,0,2000,Instant::now()));
+            state.next_seq=1; state.last_end=Some(2000);
+            assert_eq!(current_recently_closed_replay_ms(&state),2000);
+        }
+        assert_eq!(m.scope_capability_readback(&owner).unwrap().sealed_replay_ms,Some(2000));
+        let pending=old.admit_at(30,Instant::now()).unwrap();
+        assert!(m.active_scope().is_some());
+        old.fail("Replay capture ended unsuccessfully");
+        {
+            let state=old.state.lock().unwrap();
+            assert_eq!(current_closed_replay_ms(&state),2000);
+            assert_eq!(state.closed.len(),1);
+            assert_eq!(current_recently_closed_replay_ms(&state),0);
+        }
+        assert!(!m.is_recording());
+        assert!(m.active_scope().is_none());
+        let readback=m.scope_capability_readback(&owner).unwrap();
+        assert_eq!(readback.sealed_replay_ms,Some(0));
+        assert!(matches!(readback.phase,RecordingReadbackPhase::Failed{..}));
+        assert!(pending.wait_closed().is_err());
+        assert!(old.admit_at(30,Instant::now()).is_err());
+        // The M27E observer publishes a None edge for replacement even when
+        // the new scope's connector name/game/session compare equal.
+        m.observe_running_scope(None);
+        assert!(!grant.valid());
+        assert!(m.scope_capability_readback(&owner).is_none());
+        m.observe_running_scope(Some(owner.clone()));
+        let next=m.scope_capability_readback(&owner).unwrap();
+        assert_eq!(next.sealed_replay_ms,Some(0));
+        assert_eq!(next.phase,RecordingReadbackPhase::Idle);
+        assert!(m.active_scope().is_none());
+        assert_eq!(old.state.lock().unwrap().closed.len(),1);
+        assert!(old.note_source_frame(Instant::now(),3_000_000_000).is_err());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
     fn w50_cover_offer_keeps_preexisting_eligible_job_without_minting_a_second_one() {
         let tmp=tempfile::tempdir().unwrap();let (mut m,owner,l,_)=w50_cover_setup(tmp.path(),Some(b"part"));
         for i in 26..=300 {l.note_source_frame(Instant::now(),1_000_000+i*100_000_000).unwrap();
@@ -12094,6 +12240,30 @@ mod ui_w10_rolling_replay_tests{
             assert_eq!(load_config_from(&path), *wanted);
             assert!(!mgr.background_capture_requested() && mgr.capture_scope.is_none());
         }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn m27u_manual_tail_fence_never_keeps_live_admission_or_survives_revocation(){
+        let scope=RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()};
+        let grant=CaptureGrant::new(scope.clone(),Instant::now());
+        let wrong=RecordingScope{session:4,..scope.clone()};
+        assert!(!grant.fence_manual_stop(&wrong));
+        assert!(grant.valid()&&grant.manual_pcm.live());
+        assert!(grant.fence_manual_stop(&scope));
+        assert!(!grant.valid()&&!grant.manual_pcm.live());
+        assert_eq!(grant.clock.1.load(Ordering::Acquire),0);
+        assert!(grant.manual_pcm.tail_current());
+        assert!(grant.submit_if_current::<()>(||panic!("new capture after fence")).is_err());
+        assert!(!grant.fence_manual_stop(&scope)); // no deadline refresh
+        let permit=PublicationPermit::new().for_manual_pcm_tail(Some(grant.manual_pcm.clone()));
+        permit.revoke();
+        assert!(!grant.manual_pcm.tail_current());
+        let cover=CaptureGrant::new(scope.clone(),Instant::now());
+        assert!(cover.fence_ordinary_cover());
+        assert!(!cover.manual_pcm.tail_current()&&!cover.manual_pcm.live());
+        let expired=CaptureGrant::new(scope.clone(),Instant::now()-Duration::from_millis(CAPTURE_LEASE_MS+1));
+        assert!(!expired.fence_manual_stop(&scope)&&!expired.manual_pcm.tail_current());
     }
 
     #[cfg(target_os="linux")]
