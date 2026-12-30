@@ -1895,20 +1895,37 @@ pub struct SoundtrackControlVisual {
     pub focused: bool,
 }
 
+fn soundtrack_label_layout(
+    p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
+) -> Option<(Rect, std::sync::Arc<egui::Galley>)> {
+    let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
+    let inner = rect.shrink2(vec2(pad, 0.0));
+    if !rect_is_finite(inner) || !inner.is_positive() { return None; }
+    // Font metrics vary with language, font and scale. Prefer the
+    // requested wrap; if it cannot fit vertically, use a measured single
+    // line with ellipsis rather than clipping part of either line.
+    for max_rows in (1..=lines).rev() {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = inner.width();
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('\u{2026}');
+        job.append(label, 0.0, egui::text::TextFormat {
+            font_id: font_regular(size * scale), color: ink, ..Default::default()
+        });
+        let text = p.layout_job(job);
+        if text.size().y <= inner.height() && text.size().x <= inner.width() + 0.001 {
+            return Some((inner, text));
+        }
+    }
+    None
+}
+
 fn paint_soundtrack_label(
     p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
 ) {
-    let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
-    let inner = rect.shrink2(vec2(pad, 0.0));
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = inner.width();
-    job.wrap.max_rows = lines;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('\u{2026}');
-    job.append(label, 0.0, egui::text::TextFormat {
-        font_id: font_regular(size * scale), color: ink, ..Default::default()
-    });
-    let text = p.layout_job(job);
+    let Some((inner, text)) = soundtrack_label_layout(p, rect, label, scale, size, lines, ink)
+        else { return; };
     let height = text.size().y;
     p.with_clip_rect(p.clip_rect().intersect(inner)).galley(
         pos2(inner.left(), inner.center().y - height * 0.5), text, ink,
@@ -1943,23 +1960,23 @@ pub fn paint_soundtrack_card(
         };
         p.rect_filled(layout.title, corner_radius(2.0 * s), bg);
         let title_rect = Rect::from_min_max(layout.title.min, pos2(layout.title.right(), subtitle.top()));
-        if let Some((texture, art, uv)) = cover.zip(layout.cover_rect(s))
+        let (first, second) = if let Some((texture, art, uv)) = cover.zip(layout.cover_rect(s))
             .and_then(|(texture, art)| soundtrack_cover_uv(texture).map(|uv| (texture, art, uv)))
         {
             let gap = (6.0 * s).min(layout.title.width() * 0.08);
             let text_left = art.right() + gap;
-            let first = Rect::from_min_max(pos2(text_left, title_rect.top()), title_rect.max);
-            let second = Rect::from_min_max(pos2(text_left, subtitle.top()), subtitle.max);
             p.with_clip_rect(clip.intersect(layout.title)).image(texture.id, art, uv, Color32::WHITE);
-            // Official cover row orders the album then the current track.
-            paint_soundtrack_label(&p, first, album, s, 16.0, 2, ink);
-            paint_soundtrack_label(&p, second, title, s, 16.0, 2, ink.gamma_multiply(0.7));
+            (Rect::from_min_max(pos2(text_left, title_rect.top()), title_rect.max),
+             Rect::from_min_max(pos2(text_left, subtitle.top()), subtitle.max))
         } else {
-            // Pending, missing or invalid cover is the original text card,
-            // never a placeholder, empty black art tile or previous bitmap.
-            paint_soundtrack_label(&p, title_rect, title, s, 16.0, 2, ink);
-            paint_soundtrack_label(&p, subtitle, album, s, 14.0, 2, ink);
-        }
+            // Pending, missing or invalid cover has the same semantic order
+            // and typography, with the full text width and no fake art.
+            (title_rect, subtitle)
+        };
+        // The observed album-first hierarchy is invariant under async cover
+        // completion. The narrower secondary row always uses measured fit.
+        paint_soundtrack_label(&p, first, album, s, 16.0, 2, ink);
+        paint_soundtrack_label(&p, second, title, s, 14.0, 2, ink.gamma_multiply(0.7));
     } else {
         paint_soundtrack_label(&p, layout.title, title, s, 16.0, 1, QamPalette::FIELD_LABEL_INK);
     }
@@ -2000,6 +2017,60 @@ fn w52_soundtrack_cover_geometry_is_square_and_never_owns_transport() {
     assert_eq!(soundtrack_cover_uv(landscape), Some(Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0))));
     assert_eq!(soundtrack_cover_uv(portrait), Some(Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75))));
     assert!(soundtrack_cover_uv(egui::load::SizedTexture::new(egui::TextureId::User(33), vec2(0.0, 8.0))).is_none());
+}
+
+#[test]
+fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    // Silent synthetic color metadata/art, never a real album or audio.
+    let art = ctx.load_texture("synthetic cover", egui::ColorImage::filled([8, 8], Color32::BLUE),
+        egui::TextureOptions::NEAREST);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+    for scale in [1.0, 1.42, 1.5] {
+        for width in [157.0, 268.0, 381.0] {
+            let card = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 138.0 * scale));
+            let layout = SoundtrackCardLayout::new(card, scale, true).unwrap();
+            let subtitle = layout.subtitle.unwrap();
+            for (album,title) in [
+                ("Synthetic lengthy album name for clipping", "Synthetic lengthy track name with many words"),
+                ("\u{5408}\u{6210}\u{4e13}\u{8f91}\u{957f}\u{6807}\u{9898}\u{6587}\u{5b57}\u{7ec3}\u{4e60}\u{4e0d}\u{88ab}\u{622a}\u{65ad}",
+                 "\u{5408}\u{6210}\u{97f3}\u{8f68}\u{957f}\u{6807}\u{9898}\u{4e24}\u{884c}\u{6587}\u{5b57}\u{4e0d}\u{88ab}\u{622a}\u{65ad}"),
+                ("\u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{044b}\u{0439} \u{0430}\u{043b}\u{044c}\u{0431}\u{043e}\u{043c} \u{043f}\u{0440}\u{043e}\u{0431}\u{0430} \u{0442}\u{0435}\u{043a}\u{0441}\u{0442}\u{0430}",
+                 "\u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{044b}\u{0439} \u{0442}\u{0440}\u{0435}\u{043a} \u{043f}\u{0440}\u{043e}\u{0431}\u{0430} \u{0442}\u{0435}\u{043a}\u{0441}\u{0442}\u{0430}"),
+                ("Album synth\u{00e9}tique intitul\u{00e9} particuli\u{00e8}rement long",
+                 "Piste synth\u{00e9}tique avec des mots particuli\u{00e8}rement longs"),
+            ] {
+                for cover in [None, Some(egui::load::SizedTexture::from_handle(&art)), None] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        paint_soundtrack_card(ui.painter(), card, layout, title, Some(album), cover, false,
+                            [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale);
+                    });
+                    textures.with_frame(&mut out, |cache, output| {
+                        let mut positions = Vec::new();
+                        for shape in &output.shapes {
+                            if let Shape::Text(text) = &shape.shape {
+                                let label = text.galley.text();
+                                if label == album || label == title {
+                                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                                    assert!(shape.clip_rect.expand(0.01).contains_rect(bounds),
+                                        "painted metadata galley must fit, width={width} scale={scale}");
+                                    assert!(text.galley.size().y <= shape.clip_rect.height() + 0.01);
+                                    positions.push((label, bounds));
+                                }
+                            }
+                        }
+                        assert_eq!(positions.len(), 2);
+                        assert_eq!(positions[0].0, album);
+                        assert_eq!(positions[1].0, title);
+                        assert!(positions[0].1.bottom() <= subtitle.top()+0.01
+                            && positions[1].1.top() >= subtitle.top()-0.01);
+                        if cover.is_some() { assert!(cache.image(art.id()).is_some()); }
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[test]
