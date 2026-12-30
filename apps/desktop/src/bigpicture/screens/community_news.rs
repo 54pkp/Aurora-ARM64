@@ -65,6 +65,25 @@ impl View {
             if *opened_login == login && *opened_scope == news_scope && opened.as_ref() == language)
     }
 
+    pub(crate) fn locale_retry_target(
+        &self, app: &crate::app::SteamApp, owner: SteamId, visit: u64, viewport: egui::ViewportId,
+    ) -> Option<Id> {
+        let Self::Article { app: game, gid, login, news_scope, language: opened, .. } = self else {
+            return None;
+        };
+        let language = i18n::language().steam_name();
+        if *login == 0 || *login != app.qam_identity_epochs().0
+            || *news_scope != app.state.hub.news_scope() || opened.as_ref() == language
+            || app.demo || app.exiting || app.state.playing.is_some() || !app.state.online()
+            || super::super::identity::viewer(&app.state) != Some(owner)
+        {
+            return None;
+        }
+        let read = app.state.hub.news_read(owner, *game, language, NEWS_LIST, false);
+        can_retry_article_locale(&read).then(|| article_retry_id(
+            article_route(owner, *game, *gid, *login, *news_scope, visit, viewport), language))
+    }
+
     pub(crate) fn toggle(&mut self) {
         if let Self::Article { title, text, alternate: Some((other_title, other_text)), revealed, .. } = self {
             std::mem::swap(title, other_title);
