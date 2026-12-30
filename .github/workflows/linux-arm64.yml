@@ -515,7 +515,7 @@ jobs:
           print("CHECK_SOURCE", head, target, tool.splitlines()[0], flush=True)
 
           all_packages = "aurora client local voice model i18n ui video store plugins depot net steamclient".split()
-          replay_packages = "aurora client local voice ui video store plugins depot net steamclient".split()
+          replay_packages = "aurora client local voice i18n ui video store plugins depot net steamclient".split()
           extra_packages = [p for p in all_packages if p not in replay_packages]
 
           def pkg_flags(pkgs):
@@ -612,7 +612,7 @@ jobs:
               print("CHECK_METRIC " + json.dumps(prod_stat), flush=True)
               record_metric(dict(phase="build", group="production_check", status="passed" if prod_rc == 0 else "failed", rc=prod_rc, seconds=round(prod_elapsed, 2)))
 
-              # Scope 1b: Compile-check remaining --tests --lib targets outside replay's 11-suite allowlist
+              # Scope 1b: Compile-check non-replayed libraries and separate integration targets
               extra_cmds = []
               if extra_packages:
                   extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *pkg_flags(extra_packages), "--lib", "--tests"])
@@ -681,7 +681,12 @@ jobs:
                   elif ("aurora", True) not in targets:
                       print("Missing aurora target tests", flush=True)
                       test_build_rc = 2
-                  elif not executables or any(not Path(exe).is_file() for exe in executables.values()):
+                  elif executables.keys() != set(replay_packages):
+                      print("Test executable inventory mismatch:",
+                            "missing", sorted(set(replay_packages) - executables.keys()),
+                            "unexpected", sorted(executables.keys() - set(replay_packages)), flush=True)
+                      test_build_rc = 2
+                  elif any(not Path(exe).is_file() for exe in executables.values()):
                       print("Missing built test executable on disk", flush=True)
                       test_build_rc = 2
                   else:
@@ -1656,7 +1661,7 @@ jobs:
           print("CHECK_SOURCE", head, target, tool.splitlines()[0], flush=True)
 
           all_packages = "aurora client local voice model i18n ui video store plugins depot net steamclient".split()
-          replay_packages = "aurora client local voice ui video store plugins depot net steamclient".split()
+          replay_packages = "aurora client local voice i18n ui video store plugins depot net steamclient".split()
           extra_packages = [p for p in all_packages if p not in replay_packages]
           # Cargo only accepts dependency feature paths for the selected package(s).
           # Read the target manifest graph without compilation, dependency resolution or network.
@@ -1779,7 +1784,7 @@ jobs:
               print("CHECK_METRIC " + json.dumps(prod_stat), flush=True)
               record_metric(dict(phase="build", group="production_check", status="passed" if prod_rc == 0 else "failed", rc=prod_rc, seconds=round(prod_elapsed, 2)))
 
-              # Scope 1b: Compile-check remaining --tests --lib targets outside replay's 11-suite allowlist
+              # Scope 1b: Compile-check non-replayed libraries and separate integration targets
               extra_cmds = []
               if extra_packages:
                   extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags(extra_packages), *pkg_flags(extra_packages), "--lib", "--tests"])
@@ -1848,7 +1853,12 @@ jobs:
                   elif ("aurora", True) not in targets:
                       print("Missing aurora target tests", flush=True)
                       test_build_rc = 2
-                  elif not executables or any(not Path(exe).is_file() for exe in executables.values()):
+                  elif executables.keys() != set(replay_packages):
+                      print("Test executable inventory mismatch:",
+                            "missing", sorted(set(replay_packages) - executables.keys()),
+                            "unexpected", sorted(executables.keys() - set(replay_packages)), flush=True)
+                      test_build_rc = 2
+                  elif any(not Path(exe).is_file() for exe in executables.values()):
                       print("Missing built test executable on disk", flush=True)
                       test_build_rc = 2
                   else:

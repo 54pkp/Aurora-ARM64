@@ -126,6 +126,23 @@ class Fixtures(unittest.TestCase):
         starts = [x["group"] for x in self.events if x["event"] == "group_started"]
         self.assertEqual(starts[0], "isolated-aurora")
 
+    def test_catalog_selection_uses_its_own_list_and_cannot_borrow_a_ui_pass(self):
+        case = "tests::w91_every_catalog_entry_is_non_empty_and_balanced"
+        other = "tests::translations_keep_placeholders"
+        suites = {"i18n": self.suite("i18n", {case: "FAILED", other: "ignored"}),
+                  "ui": self.suite("ui", {case: "ok"})}
+
+        def selector(root, base, head, available):
+            self.assertEqual(available, {"i18n": [case, other], "ui": [case]})
+            return available
+
+        result = self.execute(suites, selector)
+        self.assertFalse(result["success"])
+        self.assertEqual((result["selected"], result["passed"], result["failed"],
+                          result["ignored"], result["not_run"]), (3, 1, 1, 1, 0))
+        groups = {e["suite"]: e for e in self.events if e["event"] == "group_result"}
+        self.assertEqual((groups["i18n"]["returncode"], groups["ui"]["returncode"]), (101, 0))
+
     def test_owned_timeout_and_nonzero_keep_sibling_and_assertions(self):
         suites = {
             "aurora": self.suite("aurora", {replay.HANG_TEST: "timeout", "later::fault": "FAILED"}),
@@ -383,12 +400,12 @@ class ArtifactReceipts(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.area = Path(self.tmp.name).resolve()
 
-    def make(self, target):
+    def make(self, target, name="client"):
         root = self.area / "tested root"
         root.mkdir()
         lock = root / "Cargo.lock"
         lock.write_text("fixture", encoding="utf-8")
-        folder = root / "crates" / "client"
+        folder = root / "crates" / name
         (folder / "src").mkdir(parents=True)
         manifest = folder / "Cargo.toml"
         source = folder / "src" / "lib.rs"
@@ -397,7 +414,7 @@ class ArtifactReceipts(unittest.TestCase):
         target_dir = self.area / "target cache"
         out = target_dir / (replay.MSVC if target == replay.MSVC else "") / "debug" / "deps"
         out.mkdir(parents=True)
-        exe = out / ("client-1133557799aabbcc" + (".exe" if target == replay.MSVC else ""))
+        exe = out / (name + "-1133557799aabbcc" + (".exe" if target == replay.MSVC else ""))
         if target == replay.MSVC:
             magic = bytearray(96)
             magic[:2] = b"MZ"
@@ -413,18 +430,18 @@ class ArtifactReceipts(unittest.TestCase):
             exe.chmod(0o700)
         artifact = {
             "reason": "compiler-artifact", "profile": {"test": True},
-            "target": {"name": "client", "test": True, "kind": ["lib"], "src_path": str(source)},
+            "target": {"name": name, "test": True, "kind": ["lib"], "src_path": str(source)},
             "executable": str(exe), "filenames": [str(exe)], "features": [],
-            "manifest_path": str(manifest), "package_id": "path+" + folder.as_uri() + "#client@0.1.0",
+            "manifest_path": str(manifest), "package_id": "path+" + folder.as_uri() + f"#{name}@0.1.0",
         }
         messages = [artifact, {"reason": "build-finished", "success": True}]
         artifacts = self.area / "cargo.jsonl"
         receipt_path = self.area / "cargo.jsonl.receipt.json"
         receipt = dict(schema=1, head="a" * 40, target=target, target_dir=str(target_dir),
                        profile="debug", cargo_exit=0,
-                       cargo_argv=["test", "--locked", "-p", "client", "--lib", "--no-run",
+                       cargo_argv=["test", "--locked", "-p", name, "--lib", "--no-run",
                                    "--message-format=json-render-diagnostics"],
-                       lock_sha256=replay.digest(lock), executables={"client": replay.digest(exe)})
+                       lock_sha256=replay.digest(lock), executables={name: replay.digest(exe)})
         if target == replay.MSVC:
             receipt["cargo_argv"] += ["--target", target]
         self.root, self.artifacts, self.receipt_path = root, artifacts, receipt_path
@@ -439,6 +456,30 @@ class ArtifactReceipts(unittest.TestCase):
 
     def read(self, head="a" * 40):
         return replay.read_build(self.root, head, self.artifacts, self.receipt_path, self.receipt["target"])
+
+    def test_native_catalog_uses_the_attested_crate_library(self):
+        self.make(replay.NATIVE, "i18n")
+        suite = self.read().suites["i18n"]
+        self.assertEqual((suite.folder, suite.argv), (self.root / "crates/i18n", (str(self.exe),)))
+        self.messages[0]["target"]["kind"] = ["bin"]
+        self.write()
+        with self.assertRaisesRegex(replay.ReplayError, "wrong manifest/source"):
+            self.read()
+
+    def test_msvc_catalog_executable_hash_is_required(self):
+        self.make(replay.MSVC, "i18n")
+        self.assertEqual(set(self.read().suites), {"i18n"})
+        self.exe.write_bytes(self.exe.read_bytes() + b"other build")
+        with self.assertRaisesRegex(replay.ReplayError, "executable witness"):
+            self.read()
+
+    def test_old_manifest_works_but_explicit_catalog_build_cannot_omit_it(self):
+        self.make(replay.NATIVE)
+        self.assertEqual(set(self.read().suites), {"client"})
+        self.receipt["cargo_argv"].extend(["-p", "i18n"])
+        self.write()
+        with self.assertRaisesRegex(replay.ReplayError, "i18n"):
+            self.read()
 
     def test_native_manifest_and_receipt_bind_to_source(self):
         self.make(replay.NATIVE)
