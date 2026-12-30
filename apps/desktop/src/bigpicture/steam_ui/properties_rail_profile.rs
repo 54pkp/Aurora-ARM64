@@ -120,8 +120,9 @@ impl WideBody {
             .then_some(bounds)
     }
 
-    /// Keep a pending/rejected check in its original body coordinate space.
-    /// The measured error may sit below stacked input/check controls at 150%.
+    /// Keep a pending/rejected/granted check in its original body coordinate space.
+    /// The measured result (status, private-install notice, and granted rows)
+    /// may sit below stacked input/check controls at 142%/150%.
     /// A one-shot reveal includes the actual text, never an invented hit row.
     pub fn beta_result_reveal(
         field: egui::Rect, status: egui::Rect, viewport: egui::Rect, scroll: f32,
@@ -131,6 +132,22 @@ impl WideBody {
         let region = field.union(status);
         let start = region.top() - viewport.top() + scroll;
         Some((start, start + region.height(), viewport.height()))
+    }
+
+    /// Combine rendered private-check result regions (status line, unchanged
+    /// notice, and granted branch rows) into a single valid bounding box.
+    pub fn beta_result_bounds(rects: impl IntoIterator<Item = egui::Rect>) -> Option<egui::Rect> {
+        let mut bounds: Option<egui::Rect> = None;
+        for rect in rects {
+            if !rect.is_finite() || !rect.is_positive() {
+                continue;
+            }
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(rect),
+                None => rect,
+            });
+        }
+        bounds
     }
 
     /// Field caption, optional explanation, inset selector and bottom padding.
@@ -419,6 +436,40 @@ mod tests {
             assert!((b-a-(note.bottom()-field.top())).abs()<0.01);
             assert_eq!(h,body.height());
             assert!(WideBody::beta_result_reveal(field,note,body,f32::NAN).is_none());
+        }
+    }
+
+    #[test]
+    fn m29yn_beta_result_bounds_extends_reveal_to_granted_rows_across_scales() {
+        use crate::bigpicture::focus::Scroller;
+        use egui::{Rect, pos2, vec2};
+        use super::WideBody;
+
+        assert!(WideBody::beta_result_bounds([Rect::NOTHING]).is_none());
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let body = Rect::from_min_size(pos2(308.0 * scale, 40.0 * scale), vec2(960.0 * scale, 520.0 * scale));
+            let field = Rect::from_min_size(pos2(body.left(), body.bottom() - 95.0 * scale), vec2(780.0 * scale, 40.0 * scale));
+            let status = Rect::from_min_size(pos2(body.left(), field.bottom() + 14.0 * scale), vec2(960.0 * scale, 22.0 * scale));
+            let notice = Rect::from_min_size(pos2(body.left(), status.bottom() + 6.0 * scale), vec2(960.0 * scale, 26.0 * scale));
+            let row1 = Rect::from_min_size(pos2(body.left(), notice.bottom() + 6.0 * scale), vec2(960.0 * scale, 36.0 * scale));
+            let row2 = Rect::from_min_size(pos2(body.left(), row1.bottom() + 4.0 * scale), vec2(960.0 * scale, 36.0 * scale));
+            assert!(row2.bottom() > body.bottom(), "granted list starts clipped below viewport");
+
+            let bounds = WideBody::beta_result_bounds([status, notice, row1, row2]).unwrap();
+            assert!((bounds.top() - status.top()).abs() < 0.01);
+            assert!((bounds.bottom() - row2.bottom()).abs() < 0.01);
+
+            let (start, end, view) = WideBody::beta_result_reveal(field, bounds, body, 0.0).unwrap();
+            let mut sc = Scroller::default();
+            sc.reveal(start, end, view, 0.0);
+            // Host follow-up on focused field with margin 0.0 must preserve the reveal.
+            sc.reveal(field.top() - body.top(), field.bottom() - body.top(), view, 0.0);
+            sc.clamp(row2.bottom() - body.top() + 36.0 * scale, view);
+            let shift = vec2(0.0, -sc.target);
+            for rect in [field, status, notice, row1, row2] {
+                assert!(body.expand(0.5).contains_rect(rect.translate(shift)),
+                    "scale={scale} rect={rect:?} shifted={:?} body={body:?}", rect.translate(shift));
+            }
         }
     }
 
