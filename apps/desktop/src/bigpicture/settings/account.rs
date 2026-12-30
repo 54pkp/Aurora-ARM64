@@ -1683,6 +1683,7 @@ pub(super) fn account_rows(
 ) -> Vec<Row> {
     super::security::retire_personal_focus_on_render(bp);
     let demo = f.app.demo;
+    let authenticating = account_authenticating(f);
     let origin = AccountOrigin::actionable(bp, f);
     let owner = origin.map(|origin| origin.session.owner);
     let link = f.app.state.link;
@@ -1748,7 +1749,7 @@ pub(super) fn account_rows(
     if steam_launcher {
         // Connection status is not persona presence. Nothing personal or stale
         // is inferred from an offline cache without a current authenticated owner.
-        out.insert(0, account_connection_row(&f.app.state, owner, account_authenticating(f)));
+        out.insert(0, account_connection_row(&f.app.state, owner, authenticating));
     }
     if online && let Some(expected_origin) = origin {
         out.push(Row::Button {
@@ -1765,7 +1766,9 @@ pub(super) fn account_rows(
             }),
         });
     } else if !demo {
-        out.push(Row::Info { label: t!("Privacy and security").into(), value: t!("Unavailable").into() });
+        out.push(account_online_blocked_row(
+            t!("Privacy and security"), &f.app.state, owner, authenticating,
+        ));
     }
     if online { out.push(Row::Button {
         key: "acct-activate".into(),
@@ -1780,7 +1783,9 @@ pub(super) fn account_rows(
             bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
         }),
     }); } else {
-        out.push(Row::Info {label:t!("Activate a product…").into(),value:t!("Unavailable").into()});
+        out.push(account_online_blocked_row(
+            t!("Activate a product…"), &f.app.state, owner, authenticating,
+        ));
     }
     if !f.app.demo {
         out.extend(session_offline_rows(bp, f, false));
@@ -1836,6 +1841,26 @@ pub(super) fn account_rows(
         out.push(Row::Info { label: t!("Sign out of account").into(), value: t!("Unavailable").into() });
     }
     out
+}
+
+// Only the existing admitted action branch creates buttons. These readouts
+// distinguish a verified offline owner from a transport that has reconnected
+// before the current session receipt; neither can open an account action.
+fn account_online_blocked_row(
+    label: &str, state: &client::State, confirmed_owner: Option<model::SteamId>, authenticating: bool,
+) -> Row {
+    let value = if authenticating || settings_authenticating(&state.phase) {
+        t!("Signing in…")
+    } else if let Some(owner) = crate::offline_ui::session_owner(state) {
+        match state.link {
+            client::Link::Offline if confirmed_owner == Some(owner) => t!("Go online"),
+            client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+            client::Link::Online | client::Link::Offline => t!("Not verified for this session"),
+        }
+    } else {
+        t!("Unavailable")
+    };
+    Row::Info { label: label.into(), value: value.into() }
 }
 
 fn account_connection_row(
@@ -1906,6 +1931,35 @@ fn launcher_account_connection_distinguishes_reconnecting_and_hides_unauthentica
         assert!(matches!(account_connection_row(&anonymous, None, false),
             Row::Info { value, .. } if value == t!("Unavailable")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m28g_account_online_actions_explain_link_without_reviving_a_session() {
+    use client::{Event, Link};
+    let mut state = client::State::default();
+    let assert_rows = |state: &client::State, owner, authenticating, expected: &str| {
+        for label in [t!("Privacy and security"), t!("Activate a product…")] {
+            assert!(matches!(account_online_blocked_row(label, state, owner, authenticating),
+                Row::Info { label: actual, value } if actual == label && value == expected));
+        }
+    };
+    let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+
+    assert_rows(&state, None, false, t!("Unavailable"));
+    state.apply(&login);
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+    state.apply(&Event::Link(Link::Offline));
+    assert_rows(&state, Some(7), false, t!("Go online"));
+    assert_rows(&state, Some(8), false, t!("Not verified for this session"));
+    assert_rows(&state, Some(7), true, t!("Signing in…"));
+    state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+    assert_rows(&state, None, false, t!("Reconnecting…"));
+    state.apply(&login);
+    state.apply(&Event::Link(Link::Online));
+    assert_rows(&state, None, false, t!("Not verified for this session"));
+    state.apply(&Event::LoggedOut { reason: String::new() });
+    assert_rows(&state, Some(7), false, t!("Unavailable"));
 }
 
 #[cfg(test)]
