@@ -2738,6 +2738,48 @@ struct PresetOwner {
     scope: ProfileScope,
 }
 
+/// One actual final, fully visible registration from the preset picker.
+#[derive(Clone)]
+pub(super) struct PresetPresented {
+    pub(super) id: egui::Id,
+    pub(super) rect: Rect,
+    index: usize,
+    checked: usize,
+    context: egui::Context,
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+    owner: PresetOwner,
+    deadline: Instant,
+    wake: u64,
+}
+
+impl PresetPresented {
+    pub(super) fn for_context(&self,ctx:&egui::Context)->bool {
+        let frame=ctx.cumulative_frame_nr();
+        let pass=ctx.cumulative_pass_nr();
+        // egui increments both after the final pass. This admits that
+        // completed paint for QA/footer pickup, not a later unpainted pass.
+        self.context == *ctx && self.viewport == ctx.viewport_id()
+            && ((frame==self.frame && pass==self.pass)
+                || (frame==self.frame.saturating_add(1) && pass==self.pass.saturating_add(1)))
+            && !ctx.will_discard() && super::super::handoff::focused(ctx)
+            && Instant::now()<self.deadline && self.wake==super::current_wake_epoch()
+    }
+
+    pub(super) fn matches_parent(&self,user:u64,running:Option<AppId>,revision:u64)->bool {
+        user!=0 && self.owner.user==user && self.owner.running==running.filter(|&id|id!=0)
+            && self.owner.revision==revision
+    }
+
+    pub(super) fn reader_label(&self)->String {
+        if self.index==3 { return t!("Cancel").to_owned(); }
+        let label=ArmadaPowerProfile::ALL[self.index].label(i18n::language());
+        if self.index==self.checked { format!("{label}, {}",t!("Selected")) }
+        else { label.to_owned() }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PresetDropdown {
     checked: Option<usize>,
@@ -2746,6 +2788,11 @@ pub(super) struct PresetDropdown {
     expires_at: Option<Instant>,
     wake: Option<u64>,
     focus: Focus,
+    unpresented_focus: Focus,
+    presented: Option<PresetPresented>,
+    // The unscrolled row origin from actual registered geometry. A changed
+    // origin (wheel/drag/reveal/enter motion) must settle before offering it.
+    last_layout: Option<(Rect, f64)>,
     dir: Option<Dir>,
     confirm: bool,
 }
@@ -2788,6 +2835,7 @@ impl PresetDropdown {
     }
 
     pub(super) fn input(&mut self, press: Press) {
+        self.presented = None;
         match press {
             Press::Move(dir @ (Dir::Up | Dir::Down)) => {
                 self.dir = Some(dir);
@@ -2798,7 +2846,31 @@ impl PresetDropdown {
         }
     }
 
+    pub(super) fn clear_presentation(&mut self) { self.presented=None; }
+
+    pub(super) fn presented(&self)->Option<&PresetPresented> {
+        let proof=self.presented.as_ref()?;
+        (self.checked==Some(proof.checked) && self.owner==Some(proof.owner)
+            && self.expires_at==Some(proof.deadline) && self.wake==Some(proof.wake)
+            && self.focus.current==Some(proof.id) && proof.for_context(&proof.context))
+            .then_some(proof)
+    }
+
+    /// Never expose the covered parent's focus to the root reader while this
+    /// child is open. The navigation owner's separate Focus stays unchanged.
+    pub(super) fn presented_focus(&self,admitted:bool)->&Focus {
+        if admitted && self.presented().is_some() {&self.focus}
+        else {&self.unpresented_focus}
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_presentation_fixture(&mut self,checked:usize,deadline:Instant,wake:u64) {
+        self.open_fresh(PresetOwner{user:7,active_app:None,running:None,revision:1,
+            scope:ProfileScope::Global},checked,deadline,wake);
+    }
+
     pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
+        self.presented=None;
         let Some(checked) = self.checked else { return false; };
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         if let Some(deadline) = self.expires_at {
@@ -2819,11 +2891,19 @@ impl PresetDropdown {
         };
         let [eco, balanced, performance] = presets;
         let options = [eco, balanced, performance, t!("Cancel")];
+        // The picker may consume these events; snapshot the actual gesture
+        // before it does. They do not change its established action policy.
+        let scrolling=ui.input(|input|input.raw.events.iter().any(|event|matches!(event,
+            egui::Event::MouseWheel{delta,phase:egui::TouchPhase::Move,modifiers,..}
+                if !modifiers.command && delta.y.is_finite() && delta.y!=0.0)));
         self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
         let outcome = sp_dropdown_overlay(ui, &mut self.focus, screen, "", &options, checked, scale);
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         match outcome {
-            SpDropdownOutcome::Open => false,
+            SpDropdownOutcome::Open => {
+                self.capture_presentation(ui,screen,checked,scrolling);
+                false
+            }
             outcome => {
                 let selection = match outcome {
                     SpDropdownOutcome::Selected(i) if i < presets.len() => self.owner.map(|owner| (owner, i)),
@@ -2838,6 +2918,38 @@ impl PresetDropdown {
                 true
             }
         }
+    }
+
+    fn capture_presentation(&mut self,ui:&egui::Ui,screen:Rect,checked:usize,scrolling:bool) {
+        let ctx=ui.ctx();
+        // These are the exact existing legacy picker IDs (empty title), not
+        // a separately invented QA/reader target.
+        let Some(id)=self.focus.current else {self.last_layout=None;return;};
+        let Some(index)=(0..4).find(|&i|id==egui::Id::unique(("sp-dropdown-opt","",i)))
+            else {self.last_layout=None;return;};
+        let Some((rect,super::super::focus::Place::Page))=self.focus.focused()
+            else {self.last_layout=None;return;};
+        if !rect.is_positive() || !rect.is_finite() {self.last_layout=None;return;}
+        let layout=rect.translate(vec2(0.0,-(index as f32)*rect.height()));
+        let now=ui.input(|input|input.time);
+        // A repeat layout pass at the same animation time does not prove
+        // that the entering/scrolling geometry has settled.
+        let settled=self.last_layout.replace((layout,now))
+            .is_some_and(|(before,time)|before==layout && now.is_finite() && now>time);
+        if !settled || scrolling {ctx.request_repaint();return;}
+        let (Some(owner),Some(deadline),Some(wake))=(self.owner,self.expires_at,self.wake) else {return;};
+        if checked>=3 || Instant::now()>=deadline || wake!=super::current_wake_epoch()
+            || ctx.viewport_id()!=egui::ViewportId::ROOT || !super::super::handoff::focused(ctx)
+            || ctx.will_discard() || ui.is_sizing_pass() || !ui.is_visible() || !ui.is_enabled()
+            || ui.opacity()<0.99 || !ui.is_rect_visible(rect)
+            || self.focus.reader_visible_focus(ctx)!=Some(id)
+            || !screen.intersect(ui.clip_rect()).contains_rect(rect)
+            || !ctx.read_response(id).is_some_and(|response|response.enabled() && response.interact_rect.contains_rect(rect)) {
+            return;
+        }
+        self.presented=Some(PresetPresented{id,rect,index,checked,context:ctx.clone(),
+            viewport:ctx.viewport_id(),frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),
+            owner,deadline,wake});
     }
 
     fn take_selection(&mut self, owner: PresetOwner) -> Option<ArmadaPowerProfile> {
