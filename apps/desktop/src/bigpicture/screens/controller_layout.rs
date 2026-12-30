@@ -4366,6 +4366,8 @@ pub(in crate::bigpicture) struct Picker {
     gap4_touch_failed: bool,
     calibration_visit: Option<CalibrationVisit>,
     gyro_calibration: Option<crate::bigpicture::settings::LayoutGyroCalibration>,
+    gyro_calibration_origin: Option<GyroEditorPaint>,
+    gyro_calibration_pose_floor: Option<std::time::Instant>,
     gyro_calibration_error: Option<String>,
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
@@ -5095,6 +5097,8 @@ impl Picker {
         self.gyro_editor_paint=None;
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
+            self.gyro_calibration_origin = None;
+            self.gyro_calibration_pose_floor = None;
             self.gyro_calibration = None;
             self.gyro_calibration_error = None;
         }
@@ -7656,8 +7660,11 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
             }
             if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                let origin = picker.gyro_editor_paint.take()
+                    .filter(|p| p.frame == ui.ctx().cumulative_frame_nr());
                 picker.calibration_opener = Some((Tab::Gyro,1));
                 picker.switch(View::GyroCalibration);
+                picker.gyro_calibration_origin = origin;
                 bp.focus.current = None;
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
@@ -11591,6 +11598,49 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if let Some(error) = picker.gyro_calibration_error.as_deref() {
                     note(ui, f, &mut y, error);
                 }
+                // The chooser's exact endpoint and saved action-set evidence
+                // belong to this visit, not to a later selection or reconnect.
+                // Use the current input frame, not the Settings roster cache,
+                // to decide whether the measured offset can still be painted.
+                let current_pad = if client::STANDALONE_ARM {
+                    let stamp = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+                        client::preferences_revision(), client::ActionSetSummary::selection_revision(id));
+                    let endpoint = selected_gyro_endpoint(&sampled_snapshot, picker.gyro_native_endpoint.as_ref());
+                    picker.gyro_calibration_origin.as_ref().filter(|origin| {
+                        native_gyro_review_current(
+                            (&origin.endpoint, &origin.saved, origin.stamp),
+                            (endpoint.as_ref(), Some(&saved), stamp),
+                            origin.visit == scope && origin.identity["gyro_set_version"].as_u64() == Some(1)
+                                && !client::pads::gyro_source_review_pending(&origin.expected.native_axes, &origin.identity),
+                        )
+                    }).and_then(|origin| {
+                        let mut pads = sampled_snapshot.controllers.iter()
+                            .filter(|pad| pad.id == origin.endpoint.id());
+                        let pad = pads.next()?;
+                        (pads.next().is_none() && client::pads::native_gyro_edit_endpoint(pad).as_ref()
+                            == Some(&origin.endpoint)).then_some(pad)
+                    })
+                } else if let [pad] = sampled_snapshot.controllers.as_slice() {
+                    Some(pad)
+                } else {
+                    None
+                };
+                let pose_at = std::time::Instant::now();
+                let report = current_pad.and_then(|pad| {
+                    pad.live.raw_gyro_report.filter(|r| pad.live.has_motion && r.is_fresh_at(pose_at))
+                }).map(|report| (report.received_at, report.received_at + client::pads::GYRO_REPORT_MAX_AGE));
+                let expires = cal_paint::gyro_calibration_pose_expiry(
+                    &mut picker.gyro_calibration_pose_floor, report, pose_at,
+                );
+                let live_readback = current_pad.zip(expires).map(|(pad, expires)| {
+                    let exact = client::DetectionSnapshot {
+                        backend: sampled_snapshot.backend, controllers: vec![pad.clone()], note: None,
+                    };
+                    // Schedule one expiry repaint even if no further input
+                    // arrives; the unavailable frame must not retain the old offset.
+                    ui.ctx().request_repaint_after(expires.saturating_duration_since(pose_at));
+                    (exact, expires)
+                });
                 let snapshot = bp.settings.observe_controllers(bp.pads, ui.ctx()).0;
                 let choices: Vec<_> = layout_gyro_choices(snapshot).into_iter().map(|choice| {
                     let bias = choice.bias_readback(snapshot);
@@ -11604,13 +11654,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         note(ui, f, &mut y, &format!("{} · {reason}", choice.label));
                         continue;
                     }
-                    // Reopening reads the current connection, not the last
-                    // page's outcome. Unknown is not uncalibrated.
-                    if let Some(readback) = bias.as_ref() {
+                    let visible_bias = live_readback.as_ref().and_then(|(exact, expires)| {
+                        cal_paint::gyro_calibration_readback_for_frame(Some(*expires), std::time::Instant::now(), || {
+                            // The same public resolver proves this row is the
+                            // exact presenting device; only the full observed
+                            // roster supplies the scoped readback rendered below.
+                            choice.bias_readback(exact)?;
+                            choice.bias_readback(&sampled_snapshot)
+                        })
+                    });
+                    if let Some(readback) = visible_bias {
                         note(ui, f, &mut y, &format!("{} · {}", choice.label, readback.label()));
                     } else {
                         note(ui, f, &mut y, &format!("{} · {}", choice.label, t!("Gyro calibration is unavailable.")));
                     }
+                    // Keep the old Start/Clear rows and their own connection
+                    // evidence. Missing display pose cannot change permission.
                     let target = layout_action_row(bp, ui, f, choice.focus_id(key(701)), rect(y),
                         icons::CONTROLLER, &choice.label, t!("Calibrate"));
                     y += step;
