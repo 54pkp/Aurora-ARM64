@@ -128,6 +128,11 @@ struct RunningVisit {
     opened_frame: u64,
 }
 
+fn reader_slot(visit:Visit,viewport:egui::ViewportId) -> Id {
+    // Preserve the existing running-menu bridge between its input host and
+    // native sheet; ordinary launcher readers are actual viewport-local.
+    if visit.running{Id::new(ROUTE)}else{Id::new((ROUTE,"reader",viewport))}
+}
 fn running_slot() -> Id { Id::new((ROUTE, "running-origin")) }
 fn edges_slot() -> Id { Id::new((ROUTE, "running-input")) }
 
@@ -150,8 +155,9 @@ pub(in crate::bigpicture) fn open_from_running(
     }
     let ctx = ui.ctx();
     let opened_frame = ctx.cumulative_frame_nr();
+    let slot=reader_slot(visit,ctx.viewport_id());
     ctx.data_mut(|d| {
-        d.remove::<Arc<Mutex<Reader>>>(Id::new(ROUTE));
+        d.remove::<Arc<Mutex<Reader>>>(slot);
         d.remove::<RunningEdges>(edges_slot());
         d.insert_temp(running_slot(), RunningVisit {
             visit, origin, opened_frame,
@@ -288,7 +294,8 @@ pub(in crate::bigpicture) fn route_input(
     let Some(visit) = page_visit(bp) else {
         return false;
     };
-    let reader = ctx.data(|d| d.get_temp::<Arc<Mutex<Reader>>>(Id::new(ROUTE)));
+    let slot=reader_slot(visit,ctx.viewport_id());
+    let reader = ctx.data(|d| d.get_temp::<Arc<Mutex<Reader>>>(slot));
     if visit.running {
         // An expired draw retires the origin and never runs reader_input.
         // Leave exactly one Back for the host stack on the next input pass.
@@ -319,7 +326,59 @@ pub(in crate::bigpicture) fn route_input(
         retain_after_back(presses,back);
         return back;
     }
-    reader_input(bp, ctx, presses, &mut reader)
+    // Ordinary native detail readers own their own inner ScrollArea too.
+    // ROOT's scroller is clamped at view.height for this route; forwarding
+    // these wheel steps to ROOT would make long text unreachable by stick.
+    let frame=ctx.cumulative_frame_nr();
+    let scroll=if reader.keyboard.is_none() && reader.blocked_frame!=Some(frame) {
+        native_reader_scroll(presses,1.0)
+    }else{0.0};
+    let root_back=reader_input(bp,ctx,presses,&mut reader);
+    if !root_back && reader.blocked_frame!=Some(frame) && scroll!=0.0 {
+        keep_detail_scroll(ctx,visit,frame,scroll);
+    }
+    presses.retain(|(p,_)|!matches!(p,Press::Scroll(_)));
+    if root_back {
+        drop(reader);
+        let scroll_slot=detail_scroll_slot(ctx.viewport_id());
+        ctx.data_mut(|d|{
+            d.remove::<Arc<Mutex<Reader>>>(slot);
+            d.remove::<DetailScroll>(scroll_slot);
+        });
+    }
+    root_back
+}
+
+#[derive(Clone, Copy)]
+struct DetailScroll {
+    visit:Visit,
+    frame:u64,
+    units:f32,
+}
+
+fn detail_scroll_slot(viewport:egui::ViewportId)->Id {Id::new((ROUTE,"detail-scroll",viewport))}
+
+fn keep_detail_scroll(ctx:&egui::Context,visit:Visit,frame:u64,units:f32) {
+    if visit.running || !units.is_finite() || units==0.0{return;}
+    let key=detail_scroll_slot(ctx.viewport_id());
+    ctx.data_mut(|d|{
+        // The same retained frame cannot enqueue a second wheel edge.
+        if !d.get_temp::<DetailScroll>(key).is_some_and(|v|v.visit==visit && v.frame==frame) {
+            d.insert_temp(key,DetailScroll{visit,frame,units});
+        }
+    });
+}
+
+fn take_detail_scroll(ctx:&egui::Context,visit:Visit,frame:u64,scale:f32)->f32 {
+    let key=detail_scroll_slot(ctx.viewport_id());
+    let edge=ctx.data_mut(|d|{
+        let edge=d.get_temp::<DetailScroll>(key);
+        d.remove::<DetailScroll>(key);
+        edge
+    });
+    if visit.running || !scale.is_finite() || scale<=0.0{return 0.0;}
+    edge.filter(|v|v.visit==visit && v.frame==frame)
+        .map_or(0.0,|v|v.units*scale)
 }
 
 fn take_running_edges(ctx: &egui::Context, visit: Visit, frame: u64) -> Option<RunningEdges> {
@@ -479,9 +538,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     let Some(visit) = arg.and_then(Visit::parse) else {
         return f.view.height();
     };
-    let slot = Id::new(ROUTE);
     let area = f.view.shrink2(egui::vec2(f.pad * 0.5, 6.0 * f.s));
     let ctx = ui.ctx().clone();
+    let slot=reader_slot(visit,ctx.viewport_id());
     ui.painter()
         .rect_filled(f.view, egui::CornerRadius::ZERO, f.t.bg);
     let mut child = ui.new_child(
@@ -521,13 +580,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         return f.view.height();
     }
     let Some((actual_owner,_))=owner else{return f.view.height();};
-    let reader = ctx.data_mut(|d| {
-        let prev = d.get_temp::<Arc<Mutex<Reader>>>(slot);
-        if let Some(prev) = prev {
-            if prev.lock().is_ok_and(|r| r.visit == visit && r.owner==actual_owner) {
-                return prev;
-            }
-        }
+    // Never take the reader lock while holding Context's data lock. Paint
+    // and input already hold the reader while touching Context. Keep each
+    // actual viewport isolated even if another renders a duplicate visit.
+    let prev=ctx.data(|d|d.get_temp::<Arc<Mutex<Reader>>>(slot));
+    let reader=prev.filter(|prev|prev.lock().is_ok_and(|r|r.visit==visit && r.owner==actual_owner))
+        .unwrap_or_else(||{
         let mut view = HubView::default();
         view.open(visit.initial(), true);
         let next = Arc::new(Mutex::new(Reader {
@@ -543,7 +601,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             requested_focus: None,
             wait_pointer_up: false,
         }));
-        d.insert_temp(slot, next.clone());
+        ctx.data_mut(|d|d.insert_temp(slot,next.clone()));
         next
     });
     let Ok(mut reader) = reader.lock() else {
@@ -561,7 +619,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         (r, edges.map_or_else(Vec::new, |e| e.presses), pointer_safe)
     });
     let running_visible = running_input.as_ref().is_none_or(|(_, _, visible)| *visible);
-    let mut scroll_delta = 0.0;
+    let mut scroll_delta = if visit.running {0.0}else{take_detail_scroll(&ctx,visit,frame,f.s)};
     if let Some((running, mut presses, visible)) = running_input {
         if !visible {
             reader.keyboard_input = None;
@@ -596,8 +654,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         && ctx.current_pass_index() == 0 && !ctx.will_discard()
         && reader.blocked_frame != Some(frame)
         && reader.painted_frame != Some(frame);
+    let body=reader.view.reader_body_identity();
     let row_scope=Id::new((ROUTE,visit.token,visit.generation,actual_owner,bp.page_focus_epoch,
-        reader.revision,i18n::language().steam_name(),ctx.viewport_id(),
+        reader.revision,body,i18n::language().steam_name(),ctx.viewport_id(),
         [area.min.x.to_bits(),area.min.y.to_bits(),area.max.x.to_bits(),area.max.y.to_bits(),
             f.s.to_bits(),ctx.pixels_per_point().to_bits()]));
     let prior=reader.actions.clone();
@@ -644,6 +703,19 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             }
             let clip = row_ui.clip_rect().intersect(area).intersect(ctx.content_rect());
             let fully_shown=reader_confirm_visible(response.rect,response.interact_rect,clip);
+            if !response.sense.senses_click() {
+                // Non-action reading segments support D-pad and reveal, but
+                // cannot consume another row's fresh pointer or offer a route.
+                if confirm==Some(response.id){confirm.take();}
+                let hit=bp.focus.item(row_ui,response.id,response.rect,Rect::NOTHING,Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                    if bp.focus.moved && !clip.contains_rect(response.rect) {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                }
+                return ReaderAdmission::None;
+            }
             let (stable,pointer)=if fully_shown {
                 painted.record(prior.as_ref(),response.id,response.rect,pointer_down,held,release)
             } else {(false,false)};
@@ -659,6 +731,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 if !fully_shown {response.scroll_to_me(Some(egui::Align::Center));}
                 recovered=fully_shown;
             }
+            let before=(bp.focus.current,bp.focus.by_pointer,bp.focus.moved);
             let hit = bp
                 .focus
                 .item(row_ui, response.id, response.rect, clip, Place::Page);
@@ -674,7 +747,13 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                     pointer_admitted += 1;
                     hub::rich::witness_guide_index_hit(row_ui, response.id);
                 } else {
+                    // Focus::item can project a rejected release onto a
+                    // replacement row even though the actual reader denies
+                    // it. Keep the prior logical focus/return anchor.
                     invalid_pointer = true;
+                    if !replaces {
+                        (bp.focus.current,bp.focus.by_pointer,bp.focus.moved)=before;
+                    }
                 }
             }
             if confirm != Some(response.id) {
@@ -706,6 +785,20 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         return f.view.height();
     }
     reader.painted_frame = Some(frame);
+    if reader.view.reader_body_identity()!=body {
+        // Forum pagination can change the surface directly during paint,
+        // before an Io ReaderChoice exists. The old witnessed body cannot
+        // own the next page's confirmation or queued old-page request.
+        reader.view.retire_reader_commands(&commands);
+        reader.revision=reader.revision.wrapping_add(1);
+        reader.actions=None;
+        reader.requested_focus=None;
+        reader.wait_pointer_up=true;
+        restore_focus(bp,None);
+        ctx.stop_dragging();
+        ctx.request_repaint();
+        return f.view.height();
+    }
     reader.actions=Some(painted);
     if recovered || pointer_replaced_anchor {
         reader.requested_focus = None;
@@ -946,6 +1039,64 @@ mod tests {
         assert_eq!(running.arg(), "42/guides/5/7/running");
         assert!(Visit::parse("42/hub/5/7/running").is_none());
         assert!(Visit::parse("42/guides/0/7/running").is_none());
+    }
+
+    #[test]
+    fn w52_detail_hub_inner_scroll_is_one_frame_visit_and_viewport_only() {
+        let ctx=egui::Context::default();
+        let visit=Visit::parse("42/discussions/5/7").unwrap();
+        let other=Visit{token:8,..visit};
+        assert_ne!(reader_slot(visit,egui::ViewportId::ROOT),
+            reader_slot(visit,egui::ViewportId::from_hash_of("secondary-reader")));
+        let running=Visit::parse("42/guides/5/7/running").unwrap();
+        assert_eq!(reader_slot(running,egui::ViewportId::ROOT),Id::new(ROUTE));
+        for scale in [1.0,1.25,1.5] {
+            let step=native_reader_scroll(&[(Press::Scroll(1),false)],1.0);
+            keep_detail_scroll(&ctx,visit,12,step);
+            keep_detail_scroll(&ctx,visit,12,step*2.0);
+            assert_eq!(take_detail_scroll(&ctx,visit,12,scale),-110.0*scale);
+            assert_eq!(take_detail_scroll(&ctx,visit,12,scale),0.0);
+            keep_detail_scroll(&ctx,visit,13,step);
+            assert_eq!(take_detail_scroll(&ctx,other,13,scale),0.0);
+            keep_detail_scroll(&ctx,visit,14,step);
+            assert_eq!(take_detail_scroll(&ctx,visit,15,scale),0.0);
+            assert_eq!(native_reader_scroll(&[(Press::Scroll(1),false),(Press::A,false)],scale),0.0);
+        }
+    }
+
+    #[test]
+    fn w52_detail_hub_route_consumes_scroll_and_retires_exact_back() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.open(Page::Game(42),0.1);
+        let opener=Id::new("synthetic-discussions-card");
+        bp.focus.current=Some(opener);
+        let visit=Visit::parse("42/discussions/5/7").unwrap();
+        bp.open(Page::Embedded(ROUTE.into(),Some(visit.arg())),0.2);
+        let mut view=HubView::default();
+        view.open(visit.initial(),true);
+        let slot=reader_slot(visit,ctx.viewport_id());
+        let entry=Arc::new(Mutex::new(Reader{
+            visit,owner:7,view,revision:0,actions:None,keyboard:None,keyboard_input:None,
+            blocked_frame:None,painted_frame:None,requested_focus:None,wait_pointer_up:false,
+        }));
+        ctx.data_mut(|d|d.insert_temp(slot,entry));
+        let mut edge=vec![(Press::Scroll(1),false)];
+        assert!(!route_input(&mut bp,&ctx,&mut edge));
+        assert!(edge.is_empty()); // ROOT never receives the same wheel step
+        let frame=ctx.cumulative_frame_nr();
+        assert_eq!(take_detail_scroll(&ctx,visit,frame,1.25),-137.5);
+        let mut mixed=vec![(Press::Scroll(1),false),(Press::A,false)];
+        assert!(!route_input(&mut bp,&ctx,&mut mixed));
+        assert_eq!(mixed,[(Press::A,false)]);
+        assert_eq!(take_detail_scroll(&ctx,visit,frame,1.25),0.0);
+        let mut back=vec![(Press::B,false),(Press::A,false),(Press::B,false)];
+        assert!(route_input(&mut bp,&ctx,&mut back));
+        assert_eq!(back,[(Press::B,false)]);
+        assert!(ctx.data(|d|d.get_temp::<Arc<Mutex<Reader>>>(slot)).is_none());
+        bp.back(0.3);
+        assert_eq!(bp.page(),Page::Game(42));
+        assert_eq!(bp.focus.current,Some(opener));
     }
 
     #[test]

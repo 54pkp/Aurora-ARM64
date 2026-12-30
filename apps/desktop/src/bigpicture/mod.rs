@@ -12744,6 +12744,12 @@ impl BigPicture {
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
+            // Native community detail readers paint an actual inner
+            // ScrollArea and own their stick input/reveal. Never also move
+            // ROOT's already viewport-sized outer body.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let page_has_own_scroll = page_has_own_scroll
+                || matches!(self.page(), Page::Embedded(route, _) if route == screens::hub_reader::ROUTE);
             let mut wheel = if restoring_controller_parent { 0.0 } else { ui.input(|i| i.smooth_scroll_delta.y) };
             if native_reader && wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 if reader_frame_marked(&ctx, "wheel") {
