@@ -48,9 +48,51 @@ pub(super) fn finish_read(
     Some(if physical == [0, 0] { projection.unwrap_or(physical) } else { physical })
 }
 
+/// Enforce manual priority at the actual native pad's calibrated boundary.
+/// A held vector always wins as a unit, including the release sample.
+/// Only a report after the release may contribute again. The caller still
+/// owns source identity, calibration, foreground and explicit enablement.
+pub(in crate::pads) fn allow_native_right(
+    manual_until: &mut Option<Instant>, released: &mut bool,
+    unmapped: [i16; 2], mapped: [i16; 2], reported_at: Option<Instant>, now: Instant,
+) -> bool {
+    if unmapped != [0, 0] || mapped != [0, 0] {
+        *manual_until = Some(now);
+        *released = false;
+        return false;
+    }
+    if manual_until.is_some() && !*released {
+        *manual_until = Some(now);
+        *released = true;
+        return false;
+    }
+    let Some(at) = reported_at.filter(|at| now.checked_duration_since(*at)
+        .is_some_and(|age| age < Duration::from_millis(20))) else { return false; };
+    if manual_until.is_some_and(|floor| at <= floor) { return false; }
+    *manual_until = None;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_physical_or_remapped_pair_wins_through_release() {
+        let at = Instant::now();
+        let t = |ms| at + Duration::from_millis(ms);
+        for (physical, mapped) in [([0,1],[0,0]), ([0,0],[-1,0]), ([7,-9],[3,4])] {
+            let (mut until, mut released) = (None, true);
+            let mut ok = |p, m, report, now| allow_native_right(&mut until, &mut released,
+                p, m, report, now);
+            assert!(!ok(physical, mapped, Some(t(1)), t(1)));
+            assert!(!ok([0;2], [0;2], Some(t(2)), t(2)), "release itself is not aim");
+            assert!(!ok([0;2], [0;2], Some(t(2)), t(3)), "cached motion is not new");
+            assert!(ok([0;2], [0;2], Some(t(4)), t(4)));
+            assert!(!ok([0;2], [0;2], None, t(5)));
+            assert!(!ok([0;2], [0;2], Some(t(6)), t(5)));
+            assert!(!ok([0;2], [0;2], Some(t(5)), t(25)), "original 20ms age is exclusive");
+        }
+    }
     #[test]
     fn same_packet_axes_are_not_the_calibrated_read() {
         let mut packet = [0u8;64];

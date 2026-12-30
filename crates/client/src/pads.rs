@@ -7234,6 +7234,8 @@ mod platform {
         native_source_gate: super::NativeSourceGate,
         native_receipt_owner: super::NativeReceiptOwner,
         native_axis_gate: super::NativeAxisGate,
+        odin_right_manual: Option<Instant>,
+        odin_right_released: bool,
         native_dpad_gate: super::NativeDpadGate,
         native_touch_gate: super::NativeTouchGate,
         gp: Gp,
@@ -8021,6 +8023,8 @@ mod platform {
                         native_source_gate: Default::default(),
                         native_receipt_owner: Default::default(),
                         native_axis_gate: Default::default(),
+                        odin_right_manual: None,
+                        odin_right_released: true,
                         native_dpad_gate: Default::default(),
                         native_touch_gate: Default::default(),
                         gp,
@@ -8710,8 +8714,20 @@ mod platform {
                         let gyro_live = o.gyro_output_aim.admit_scoped_live(
                             o.gyro_scope.is_some(), current_scope, fresh, trigger,
                         );
+                        // The explicit Odin native game route owns this same calibrated
+                        // controller. A manual vector (including a bound touch/remap)
+                        // wins as a pair; its release must not replay prior motion.
+                        let odin_right = odin_session && native_gyro_output
+                            && (o.deck_proof_required && deck_ready || pair.bound_primary(o.kernel_input.as_deref()))
+                            && gyro_config.is_some_and(|c| c.behavior == super::gyro::GyroBehavior::AsRightStick)
+                            && (scoped_tuning.is_some_and(|t| t.gyro_mode == super::ScopedGyroMode::AsRightStick)
+                                || game_cfg.as_ref().is_some_and(|g| g.gyro_behavior == super::ScopedGyroMode::AsRightStick));
+                        let allow_right = !odin_right || super::odin_gyro::analog_consumer::allow_native_right(
+                            &mut o.odin_right_manual, &mut o.odin_right_released,
+                            [untuned_physical_base.rx, untuned_physical_base.ry], [base.rx, base.ry],
+                            report.map(|stamp| stamp.received_at), Instant::now());
                         let mut vstate = base;
-                        if gyro_live
+                        if gyro_live && allow_right
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
                         {
                             super::apply_gyro_projection(output, &mut vstate);
