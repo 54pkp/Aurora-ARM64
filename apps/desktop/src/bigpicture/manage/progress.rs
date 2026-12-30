@@ -280,6 +280,7 @@ fn observe_lifecycle(
 enum MeterAxis {
     Payload,
     Disk,
+    PostWireDisk,
 }
 
 type BytePair = (u64, u64);
@@ -306,7 +307,7 @@ struct ReceiptWatermark {
     target: Option<std::path::PathBuf>,
     stage: u8,
     label: &'static str,
-    last: [Option<BytePair>; 2],
+    last: [Option<BytePair>; 3],
     last_received: Option<u64>,
 }
 
@@ -327,7 +328,7 @@ impl ReceiptWatermark {
             return ReceiptReadout { label: self.label, bytes: None, received: None, stale_stage: true };
         }
         if sample.stage != self.stage {
-            self.last = [None; 2];
+            self.last = [None; 3];
             self.last_received = None;
         }
         self.stage = sample.stage;
@@ -339,7 +340,10 @@ impl ReceiptWatermark {
                 return None;
             }
             let done = done.min(total);
-            if axis == MeterAxis::Payload && self.last_received.is_some_and(|old| done < old) {
+            if (axis == MeterAxis::Payload && self.last_received.is_some_and(|old| done < old))
+                || (axis == MeterAxis::PostWireDisk
+                    && sample.received.zip(self.last_received).is_some_and(|(wire, old)| wire < old))
+            {
                 return None;
             }
             let last = &mut self.last[axis as usize];
@@ -402,11 +406,38 @@ fn observe_move_receipt(ctx: &egui::Context, key: egui::Id,
     })
 }
 
+// The wire total can be complete while the same job is still writing files.
+// Use its separately measured disk counter, not a completed wire progress
+// bar. A zero instantaneous speed does not erase known unfinished disk work.
+fn post_wire_disk(metrics: TransferReadback) -> Option<(&'static str, Option<BytePair>)> {
+    if metrics.network.remaining() != Some(0) {
+        return None;
+    }
+    let label = match metrics.phase {
+        TransferActivity::DiskWrite => transfer_activity(metrics.phase),
+        TransferActivity::Waiting if metrics.disk.remaining().is_some_and(|left| left > 0) => {
+            transfer_activity(TransferActivity::Finishing)
+        }
+        _ => return None,
+    };
+    Some((label, metrics.disk.total.map(|total| (metrics.disk.done, total))))
+}
+
 // Only called with the already admitted NativeQueueFrame observation.
 // The underlying phase orders the job even when the readback shows a real
 // pause or offline overlay. Its byte meter never substitutes disk for wire.
 fn managed_download_sample(status: &DownloadStatus, observed: TransferReadback) -> Option<ReceiptSample> {
     use DownloadPhase::*;
+    if status.phase == Downloading
+        && let Some((label, disk)) = post_wire_disk(observed)
+    {
+        return Some(ReceiptSample {
+            stage: 3,
+            label,
+            meter: disk.map(|bytes| (MeterAxis::PostWireDisk, bytes)),
+            received: Some(observed.network.done),
+        });
+    }
     let payload = observed.network.total.map(|total| (MeterAxis::Payload, (observed.network.done, total)));
     let disk = observed.disk.total.map(|total| (MeterAxis::Disk, (observed.disk.done, total)));
     let reuse_only = payload.is_none() && observed.network.done == 0 && observed.reused_bytes > 0;
@@ -584,6 +615,9 @@ impl Summary {
             return Some(Self::Transfer("Verifying files…", (d.disk_done, d.disk_total)));
         }
         if let Some(TransferPresentation::Observed(metrics)) = transfer {
+            if let Some((label, disk)) = post_wire_disk(metrics) {
+                return Some(Self::Transfer(label, disk.unwrap_or((0, 0))));
+            }
             let label = transfer_activity(metrics.phase);
             return Some(match metrics.phase {
                 TransferActivity::Failed => Self::Incomplete,
@@ -2260,6 +2294,45 @@ mod w52_receipt_tests {
         d.phase = Done;
         assert!(sample(&d).is_none());
     }
+    #[test]
+    fn w52_m28j_finished_wire_does_not_hide_unfinished_disk() {
+        use std::path::Path;
+        let target = Some(Path::new("/fixture/game"));
+        let mut floor = ReceiptWatermark::default();
+        let mut d = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            downloaded: 90, download_total: 100, speed: 9,
+            disk_done: 200, disk_total: 400, disk_speed: 5,
+            ..Default::default()
+        };
+        let read = |d: &DownloadStatus, online| client::download::transfer_readback(d, online, None);
+        let sample = |d: &DownloadStatus| managed_download_sample(d, read(d, true)).unwrap();
+        assert_eq!(floor.observe(17, target, sample(&d)).bytes, Some((90, 100)));
+
+        d.downloaded = 100;
+        let current = floor.observe(17, target, sample(&d));
+        assert_eq!(current.label, "Writing to disk");
+        assert_eq!(current.bytes, Some((200, 400)));
+        let summary = Summary::read(None, Some(&d), None, None,
+            Some(TransferPresentation::Observed(read(&d, true)))).unwrap();
+        assert_eq!(summary.progress_fraction(), Some(0.5));
+
+        d.disk_speed = 0;
+        d.disk_done = 250;
+        let stalled = floor.observe(17, target, sample(&d));
+        assert_eq!(stalled.label, transfer_activity(TransferActivity::Finishing));
+        assert_eq!(stalled.bytes, Some((250, 400)));
+        assert!(post_wire_disk(read(&d, false)).is_none());
+
+        d.disk_total = 0;
+        d.disk_speed = 5;
+        let unknown_disk = floor.observe(17, target, sample(&d));
+        assert_eq!(unknown_disk.bytes, None);
+        assert_eq!(unknown_disk.received, Some(100));
+        d.phase = DownloadPhase::Finishing;
+        assert_eq!(floor.observe(17, target, sample(&d)).bytes, None);
+    }
+
     #[test]
     fn w52_m16b_unknown_wire_and_real_pause_keep_the_same_job_watermark() {
         use std::path::Path;
