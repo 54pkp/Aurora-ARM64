@@ -1890,6 +1890,54 @@ fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead
         requested || policy_locked, !policy_locked, action)
 }
 
+// The reader receives only fixed public settings captions, never a
+// notification body, account/provider name, game title, preview or value.
+fn public_notification_reader_description(key: &str, launcher: bool) -> Option<String> {
+    if let Some((event,channel))=NOTIFICATION_PAIR_KEYS.iter().enumerate()
+        .find_map(|(event,keys)|keys.iter().position(|candidate|*candidate==key).map(|channel|(event,channel))) {
+        let title=if launcher && event==1 { controller_connection_title() }
+            else { event_matrix_title(event).to_owned() };
+        let channel=match channel {0=>t!("Pop-ups"),1=>t!("Play sound"),2=>t!("While playing"),_=>return None};
+        return Some(format!("{title}, {channel}"));
+    }
+    Some(match key {
+        "notif-quiet"=>t!("Do Not Disturb"),
+        "notif-chat"=>t!("Allow chat pop-ups"),
+        "notif-steam"=>t!("Steam notifications"),
+        "notif-open-inbox"=>t!("Open notifications"),
+        _=>return None,
+    }.to_owned())
+}
+
+// Publish a single selected static label under the existing per-pass bounded
+// map. Focus's real hit/clip/enabled check is still the only offer authority.
+fn register_notification_reader_description(ctx: &egui::Context, rows: &[Row], focus: Option<Id>, launcher: bool) {
+    if ctx.viewport_id()!=egui::ViewportId::ROOT {return;}
+    let labels: Vec<_>=focus.into_iter().flat_map(|id|rows.iter().filter_map(move |row|{
+        let key=match row {
+            Row::Toggle{key,enabled:true,..}|Row::Button{key,..}=>key,
+            _=>return None,
+        };
+        (Id::unique(("bp-set-row",NOTIFICATIONS,key.as_str()))==id)
+            .then(||public_notification_reader_description(key,launcher)).flatten().map(|label|(id,label))
+    })).collect();
+    let labels=if labels.len()==1 {labels}else{Vec::new()};
+    let key=Id::new(("w50-reader-accessibility-labels",ctx.viewport_id()));
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    ctx.data_mut(|d|d.insert_temp(key,(frame,pass,labels)));
+}
+
+#[test]
+fn w52_m24g_notification_reader_description_is_static_and_rejects_private_keys() {
+    assert!(public_notification_reader_description("notif-achievements-sound",true).is_some());
+    assert!(public_notification_reader_description("notif-chat-room-toast",true).is_some());
+    assert!(public_notification_reader_description("notif-open-inbox",true).is_some());
+    for key in ["notif-account-6-4","notif-app-private-fixture","notif-preview","chat-message-body","password"] {
+        assert!(public_notification_reader_description(key,true).is_none());
+    }
+}
+
 pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     flags: AppFlags, download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
@@ -1998,6 +2046,8 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
         });
     }
     bind_notif_gestures(&mut rows, (!retired_picker).then_some(gesture));
+    // No configuration edit or notification business is involved.
+    register_notification_reader_description(ctx,&rows,bp.focus.current,launcher);
     rows
 }
 

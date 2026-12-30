@@ -4697,6 +4697,22 @@ impl BtParkedFocus {
         }
     }
 
+    fn source_row(&self) -> &BtPresentedRow {
+        match self { Self::Row(row) | Self::Pair(row, _) | Self::Discovery { row, .. } => row }
+    }
+
+    // A terminal pair return may briefly land on a current row before the
+    // worker retires its cache. Keep that original session's revocation fence
+    // across the next waiting frame, not a weaker address-only park.
+    fn same_focus_object(&self, origin: &BtPresentedRow) -> bool {
+        match (self.source_row(), origin) {
+            (BtPresentedRow::Device(old), BtPresentedRow::Device(new)) =>
+                old.controller == new.controller && old.target.same_object(&new.target)
+                    && (!old.target.paired || new.target.paired),
+            _ => self.source_row().id() == origin.id(),
+        }
+    }
+
     fn live_at(&self, now: Instant) -> bool {
         self.current().is_some()
             && !matches!(self, Self::Discovery { until, .. } if now >= *until)
@@ -4858,7 +4874,13 @@ fn publish_bluetooth_discovery_rows(bp: &mut BigPicture, ctx: &egui::Context, vi
             } else if waiting {
                 if !pressed {
                     let mut origins = old.rows.iter().filter(|r| r.id() == current && !matches!(r, BtPresentedRow::Scan(_)));
-                    parked = origins.next().filter(|_| origins.next().is_none()).cloned().map(BtParkedFocus::Row);
+                    if let Some(origin) = origins.next().filter(|_| origins.next().is_none()) {
+                        parked = match previous.parked.as_ref().filter(|prior| prior.same_focus_object(origin)) {
+                            Some(prior) if prior.live_at(now) => Some(prior.clone()),
+                            Some(_) => None, // a retired pair cannot become a weaker generic row
+                            None => Some(BtParkedFocus::Row(origin.clone())),
+                        };
+                    }
                 }
             } else {
                 // Only a genuine fresh group promotion may retain logical
@@ -9237,6 +9259,12 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
         bound.owns_session(session) && bound.current_parent(bp)
             && bp.focus.current.is_some_and(|id| id == bound.ticket.id()
                 || (origin != bt_forget_refresh_origin() && id == origin)));
+    // An explicit Back may have cancelled a waiting, prompt-less session.
+    // Its next real ROOT render owns the parked return and cleanup, not a
+    // duplicate Back in the same batch.
+    if !session.active() && owns_focus && session.failure() == Some(bluez_manager::BtNativeFailure::Cancelled) {
+        return true;
+    }
     let prompt = session.visible_prompt();
     if bp.settings.bt_pair_modal.as_ref().is_some_and(|modal|
         modal.review.editor_back_pending && prompt.as_ref().is_some_and(|p| p.id == modal.prompt.id))
@@ -9272,6 +9300,24 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     }
     if let Some(prompt) = prompt {
         session.answer_cancelled(prompt.id);
+    }
+    // Context-free Back cannot publish the same-object focus park. Leave
+    // only this cancelled exact session/origin to the next real root paint,
+    // which uses restore_closed_bt_pair before ordinary inventory refresh.
+    // No live prompt/permission survives cancellation.
+    let deferred_origin = (active && owns_focus && !session.target_retired()).then(|| {
+        bp.settings.bt_pair_origin.as_ref().filter(|bound| bound.owns_session(session)
+            && bound.current_parent(bp)).map(|bound| bound.ticket.id())
+    }).flatten();
+    if let Some(old_row) = deferred_origin {
+        session.cancel();
+        bp.osk.reset_focus();
+        // For a prompt-less wait and missing cache, keep the exact old
+        // logical origin until the paint parks it on Refresh. Never guess
+        // another device or consume the Back edge as a fresh A.
+        let landing = if !shown && origin == bt_forget_refresh_origin() { old_row } else { origin };
+        restore_bt_pair_origin(bp, landing);
+        return true;
     }
     bp.settings.cancel_bt_pair();
     if active {
@@ -11906,10 +11952,20 @@ mod wave8_settings_tests {
         assert!(cancel_pair_back(&mut bp));
         assert_eq!(answer.try_recv(), Ok(BtPairDecision::Reject));
         assert_eq!(session.failure(), Some(bluez_manager::BtNativeFailure::Cancelled));
-        assert!(bp.settings.bt_pair_modal.is_none());
-        assert!(bp.settings.bt_pair_origin.is_none());
+        assert!(!session.active());
+        assert!(session.visible_prompt().is_none());
+        assert!(bp.settings.bt_pair_origin.is_some(), "paint must own the exact return park");
         assert_eq!(bp.focus.current, Some(origin));
         assert_eq!(bp.settings.rows_paused, Some(origin));
+        let ctx=egui::Context::default();
+        let mut output=ctx.run_ui(egui::RawInput {focused:true,..Default::default()},|ui| {
+            bp.focus.begin(ui,None,false);
+            assert!(restore_closed_bt_pair(&mut bp,&ctx,&session,scope,true,at));
+            bp.settings.cancel_bt_pair();
+        });
+        output.textures_delta.clear();
+        assert!(bp.settings.bt_pair_modal.is_none());
+        assert!(bp.settings.bt_pair_origin.is_none());
     }
 
     #[test]
@@ -11938,7 +11994,7 @@ mod wave8_settings_tests {
         assert_ne!(old.id(), next.id());
 
         for case in ["same", "gone", "duplicate", "replaced", "controller", "stale", "other_scope", "moved",
-            "retired_before_close", "retired_after_parking"] {
+            "retired_before_close", "retired_after_parking", "explicit_back", "explicit_back_retired"] {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
@@ -11948,11 +12004,19 @@ mod wave8_settings_tests {
             bp.settings.bt_pair_origin = Some(BtPairOrigin::new(old.clone(), scope, &session));
             if case == "retired_before_close" {
                 session.retire_target();
-            } else if case != "retired_after_parking" {
+            } else if !matches!(case,"retired_after_parking" | "explicit_back" | "explicit_back_retired") {
                 session.cancel(); // Worker failure before a prompt was ever drawn.
             }
             let return_from = if case == "moved" { Id::unique("another-bluetooth-row") } else { old.id() };
             restore_modal_origin(&mut bp, return_from);
+            if matches!(case,"explicit_back" | "explicit_back_retired") {
+                bp.settings.bt_pair_session = Some(session.clone());
+                assert!(cancel_pair_back(&mut bp), "explicit B edge belongs to current pairing");
+                assert!(!session.active());
+                assert!(bp.settings.bt_pair_origin.is_some(), "ROOT paint still owns the exact park");
+                assert_eq!(bp.focus.current, Some(old.id()), "missing cache must not lose the original before paint");
+                assert!(cancel_pair_back(&mut bp), "repeated B before paint cannot pop parent");
+            }
 
             let mut close_frame = None;
             let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
@@ -11960,6 +12024,7 @@ mod wave8_settings_tests {
                 close_frame = Some(ctx.cumulative_frame_nr());
                 assert_eq!(restore_closed_bt_pair(&mut bp, &ctx, &session, scope, false, at),
                     case != "moved");
+                if matches!(case,"explicit_back" | "explicit_back_retired") { bp.settings.cancel_bt_pair(); }
             });
             output.textures_delta.clear();
             let publication_key = Id::unique(("bp-bt-presented-root", scope.viewport));
@@ -11991,7 +12056,7 @@ mod wave8_settings_tests {
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
             });
             waiting.textures_delta.clear();
-            if case == "retired_after_parking" {
+            if matches!(case,"retired_after_parking" | "explicit_back_retired") {
                 session.retire_target();
             }
 
@@ -12018,7 +12083,7 @@ mod wave8_settings_tests {
                 publish_bluetooth_rows(&mut bp, &ctx, visit.clone(), false);
             });
             output.textures_delta.clear();
-            let expected = if case == "same" { next.id() } else { bt_forget_refresh_origin() };
+            let expected = if matches!(case,"same" | "explicit_back") { next.id() } else { bt_forget_refresh_origin() };
             assert_eq!(bp.focus.current, Some(expected), "{case}");
             assert!(!bp.focus.controller_press_on(next.id()), "{case}");
         }

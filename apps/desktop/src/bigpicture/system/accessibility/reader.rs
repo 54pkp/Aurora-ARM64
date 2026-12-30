@@ -1235,6 +1235,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24g_nested_cover_and_reflow_announces_only_retained_public_parent() {
+        use crate::bigpicture::focus_arbitrator::{FocusArbitratorState,FocusEvent,ForegroundLayer};
+        let ctx=egui::Context::default();
+        let mut state=Mailbox::default();
+        let mut sink=FakeOutput::default();
+        let mut stack=FocusArbitratorState::new();
+        let en=i18n::Lang::English;
+        let now=Instant::now();
+        state.configure(on(),en);
+        accept_probe(&mut state,now,en);
+        let parent=focus::Scope{owner:1,login:2,visit:3,layer:focus::Layer::Menu};
+        stack.apply_event(FocusEvent::OpenLeftMenu);
+        retained_focus(&ctx,&mut state,now,Some((parent,"safe-parent","Public parent")));
+        let speaking=ready(&mut state,now,en);
+        assert!(sink.handoff(&state,&speaking,en));
+        // Same static semantic row after scale/time repaint must not enqueue.
+        retained_focus(&ctx,&mut state,now+Duration::from_millis(20),Some((parent,"safe-parent","Public parent")));
+        assert!(state.pending.is_none());
+        stack.apply_event(FocusEvent::OpenModal);
+        retained_focus(&ctx,&mut state,now,None);
+        stack.apply_event(FocusEvent::OpenOsk);
+        retained_focus(&ctx,&mut state,now,None);
+        assert!(!state.can_output(speaking.generation,en));
+        assert!(state.pending.is_none());
+        state.finish_output(speaking.generation,en,Some(false));
+        assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::ModalDialog);
+        retained_focus(&ctx,&mut state,now,None);
+        assert!(matches!(state.next_work(now+FOCUS_SETTLE,en),Work::Idle));
+        assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::LeftSteamMenu);
+        retained_focus(&ctx,&mut state,now,Some((parent,"safe-parent","Public parent")));
+        let returned=ready(&mut state,now,en);
+        assert!(sink.handoff(&state,&returned,en));
+        state.finish_output(returned.generation,en,Some(true));
+        assert_eq!(sink.0,[("Public parent".to_owned(),en),("Public parent".to_owned(),en)]);
+        // Another account/lock loss while the returned focus is queued must
+        // retire it and never replay a private or old-session label.
+        let other=focus::Scope{owner:8,login:9,..parent};
+        retained_focus(&ctx,&mut state,now,Some((other,"safe-parent","Public parent")));
+        retained_focus(&ctx,&mut state,now,None);
+        assert!(matches!(state.next_work(now+FOCUS_SETTLE,en),Work::Idle));
+        assert_eq!(sink.0.len(),2);
+    }
+
+    #[test]
     fn w52_reader_latest_focus_preempts_active_output_and_coalesces_replacements() {
         let ctx = egui::Context::default();
         let mut state = Mailbox::default();

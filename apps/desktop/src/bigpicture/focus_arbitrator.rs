@@ -835,6 +835,22 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24g_nested_private_cover_restores_unique_parent_then_base() {
+        let mut state=FocusArbitratorState::new();
+        state.apply_event(FocusEvent::OpenLeftMenu);
+        state.apply_event(FocusEvent::OpenModal);
+        state.apply_event(FocusEvent::OpenOsk);
+        state.reconcile_modal_owner(true,true);
+        state.reconcile_modal_owner(true,true);
+        assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase,
+            ForegroundLayer::LeftSteamMenu,ForegroundLayer::ModalDialog,ForegroundLayer::OnScreenKeyboard]);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::ModalDialog);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::LeftSteamMenu);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::LauncherBase);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer,ForegroundLayer::LauncherBase);
+    }
+
+    #[test]
     fn w41_reclaimed_shared_modal_osk_and_side_drawer_do_not_restore_retired_duplicates() {
         for (first, second, first_layer, second_layer) in [
             (FocusEvent::OpenModal, FocusEvent::OpenOsk,

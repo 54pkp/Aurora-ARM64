@@ -283,6 +283,7 @@ impl StorageCopyRow {
         Id::unique(("bp-set-row", STORAGE, self.row_key().as_str()))
     }
 
+    #[cfg(test)]
     pub(super) fn same_card(&self, current: &Self) -> bool {
         self.app_id == current.app_id && self.install_dir == current.install_dir
             && self.volume.volume().zip(current.volume.volume())
@@ -484,6 +485,38 @@ impl StorageRootFocusRows {
         }
         self.selected_tab()
     }
+    // A bookmark is position within the projected game cards, not an
+    // action index among capacity, sort, eject, refresh or other controls.
+    pub(super) fn copy_rank(&self, id: Id) -> Option<usize> {
+        if !self.contains(id) { return None; }
+        self.copies.iter().position(|copy| copy.row == id)
+    }
+
+    // This only chooses focus from the new projection. In particular, a
+    // match by game after a move/remount is not a match for the old copy.
+    pub(super) fn copy_return_focus(&self, old: &StorageCopyRow, rank: Option<usize>) -> Option<Id> {
+        let valid = |copy: &&StorageFocusCopy| self.contains(copy.row);
+        let mut exact = self.copies.iter().filter(valid).filter(|copy|
+            copy.app_id == old.app_id && copy.install_dir == old.install_dir
+                && old.volume.volume().is_some_and(|volume| volume.same_instance(&copy.volume)));
+        if let Some(copy) = exact.next().filter(|_| exact.next().is_none()) {
+            return Some(copy.row);
+        }
+
+        let mut game = self.copies.iter().filter(valid).filter(|copy| copy.app_id == old.app_id);
+        if let Some(copy) = game.next().filter(|_| game.next().is_none()) {
+            return Some(copy.row);
+        }
+
+        rank.and_then(|rank| self.copies.iter().enumerate()
+            // If the same AppID is ambiguous, do not pick whichever copy
+            // happens to sort first. Choose a different visible neighbor.
+            .filter(|(_, copy)| copy.app_id != old.app_id && self.contains(copy.row))
+            .min_by_key(|(index, _)| (index.abs_diff(rank), *index < rank))
+            .map(|(_, copy)| copy.row))
+            .or_else(|| self.selected_tab())
+    }
+
     pub(super) fn rendered_focus(&self,current:Option<Id>,rendered:&[Id])->Option<Id> {
         current.filter(|id|self.contains(*id)&&rendered.contains(id))
             .or_else(||self.selected_tab().filter(|id|rendered.contains(id)))
@@ -501,6 +534,9 @@ pub(super) struct StorageRootFocusVisit {
     blocked_frame:Option<u64>, held_pointer:bool, scroll_bits:u32,
 }
 impl StorageRootFocusVisit {
+    pub(super) fn key(ctx: &egui::Context) -> Id {
+        Id::unique(("w50-storage-root-focus-visit", ctx.viewport_id()))
+    }
     #[cfg(test)]
     pub(super) fn advance(prior:Option<&Self>, frame:u64,scope:StorageRootFocusScope,
         rows:StorageRootFocusRows, primary_down:bool, primary_edge:bool)->(Self,bool,bool) {
@@ -2602,6 +2638,89 @@ mod tests {
             key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
             checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
         StorageRootFocusRows::from_rows(&rows)
+    }
+
+    #[test]
+    fn m24g_storage_manage_return_tracks_game_after_resort_and_mount_loss() {
+        let at = Instant::now();
+        let original = root_focus_volume("/fixture/original", 7, at);
+        let old = root_focus_copy(&original, 42, "Edited game");
+        let before = root_focus_rows(&original, &[original.clone()], &[
+            root_focus_copy(&original, 40, "First"),
+            old.clone(),
+            root_focus_copy(&original, 45, "Next"),
+        ]);
+        let rank = before.copy_rank(old.row_id());
+        assert_eq!(rank, Some(1));
+
+        let now = at + Duration::from_millis(1);
+        let current = VolumeKey { receipt: now, ..original.clone() };
+        let same = root_focus_copy(&current, 42, "Edited game");
+        let second_copy = root_focus_copy(&current, 42, "Other copy");
+        let sorted = root_focus_rows(&current, &[current.clone()], &[
+            root_focus_copy(&current, 45, "Next"), second_copy, same.clone(),
+        ]);
+        assert_ne!(old.row_id(), same.row_id());
+        assert_eq!(sorted.copy_return_focus(&old, rank), Some(same.row_id()));
+
+        let available = root_focus_volume("/fixture/available", 8, now);
+        let moved = root_focus_copy(&available, 42, "Edited game");
+        let neighbor = root_focus_copy(&available, 45, "Neighbor");
+        let another = root_focus_copy(&available, 46, "Another");
+        let after = root_focus_rows(&available, &[available.clone()], &[
+            neighbor.clone(), another.clone(), moved.clone(),
+        ]);
+        assert_eq!(after.copy_return_focus(&old, rank), Some(moved.row_id()));
+        assert!(!old.same_card(&moved), "focus doesn't transfer operation provenance");
+
+        let replacement = root_focus_volume("/fixture/original", 9, now);
+        let replaced_copy = root_focus_copy(&replacement, 42, "Edited game");
+        let second_replaced = root_focus_copy(&replacement, 42, "Other copy");
+        let nearest = root_focus_copy(&replacement, 45, "Next");
+        let replaced = root_focus_rows(&replacement, &[replacement.clone()], &[
+            replaced_copy.clone(), second_replaced, nearest.clone(),
+        ]);
+        assert!(!old.same_card(&replaced_copy));
+        assert_eq!(replaced.copy_return_focus(&old, rank), Some(nearest.row_id()));
+        assert_eq!(replaced.copy_return_focus(&old, None), Some(replacement.tab_id()));
+
+        let neighbors = root_focus_rows(&available, &[available.clone()], &[neighbor, another.clone()]);
+        assert_eq!(neighbors.copy_return_focus(&old, rank), Some(another.row_id()));
+        assert_eq!(StorageRootFocusRows::default().copy_return_focus(&old, rank), None);
+    }
+
+    #[test]
+    fn m24g_storage_return_quarantines_old_contact_at_both_text_scales() {
+        let now = Instant::now();
+        let original = root_focus_volume("/fixture/gone", 9, now);
+        let current = root_focus_volume("/fixture/available", 10, now);
+        let old = root_focus_copy(&original, 42, "Original");
+        let moved = root_focus_copy(&current, 42, "Moved");
+        let scope = StorageRootFocusScope { visit: 2, opened: 3, owner: Some(11),
+            login: 15, connection: Some(18), viewport: egui::ViewportId::ROOT };
+        let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 360.0));
+        for scale in [1.0f32, 1.5] {
+            let cards = std::collections::HashMap::from([(moved.row_id(), StorageCopyCard {
+                copy: moved.clone(), title: "Long Volume Label ".repeat(12),
+                total: "0 free: full drive".into(), facts: vec![],
+            })]);
+            let projected = root_focus_rows(&current, &[current.clone()], &[moved.clone()])
+                .with_current_layout(&cards, clip, 0.0, 700.0, 0.0, scale, scale,
+                    (scale * 100.0) as u8, false, 1.0);
+            assert_eq!(projected.copy_return_focus(&old, Some(0)), Some(moved.row_id()));
+            let (visit, blocked, changed) = StorageRootFocusVisit::advance(
+                None, 1, scope, projected.clone(), true, true);
+            assert!(blocked && changed);
+            let (visit, blocked, _) = StorageRootFocusVisit::advance(
+                Some(&visit), 2, scope, projected.clone(), false, true);
+            assert!(blocked, "old contact release remains fenced");
+            let (visit, blocked, _) = StorageRootFocusVisit::advance(
+                Some(&visit), 3, scope, projected.clone(), false, false);
+            assert!(!blocked);
+            let (_, blocked, _) = StorageRootFocusVisit::advance(
+                Some(&visit), 4, scope, projected, true, true);
+            assert!(!blocked, "fresh input after neutral is available");
+        }
     }
 
     #[test]

@@ -3589,8 +3589,8 @@ fn presented_storage_volume<'a>(
     // Keep the existing read-only copy return on its mount while its origin
     // is still pending. The exact receipt and copy checks in the host remain.
     let returning = bp.settings.storage_copy_return.as_ref()
-        .filter(|(owner, _)| scope.owner == Some(*owner) && scope.login != 0)
-        .and_then(|(_, copy)| copy.volume.volume());
+        .filter(|origin| origin.matches(scope))
+        .and_then(|origin| origin.copy.volume.volume());
     choose_presented_storage_volume(keys, returning.or(intent.as_ref()), preferred, painted)
 }
 
@@ -5761,6 +5761,7 @@ pub(super) fn enter_storage_details(
     let parent = StorageDetailParent {
         selected,
         copy: None,
+        copy_rank: None,
         row_index: old_index,
         pos: finite(scroll.pos),
         target: finite(scroll.target),
@@ -5853,11 +5854,15 @@ pub(super) fn inspect_storage_copy(
         }
     } else if copy.volume.volume().is_some_and(|volume|
         storage_root_selection_current(bp, f, ctx, volume))
-        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), copy.volume.clone())
-        && let Some(parent) = bp.settings.storage_detail_parent.as_mut()
     {
-        parent.copy = Some(copy);
-        ctx.request_repaint();
+        let rank = storage_copy_rank(bp, f, ctx, &copy);
+        if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), copy.volume.clone())
+            && let Some(parent) = bp.settings.storage_detail_parent.as_mut()
+        {
+            parent.copy_rank = rank;
+            parent.copy = Some(copy);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -5936,12 +5941,45 @@ pub(super) fn storage_shortcut_capabilities(
     storage_shortcut_source(bp, f, ctx, copy).map_or((false, false), |(_, can_move)| (true, can_move))
 }
 
-#[derive(Clone)]
-struct StorageShortcutReturn {
-    owner: model::SteamId, login: u64, copy: storage_details::StorageCopyRow, pos: f32, target: f32,
+pub(super) struct StorageCopyReturn {
+    owner: model::SteamId,
+    login: u64,
+    copy: storage_details::StorageCopyRow,
+    rank: Option<usize>,
+    pos: f32,
+    target: f32,
 }
-fn storage_shortcut_return_key(ctx: &egui::Context) -> Id {
-    Id::unique(("w32-storage-shortcut-return", ctx.viewport_id()))
+
+impl StorageCopyReturn {
+    fn matches(&self, scope: storage_details::StorageRootFocusScope) -> bool {
+        self.owner != 0 && self.login != 0
+            && scope.owner == Some(self.owner) && scope.login == self.login
+    }
+}
+
+#[test]
+fn m24g_storage_return_requires_current_signed_in_owner_and_login() {
+    let key = test_volume_key("/fixture/original", 7, Instant::now());
+    let copy = storage_details::StorageCopyRow {
+        volume: storage_details::ReadOnlyLibrarySelection::from_volume(&key),
+        app_id: 42, install_dir: key.root.join("Fixture"),
+    };
+    let origin = StorageCopyReturn { owner: 11, login: 15, copy, rank: Some(2), pos: 800.0, target: 820.0 };
+    let scope = storage_details::StorageRootFocusScope { visit: 1, opened: 2,
+        owner: Some(11), login: 15, connection: Some(18), viewport: egui::ViewportId::ROOT };
+    assert!(origin.matches(scope));
+    assert!(!origin.matches(storage_details::StorageRootFocusScope { login: 16, ..scope }));
+    assert!(!origin.matches(storage_details::StorageRootFocusScope { owner: Some(12), ..scope }));
+    assert!(!origin.matches(storage_details::StorageRootFocusScope { owner: None, ..scope }));
+    assert!(!origin.matches(storage_details::StorageRootFocusScope { login: 0, ..scope }));
+}
+
+fn storage_copy_rank(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    copy: &storage_details::StorageCopyRow) -> Option<usize> {
+    let scope = storage_volume_visit(bp, f, ctx);
+    ctx.data(|d| d.get_temp::<storage_details::StorageRootFocusVisit>(
+        storage_details::StorageRootFocusVisit::key(ctx)))
+        .and_then(|prior| prior.prior_rows(scope, ctx.cumulative_frame_nr())?.copy_rank(copy.row_id()))
 }
 
 fn storage_mount_matches(key: &storage_details::VolumeKey,
@@ -5973,6 +6011,7 @@ pub(super) fn open_storage_shortcut_review(
         || login == 0 || login != f.app.state.launch_epoch { return false; }
     let Some((game, can_move)) = storage_shortcut_source(bp, f, ctx, &copy) else { return false; };
     if moving && !can_move || !storage_exact_mount_current(ctx, &copy) { return false; }
+    let rank = storage_copy_rank(bp, f, ctx, &copy);
     let (pos, target) = { let scroll = bp.scroller("rows"); (scroll.pos, scroll.target) };
     let depth = bp.stack.len();
     bp.focus.take_press();
@@ -5996,54 +6035,57 @@ pub(super) fn open_storage_shortcut_review(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { bp.slot = Default::default(); } // only the proven unique primary copy
     bp.settings.storage_volume_view = copy.volume.volume().cloned();
-    bp.settings.storage_copy_return = Some((owner, copy.clone()));
-    let key = storage_shortcut_return_key(ctx);
-    ctx.data_mut(|data| data.insert_temp(key, StorageShortcutReturn { owner, login, copy, pos, target }));
+    bp.settings.storage_copy_return = Some(StorageCopyReturn { owner, login, copy, rank, pos, target });
     true
 }
 
-pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, owner: model::SteamId, login: u64,
-    ctx: &egui::Context, rows: &[Row]) {
-    let return_key = storage_shortcut_return_key(ctx);
-    let shortcut = ctx.data(|data| data.get_temp::<StorageShortcutReturn>(return_key));
-    let Some((who, old)) = bp.settings.storage_copy_return.as_ref() else {
-        ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
-        return;
-    };
-    if *who != owner || owner == 0 || bp.settings.section != STORAGE
-        || shortcut.as_ref().is_some_and(|r| r.owner != owner || r.login != login || login == 0 || r.copy != *old)
-    {
-        bp.settings.storage_copy_return = None;
-        ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
-        return;
-    }
-    // Reopening Settings starts a new scan/receipt, so find the same mount
-    // instance and exact copy in the current list, never reuse the old action.
-    if bp.settings.storage_cache.is_none() { return; }
-    let Some((_, old)) = bp.settings.storage_copy_return.take() else { return };
-    ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
-    let row = rows.iter().find_map(|row| match row {
-        Row::Button { act: Act::InspectStorageCopy(current), .. } if old.same_card(current) => Some(current.row_id()),
-        _ => None,
+// Consume a return only after the root takes input ownership and an actual
+// full-scan result is available. Preview/retained rows cannot settle it.
+pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
+    ctx: &egui::Context, projected: &storage_details::StorageRootFocusRows) -> bool {
+    let Some(origin) = bp.settings.storage_copy_return.as_ref() else { return false; };
+    let scope = storage_volume_visit(bp, f, ctx);
+    let valid = origin.matches(scope);
+    let ready = valid && storage_probe_state(ctx).is_some_and(|probe| {
+        let scan = probe.lock().unwrap_or_else(|e| e.into_inner());
+        let available = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+            .filter(|(receipt, _)| *receipt == scan.ticket).map(|(_, entries)| entries);
+        matches!(root_storage_state(&scan.phase, available), RootStorageState::Ready
+            | RootStorageState::Empty | RootStorageState::Failed)
     });
-    if let Some(id) = row {
-        bp.focus.redirect_direction(id);
-        bp.settings.last_focus = Some(id);
-        bp.settings.rows_paused = None;
-        if let Some(origin) = shortcut.filter(|r| r.copy == old) {
-            let scroll = bp.scroller("rows");
-            if origin.pos.is_finite() && origin.target.is_finite() {
-                scroll.pos = origin.pos.max(0.0);
-                scroll.target = origin.target.max(0.0);
-            }
-        }
-    } else {
-        let id = nav_id(STORAGE);
-        bp.focus.current = Some(id);
-        bp.settings.last_focus = Some(id);
-        bp.settings.last_row_index = None;
-        bp.settings.rows_paused = None;
+    if valid && !ready { return false; }
+    let Some(origin) = bp.settings.storage_copy_return.take() else { return false; };
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.settings.pending_step = None;
+    bp.settings.storage_return_expected = None;
+    bp.settings.storage_transition_focus = None;
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    let keep_volume = valid && origin.copy.volume.volume().zip(projected.selected.as_ref())
+        .is_some_and(|(old, selected)| old.same_instance(selected));
+    if keep_volume && let Some(selected) = projected.selected.as_ref() {
+        // Keep the user's original selected volume on subsequent frames too,
+        // not merely while this one-shot bookmark happened to be present.
+        remember_storage_volume_intent(ctx, scope, selected);
     }
+    if projected.selected.is_none() {
+        bp.settings.storage_volume_view = None;
+    }
+    let scroll = bp.scroller("rows");
+    if keep_volume && origin.pos.is_finite() && origin.target.is_finite() {
+        scroll.pos = origin.pos.max(0.0);
+        scroll.target = origin.target.max(0.0);
+    } else {
+        scroll.pos = 0.0;
+        scroll.target = 0.0;
+    }
+    let row = valid.then(|| projected.copy_return_focus(&origin.copy, origin.rank)).flatten();
+    let id = row.unwrap_or_else(|| nav_id(STORAGE));
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    ctx.request_repaint();
+    true
 }
 
 fn observed_storage_summary(entry: &StorageEntry) -> String {
@@ -7046,11 +7088,16 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
         && usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
             .is_some_and(|(at, entries)| observed_storage_copy(&copy, at, entries))
         && storage_manage_copy_is_current(bp, f, &copy)
+        && (!cfg!(target_os = "linux") || storage_exact_mount_current(ui.ctx(), &copy))
     {
         let owner = f.app.state.steam_id;
+        let login = f.app.state.launch_epoch;
         let id = copy.app_id;
+        let anchor = bp.settings.storage_detail_parent.as_ref().map(|parent| StorageCopyReturn {
+            owner, login, copy, rank: parent.copy_rank, pos: parent.pos, target: parent.target,
+        });
         if close_storage_details(bp) && open_storage_top_app(bp, id, f.now) {
-            bp.settings.storage_copy_return = Some((owner, copy));
+            bp.settings.storage_copy_return = anchor;
             ui.ctx().request_repaint();
         }
     }
@@ -7170,6 +7217,7 @@ const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 pub(super) struct StorageDetailParent {
     pub(super) selected: storage_details::ReadOnlyLibrarySelection,
     pub(super) copy: Option<storage_details::StorageCopyRow>,
+    copy_rank: Option<usize>,
     pub(super) row_index: Option<usize>,
     pub(super) pos: f32,
     pub(super) target: f32,
