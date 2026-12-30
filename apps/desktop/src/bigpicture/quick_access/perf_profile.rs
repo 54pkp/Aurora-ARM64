@@ -465,9 +465,105 @@ fn finite_fps_limits() -> Vec<FpsLimit> {
 }
 
 pub(super) fn nearest_fps_limit(limits: &[FpsLimit], fps: f32) -> Option<FpsLimit> {
+    if !fps.is_finite() { return None; }
     limits.iter().copied().filter_map(|limit| {
         Some((limit, (limit.as_u32()? as f32 - fps).abs()))
     }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(value, _)| value)
+}
+
+/// One authoritative, representable QAM cap. Panel Hz, launch receipts and
+/// transient UI history cannot supply a remembered preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FpsSelection {
+    selected: FpsLimit,
+    resume: FpsLimit,
+}
+
+impl FpsSelection {
+    fn new(selected: FpsLimit, remembered: Option<FpsLimit>, limits: &[FpsLimit]) -> Option<Self> {
+        let finite = |limit: FpsLimit| limit.as_u32().is_some() && limits.contains(&limit);
+        if selected != FpsLimit::Off && !finite(selected) { return None; }
+        let resume = [Some(selected), remembered, limits.last().copied()]
+            .into_iter().flatten().find(|&limit| finite(limit))?;
+        Some(Self { selected, resume })
+    }
+
+    fn enabled(self) -> bool { self.selected != FpsLimit::Off }
+
+    fn edit(self, rail: Option<FpsLimit>, disabled: Option<bool>, limits: &[FpsLimit]) -> Option<FpsLimit> {
+        let next = match (rail, disabled) {
+            // A single input intent owns the frame. Never persist two partial
+            // actions based on different snapshots of the same preference.
+            (Some(_), Some(_)) => return None,
+            (Some(cap), None) if self.enabled() && cap.as_u32().is_some() && limits.contains(&cap) => cap,
+            (None, Some(true)) if self.enabled() => FpsLimit::Off,
+            (None, Some(false)) if !self.enabled() => self.resume,
+            _ => return None,
+        };
+        (next != self.selected).then_some(next)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FpsToggleStamp {
+    frame: u64,
+    owner: egui::Id,
+    selection: FpsSelection,
+}
+
+impl FpsToggleStamp {
+    fn same_choice(self, other: Self) -> bool {
+        self.owner == other.owner && self.selection == other.selection
+    }
+}
+
+#[derive(Clone, Default)]
+struct FpsToggleHistory {
+    previous: Option<FpsToggleStamp>,
+    current: Option<FpsToggleStamp>,
+    contact: Option<FpsToggleStamp>,
+}
+
+impl FpsToggleHistory {
+    fn observe(&mut self, stamp: FpsToggleStamp, active: bool, press: bool, release: bool, down: bool) -> bool {
+        if self.current.is_none_or(|current| current.frame != stamp.frame) {
+            self.previous = self.current;
+        }
+        self.current = active.then_some(stamp);
+        let stable = active && self.previous.is_some_and(|before|
+            before.frame.checked_add(1) == Some(stamp.frame) && before.same_choice(stamp));
+        if !stable || self.contact.is_some_and(|before| !before.same_choice(stamp)) {
+            self.contact = None;
+        }
+        if press { self.contact = stable.then_some(stamp); }
+        let eligible = stable && (!release || self.contact.is_some_and(|before| before.same_choice(stamp)));
+        if release || (!down && !press) { self.contact = None; }
+        eligible
+    }
+}
+
+fn fps_toggle_choice_current(rows: &DrawerRows<'_>, app: Option<AppId>, scope: ProfileScope,
+    selection: FpsSelection) -> bool
+{
+    let ctx = rows.ui.ctx();
+    let (press, release, down) = rows.ui.input(|i|
+        (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down()));
+    let discard = ctx.will_discard();
+    ctx.data_mut(|data| {
+        let frame = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+            .and_then(|gate| gate.current);
+        let history = data.get_temp_mut_or_default::<FpsToggleHistory>(egui::Id::unique("qam-fps-toggle-choice"));
+        let Some(frame) = frame else {
+            *history = FpsToggleHistory::default();
+            return false;
+        };
+        let stamp = FpsToggleStamp {
+            frame: frame.number, owner: egui::Id::new((frame.owner, frame.profile, app, fps_scope_key(scope))),
+            selection,
+        };
+        history.observe(stamp, rows.active && rows.ui.is_enabled() && frame.input.eligible
+            && frame.profile.is_some() && !discard, press, release, down)
+    })
 }
 
 // Pair a configured cap with an independent, current compositor observation.
@@ -492,13 +588,8 @@ fn fps_and_observed_refresh(limit: FpsLimit, enabled: bool, refresh_mhz: Option<
     };
     // Preserve the reported millihertz rather than rounding up a lower
     // output ceiling. This is the panel mode, not measured renderer FPS.
-    let frac = mhz % 1000;
-    let hz = if frac == 0 {
-        format!("{} Hz", mhz / 1000)
-    } else {
-        let digits = format!("{frac:03}");
-        format!("{}.{} Hz", mhz / 1000, digits.trim_end_matches('0'))
-    };
+    let hz = super::perf_status::format_refresh_hz(mhz)
+        .unwrap_or_else(|| format!("{} Hz", t!("Unknown")));
     if enabled && limit.as_u32().is_some_and(|desired| desired * 1000 > mhz) {
         // Keep the selected cap and the rail at the desired value. A lower
         // display mode is a readout, never an edit or a limiter receipt.
@@ -5211,26 +5302,31 @@ impl Panel {
                 let idle_missing = running.is_none().then_some(output_mode.missing);
                 output_mode_note = Some(output_mode.caption());
                 let limits = finite_fps_limits();
-                let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
                 let scope_key = fps_scope_key(scope);
-                let remembered = self.store.remembered_fps(active_app).or_else(|| self.last_limited_fps.get(&scope_key).copied());
-                let chosen = current.or(remembered).or_else(|| limits.last().copied());
-                if let Some(chosen) = chosen {
-                    if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh, idle_missing) {
-                        self.last_limited_fps.insert(scope_key, next);
-                        if self.store.update_active(active_app, |p| p.fps_limit = next) {
-                            changed = true;
-                            remember_fps_rail_edit(rows.ui.ctx(), next);
-                        }
-                    }
-                    if let Some(disabled) = performance_scope_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
-                        FPS_TOGGLE_ICON, t!("Disable Frame Limit"), current.is_none())
+                // The persisted store is the sole restore authority, including
+                // a reset/reloaded profile whose remembered value is absent.
+                let remembered = self.store.remembered_fps(active_app);
+                if let Some(selection) = FpsSelection::new(profile.fps_limit, remembered, &limits) {
+                    let switch_current = fps_toggle_choice_current(rows, active_app, scope, selection);
+                    let rail = paired_fps_slider(rows, step, &limits, selection.resume,
+                        selection.enabled(), refresh, idle_missing);
+                    let toggle = performance_scope_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
+                        FPS_TOGGLE_ICON, t!("Disable Frame Limit"), !selection.enabled());
+                    if !scope_transition && let Some(next) = selection.edit(
+                        rail, toggle.filter(|_| switch_current), &limits)
+                        && self.store.active_scope(active_app) == scope
+                        && self.store.active_profile(active_app).fps_limit == selection.selected
+                        && self.store.remembered_fps(active_app) == remembered
+                        && self.store.update_active(active_app, |p| p.fps_limit = next)
                     {
-                        if disabled {
-                            self.last_limited_fps.insert(scope_key, chosen);
+                        // Mirror only the accepted store preference; never a
+                        // projected output ceiling or earlier UI scope.
+                        if let Some(cap) = self.store.remembered_fps(active_app) {
+                            self.last_limited_fps.insert(scope_key, cap);
                         }
-                        let next = if disabled { FpsLimit::Off } else { chosen };
-                        changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
+                        changed = true;
+                        if rail == Some(next) { remember_fps_rail_edit(rows.ui.ctx(), next); }
+                        rows.ui.ctx().request_repaint();
                     }
                 }
                 if live_scope && native_context.is_some_and(|context| Some(context.app) == active_app) {
@@ -7655,6 +7751,67 @@ mod uiw07_native_performance_tests {
         assert_eq!(panel.last_limited_fps.get(&Some(43)), Some(&FpsLimit::Fps90));
         panel.observe_live_context(LiveProfileContext::new(8, 19, Some(43), 5));
         assert!(panel.last_limited_fps.is_empty());
+    }
+
+    #[test]
+    fn w52_fps_restore_uses_only_active_persisted_scope_and_supported_finite_stops() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        let mut store = ProfileStore::default();
+        let view = |s: &ProfileStore, app| FpsSelection::new(s.active_profile(app).fps_limit,
+            s.remembered_fps(app), &limits).unwrap();
+        let select = |s: &mut ProfileStore, app, cap| { s.update_active(app, |p| p.fps_limit=cap); };
+        select(&mut store, None, Fps90);
+        select(&mut store, None, Off);
+        assert!(store.set_per_game_enabled(41, true));
+        assert!(store.set_per_game_enabled(42, true));
+        select(&mut store, Some(41), Fps40); select(&mut store, Some(41), Off);
+        select(&mut store, Some(42), Fps60); select(&mut store, Some(42), Off);
+        for (app, expected) in [(None,Fps90),(Some(41),Fps40),(Some(42),Fps60)] {
+            let snapshot=store.clone();
+            for hz in [Some(120_000),Some(60_000),Some(59_940),None] {
+                assert_eq!(view(&store,app).edit(None,Some(false),&limits),Some(expected));
+                assert!(fps_and_observed_refresh(expected,false,hz).starts_with(t!("Off")));
+                assert_eq!(store,snapshot);
+            }
+            assert_eq!(view(&store,app).edit(Some(Fps24),None,&limits),None);
+        }
+        store.set_per_game_enabled(41,false);
+        assert_eq!(view(&store,Some(41)).edit(None,Some(false),&limits),Some(Fps90));
+        store.set_per_game_enabled(41,true);
+        assert_eq!(view(&store,Some(41)).edit(None,Some(false),&limits),Some(Fps40));
+        store.reset_active(Some(41));
+        assert_eq!(view(&store,Some(41)).edit(None,Some(false),&limits),Some(Fps120));
+        assert_eq!(view(&store,None).resume,Fps90);
+        assert_eq!(view(&store,Some(42)).resume,Fps60);
+        let enabled=FpsSelection::new(Fps90,Some(Fps30),&limits).unwrap();
+        assert_eq!(enabled.edit(Some(Fps120),Some(true),&limits),None);
+        assert_eq!(enabled.edit(None,Some(true),&limits),Some(Off));
+        assert_eq!(enabled.edit(Some(Fps40),None,&limits),Some(Fps40));
+        assert_eq!(nearest_fps_limit(&limits,f32::NAN),None);
+    }
+
+    #[test]
+    fn w52_fps_toggle_contact_cannot_cross_a_changed_choice_refresh_view_or_game() {
+        use FpsLimit::*;
+        let limits=finite_fps_limits();
+        let off40=FpsSelection::new(Off,Some(Fps40),&limits).unwrap();
+        let off90=FpsSelection::new(Off,Some(Fps90),&limits).unwrap();
+        let on40=FpsSelection::new(Fps40,Some(Fps40),&limits).unwrap();
+        let stamp=|frame,owner,selection|FpsToggleStamp{frame,owner:egui::Id::new(owner),selection};
+        let mut h=FpsToggleHistory::default();
+        assert!(!h.observe(stamp(1,1,off40),true,false,false,false));
+        assert!(h.observe(stamp(2,1,off40),true,true,false,true));
+        assert!(!h.observe(stamp(3,1,off90),true,false,false,true));
+        assert!(!h.observe(stamp(4,1,off90),true,false,true,false));
+        assert!(h.observe(stamp(5,1,off90),true,true,false,true));
+        assert!(!h.observe(stamp(6,2,off90),true,false,true,false));
+        assert!(h.observe(stamp(7,2,off90),true,true,false,true));
+        assert!(h.observe(stamp(8,2,off90),true,false,true,false));
+        assert!(!h.observe(stamp(9,2,on40),true,false,false,false));
+        assert!(h.observe(stamp(10,2,on40),true,false,false,false));
+        assert!(!h.observe(stamp(11,2,on40),false,true,false,true));
+        assert!(!h.observe(stamp(12,2,on40),true,false,true,false));
     }
 
     #[test]
