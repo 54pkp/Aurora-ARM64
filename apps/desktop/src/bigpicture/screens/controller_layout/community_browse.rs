@@ -1,9 +1,12 @@
 //! Live Community metadata only: the existing Settings controller owns the
 //! typed request allocator, event matching and service cursor. Never import,
 //! write, download or turn public metadata into a verified binding document.
-use super::{Frame, Visit};
+use super::{BigPicture, Frame, Visit, Preview, layout_action_row};
 use crate::builtin::settings::{NativeCommunityScope, NativeCommunityPage, Settings};
 use client::BindingChoice;
+use egui::{Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use ui::icons;
 use std::sync::Arc;
 
 pub(super) fn catalog_tab(choice: &BindingChoice) -> usize {
@@ -22,6 +25,61 @@ impl super::CatalogOpener {
         let index = super::exact_catalog_index(rows, &self.item);
         (index, if index.is_some() { self.scroll } else { 0.0 })
     }
+}
+
+/// Index zero is the document's real legacy mapping projection. Higher
+/// indexes identify only parsed sets/layers, never a neighboring document.
+pub(super) fn next_review_set(selected: usize, set_count: usize, lb: bool, rb: bool, clicked: bool) -> Option<usize> {
+    let count = set_count + 1;
+    if count <= 1 || (lb && rb) { return None; }
+    let selected = selected.min(count - 1);
+    if rb || (!lb && clicked) { Some((selected + 1) % count) }
+    else if lb { Some((selected + count - 1) % count) }
+    else { None }
+}
+
+/// Shared read-only selector for cached community and actual personal
+/// documents. A set change draws the old projection for this frame and
+/// retires all co-occurring action input before the next paint.
+pub(super) fn review_set_control(bp: &mut BigPicture, ui: &Ui, f: &Frame, preview: &Preview,
+    y: &mut f32, selector: Id, current: usize, ready: bool) -> (usize, Option<usize>) {
+    let len = preview.action_sets.len();
+    let selected = current.min(len);
+    if len == 0 { return (0, None); }
+    let row = Rect::from_min_size(pos2(f.view.left()+f.pad,*y),
+        vec2((f.view.width()-2.0*f.pad).max(1.0),(53.0*f.s).max(super::paint::MIN_HIT_TARGET_PX)));
+    let label = format!("{} {}/{}", t!("Action Sets"), selected + 1, len + 1);
+    let hit = layout_action_row(bp,ui,f,selector,row,icons::CONTROLLER,&label,"");
+    *y = row.bottom() + 5.0*f.s;
+    let armed = ready && ui.is_enabled() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+    let click = hit.activated && !bp.focus.moved && f.view.contains_rect(row) && ui.clip_rect().contains_rect(row);
+    let change = armed.then(||next_review_set(selected,len,f.lb,f.rb,click)).flatten();
+    if armed && (change.is_some() || f.lb || f.rb) {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    (selected, change)
+}
+
+pub(super) fn review_contact_fence(retired: bool, down: bool, pressed: bool, released: bool) -> (bool,bool) {
+    let blocked=retired && (!pressed || released);
+    (blocked,blocked && (!released || down))
+}
+
+pub(super) fn settle_review_set(bp: &mut BigPicture, ui: &Ui, picker: &mut super::Picker,
+    selector: Id, next: usize) {
+    picker.review_contact_retired |= ui.input(|i|i.pointer.primary_down());
+    picker.summary_set = next;
+    picker.displayed = None;
+    *bp.scroller("page") = Default::default();
+    super::restore_template_focus(bp,selector);
+    ui.ctx().request_repaint();
+}
+
+/// Published item/header is not enough for a replaced body. Compare the
+/// document actually reviewed with the managed source re-read for that item.
+pub(super) fn reviewed_document_current<T: PartialEq>(expected: Option<&T>, actual: Option<&T>) -> bool {
+    expected.is_some_and(|old| actual == Some(old))
 }
 
 impl super::Picker {
@@ -87,6 +145,27 @@ impl LiveBrowse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_template_review_actions_are_scoped_and_exclude_stale_documents() {
+        assert_eq!(next_review_set(0,0,false,true,true),None);
+        assert_eq!(next_review_set(2,2,false,true,false),Some(0));
+        assert_eq!(next_review_set(0,2,true,false,true),Some(2));
+        assert_eq!(next_review_set(1,2,true,true,true),None);
+        assert_eq!(next_review_set(1,2,false,false,true),Some(2));
+        assert_eq!(next_review_set(9,1,false,true,false),Some(0));
+        assert_eq!(review_contact_fence(true,true,false,false),(true,true));
+        assert_eq!(review_contact_fence(true,false,false,true),(true,false));
+        assert_eq!(review_contact_fence(true,true,true,false),(false,false));
+        assert_eq!(review_contact_fence(true,true,true,true),(true,true));
+        let old=super::super::LayoutDocument::automatic();
+        let mut changed=old.clone();
+        changed.set_binding(client::Control::A,&client::Output::Key(0x20));
+        assert!(reviewed_document_current(Some(&old),Some(&old)));
+        assert!(!reviewed_document_current(Some(&old),Some(&changed)));
+        assert!(!reviewed_document_current(Some(&old),None));
+        assert!(!reviewed_document_current::<super::super::LayoutDocument>(None,None));
+    }
+
     #[test]
     fn w52_catalog_return_restores_only_the_exact_current_item() {
         use super::super::{CatalogOpener, Item};
