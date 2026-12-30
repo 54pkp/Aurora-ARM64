@@ -9411,10 +9411,13 @@ fn draw_properties_inner(
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expansion_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
     let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
-    // Keep the inline language and switches in the first fold. Down from its
-    // Cloud row reveals the omitted cloud actions. Titles without a language
-    // row keep their existing overlay-to-expanded-form shortcut.
-    let unfold_from = if show_language { cloud_id } else { overlay_id };
+    // A retryable metadata row belongs to this visit, not to the file tools.
+    // Do not intercept Down from the switch before the D-pad can reveal Retry.
+    // Once past the last metadata control, keep the normal disclosure shortcut.
+    let unfold_from = if f.app.state.properties_quota_read_status(id, quota_visit)
+        .is_some_and(|status| status.can_retry()) {
+        quota_key.with("retry")
+    } else if show_language { cloud_id } else { overlay_id };
     let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
         && bp.focus.last_dir == Some(Dir::Down)
         && bp.focus.direction_source() == Some((unfold_from, Place::Page));
@@ -12190,7 +12193,7 @@ mod tests {
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new() };
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if cloud_only && client::STANDALONE_ARM {
                 // Home's direct Properties entry is deliberately passive.
@@ -12696,6 +12699,7 @@ mod tests {
         id: AppId,
         scroll: Scroller,
         last_labels: Vec<String>,
+        visible_labels: Vec<String>,
     }
 
     impl PropertiesFrames<'_> {
@@ -12736,6 +12740,22 @@ mod tests {
                 assert!(actions.is_empty(), "navigation must not submit any action");
             });
             self.last_labels = collect_text_strings(&out.shapes);
+            self.visible_labels.clear();
+            fn visible(shape: &egui::Shape, clip: Rect, labels: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) if !text.galley.elided
+                        && clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2())) => {
+                        labels.push(text.galley.job.text.clone());
+                    }
+                    egui::Shape::Vec(children) => {
+                        for child in children { visible(child, clip, labels); }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &out.shapes {
+                visible(&shape.shape, shape.clip_rect.intersect(view), &mut self.visible_labels);
+            }
             out.textures_delta.clear();
             compact
         }
@@ -13018,6 +13038,26 @@ mod tests {
             }
         }
 
+        // Walk the real registered General rows; a clipped Retry still has a
+        // logical rect so the production reveal can bring the whole row on-screen.
+        fn w44_reveal_from_general_rail(&mut self, target: Id) {
+            self.at(GamePropertiesTab::General, Place::Bar);
+            self.frame(Some(Dir::Right), false, 0);
+            for _ in 0..20 {
+                self.at(GamePropertiesTab::General, Place::Page);
+                if self.bp.focus.current == Some(target) {
+                    self.frame(None, false, 0); // paint again at the settled scroll target
+                    let (row, _) = self.bp.focus.focused().expect("registered quota-area control");
+                    assert!(row.top() >= 76.0 && row.bottom() <= 1008.0, "control still clipped: {row:?}");
+                    return;
+                }
+                let previous = self.bp.focus.current;
+                self.frame(Some(Dir::Down), false, 0);
+                assert_ne!(previous, self.bp.focus.current, "D-pad stalled before the quota area");
+            }
+            panic!("quota-area control not reachable from General");
+        }
+
         fn w44_quota_on_a_cold_properties_frame(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
             fn request(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Option<client::cloud::PropertiesQuotaTicket> {
                 let mut ticket = None;
@@ -13057,18 +13097,27 @@ mod tests {
             self.frame(None, false, 0);
             assert!(request(rx).is_none());
             use client::cloud::{PropertiesQuotaOutcome as Quota, PropertiesQuotaReadout as Readout};
+            use client::cloud::PropertiesQuotaReadStatus::{Finished, Pending};
+            let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Pending));
             self.app.state.apply(&client::Event::PropertiesQuotaTypedResult {
                 ticket: first.clone(), outcome: Quota::TimedOut,
             });
-            self.frame(None, false, 0);
-            assert!(self.last_labels.iter().any(|text| text == t!("request timed out")));
-            let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Finished(Quota::TimedOut)));
+            self.frame(None, false, 0); // register the new row, not a press on the preceding layout
             let key = Id::unique(("game-properties-quota", self.app.state.steam_id, self.app.state.launch_epoch, id, visit));
             let retry = key.with("retry");
-            self.bp.focus.current = Some(retry);
-            self.frame(None, false, 0); self.frame(None, true, 0);
+            assert!(self.bp.focus.exists(retry), "same-visit retry not registered");
+            self.w44_reveal_from_general_rail(retry);
+            assert!(self.visible_labels.iter().any(|text| text == t!("request timed out")),
+                "complete timeout reason must actually paint in the viewport");
+            assert!(self.visible_labels.iter().any(|text| text == t!("Retry")));
+            self.frame(None, true, 0);
             assert!(request(rx).is_none(), "Retry alone only opens confirmation");
-            self.frame(None, false, 0); self.frame(None, false, 0); self.frame(None, true, 0);
+            self.frame(None, false, 0); self.frame(None, false, 0);
+            assert_eq!(self.bp.focus.current, Some(retry));
+            assert!(self.visible_labels.iter().any(|text| text == t!("Confirm")));
+            self.frame(None, true, 0);
             let next = request(rx).expect("one explicitly confirmed retry");
             let zero = client::cloud::PropertiesQuota { used: Some(0), limit: Some(0) };
             let typed_zero = Quota::Complete(Readout { bytes: zero, existing_files: None, max_files: None });
@@ -13079,7 +13128,8 @@ mod tests {
             let used = t!("Used: {size}", size = ui::bytes(0));
             let available = t!("Available: {size}", size = ui::bytes(0));
             let label = format!("{used} / {available}");
-            assert!(self.last_labels.iter().any(|text| text == &label));
+            assert_eq!(self.app.state.properties_quota_read_status(id, visit), Some(Finished(typed_zero)));
+            assert!(self.visible_labels.iter().any(|text| text == &label));
             assert!(request(rx).is_none());
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             self.frame(None, false, 0);
@@ -13092,6 +13142,9 @@ mod tests {
             let (owner,epoch)=(self.app.state.steam_id,self.app.state.launch_epoch+1);
             self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch });
             self.app.prefs.cloud=false;
+            // Also drive the manual-scale layout with the same long title.
+            let previous_scale = self.bp.settings.ensure_accessibility_loaded().ui_view_scale;
+            self.bp.settings.ensure_accessibility_loaded().ui_view_scale = Some(ViewScalePreference::Manual(1.25));
             with_library(self.app, &mut Vec::new(), |lib,cx| {
                 lib.set_game_cloud(cx,id,false);
                 assert!(lib.game_manage_snapshot(id).cloud_off);
@@ -13114,7 +13167,8 @@ mod tests {
             let used=t!("Used: {size}",size=ui::bytes(17));
             let available=t!("Available: {size}",size=ui::bytes(78));
             let off_label=format!("{used} / {available}");
-            assert!(self.last_labels.iter().any(|text| text==&off_label));
+            self.w44_reveal_from_general_rail(Id::unique(("bp-manage-cloud-toggle", id)));
+            assert!(self.visible_labels.iter().any(|text| text==&off_label));
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             // A later old reply after revocation cannot restore those values.
             self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off,result:Some(value)});
@@ -13122,6 +13176,7 @@ mod tests {
             assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
             assert!(!self.last_labels.iter().any(|text| text==&off_label));
             assert!(request(rx).is_none());
+            self.bp.settings.ensure_accessibility_loaded().ui_view_scale = previous_scale;
             self.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().name = previous_title;
         }
 
