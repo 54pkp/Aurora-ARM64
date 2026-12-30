@@ -606,6 +606,9 @@ impl WebInput {
             return None;
         };
         if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
+            // This frame still belongs to the retiring draft. The mapped
+            // presses have not reached the drain below, even if focus returns.
+            keys.clear();
             self.cancel();
             retire_web_frame(ui.ctx());
             ui.ctx().request_repaint();
@@ -1530,6 +1533,49 @@ mod tests {
         assert!(!pad.editor.is_open());
         assert!(pad.editor.open(3, &request()));
         assert!(pad.frame(&[Press::Rt, Press::Guide], true).is_none());
+        assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    fn w53_webkit_blur_retires_both_input_streams_before_reentry() {
+        let mut pad = Pad::default();
+        let old = json!({"type":"keyboard","id":41,"secret":false,"value":"old"});
+        assert!(pad.editor.message_with_ui_language(&old, EN).is_none());
+        assert!(pad.frame(&[], true).is_none());
+        assert!(pad.frame_with_events(&[], true, vec![egui::Event::Text("-draft".into())]).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "old-draft");
+
+        // The final viewport snapshot is focused again, but this batch crossed
+        // a blur. Neither the mapped trigger nor the physical Enter is a submit.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        pad.now += 0.3;
+        let raw = egui::RawInput {
+            time: Some(pad.now), screen_rect: Some(screen), focused: true,
+            events: vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true),
+                egui::Event::Text("stale".into()), enter_edge(), enter_up()],
+            ..Default::default()
+        };
+        let mut batch = Some(vec![Press::Rt, Press::A]);
+        let mut reply = None;
+        pad.ctx.run_ui(raw, |ui| {
+            if let Some(mut keys) = batch.take() {
+                reply = pad.editor.web_frame(ui, screen, 0.72, &Theme::default(), pad.now, &mut keys, true);
+                assert!(keys.is_empty());
+                assert!(!ui.input(|i| i.events.iter().any(|e|
+                    matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })
+                )));
+            }
+        }).textures_delta.clear();
+        assert_eq!(reply, Some(json!({"id":41,"cancel":true})));
+        assert!(pad.editor.message_with_ui_language(&old, EN).is_none());
+        assert!(!pad.editor.is_open(), "retired request cannot reopen");
+
+        let next = json!({"type":"keyboard","id":42,"secret":false,"value":"next"});
+        assert!(pad.editor.message_with_ui_language(&next, EN).is_none());
+        assert!(pad.frame_with_events(&[Press::B, Press::Rt], true,
+            vec![egui::Event::Text("late".into()), enter_edge(), enter_up()]).is_none());
+        let done = pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).unwrap();
+        assert_eq!((done.focus, done.value.as_str(), done.caret), (2, "next", 4));
         assert!(!pad.editor.is_open());
     }
 
