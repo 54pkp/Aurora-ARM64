@@ -719,14 +719,34 @@ impl crate::LaunchCopyTicket {
     pub fn read_shader_preparation(
         &self, state: &crate::State, scope: &crate::LaunchScope,
     ) -> Option<crate::LaunchPreparationStage> {
-        let accepted = state.launch_copy_receipt.as_ref()?;
-        if !self.matches_context(state.steam_id, state.launch_epoch) || self.app_id() != scope.app_id
-            || !state.matches_launch_receipt(scope) || !accepted.ticket.same_attempt(self)
-            || !matches!(accepted.status, crate::LaunchCopyStatus::Accepted(turn) if turn.same_turn(scope))
+        if !self.shader_admission_is_current(state, scope) { return None; }
+        selected_shader_stage(state, scope, &self.game.install_dir, &self.canonical)
+    }
+
+    /// Copy the actor-published skip capability; never synthesize it from UI
+    /// progress, an offline display copy, or another selected path alias.
+    pub fn read_shader_skip_ticket(
+        &self, state: &crate::State, scope: &crate::LaunchScope,
+    ) -> Option<crate::ShaderPreparationTicket> {
+        if !self.shader_admission_is_current(state, scope) { return None; }
+        let receipt = state.launch_preparation_for(scope.app_id, &self.game.install_dir)?;
+        if !matches!(receipt.stage, crate::LaunchPreparationStage::ShaderCompiling { .. })
+            || !receipt.ticket.scope.same_turn(scope)
+            || receipt.selected_dir != self.game.install_dir
+            || receipt.ticket.canonical_copy != self.canonical
         {
             return None;
         }
-        selected_shader_stage(state, scope, &self.game.install_dir, &self.canonical)
+        receipt.skip.as_ref().filter(|ticket| *ticket == &receipt.ticket).cloned()
+    }
+
+    fn shader_admission_is_current(&self, state: &crate::State, scope: &crate::LaunchScope) -> bool {
+        self.matches_context(state.steam_id, state.launch_epoch) && self.app_id() == scope.app_id
+            && state.matches_launch_receipt(scope)
+            && state.launch_copy_receipt.as_ref().is_some_and(|accepted| {
+                accepted.ticket.same_attempt(self)
+                    && matches!(accepted.status, crate::LaunchCopyStatus::Accepted(turn) if turn.same_turn(scope))
+            })
     }
 }
 
