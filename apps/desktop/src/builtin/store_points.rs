@@ -96,6 +96,18 @@ fn point_reward_readback(state: &client::State, item: &RewardItem) -> PointRewar
         .map_or(PointRewardReadback::Unknown, |(edit, key)| edit.point_reward_readback(key))
 }
 
+fn card_ownership(state: &client::State, item: &RewardItem) -> Option<&'static str> {
+    if !point_reward_preview::is_customization_reward(item) {
+        return None;
+    }
+    match point_reward_readback(state, item) {
+        PointRewardReadback::Owned | PointRewardReadback::Equipped => {
+            Some(t!("Owned. Eligibility is not verified here"))
+        }
+        PointRewardReadback::Unknown => None,
+    }
+}
+
 fn canonical_apps(mut apps: Vec<AppId>) -> Vec<AppId> {
     apps.retain(|&id|id!=0);
     apps.sort_unstable();
@@ -716,7 +728,7 @@ impl Store {
                         ui.spacing_mut().item_spacing.x=gap;
                         for item in row{
                             let Some(key)=item.key()else{continue;};let target=Target::Item(key);
-                            let response=reward_card(ui,t,item,cw,target_id(ui,generation,target),self.points.focus==Some(target));
+                            let response=reward_card(ui,t,ctx.state,item,cw,target_id(ui,generation,target),self.points.focus==Some(target));
                             if turn.visit(ui,&response,target,Some(*item),&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation)
                             {detail_pick=Some((**item).clone());}
                         }
@@ -781,7 +793,7 @@ fn card_metrics(width:f32)->(f32,f32,f32){
     let img=(width-2.0*pad).max(1.0);
     (pad,img,pad*2.0+img+76.0)
 }
-fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32,id:egui::Id,focused:bool) -> egui::Response {
+fn reward_card(ui: &mut Ui, t: &Theme, state: &client::State, it: &RewardItem, width: f32,id:egui::Id,focused:bool) -> egui::Response {
     let (pad,img,h)=card_metrics(width);
     let (_,rect)=ui.allocate_space(vec2(width,h));
     let resp=ui.interact(rect,id,Sense::click());
@@ -806,6 +818,10 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32,id:egui::Id,f
         ui.label(w::text_bold(icons::SPARKLE, 12.5, t.accent));
         ui.label(w::text_semibold(point_reward_preview::price(it), 13.0, t.text));
     });
+
+    if let Some(status) = card_ownership(state, it) {
+        b.add(egui::Label::new(w::text(status, 11.5, t.text_dim)).truncate().selectable(false));
+    }
 
     let resp = if it.description.is_empty() { resp } else { resp.on_hover_text(&it.description) };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -856,6 +872,36 @@ mod tests {
         assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Owned);
         s.apply(&client::Event::ProfileEdit(Err("fixture read failed".into())));
         assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Unknown);
+    }
+
+    #[test]
+    fn w53_customization_cards_read_current_positive_ownership_only() {
+        use model::{PointRewardInventoryEntry, ProfileEdit};
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 31 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let items = [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR].map(|class| RewardItem {
+            defid: 81, app_id: 440, class, community_item_type: 7, ..Default::default()
+        });
+        assert!(items.iter().all(|item| card_ownership(&state, item).is_none()));
+        state.apply(&client::Event::ProfileEdit(Ok(ProfileEdit {
+            startup_movies_owner: 7,
+            startup_movies_epoch: 31,
+            point_reward_inventory: items.iter().map(|item| PointRewardInventoryEntry {
+                key: item.community_key().unwrap(),
+                equipped: item.class == class::AVATAR,
+            }).collect(),
+            ..Default::default()
+        })));
+        for item in &items {
+            assert!(card_ownership(&state, item).is_some());
+            let other = RewardItem { community_item_type: 81, ..(*item).clone() };
+            assert!(card_ownership(&state, &other).is_none(), "defid is not the community item type");
+        }
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert!(items.iter().all(|item| card_ownership(&state, item).is_none()));
     }
 
     fn page(next: &str) -> Page {
