@@ -92,6 +92,8 @@ pub(in crate::bigpicture::quick_access) enum Intent {
     Read { ticket: Ticket, landing: Position },
     /// Pure local navigation, e.g. B from thread to the remembered list.
     Restore(Position),
+    /// Reveal a freshly validated current row without dropping the page.
+    Reveal(Position),
     /// B from list returns to the original Help/Report entry, no network.
     Exit(Position),
 }
@@ -114,7 +116,7 @@ enum Action { Load, Retry, Topic(TopicId), Page(Read), Back }
 #[derive(Clone, Copy, PartialEq)]
 struct Painted { action: Action, rect: Rect }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout { width: f32, height: f32, scale: f32, pixels: f32 }
 impl Layout {
     fn current(rows: &DrawerRows<'_>) -> Option<Self> {
@@ -166,12 +168,21 @@ impl Presented {
 }
 
 enum Status { Idle, Waiting(Ticket), Ready(Read), Failed(Problem) }
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Bookmark {
     read: Read,
     topic: TopicId,
     ordinal: usize,
-    position: Position,
+    scroll: f32,
     layout: Option<Layout>,
+}
+
+/// One in-memory navigation hint only. No borrowed page, title/body,
+/// gesture, focus ID, or transport authorization crosses a drawer close.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct History {
+    read: Read,
+    bookmark: Option<Bookmark>,
 }
 pub(in crate::bigpicture::quick_access) struct View {
     scope: Option<Scope>,
@@ -191,12 +202,13 @@ pub(in crate::bigpicture::quick_access) struct View {
     // A returning receipt can arrive in a resized pass before the host
     // applies its new focus. Reveal that exact ID on the following paint.
     restored: Option<(Id, Layout)>,
+    history: Option<History>,
 }
 impl Default for View {
     fn default() -> Self {
         Self { scope: None, access: Access::Unavailable, opener: None, read: None,
             status: Status::Idle, bookmark: None, returning: None, attempt: 0, revision: 0, ordinal: 0,
-            gate: Presented::default(), layout: None, restored: None }
+            gate: Presented::default(), layout: None, restored: None, history: None }
     }
 }
 
@@ -204,6 +216,7 @@ impl View {
     fn bump(&mut self) -> bool {
         self.gate.retire();
         self.restored = None;
+        self.history = None;
         let Some(value) = self.ordinal.checked_add(1) else { self.close(); return false; };
         self.ordinal = value;
         self.revision = value;
@@ -215,6 +228,7 @@ impl View {
         self.gate.retire();
         self.layout = None;
         self.restored = None;
+        self.history = None;
     }
 
     /// Observe current route and access generation before rendering, even
@@ -239,6 +253,25 @@ impl View {
         };
         if !self.bump() { return None; }
         Some(self.home_position())
+    }
+
+    pub(super) fn history(&self) -> Option<History> {
+        self.history
+    }
+
+    /// Reopening stages only the exact list page. The new visit still
+    /// needs its own ready gate and a fresh, explicit Load action.
+    pub(super) fn restore_history(&mut self, history: History) -> Option<Position> {
+        let scope = self.scope?;
+        if self.access != Access::Ready || !scope.eligible()
+            || !matches!(self.status, Status::Idle) || self.read != Some(Read::root(scope.language))
+            || history.read.topic().is_some() || history.read.language() != scope.language
+        {
+            return None;
+        }
+        self.read = Some(history.read);
+        self.returning = history.bookmark.filter(|b| b.read == history.read);
+        self.bump().then(|| Position::new(self.action_id(Action::Load), 0.0, false))
     }
 
     fn action_id(&self, key: Action) -> Id {
@@ -303,11 +336,10 @@ impl View {
             // is never identity. Removal/empty return to Back without
             // focusing another topic under a stale activation edge.
             if let Some(index) = page.rows.iter().position(|row| row.id == bookmark.topic) {
-                let manual = index == bookmark.ordinal && bookmark.position.manual
-                    && bookmark.layout == self.layout;
+                let manual = index == bookmark.ordinal && bookmark.layout == self.layout;
                 let focus = self.action_id(Action::Topic(bookmark.topic));
                 self.restored = bookmark.layout.filter(|_| manual).map(|layout| (focus, layout));
-                return Some(Position::new(focus, bookmark.position.scroll, manual));
+                return Some(Position::new(focus, bookmark.scroll, manual));
             }
         }
         Some(match self.status {
@@ -322,6 +354,7 @@ impl View {
             self.status = Status::Idle;
             self.returning = Some(bookmark);
             if !self.bump() { return None; }
+            self.history = self.returning.map(|bookmark| History { read: bookmark.read, bookmark: Some(bookmark) });
             // Lane.admit invalidates every earlier read. B does not submit
             // another one: the explicit Open discussions row is required.
             return Some(Intent::Restore(Position::new(self.action_id(Action::Load), 0.0, false)));
@@ -344,9 +377,12 @@ impl View {
                 let ordinal = page.rows.iter().position(|row| row.id == id)?;
                 let next = Read::thread(id, 1, current.language())?;
                 let bookmark = Bookmark { read: page.read, topic: id, ordinal,
-                    position: Position::new(self.action_id(key), scroll, true), layout: self.layout };
+                    scroll: if scroll.is_finite() { scroll.max(0.0) } else { 0.0 }, layout: self.layout };
                 let intent = self.begin(next)?;
                 self.bookmark = Some(bookmark);
+                // Preserve the same admitted list hint if the drawer closes
+                // immediately after this genuine topic activation.
+                self.history = Some(History { read: bookmark.read, bookmark: Some(bookmark) });
                 Some(intent)
             }
             Action::Page(target) => {
@@ -366,6 +402,7 @@ impl View {
     /// Host uses its existing transparent DrawerRows scroll body and passes
     /// the actual current scope/neutral/B witness. No navigation on paint.
     pub fn draw(&mut self, rows: &mut DrawerRows<'_>, style: Option<Gap12>, input: FrameInput, page: Option<&Page>) -> Option<Intent> {
+        self.history = None;
         let access = if input.access == Access::Ready && !input.scope.eligible() { Access::Unavailable } else { input.access };
         if self.scope != Some(input.scope) || self.access != access {
             // Never even paint the previous visit on a different surface.
@@ -410,6 +447,20 @@ impl View {
         rows.active = before;
         if active && self.restored.is_some_and(|(focus, _)| reflow_focus == Some(focus)) {
             self.restored = None;
+            if let Some(id) = reflow_focus
+                && !painted.iter().any(|row| self.action_id(row.action) == id)
+            {
+                // Even at the same ordinal and scale, reflow of earlier
+                // titles can move the exact row away from its old offset.
+                self.gate.retire();
+                rows.focus.take_press();
+                rows.focus.retire_drawer_pointer_for_repaint();
+                return Some(Intent::Reveal(if rows.focus.exists(id) {
+                    Position::new(id, input.scroll, false)
+                } else {
+                    self.home_position()
+                }));
+            }
         }
         if reflow || return_reflow {
             // Only restore geometry for the same still registered item.
@@ -421,6 +472,22 @@ impl View {
         }
         let focus=painted.iter().find(|row|rows.focus.current==Some(self.action_id(row.action)))
             .map(|row|row.action);
+        if active && self.access == Access::Ready && !reflow && !return_reflow {
+            self.history = match (&self.status, page) {
+                (Status::Ready(_), Some(Page::Topics(page))) => {
+                    let bookmark = if let Some(Action::Topic(topic)) = focus {
+                        page.rows.iter().position(|row| row.id == topic).map(|ordinal| Bookmark {
+                            read: page.read, topic, ordinal,
+                            scroll: if input.scroll.is_finite() { input.scroll.max(0.0) } else { 0.0 },
+                            layout: self.layout,
+                        })
+                    } else { None };
+                    Some(History { read: page.read, bookmark })
+                }
+                _ => self.bookmark.as_ref().or(self.returning.as_ref()).map(|b|
+                    History { read: b.read, bookmark: Some(*b) }),
+            };
+        }
         let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
             ||i.pointer.any_released(),i.pointer.any_released()));
         let admit=active&&rows.focus.last_dir.is_none()&&!(released&&activated.is_none());
@@ -759,7 +826,7 @@ mod tests {
         assert_eq!(pos.focus,v.action_id(Action::Load));
         assert!(matches!(v.status,Status::Idle));
         let bookmark=v.returning.as_ref().expect("typed return bookmark, no page");
-        assert!(bookmark.position.focus==id && bookmark.position.scroll==138.5 && bookmark.position.manual);
+        assert_eq!(bookmark.scroll, 138.5);
         assert_eq!(bookmark.read,r.read());
         assert_eq!(bookmark.topic,TopicId::new(42).unwrap());
         let reread=load(&mut v);
@@ -911,6 +978,50 @@ mod tests {
         let pos = v.complete(read, Ok(&list)).unwrap();
         assert_eq!(pos.focus, v.action_id(key));
         assert!(!pos.manual, "the old pixel offset must not suppress same-topic reveal");
+    }
+
+    #[test]
+    fn m25h_fresh_drawer_restores_only_after_explicit_load_and_exact_page() {
+        let old = scope(1);
+        let mut current = View::default();
+        current.observe(Some(old), Access::Ready, origin());
+        let first = load(&mut current);
+        let late = Read::list(2, old.language).unwrap();
+        let first_rows: Vec<_> = (1..=15).collect();
+        let page1 = paged_list(first.read(), 18, &first_rows);
+        current.complete(first, Ok(&page1)).unwrap();
+        let wanted = read_intent(current.accept(Action::Page(late), 0.0, Some(&page1)));
+        let last = paged_list(late, 18, &[16, 17, 18]);
+        current.complete(wanted, Ok(&last)).unwrap();
+        let topic = TopicId::new(17).unwrap();
+        let old_focus = current.action_id(Action::Topic(topic));
+        let interrupted = read_intent(current.accept(Action::Topic(topic), 439.0, Some(&last)));
+        let bookmark = current.bookmark.unwrap();
+        let hint = History { read: late, bookmark: Some(bookmark) };
+
+        let fresh = scope(4);
+        let mut open = View::default();
+        open.observe(Some(fresh), Access::Checking, origin());
+        assert!(open.restore_history(hint).is_none());
+        open.observe(Some(fresh), Access::Ready, origin());
+        let prompt = open.restore_history(hint).unwrap();
+        assert_eq!(prompt.focus, open.action_id(Action::Load));
+        assert!(matches!(open.status, Status::Idle));
+        assert!(open.complete(interrupted, Ok(&paged_thread(interrupted.read(), 17))).is_none());
+        let read = load(&mut open);
+        assert_eq!(read.read(), late);
+        let retitled = paged_list(late, 18, &[17, 16, 18]);
+        let pos = open.complete(read, Ok(&retitled)).unwrap();
+        assert_eq!(pos.focus, open.action_id(Action::Topic(topic)));
+        assert_ne!(pos.focus, old_focus);
+        assert!(!pos.manual);
+        let mut removed = View::default();
+        removed.observe(Some(fresh), Access::Ready, origin());
+        removed.restore_history(hint).unwrap();
+        let read = load(&mut removed);
+        let pos = removed.complete(read, Ok(&paged_list(late, 17, &[16, 88]))).unwrap();
+        assert_eq!(pos.focus, removed.action_id(Action::Back));
+        assert_eq!(pos.scroll, 0.0);
     }
 
     #[test]

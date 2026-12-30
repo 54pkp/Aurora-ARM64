@@ -227,8 +227,14 @@ pub(in crate::bigpicture) struct PolicyRead {
 }
 impl PolicyRead {
     pub(in crate::bigpicture) fn target_readout(&self) -> (&'static str, String) {
-        format_target_property_readout(self.review.pref.target,
-            self.review.global_target.or(self.default_target).unwrap_or(EmulatedDevice::DeckUhid), false)
+        // Launch can use a built-in fallback. That is not a verified global
+        // preference or evidence of an active device on this properties page.
+        format_target_property_readout(
+            self.review.pref.target, self.review.global_target.or(self.default_target), false,
+        )
+    }
+    pub(in crate::bigpicture) fn face_scope_label(&self) -> &'static str {
+        face_property_scope(self.device_face_override(), self.review.pref.face_layout)
     }
     pub(in crate::bigpicture) fn next_target(&self) -> VirtualReviewChoice {
         VirtualReviewChoice::Target(cycle_optional_target(self.review.pref.target, 1))
@@ -813,21 +819,29 @@ pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDev
 // Keep its status short; the adjacent, independently wrapping description
 // carries the precise resolved target, scope, capabilities and write failure.
 fn format_target_property_readout(
-    override_target: Option<EmulatedDevice>, global_target: EmulatedDevice, save_failed: bool,
+    override_target: Option<EmulatedDevice>, global_target: Option<EmulatedDevice>, save_failed: bool,
 ) -> (&'static str, String) {
-    let target = override_target.unwrap_or(global_target);
     let value = override_target.map(EmulatedDevice::label).unwrap_or_else(|| t!("Global settings"));
-    let mut detail = format!("{}\n{}", format_target_row_value(override_target, global_target),
-        target_capability_summary(target));
-    let hint = target_capability_hint(target);
-    if !detail.contains(hint) {
-        detail.push('\n');
-        detail.push_str(hint);
-    }
+    let mut detail = if let Some(target) = override_target.or(global_target) {
+        let configured = format_target_row_value(override_target, target);
+        let mut lines = format!("{configured}\n{}", target_capability_summary(target));
+        let hint = target_capability_hint(target);
+        if !lines.contains(hint) {
+            lines.push('\n');
+            lines.push_str(hint);
+        }
+        lines
+    } else {
+        t!("Follow global ({target})", target = t!("Not verified"))
+    };
     if save_failed {
         detail = format!("{}\n{detail}", t!("Could not save the controller setting. The previous mapping is still active."));
     }
     (value, detail)
+}
+
+fn face_property_scope(device_override: bool, game_face: Option<FaceButtonLayout>) -> &'static str {
+    if device_override || game_face.is_some() { t!("Per-game override") } else { t!("Global settings") }
 }
 
 /// Use the ordinary properties description font and unrestricted wrapping.
@@ -836,8 +850,11 @@ pub(in crate::bigpicture) fn layout_target_property_detail(
     painter: &egui::Painter, detail: String, scale: f32, width: f32,
 ) -> std::sync::Arc<egui::Galley> {
     use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
-    painter.layout(detail, ui::widgets::font(SpTypography::FIELD_DESC * scale),
-        SpPalette::GREYNEUTRAL_12, width)
+    let mut job = egui::text::LayoutJob::simple(
+        detail, ui::widgets::font(SpTypography::FIELD_DESC * scale), SpPalette::GREYNEUTRAL_12, width,
+    );
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
 }
 
 pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> String {
@@ -1934,7 +1951,7 @@ mod tests {
                     (Some(target), EmulatedDevice::DeckUhid, target.label()),
                     (None, target, t!("Global settings")),
                 ] {
-                    let (status, detail) = format_target_property_readout(choice, global, false);
+                    let (status, detail) = format_target_property_readout(choice, Some(global), false);
                     assert_eq!(status, short);
                     assert!(!status.contains(target.inputplumber_target_id()));
                     assert!(detail.contains(&format_target_row_value(choice, global)));
@@ -1942,7 +1959,7 @@ mod tests {
                     assert!(detail.contains(target_capability_hint(target)));
                     let failure = t!("Could not save the controller setting. The previous mapping is still active.");
                     assert!(!detail.contains(failure));
-                    let (failed_status, failed_detail) = format_target_property_readout(choice, global, true);
+                    let (failed_status, failed_detail) = format_target_property_readout(choice, Some(global), true);
                     assert_eq!(failed_status, status);
                     assert_eq!(failed_detail, format!("{failure}\n{detail}"));
                     // Same measured, unlimited-wrap galley used by the actual
@@ -1970,6 +1987,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn property_labels_distinguish_explicit_equal_value_from_inherited_unknown() {
+        let target = EmulatedDevice::DeckUhid;
+        let (default, unresolved) = format_target_property_readout(None, None, false);
+        assert_eq!(default, t!("Global settings"));
+        assert!(unresolved.contains(t!("Not verified")));
+        assert!(!unresolved.contains(target.label()));
+        let (inherited, resolved) = format_target_property_readout(None, Some(target), false);
+        let (explicit, chosen) = format_target_property_readout(Some(target), None, false);
+        assert_eq!(inherited, default);
+        assert_eq!(explicit, target.label());
+        assert!(resolved.contains(target.inputplumber_target_id()));
+        assert!(chosen.contains(target.inputplumber_target_id()));
+        assert_ne!(resolved, chosen);
+        let face = FaceButtonLayout::XboxABXY;
+        assert_eq!(face_property_scope(false, None), t!("Global settings"));
+        assert_eq!(face_property_scope(false, Some(face)), t!("Per-game override"));
+        assert_eq!(face_property_scope(true, None), t!("Per-game override"));
+        let ctx = egui::Context::default();
+        let detail = format!("{unresolved}\n{}", "LongUnbrokenFixtureDeviceName".repeat(12));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                let width = 122.0 * scale;
+                let g = layout_target_property_detail(ui.painter(), detail.clone(), scale, width);
+                assert!(!g.elided && g.size().x <= width + 1.0);
+                assert_eq!(g.text(), detail);
+            }
+        });
     }
 
     #[test]

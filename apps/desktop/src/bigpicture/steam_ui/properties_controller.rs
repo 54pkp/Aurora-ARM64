@@ -116,10 +116,58 @@
         && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
     let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
     let observation = policy_access.then(|| observe_property_controller_devices(bp, ui.ctx()));
-    let devices = observation.map(|(key, _)| key);
-    let settled = observation.is_some_and(|(_, settled)| settled);
+    fn settled_controller_scope(observation: Option<(Id, bool)>) -> Option<Id> {
+        observation.and_then(|(key, settled)| settled.then_some(key))
+    }
+
+    let devices = settled_controller_scope(observation);
+    let settled = devices.is_some();
+
+    #[cfg(test)]
+    {
+        let fixture = Id::new("settled controller scope");
+        assert_eq!(settled_controller_scope(None), None);
+        assert_eq!(settled_controller_scope(Some((fixture, false))), None);
+        assert_eq!(settled_controller_scope(Some((fixture, true))), Some(fixture));
+
+        let pad = |id: &str, family, slot| client::DetectedController {
+            id: id.into(), name: "LongUnbrokenSyntheticControllerDisplayName".repeat(6), family,
+            vendor_id: 1, product_id: 2, connection: client::ConnectionKind::Wired, slot: Some(slot),
+            battery_percent: None, backend: "fixture", has_rumble: false, has_gyro: false,
+            live: Default::default(),
+        };
+        let mut devices = client::DetectionSnapshot {
+            backend: "fixture",
+            controllers: vec![pad("first", client::ControllerFamily::Xbox, 0),
+                pad("second", client::ControllerFamily::Generic, 1)],
+            note: None,
+        };
+        let old_key = property_controller_devices(2, &devices, true);
+        let review = SteamInputReview { mode: 0, family_mask: 15, revision: 7 };
+        let opening = PropertiesDropdownScope { owner: 1, app: 42, visit: 3, tab: GamePropertiesTab::Controller };
+        let mut picker = PropertiesDropdownSession::new(opening, PropertiesDropdownKind::SteamInput, 1).unwrap();
+        picker.steam_input_review = Some(review);
+        picker.steam_input_devices = settled_controller_scope(Some((old_key, true)));
+
+        devices.controllers[1].name.push_str(" renamed");
+        assert!(picker.controller_review_current(Some(review), property_controller_devices(2, &devices, true)));
+        devices.controllers[1].id = "replacement-same-slot".into();
+        assert!(!picker.controller_review_current(Some(review), property_controller_devices(2, &devices, true)));
+        devices.controllers.pop();
+        let sampling = property_controller_devices(1, &devices, false);
+        assert!(settled_controller_scope(Some((sampling, false))).is_none());
+        let fresh = property_controller_devices(1, &devices, true);
+        assert!(!picker.controller_review_current(Some(review), fresh));
+        let reopened = settled_controller_scope(Some((fresh, true))).unwrap();
+        picker.steam_input_devices = Some(reopened);
+        assert!(picker.controller_review_current(Some(review), reopened));
+        assert!(!picker.controller_review_current(
+            Some(SteamInputReview { mode: 1, ..review }), reopened,
+        ));
+    }
     let controller_scope = preference_key.zip(devices).map(|(key, devices)| key.with(devices));
-    let link_scope = controller_scope.filter(|_| configurator_available && accepts_input(ui));
+    let link_scope = preference_key.zip(observation.map(|(key, _)| key))
+        .map(|(key, devices)| key.with(devices)).filter(|_| configurator_available && accepts_input(ui));
     let mut restoring_outer = false;
     let mut configuration_activated = false;
     if odin_body {
@@ -207,7 +255,7 @@
     let steam_input_id = Id::unique(("bp-props-steam-input", id));
     let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
         Some(t!("Not verified"))
-    } else if !language_write_ready {
+    } else if !language_write_ready || !settled {
         Some(t!("Busy"))
     } else if preference_key.is_none() {
         Some(t!("Unavailable"))
@@ -747,7 +795,7 @@
         let rows = if f.app.local.installations.is_empty() { &f.app.local.games }
             else { &f.app.local.installations };
         let verified_copy = exact_policy_copy(installed.as_ref(), rows, id);
-        let native_access = preference_key.is_some() && policy_access && !busy && !f.app.exiting
+        let native_access = controller_scope.is_some() && policy_access && !busy && !f.app.exiting
             && crate::offline_ui::matches_session(&f.app.state, properties_owner) && verified_copy.is_some();
         let policy_scope = controller_scope.filter(|_| native_access).map(|key| game_input::PolicyScope {
             visit: controller_copy_scope(key, verified_copy).with((f.app.qam_identity_epochs(),
@@ -786,9 +834,10 @@
         let override_face = io.read.as_ref().is_some_and(|v| v.device_face_override());
         let face = io.read.as_ref().map(|v| v.effective_face());
         let face_label = face.map(game_input::face_layout_label).unwrap_or(waiting);
-        let face_scope = native_scope.map(|key| key.with(("native-face", face, override_face, face_label)));
+        let face_origin = io.read.as_ref().map(|v| v.face_scope_label());
+        let face_scope = native_scope.map(|key| key.with(("native-face", face, override_face, face_label, face_origin)));
         let (face_act, bottom) = selector(ui, &mut bp.focus, face_id, y, card_detail_h,
-            t!("Controller button labels"), override_face.then(|| t!("Per-game override")),
+            t!("Controller button labels"), face_origin,
             face_label, native_reason, face_scope);
         y = bottom + if odin_body { card_gap } else { 0.0 };
         if face_act && !target_act && let Some(scope) = policy_scope.filter(|_| face_scope.is_some()) {

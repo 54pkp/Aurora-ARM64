@@ -53,6 +53,7 @@ struct Binding {
 
 pub(crate) struct Review {
     receipt: Arc<()>,
+    pub(super) restore_space: Option<model::RestoreSpace>,
     account: u64,
     app: u32,
     dir: PathBuf,
@@ -85,6 +86,7 @@ impl Review {
         });
         Self {
             receipt: Arc::new(()),
+            restore_space: None,
             account: t.steam_id,
             app: t.app_id,
             dir: t.install_dir.clone(),
@@ -254,6 +256,7 @@ impl Review {
     pub(crate) fn publish(mut self, report: &mut CloudReport) -> Option<Self> {
         // Reusing a report buffer must never retain the previous dialog's handle.
         report.review = None;
+        report.restore_receipt = None;
         if self.account == 0 || self.app == 0 || report.app_id != self.app {
             return None;
         }
@@ -282,6 +285,9 @@ impl Review {
         }
         self.previous = None;
         report.review = Some(self.receipt.clone());
+        if let Some(space) = self.restore_space.take() {
+            report.bind_restore_space(space);
+        }
         Some(self)
     }
 

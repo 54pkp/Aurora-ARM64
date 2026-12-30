@@ -12,14 +12,23 @@ pub(super) fn choices(m: &LibraryModel, selection: &FilterValues, ui_language: L
     }];
     let mut languages=m.gap16_languages.clone();
     super::super::retain_selected_facet(&mut languages,selection.language.as_deref());
-    for raw in unique_language_choices(&languages) {
-        let chosen=selection.language.as_deref().is_some_and(|active| active.trim().eq_ignore_ascii_case(raw));
-        rows.push(Choice {
-            id: Id::unique(("gap16-language",raw.to_ascii_lowercase())),
-            label: i18n::library_language_name(ui_language,raw).into_owned(),
+    let mut options: Vec<_> = unique_language_choices(&languages).map(|raw| {
+        let key = raw.to_ascii_lowercase();
+        let chosen = selection.language.as_deref()
+            .is_some_and(|active| active.trim().eq_ignore_ascii_case(raw));
+        let label = i18n::library_language_name(ui_language, raw).into_owned();
+        let order = label.to_lowercase();
+        let row = Choice {
+            id: Id::unique(("gap16-language", key.as_str())),
+            label,
             checked: chosen,
-            action: Some(LibraryAction::SetFacetLanguage((!chosen).then(||raw.to_owned()))),
-        });
-    }
+            action: Some(LibraryAction::SetFacetLanguage((!chosen).then(|| raw.to_owned()))),
+        };
+        (order, key, row)
+    }).collect();
+    // Sort the captions the user sees, not the unrelated metadata keys.
+    // Keep distinct raw choices separate even if translations coincide.
+    options.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    rows.extend(options.into_iter().map(|(_, _, row)| row));
     rows
 }

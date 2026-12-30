@@ -477,7 +477,9 @@ pub(crate) fn action_allowed(action: ConflictAction, report: &CloudReport, held_
     match action {
         ConflictAction::Cancel => true,
         ConflictAction::KeepLocalUpload | ConflictAction::CheckAgain => report_ready(report),
-        ConflictAction::UseCloudWithBackup => report_ready(report) && crate::offline_ui::can_restore_cloud(report),
+        ConflictAction::UseCloudWithBackup => report_ready(report)
+            && crate::offline_ui::can_restore_cloud(report)
+            && !report.restore_space().is_some_and(model::RestoreSpace::insufficient),
         ConflictAction::PlayWithoutSyncing => held_launch && report_ready(report),
     }
 }
@@ -497,7 +499,7 @@ pub(crate) fn conflict_names(report: &CloudReport) -> Vec<String> {
 /// restores all conflicts that have a remote copy while keeping local-only
 /// Auto-Cloud files out of `keep_cloud` so they are never deleted or rejected.
 pub(crate) fn cloud_restore_choice(report: &CloudReport) -> client::cloud::ConflictChoice {
-    if !report_ready(report) || !crate::offline_ui::can_restore_cloud(report) {
+    if !action_allowed(ConflictAction::UseCloudWithBackup, report, false) {
         return client::cloud::ConflictChoice::Cancel;
     }
     let (remote_conflicts, local_only) = crate::offline_ui::partition_conflicts(report);
@@ -2528,7 +2530,22 @@ pub(crate) fn show(
                 (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
             }
         } else if summary.can_use_cloud {
-            (icons::SHIELD, std::borrow::Cow::Borrowed(""), t.text_dim)
+            use model::RestoreSpace;
+            match session.report.restore_space() {
+                Some(RestoreSpace::Measured { required, available }) if required > available => {
+                    let msg = t!("Not enough space: need {need}, {free} free",
+                        need = ui::bytes(required), free = ui::bytes(available));
+                    (icons::WARNING, std::borrow::Cow::Owned(msg.to_string()), t.away)
+                }
+                Some(RestoreSpace::Measured { required, available }) => {
+                    let need = t!("Space required: {size}", size = ui::bytes(required));
+                    let free = t!("Available: {size}", size = ui::bytes(available));
+                    (icons::SHIELD, std::borrow::Cow::Owned(format!("{need} · {free}")), t.text_dim)
+                }
+                Some(RestoreSpace::Unknown) =>
+                    (icons::WARNING, std::borrow::Cow::Borrowed(t!("Free space is unknown")), t.away),
+                None => (icons::SHIELD, std::borrow::Cow::Borrowed(""), t.text_dim),
+            }
         } else {
             (
                 icons::WARNING,
@@ -4192,6 +4209,31 @@ mod tests {
             review: Some(Arc::new(())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_capacity_is_bound_to_the_displayed_review_not_steam_quota() {
+        use ConflictAction::*;
+        use model::RestoreSpace;
+        let mut report = sample_report(true);
+        report.quota_bytes = u64::MAX;
+        report.bind_restore_space(RestoreSpace::Measured { required: 121, available: 120 });
+        assert!(!action_allowed(UseCloudWithBackup, &report, true));
+        assert!(matches!(cloud_restore_choice(&report), client::cloud::ConflictChoice::Cancel));
+        for action in [Cancel, CheckAgain, KeepLocalUpload] {
+            assert!(action_allowed(action, &report, true));
+        }
+        let mut next = report.clone();
+        assert_eq!(report.restore_space(), next.restore_space());
+        next.app_id += 1;
+        assert_eq!(next.restore_space(), None);
+        next.app_id = report.app_id;
+        next.review = Some(Arc::new(())); // same game, different account / generation
+        assert_eq!(next.restore_space(), None);
+        next.bind_restore_space(RestoreSpace::Unknown);
+        assert!(action_allowed(UseCloudWithBackup, &next, true));
+        next.review = None;
+        assert!(!action_allowed(UseCloudWithBackup, &next, true));
     }
 
     fn sample_local_only_report() -> CloudReport {

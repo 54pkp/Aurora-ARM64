@@ -982,10 +982,17 @@ fn ordinary_failure_destination(outcome: Option<&client::LaunchOutcome>) -> Opti
     }
 }
 
-fn failure_close_destination(destination: Option<FailureDestination>, passive_dismiss: bool, ordinary_steam: bool) -> Option<FailureDestination> {
-    // Back/Escape/outside dismissal keep the earlier surface and its focus.
-    // Only an explicit navigation button opens a new page.
-    if ordinary_steam && passive_dismiss { None } else { destination }
+fn failure_close_destination(
+    destination: Option<FailureDestination>, passive_dismiss: bool, ordinary_steam: bool, on_game_detail: bool,
+) -> Option<FailureDestination> {
+    // Back always reveals the unchanged surface. An explicit Game Details
+    // action also reveals it in place if this exact game's visit is underneath:
+    // pushing that route again would reset its focus/scroll and add a second Back.
+    if ordinary_steam && (passive_dismiss || on_game_detail && destination == Some(FailureDestination::GameDetails)) {
+        None
+    } else {
+        destination
+    }
 }
 
 fn retire_stale_review_failure(slot: &mut Option<LaunchPopup>, state: &client::State) -> bool {
@@ -1314,7 +1321,7 @@ fn w52_app_failure_detail_preserves_scoped_terminal_and_filters_unbound_payload(
     let copy = scoped_popup_failure_copy(&scope, &named, true, false).unwrap();
     assert_eq!(copy, t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."));
     assert_eq!(ordinary_failure_destination(Some(&named)), Some(FailureDestination::Compatibility));
-    assert_eq!(failure_close_destination(Some(FailureDestination::Compatibility), true, true), None);
+    assert_eq!(failure_close_destination(Some(FailureDestination::Compatibility), true, true, false), None);
     let cloud = O::CloudFailed("fixture-secret".into());
     assert!(scoped_technical_detail(&scope, &cloud).is_none());
     assert!(ordinary_failure_destination(Some(&cloud)).is_none());
@@ -2673,41 +2680,53 @@ struct DeviceBusyDenial {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn device_retry_gate(denial: Option<DeviceBusyDenial>, state: &client::State) -> DeviceRetryGate {
+fn device_retry_confirmation(
+    denied_at: Option<std::time::Instant>, fresh: Option<(bool, std::time::Instant)>,
+) -> (DeviceRetryGate, Option<std::time::Instant>) {
     use DeviceRetryGate::*;
-    // The State reducer validates owner/epoch on receipt, clears on
-    // disconnect/login change, and supplies the existing 60-second TTL.
-    // Unknown is never affirmative clearance of the confirmed busy denial.
+    match (denied_at, fresh) {
+        // Account-wide occupancy; no other AppID can override this block.
+        (_, Some((true, _))) => (Busy, None),
+        // Bind even an ordinary failure's input to the actual clear report.
+        // Otherwise busy -> clear between paints can reuse the old gesture.
+        (None, Some((false, at))) => (Open, Some(at)),
+        (Some(denied), Some((false, at))) if at > denied => (Open, Some(at)),
+        (Some(_), _) => (AwaitingClear, None),
+        // Unknown never clears a confirmed denial. An ordinary card keeps
+        // its existing retry eligibility; this witness grants no permission.
+        (None, None) => (Open, None),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn device_retry_witness(denial: Option<DeviceBusyDenial>, state: &client::State)
+    -> (DeviceRetryGate, Option<std::time::Instant>)
+{
     let current = state.phase == client::state::Phase::LoggedIn
         && state.online() && state.steam_id != 0 && state.launch_epoch != 0
         && !state.account.is_empty() && state.account != "demo";
     if denial.is_some_and(|d| !current || d.owner != state.steam_id || d.epoch != state.launch_epoch) {
-        return AwaitingClear;
+        return (DeviceRetryGate::AwaitingClear, None);
     }
+    // The reducer validates owner/epoch, clears on disconnect/login change,
+    // and supplies the existing 60-second TTL. A future timestamp is invalid.
     let fresh = current.then(|| state.fresh_other_device_playing()).flatten()
         .zip(state.other_device_playing.map(|(_, _, at)| at))
-        .filter(|(_, at)| *at <= std::time::Instant::now());
-    match (denial, fresh) {
-        // This is an account-wide exclusion, regardless of the other app ID.
-        (_, Some(((true, _), _))) => Busy,
-        (Some(d), Some(((false, _), at))) if at > d.at => Open,
-        (Some(_), _) => AwaitingClear,
-        (None, _) => Open,
-    }
+        .filter(|(_, at)| *at <= std::time::Instant::now())
+        .map(|((blocked, _), at)| (blocked, at));
+    device_retry_confirmation(denial.map(|d| d.at), fresh)
+}
+
+#[cfg(test)]
+fn device_retry_gate(denial: Option<DeviceBusyDenial>, state: &client::State) -> DeviceRetryGate {
+    device_retry_witness(denial, state).0
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn current_device_retry_witness(popup: Option<&LaunchPopup>, state: &client::State)
     -> (DeviceRetryGate, Option<std::time::Instant>)
 {
-    let denial = popup.and_then(|p| p.device_busy_denial);
-    let gate = device_retry_gate(denial, state);
-    // Bind a formerly denied card's affirmative presentation to its actual
-    // clear report. A different report (even clear again) retires input
-    // geometry; an intervening busy->clear between paints cannot donate A.
-    let clear = (gate == DeviceRetryGate::Open && denial.is_some())
-        .then(|| state.other_device_playing.map(|(_, _, at)| at)).flatten();
-    (gate, clear)
+    device_retry_witness(popup.and_then(|p| p.device_busy_denial), state)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3661,7 +3680,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         FailureAction::Close => {
             app.launch_popup = None;
             let now = ctx.input(|i| i.time);
-            match failure_close_destination(destination, passive_dismiss, ordinary_steam) {
+            match failure_close_destination(destination, passive_dismiss, ordinary_steam, app.bigpicture.launch_failure_on_game_detail(app_id)) {
                 Some(FailureDestination::GameDetails) => app.bigpicture.open(crate::bigpicture::Page::Game(app_id), now),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(FailureDestination::Compatibility) => app.bigpicture.open(crate::bigpicture::Page::Compatibility(app_id), now),
@@ -5223,12 +5242,12 @@ mod tests {
         assert_eq!(ordinary_failure_destination(Some(&stale_tool)), Some(FailureDestination::Compatibility));
         assert_eq!(ordinary_failure_destination(None), None);
         for target in [FailureDestination::GameDetails, FailureDestination::Compatibility] {
-            assert_eq!(failure_close_destination(Some(target), true, true), None);
-            assert_eq!(failure_close_destination(Some(target), false, true), Some(target));
+            assert_eq!(failure_close_destination(Some(target), true, true, false), None);
+            assert_eq!(failure_close_destination(Some(target), false, true, false), Some(target));
         }
-        assert_eq!(failure_close_destination(None, false, true), None);
+        assert_eq!(failure_close_destination(None, false, true, false), None);
         let details = Some(FailureDestination::GameDetails);
-        assert_eq!(failure_close_destination(details, true, false), details); // unchanged cloud/other surface
+        assert_eq!(failure_close_destination(details, true, false, false), details); // unchanged cloud/other surface
         let mut keys = FailureKeys { accept: true, direction: -1, back: true, ..Default::default() };
         keys.suppress_confirmation_while_reading();
         assert!(keys.reading_gesture && keys.back && !keys.accept && keys.direction == 0);
@@ -5285,9 +5304,9 @@ mod tests {
             let mut focus = FailureFocus::default();
             assert_eq!(focus.step(1, true, 0, true, false), None, "opener A cannot navigate");
             assert_eq!(focus.step(2, true, 0, true, false), Some(FailureAction::Close));
-            assert_eq!(failure_close_destination(Some(target), false, true), Some(target));
+            assert_eq!(failure_close_destination(Some(target), false, true, false), Some(target));
             assert_eq!(focus.step(3, true, 0, true, true), Some(FailureAction::Close));
-            assert_eq!(failure_close_destination(Some(target), true, true), None);
+            assert_eq!(failure_close_destination(Some(target), true, true, false), None);
             state.launch_scope = Some(LaunchScope { turn: scope.turn + 1, ..scope });
             assert!(!failure_action_owner(&popup, &state, 42, popup.instance, None));
             state.launch_scope = Some(LaunchScope { app_id: 99, ..scope });
@@ -5967,7 +5986,7 @@ mod tests {
         assert_eq!(focus.step(3, true, 0, false, false), None);
         assert_eq!(focus.step(5, true, -1, true, true), Some(FailureAction::Close));
         assert_eq!(merge_failure_actions(Some(FailureAction::Retry), Some(FailureAction::Close)), Some(FailureAction::Close));
-        assert_eq!(failure_close_destination(None, true, true), None);
+        assert_eq!(failure_close_destination(None, true, true, false), None);
         // Another fresh clear in the same gate direction still retires
         // the original affirmative gesture.
         assert!(focus.observe_device_gate((Open, Some(clear_at + std::time::Duration::from_millis(1)))));
@@ -5975,6 +5994,59 @@ mod tests {
         assert!(focus.observe_device_gate((Busy, None)));
         assert_eq!(focus.selected, FailureAction::Close);
         assert_eq!(focus.step(6, false, -1, false, true), Some(FailureAction::Close));
+    }
+
+    #[test]
+    fn m25h_failed_game_detail_returns_without_second_visit() {
+        use FailureDestination::*;
+        for passive in [false, true] {
+            assert_eq!(failure_close_destination(Some(GameDetails), passive, true, true), None);
+            assert_eq!(failure_close_destination(Some(GameDetails), passive, true, false),
+                (!passive).then_some(GameDetails));
+            // Other destinations and the Cloud/non-Steam route keep their policy.
+            assert_eq!(failure_close_destination(Some(Compatibility), passive, true, true),
+                (!passive).then_some(Compatibility));
+            assert_eq!(failure_close_destination(Some(GameDetails), passive, false, true), Some(GameDetails));
+        }
+    }
+
+    #[test]
+    fn m25h_ordinary_failure_cannot_reuse_input_across_coalesced_busy_and_clear() {
+        use client::{Event, Link};
+        use DeviceRetryGate::*;
+        use std::time::{Duration, Instant};
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&Event::Link(Link::Online));
+        let now = Instant::now();
+        let first = now - Duration::from_secs(2);
+        let last = now - Duration::from_secs(1);
+        let mut focus = FailureFocus::default();
+        state.other_device_playing = Some((false, None, first));
+        assert_eq!(device_retry_witness(None, &state), (Open, Some(first)));
+        assert!(!focus.observe_device_gate(device_retry_witness(None, &state)));
+        focus.selected = FailureAction::Retry;
+        // No frame observes Busy: the two reports are applied in one batch.
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(true), app_id: Some(99) });
+        assert_eq!(device_retry_witness(None, &state), (Busy, None));
+        state.other_device_playing = Some((false, None, last));
+        assert!(focus.observe_device_gate(device_retry_witness(None, &state)));
+        assert_eq!(focus.selected, FailureAction::Close);
+        assert!(!focus.steam_confirm_allowed(9, false, true, true, true, false));
+        assert_eq!(focus.step(9, true, 0, false, true), Some(FailureAction::Close));
+        // Ordinary Unknown stays Open, but never carries a stale/future proof.
+        for stamp in [now - Duration::from_secs(61), now + Duration::from_secs(60)] {
+            state.other_device_playing = Some((false, None, stamp));
+            assert_eq!(device_retry_witness(None, &state), (Open, None));
+        }
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(false), app_id: None });
+        assert_eq!(device_retry_witness(None, &state), (Open, None));
+        assert_eq!(device_retry_witness(Some(DeviceBusyDenial { owner: 7, epoch: 3, at: first }), &state),
+            (AwaitingClear, None));
     }
 
     #[test]

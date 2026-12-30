@@ -2876,7 +2876,7 @@ pub(crate) fn sp_dropdown_overlay(
     selected: usize,
     scale: f32,
 ) -> SpDropdownOutcome {
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false)
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, None)
 }
 
 /// Same picker and ownership as the legacy entry. A caller that has actually
@@ -2887,7 +2887,7 @@ pub(crate) fn sp_dropdown_overlay_with_backdrop(
     ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str],
     selected: usize, scale: f32, backdrop_painted: bool,
 ) -> SpDropdownOutcome {
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, backdrop_painted)
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, backdrop_painted, None)
 }
 
 /// Owner-scoped picker. Route Back here and keep drawing while Open, then
@@ -2920,7 +2920,20 @@ pub(crate) fn sp_dropdown_overlay_owned(
             back,
         }),
         false,
+        None,
     )
+}
+
+/// Keyboard Settings only: report the actual painted, clipped animated card
+/// without making any additional focus/response or changing legacy ownership.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn sp_dropdown_overlay_with_painted_rect(
+    ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str],
+    selected: usize, scale: f32, painted: &mut Option<Rect>,
+) -> SpDropdownOutcome {
+    *painted = None;
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, Some(painted))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2935,6 +2948,7 @@ fn dropdown_overlay(
     scale: f32,
     owner: Option<SpDropdownOwner>,
     backdrop_painted: bool,
+    painted: Option<&mut Option<Rect>>,
 ) -> SpDropdownOutcome {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
@@ -3413,6 +3427,13 @@ fn dropdown_overlay(
             tint(SpPalette::GREYNEUTRAL_6),
             s,
         );
+    }
+    if let Some(receipt) = painted {
+        let clipped = card_rect.translate(offset).intersect(viewport);
+        if opacity > 0.0 && ui.is_visible() && !ctx.will_discard()
+            && clipped.is_finite() && clipped.is_positive() {
+            *receipt = Some(clipped);
+        }
     }
     if let Some(idx) = picked {
         finish(state, focus, SpDropdownOutcome::Selected(idx))

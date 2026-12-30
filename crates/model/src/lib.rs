@@ -224,6 +224,28 @@ pub struct RootOverride {
     pub path_transforms: Vec<PathTransform>,
 }
 
+/// Local bytes for the tightest volume in the reviewed restore plan. This is
+/// a point-in-time observation, never a reservation or the Steam Cloud quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreSpace {
+    Unknown,
+    Measured { required: u64, available: u64 },
+}
+
+impl RestoreSpace {
+    pub fn insufficient(self) -> bool {
+        matches!(self, Self::Measured { required, available } if required > available)
+    }
+}
+
+/// Only the exact, live conflict report may display this observation.
+#[derive(Debug, Clone)]
+pub struct RestoreSpaceReceipt {
+    app: AppId,
+    review: std::sync::Weak<()>,
+    value: RestoreSpace,
+}
+
 /// What a Steam Cloud sync did, or found.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloudReport {
@@ -238,6 +260,8 @@ pub struct CloudReport {
     /// No hashes or paths in the receipt.
     #[serde(skip)]
     pub review: Option<std::sync::Arc<()>>,
+    #[serde(skip)]
+    pub restore_receipt: Option<RestoreSpaceReceipt>,
     #[serde(skip)]
     pub review_changed: bool,
     /// Files that couldn't be synced, with the reason.
@@ -256,6 +280,46 @@ pub struct CloudReport {
     /// Every file in the cloud, for the file list in Properties.
     #[serde(default)]
     pub files: Vec<CloudFile>,
+}
+
+impl CloudReport {
+    pub fn bind_restore_space(&mut self, value: RestoreSpace) {
+        self.restore_receipt = self.review.as_ref().map(|id| RestoreSpaceReceipt {
+            app: self.app_id,
+            review: std::sync::Arc::downgrade(id),
+            value,
+        });
+    }
+
+    pub fn restore_space(&self) -> Option<RestoreSpace> {
+        let receipt = self.restore_receipt.as_ref()?;
+        if receipt.app != self.app_id || self.app_id == 0
+            || !std::sync::Arc::ptr_eq(&receipt.review.upgrade()?, self.review.as_ref()?)
+        {
+            return None;
+        }
+        Some(receipt.value)
+    }
+}
+
+#[test]
+fn cloud_restore_space_is_never_cached_or_transferred_between_reviews() {
+    let mut report = CloudReport {
+        app_id: 7,
+        review: Some(std::sync::Arc::new(())),
+        ..Default::default()
+    };
+    let full = RestoreSpace::Measured { required: 16, available: 0 };
+    report.bind_restore_space(full);
+    assert_eq!(report.restore_space(), Some(full));
+    let serialized = serde_json::to_value(&report).unwrap();
+    assert!(serialized.get("restore_receipt").is_none());
+    let cached: CloudReport = serde_json::from_value(serialized).unwrap();
+    assert!(cached.review.is_none() && cached.restore_space().is_none());
+    let mut next = report.clone();
+    next.review = Some(std::sync::Arc::new(()));
+    assert_eq!(next.restore_space(), None);
+    assert_eq!(report.restore_space(), Some(full));
 }
 
 /// One file in a game's Steam Cloud.

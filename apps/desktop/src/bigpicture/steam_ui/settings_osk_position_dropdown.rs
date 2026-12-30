@@ -176,6 +176,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
 
     /// Back is consumed before ordinary Settings navigation or a selected row.
     pub(super) fn cancel(&mut self, ctx: &egui::Context) -> bool {
+        crate::shell::set_keyboard_notice_region(ctx, crate::shell::KeyboardNoticeRegion::Dropdown, None);
         if self.opened.take().is_none() {
             return false;
         }
@@ -232,6 +233,8 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         confirm: bool,
         raw_move: bool,
     ) -> PickerOutcome<T> {
+        use crate::shell::{KeyboardNoticeRegion, set_keyboard_notice_region};
+        set_keyboard_notice_region(ui.ctx(), KeyboardNoticeRegion::Dropdown, None);
         let Some(opened) = self.opened else {
             return PickerOutcome::Closed;
         };
@@ -288,7 +291,8 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         }
         let prior_focus = self.focus.current;
         let options: Vec<_> = T::OPTIONS.iter().map(|mode| mode.label(lang)).collect();
-        match primitives::sp_dropdown_overlay(
+        let mut painted = None;
+        let outcome = match primitives::sp_dropdown_overlay_with_painted_rect(
             ui,
             &mut self.focus,
             screen,
@@ -296,6 +300,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             &options,
             index(opened.value),
             scale,
+            &mut painted,
         ) {
             SpDropdownOutcome::Open => PickerOutcome::Open,
             SpDropdownOutcome::Cancelled if pointer && (reflow || retired_pointer) => {
@@ -319,6 +324,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
                     self.focus.current = prior_focus;
                     self.focus.by_pointer = false;
                     ctx.request_repaint();
+                    set_keyboard_notice_region(ctx, KeyboardNoticeRegion::Dropdown, painted);
                     return PickerOutcome::Open;
                 }
                 self.cancel(ctx);
@@ -327,7 +333,11 @@ impl<T: PickerValue> KeyboardDropdown<T> {
                 };
                 PickerOutcome::Selected(Selection { from: live, to })
             }
+        };
+        if matches!(outcome, PickerOutcome::Open) {
+            set_keyboard_notice_region(ctx, KeyboardNoticeRegion::Dropdown, painted);
         }
+        outcome
     }
 }
 
@@ -390,6 +400,42 @@ pub(super) mod tests {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, false)
         });
         assert_eq!(opening, Outcome::Open);
+    }
+
+    #[test]
+    fn w52_keyboard_dropdown_notice_reflows_actual_painted_card_and_retires_on_cancel() {
+        use crate::shell::painted_keyboard_notice_regions;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut picker = PositionDropdown::default();
+        let live = OskPositionMode::DockBottom;
+        let frames = [(1.0,1.0,800.0), (1.2,1.0,800.0), (1.5,1.0,800.0),
+            (2.0,1.5,640.0)];
+        let mut prior = None;
+        for (i, (time,dpr,width)) in frames.into_iter().enumerate() {
+            let viewport = Rect::from_min_size(Pos2::ZERO,vec2(width,600.0));
+            let mut raw=egui::RawInput { screen_rect: Some(viewport), time:Some(time), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out=ctx.run_ui(raw,|ui|{
+                assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
+                if i==0 { assert!(picker.open(ui.ctx(),true,live)); }
+                assert_eq!(picker.draw(ui, viewport, dpr, live, i18n::language(),None,false),Outcome::Open);
+                let actual=painted_keyboard_notice_regions(ui.ctx())[3];
+                if i==0 { assert!(actual.is_none()); }
+                if i>=2 {
+                    let rect=actual.expect("actually painted dropdown");
+                    assert!(ui.ctx().content_rect().contains_rect(rect));
+                    if i==3 {
+                        assert_ne!(prior,Some(rect));
+                        assert!(picker.cancel(ui.ctx()));
+                        assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
+                    }
+                    prior=Some(rect);
+                }
+                assert!(crate::shell::painted_keyboard_rect(ui.ctx()).is_none());
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

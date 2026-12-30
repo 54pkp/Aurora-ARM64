@@ -16430,11 +16430,16 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     let view_epoch = f.app.state.launch_epoch;
     let view_ready = members == ssse::WishlistMembership::Ready;
     let scope_key = focus_key.with("scope");
-    let scope = (owner, view_epoch, visit, f.app.demo);
-    let same_scope = ui.ctx().data_mut(|d| {
-        let previous = d.get_temp::<(model::SteamId, u64, u64, bool)>(scope_key);
+    let membership_scope=Id::unique((owner,view_epoch,visit,f.app.demo));
+    let scope = Id::unique((membership_scope,
+        f.app.state.country.trim().to_ascii_lowercase(),f.app.state.wallet.map(|w|w.1),
+        i18n::language().steam_name()));
+    let (same_scope,same_membership) = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<Id>(scope_key);
+        let prior_membership=d.get_temp::<Id>(scope_key.with("membership"));
         d.insert_temp(scope_key, scope);
-        previous == Some(scope)
+        d.insert_temp(scope_key.with("membership"),membership_scope);
+        (previous == Some(scope),prior_membership == Some(membership_scope))
     });
     if !same_scope {
         pending_focus = None;
@@ -16451,23 +16456,10 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             .filter(|n| !n.trim().is_empty())
             .or_else(|| f.app.state.app_name(app_id).map(String::from))
             .unwrap_or_else(|| format!("App {app_id}"));
-        let discount = item.and_then(|it| ssse::wishlist_offer_discount(
-            it.is_free, it.formatted_price.as_deref(), it.price.final_, &it.price.currency, it.price.discount,
-        ));
-        let price_label = item
-            .filter(|_| discount.is_some())
-            .map(|it| {
-                if it.is_free {
-                    t!("Free").to_string()
-                } else if let Some(formatted) = it.formatted_price.as_deref().filter(|text| !text.trim().is_empty()) {
-                    formatted.to_string()
-                } else if let Some(cents) = it.price.final_ {
-                    store::Price::format(cents, &it.price.currency)
-                } else {
-                    String::new()
-                }
-            })
-            .unwrap_or_default();
+        let (price_label, discount) = item.and_then(crate::builtin::store::native_query_offer).map_or_else(
+            || (if item.is_some_and(|it| it.coming_soon) { t!("Coming soon") }
+                else { t!("Unknown") }.to_owned(), None),
+            |(label,discount)| (label,Some(discount)));
         all_rows.push(WishlistRow {
             app_id,
             rank,
@@ -16568,6 +16560,23 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     y += 86.0 * s;
 
     let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
+    // Rebind a surviving exact AppID across quote-driven sorting, including
+    // a market replacement for this same wishlist visit, not another owner.
+    if same_membership && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
+        && let Some(anchor) = wishlist_row_anchor_page(&visible, bp.focus.current)
+    {
+        page = anchor;
+    }
+    if !visible.is_empty() { page=wishlist_page_window(visible.len(),page,BP_WISHLIST_PAGE_SIZE).0; }
+    // A new market or quote/filter projection may move cards under an old
+    // press. AppIDs remain logical focus IDs, not a receipt to use old input.
+    let offer_ids=visible.iter().map(|row|store_shelf::offer_fence_id(
+        row.app_id,Some(row.price_label.as_str()),row.discount)).collect();
+    let card_ids=visible.iter().flat_map(|row|[
+        Id::unique(("bp-wish-row",row.app_id)),Id::unique(("bp-wish-remove",row.app_id))]).collect();
+    store_shelf::fence_wishlist(bp,ui,Id::unique((scope,view_ready,filter as u8,sort as u8,page)),
+        card_ids,offer_ids,pos2(left,y),width,s,ui.clip_rect().intersect(f.view),same_membership,
+        Id::unique(if filter==WishlistFilter::OnSale {"bp-wish-filter-sale"} else {"bp-wish-filter-all"}));
     if visible.is_empty() {
         use ssse::{WishlistEmpty, WishlistMembership};
         let empty_state = ssse::wishlist_empty(members, all_rows.len(), offers);
@@ -16609,14 +16618,6 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             store_status_readout(ui, f, y, icons::HEART, title, body);
         }
         return y - top + 380.0 * s;
-    }
-
-    // If a late quote moves the focused AppID across a page boundary, keep
-    // that item registered. An explicit pager/filter/sort action owns its move.
-    if same_scope && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
-        && let Some(anchor) = wishlist_row_anchor_page(&visible, bp.focus.current)
-    {
-        page = anchor;
     }
 
     let (clamped_page, total_pages, start, end) =
@@ -17602,7 +17603,8 @@ fn store_tile_price(owned: bool, price: &store::Price) -> String {
 }
 
 fn store_tile_discount(owned: bool, price: &store::Price) -> Option<String> {
-    (price.discount > 0 && !owned).then(|| format!("-{}%", price.discount))
+    (price.discount > 0 && price.discount <= 100 && !owned && !price.label().trim().is_empty())
+        .then(|| format!("-{}%", price.discount))
 }
 
 fn store_app_buy_label(cart_add_ready: bool) -> String {
@@ -17623,7 +17625,7 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hi
 
 #[allow(clippy::too_many_arguments)]
 fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hit,
-    order: usize, item: &store::Item, shown: Option<bool>, large: bool, query_price: Option<Option<&str>>) {
+    order: usize, item: &store::Item, shown: Option<bool>, large: bool, query_price: Option<(Option<&str>,Option<u8>)>) {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
     if shown != Some(true) {
         return;
@@ -17635,7 +17637,7 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
     let priced = online && source == Source::NotInCurrentCatalog;
     let price = if owned { store_tile_price(true,&item.price) }
         else if priced { query_price.map_or_else(||store_tile_price(false,&item.price),
-            |price|price.unwrap_or_default().to_owned()) }
+            |(price,_)|price.unwrap_or(t!("Unknown")).to_owned()) }
         else { t!("License not confirmed").to_owned() };
     let color = if owned { f.t.online } else { f.t.text_dim };
     // Do not hand an HTTP artwork URL to the image loader in cache-only mode.
@@ -17659,7 +17661,12 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
             with_store(f.app, f.actions, |st, cx| st.native_store_micro(cx, ui, item.app_id, card, art, corner));
         }
     }
-    if let Some(discount) = priced.then(|| store_tile_discount(false, &item.price)).flatten() {
+    let discount = if priced {
+        query_price.map_or_else(||store_tile_discount(false,&item.price),|(label,discount)|
+            label.filter(|text|!text.trim().is_empty()).and(discount)
+                .filter(|d| *d > 0 && *d <= 100).map(|d|format!("-{d}%")))
+    } else { None };
+    if let Some(discount) = discount {
         let steam_skin = is_steam_skin(ui.ctx());
         let badge = Rect::from_min_size(drawn.right_bottom() - vec2(84.0 * f.s, 40.0 * f.s), vec2(76.0 * f.s, 32.0 * f.s));
         let (bg, fg, rad) = if steam_skin {
@@ -22118,13 +22125,17 @@ mod native_reorder {
         }
     }
     pub(super) fn submit(ui: &Ui, f: &mut Frame, slot: Id, owner: Id,
-        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) {
+        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) -> bool {
         let rx = (!busy).then_some(()).and_then(|_| witness.zip(ids))
             .and_then(|(w,(id,target))| f.app.client.try_reorder_downloads(w,id,target));
         if let Some(rx) = rx {
             ui.data_mut(|d| d.insert_temp(slot,Pending {owner,rx:Arc::new(Mutex::new(rx))}));
             ui.ctx().request_repaint();
-        } else { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+            true
+        } else {
+            f.actions.push(Action::Toast(t!("Unavailable").into()));
+            false
+        }
     }
 
     #[derive(Clone)]
@@ -23001,7 +23012,12 @@ fn steam_downloads(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(result)=native_reorder::drag(ui,reorder_slot.with("drag"),&seen,&drag_rows,
         action_frame.settled && browse && chosen.is_none() && menu.is_none() && !reorder_busy) {
-        native_reorder::submit(ui,f,reorder_slot,reorder_owner,native_witness.clone(),result.ok(),reorder_busy);
+        let ids = result.ok();
+        if native_reorder::submit(ui, f, reorder_slot, reorder_owner, native_witness.clone(), ids, reorder_busy)
+            && let Some((source, _)) = ids
+        {
+            download_queue::select_dragged_transfer(bp, owner, source, &groups[0]);
+        }
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         // Detail/held review has its own ticket + page checks and deliberate

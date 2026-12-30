@@ -654,7 +654,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         }
     }
     if reader.actions.editor.is_some() && display {
-        reader.actions.draw_editor(bp,ui,f,screen);
+        reader.actions.draw_editor_detail(bp,ui,f,screen);
+        if real_pass(ctx) && reader.actions.editor.is_none() {
+            // The old editor frame's A/B cannot act on the restored reader.
+            bp.recording_fresh_a = false;
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            ctx.request_repaint();
+        }
         return Some(f.view.height());
     }
     // The editor temporarily reports a viewport-sized page. Restore the

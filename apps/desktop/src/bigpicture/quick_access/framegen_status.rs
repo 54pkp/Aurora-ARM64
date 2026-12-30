@@ -810,6 +810,28 @@ impl From<LayerReport> for LayerRates {
             sgsr: report.sgsr_active, render: report.render_size, display: report.output_size }
     }
 }
+// A producer timestamp identifies one observation. A conflicting counter
+// cannot overwrite it or seed the next increment, even when the measured
+// rates agree. Keep those independent rates rather than inventing a pause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CounterReceipt {
+    Consistent(Option<u64>),
+    Contradicted,
+}
+
+impl CounterReceipt {
+    fn reconcile(self, count: Option<u64>) -> Self {
+        if self == Self::Consistent(count) { self } else { Self::Contradicted }
+    }
+
+    fn count(self) -> Option<u64> {
+        match self {
+            Self::Consistent(count) => count,
+            Self::Contradicted => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReportLifetime {
     // Keep a tombstone for the last rejected/expired mtime. A repaint or an
@@ -817,7 +839,7 @@ pub(super) struct ReportLifetime {
     // SystemTime correction. Files with a new mtime still go through the
     // producer, launch, scope-start and ownership checks in read_layer_report.
     last: Option<(Launch, std::time::SystemTime, Option<std::time::Instant>)>,
-    rates: Option<(Launch,std::time::SystemTime,LayerRates)>,
+    receipt: Option<(Launch, std::time::SystemTime, LayerRates, CounterReceipt)>,
 }
 
 impl ReportLifetime {
@@ -846,20 +868,28 @@ impl ReportLifetime {
         launch: Launch, now: std::time::Instant, wall: std::time::SystemTime,
         observed_until: Option<std::time::Instant>,
     ) -> Option<(LayerReport, std::time::Instant)> {
-        let Some((timestamp, report)) = layer.filter(|(_, report)| report.launch == launch) else {
+        let Some((timestamp, mut report)) = layer.filter(|(_, report)| report.launch == launch) else {
             self.retire();
             return None;
         };
         // Same-mtime replacement cannot change measured FPS/upscale evidence.
-        // The generation counter has its own distinct-increment gate; no new
-        // rates are admitted when an otherwise identical receipt contradicts.
+        // Counter-only conflicts invalidate that counter permanently for the
+        // timestamp, without suppressing equal independent measured rates.
         let rates = LayerRates::from(report);
-        if self.rates.is_some_and(|(owner,previous,old)|
-            owner == launch && (timestamp < previous || (timestamp == previous && old != rates))) {
-            self.retire();
-            return None;
+        let mut counter = CounterReceipt::Consistent(report.generated_count);
+        if let Some((owner, previous, old_rates, old_counter)) = self.receipt
+            && owner == launch
+        {
+            if timestamp < previous || (timestamp == previous && old_rates != rates) {
+                self.retire();
+                return None;
+            }
+            if timestamp == previous {
+                counter = old_counter.reconcile(report.generated_count);
+            }
         }
-        self.rates = Some((launch,timestamp,rates));
+        self.receipt = Some((launch, timestamp, rates, counter));
+        report.generated_count = counter.count();
         let observed_expiry = observed_until.and_then(|until| {
             // Keep both the producer's monotonic seal and the same-mtime
             // tombstone. A wall correction before the first paint must not
@@ -992,7 +1022,7 @@ impl StandaloneHudSampler {
         self.clock_pair = Some((now, wall));
         if !setback { return; }
 
-        if let Some((launch, stamp, _)) = self.report_lifetime.rates {
+        if let Some((launch, stamp, _, _)) = self.report_lifetime.receipt {
             self.clock_recovery.retire_stamp(launch, stamp);
         }
         if let Some((launch, stamp, _)) = self.report_lifetime.last {
@@ -1006,7 +1036,7 @@ impl StandaloneHudSampler {
         // A fresh wall origin may be smaller than old rates; don't keep that
         // epoch's ordering watermark, but retain its explicit tombstones.
         self.clock_recovery.owner = self.scope
-            .or(self.report_lifetime.rates.map(|(owner, _, _)| owner))
+            .or(self.report_lifetime.receipt.map(|(owner, _, _, _)| owner))
             .or(self.clock_recovery.owner);
         self.retire_observation();
         self.report_lifetime = ReportLifetime::default();
@@ -1332,6 +1362,62 @@ mod standalone_tests {
             wall + Duration::from_secs(22), now + Duration::from_secs(22));
         assert_eq!(read(&mut hud, 23, 23, other), None);
         assert_eq!(read(&mut hud, 24, 24, LayerReport { generated_count: Some(1001), ..other }), Some(1001));
+    }
+
+    #[test]
+    fn w52_m25j_hud_counter_and_rates_do_not_survive_stream_or_scope_loss() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        let a = (42, 5);
+        let b = (43, 1);
+        let low = StandaloneRead::ReportOnly;
+        let high = StandaloneRead::ReportAndScanout;
+        let mut hud = StandaloneHudSampler::default();
+        let select = |hud: &mut StandaloneHudSampler, tick, launch, generation, mode| {
+            hud.select_scope(launch, generation, mode,
+                wall + Duration::from_secs(tick), now + Duration::from_secs(tick));
+        };
+        let read = |hud: &mut StandaloneHudSampler, active, tick, stamp,
+            evidence: Option<(Launch, u64, Option<u32>, Option<u32>, Option<u64>)>| {
+            let at = now + Duration::from_secs(tick);
+            hud.observed = evidence.map(|(launch, output_generation, native_mfps, output_mfps, generated_count)| {
+                let layer = LayerReport { launch, native_mfps, output_mfps, generated_count, ..Default::default() };
+                Observed { launch, output_generation: Some(output_generation), at,
+                    layer: Some((wall + Duration::from_secs(stamp), layer)), direct: None }
+            });
+            let (metrics, report, _) = hud.readout_at(active, at, wall + Duration::from_secs(tick));
+            (report.and_then(|r| r.native_mfps), metrics.output_fps, metrics.generated)
+        };
+        let rates_a = |count| Some((a, 4, Some(41_300), Some(81_700), count));
+        let rates_b = |count| Some((b, 5, Some(35_000), Some(65_000), count));
+        let blank = (None, None, None);
+        let native_a = |count| (Some(41_300), Some(81.7), count);
+        let native_b = |count| (Some(35_000), Some(65.0), count);
+
+        select(&mut hud, 0, Some(a), Some(4), low);
+        assert_eq!(read(&mut hud, a, 1, 1, rates_a(Some(90))), native_a(None));
+        assert_eq!(read(&mut hud, a, 2, 2, rates_a(Some(91))), native_a(Some(91)));
+        // Contradictory zero or counter withdrawal cannot look like a fresh
+        // measurement. A measured pause from a new stamp is still real zero.
+        assert_eq!(read(&mut hud, a, 3, 2, rates_a(Some(0))), native_a(None));
+        assert_eq!(read(&mut hud, a, 3, 2, rates_a(Some(91))), native_a(None));
+        assert_eq!(read(&mut hud, a, 4, 4, Some((a, 4, Some(0), Some(0), Some(91)))),
+            (Some(0), Some(0.0), None));
+        assert_eq!(read(&mut hud, a, 5, 4, None), blank);
+        assert_eq!(read(&mut hud, a, 5, 4, rates_a(Some(91))), blank);
+
+        // L1/L2 report-only -> L3/L4 report+scanout, then launcher and B.
+        select(&mut hud, 6, Some(a), Some(4), high);
+        assert_eq!(read(&mut hud, a, 7, 5, rates_a(Some(92))), blank);
+        assert_eq!(read(&mut hud, a, 7, 7, rates_a(Some(93))), native_a(None));
+        select(&mut hud, 8, None, None, high);
+        assert_eq!(read(&mut hud, a, 8, 7, rates_a(Some(93))), blank);
+        select(&mut hud, 9, Some(b), Some(5), low);
+        assert_eq!(read(&mut hud, b, 10, 10, rates_a(Some(100))), blank);
+        assert_eq!(read(&mut hud, b, 10, 10, rates_b(Some(7))), native_b(None));
+        assert_eq!(read(&mut hud, b, 11, 11, rates_b(Some(8))), native_b(Some(8)));
     }
 
     #[test]
@@ -1797,6 +1883,45 @@ pub(super) fn format_scanout_hint(snapshot: &FrameGenSnapshot, direct: bool, vir
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_m25j_qam_counter_conflict_cannot_seed_a_new_increment() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let launch = (42, 5);
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let base = LayerReport {
+            launch, native_mfps: Some(41_300), output_mfps: Some(81_700), ..Default::default()
+        };
+        // Count withdrawal (pass-through or an unreadable counter), a fresh
+        // replay of the same stamp, and a false same-stamp zero cannot
+        // authorize generation. The next valid timestamp is a new baseline.
+        for conflicting in [None, Some(0), Some(402)] {
+            let mut life = ReportLifetime::default();
+            let mut window = QamCounterWindow::default();
+            let mut read = |tick, stamp, generated_count, expected_count, expected_active| {
+                let at = now + Duration::from_secs(tick);
+                let stamp = wall + Duration::from_secs(stamp);
+                let r = LayerReport { generated_count, ..base };
+                let (_, current, _) = life.read_qam(
+                    Some((stamp, r)), launch, at, wall + Duration::from_secs(tick)
+                ).unwrap();
+                assert_eq!((current.native_mfps, current.output_mfps),
+                    (base.native_mfps, base.output_mfps));
+                assert_eq!(current.generated_count, expected_count);
+                assert_eq!(window.observe(Some((stamp, current))), expected_active);
+            };
+            read(1, 1, Some(400), Some(400), false);
+            read(2, 2, Some(401), Some(401), true);
+            read(3, 2, conflicting, None, false);
+            read(3, 2, Some(401), None, false);
+            read(3, 2, Some(0), None, false);
+            read(4, 4, Some(403), Some(403), false);
+            read(5, 5, Some(404), Some(404), true);
+            read(6, 6, Some(0), Some(0), false);
+        }
+    }
 
     #[test]
     fn w52_same_stamp_changed_rate_is_not_a_new_current_receipt() {

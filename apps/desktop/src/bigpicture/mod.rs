@@ -3164,6 +3164,12 @@ impl BigPicture {
         self.stack.last().cloned().unwrap_or(Page::Tab(self.tab))
     }
 
+    // A failure overlay can uncover its existing detail visit without a new
+    // navigation. Match the actual top route, never the last-selected tile.
+    pub(crate) fn launch_failure_on_game_detail(&self, app_id: AppId) -> bool {
+        matches!(self.stack.last(), Some(Page::Game(id)) if *id == app_id)
+    }
+
     // One active editor across the two native entry points. Parked text is
     // session/source-bound; UI and receipt witnesses are always visit-bound.
     fn status_draft_session(&self, app: &SteamApp) -> Option<(SteamId, u64)> {
@@ -9101,6 +9107,10 @@ fn dispatch_accessibility_reader(effect: focus::reader::Effect) {
     match effect {
         focus::reader::Effect::Speak(label) => system::accessibility::reader::speak(&label),
         focus::reader::Effect::Cancel => system::accessibility::reader::cancel(),
+        focus::reader::Effect::CancelClipped => system::accessibility::reader::cancel_clipped(),
+        focus::reader::Effect::RecoverClipped(label) => {
+            let _ = system::accessibility::reader::recover_clipped_for_feedback(&label);
+        }
         focus::reader::Effect::None => {}
     }
     #[cfg(test)]
@@ -9358,6 +9368,9 @@ fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
                 focus::reader::Effect::Speak(label) => {
                     system::accessibility::reader::speak_for_feedback(&label)
                 }
+                focus::reader::Effect::RecoverClipped(label) => {
+                    system::accessibility::reader::recover_clipped_for_feedback(&label)
+                }
                 effect => {
                     dispatch_accessibility_reader(effect);
                     false
@@ -9587,11 +9600,11 @@ mod reader_boundary_tests {
         fn consume(&mut self, effect: Effect) {
             match effect {
                 Effect::None => {}
-                Effect::Speak(label) => {
+                Effect::Speak(label) | Effect::RecoverClipped(label) => {
                     self.admitted.push(label.clone());
                     self.pending = Some(label);
                 }
-                Effect::Cancel => {
+                Effect::Cancel | Effect::CancelClipped => {
                     self.active = None;
                     self.pending = None;
                     self.cancellations += 1;
@@ -13531,7 +13544,11 @@ impl BigPicture {
                 }
             };
             if nickname_keyboard {screens::friend_nickname::paint_keyboard_field(self,ui,screen,&t,s,now);}
-            if status_keyboard && let Some(draft) = self.detail_status.as_ref() {
+            if status_keyboard && self.detail_status.as_ref().is_some_and(|d| d.scope.app_id.is_some()) {
+                // Do not feed the relocated Detail field into the next auto-dock decision.
+                self.osk.field_rect = None;
+            }
+            if status_keyboard && let Some(draft) = self.detail_status.as_ref().filter(|d| d.scope.app_id.is_none()) {
                 // A real, scale-aware editor immediately above the OSK even
                 // when the Activity entry is below today's page scroll.
                 let h = osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
@@ -13580,6 +13597,26 @@ impl BigPicture {
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
+            if status_keyboard
+                && let Some(draft) = self.detail_status.as_ref().filter(|d| d.scope.app_id.is_some())
+                && let Some(keyboard) = osk::painted_keyboard_rect(&ctx)
+                && let Some((field, inner, label)) = steam_ui::detail::activity_compose_rects(
+                    screen.intersect(ui.clip_rect()), keyboard, s, true)
+            {
+                let p = ui.painter().with_clip_rect(field);
+                p.rect_filled(field, egui::CornerRadius::ZERO, Color32::from_rgb(27,31,40));
+                if let Some(label) = label {
+                    paint::line(&p,label.min,Align2::LEFT_TOP,t!("Status draft · Friends"),w::font(15.0*s),
+                        Color32::WHITE,label.width());
+                }
+                if let Some(id) = self.status_osk_target(&overlay_page) {
+                    if !ctx.will_discard() && ctx.current_pass_index() == 0 && ui.is_enabled()
+                        && ui.is_visible() && status_input_origin == Some(id)
+                    { self.osk.observe_activity_selection(&ctx, id); }
+                    osk::paint_single_line_selection(&p,inner,&draft.text,t!("Write your status…"),w::font((18.0*s).min(inner.height()*0.76)),
+                        &t,now,true,self.osk.caret,self.osk.activity_selection_range(&draft.text));
+                }
+            }
             if let Some(receipt) = self.osk.take_globe_switch(&ctx) {
                 let current = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
                     !local_keyboard && ui.is_enabled() && ui.is_visible());

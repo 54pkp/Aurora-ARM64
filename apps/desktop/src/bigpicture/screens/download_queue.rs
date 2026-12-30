@@ -1033,6 +1033,23 @@ fn pending_row_key(owner:SteamId,id:AppId)->Id{
     Id::unique(("bp-re5-dl-queue",owner,id))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn select_dragged_transfer(bp: &mut BigPicture, owner: SteamId, source: AppId,
+    rows: &[super::Re5DownloadRow]) {
+    let key = pending_row_key(owner, source);
+    if source != 0 && rows.iter().filter(|row| row.app == Some(source)).count() == 1
+        && rows.iter().any(|row| row.app == Some(source) && row.key == key) && bp.focus.exists(key)
+    {
+        // Drop geometry can move pointer focus to the destination. The
+        // interaction was with the original source, not its new neighbor.
+        // Do not convert this visual selection into activation or scrolling
+        // on the release frame. The published update owns later reveal.
+        bp.focus.current = Some(key);
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+    }
+}
+
 // A logical selection can follow one published app between roles, never the
 // old row number. A navigation handoff is not authority to act on either job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1041,8 +1058,38 @@ enum TransferPlace { Pending, PendingHero, Worker, History, Other }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TransferRow { app: AppId, key: Id, place: TransferPlace }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TransferBand { start: f32, end: f32 }
+
+impl TransferBand {
+    fn from_paint(rect: egui::Rect, top: f32) -> Option<Self> {
+        let start = rect.top() - top;
+        let end = rect.bottom() - top;
+        (rect.is_positive() && start.is_finite() && end.is_finite())
+            .then_some(Self { start, end })
+    }
+
+    fn moved_from(self, old: Self) -> bool {
+        // Content coordinates are independent of the scroll animation.
+        // Tolerate small roundoff when a moving viewport translates the paint.
+        (self.start - old.start).abs() > 0.5 || (self.end - old.end).abs() > 0.5
+    }
+
+    fn outside(self, start: f32, height: f32) -> bool {
+        height > 0.0 && (self.start < start - 0.5
+            || self.end.min(self.start + height) > start + height + 0.5)
+    }
+}
+
 #[derive(Clone, Copy)]
-struct TransferSelection { scope: Id, frame: u64, row: TransferRow, waiting_since: Option<f64> }
+struct TransferSelection {
+    scope: Id,
+    frame: u64,
+    row: TransferRow,
+    waiting_since: Option<f64>,
+    band: Option<TransferBand>,
+    deferred_reveal: bool,
+}
 
 fn transfer_successor(old: TransferRow, rows: impl Iterator<Item = TransferRow>) -> Option<TransferRow> {
     use TransferPlace::*;
@@ -1060,6 +1107,27 @@ fn transfer_successor(old: TransferRow, rows: impl Iterator<Item = TransferRow>)
 fn selection_continues(p: TransferSelection, scope: Id, frame: u64, current: Option<Id>, neutral: Id, manual: bool) -> bool {
     !manual && p.scope == scope && p.frame.checked_add(1) == Some(frame)
         && current == Some(if p.waiting_since.is_some() {neutral} else {p.row.key})
+}
+
+fn transfer_reveal_pending(old: TransferSelection, now: Option<TransferBand>, handoff: bool) -> bool {
+    handoff || old.deferred_reveal
+        || now.zip(old.band).is_some_and(|(now, old)| now.moved_from(old))
+}
+
+fn transfer_page_band(bp: &BigPicture, top: f32) -> Option<TransferBand> {
+    match bp.focus.focused() {
+        Some((rect, super::super::focus::Place::Page)) => TransferBand::from_paint(rect, top),
+        _ => None,
+    }
+}
+
+fn reveal_transfer_band(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scale: f32, band: TransferBand) {
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if clip.is_positive() && band.outside(clip.top() - top, clip.height()) {
+        let offset = (clip.top() - f.view.top()).max(0.0);
+        bp.scroller("page").reveal(band.start - offset, band.end - offset, clip.height(), 12.0 * scale);
+        ui.ctx().request_repaint();
+    }
 }
 
 pub(super) fn settle_transfer_selection(
@@ -1082,7 +1150,7 @@ pub(super) fn settle_transfer_selection(
     // The ordinary desktop has no native CancelFocus receipt or modal.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let cancel_pending = false;
-    if !active || cancel_pending || !available(bp, ui, f) || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0 {
+    if cancel_pending || !available(bp, ui, f) || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0 {
         return false;
     }
     let frame = ui.ctx().cumulative_frame_nr();
@@ -1101,33 +1169,50 @@ pub(super) fn settle_transfer_selection(
             Some(TransferRow { app: id, key: r.key, place })
         })));
     let neutral = |app: AppId| saved.with(("unpublished", identity, app));
-    let save = |row, waiting_since| ui.data_mut(|d|
-        d.insert_temp(saved, TransferSelection { scope: identity, frame, row, waiting_since }));
-    let manual = f.stick_scroll != 0.0 || bp.focus.last_dir.is_some() || bp.focus.moved || ui.input(|i| {
-        super::re5_download_scroll_active(i) || i.pointer.any_down() || i.pointer.any_released()
-            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
-    });
-    let prior = prior.filter(|p| selection_continues(*p,identity,frame,current,neutral(p.row.app),manual));
+    let save = |row, waiting_since, band, deferred_reveal| ui.data_mut(|d|
+        d.insert_temp(saved, TransferSelection { scope: identity, frame, row, waiting_since,
+            band, deferred_reveal }));
+    let (wheel, contact) = ui.input(|i| (super::re5_download_scroll_active(i),
+        i.pointer.any_down() || i.pointer.any_released()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))));
+    let manual = f.stick_scroll != 0.0 || wheel || bp.focus.last_dir.is_some() || bp.focus.moved;
+    if !active {
+        // Hold the original painted row while *its own* menu owns focus, or
+        // on the inactive close frame. A different menu/owner cannot adopt it.
+        let menu_key = Id::unique(("bp-re5-download-options", owner, bp.in_game()));
+        let opener = ui.data(|d| d.get_temp::<super::Re5DownloadMenu>(menu_key)).map(|menu| menu.target);
+        if let Some(p) = prior.filter(|p| p.waiting_since.is_none()
+            && selection_continues(*p, identity, frame, opener.or(current), neutral(p.row.app), false))
+        {
+            save(p.row, None, p.band, p.deferred_reveal);
+        }
+        return false;
+    }
+    let prior = prior.filter(|p| selection_continues(*p, identity, frame, current, neutral(p.row.app), manual));
     if let Some(p) = prior {
-        if let Some(next) = transfer_successor(p.row, rows()) {
-            if (next != p.row || p.waiting_since.is_some()) && bp.focus.exists(next.key) {
+        if let Some(next) = transfer_successor(p.row, rows()).filter(|next| bp.focus.exists(next.key)) {
+            let handoff = next != p.row || p.waiting_since.is_some();
+            if handoff {
                 bp.focus.current = Some(next.key);
                 bp.focus.by_pointer = false;
-                bp.focus.moved = true;
+                bp.focus.moved = !contact;
                 bp.focus.take_press();
-                save(next,None);
-                if let Some((rect, super::super::focus::Place::Page)) = bp.focus.focused() {
-                    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-                    if rect.is_positive() && clip.is_positive() {
-                        let offset = (clip.top() - f.view.top()).max(0.0);
-                        bp.scroller("page").reveal(rect.top()-top-offset,rect.bottom()-top-offset,
-                            clip.height(),12.0*scale);
-                    }
-                }
                 ui.ctx().request_repaint();
-                return true;
             }
-        } else if matches!(display,super::Re5DownloadTop::Transition) && !rows().any(|r| r.app == p.row.app)
+            let band = transfer_page_band(bp, top);
+            let moved = transfer_reveal_pending(p, band, handoff);
+            // Follow the actual identity's new location, not the old index.
+            // Don't scroll under a live/releasing contact. A new selection or
+            // deliberate wheel/stick navigation supersedes this deferred reveal.
+            if let Some(band) = band.filter(|_| moved && !contact) {
+                reveal_transfer_band(bp, ui, f, top, scale, band);
+            }
+            save(next, None, band, moved && contact);
+            if moved && contact && !p.deferred_reveal {
+                ui.ctx().request_repaint();
+            }
+            return handoff;
+        } else if !contact && matches!(display,super::Re5DownloadTop::Transition) && !rows().any(|r| r.app == p.row.app)
             && p.waiting_since.is_none_or(|since| f.now >= since && f.now - since < 2.0) {
             // Brief unpublished handoff: no actionable widget, no fallback
             // onto another title. Manual navigation retires this reservation.
@@ -1139,14 +1224,14 @@ pub(super) fn settle_transfer_selection(
             bp.focus.item(ui,id,anchor,egui::Rect::NOTHING,super::super::focus::Place::Page);
             bp.focus.hide_ring();
             let since = p.waiting_since.unwrap_or(f.now);
-            save(p.row,Some(since));
+            save(p.row, Some(since), None, false);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((since+2.0-f.now).clamp(0.0,2.0)));
             return true;
         }
     }
     if let Some(row) = rows().find(|r| Some(r.key) == current.or(bp.preferred) && r.place != Other)
         && bp.focus.exists(row.key) && transfer_successor(row, rows()) == Some(row) {
-        save(row,None);
+        save(row, None, transfer_page_band(bp, top), false);
     }
     false
 }
@@ -1873,7 +1958,7 @@ mod tests {
         let scope = Id::new("owner-login-visit");
         let row = TransferRow { app: 17, key: Id::new("queue-17"), place: TransferPlace::Pending };
         let neutral = Id::new("published-soon");
-        let ticket = TransferSelection { scope, frame: 8, row, waiting_since: None };
+        let ticket = TransferSelection { scope, frame: 8, row, waiting_since: None, band: None, deferred_reveal: false };
         assert!(selection_continues(ticket,scope,9,Some(row.key),neutral,false));
         assert!(!selection_continues(ticket,scope,10,Some(row.key),neutral,false));
         assert!(!selection_continues(ticket,Id::new("new-login"),9,Some(row.key),neutral,false));
@@ -1882,6 +1967,46 @@ mod tests {
         let waiting = TransferSelection { waiting_since: Some(10.0), ..ticket };
         assert!(selection_continues(waiting,scope,9,Some(neutral),neutral,false));
         assert!(!selection_continues(waiting,scope,9,Some(row.key),neutral,false));
+    }
+
+    #[test]
+    fn w52_same_key_queue_reorder_reveals_the_new_content_band_after_contact() {
+        let scope = Id::new("owner-login-visit");
+        let row = TransferRow { app: 17, key: Id::new("queue-17"), place: TransferPlace::Pending };
+        let other = TransferRow { app: 99, key: Id::new("queue-99"), place: TransferPlace::Pending };
+        let bounds = |y, height| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(20.0, height));
+        let old_band = TransferBand::from_paint(bounds(186.0, 80.0), -14.0);
+        let old = TransferSelection { scope, frame: 8, row, waiting_since: None,
+            band: old_band, deferred_reveal: false };
+        let neutral = Id::new("during-publication");
+        // Camera movement alone changes screen coordinates, not content.
+        let scrolled = TransferBand::from_paint(bounds(146.0, 80.0), -54.0);
+        assert_eq!(old_band, scrolled);
+        assert!(!transfer_reveal_pending(old, scrolled, false));
+
+        // Queue B swaps ahead of A. A's stable key and role do not change.
+        assert_eq!(transfer_successor(row, [other, row].into_iter()), Some(row));
+        assert_eq!(transfer_successor(row, [other].into_iter()), None);
+        assert_eq!(transfer_successor(row, [row, other, row].into_iter()), None);
+        let reordered = TransferBand::from_paint(bounds(668.0, 80.0), -54.0);
+        assert!(selection_continues(old, scope, 9, Some(row.key), neutral, false));
+        assert!(transfer_reveal_pending(old, reordered, false));
+        assert!(reordered.unwrap().outside(54.0, 480.0));
+
+        // Publication races with touch release. Save focus by identity and
+        // defer until the next quiet paint, unless the user navigates away.
+        let held = TransferSelection { frame: 9, band: reordered, deferred_reveal: true, ..old };
+        assert!(selection_continues(held, scope, 10, Some(row.key), neutral, false));
+        assert!(transfer_reveal_pending(held, reordered, false));
+        assert!(!selection_continues(held, scope, 10, Some(other.key), neutral, false));
+        assert!(!selection_continues(held, scope, 10, Some(row.key), neutral, true));
+
+        // A large row is revealable by aligning its top, not by chasing its
+        // permanently clipped bottom. Empty/invalid geometry has no band.
+        let big = TransferBand::from_paint(bounds(14.0, 700.0), -54.0).unwrap();
+        assert!(!big.outside(68.0, 480.0));
+        assert!(big.outside(80.0, 480.0));
+        assert_eq!(TransferBand::from_paint(bounds(14.0, 0.0), -54.0), None);
     }
 
     #[test]

@@ -37,6 +37,31 @@ pub(in crate::bigpicture) fn valid_reply(text: &str) -> bool {
         && text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
 }
 
+// The local keyboard's Done is review-only. A composition, physical
+// edit, or mixed overlay batch must not promote a draft in that same frame.
+fn detail_reply_review_allowed(
+    submitted: bool, single: bool, composing_before: bool, composing_after: bool,
+    unchanged: bool, physical_edit: bool,
+) -> bool {
+    submitted && single && !composing_before && !composing_after && unchanged && !physical_edit
+}
+
+#[cfg(test)]
+#[test]
+fn w52_detail_reply_candidate_review_requires_its_own_later_edge() {
+    assert!(detail_reply_review_allowed(true, true, false, false, true, false));
+    for (submitted, single, composing_before, composing_after, unchanged, physical_edit) in [
+        (false,true,false,false,true,false),
+        (true,false,false,false,true,false),
+        (true,true,true,false,true,false),
+        (true,true,false,true,true,false),
+        (true,true,false,false,false,false),
+        (true,true,false,false,true,true),
+    ] {
+        assert!(!detail_reply_review_allowed(submitted,single,composing_before,composing_after,unchanged,physical_edit));
+    }
+}
+
 impl Actions {
     pub(in crate::bigpicture) fn advance(&mut self) { self.revision = self.revision.saturating_add(1); }
     pub(in crate::bigpicture) fn engaged(&self) -> bool {
@@ -79,6 +104,14 @@ impl Actions {
         editor.input = Some((ctx.cumulative_frame_nr(), input));
     }
     pub(in crate::bigpicture) fn draw_editor(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id) {
+        self.draw_editor_inner(bp, ui, f, scope, false);
+    }
+
+    pub(super) fn draw_editor_detail(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id) {
+        self.draw_editor_inner(bp, ui, f, scope, true);
+    }
+
+    fn draw_editor_inner(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id, detail: bool) {
         let Some(ed) = self.editor.as_mut() else { return; };
         // Keep the same context without retaining a borrow of the parent UI
         // across new_child's mutable access.
@@ -86,7 +119,12 @@ impl Actions {
         let frame = ctx.cumulative_frame_nr();
         let bounds = f.view.intersect(ui.clip_rect());
         let stable = ctx.current_pass_index() == 0 && !ctx.will_discard();
-        let Some((field,inner))=editor_field(ctx,bounds,f.s,&ed.keyboard) else {
+        // Home keeps its scoped field and caret. Detail is positioned from
+        // the actual current keyboard paint below, never the predicted dock.
+        let home_field = (!detail).then(|| editor_field(ctx,bounds,f.s,&ed.keyboard)).flatten();
+        if !bounds.is_finite() || !bounds.is_positive() || !f.s.is_finite() || f.s <= 0.0
+            || (!detail && home_field.is_none())
+        {
             if stable {
                 self.editor=None;
                 self.advance();
@@ -98,7 +136,7 @@ impl Actions {
                 ctx.request_repaint();
             }
             return;
-        };
+        }
         let input = ed.input.take().filter(|(n, _)| *n == frame).map(|(_, e)| e);
         let owned = stable && frame > ed.opened && input.is_some() && ed.keyboard.accepts_input(ctx);
         let input = input.unwrap_or_default();
@@ -117,13 +155,15 @@ impl Actions {
         }
         let p=ui.painter().with_clip_rect(bounds);
         p.rect_filled(bounds, 0.0, Color32::from_rgb(21,28,38));
-        p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-        // The existing local single-line editor scrolls horizontally to
-        // its real scalar caret instead of clipping long replies at the end.
-        if stable { ed.keyboard.observe_activity_selection(ctx,ed.target); }
-        osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
-            f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
-        ed.keyboard.field_rect=Some(field);
+        // Preserve Home's real scalar caret and selection; Detail draws the
+        // same selection painter from the actual current keyboard afterward.
+        if let Some((field,inner)) = home_field {
+            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
+            if stable { ed.keyboard.observe_activity_selection(ctx,ed.target); }
+            osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
+                f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
+        }
+        ed.keyboard.field_rect=home_field.map(|(field,_)| field);
         ed.keyboard.sync_target(ed.target,&self.draft);
         let composing=ed.keyboard.composing();
         let before_overlay = ed.keyboard.activity_cursor(ed.target,&self.draft);
@@ -131,6 +171,18 @@ impl Actions {
         child.set_clip_rect(bounds);
         let ops=osk::draw_overlay(&mut ed.keyboard, &child, &f.t, f.s, bounds, f.now,
             t!("Done"), if owned { input } else { Default::default() });
+        // Detail owns the actual painted keyboard region, not an estimated
+        // field that can change the auto-dock decision on the next pass.
+        let detail_field = detail.then(|| osk::painted_keyboard_rect(ctx))
+            .flatten().and_then(|keyboard| super::detail::activity_compose_rects(bounds, keyboard, f.s, false));
+        if let Some((field, inner, _)) = detail_field {
+            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
+            if stable && ui.is_visible() && ui.is_enabled() && bounds.contains_rect(inner) {
+                ed.keyboard.observe_activity_selection(ctx,ed.target);
+            }
+            osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font((18.0*f.s).min(inner.height()*0.76)),&f.t,
+                f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
+        }
         let single=ops.len()==1;
         let mut close=false;
         let mut apply=false;
@@ -138,8 +190,13 @@ impl Actions {
             for op in ops {
                 let out=osk::apply_overlay_action(&mut ed.keyboard,&mut self.draft,op,Some(LIMIT),false);
                 if out.hide { close=true; break; }
-                if out.submitted && single && !composing && !ed.keyboard.composing()
-                    && before==self.draft { apply=true; break; }
+                let review = if detail {
+                    detail_field.is_some() && detail_reply_review_allowed(out.submitted, single, composing,
+                        ed.keyboard.composing(), before==self.draft, ed.keyboard.physical_draft_frame(ctx))
+                } else {
+                    out.submitted && single && !composing && !ed.keyboard.composing() && before==self.draft
+                };
+                if review { apply=true; break; }
                 // Never use out.request_paste/copy/cut: no current provider receipt.
             }
         } else { ed.keyboard.discard_presses(); }
@@ -243,18 +300,17 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,autho
     let mut choice=None;
     let mut text_slot=0u32;
     let mut text=|bp:&mut BigPicture,y:f32, value:&str| {
-        let area=if home_stops {
+        let area={
             // Literal Home review/draft text is private even when it happens
             // to equal a QA control label. Do not register it with QA paint.
-            let job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
+            let mut job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
+            if !home_stops { job.wrap.break_anywhere=true; job.round_output_to_gui=false; }
             let galley=p.layout_job(job);
             let rect=Rect::from_min_size(pos2(left,y),galley.size());
             p.galley(rect.min,galley,Color32::WHITE);
             rect
-        } else {
-            paint::wrapped(&p,pos2(left,y),value,w::font(18.0*s),Color32::WHITE,width,usize::MAX)
         };
-        if home_stops && area.is_finite() && area.is_positive() {
+        if area.is_finite() && area.is_positive() {
             let step=(bounds.height()*0.45).max(24.0*s);
             if area.height()>step && step.is_finite() && step>0.0 {
                 let mut at=0.0;
@@ -262,7 +318,8 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,autho
                 while at<area.height() {
                     let h=(area.height()-at).min(step);
                     let rect=Rect::from_min_size(pos2(left,y+at),vec2(width,h));
-                    let id=scope.with(("home-thread-reading-stop",actions.revision,text_slot,part));
+                    let tag=if home_stops {"home-thread-reading-stop"} else {"detail-thread-reading-stop"};
+                    let id=scope.with((tag,actions.revision,text_slot,part));
                     if bp.focus.current==Some(id){bp.focus.take_press();}
                     if bp.focus.item(ui,id,rect,Rect::NOTHING,Place::Page).focused {bp.focus.hide_ring();}
                     at+=h; part+=1;
