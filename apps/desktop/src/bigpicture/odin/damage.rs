@@ -909,6 +909,58 @@ mod tests {
     }
 
     #[test]
+    fn m25l_two_notices_hud_shrink_and_late_final_clear_share_one_slot() {
+        use crate::bigpicture::{frame_pacer::native_notice_phase_wait, steam_skin_overlay::toast_opacity};
+        use std::time::Duration;
+
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let life = 5_000;
+        let rect = |x: f32, w: f32, color| {
+            let rect = Rect::from_min_size(Pos2::new(x, 0.0), egui::vec2(w, 8.0));
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(rect, color);
+            ClippedPrimitive { clip_rect: rect, primitive: Primitive::Mesh(mesh) }
+        };
+
+        // Two notices were born 4.750s apart. The older one's expiry is
+        // also the younger one's entry endpoint while the HUD shrinks.
+        // In-flight backpressure can coalesce either or both boundaries
+        // into one later drawable frame; no old pixels should be restored.
+        let frame = |age: u32, hud: f32| {
+            let mut scene = Vec::new();
+            let mut wake = None;
+            if hud > 0.0 {
+                scene.push(rect(0.0, hud, Color32::WHITE));
+            }
+            for (a, x) in [(Some(age), 8.0), (age.checked_sub(4_750), 13.0)] {
+                let Some(a) = a else { continue; };
+                if let Some(wait) = native_notice_phase_wait(a, life, false, false) {
+                    let alpha = toast_opacity(a, life);
+                    scene.push(rect(x, 4.0, Color32::WHITE.gamma_multiply(alpha)));
+                    wake = Some(wake.map_or(wait, |old: Duration| old.min(wait)));
+                }
+            }
+            (scene, wake)
+        };
+        let mut draw = |age, hud, expected: Option<usize>| {
+            let (primitives, wake) = frame(age, hud);
+            let prepared = damage.prepare_sized(primitives, 1.25, [32, 16], &textures, None, true);
+            assert_eq!(prepared.as_ref().map(|s| s.len()), expected);
+            wake
+        };
+        assert_eq!(draw(4_999, 12.0, Some(3)), Some(Duration::from_millis(1)));
+        assert_eq!(draw(5_008, 3.0, Some(2)), Some(Duration::from_millis(4_342)));
+        assert_eq!(draw(5_009, 3.0, None), Some(Duration::from_millis(4_341)));
+        assert_eq!(draw(9_749, 0.0, Some(1)), Some(Duration::from_millis(1)));
+        assert_eq!(draw(9_762, 0.0, Some(0)), None); // late final drawable slot
+        for age in [9_763, 9_771, 9_784, 10_000, 69_762] {
+            assert_eq!(draw(age, 0.0, None), None);
+        }
+        assert_eq!((damage.committed_frames, damage.suppressed_frames), (4, 6));
+    }
+
+    #[test]
     fn m24t_combined_drawers_hud_notice_configure_and_game_return() {
         let mut damage = Damage::default();
         let textures = TexturesDelta::default();

@@ -11,6 +11,80 @@ use std::time::{Duration, Instant};
 /// Resident HUDs and a parked ROOT keep their independent sparse deadlines.
 pub(super) const NATIVE_120HZ_INTERVAL: Duration = Duration::from_nanos(8_333_333);
 
+/// Native notices use the original notice age (integer milliseconds) even
+/// when moving between private surfaces. Anchor active samples to that phase,
+/// not to the last compositor callback. An early/late callback counts as the
+/// nearest refresh; skip missed samples instead of asking for a catch-up burst.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn native_notice_phase_wait(
+    age_ms: u32,
+    life_ms: u32,
+    steam: bool,
+    reduced: bool,
+) -> Option<Duration> {
+    let left = life_ms.checked_sub(age_ms).filter(|&ms| ms > 0)?;
+    let ms = |v: u32| Duration::from_millis(u64::from(v));
+    if reduced {
+        return Some(ms(left));
+    }
+
+    let (enter, exit) = if steam {
+        let phase = 300.min(life_ms / 2);
+        (phase, life_ms - phase)
+    } else {
+        let max_phase = (life_ms / 3).max(1);
+        (250.min(max_phase), life_ms.saturating_sub(400.min(max_phase)))
+    };
+    let (phase_age, phase_left) = if age_ms < enter {
+        (age_ms, enter - age_ms)
+    } else if age_ms < exit {
+        return Some(ms(exit - age_ms)); // resident: only wake at fade-out
+    } else {
+        (age_ms - exit, left)
+    };
+    let period = NATIVE_120HZ_INTERVAL.as_nanos() as u64;
+    let r = (u64::from(phase_age) * 1_000_000) % period;
+    let until_tick = if r > period / 2 { 2 * period - r } else { period - r };
+    Some(Duration::from_nanos(until_tick).min(ms(phase_left)))
+}
+
+#[cfg(test)]
+#[test]
+fn m25l_notice_jitter_skips_missed_refreshes_and_never_skips_phase_end() {
+    let life = 5_000;
+    for (steam, enter, exit) in [(false, 250, 4_600), (true, 300, 4_700)] {
+        let wait = |age, reduced| native_notice_phase_wait(age, life, steam, reduced);
+        assert_eq!(wait(0, false), Some(NATIVE_120HZ_INTERVAL));
+        for age in 0..life {
+            let remaining = Duration::from_millis(u64::from(life - age));
+            assert_eq!(wait(age, true), Some(remaining));
+            let d = wait(age, false).unwrap();
+            if (enter..exit).contains(&age) {
+                assert_eq!(d, Duration::from_millis(u64::from(exit - age)));
+            } else {
+                let phase_end = if age < enter { enter } else { life };
+                let to_end = Duration::from_millis(u64::from(phase_end - age));
+                assert!(d > Duration::ZERO && d <= to_end);
+                if d != to_end {
+                    assert!(d >= NATIVE_120HZ_INTERVAL / 2);
+                    assert!(d < NATIVE_120HZ_INTERVAL * 2);
+                    let phase_ms = if age < enter { age } else { age - exit };
+                    let target = Duration::from_millis(u64::from(phase_ms)) + d;
+                    assert_eq!(target.as_nanos() % NATIVE_120HZ_INTERVAL.as_nanos(), 0);
+                }
+            }
+        }
+        // A delayed callback during fade-out gets one future sample, not all
+        // missed callbacks; the terminal clear never receives a new timer.
+        assert_eq!(wait(exit + 41, false), Some(Duration::from_nanos(8_999_998)));
+        assert_eq!(wait(life - 1, false), Some(Duration::from_millis(1)));
+        for age in [life, life + 70, u32::MAX] {
+            assert_eq!(wait(age, false), None);
+            assert_eq!(wait(age, true), None);
+        }
+    }
+}
+
 /// Absolute-time, visible one-shot motion. A sparse competing timer must
 /// not postpone the terminal sample; hidden/static motion supplies no wake.
 pub(super) fn visible_motion_sample(elapsed: f64, duration: f64, cadence: Duration,

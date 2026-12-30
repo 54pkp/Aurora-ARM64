@@ -3836,17 +3836,7 @@ fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
 
 // Drive only the next visible fade boundary or expiry, not a full-rate idle loop.
 fn native_notice_delay(elapsed: u32, steam: bool, reduced: bool) -> Option<Duration> {
-    let remaining = NOTICE_MS.checked_sub(elapsed).filter(|&ms| ms > 0)?;
-    let ms = if reduced { remaining } else if steam {
-        let phase = 300.min(NOTICE_MS / 2);
-        let exit = NOTICE_MS - phase;
-        if elapsed < phase { 16.min(phase - elapsed) }
-        else if elapsed < exit { exit - elapsed }
-        else { 16.min(remaining) }
-    } else if elapsed < 250 || elapsed >= NOTICE_MS - 400 {
-        16.min(remaining)
-    } else { NOTICE_MS - 400 - elapsed };
-    Some(Duration::from_millis(u64::from(ms.max(1))))
+    super::frame_pacer::native_notice_phase_wait(elapsed, NOTICE_MS, steam, reduced)
 }
 
 fn native_notice_pose(ctx: &Context, elapsed: u32, anchor: egui::Align2, steam: bool, reduced: bool)
@@ -3863,15 +3853,19 @@ fn native_notice_pose(ctx: &Context, elapsed: u32, anchor: egui::Align2, steam: 
 
 #[test]
 fn w12_native_notice_wake_uses_original_300ms_phases_and_reduced_motion() {
+    let active = Some(super::frame_pacer::NATIVE_120HZ_INTERVAL);
     let d = |ms| Some(Duration::from_millis(ms));
-    assert_eq!(native_notice_delay(0, true, false), d(16));
+    assert_eq!(native_notice_delay(0, true, false), active);
     assert_eq!(native_notice_delay(299, true, false), d(1));
     assert_eq!(native_notice_delay(300, true, false), d(4400));
     assert_eq!(native_notice_delay(4699, true, false), d(1));
-    assert_eq!(native_notice_delay(4700, true, false), d(16));
+    assert_eq!(native_notice_delay(4700, true, false), active);
     assert_eq!(native_notice_delay(4999, true, false), d(1));
     assert_eq!(native_notice_delay(5000, true, false), None);
     assert_eq!(native_notice_delay(125, true, true), d(4875));
+    assert_eq!(native_notice_delay(249, false, false), d(1));
+    assert_eq!(native_notice_delay(250, false, false), d(4_350));
+    assert_eq!(native_notice_delay(4_600, false, false), active);
 }
 
 fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
