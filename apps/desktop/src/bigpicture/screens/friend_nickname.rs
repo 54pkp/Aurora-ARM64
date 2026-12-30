@@ -164,6 +164,14 @@ impl Editor {
         matches!(&self.stage, Stage::Result(client::NicknameOutcome::Rejected | client::NicknameOutcome::Unknown))
     }
 
+    fn visible_edit_actions(&self, original_current: bool, settled: bool) -> (Option<String>, bool) {
+        if self.keyboard || !settled || !original_current {
+            return (None, false);
+        }
+        let desired = self.desired().filter(|value| Some(value) != self.original.as_ref());
+        (desired, self.original.is_some())
+    }
+
     fn request_ready(&self, live: Option<Scope>, observed: Option<&Option<String>>, frame: u64,
         desired: &Option<String>) -> bool {
         live == Some(self.scope) && !self.keyboard && !self.native_preedit && self.ime_frame != Some(frame)
@@ -200,6 +208,18 @@ fn redirect(bp:&mut BigPicture,id:Id) {
     bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.redirect_direction(id);
     bp.preferred=Some(id);
+}
+
+// A newer nickname readback can remove the focused Save/Clear row while
+// keeping this exact friend's draft open. Restore to the stable editor field,
+// not to another action, and do not reuse this frame's activation.
+fn restore_live_edit_focus(bp: &mut BigPicture, edit: &Editor, save_visible: bool, clear_visible: bool) {
+    let current = bp.focus.current;
+    if (!save_visible && current == Some(edit.id("save")))
+        || (!clear_visible && current == Some(edit.id("clear")))
+    {
+        redirect(bp, edit.id("field"));
+    }
 }
 
 pub(in crate::bigpicture) fn close_keyboard(bp:&mut BigPicture) -> bool {
@@ -337,6 +357,8 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
     match &edit.stage {
         Stage::Edit => {
             let field=edit.id("field");
+            let (desired, clear_visible) = edit.visible_edit_actions(original_current, settled);
+            restore_live_edit_focus(bp, &edit, desired.is_some(), clear_visible);
             if !edit.keyboard && bp.focus.current.is_none() {bp.preferred=Some(field);}
             // Never route a private nickname through compact_row's generic
             // value/QA label path. The local draft is painted separately.
@@ -356,17 +378,14 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
                 edit.revision=edit.revision.wrapping_add(1);
                 bp.osk.reset_focus();
             }
-            let desired=edit.desired();
             if !edit.keyboard && !original_current {
                 note(ui,f,&mut y,t!("Not confirmed"));
             }
-            if !edit.keyboard && settled && original_current && desired.is_some() && desired!=edit.original {
-                if row(bp,ui,f,&edit,"save",12,&mut y,t!("Save"),"") {
-                    submit(&mut edit,bp,ui,f,desired);
-                    redirect(bp,edit.id("cancel"));
-                }
+            if !edit.keyboard && desired.is_some() && row(bp,ui,f,&edit,"save",12,&mut y,t!("Save"),"") {
+                submit(&mut edit,bp,ui,f,desired);
+                redirect(bp,edit.id("cancel"));
             }
-            if !edit.keyboard && settled && original_current && matches!(edit.stage,Stage::Edit) && edit.original.is_some() {
+            if !edit.keyboard && clear_visible && matches!(edit.stage,Stage::Edit) {
                 if row(bp,ui,f,&edit,"clear",13,&mut y,t!("Remove nickname"),"") {
                     edit.advance(Stage::Clear);
                     redirect(bp,edit.id("cancel"));
@@ -379,6 +398,9 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
         }
         Stage::Clear => {
             note(ui,f,&mut y,t!("Remove nickname") );
+            if !original_current {
+                note(ui,f,&mut y,t!("Not confirmed"));
+            }
             if row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Cancel"),"") {
                 edit.advance(Stage::Edit);
                 redirect(bp,edit.id("clear"));
@@ -627,6 +649,59 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn w52_m28g_nickname_refresh_returns_to_visible_field_without_reusing_press() {
+        let (mut bp, opener) = open_fixture();
+        assert!(close_keyboard(&mut bp));
+        let mut edit = bp.friend_nickname.take().unwrap();
+        edit.text = "synthetic draft".into();
+        edit.sync_final_text();
+        let original = edit.original.clone();
+        let scope = edit.scope;
+        edit.advance(Stage::Clear);
+        bp.friend_nickname = Some(edit);
+
+        // The actual Back path restores Clear. If the next frame's live
+        // readback disagrees, that action no longer exists in the editor.
+        bp.back(2.0);
+        let edit = bp.friend_nickname.take().unwrap();
+        assert!(matches!(edit.stage, Stage::Edit));
+        assert_eq!(bp.focus.current, Some(edit.id("clear")));
+
+        let ctx = egui::Context::default();
+        let stale = Some("externally refreshed fixture".into());
+        for key in ["clear", "save"] {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.focus = Default::default();
+                bp.focus.current = Some(edit.id(key));
+                bp.focus.begin(ui, None, true);
+                assert!(bp.focus.controller_press_on(edit.id(key)));
+                let (desired, clear) = edit.visible_edit_actions(stale == edit.original, true);
+                assert_eq!((desired, clear), (None, false));
+                restore_live_edit_focus(&mut bp, &edit, false, false);
+                assert_eq!(bp.focus.current, Some(edit.id("field")));
+                assert_eq!(bp.preferred, Some(edit.id("field")));
+                assert!(!bp.focus.take_press(), "stale activation is consumed, not redirected");
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(edit.text, "synthetic draft");
+        assert_eq!(edit.original, original);
+        assert!(!edit.request_ready(Some(scope), Some(&stale), 100, &edit.desired()));
+
+        // A live observed value keeps the old semantic return on Clear.
+        let (desired, clear) = edit.visible_edit_actions(true, true);
+        assert_eq!(desired.as_deref(), Some("synthetic draft"));
+        assert!(clear);
+        bp.focus.current = Some(edit.id("clear"));
+        restore_live_edit_focus(&mut bp, &edit, desired.is_some(), clear);
+        assert_eq!(bp.focus.current, Some(edit.id("clear")));
+        bp.friend_nickname = Some(edit);
+        bp.back(2.1);
+        assert!(bp.friend_nickname.is_none());
+        assert_eq!(bp.focus.current, Some(opener));
     }
 
     #[test]
