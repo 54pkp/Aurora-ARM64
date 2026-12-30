@@ -1660,7 +1660,7 @@ mod tests {
         let mut community = Community::default();
         let mut toasts = Vec::new();
 
-        client::session::desktop_chat_restore_fixture::replay_invite_cancel(|stage, state, receipts, event| {
+        client::session::replay_invite_cancel(|stage, state, receipts, event| {
             let mut actions = Vec::new();
             {
                 let mut ctx = Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
