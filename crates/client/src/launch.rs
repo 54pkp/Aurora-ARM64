@@ -8838,13 +8838,21 @@ mod linux {
         }
         let windows = windows.ok_or_else(|| format!("{} has no launch option for this system", app.name))?;
         let root = root.ok_or(if super::STANDALONE_ARM { odin_launch::ROOT } else { "Steam Play needs a Steam install for Proton" })?;
-        let tool = if super::STANDALONE_ARM && super::odin_sway_direct_resolution() && explicit.is_none() {
+        let direct_odin = super::STANDALONE_ARM && super::odin_sway_direct_resolution();
+        let tool = if direct_odin && explicit.is_none() {
             let selected = super::runtime_config::default_compat_tool_at(&root, app.app_id, global.as_deref(), true)?;
             odin_launch::tool(Some(&selected.name), None, |name| {
                 compat::named_tool(&root, name).filter(|tool| tool.is_arm64())
             }, || None)?
         } else if super::STANDALONE_ARM {
-            odin_launch::tool(explicit, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, app.app_id))?
+            odin_launch::tool(explicit, global.as_deref(), |name| {
+                // Only an explicit pin reaches this branch in the native Sway session.
+                if direct_odin {
+                    super::runtime_config::current_arm64_game_pin(name, compat::compat_tools(&root))
+                } else {
+                    compat::named_tool(&root, name)
+                }
+            }, || compat::tool_for(&root, app.app_id))?
         } else {
             match own {
                 Some(tool) => tool,
