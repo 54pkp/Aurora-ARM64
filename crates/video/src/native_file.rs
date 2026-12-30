@@ -37,7 +37,7 @@ pub struct LocalFile {
 
 enum Verification {
     Image(Box<dyn FnOnce(&[u8]) -> bool + Send>),
-    Managed { seal: FileSeal, verify: Box<dyn FnOnce(&mut dyn Read) -> bool + Send> },
+    Managed { whole: bool, seal: FileSeal, verify: Box<dyn FnOnce(&mut dyn Read) -> bool + Send> },
 }
 #[derive(PartialEq, Eq)]
 struct FileSeal {
@@ -158,8 +158,16 @@ impl LocalFile {
         }
         let seal = FileSeal::capture(&file).filter(|m| m.len == len)
             .ok_or("Recording source changed")?;
-        Ok(Self { file, len, ticket, verify: Verification::Managed { seal, verify: Box::new(verify) },
+        Ok(Self { file, len, ticket, verify: Verification::Managed { whole: false, seal, verify: Box::new(verify) },
             selection: None })
+    }
+
+    /// Explicit whole-recording capability. Never infer it from a missing trim range.
+    pub fn new_managed_full_recording(file: File, len: u64, ticket: u64,
+        verify: impl FnOnce(&mut dyn Read) -> bool + Send + 'static) -> Result<Self, &'static str> {
+        let mut token = Self::new_managed_recording(file, len, ticket, verify)?;
+        if let Verification::Managed { whole, .. } = &mut token.verify { *whole = true; }
+        Ok(token)
     }
 
     /// Bind immutable selection bounds, not permission to play sound. The
@@ -286,6 +294,12 @@ impl Drop for Worker {
 pub struct LocalPlayback(Arc<LocalControl>);
 
 impl LocalPlayback {
+    /// Read-only feedback for a rejected launch; acquire still checks under the
+    /// same gate and is the sole authority for a new ticket.
+    pub fn channel_busy() -> bool {
+        let gate = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        gate.busy || gate.retired.iter().any(|worker| !worker.is_finished())
+    }
     pub fn ticket(&self) -> u64 { self.0.ticket() }
     pub fn renew_visible(&self) -> bool { self.0.renew() }
     pub fn cancel(&self) { self.0.signal_cancel(); }
@@ -345,8 +359,9 @@ impl Player {
     {
         if !local_decode_available() { return Err("Managed local decoder unavailable"); }
         if ctx.viewport_id() != egui::ViewportId::ROOT { return Err("Managed media viewport unavailable"); }
-        if matches!(&source.verify, Verification::Managed { .. }) && source.selection.is_none() {
-            return Err("Managed recording requires an exact selection");
+        if let Verification::Managed { whole, .. } = &source.verify
+            && *whole != source.selection.is_none() {
+            return Err("Managed recording mode does not match selection");
         }
         let control = LocalControl::acquire(source.ticket, source.selection).ok_or("Local player is still stopping")?;
         opts.autoplay = false;
@@ -582,11 +597,55 @@ fn selection_audio_overlaps(
     overlaps && live()
 }
 
+struct ManagedPackets {
+    file: Mutex<File>,
+    seal: FileSeal,
+    index: matroska::PacketIndex,
+}
+
+impl crate::local_playback::PacketRead for ManagedPackets {
+    fn packet<'a>(&'a self, sample: &mp4::Sample, scratch: &'a mut Vec<u8>,
+        live: &dyn Fn() -> bool) -> Result<&'a [u8], String> {
+        let mut fd = self.file.lock().map_err(|_| "Recording source unavailable")?;
+        if !live() || FileSeal::capture(&fd).as_ref() != Some(&self.seal) {
+            return Err("Recording source changed".into());
+        }
+        self.index.read(&mut *fd, sample, scratch, live)?;
+        if !live() || FileSeal::capture(&fd).as_ref() != Some(&self.seal) {
+            return Err("Recording source changed".into());
+        }
+        Ok(&scratch[..])
+    }
+}
+
+fn read_verified_full(mut fd: File, len: u64, seal: FileSeal,
+    verify: Box<dyn FnOnce(&mut dyn Read) -> bool + Send>, live: impl Fn() -> bool)
+    -> Result<(mp4::Movie, ManagedPackets), String> {
+    if !live() || seal.len != len || FileSeal::capture(&fd).as_ref() != Some(&seal) {
+        return Err("Recording source changed".into());
+    }
+    let len = usize::try_from(len).map_err(|_| "Unsupported managed recording size")?;
+    let (movie, proof) = matroska::descriptor_index(&mut fd, len, &live)?;
+    if !live() || FileSeal::capture(&fd).as_ref() != Some(&seal) { return Err("Recording source changed".into()); }
+    let (movie, index) = matroska::verify_full(&mut fd, len, movie, proof, &live, verify)?;
+    if !live() || FileSeal::capture(&fd).as_ref() != Some(&seal) { return Err("Recording source changed".into()); }
+    Ok((movie, ManagedPackets { file: Mutex::new(fd), seal, index }))
+}
+
 fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     let control = sh.local.as_ref().ok_or("Missing local playback authorization")?;
     if source.ticket != control.ticket() { return Err("Wrong local playback authorization".into()); }
     let LocalFile { file, len, verify, selection, .. } = source;
-    let (movie, bytes, is_matroska) = match verify {
+    use crate::local_playback::{PacketRead, validate_access_units};
+    type Packets = (mp4::Movie, Box<dyn PacketRead>, usize, bool);
+    let image = |movie: mp4::Movie, bytes: Vec<u8>, mkv: bool| -> Result<Packets, String> {
+        if !movie.video().is_some_and(|t| validate_access_units(t, &bytes, || !sh.stopped())) {
+            return Err("Malformed or revoked H.264 access units".into());
+        }
+        let size = bytes.len();
+        Ok((movie, Box::new(bytes), size, mkv))
+    };
+    let (movie, bytes, size, is_matroska): Packets = match verify {
         Verification::Image(verify) => {
             let bytes = read_verified(file, len, verify, || !sh.stopped())?;
             let is_matroska = bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
@@ -595,13 +654,18 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
             } else {
                 mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?
             };
-            (movie, bytes, is_matroska)
+            image(movie, bytes, is_matroska)?
         }
-        Verification::Managed { seal, verify } => {
+        Verification::Managed { whole: true, seal, verify } => {
+            if selection.is_some() || control.selection_bounds().is_some() { return Err("Wrong local selection".into()); }
+            let (movie, packets) = read_verified_full(file, len, seal, verify, || !sh.stopped())?;
+            (movie, Box::new(packets), usize::try_from(len).map_err(|_| "Invalid recording size")?, true)
+        }
+        Verification::Managed { whole: false, seal, verify } => {
             let bounds = selection.ok_or("Managed recording requires an exact selection")?;
             if control.selection_bounds() != Some(bounds) { return Err("Wrong local selection".into()); }
             let (movie, bytes) = read_verified_managed(file, len, seal, bounds, verify, || !sh.stopped())?;
-            (movie, bytes, true)
+            image(movie, bytes, true)?
         }
     };
     let track = movie.video().filter(|t|
@@ -609,7 +673,7 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
         && t.width > 0 && t.height > 0 && t.width <= mp4::MAX_DIM && t.height <= mp4::MAX_DIM
     ).ok_or("No supported H.264 video in local file")?;
     let malformed = |t: &mp4::Track| t.samples.is_empty() || t.timescale == 0 || t.duration == 0
-        || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > bytes.len())
+        || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > size)
             || s.dts.checked_add(s.cts).and_then(|pts| pts.checked_sub(t.delay)).is_none());
     let selection = control.selection_bounds();
     if selection.is_some_and(|b| i128::from(b.end_us) * i128::from(track.timescale)
@@ -627,10 +691,7 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     // A missing or invalid optional audio timeline is a silent selection,
     // not permission to guess a clock from packet order.
     let usable_selection_audio = selection.is_some_and(|bounds|
-        selection_audio_overlaps(&movie, bytes.len(), bounds, is_matroska, || !sh.stopped()));
-    if !crate::local_playback::validate_access_units(track, &bytes, || !sh.stopped()) {
-        return Err("Malformed or revoked H.264 access units".into());
-    }
+        selection_audio_overlaps(&movie, size, bounds, is_matroska, || !sh.stopped()));
     // Compute the existing presentation table exactly once, on this
     // worker's already-verified bytes, before exposing ready/duration.
     // Managed trim keeps the existing strict half-open coverage gate.
@@ -667,7 +728,7 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     }
     sh.notify();
     sh.repaint();
-    crate::local_playback::play_verified(sh, &movie, &bytes, &spans, indexed_tail)?;
+    crate::local_playback::play_verified(sh, &movie, bytes.as_ref(), &spans, indexed_tail)?;
     Ok(())
 }
 
@@ -686,6 +747,46 @@ mod selection_contract {
         audio.samples.extend(packets.iter().enumerate().map(|(offset, &(dts, cts, duration))|
             mp4::Sample { offset, size: 1, dts, cts, duration, key: true }));
         mp4::Movie { tracks: vec![video, audio] }
+    }
+
+    #[test]
+    fn w53_quarantined_native_worker_rejects_late_picture_sound_and_new_ticket() {
+        use std::sync::mpsc::sync_channel;
+        for bounds in [None, SelectionBounds::new_ms(250,750)] {
+            let control = LocalControl::acquire(201, bounds).expect("exclusive synthetic test channel");
+            let lease = LocalPlayback(control.clone());
+            let old = LocalDecodedFrame {ticket:201, sequence:2, decode_epoch:3, pts_seconds:0.5,
+                texture:egui::TextureId::Managed(1), size:egui::vec2(16.,16.)};
+            assert!(lease.mark_view_frame(&old));
+            if let Some(s) = &control.selection {
+                s.available.store(true, Ordering::Release);
+                assert!(s.allow(3) && control.selection_audio_permitted(3,250_000));
+            }
+            let (entered,entered_rx) = sync_channel(1);
+            let (release,go) = sync_channel(1);
+            let (late,observed) = sync_channel(1);
+            let worker = control.worker();
+            let view = lease.clone();
+            let job = std::thread::spawn(move || {
+                let _guard = worker;
+                entered.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                late.send((view.mark_view_frame(&old),view.0.selection_audio_permitted(3,250_000))).unwrap();
+            });
+            control.retain_join(job);
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            lease.cancel();
+            assert!(!lease.is_quiescent() && LocalPlayback::channel_busy());
+            drop(lease); drop(control);
+            assert!(LocalControl::acquire(202,bounds).is_none());
+            release.send(()).unwrap();
+            assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(),(false,false));
+            let until=Instant::now()+Duration::from_secs(5);
+            while LocalPlayback::channel_busy() && Instant::now() < until { std::thread::yield_now(); }
+            let next=LocalPlayback(LocalControl::acquire(202,bounds).expect("retired worker joined"));
+            assert_ne!(next.ticket(),old.ticket);
+            assert!(!next.mark_view_frame(&old));
+        }
     }
 
     #[test]

@@ -673,7 +673,100 @@ pub(super) struct Window {
     ranges: Vec<PacketRange>,
     video_ranges: Vec<VideoRange>,
     nal_width: usize,
+    full: Option<PacketHashes>,
 }
+fn video_ranges(video: &Track, len: usize, nal_width: usize, live: impl Fn() -> bool) -> R<Vec<VideoRange>> {
+    if !(1..=4).contains(&nal_width) || !video.samples.first().is_some_and(|s| s.key) {
+        return Err(BAD);
+    }
+    let mut video_ranges = Vec::new();
+    bounded_grow(&mut video_ranges, video.samples.len(), mp4::MAX_SAMPLES)?;
+    let mut previous_end = 0;
+    for sample in &video.samples {
+        if !live() { return Err(REVOKED); }
+        if sample.size == 0 || sample.size > crate::local_codec::MAX_ACCESS_UNIT || sample.offset < previous_end {
+            return Err(BAD);
+        }
+        previous_end = sample.offset.checked_add(sample.size).filter(|end| *end <= len).ok_or(BAD)?;
+        video_ranges.push(VideoRange { source: sample.offset, size: sample.size });
+    }
+    Ok(video_ranges)
+}
+
+// Only source offsets and one SHA-256 per access unit survive full verification.
+pub(super) struct PacketIndex {
+    ranges: Vec<PacketRange>,
+    digests: Vec<[u8; 32]>,
+}
+
+impl PacketIndex {
+    pub(super) fn digest(&self, at: usize, size: usize) -> Option<&[u8; 32]> {
+        let i = self.ranges.binary_search_by_key(&at, |r| r.source).ok()?;
+        (self.ranges[i].size == size).then(|| &self.digests[i])
+    }
+
+    /// No read-ahead across source samples, including when scrubbing backwards.
+    /// Compare owned bytes against the entry witnessed by the publication scan.
+    pub(super) fn read<S: Read + Seek>(&self, source: &mut S, sample: &Sample,
+        scratch: &mut Vec<u8>, live: &dyn Fn() -> bool) -> R<()> {
+        use sha2::{Digest, Sha256};
+        let tag = self.digest(sample.offset, sample.size).ok_or(BAD)?;
+        if !live() || sample.size == 0 || sample.size > crate::local_codec::MAX_ACCESS_UNIT { return Err(REVOKED); }
+        scratch.clear();
+        scratch.try_reserve_exact(sample.size).map_err(|_| BAD)?;
+        scratch.resize(sample.size, 0);
+        source.seek(SeekFrom::Start(sample.offset as u64)).map_err(|_| BAD)?;
+        for part in scratch.chunks_mut(INDEX_PAGE_BYTES) {
+            if !live() { return Err(REVOKED); }
+            source.read_exact(part).map_err(|_| BAD)?;
+        }
+        let observed: [u8;32] = Sha256::digest(&scratch[..]).into();
+        if observed != *tag || !live() { return Err(REVOKED); }
+        Ok(())
+    }
+}
+
+struct PacketHashes {
+    active: sha2::Sha256,
+    complete: Vec<[u8; 32]>,
+}
+
+fn full_window(movie: Movie, len: usize, live: impl Fn() -> bool) -> R<Window> {
+    let video = movie.video().ok_or(BAD)?;
+    let Codec::H264 { nal_len, .. } = &video.codec else { return Err(CODEC); };
+    let nal_width = *nal_len;
+    // Neither an audio tail nor the segment duration proves an unknown final picture.
+    if video.timescale == 0 || video.duration == 0 || !video.samples.last().is_some_and(|s| s.duration > 0)
+        || !crate::local_playback::valid_video_index(video, len, &live) { return Err(BAD); }
+    let video_ranges = video_ranges(video, len, nal_width, &live)?;
+    let mut ranges = Vec::new();
+    for t in &movie.tracks {
+        bounded_grow(&mut ranges, t.samples.len(), mp4::MAX_SAMPLES)?;
+        for s in &t.samples {
+            if !live() || s.size == 0 || s.size > crate::local_codec::MAX_ACCESS_UNIT ||
+                s.offset.checked_add(s.size).is_none_or(|e| e > len) { return Err(BAD); }
+            ranges.push(PacketRange { source: s.offset, size: s.size, packed: 0 });
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.source);
+    if ranges.windows(2).any(|p| p[0].source + p[0].size > p[1].source) { return Err(BAD); }
+    let mut complete = Vec::new();
+    complete.try_reserve_exact(ranges.len()).map_err(|_| BAD)?;
+    Ok(Window { movie, bytes: Vec::new(), ranges, video_ranges, nal_width,
+        full: Some(PacketHashes { active: Default::default(), complete }) })
+}
+
+pub(super) fn verify_full<S: Read + Seek>(source: &mut S, len: usize, movie: Movie, proof: IndexProof,
+    live: impl Fn() -> bool, verify: impl FnOnce(&mut dyn Read) -> bool) -> R<(Movie, PacketIndex)> {
+    let window = full_window(movie, len, &live)?;
+    let mut stream = VerifiedStream::new(source, len, proof, window, live)?;
+    if !verify(&mut stream) { return Err(REVOKED); }
+    let result = stream.finish_parts()?;
+    let digests = result.full.ok_or(BAD)?.complete;
+    if digests.len() != result.ranges.len() { return Err(BAD); }
+    Ok((result.movie, PacketIndex { ranges: result.ranges, digests }))
+}
+
 fn pts_us(track: &Track, sample: &Sample) -> Option<i64> {
     let pts = sample.dts.checked_add(sample.cts)?.checked_sub(track.delay)?;
     if track.timescale == 0 { return None; }
@@ -696,20 +789,7 @@ pub(super) fn selection_window(mut movie: Movie, bounds: super::SelectionBounds,
         return Err("No complete picture coverage of authorized selection");
     }
     let nal_width = *nal_len;
-    if !(1..=4).contains(&nal_width) || !video.samples.first().is_some_and(|s| s.key) {
-        return Err(BAD);
-    }
-    let mut video_ranges = Vec::new();
-    bounded_grow(&mut video_ranges, video.samples.len(), mp4::MAX_SAMPLES)?;
-    let mut previous_end = 0;
-    for sample in &video.samples {
-        if !live() { return Err(REVOKED); }
-        if sample.size == 0 || sample.size > crate::local_codec::MAX_ACCESS_UNIT || sample.offset < previous_end {
-            return Err(BAD);
-        }
-        previous_end = sample.offset.checked_add(sample.size).filter(|end| *end <= len).ok_or(BAD)?;
-        video_ranges.push(VideoRange { source: sample.offset, size: sample.size });
-    }
+    let video_ranges = video_ranges(video, len, nal_width, &live)?;
     let mut ranges = Vec::new();
     let mut size = 0usize;
     for track in &mut movie.tracks {
@@ -767,7 +847,7 @@ pub(super) fn selection_window(mut movie: Movie, bounds: super::SelectionBounds,
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| "Local Matroska allocation failed")?;
     bytes.resize(size, 0);
-    Ok(Window { movie, bytes, ranges, video_ranges, nal_width })
+    Ok(Window { movie, bytes, ranges, video_ranges, nal_width, full: None })
 }
 
 /// A forward-only Read of the pinned descriptor. The caller's existing full
@@ -793,14 +873,18 @@ impl<'a, S: Read + Seek, F: Fn() -> bool> VerifiedStream<'a, S, F> {
         Ok(Self { source, len, pos: 0, proof, proof_at: 0, packet_at: 0,
             video_at: 0, nal: NalCheck::default(), window, live, failed: false })
     }
-    pub(super) fn finish(mut self) -> R<(Movie, Vec<u8>)> {
+    pub(super) fn finish(self) -> R<(Movie, Vec<u8>)> {
+        let window = self.finish_parts()?;
+        Ok((window.movie, window.bytes))
+    }
+    fn finish_parts(self) -> R<Window> {
         if self.failed || self.pos != self.len || self.proof_at != self.proof.spans.len()
             || self.packet_at != self.window.ranges.len() || self.video_at != self.window.video_ranges.len()
             || !(self.live)() { return Err(REVOKED); }
         // EOF is checked on the same handle, not any path.
         let mut extra = [0u8; 1];
         if self.source.read(&mut extra).map_err(|_| BAD)? != 0 || !(self.live)() { return Err(BAD); }
-        Ok((self.window.movie, self.window.bytes))
+        Ok(self.window)
     }
 }
 pub(super) fn verify_window<S: Read + Seek>(source: &mut S, len: usize, proof: IndexProof,
@@ -854,8 +938,17 @@ impl<S: Read + Seek, F: Fn() -> bool> Read for VerifiedStream<'_, S, F> {
                 let start = packet.source.max(self.pos);
                 let stop = (packet.source + packet.size).min(end);
                 if start < stop {
-                    let a = packet.packed + start - packet.source;
-                    self.window.bytes[a..a + stop - start].copy_from_slice(&out[start - self.pos..stop - self.pos]);
+                    let slice = &out[start - self.pos..stop - self.pos];
+                    if let Some(full) = &mut self.window.full {
+                        use sha2::Digest;
+                        full.active.update(slice);
+                        if stop == packet.source + packet.size {
+                            full.complete.push(std::mem::take(&mut full.active).finalize().into());
+                        }
+                    } else {
+                        let a = packet.packed + start - packet.source;
+                        self.window.bytes[a..a + slice.len()].copy_from_slice(slice);
+                    }
                 }
             }
             while self.window.ranges.get(self.packet_at).is_some_and(|p| p.source + p.size <= end) {
@@ -1135,6 +1228,59 @@ mod tests {
         assert_eq!(packet, gray(160));
         assert_eq!(video.samples[0].offset, 0);
         assert!(crate::local_playback::validate_access_units(video, &packet, || true));
+    }
+
+    #[test]
+    fn w53_full_mkv_verified_descriptor_reads_only_current_packets_and_proved_tail() {
+        use sha2::{Digest, Sha256};
+        let mut source = sparse_fixture();
+        let len = source.len() as usize;
+        let mut expected = Sha256::new();
+        assert_eq!(std::io::copy(&mut source, &mut expected).unwrap(), len as u64);
+        let signed = expected.finalize();
+        let (movie, proof) = descriptor_index(&mut source, len, || true).unwrap();
+        let (movie, index) = verify_full(&mut source, len, movie, proof, || true, |fd| {
+            let mut digest = Sha256::new();
+            std::io::copy(fd, &mut digest).ok() == Some(len as u64) && digest.finalize() == signed
+        }).unwrap();
+        let t = movie.video().unwrap();
+        let (spans, tail) = crate::local_playback::presentation_timeline(t, || true).unwrap();
+        assert_eq!(spans.last().copied(), Some((112_000,125_000)));
+        assert_eq!(tail.unwrap().bound_target(9.), 0.124999);
+        assert!(index.digests.len() < 10 && len as u64 > super::super::LOCAL_MAX_BYTES);
+        // Seek across three indexed windows, including the actual last frame,
+        // then back to the first. No payload proportional to the file is kept.
+        let mut scratch = Vec::new();
+        for i in [0,2,1,2,0] {
+            let sample = &t.samples[i];
+            index.read(&mut source, sample, &mut scratch, &|| true).unwrap();
+            assert_eq!(source.pos, (sample.offset + sample.size) as u64);
+            assert_eq!(scratch.len(), sample.size);
+            assert!(scratch.capacity() < 4096);
+            if i == 2 { assert_eq!(scratch, gray(160)); }
+        }
+        assert!(index.read(&mut source,&t.samples[0],&mut scratch,&|| false).is_err());
+        let chosen = &t.samples[2];
+        let at = chosen.offset - source.prefix.len() - source.gap as usize;
+        source.suffix[at] ^= 1; // same size and valid index; original byte identity still required
+        assert!(index.read(&mut source, chosen, &mut scratch, &|| true).is_err());
+        source.suffix.truncate(at + chosen.size - 1);
+        assert!(index.read(&mut source, chosen, &mut scratch, &|| true).is_err());
+    }
+
+    #[test]
+    fn w53_full_mkv_refuses_unproved_duration_and_partial_publication() {
+        let audio = silent_aac();
+        let bytes = mk(Case {audio:Some((&[0x11, 0x90], &audio)), default_video_ns:None,
+            last_video_ms:None, ..Case::default()});
+        let mut fd = std::io::Cursor::new(&bytes[..]);
+        let (mov, proof) = descriptor_index(&mut fd, bytes.len(), || true).unwrap();
+        assert!(verify_full(&mut fd, bytes.len(), mov, proof, || true, |_| true).is_err());
+        let bytes = mk(Case::default()); let mut fd=std::io::Cursor::new(&bytes[..]);
+        let (mov,proof)=descriptor_index(&mut fd,bytes.len(),||true).unwrap();
+        assert!(verify_full(&mut fd,bytes.len(),mov,proof,||true,|reader| {
+            reader.read(&mut [0; 1]).unwrap() == 1
+        }).is_err());
     }
 
     #[test]
@@ -1567,55 +1713,70 @@ mod tests {
             ..Case::default()
         });
         let movie = parse(&file, || true).unwrap();
-        for track in &movie.tracks {
-            let s = if track.is_video() {
-                &track.samples[2]
-            } else {
-                &track.samples[0]
-            };
-            let raw = &file[s.offset..s.offset + s.size];
-            let mut ab = Vec::new();
-            let (mut d, packet) = match &track.codec {
-                Codec::H264 { nal_len, sps, pps } => {
-                    mp4::annex_b(raw, *nal_len, Some((sps, pps)), &mut ab);
-                    (Decoder::h264().unwrap(), ab.as_slice())
-                }
-                Codec::Aac { config, .. } => (Decoder::aac(config).unwrap(), raw),
-                _ => unreachable!(),
-            };
-            assert_eq!(
-                d.submit(packet, Some(s.dts), Some(s.dts)).unwrap(),
-                Send::Accepted
-            );
-            let mut count = 0;
-            for i in 0..3 {
-                loop {
-                    match d.receive().unwrap() {
-                        Receive::Frame(Frame::Video(v)) => {
-                            assert_eq!((v.pts_us, v.width, v.height), (Some(112_000), 16, 16));
-                            assert_eq!(v.rgba.len(), 16 * 16 * 4);
-                            count += 1;
-                        }
-                        Receive::Frame(Frame::Audio(a)) => {
-                            if count == 0 {
-                                assert_eq!(a.pts_us, Some(21_000));
+        let mut fd=std::io::Cursor::new(&file[..]);
+        let (index,proof)=descriptor_index(&mut fd,file.len(),||true).unwrap();
+        let (full,verified)=verify_full(&mut fd,file.len(),index,proof,||true,|reader|{
+            use sha2::{Digest,Sha256};
+            let mut digest=Sha256::new();
+            std::io::copy(reader,&mut digest).ok()==Some(file.len() as u64)
+                && digest.finalize()==Sha256::digest(&file)
+        }).unwrap();
+        let mut scratch=Vec::new();
+        for (managed,movie) in [(false,&movie),(true,&full)] {
+            for track in &movie.tracks {
+                let s = if track.is_video() {
+                    &track.samples[2]
+                } else {
+                    &track.samples[0]
+                };
+                let raw = if managed {
+                    verified.read(&mut fd,s,&mut scratch,&|| true).unwrap();
+                    assert_eq!(scratch,&file[s.offset..s.offset+s.size]);
+                    &scratch[..]
+                } else { &file[s.offset..s.offset+s.size] };
+                let mut ab = Vec::new();
+                let (mut d, packet) = match &track.codec {
+                    Codec::H264 { nal_len, sps, pps } => {
+                        mp4::annex_b(raw, *nal_len, Some((sps, pps)), &mut ab);
+                        (Decoder::h264().unwrap(), ab.as_slice())
+                    }
+                    Codec::Aac { config, .. } => (Decoder::aac(config).unwrap(), raw),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    d.submit(packet, Some(s.dts), Some(s.dts)).unwrap(),
+                    Send::Accepted
+                );
+                let mut count = 0;
+                for i in 0..3 {
+                    loop {
+                        match d.receive().unwrap() {
+                            Receive::Frame(Frame::Video(v)) => {
+                                assert_eq!((v.pts_us, v.width, v.height), (Some(112_000), 16, 16));
+                                assert_eq!(v.rgba.len(), 16 * 16 * 4);
+                                count += 1;
                             }
-                            assert_eq!((a.rate, a.channels), (48000, 2));
-                            assert!(!a.pcm.is_empty());
-                            assert!(a.pcm.iter().all(|v| v.is_finite() && v.abs() < 0.01));
-                            count += 1;
+                            Receive::Frame(Frame::Audio(a)) => {
+                                if count == 0 {
+                                    assert_eq!(a.pts_us, Some(21_000));
+                                }
+                                assert_eq!((a.rate, a.channels), (48000, 2));
+                                assert!(!a.pcm.is_empty());
+                                assert!(a.pcm.iter().all(|v| v.is_finite() && v.abs() < 0.01));
+                                count += 1;
+                            }
+                            Receive::NeedInput | Receive::End => break,
                         }
-                        Receive::NeedInput | Receive::End => break,
+                    }
+                    if count > 0 {
+                        break;
+                    }
+                    if i < 2 {
+                        d.finish().unwrap();
                     }
                 }
-                if count > 0 {
-                    break;
-                }
-                if i < 2 {
-                    d.finish().unwrap();
-                }
+                assert!(count > 0);
             }
-            assert!(count > 0);
         }
     }
 }

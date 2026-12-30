@@ -6,8 +6,8 @@ use crate::bigpicture::input::menu_chords::{self, Draft, DraftEdge, EditScope, F
 
 const GUIDE: &str = "w50-menu-chord-guide";
 const QUICK: &str = "w50-menu-chord-quick";
-const MANUAL: &str = "w52-recording-manual-shortcut";
-const RECENT: &str = "w52-recording-save30-shortcut";
+pub(super) const MANUAL: &str = "w52-recording-manual-shortcut";
+pub(super) const RECENT: &str = "w52-recording-save30-shortcut";
 
 fn which(key: &str) -> Option<Which> {
     match key { GUIDE => Some(Which::Guide), QUICK => Some(Which::Quick), MANUAL => Some(Which::Manual), RECENT => Some(Which::Recent), _ => None }

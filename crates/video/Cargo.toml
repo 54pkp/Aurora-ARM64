@@ -12,6 +12,7 @@ i18n.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
+sha2 = "0.10"
 
 [target.'cfg(not(windows))'.dependencies]
 libloading = "0.8"

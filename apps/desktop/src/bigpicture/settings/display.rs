@@ -448,19 +448,28 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     };
     #[cfg(not(target_os = "linux"))]
     let dock_summary = t!("Unknown").to_owned();
-    let live_mode = panel_mode_readback(ctx, request.is_none(), readback_after);
+    let live_mhz = panel_mode_mhz(ctx, request.is_none(), readback_after);
+    let live_mode = live_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
     let refresh_managed = panel_refresh_readback_managed();
     let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref());
-    let mut refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    let refresh_playing = f.app.state.playing.is_some();
+    let same_tier_retry = refresh_ready
+        && panel_refresh_same_tier_retry_available(saved_rate, live_mhz, refresh_playing, refresh_managed);
+    let mut refresh_note = if same_tier_retry && let Some(saved) = saved_rate {
+        panel_refresh_mismatch_note(cal_status_text, saved, live_mode.as_deref())
+    } else {
+        panel_refresh_note(cal_status_text, request, live_mode.as_deref())
+    };
     if !refresh_ready {
         refresh_note.push_str("\n");
         refresh_note.push_str(t!("Display update in progress; try again."));
     }
     let refresh_wake = current_wake_epoch();
     let rates = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120];
+    let menu_selected = (!same_tier_retry).then_some(selected_rate).flatten();
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -476,16 +485,19 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             if !refresh_ready {
                 step_act(|_, _, _, _| {})
             } else {
-                // A new wake/transaction invalidates an open review even if the
-                // visible saved value has returned to the same number.
+                // A new wake/transaction or live readback change invalidates an
+                // open review even if the visible saved value is unchanged.
                 keyed_menu_step(rates.iter().map(|&rate| (
-                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}"),
-                    refresh_rate_label(rate).to_owned(),
-                )), selected_rate, move |bp, f, ctx, change| {
+                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}:{live_mhz:?}"),
+                    panel_refresh_option_label(rate, saved_rate, same_tier_retry),
+                )), menu_selected, move |bp, f, ctx, change| {
                 let (pending, latest_after) = panel_change_snapshot();
+                let managed = panel_refresh_readback_managed();
+                let latest_mhz = panel_mode_mhz(ctx, pending.is_none(), latest_after);
+                let latest_mode = latest_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
                 if current_wake_epoch() != refresh_wake || latest_after != readback_after
-                    || !panel_refresh_edit_ready(pending, panel_refresh_readback_managed(),
-                        panel_mode_readback(ctx, pending.is_none(), latest_after).as_deref()) {
+                    || latest_mhz != live_mhz
+                    || !panel_refresh_edit_ready(pending, managed, latest_mode.as_deref()) {
                     f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
                     return;
                 }
@@ -504,8 +516,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
                 if selected_rate != Some(idx) { return; }
                 let next = rates[change.index(rates.len(), idx)];
-                if f.app.demo || next == cur { return; }
-                spawn_panel_refresh(f,next);
+                if f.app.demo { return; }
+                let Some(target) = panel_refresh_resolve_target(
+                    cur, next, latest_mhz, f.app.state.playing.is_some(), managed, change,
+                ) else { return; };
+                spawn_panel_refresh(f, target);
             })
             },
         ),
@@ -636,21 +651,27 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             label: t!("Dock & External Display Profile").into(),
             value: dock_summary,
         },
-        dock_scaling_row(&plan, f, ctx),
-        Row::Button {
-            key: "disp-color-reset".into(),
-            icon: icons::RESTORE,
-            label: t!("Reset Display Colors to Default").into(),
-            danger: false,
-            checked: false,
-            act: act(move |bp, f, ctx| {
-                let saved = edit_display_from_settings(bp, f, ctx, color_paint, None, |engine, _| engine.reset_to_default());
-                if saved {
-                    f.actions.push(Action::Toast(t!("Display colors reset to Native (6500K).").into()));
-                }
-            }),
-        },
+        dock_scaling_row(&plan, bp.page_focus_epoch, f, ctx),
     ]);
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session()
+        && let Some(restore) = dock_scale_restore_row(&plan, bp.page_focus_epoch, f, ctx)
+    {
+        out.push(restore);
+    }
+    out.push(Row::Button {
+        key: "disp-color-reset".into(),
+        icon: icons::RESTORE,
+        label: t!("Reset Display Colors to Default").into(),
+        danger: false,
+        checked: false,
+        act: act(move |bp, f, ctx| {
+            let saved = edit_display_from_settings(bp, f, ctx, color_paint, None, |engine, _| engine.reset_to_default());
+            if saved {
+                f.actions.push(Action::Toast(t!("Display colors reset to Native (6500K).").into()));
+            }
+        }),
+    });
     let color_known = !color_read_unavailable();
     if !color_known || hdr_protected || f.app.demo || f.app.exiting {
         let reason = hdr_notice.unwrap_or_else(|| if color_known { t!("Unavailable") } else { t!("Readback unavailable") });
@@ -1782,6 +1803,10 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                 && label == t!("Automatically Set Resolution") => resolution.push(row),
             Row::Choice { key, .. } if key == "disp-max-game-resolution" => resolution.push(row),
             Row::Choice { key, .. } if key == "disp-dock-scaling" => {
+                if dock_visible { advanced.push(row); }
+            }
+            #[cfg(any(test, target_os = "linux"))]
+            Row::Button { key, .. } if key == DOCK_SCALE_RESTORE_KEY => {
                 if dock_visible { advanced.push(row); }
             }
             // The managed physical readback is a separate selector even while automatic is active.
@@ -4253,13 +4278,26 @@ static PANEL_CHANGE: std::sync::Mutex<PanelChange> =
 
 fn panel_change_notice(ctx: &egui::Context) -> Option<String> {
     let mut change = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    if change.requested.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
+    #[cfg(target_os = "linux")]
+    let auto_running = panel_refresh::auto_refresh_running();
+    #[cfg(not(target_os = "linux"))]
+    let auto_running = false;
+    if change.requested.is_some() || auto_running {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
     change.notice.take()
 }
 
 fn panel_change_snapshot() -> (Option<panel_refresh::OdinRefreshRate>, Option<Instant>) {
     let change = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-    (change.requested, change.readback_after)
+    #[cfg(target_os = "linux")]
+    let readback_after = match (change.readback_after, panel_refresh::last_auto_refresh_at()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let readback_after = change.readback_after;
+    (change.requested, readback_after)
 }
 
 fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefreshRate>, live: Option<&str>) -> String {
@@ -4274,6 +4312,62 @@ fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefr
     }
 }
 
+fn panel_refresh_mismatch_note(
+    calibration: &str,
+    saved: panel_refresh::OdinRefreshRate,
+    live: Option<&str>,
+) -> String {
+    format!(
+        "{}: {} · {calibration}\n{}: {}",
+        t!("Saved settings"),
+        refresh_rate_label(saved),
+        t!("Current"),
+        live.unwrap_or_else(|| t!("Unknown")),
+    )
+}
+
+fn panel_refresh_same_tier_retry_available(
+    saved: Option<panel_refresh::OdinRefreshRate>,
+    live_mhz: Option<u32>,
+    playing: bool,
+    managed: bool,
+) -> bool {
+    let Some(saved) = saved else { return false; };
+    let Some(live) = live_mhz.and_then(panel_refresh::OdinRefreshRate::from_mhz) else {
+        return false;
+    };
+    !playing && managed && live != saved
+}
+
+fn panel_refresh_resolve_target(
+    cur: panel_refresh::OdinRefreshRate,
+    next: panel_refresh::OdinRefreshRate,
+    live_mhz: Option<u32>,
+    playing: bool,
+    managed: bool,
+    change: ChoiceChange,
+) -> Option<panel_refresh::OdinRefreshRate> {
+    if next != cur {
+        return Some(next);
+    }
+    (matches!(change, ChoiceChange::Pick(_))
+        && panel_refresh_same_tier_retry_available(Some(cur), live_mhz, playing, managed))
+        .then_some(next)
+}
+
+fn panel_refresh_option_label(
+    rate: panel_refresh::OdinRefreshRate,
+    saved: Option<panel_refresh::OdinRefreshRate>,
+    same_tier_retry: bool,
+) -> String {
+    let base = refresh_rate_label(rate);
+    if same_tier_retry && saved == Some(rate) {
+        format!("{base} ({})", t!("Retry"))
+    } else {
+        base
+    }
+}
+
 fn panel_refresh_readback_managed() -> bool {
     #[cfg(target_os = "linux")]
     { dock_profile::live_dock_session() }
@@ -4285,7 +4379,7 @@ fn panel_refresh_edit_ready(request: Option<panel_refresh::OdinRefreshRate>, man
     request.is_none() && (!managed || live.is_some())
 }
 
-fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<String> {
+fn panel_mode_mhz(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<u32> {
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
         let key = Id::unique("display-live-output-snapshot");
@@ -4294,7 +4388,7 @@ fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Op
         return ctx.data(|d| {
             if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) { return None; }
             let cache = d.get_temp::<OutputCache>(key)?;
-            cache.panel_label(now, wake, readback_after)
+            cache.panel_mhz(now, wake, readback_after)
         });
     }
     let _ = (ctx, no_request, readback_after);
@@ -4427,11 +4521,17 @@ impl OutputCache {
                 &id.0, &id.1, output.mode)))
     }
 
-    fn panel_label(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<String> {
+    fn panel_mhz(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<u32> {
         self.observation(now, wake, after)?;
         let panel = self.confirmed_modes.iter().find(|id| id.0 == "DSI-1")?;
         let (_, _, mhz) = self.matching_output(panel)?.mode?;
-        Some(format!("{:.3} Hz", f64::from(mhz) / 1000.0))
+        Some(mhz)
+    }
+
+    #[cfg(test)]
+    fn panel_label(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<String> {
+        self.panel_mhz(now, wake, after)
+            .map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0))
     }
 
     fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
@@ -4522,7 +4622,9 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
             }
             live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
         });
-        let (outputs, confirmed_modes) = live_output::settings_snapshot();
+        let raw = dock_profile::sway_outputs().ok();
+        panel_refresh::observe_panel_outputs_background(raw.as_ref());
+        let (outputs, confirmed_modes) = raw.as_ref().map(live_output::settings_outputs).unwrap_or_default();
         ctx.data_mut(|d| {
             let cache = d.get_temp_mut_or_default::<OutputCache>(key);
             cache.pending = false;
@@ -4619,6 +4721,9 @@ const IMAGE_POLICY_BUSY: &str = "w08-image-policy-busy";
 #[cfg(target_os = "linux")]
 const IMAGE_MANUAL_BASELINES: &str = "w08-image-policy-manual-baselines";
 
+#[cfg(any(test, target_os = "linux"))]
+const DOCK_SCALE_RESTORE_KEY: &str = "disp-dock-scale-restore";
+
 #[cfg(target_os = "linux")]
 type ImageManualBaselines = Vec<(
     display_ergonomics::live_output::Identity,
@@ -4626,7 +4731,7 @@ type ImageManualBaselines = Vec<(
     dock_profile::ScalingMode,
 )>;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone)]
 struct ImageModeEdit {
     previous: dock_profile::ActiveOutputPlan,
@@ -4634,6 +4739,42 @@ struct ImageModeEdit {
     observation: OutputObservation,
     readback_after: Option<Instant>,
     receipt: dock_profile::DockReceipt,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone)]
+struct ImageDriftEdit {
+    drift: dock_profile::ObservedScaleDrift,
+    observed: display_ergonomics::live_output::Output,
+    observation: OutputObservation,
+    readback_after: Option<Instant>,
+    receipt: dock_profile::DockReceipt,
+    external_scope: Id,
+    viewport: egui::ViewportId,
+    visit: u64,
+    rendered_frame: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct DriftInputCheck<'a> {
+    demo: bool,
+    exiting: bool,
+    will_discard: bool,
+    focused: bool,
+    in_settings_display: bool,
+    in_game: bool,
+    live_session: bool,
+    mode_preview_pending: bool,
+    viewport: egui::ViewportId,
+    visit: u64,
+    frame: u64,
+    panel_change: (Option<panel_refresh::OdinRefreshRate>, Option<Instant>),
+    now: Instant,
+    wake: u64,
+    mode_snapshot: &'a dock_profile::ModeSnapshot,
+    receipt: &'a dock_profile::DockReceipt,
+    cache: Option<&'a OutputCache>,
 }
 
 fn image_scale_label() -> &'static str {
@@ -4679,6 +4820,133 @@ fn verified_image_scale<'a>(
     Some((observation, output, output.image_scale_for(plan)?))
 }
 
+/// Separate verified readback for a drifted external display scale. Strictly
+/// disjoint from `verified_image_scale`: requires `receipt.requested.is_none()`,
+/// a known filter, an exact 24.8-representable observed scale, a unique
+/// authenticated powered external head in the current generation, and at least
+/// one reachable same-filter choice.
+#[cfg(any(test, target_os = "linux"))]
+fn verified_image_scale_drift<'a>(
+    plan: &dock_profile::ActiveOutputPlan,
+    receipt: &dock_profile::DockReceipt,
+    cache: &'a OutputCache,
+    now: Instant,
+    wake: u64,
+    readback_after: Option<Instant>,
+    paint_last_completed: bool,
+) -> Option<(
+    OutputObservation,
+    &'a display_ergonomics::live_output::Output,
+    dock_profile::ObservedScaleDrift,
+)> {
+    if receipt.requested.is_some() || !receipt.same_image_scope(receipt) {
+        return None;
+    }
+    let drift = receipt.observed_scale_drift()?;
+    if &drift.saved_plan != plan {
+        return None;
+    }
+    let connector = plan.managed_image_connector()?;
+    let observation = if paint_last_completed {
+        cache.last_completed_observation(now, wake, readback_after)?
+    } else {
+        cache.observation(now, wake, readback_after)?
+    };
+    let id = &cache.outputs.iter().find(|out| out.id.0 == connector)?.id;
+    let output = cache.matching_output(id)?;
+    if !cache.confirmed_modes.contains(&output.id) {
+        return None;
+    }
+    let generation = receipt.image_output_generation(output)?;
+    if !cache.route.is_some_and(|(route, changed)| {
+        route == output_route_key(generation, connector, false, output.mode)
+            && observation.began >= changed
+    }) {
+        return None;
+    }
+    let observed_scale = output.scale?;
+    if dock_profile::exact_representable_scale_256(observed_scale)
+        != dock_profile::exact_representable_scale_256(drift.observed_scale)
+        || output.scale_filter != Some(drift.observed_filter)
+        || output.image_scale_for(plan).is_some()
+    {
+        return None;
+    }
+    if dock_profile::managed_drift_scale_choices(drift).is_empty() {
+        return None;
+    }
+    Some((observation, output, drift.clone()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn admit_drift_image_edit(
+    edit: &ImageDriftEdit,
+    next: dock_profile::ScalingMode,
+    live: DriftInputCheck<'_>,
+) -> bool {
+    if !display_inputs_admitted(live.demo, live.exiting, live.will_discard, live.focused)
+        || !live.in_settings_display
+        || live.in_game
+        || !live.live_session
+        || live.mode_preview_pending
+        || live.viewport != edit.viewport
+        || live.visit != edit.visit
+        || live.frame != edit.rendered_frame
+        || live.panel_change != (None, edit.readback_after)
+        || !edit.receipt.same_image_scope(live.receipt)
+        || live.receipt.requested.is_some()
+        || live.receipt.observed_scale_drift() != Some(&edit.drift)
+        || !dock_profile::managed_drift_scale_choices(&edit.drift).contains(&next)
+    {
+        return false;
+    }
+    let Some(cache) = live.cache else { return false; };
+    if cache.external_mode_scope(live.mode_snapshot, live.now, live.wake, edit.readback_after)
+        != Some(edit.external_scope)
+    {
+        return false;
+    }
+    verified_image_scale_drift(
+        &edit.drift.saved_plan,
+        live.receipt,
+        cache,
+        live.now,
+        live.wake,
+        edit.readback_after,
+        false,
+    )
+    .is_some_and(|(sample, output, _)| {
+        sample == edit.observation && output.same_image_as(&edit.observed)
+    })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn drift_scale_note(drift: &dock_profile::ObservedScaleDrift, busy: bool) -> String {
+    if busy {
+        format!(
+            "{} · {}: {:.2}× · {}: {}",
+            t!("Pending"),
+            t!("Current"),
+            drift.observed_scale,
+            t!("Saved settings"),
+            dock_scaling_label(drift.saved_plan.scaling),
+        )
+    } else {
+        format!(
+            "{}: {:.2}× · {}: {}",
+            t!("Current"),
+            drift.observed_scale,
+            t!("Saved settings"),
+            dock_scaling_label(drift.saved_plan.scaling),
+        )
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn drift_restore_button_label(saved: dock_profile::ScalingMode, wanted_scale: f64) -> String {
+    format!("{} · {} ({:.2}×)", t!("Restore"), dock_scaling_label(saved), wanted_scale)
+}
+
 #[cfg(any(test, target_os = "linux"))]
 fn image_scale_unavailable_reason(
     plan: &dock_profile::ActiveOutputPlan, cache: Option<&OutputCache>,
@@ -4698,13 +4966,13 @@ fn image_scale_unavailable_reason(
     t!("External display scale not confirmed")
 }
 
-fn dock_scaling_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Row {
+fn dock_scaling_row(plan: &dock_profile::ActiveOutputPlan, visit: u64, f: &Frame, ctx: &egui::Context) -> Row {
     use dock_profile::ScalingMode;
     #[cfg(target_os = "linux")]
     if !f.app.demo && dock_profile::live_dock_session() {
-        return managed_scaling_row(plan, ctx);
+        return managed_scaling_row(plan, visit, ctx);
     }
-    let _ = (f, ctx);
+    let _ = (visit, f, ctx);
     let current = plan.scaling;
     let index = ScalingMode::ALL.iter().position(|&mode| mode == current).unwrap_or(0);
     choice("disp-dock-scaling", t!("Display Scaling Mode"),
@@ -4727,92 +4995,291 @@ fn dock_scaling_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui
         }))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
+enum ImageScalePaint {
+    Confirmed {
+        image: ImageModeEdit,
+        scale: f64,
+    },
+    Drift {
+        edit: ImageDriftEdit,
+        choices: Vec<dock_profile::ScalingMode>,
+    },
+}
+
+#[cfg(any(test, target_os = "linux"))]
 struct ImageScaleRowState {
     cache: Option<OutputCache>,
     readback_after: Option<Instant>,
     busy: bool,
-    paint: Option<(ImageModeEdit, f64)>,
+    paint: Option<ImageScalePaint>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn image_scale_row_state_from(
+    plan: &dock_profile::ActiveOutputPlan,
+    cache: Option<OutputCache>,
+    mode: &dock_profile::ModeSnapshot,
+    receipt: &dock_profile::DockReceipt,
+    readback_after: Option<Instant>,
+    busy: bool,
+    now: Instant,
+    wake: u64,
+    viewport: egui::ViewportId,
+    visit: u64,
+    rendered_frame: u64,
+) -> ImageScaleRowState {
+    let paint = cache.as_ref().and_then(|cache| {
+        let external_scope = cache.external_mode_scope(mode, now, wake, readback_after)?;
+        if let Some((observation, observed, scale)) =
+            verified_image_scale(plan, receipt, cache, now, wake, readback_after, busy)
+        {
+            return Some(ImageScalePaint::Confirmed {
+                image: ImageModeEdit {
+                    previous: plan.clone(),
+                    observed: observed.clone(),
+                    observation,
+                    readback_after,
+                    receipt: receipt.clone(),
+                },
+                scale,
+            });
+        }
+        let (observation, observed, drift) =
+            verified_image_scale_drift(plan, receipt, cache, now, wake, readback_after, busy)?;
+        let choices = dock_profile::managed_drift_scale_choices(&drift);
+        (!choices.is_empty()).then(|| ImageScalePaint::Drift {
+            edit: ImageDriftEdit {
+                drift,
+                observed: observed.clone(),
+                observation,
+                readback_after,
+                receipt: receipt.clone(),
+                external_scope,
+                viewport,
+                visit,
+                rendered_frame,
+            },
+            choices,
+        })
+    });
+    ImageScaleRowState { cache, readback_after, busy, paint }
 }
 
 #[cfg(target_os = "linux")]
-fn image_scale_row_state(plan: &dock_profile::ActiveOutputPlan, ctx: &egui::Context) -> ImageScaleRowState {
+fn image_scale_row_state(plan: &dock_profile::ActiveOutputPlan, visit: u64, ctx: &egui::Context) -> ImageScaleRowState {
     let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
     let (panel_request, readback_after) = panel_change_snapshot();
     let busy = panel_request.is_some()
         || ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
         || cache.as_ref().is_some_and(|cache| cache.pending);
     let receipt = dock_profile::dock_receipt();
-    let paint = cache.as_ref().and_then(|cache| {
-        let now = Instant::now();
-        let wake = current_wake_epoch();
-        let mode = dock_profile::mode_snapshot();
-        cache.external_mode_scope(&mode, now, wake, readback_after)?;
-        let (observation, observed, scale) =
-            verified_image_scale(plan, &receipt, cache, now, wake, readback_after, busy)?;
-        Some((ImageModeEdit { previous: plan.clone(), observed: observed.clone(),
-            observation, readback_after, receipt }, scale))
-    });
-    ImageScaleRowState { cache, readback_after, busy, paint }
+    let mode = dock_profile::mode_snapshot();
+    image_scale_row_state_from(
+        plan,
+        cache,
+        &mode,
+        &receipt,
+        readback_after,
+        busy,
+        Instant::now(),
+        current_wake_epoch(),
+        ctx.viewport_id(),
+        visit,
+        ctx.cumulative_frame_nr(),
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn managed_scaling_row_from_state(
+    plan: &dock_profile::ActiveOutputPlan,
+    state: ImageScaleRowState,
+    now: Instant,
+    wake: u64,
+    on_confirmed: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, &ImageModeEdit, dock_profile::ScalingMode) + 'static,
+    on_drift: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, &ImageDriftEdit, dock_profile::ScalingMode) + 'static,
+) -> Row {
+    match state.paint {
+        Some(ImageScalePaint::Confirmed { image, .. }) if !state.busy => {
+            let current = image.previous.scaling;
+            let choices = dock_profile::managed_scale_choices(&image.previous);
+            let index = choices.iter().position(|&mode| mode == current).unwrap_or(0);
+            let generation = image.receipt.image_output_generation(&image.observed);
+            // Stable labels are not stable option identities across a hot reconnect.
+            let scope = Id::new((generation, &image.observed.id.0, &image.observed.id.1, image.observed.mode,
+                image.observed.scale.map(f64::to_bits), format!("{:?}", image.observed.scale_filter), current));
+            let options: Vec<_> = choices.iter().copied().map(|mode|
+                (format!("dock-scale:{scope:?}:{mode:?}"), dock_scaling_label(mode).to_owned())).collect();
+            choice("disp-dock-scaling", t!("Display Scaling Mode"),
+                t!("Saved per external display for the current verified mode."),
+                dock_scaling_label(current).to_owned(), index == 0, index + 1 == choices.len(),
+                keyed_menu_step(options, Some(index), move |bp, f, ctx, change| {
+                    let next = change.item(&choices, current);
+                    on_confirmed(bp, f, ctx, &image, next);
+                }))
+        }
+        Some(ImageScalePaint::Drift { edit, choices }) => {
+            let note = drift_scale_note(&edit.drift, state.busy);
+            let value = format!("{:.2}×", edit.drift.observed_scale);
+            if state.busy {
+                return choice("disp-dock-scaling", t!("Display Scaling Mode"),
+                    &note, value, true, true, step_act(|_, _, _, _| {}));
+            }
+            let saved = edit.drift.saved_plan.scaling;
+            let generation = edit.receipt.image_output_generation(&edit.observed);
+            let scope = Id::new((
+                ("drift", edit.external_scope, generation, &edit.observed.id.0, &edit.observed.id.1),
+                (
+                    edit.observed.mode,
+                    edit.observed.scale.map(f64::to_bits),
+                    format!("{:?}", edit.observed.scale_filter),
+                    saved,
+                    edit.drift.saved_plan.display_mode,
+                    &edit.drift.saved_plan.audio_sink,
+                    edit.drift.saved_plan.auto_hdr_preserved,
+                    edit.viewport,
+                    edit.visit,
+                    // Stable across paints of this reviewed display; route_row
+                    // installs a fresh action with its own rendered_frame.
+                    // Including the frame here invalidates every open menu.
+                ),
+            ));
+            let options: Vec<_> = choices.iter().copied().map(|mode| {
+                let label = if mode == saved {
+                    format!("{} ({})", t!("Restore"), dock_scaling_label(mode))
+                } else {
+                    dock_scaling_label(mode).to_owned()
+                };
+                (format!("dock-scale-drift:{scope:?}:{mode:?}"), label)
+            }).collect();
+            // No choice currently matches the live drifted scale (`selected = None`),
+            // so both restoring the saved tier and picking another same-filter option remain selectable.
+            choice("disp-dock-scaling", t!("Display Scaling Mode"),
+                &note, value, false, false,
+                keyed_menu_step(options, None, move |bp, f, ctx, change| {
+                    let ChoiceChange::Pick(idx) = change else { return; };
+                    let Some(&next) = choices.get(idx) else { return; };
+                    on_drift(bp, f, ctx, &edit, next);
+                }))
+        }
+        _ => choice("disp-dock-scaling", t!("Display Scaling Mode"),
+            image_scale_unavailable_reason(plan, state.cache.as_ref(), now, wake, state.readback_after, state.busy),
+            t!("Unknown").to_owned(), true, true, step_act(|_, _, _, _| {})),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn dock_scale_restore_row_from_state(
+    state: ImageScaleRowState,
+    on_drift: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, &ImageDriftEdit, dock_profile::ScalingMode) + 'static,
+) -> Option<Row> {
+    if state.busy { return None; }
+    let Some(ImageScalePaint::Drift { edit, choices }) = state.paint else { return None; };
+    let saved = edit.drift.saved_plan.scaling;
+    if !choices.contains(&saved) { return None; }
+    let wanted_scale = dock_profile::planned_scale_factor(&edit.drift.saved_plan)?;
+    let label = drift_restore_button_label(saved, wanted_scale);
+    Some(action_row(
+        DOCK_SCALE_RESTORE_KEY,
+        icons::RESTORE,
+        &label,
+        act(move |bp, f, ctx| on_drift(bp, f, ctx, &edit, saved)),
+    ))
 }
 
 #[cfg(target_os = "linux")]
-fn managed_scaling_row(plan: &dock_profile::ActiveOutputPlan, ctx: &egui::Context) -> Row {
-    let state = image_scale_row_state(plan, ctx);
-    let Some((image, _)) = state.paint.filter(|_| !state.busy) else {
-        return choice("disp-dock-scaling", t!("Display Scaling Mode"),
-            image_scale_unavailable_reason(plan, state.cache.as_ref(), Instant::now(),
-                current_wake_epoch(), state.readback_after, state.busy),
-            t!("Unknown").to_owned(), true, true, step_act(|_, _, _, _| {}));
-    };
-    let current = image.previous.scaling;
-    let choices = dock_profile::managed_scale_choices(&image.previous);
-    let index = choices.iter().position(|&mode| mode == current).unwrap_or(0);
-    let generation = image.receipt.image_output_generation(&image.observed);
-    // Stable labels are not stable option identities across a hot reconnect.
-    let scope = Id::new((generation, &image.observed.id.0, &image.observed.id.1, image.observed.mode,
-        image.observed.scale.map(f64::to_bits), format!("{:?}", image.observed.scale_filter), current));
-    let options: Vec<_> = choices.iter().copied().map(|mode|
-        (format!("dock-scale:{scope:?}:{mode:?}"), dock_scaling_label(mode).to_owned())).collect();
-    choice("disp-dock-scaling", t!("Display Scaling Mode"),
-        t!("Saved per external display for the current verified mode."),
-        dock_scaling_label(current).to_owned(), index == 0, index + 1 == choices.len(),
-        keyed_menu_step(options, Some(index), move |bp, f, ctx, change| {
-            queue_scoped_image_edit(bp, f, ctx, &image, change.item(&choices, current));
-        }))
+fn managed_scaling_row(plan: &dock_profile::ActiveOutputPlan, visit: u64, ctx: &egui::Context) -> Row {
+    let state = image_scale_row_state(plan, visit, ctx);
+    managed_scaling_row_from_state(
+        plan,
+        state,
+        Instant::now(),
+        current_wake_epoch(),
+        |bp, f, ctx, image, next| queue_scoped_image_edit(bp, f, ctx, image, next),
+        |bp, f, ctx, edit, next| queue_scoped_drift_image_edit(bp, f, ctx, edit, next),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn dock_scale_restore_row(
+    plan: &dock_profile::ActiveOutputPlan,
+    visit: u64,
+    f: &Frame,
+    ctx: &egui::Context,
+) -> Option<Row> {
+    if f.app.demo { return None; }
+    let state = image_scale_row_state(plan, visit, ctx);
+    dock_scale_restore_row_from_state(state, |bp, f, ctx, edit, next| {
+        queue_scoped_drift_image_edit(bp, f, ctx, edit, next)
+    })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn automatic_image_row_from_state(
+    plan: &dock_profile::ActiveOutputPlan,
+    state: ImageScaleRowState,
+    saved_manual: Option<dock_profile::ScalingMode>,
+    demo: bool,
+    now: Instant,
+    wake: u64,
+    on_confirmed: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, &ImageModeEdit, dock_profile::ScalingMode) + 'static,
+) -> Row {
+    use dock_profile::ScalingMode;
+    match state.paint {
+        Some(ImageScalePaint::Confirmed { image, scale }) => {
+            let busy = state.busy;
+            let automatic = plan.scaling == ScalingMode::Auto;
+            let next = if automatic { saved_manual.unwrap_or(ScalingMode::Native) } else { ScalingMode::Auto };
+            let note = if busy {
+                t!("Display update in progress; try again.").to_owned()
+            } else {
+                let mut note = t!("Sway scale: {scale}×.", scale = format!("{scale:.2}"));
+                if image.observed.scale_filter.is_none() {
+                    note.push(' ');
+                    note.push_str(t!("Filter readback unavailable."));
+                }
+                if automatic {
+                    note.push(' ');
+                    note.push_str(&t!("Turning off selects {mode}.", mode = dock_scaling_label(next)));
+                }
+                note
+            };
+            toggle_enabled("disp-auto-image-scale", image_scale_label(), &note, automatic, !busy && !demo,
+                act(move |bp, f, ctx| on_confirmed(bp, f, ctx, &image, next)))
+        }
+        Some(ImageScalePaint::Drift { edit, .. }) => {
+            // Do not falsely toggle Auto across a drifted/mismatched external scale.
+            // Keep Current vs Saved vs Pending explicit here while recovery runs via
+            // Display Scaling Mode / Restore.
+            let note = drift_scale_note(&edit.drift, state.busy);
+            toggle_enabled("disp-auto-image-scale", image_scale_label(), &note, false, false, act(|_, _, _| {}))
+        }
+        None => unavailable_image_scale_row(image_scale_unavailable_reason(
+            plan, state.cache.as_ref(), now, wake, state.readback_after, state.busy)),
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Row {
-    use dock_profile::ScalingMode;
-    let state = image_scale_row_state(plan, ctx);
-    let Some((image, scale)) = state.paint else {
-        return unavailable_image_scale_row(image_scale_unavailable_reason(
-            plan, state.cache.as_ref(), Instant::now(), current_wake_epoch(), state.readback_after, state.busy));
-    };
-    let busy = state.busy;
-    let automatic = plan.scaling == ScalingMode::Auto;
-    let saved = ctx.data(|d| d.get_temp::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES)))
-        .and_then(|entries| entries.into_iter().find(|(id, scope, _)|
-            id == &image.observed.id && scope.same_image_scope(&image.receipt)))
-        .map(|(_, _, mode)| mode);
-    let next = if automatic { saved.unwrap_or(ScalingMode::Native) } else { ScalingMode::Auto };
-    let note = if busy {
-        t!("Display update in progress; try again.").to_owned()
-    } else {
-        let mut note = t!("Sway scale: {scale}×.", scale = format!("{scale:.2}"));
-        if image.observed.scale_filter.is_none() {
-            note.push(' ');
-            note.push_str(t!("Filter readback unavailable."));
+    let state = image_scale_row_state(plan, 0, ctx);
+    let saved_manual = match &state.paint {
+        Some(ImageScalePaint::Confirmed { image, .. }) => {
+            ctx.data(|d| d.get_temp::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES)))
+                .and_then(|entries| entries.into_iter().find(|(id, scope, _)|
+                    id == &image.observed.id && scope.same_image_scope(&image.receipt)))
+                .map(|(_, _, mode)| mode)
         }
-        if automatic {
-            note.push(' ');
-            note.push_str(&t!("Turning off selects {mode}.", mode = dock_scaling_label(next)));
-        }
-        note
+        _ => None,
     };
-    toggle_enabled("disp-auto-image-scale", image_scale_label(), &note, automatic, !busy && !f.app.demo,
-        act(move |bp, f, ctx| queue_scoped_image_edit(bp, f, ctx, &image, next)))
+    automatic_image_row_from_state(
+        plan,
+        state,
+        saved_manual,
+        f.app.demo,
+        Instant::now(),
+        current_wake_epoch(),
+        |bp, f, ctx, image, next| queue_scoped_image_edit(bp, f, ctx, image, next),
+    )
 }
 
 #[cfg(test)]
@@ -5033,8 +5500,460 @@ mod w43_image_scale_scope_tests {
         }
         current.outputs[0].scale = Some(1.5);
         assert_eq!(read(&current, &replug), None, "a third scale is not the confirmed policy");
+
+        // Separate drift readback verifies DP-1 3840x2160@59.940 Integer (2.00x/nearest)
+        // drifting to stable 1.50x/nearest on a new generation without minting an applied receipt.
+        let mut integer_plan = fixture_plan("DP-1", true);
+        integer_plan.scaling = ScalingMode::Integer;
+        let uhd_59940 = OutputMode { width: 3840, height: 2160, mhz: 59_940 };
+        let replug_snap = ModeSnapshot {
+            generation: 9,
+            connector: "DP-1".into(),
+            current: Some(uhd_59940),
+            modes: vec![uhd_59940],
+            automatic: false,
+            ticket: None,
+            phase: ModePhase::Idle,
+            remaining_ms: 0,
+            detail: String::new(),
+        };
+        let drift_raw = serde_json::json!([{
+            "name": "DP-1", "active": true, "power": true, "serial": "synthetic-display-123",
+            "current_mode": {"width": 3840, "height": 2160, "refresh": 59940},
+            "modes": [{"width": 3840, "height": 2160, "refresh": 59940}],
+            "scale": 1.5, "scale_filter": "nearest"
+        }]);
+        let (drift_outputs, drift_confirmed) =
+            display_ergonomics::live_output::settings_outputs(&drift_raw);
+        let drift = dock_profile::classify_observed_scale_drift(&integer_plan, &replug_snap, &drift_raw)
+            .expect("valid same-filter drift");
+        let drift_receipt = DockReceipt::for_source(&replug_snap).with_observed_drift(drift.clone());
+        let mut drift_cache = OutputCache {
+            route: Some((output_route_key(9, "DP-1", false, Some((3840, 2160, 59_940))), now)),
+            at: Some(now),
+            began: Some(now),
+            wake_epoch: 12,
+            outputs: drift_outputs,
+            confirmed_modes: drift_confirmed,
+            ..Default::default()
+        };
+        assert!(verified_image_scale(&integer_plan, &drift_receipt, &drift_cache, now, 12, None, false).is_none());
+        let (_, observed_out, observed_drift) =
+            verified_image_scale_drift(&integer_plan, &drift_receipt, &drift_cache, now, 12, None, false)
+                .expect("verified drift readback must succeed on same generation and exact mode");
+        assert_eq!(observed_out.scale, Some(1.5));
+        assert_eq!(observed_drift, drift);
+
+        // Old generation, wrong mode, unknown/mismatched filter, unrepresentable scale,
+        // applied receipt, or internal return must all fail drift verification.
+        let mut old_gen_cache = drift_cache.clone();
+        old_gen_cache.route = Some((output_route_key(8, "DP-1", false, Some((3840, 2160, 59_940))), now));
+        assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &old_gen_cache, now, 12, None, false).is_none());
+        for wrong_mode in [Some((3840, 2160, 60_000)), Some((1920, 1080, 59_940)), None] {
+            let mut wrong = drift_cache.clone();
+            wrong.outputs[0].mode = wrong_mode;
+            assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &wrong, now, 12, None, false).is_none());
+        }
+        let mut unknown_filter = drift_cache.clone();
+        unknown_filter.outputs[0].scale_filter = None;
+        assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &unknown_filter, now, 12, None, false).is_none());
+        let mut wrong_filter = drift_cache.clone();
+        wrong_filter.outputs[0].scale_filter = Some(display_ergonomics::live_output::ImageFilter::Linear);
+        assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &wrong_filter, now, 12, None, false).is_none());
+        let mut unrepresentable = drift_cache.clone();
+        unrepresentable.outputs[0].scale = Some(1.333333);
+        assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &unrepresentable, now, 12, None, false).is_none());
+        let mut forged_applied = drift_receipt.clone();
+        forged_applied.requested = Some(integer_plan.clone());
+        assert!(verified_image_scale_drift(&integer_plan, &forged_applied, &drift_cache, now, 12, None, false).is_none());
+        drift_cache.outputs = fixture_cache(now, "DSI-1").outputs;
+        assert!(verified_image_scale_drift(&integer_plan, &drift_receipt, &drift_cache, now, 12, None, false).is_none());
+
         current.outputs = fixture_cache(now, "DSI-1").outputs;
         assert_eq!(read(&current, &replug), None, "internal return retires external data");
+    }
+
+    #[test]
+    fn w53_settings_frame_synthesizes_same_filter_drift_reverify_restore_rollback_and_locks() {
+        use super::super::dropdowns::{settings_dropdown_layout, settings_dropdown_preferred_width};
+        use display_ergonomics::live_output::{ImageFilter, settings_outputs};
+        use std::cell::{Cell, RefCell};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+
+        let now = Instant::now();
+        let wake = 21u64;
+        let visit = 7u64;
+        let uhd = OutputMode { width: 3840, height: 2160, mhz: 59_940 };
+        let mut saved_plan = fixture_plan("DP-1", true);
+        saved_plan.scaling = ScalingMode::Integer;
+
+        let make_snap = |generation: u64, ticket: Option<u64>| ModeSnapshot {
+            generation,
+            connector: "DP-1".into(),
+            current: Some(uhd),
+            modes: vec![uhd],
+            automatic: false,
+            ticket,
+            phase: ModePhase::Idle,
+            remaining_ms: 0,
+            detail: String::new(),
+        };
+        let make_raw = |serial: &str, scale: f64, filter: Option<&str>, power: bool| {
+            let mut obj = serde_json::json!({
+                "name": "DP-1", "make": "Synthetic", "model": "Dock4K", "serial": serial,
+                "active": true, "power": power,
+                "current_mode": {"width": 3840, "height": 2160, "refresh": 59940},
+                "modes": [{"width": 3840, "height": 2160, "refresh": 59940}],
+                "scale": scale
+            });
+            if let Some(f) = filter {
+                obj["scale_filter"] = serde_json::json!(f);
+            }
+            serde_json::json!([obj])
+        };
+
+        // 1. Initial confirmed DP-1 3840x2160@59.940 Integer 2.00x/nearest (gen 8).
+        let snap_initial = make_snap(8, None);
+        let raw_initial = make_raw("synthetic-dp1-001", 2.0, Some("nearest"), true);
+        let mut cache = OutputCache::default();
+        cache.observe_route(&snap_initial, now, wake, None);
+        (cache.outputs, cache.confirmed_modes) = settings_outputs(&raw_initial);
+        cache.at = Some(now);
+        cache.began = Some(now);
+        cache.wake_epoch = wake;
+        cache.observe_route(&snap_initial, now, wake, None);
+
+        // 2. Unplug and replug same identity (gen 9) -> live 1.50x/nearest, saved Integer unchanged.
+        let replug_at = now + Duration::from_millis(20);
+        let snap_replug = make_snap(9, None);
+        cache.observe_route(&snap_replug, replug_at, wake, None);
+        // Frame 1 (before fresh scan completes): controls stay locked and no restore button exists.
+        let raw_drift = make_raw("synthetic-dp1-001", 1.5, Some("nearest"), true);
+        let drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_replug, &raw_drift)
+            .expect("drift must classify cleanly");
+        let drift_receipt = DockReceipt::for_source(&snap_replug).with_observed_drift(drift.clone());
+        let mut frame1_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let state = image_scale_row_state_from(
+                &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                replug_at, wake, ui.ctx().viewport_id(), visit, ui.ctx().cumulative_frame_nr(),
+            );
+            assert!(state.paint.is_none(), "pre-reverify transition frame must stay locked");
+            assert!(dock_scale_restore_row_from_state(state, |_, _, _, _, _| panic!("no restore before scan")).is_none());
+        });
+        textures.finish(&mut frame1_out);
+
+        // Frame 2: Fresh scan re-verifies 1.50x/nearest on gen 9 -> explicit drift recovery offered.
+        (cache.outputs, cache.confirmed_modes) = settings_outputs(&raw_drift);
+        cache.at = Some(replug_at);
+        cache.began = Some(replug_at);
+        cache.wake_epoch = wake;
+        cache.observe_route(&snap_replug, replug_at, wake, None);
+
+        let captured_edit: RefCell<Option<ImageDriftEdit>> = RefCell::new(None);
+        let captured_frame = Cell::new(0u64);
+        let mut localized_checks = Vec::new();
+        let mut frame2_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = ui.ctx();
+            let frame_nr = c.cumulative_frame_nr();
+            captured_frame.set(frame_nr);
+            let state = image_scale_row_state_from(
+                &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                replug_at, wake, c.viewport_id(), visit, frame_nr,
+            );
+            match &state.paint {
+                Some(ImageScalePaint::Drift { edit, choices }) => {
+                    assert_eq!(*choices, vec![ScalingMode::Integer, ScalingMode::Native]);
+                    *captured_edit.borrow_mut() = Some(edit.clone());
+                }
+                _ => panic!("expected verified Drift paint state"),
+            }
+            let scaling_row = managed_scaling_row_from_state(
+                &saved_plan,
+                image_scale_row_state_from(
+                    &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                    replug_at, wake, c.viewport_id(), visit, frame_nr,
+                ),
+                replug_at, wake,
+                |_, _, _, _, _| panic!("must not dispatch Confirmed handler during drift"),
+                |_, _, _, _, _| {},
+            );
+            let restore_row = dock_scale_restore_row_from_state(
+                image_scale_row_state_from(
+                    &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                    replug_at, wake, c.viewport_id(), visit, frame_nr,
+                ),
+                |_, _, _, _, _| {},
+            ).expect("explicit Restore button must appear for same-filter saved Integer");
+            let auto_row = automatic_image_row_from_state(
+                &saved_plan,
+                image_scale_row_state_from(
+                    &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                    replug_at, wake, c.viewport_id(), visit, frame_nr,
+                ),
+                None, false, replug_at, wake,
+                |_, _, _, _, _| panic!("auto toggle must stay disabled during drift"),
+            );
+
+            // Check separated Current / Saved wording and dropdown options (selected = None).
+            let Row::Choice { key, value, note, step, .. } = &scaling_row else { panic!() };
+            assert_eq!(key, "disp-dock-scaling");
+            assert_eq!(value, "1.50×");
+            assert!(note.contains(t!("Current")) && note.contains("1.50×"));
+            assert!(note.contains(t!("Saved settings")) && note.contains(dock_scaling_label(ScalingMode::Integer)));
+            let menu = step.menu.as_ref().expect("drift dropdown options");
+            assert_eq!(menu.selected, None, "drifted live scale must not lock saved option as already selected");
+            assert_eq!(menu.entries.len(), 2);
+            assert!(menu.entries[0].0.starts_with("dock-scale-drift:"));
+            assert!(menu.entries[0].1.contains(t!("Restore")) && menu.entries[0].1.contains(dock_scaling_label(ScalingMode::Integer)));
+            assert_eq!(menu.entries[1].1, dock_scaling_label(ScalingMode::Native));
+            assert!(matches!(&restore_row, Row::Button { key, label, .. }
+                if key == DOCK_SCALE_RESTORE_KEY && label.contains(t!("Restore"))
+                    && label.contains(dock_scaling_label(ScalingMode::Integer)) && label.contains("2.00×")));
+            assert!(matches!(&auto_row, Row::Toggle { key, on: false, enabled: false, note, .. }
+                if key == "disp-auto-image-scale" && note.contains("1.50×")));
+
+            // Launcher projection includes both scaling + restore only in External scope.
+            let text_scale_row = || {
+                choice("disp-acc-text-scale", "text", "", "100%".into(), false, false, step_act(|_, _, _, _| {}))
+            };
+            let projected_ext = steam_launcher_display_rows(
+                vec![scaling_row, restore_row, auto_row],
+                text_scale_row(),
+                false, true, SettingsState::default().color_edit_witness(), wake, 5, 7,
+                LauncherOutputScope::External, true,
+            );
+            assert!(projected_ext.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "disp-dock-scaling")));
+            assert!(projected_ext.iter().any(|r| matches!(r, Row::Button { key, .. } if key == DOCK_SCALE_RESTORE_KEY)));
+
+            let hidden_int = steam_launcher_display_rows(
+                vec![
+                    dock_scale_restore_row_from_state(
+                        image_scale_row_state_from(
+                            &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
+                            replug_at, wake, c.viewport_id(), visit, frame_nr,
+                        ),
+                        |_, _, _, _, _| {},
+                    ).unwrap(),
+                ],
+                text_scale_row(),
+                false, true, SettingsState::default().color_edit_witness(), wake, 5, 7,
+                LauncherOutputScope::InternalOnly, false,
+            );
+            assert!(!hidden_int.iter().any(|r| matches!(r, Row::Button { key, .. } if key == DOCK_SCALE_RESTORE_KEY)));
+
+            // Verify Simplified Chinese and French text wrapping at 100% and 150% scales.
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+                let current_lbl = i18n::tr_for_language(lang, "Current");
+                let saved_lbl = i18n::tr_for_language(lang, "Saved settings");
+                let pending_lbl = i18n::tr_for_language(lang, "Pending");
+                let restore_lbl = i18n::tr_for_language(lang, "Restore");
+                let integer_lbl = i18n::tr_for_language(lang, "Integer");
+                let drift_text = format!("{current_lbl}: 1.50× · {saved_lbl}: {integer_lbl}");
+                let pending_text = format!("{pending_lbl} · {drift_text}");
+                let button_text = format!("{restore_lbl} · {integer_lbl} (2.00×)");
+                for scale in [1.0_f32, 1.5_f32] {
+                    let field = settings_dropdown_layout(
+                        960.0, scale, settings_dropdown_preferred_width("disp-dock-scaling", 0.0, scale),
+                    );
+                    let room = field.columns.label_right - field.columns.label_left;
+                    for sample_text in [&drift_text, &pending_text, &button_text] {
+                        let laid = layout_wrapped(ui.painter(), sample_text, w::font(12.0 * scale), Color32::WHITE, room, 3);
+                        localized_checks.push((lang, scale, room, laid.size().x, laid.elided));
+                    }
+                }
+            }
+        });
+        textures.finish(&mut frame2_out);
+        assert_eq!(localized_checks.len(), 2 * 2 * 3);
+        for (lang, scale, room, ink, elided) in localized_checks {
+            assert!(room > 0.0 && ink <= room + 1.0 && !elided,
+                "drift UI text elided: {lang:?} scale={scale} ink={ink} room={room}");
+        }
+
+        // 3. Pending state separates Pending vs Current vs Saved and removes restore button.
+        let mut frame3_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pending_state = image_scale_row_state_from(
+                &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, true,
+                replug_at, wake, ui.ctx().viewport_id(), visit, ui.ctx().cumulative_frame_nr(),
+            );
+            assert!(dock_scale_restore_row_from_state(pending_state, |_, _, _, _, _| panic!("no restore while pending")).is_none());
+            let pending_row = managed_scaling_row_from_state(
+                &saved_plan,
+                image_scale_row_state_from(
+                    &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, true,
+                    replug_at, wake, ui.ctx().viewport_id(), visit, ui.ctx().cumulative_frame_nr(),
+                ),
+                replug_at, wake, |_, _, _, _, _| {}, |_, _, _, _, _| {},
+            );
+            assert!(matches!(pending_row, Row::Choice { note, at_start: true, at_end: true, step, .. }
+                if note.contains(t!("Pending")) && note.contains("1.50×")
+                    && note.contains(dock_scaling_label(ScalingMode::Integer)) && step.menu.is_none()));
+        });
+        textures.finish(&mut frame3_out);
+
+        // 4. Same-frame manual confirmation admits ONCE; guardian applies 384->512 (nearest)
+        //    and settles to Confirmed; failed apply rolls back to exact observed 1.50x/nearest;
+        //    monitor swap / stale frame / unfocused / old-category clicks do ZERO writes.
+        let edit = captured_edit.borrow().clone().expect("captured drift edit");
+        fn base_check<'a>(
+            snap: &'a ModeSnapshot, rec: &'a DockReceipt, c: Option<&'a OutputCache>,
+            (visit, frame_nr, replug_at, wake): (u64, u64, Instant, u64),
+        ) -> DriftInputCheck<'a> {
+            DriftInputCheck {
+                demo: false,
+                exiting: false,
+                will_discard: false,
+                focused: true,
+                in_settings_display: true,
+                in_game: false,
+                live_session: true,
+                mode_preview_pending: false,
+                viewport: egui::ViewportId::ROOT,
+                visit,
+                frame: frame_nr,
+                panel_change: (None, None),
+                now: replug_at,
+                wake,
+                mode_snapshot: snap,
+                receipt: rec,
+                cache: c,
+            }
+        }
+        let paint_pass = (visit, captured_frame.get(), replug_at, wake);
+        let mut guardian_writes = 0usize;
+        let mut observed_live_scale = 1.5_f64;
+        if admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass)) {
+            guardian_writes += 1;
+            observed_live_scale = 2.0;
+        }
+        assert_eq!(guardian_writes, 1);
+        assert_eq!(observed_live_scale, 2.0);
+
+        // After settling to Confirmed (gen 10, 2.00x/nearest), old drift button does ZERO writes.
+        let snap_applied = make_snap(10, Some(1));
+        let mut applied_receipt = DockReceipt::for_source(&snap_applied);
+        applied_receipt.requested = Some(saved_plan.clone());
+        applied_receipt.detail = "DP-1: native scale confirmed and saved (ticket 1)".into();
+        let mut applied_cache = cache.clone();
+        applied_cache.observe_route(&snap_applied, replug_at, wake, None);
+        (applied_cache.outputs, applied_cache.confirmed_modes) = settings_outputs(&raw_initial);
+        applied_cache.at = Some(replug_at);
+        applied_cache.began = Some(replug_at);
+        applied_cache.wake_epoch = wake;
+        applied_cache.observe_route(&snap_applied, replug_at, wake, None);
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_applied, &applied_receipt, Some(&applied_cache), paint_pass)));
+
+        // Failure rollback verification: if a post-apply check fails after 2.00x landed,
+        // the output qualifies for rollback back to the exact previously observed 1.50x/nearest
+        // while keeping the saved Integer preference intact.
+        assert!(applied_cache.outputs[0].may_restore_image(&edit.observed, &saved_plan));
+        assert_eq!(dock_profile::exact_representable_scale_256(edit.observed.scale.unwrap()), Some(384));
+        let snap_rolled_back = make_snap(11, Some(2));
+        let rb_drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_rolled_back, &raw_drift)
+            .expect("rollback to 1.50x/nearest re-establishes exact drift witness");
+        let rb_receipt = DockReceipt::for_source(&snap_rolled_back).with_observed_drift(rb_drift.clone());
+        let mut rb_cache = applied_cache.clone();
+        rb_cache.observe_route(&snap_rolled_back, replug_at, wake, None);
+        (rb_cache.outputs, rb_cache.confirmed_modes) = settings_outputs(&raw_drift);
+        rb_cache.at = Some(replug_at);
+        rb_cache.began = Some(replug_at);
+        rb_cache.wake_epoch = wake;
+        rb_cache.observe_route(&snap_rolled_back, replug_at, wake, None);
+        let (_, rb_out, rb_seen) =
+            verified_image_scale_drift(&saved_plan, &rb_receipt, &rb_cache, replug_at, wake, None, false)
+                .expect("rolled-back 1.50x/nearest observation must verify cleanly");
+        assert!(rb_out.same_image_as(&edit.observed));
+        assert_eq!(rb_seen.saved_plan.scaling, ScalingMode::Integer);
+        assert_eq!(rb_seen.observed_scale, 1.5);
+
+        // Monitor swap (new serial / new generation) retires the old captured button -> ZERO writes.
+        let snap_swapped = make_snap(10, None);
+        let raw_swapped = make_raw("synthetic-dp1-002", 1.5, Some("nearest"), true);
+        let swapped_drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_swapped, &raw_swapped).unwrap();
+        let swapped_receipt = DockReceipt::for_source(&snap_swapped).with_observed_drift(swapped_drift);
+        let mut swapped_cache = cache.clone();
+        swapped_cache.observe_route(&snap_swapped, replug_at, wake, None);
+        (swapped_cache.outputs, swapped_cache.confirmed_modes) = settings_outputs(&raw_swapped);
+        swapped_cache.at = Some(replug_at);
+        swapped_cache.began = Some(replug_at);
+        swapped_cache.wake_epoch = wake;
+        swapped_cache.observe_route(&snap_swapped, replug_at, wake, None);
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, base_check(&snap_swapped, &swapped_receipt, Some(&swapped_cache), paint_pass)),
+            "swapped monitor must reject old restore button");
+
+        // Stale frame, stale visit, unfocused, discarded pass, unmanaged session, or cross-filter target all reject.
+        for bad in [
+            DriftInputCheck { frame: captured_frame.get() + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { visit: visit + 1, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { focused: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { will_discard: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { live_session: false, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+            DriftInputCheck { mode_preview_pending: true, ..base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass) },
+        ] {
+            assert!(!admit_drift_image_edit(&edit, ScalingMode::Integer, bad));
+        }
+        assert!(!admit_drift_image_edit(&edit, ScalingMode::Auto, base_check(&snap_replug, &drift_receipt, Some(&cache), paint_pass)));
+
+        // 5. Unknown filter, unrepresentable scale, unstable identity, or unpowered display stay locked.
+        let mut frame4_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (serial, scale, filter, power) in [
+                ("synthetic-dp1-001", 1.5, None, true),
+                ("synthetic-dp1-001", 1.5, Some("cubic"), true),
+                ("synthetic-dp1-001", 1.333333, Some("nearest"), true),
+                ("unknown", 1.5, Some("nearest"), true),
+                ("synthetic-dp1-001", 1.5, Some("nearest"), false),
+            ] {
+                let raw_bad = make_raw(serial, scale, filter, power);
+                assert!(dock_profile::classify_observed_scale_drift(&saved_plan, &snap_replug, &raw_bad).is_none());
+                let mut bad_cache = OutputCache::default();
+                bad_cache.observe_route(&snap_replug, replug_at, wake, None);
+                (bad_cache.outputs, bad_cache.confirmed_modes) = settings_outputs(&raw_bad);
+                bad_cache.at = Some(replug_at);
+                bad_cache.began = Some(replug_at);
+                bad_cache.wake_epoch = wake;
+                bad_cache.observe_route(&snap_replug, replug_at, wake, None);
+                let bad_receipt = DockReceipt::for_source(&snap_replug);
+                let state = image_scale_row_state_from(
+                    &saved_plan, Some(bad_cache), &snap_replug, &bad_receipt, None, false,
+                    replug_at, wake, ui.ctx().viewport_id(), visit, ui.ctx().cumulative_frame_nr(),
+                );
+                assert!(state.paint.is_none());
+                assert!(dock_scale_restore_row_from_state(state, |_, _, _, _, _| panic!("locked")).is_none());
+            }
+        });
+        textures.finish(&mut frame4_out);
+        // Route the real listed picker across independent paints. The same
+        // target gets a fresh action, never a replay of the opening closure;
+        // identical timing/scale on a replaced monitor cannot inherit it.
+        use super::super::dropdowns::{ListedChoiceOrigin, ListedDropdown};
+        let mut picker = ListedDropdown::default();
+        for (n, (snap, rec, sample)) in [
+            (&snap_replug, &drift_receipt, &cache),
+            (&snap_replug, &drift_receipt, &cache),
+            (&snap_swapped, &swapped_receipt, &swapped_cache),
+        ].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx();
+                let row = managed_scaling_row_from_state(&saved_plan, image_scale_row_state_from(
+                    &saved_plan, Some(sample.clone()), snap, rec, None, false,
+                    replug_at, wake, c.viewport_id(), visit, c.cumulative_frame_nr()),
+                    replug_at, wake, |_,_,_,_,_| panic!("unexpected write"),
+                    |_,_,_,_,_| panic!("navigation cannot write"));
+                let Row::Choice { key, label, value, step, .. } = row else { panic!("missing dock picker") };
+                let origin = ListedChoiceOrigin { section: DISPLAY, row: Id::unique(("bp-set-row", DISPLAY, key.as_str())),
+                    title: label, value, options: step.menu.clone().expect("verified drift choices") };
+                picker.route_row(c, origin, step, n == 0);
+                assert_eq!(picker.fresh.as_ref().map(|(frame, _)| *frame),
+                    (n != 2).then_some(c.cumulative_frame_nr()), "fresh only on original return");
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(guardian_writes, 1, "no rejected/locked path may ever write");
+        assert_eq!(drift.observed_filter, ImageFilter::Nearest);
     }
 
     #[test]
@@ -5086,6 +6005,10 @@ mod w43_image_scale_scope_tests {
     }
 }
 
+// One owner of apply/readback/rollback across toggle, selector, and drift recovery.
+#[cfg(target_os = "linux")]
+static IMAGE_SCALE_APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
 fn queue_scoped_image_edit(
     bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
@@ -5111,10 +6034,8 @@ fn queue_scoped_image_edit(
         f_busy_notice(ctx);
         return;
     }
-    // One owner of apply/readback/rollback, for both the toggle and selector.
-    static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     use std::sync::atomic::Ordering;
-    if APPLYING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if IMAGE_SCALE_APPLYING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         f_busy_notice(ctx);
         return;
     }
@@ -5176,12 +6097,12 @@ fn queue_scoped_image_edit(
                         same_turn && receipt.requested.as_ref() == Some(&expected)
                             && receipt.image_output_generation(out).is_some()
                             && out.may_restore_image(old, &expected)
-                    }) && dock_profile::enqueue_image_scale(&image.receipt, applied, previous.scaling).is_ok() {
+                    }) && dock_profile::enqueue_image_scale(&receipt, applied, previous.scaling).is_ok() {
                         result = dock_profile::refresh_dock_linux();
                         let rollback_outputs = snapshot();
                         let rollback_receipt = dock_profile::dock_receipt();
                         restored = result.0.active_plan() == &previous
-                            && image.receipt.same_image_scope(&rollback_receipt)
+                            && receipt.same_image_scope(&rollback_receipt)
                             && image_route_confirmed(&previous, &rollback_receipt)
                             && unique_image_output(&rollback_outputs, &old.id)
                                 .is_some_and(|out| rollback_receipt.image_output_generation(out).is_some()
@@ -5207,7 +6128,164 @@ fn queue_scoped_image_edit(
                 d.insert_temp(Id::unique("display-route-notice"), notice);
             }
         });
-        APPLYING.store(false, Ordering::Release);
+        IMAGE_SCALE_APPLYING.store(false, Ordering::Release);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn queue_scoped_drift_image_edit(
+    bp: &mut BigPicture,
+    f: &Frame,
+    ctx: &egui::Context,
+    edit: &ImageDriftEdit,
+    next: dock_profile::ScalingMode,
+) {
+    let receipt = dock_profile::dock_receipt();
+    let mode_snapshot = dock_profile::mode_snapshot();
+    let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+    let check = DriftInputCheck {
+        demo: f.app.demo,
+        exiting: f.app.exiting,
+        will_discard: ctx.will_discard(),
+        focused: crate::bigpicture::handoff::focused(ctx),
+        in_settings_display: bp.page() == Page::Settings && bp.settings.section == DISPLAY,
+        in_game: bp.in_game(),
+        live_session: dock_profile::live_dock_session(),
+        mode_preview_pending: display_mode_preview_pending(bp),
+        viewport: ctx.viewport_id(),
+        visit: bp.page_focus_epoch,
+        frame: ctx.cumulative_frame_nr(),
+        panel_change: panel_change_snapshot(),
+        now: Instant::now(),
+        wake: current_wake_epoch(),
+        mode_snapshot: &mode_snapshot,
+        receipt: &receipt,
+        cache: cache.as_ref(),
+    };
+    if !admit_drift_image_edit(edit, next, check) {
+        if display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), check.focused)
+            && check.in_settings_display && !check.in_game && check.live_session
+        {
+            f_busy_notice(ctx);
+        }
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    if IMAGE_SCALE_APPLYING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        f_busy_notice(ctx);
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::unique(IMAGE_POLICY_BUSY), true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
+    let rev = bp.settings.dock_revision;
+    ctx.data_mut(|d| d.insert_temp(Id::unique("display-edit-awaiting-save"), rev));
+    bp.settings.dock_rx = Some(rx);
+    let ctx = ctx.clone();
+    let edit = edit.clone();
+    f.app._rt.spawn_blocking(move || {
+        use display_ergonomics::live_output::{snapshot, unique_image_output};
+        let persisted = dock_profile::DockStateMachine::load_from_disk();
+        let outputs = snapshot();
+        let mut result = (persisted, Vec::new());
+        let old = unique_image_output(&outputs, &edit.observed.id).filter(|out| {
+            out.same_image_as(&edit.observed)
+                && out.image_scale_for(&edit.drift.saved_plan).is_none()
+        });
+        let before_receipt = dock_profile::dock_receipt();
+        let mut notice = None;
+        if let Some(old) = old.filter(|out| {
+            current_wake_epoch() == edit.observation.wake_epoch
+                && panel_change_snapshot() == (None, edit.readback_after)
+                && edit.receipt.same_image_scope(&before_receipt)
+                && before_receipt.requested.is_none()
+                && before_receipt.observed_scale_drift() == Some(&edit.drift)
+                && before_receipt.image_output_generation(out).is_some()
+        }) {
+            let mut expected = edit.drift.saved_plan.clone();
+            expected.scaling = next;
+            if let Err(error) = dock_profile::enqueue_drift_image_scale(&edit.receipt, old, next) {
+                notice = Some(error);
+            } else {
+                result = dock_profile::refresh_dock_linux();
+                let receipt = dock_profile::dock_receipt();
+                let after = snapshot();
+                let seen = unique_image_output(&after, &old.id);
+                let same_turn = current_wake_epoch() == edit.observation.wake_epoch
+                    && panel_change_snapshot() == (None, edit.readback_after)
+                    && edit.receipt.same_image_scope(&receipt);
+                if result.0.active_plan() == &expected
+                    && image_route_confirmed(&expected, &receipt)
+                    && same_turn
+                    && seen.is_some_and(|out| {
+                        receipt.image_output_generation(out).is_some()
+                            && out.image_scale_for(&expected).is_some()
+                    })
+                {
+                    if next == dock_profile::ScalingMode::Auto {
+                        ctx.data_mut(|d| {
+                            let manual = d.get_temp_mut_or_default::<ImageManualBaselines>(
+                                Id::unique(IMAGE_MANUAL_BASELINES),
+                            );
+                            manual.retain(|(id, _, _)| id != &old.id);
+                            if manual.len() >= 8 { manual.remove(0); }
+                            manual.push((old.id.clone(), receipt, edit.drift.saved_plan.scaling));
+                        });
+                    }
+                } else {
+                    // Roll back only if our new ticket actually landed on the same head,
+                    // restoring the exact observed drifted scale (never a guessed value).
+                    let mut restored = false;
+                    if let Some(applied) = seen.filter(|out| {
+                        same_turn
+                            && receipt.requested.as_ref() == Some(&expected)
+                            && receipt.image_output_generation(out).is_some()
+                            && out.may_restore_image(old, &expected)
+                    }) && dock_profile::enqueue_observed_scale_rollback(
+                        &receipt,
+                        applied,
+                        old,
+                        &edit.drift.saved_plan,
+                    )
+                    .is_ok()
+                    {
+                        result = dock_profile::refresh_dock_linux();
+                        let rollback_outputs = snapshot();
+                        let rollback_receipt = dock_profile::dock_receipt();
+                        restored = result.0.active_plan().scaling == edit.drift.saved_plan.scaling
+                            && receipt.same_image_scope(&rollback_receipt)
+                            && rollback_receipt.requested.is_none()
+                            && rollback_receipt.observed_scale_drift() == Some(&edit.drift)
+                            && unique_image_output(&rollback_outputs, &old.id).is_some_and(|out| {
+                                rollback_receipt.image_output_generation(out).is_some()
+                                    && out.same_image_as(old)
+                            });
+                    }
+                    notice = Some(format!(
+                        "{} ({})",
+                        if restored {
+                            t!("Image scaling failed; previous setting restored.")
+                        } else {
+                            t!("Image scale change was not confirmed. Check the current display.")
+                        },
+                        receipt.detail
+                    ));
+                }
+            }
+        } else {
+            notice = Some(t!("External display changed; no image scaling setting was applied.").to_owned());
+        }
+        let _ = tx.send((rev, result.0, result.1));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(Id::unique(IMAGE_POLICY_BUSY));
+            let cache = d.get_temp_mut_or_default::<OutputCache>(Id::unique("display-live-output-snapshot"));
+            cache.at = None;
+            if let Some(notice) = notice {
+                d.insert_temp(Id::unique("display-route-notice"), notice);
+            }
+        });
+        IMAGE_SCALE_APPLYING.store(false, Ordering::Release);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
 }
@@ -7194,6 +8272,20 @@ mod refresh_subtitle_tests {
         let replacement = cache.external_mode_scope(&native,replace_at,2,None).unwrap();
         assert_ne!(after_empty,replacement);
         assert_eq!(classify_launcher_output(Some(&cache),Some(&native),replace_at,2,None),(External,true));
+
+        // Replugging the same identity with drifted 1.50x/nearest retires the
+        // previous generation's scope until the new generation's scan agrees.
+        native.generation += 1;
+        let drift_at = replace_at + Duration::from_millis(1);
+        cache.observe_route(&native, drift_at, 2, None);
+        assert!(cache.external_mode_scope(&native, drift_at, 2, None).is_none());
+        let mut drifted = display("different");
+        drifted["scale"] = json!(1.5);
+        drifted["scale_filter"] = json!("nearest");
+        scan(&mut cache, &native, json!([drifted]), drift_at, 2);
+        let drifted_scope = cache.external_mode_scope(&native, drift_at, 2, None).unwrap();
+        assert_ne!(replacement, drifted_scope);
+        assert_eq!(classify_launcher_output(Some(&cache), Some(&native), drift_at, 2, None), (External, true));
     }
 
     #[test]
@@ -7255,6 +8347,64 @@ mod refresh_subtitle_tests {
         let unknown = panel_refresh_note("calibration", None, None);
         assert!(unknown.contains(t!("Unknown")));
         assert!(!unknown.contains(&refresh_rate_label(request)));
+    }
+
+    #[test]
+    fn w53_panel_refresh_settings_separates_saved_current_and_allows_same_tier_retry() {
+        use super::super::dropdowns::{settings_dropdown_layout, settings_dropdown_preferred_width};
+        use panel_refresh::OdinRefreshRate::{Hz60, Hz120};
+
+        // Idle undock return: saved baseline is 120 Hz while live DSI-1 still reads 60.090 Hz.
+        assert!(panel_refresh_same_tier_retry_available(Some(Hz120), Some(60_090), false, true));
+        assert!(!panel_refresh_same_tier_retry_available(Some(Hz120), Some(120_088), false, true));
+        assert!(!panel_refresh_same_tier_retry_available(Some(Hz120), Some(60_090), true, true));
+        assert!(!panel_refresh_same_tier_retry_available(Some(Hz120), Some(60_090), false, false));
+        assert!(!panel_refresh_same_tier_retry_available(Some(Hz120), None, false, true));
+
+        // Explicit menu Pick on already-saved tier retries hardware only when mismatched & idle.
+        assert_eq!(panel_refresh_resolve_target(Hz120, Hz120, Some(60_090), false, true, ChoiceChange::Pick(1)), Some(Hz120));
+        assert_eq!(panel_refresh_resolve_target(Hz120, Hz120, Some(60_090), false, true, ChoiceChange::Step(1)), None);
+        assert_eq!(panel_refresh_resolve_target(Hz120, Hz120, Some(120_088), false, true, ChoiceChange::Pick(1)), None);
+        assert_eq!(panel_refresh_resolve_target(Hz120, Hz120, Some(60_090), true, true, ChoiceChange::Pick(1)), None);
+        assert_eq!(panel_refresh_resolve_target(Hz120, Hz60, Some(60_090), false, true, ChoiceChange::Pick(0)), Some(Hz60));
+
+        // Option labels distinguish Retry for the saved mismatched tier vs normal labels.
+        let retry_label = panel_refresh_option_label(Hz120, Some(Hz120), true);
+        assert!(retry_label.contains(&refresh_rate_label(Hz120)) && retry_label.contains(t!("Retry")));
+        assert_eq!(panel_refresh_option_label(Hz60, Some(Hz120), true), refresh_rate_label(Hz60));
+        assert_eq!(panel_refresh_option_label(Hz120, Some(Hz120), false), refresh_rate_label(Hz120));
+
+        // Mismatch note clearly separates Saved and Current and wraps cleanly in zh-CN at 100%/150%.
+        let mismatch = panel_refresh_mismatch_note(t!("Factory default"), Hz120, Some("60.090 Hz"));
+        assert!(mismatch.contains(t!("Saved settings")) && mismatch.contains(&refresh_rate_label(Hz120)));
+        assert!(mismatch.contains(t!("Current")) && mismatch.contains("60.090 Hz"));
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut layout_checks = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let lang = i18n::Lang::SimplifiedChinese;
+            let saved = i18n::tr_for_language(lang, "Saved settings");
+            let current = i18n::tr_for_language(lang, "Current");
+            let cal = i18n::tr_for_language(lang, "Factory default");
+            let zh_note = format!("{saved}: 120 Hz · {cal}\n{current}: 60.090 Hz");
+            for scale in [1.0_f32, 1.5_f32] {
+                let field = settings_dropdown_layout(
+                    960.0, scale, settings_dropdown_preferred_width("disp-refresh-rate", 0.0, scale),
+                );
+                let room = field.columns.label_right - field.columns.label_left;
+                let laid = layout_wrapped(ui.painter(), &zh_note, w::font(12.0 * scale), Color32::WHITE, room, 3);
+                layout_checks.push((scale, room, laid.size().x, laid.elided));
+            }
+        });
+        textures.finish(&mut out);
+        assert_eq!(layout_checks.len(), 2);
+        for (scale, room, ink, elided) in layout_checks {
+            assert!(room > 0.0 && ink <= room + 1.0 && !elided,
+                "zh-CN refresh mismatch note elided at scale {scale}: ink={ink} room={room}");
+        }
     }
 
     #[test]
