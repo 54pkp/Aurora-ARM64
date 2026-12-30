@@ -3068,6 +3068,7 @@ struct TechPanel {
     entry: P08Entry,
     open: bool,
     preview: Option<collection_preview::ManualPreview>,
+    review_input: collection_preview::ReviewInput,
     receipts: services::tech::Receipts,
     editing: Option<u64>,
     text_edit: Option<ReceiptTextEdit>,
@@ -3098,7 +3099,8 @@ fn next_p08_min_games(current: usize, candidate_counts: impl IntoIterator<Item =
 
 impl TechPanel {
     fn new(source: std::sync::Arc<services::tech::Source>, view_token: u64) -> Self {
-        Self { source, view_token, entry: P08Entry::default(), open: false, preview: None, receipts: Default::default(),
+        Self { source, view_token, entry: P08Entry::default(), open: false, preview: None,
+            review_input: Default::default(), receipts: Default::default(),
             editing: None, text_edit: None, rename: String::new(), member: String::new(), delete_confirm: None, notice: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             native: None,
@@ -3117,6 +3119,7 @@ impl TechPanel {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.native = None; self.native_page = 0; }
         if let Some(mut preview) = self.preview.take() { preview.cancel(); }
+        self.review_input.retire();
         self.open = false;
         self.editing = None;
         self.text_edit = None;
@@ -3125,8 +3128,76 @@ impl TechPanel {
         self.rename.clear();
         self.notice = None;
     }
-    fn refresh(&mut self, f: &mut Frame<'_>, plugin: &Plugin) {
-        let prev_filter = self.preview.take().map(|p| p.filter().clone());
+    fn pointer_state(rows: &DrawerRows<'_>) -> (bool, bool) {
+        rows.ui.input(|i| {
+            let edge = i.pointer.any_pressed() || i.pointer.any_released()
+                || i.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::End
+                        | egui::TouchPhase::Cancel, .. }
+                    | egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }));
+            (i.pointer.any_down(), edge)
+        })
+    }
+
+    fn retire_review_rows(rows: &mut DrawerRows<'_>) {
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+    }
+
+    fn replace_review_input(input: &mut collection_preview::ReviewInput, rows: &mut DrawerRows<'_>) {
+        let (down, _) = Self::pointer_state(rows);
+        input.replace(rows.ui.ctx().cumulative_frame_nr(), down);
+        Self::retire_review_rows(rows);
+        rows.ui.ctx().request_repaint();
+    }
+
+    fn candidate_row_id(view: u64, generation: u64, id: &str) -> Id {
+        // The stable model id can be identical after a name/member refresh.
+        // A hit target belongs to a concrete native view AND presentation.
+        qa_id("p08-candidate").with((view, generation, id))
+    }
+
+    fn paint_candidate_choices(
+        rows: &mut DrawerRows<'_>, preview: &mut collection_preview::ManualPreview,
+        input: &mut collection_preview::ReviewInput, view: u64,
+    ) -> (bool, Option<Id>) {
+        let ctx = rows.ui.ctx().clone();
+        let (down, edge) = Self::pointer_state(rows);
+        let live_pass = rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+            && super::super::handoff::focused(&ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let armed = input.presented(ctx.cumulative_frame_nr(), live_pass, down, edge);
+        if !armed {
+            Self::retire_review_rows(rows);
+            if live_pass && !down { ctx.request_repaint(); }
+        }
+        let mut last = None;
+        let mut toggle = None;
+        for c in preview.filtered_candidates() {
+            let caption = format!("{} / {}{}", c.category.as_deref().unwrap_or(""), c.appids.len(),
+                if c.selected { " [x]" } else { "" });
+            if c.duplicate == collection_preview::DuplicateStatus::Unique {
+                let id = Self::candidate_row_id(view, input.generation(), &c.id);
+                last = Some(id);
+                let activated = rows.button(id, icons::FOLDER, &c.name, &caption, false);
+                if armed && activated { toggle = Some(c.id.clone()); }
+            } else { rows.note(&format!("{} ({})", c.name, t!("Already exists"))); }
+            if let Some(same) = c.same_members_as.as_deref() {
+                rows.note(&t!("Same games as {name}",name=same));
+            }
+        }
+        if let Some(id) = toggle { preview.toggle(&id); }
+        (armed, last)
+    }
+
+    fn refresh(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) {
+        // The old review is retired before any new candidate can register.
+        Self::replace_review_input(&mut self.review_input, rows);
+        let prev_filter = self.preview.take().map(|mut p| {
+            let filter = p.filter().clone();
+            p.cancel();
+            filter
+        });
         let owner = self.source.owner;
         let result = context::p08_catalog(f, owner).and_then(|(apps, mut inputs)| {
             inputs.extend(self.source.proposals());
@@ -3313,7 +3384,7 @@ impl TechPanel {
                 let (apps, _) = context::p08_catalog(f, owner)?;
                 review.confirm(&self.source, &mut self.receipts, owner, version, &apps.into_keys().collect()).ok()
             }).is_some();
-            if confirmed { self.refresh(f, plugin); } else { self.source.cancel_native(Some(request)); }
+            if confirmed { self.refresh(rows, f, plugin); } else { self.source.cancel_native(Some(request)); }
             self.notice = Some(if confirmed { t!("Updated Aurora local shelf") } else { t!("Collection changed or unavailable") });
         }
         true
@@ -3335,9 +3406,15 @@ impl TechPanel {
     fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
         if !self.open {
             if !self.paint_entry(rows) { return false; }
-            self.refresh(f, plugin);
+            self.refresh(rows, f, plugin);
             // Do not draw any mutation/confirmation widgets on the opening
             // frame: the same touch or controller key stops at the entry.
+            return true;
+        }
+        // A multipass repaint can revisit show() with the input that opened
+        // or refreshed this review. That batch never reaches its replacement.
+        if self.review_input.replaced_this_frame(rows.ui.ctx().cumulative_frame_nr()) {
+            Self::retire_review_rows(rows);
             return true;
         }
         if rows.button(qa_id("decky-back"), icons::BACK, t!("Close collection review"), "", false) {
@@ -3353,7 +3430,8 @@ impl TechPanel {
         }
         if let Some(key) = self.editing { self.editor(rows,f,key); return true; }
         if rows.button(qa_id("p08-refresh"), icons::LIST, t!("Refresh collection candidates"), "", false) {
-            self.refresh(f,plugin);
+            self.refresh(rows,f,plugin);
+            return true; // no newly built candidate or receipt registers on the refresh frame
         }
         let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
         let mut footer_anchor = qa_id("p08-refresh");
@@ -3389,26 +3467,21 @@ impl TechPanel {
             if rows.button(qa_id("p08-hide"),icons::LIST,t!("Hide existing collections"),
                 if filter.hide_duplicates { t!("On") } else { t!("Off") }, false)
             { filter.hide_duplicates = !filter.hide_duplicates; }
-            preview.set_filter(filter);
+            if preview.filter() != &filter {
+                preview.set_filter(filter);
+                Self::replace_review_input(&mut self.review_input, rows);
+            }
             if !steam { Self::preview_summary(rows, preview); }
             footer_anchor = qa_id("p08-hide");
-            let mut toggle = None;
-            for c in preview.filtered_candidates() {
-                let caption = format!("{} / {}{}", c.category.as_deref().unwrap_or(""), c.appids.len(),
-                    if c.selected { " [x]" } else { "" });
-                if c.duplicate == collection_preview::DuplicateStatus::Unique {
-                    footer_anchor = qa_id("p08-candidate").with(&c.id);
-                    if rows.button(footer_anchor, icons::FOLDER, &c.name, &caption, false) {
-                        toggle = Some(c.id.clone());
-                    }
-                } else { rows.note(&format!("{} ({})",c.name,t!("Already exists"))); }
-                if let Some(same) = c.same_members_as.as_deref() { rows.note(&t!("Same games as {name}",name=same)); }
-            }
-            if let Some(id) = toggle { preview.toggle(&id); }
+            let (armed, last) = Self::paint_candidate_choices(
+                rows, preview, &mut self.review_input, self.view_token,
+            );
+            if let Some(last) = last { footer_anchor = last; }
             if !preview.candidates().is_empty() && preview.selected_count() > 0
                 && {
-                    footer_anchor = qa_id("p08-import");
-                    rows.button(footer_anchor,icons::CHECK,t!("Create selected local test shelves"),"",false)
+                    footer_anchor = qa_id("p08-import").with((self.view_token, self.review_input.generation()));
+                    let activated = rows.button(footer_anchor,icons::CHECK,t!("Create selected local test shelves"),"",false);
+                    armed && activated
                 }
             {
                 let owner = self.source.owner;
@@ -3421,8 +3494,9 @@ impl TechPanel {
             }
         }
         if saved {
-            self.refresh(f,plugin);
+            self.refresh(rows,f,plugin);
             if self.preview.is_some() { self.notice = Some(t!("Local collection selection saved")); }
+            return true; // the accepted import cannot open an issued receipt on this batch
         }
         for (&key,row) in &self.receipts.issued {
             footer_anchor = qa_id("p08-owned").with(key);
@@ -5674,6 +5748,71 @@ mod tests {
                 preview.set_filter(filter);
             }
         });
+    }
+
+    #[test]
+    fn m26h_p08_same_name_refresh_retires_real_drawer_a_and_old_pointer_release() {
+        use collection_preview::{CandidateInput, ManualPreview, PreviewFilter, ReviewInput};
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,420.0));
+        let theme = ui::Theme::default();
+        let visible = [101,202].into_iter().collect();
+        let make = |appid| ManualPreview::new(7,Some(7),"Tech Collections",&visible,&[],
+            &[CandidateInput { name:"Synthetic candidate".into(), category:Some("Demo".into()), appids:vec![appid] }]).unwrap();
+        let mut preview = make(101);
+        let stable = preview.candidates()[0].id.clone();
+        let mut input = ReviewInput::default();
+        let mut focus = Focus::default();
+        let mut clock = 0.0;
+        let mut draw = |preview:&mut ManualPreview, input:&mut ReviewInput, focus:&mut Focus,
+                        replace:bool, press:bool, events:Vec<Event>| {
+            clock += 0.1;
+            let mut once = true;
+            let mut output = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(clock),events,
+                ..Default::default()}, |ui| {
+                if !std::mem::take(&mut once) { return; }
+                focus.begin_drawer(ui,None,press, |_| false,false);
+                let mut rows = DrawerRows {ui,theme:&theme,focus,clip:screen,span:screen.x_range(),
+                    y:8.0,s:1.0,active:true,place:Place::Page,open_style:true};
+                if replace { TechPanel::replace_review_input(input,&mut rows); }
+                // Worst case: the focus controller already redirected the old
+                // logical opener to the replacement with the same stable name.
+                rows.focus.current = Some(TechPanel::candidate_row_id(42,input.generation(),&stable));
+                TechPanel::paint_candidate_choices(&mut rows,preview,input,42);
+            });
+            output.textures_delta.clear();
+        };
+        draw(&mut preview,&mut input,&mut focus,true,false,vec![]);
+        draw(&mut preview,&mut input,&mut focus,false,false,vec![]);
+        draw(&mut preview,&mut input,&mut focus,false,false,vec![]);
+        let old = TechPanel::candidate_row_id(42,input.generation(),&stable);
+        let pos = ctx.read_response(old).expect("old live candidate").interact_rect.center();
+        let button = |pressed| Event::PointerButton {pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+        draw(&mut preview,&mut input,&mut focus,false,false,vec![Event::PointerMoved(pos),button(true)]);
+        assert_eq!(preview.selected_count(),0);
+
+        let filter = PreviewFilter { category:Some("Demo".into()), ..Default::default() };
+        preview.cancel();
+        let mut replacement = make(202);
+        replacement.set_filter(filter.clone());
+        assert_eq!(replacement.candidates()[0].id,stable);
+        draw(&mut replacement,&mut input,&mut focus,true,true,vec![]); // stale A + held touch
+        let new = TechPanel::candidate_row_id(42,input.generation(),&stable);
+        assert_ne!(new,old);
+        assert_eq!(replacement.selected_count(),0);
+        draw(&mut replacement,&mut input,&mut focus,false,true,vec![button(false)]); // retired release
+        assert_eq!(replacement.selected_count(),0);
+        draw(&mut replacement,&mut input,&mut focus,false,false,vec![]);
+        draw(&mut replacement,&mut input,&mut focus,false,false,vec![Event::PointerMoved(pos),button(true)]);
+        draw(&mut replacement,&mut input,&mut focus,false,false,vec![button(false)]);
+        assert_eq!(replacement.selected_count(),1);
+        assert_eq!(replacement.candidates()[0].appids,std::collections::BTreeSet::from([202]));
+        assert_eq!(replacement.filter(),&filter);
+        draw(&mut replacement,&mut input,&mut focus,false,true,vec![]); // fresh A still toggles
+        assert_eq!(replacement.selected_count(),0);
+        assert!(preview.is_cancelled()); // no old-preview restoration
     }
 
     #[test]
