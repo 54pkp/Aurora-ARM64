@@ -883,10 +883,10 @@ fn laid_reader_rows(
     bp: &super::BigPicture, state: &client::State, target: super::ChatTarget,
 ) -> Option<Vec<AnchorRow>> {
     let layout = bp.chat_layout_cache.as_ref().filter(|layout| layout.target == target)?;
-    let mut rows = Vec::with_capacity(layout.laid.len());
     let mut laid = layout.laid.iter();
     match target {
         super::ChatTarget::Group(group, room) => {
+            let mut rows = Vec::with_capacity(layout.laid.len());
             for m in state.group_messages.get(&(group, room))?.iter()
                 .filter(|m| super::chat_invites::visible(m)) {
                 let (top, size, mine, _, time) = laid.next()?;
@@ -896,18 +896,28 @@ fn laid_reader_rows(
                     .map(|id| (id, m.from));
                 rows.push(AnchorRow { key, top: *top, height: size.y });
             }
+            laid.next().is_none().then_some(rows)
         }
-        super::ChatTarget::Friend(peer) => {
-            // Friend history has no server ordinal. Only a unique real
-            // (time, sender) is usable. Same-second same-sender twins are
-            // intentionally ambiguous, not resolved by body or array index.
-            for m in state.chats.get(&peer)?.iter() {
-                let (top, size, mine, _, time) = laid.next()?;
-                if *time != m.time || *mine != (m.from == state.steam_id) { return None; }
-                let key = friend_anchor_key(state.steam_id, peer, m.friend, m.from, m.time);
-                rows.push(AnchorRow { key, top: *top, height: size.y });
-            }
-        }
+        super::ChatTarget::Friend(peer) => laid_friend_reader_rows(
+            state.steam_id, peer, state.chats.get(&peer)?,
+            laid.map(|(top, size, mine, _, time)| (*top, size.y, *mine, *time)),
+        ),
+    }
+}
+
+// Only certified layout rows may be used by a DM restore. The anonymous
+// galley is cosmetic; match the same time and sender side as the transcript.
+fn laid_friend_reader_rows(
+    owner: model::SteamId, peer: model::SteamId, messages: &[model::ChatMessage],
+    mut laid: impl Iterator<Item = (f32, f32, bool, u64)>,
+) -> Option<Vec<AnchorRow>> {
+    let mut rows = Vec::with_capacity(messages.len());
+    for m in messages {
+        let (top, height, mine, time) = laid.next()?;
+        if time != m.time || mine != (m.from == owner) { return None; }
+        // A same-second same-sender twin is intentionally ambiguous;
+        // unique_anchor_row will not guess using index or message text.
+        rows.push(AnchorRow { key: friend_anchor_key(owner, peer, m.friend, m.from, m.time), top, height });
     }
     laid.next().is_none().then_some(rows)
 }
@@ -1612,6 +1622,126 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn w52_dm_restore_typed_roster_drives_first_open_prepend_reconnect_and_readd() {
+        use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session, Target, View};
+
+        const OWNER: u64 = 0x7f10_0001_0000_000b;
+        const PEER: u64 = 0x7f10_0001_0000_0063;
+        let target = Target::Friend(PEER);
+        let clip = (0.0, 25.0);
+        let (mut session, mut saved) = (Session::default(), Saved::default());
+        assert!(saved.set_enabled(OWNER, saved.revision(), true));
+        let mut first_view = None;
+        let mut reconnected_view = None;
+        let mut checked = Vec::new();
+        let rows = |state: &client::State| {
+            let messages = state.chats.get(&PEER).unwrap();
+            // Fixed layout measurements, actual UI row certification. A stale
+            // cache with the wrong last time (or sender) must be refused.
+            let mut layout: Vec<_> = messages.iter().enumerate().map(|(i, m)|
+                (i as f32 * 30.0, 30.0, m.from == state.steam_id, m.time)).collect();
+            let checked = laid_friend_reader_rows(OWNER, PEER, messages, layout.iter().copied()).unwrap();
+            let last = layout.last_mut().unwrap();
+            last.3 += 1;
+            assert!(laid_friend_reader_rows(OWNER, PEER, messages, layout.iter().copied()).is_none());
+            let last = layout.last_mut().unwrap();
+            last.3 -= 1;
+            last.2 = !last.2;
+            assert!(laid_friend_reader_rows(OWNER, PEER, messages, layout.into_iter()).is_none());
+            checked
+        };
+
+        client::session::desktop_chat_restore_fixture::replay(|stage, state, event| {
+            let removed = session.observe(state, event, &mut saved);
+            if matches!(stage, "login" | "epoch" | "online") { return; }
+            checked.push(stage);
+            let fresh = |s: &Session, saved: &Saved| {
+                let scope = s.current(state).expect("current online login");
+                let list = View::request(s, state, saved, scope, 1, 1).unwrap();
+                let items = list.items(s, state, saved, scope, 1);
+                (scope, list, items)
+            };
+            match stage {
+                "first-raw" | "reconnect-raw" | "removed-typed" | "readded-raw" => {
+                    let (scope, _, items) = fresh(&session, &saved);
+                    assert!(items.is_empty(), "{stage}");
+                    let revision = saved.revision();
+                    assert!(!session.record(state, &mut saved, scope, revision, target), "{stage}");
+                    assert!(session.reader_position(state, &saved, target).is_none(), "{stage}");
+                    assert_eq!(session.has_dormant_reader(state, &saved, target), stage == "reconnect-raw");
+                }
+                "first-typed" => {
+                    let (scope, _, initial) = fresh(&session, &saved);
+                    assert!(initial.is_empty());
+                    let revision = saved.revision();
+                    assert!(session.record(state, &mut saved, scope, revision, target));
+                    let (_, list, items) = fresh(&session, &saved);
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].target == target && list.permits(&session, state, &saved, scope, 1, items[0]));
+                    first_view = Some((list, items[0]));
+                }
+                "first-history" => {
+                    let rows = rows(state);
+                    let anchors = visible_anchors(rows.iter().copied(), 5.0, clip);
+                    assert_eq!(anchors[0].unwrap().row, ((20, 0), PEER));
+                    assert_eq!(anchors[0].unwrap().inset, -5.0);
+                    session.remember_reader(state, &saved, target, Some(ReaderPosition { pos: 5.0, anchors }));
+                }
+                "prepend" | "reloaded-history" => {
+                    let rows = rows(state);
+                    let position = session.reader_position(state, &saved, target).expect("authorized reader");
+                    assert_eq!(rows.len(), 3);
+                    let pos = relocated_scroll(rows.iter().copied(), position.anchors, clip).unwrap();
+                    assert_eq!(pos, 35.0, "{stage}: retain the same visible row and inset");
+                    session.remember_reader(state, &saved, target, Some(ReaderPosition {
+                        pos, anchors: visible_anchors(rows.iter().copied(), pos, clip),
+                    }));
+                }
+                "offline" => {
+                    assert!(session.current(state).is_none());
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                    assert!(session.has_dormant_reader(state, &saved, target));
+                }
+                "reconnect-typed" => {
+                    let (scope, list, items) = fresh(&session, &saved);
+                    let (old, item) = first_view.as_ref().unwrap();
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    assert_eq!(items.len(), 1);
+                    assert!(list.permits(&session, state, &saved, scope, 1, items[0]));
+                    assert_eq!(session.reader_position(state, &saved, target).unwrap().pos, 35.0);
+                    reconnected_view = Some((list, items[0]));
+                }
+                "removed-raw" => {
+                    assert!(removed.as_slice() == [target]);
+                    assert!(fresh(&session, &saved).2.is_empty());
+                    assert!(!session.has_dormant_reader(state, &saved, target));
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                }
+                "readded-typed" => {
+                    let (scope, _, items) = fresh(&session, &saved);
+                    assert!(items.is_empty());
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                    let (old, item) = reconnected_view.as_ref().unwrap();
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    let revision = saved.revision();
+                    assert!(session.record(state, &mut saved, scope, revision, target));
+                    let (_, new, items) = fresh(&session, &saved);
+                    assert_eq!(items.len(), 1);
+                    assert!(new.permits(&session, state, &saved, scope, 1, items[0]));
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                }
+                other => panic!("unexpected trace stage: {other}"),
+            }
+        });
+        assert_eq!(checked, ["first-raw", "first-typed", "first-history", "prepend", "offline",
+            "reconnect-raw", "reconnect-typed", "reloaded-history", "removed-raw", "removed-typed",
+            "readded-raw", "readded-typed"]);
+    }
+
 
     #[test]
     fn w51_retire_pending_link_is_scoped_to_the_interrupted_conversation() {
