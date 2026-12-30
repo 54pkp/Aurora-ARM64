@@ -349,7 +349,7 @@ fn w52_wrapped_reply_uses_the_current_osk_band_for_mixed_text() {
         let keyboard = Rect::from_min_size(pos2(0.0, y), vec2(view.width(), height));
         let (field, inner, _) = super::activity_compose_rects(view, keyboard, 1.5, false).unwrap();
         assert!(!field.intersect(keyboard).is_positive());
-        let _ = ctx.run_ui(egui::RawInput{screen_rect: Some(view), ..Default::default()}, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput{screen_rect: Some(view), ..Default::default()}, |ui| {
             let end = draft.chars().count();
             paint_wrapped_reply(
                 ui.painter(), inner, &draft, egui::FontId::proportional(20.0),
@@ -357,6 +357,8 @@ fn w52_wrapped_reply_uses_the_current_osk_band_for_mixed_text() {
                 Some((end - 16)..(end - 2)), &mut scroll_y,
             );
         });
+        // This offline geometry fixture has no renderer to apply texture deltas.
+        output.textures_delta.clear();
         offsets.push(scroll_y);
     }
     assert!(offsets[0] > 0.0 && offsets[1] >= offsets[0]);

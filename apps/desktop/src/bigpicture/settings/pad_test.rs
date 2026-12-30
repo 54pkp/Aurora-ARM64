@@ -3702,6 +3702,7 @@ fn example() -> Test {
         ..Default::default()
     };
     let view = View {
+        analog: Some(details::Side::pair_from_live(&input)),
         live: Some(input),
         seen: Buttons(0x41001 | 0x4208),
         ..Default::default()
