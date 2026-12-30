@@ -8314,7 +8314,7 @@ mod tests {
                         action = render_picker_body(false, &mut rows, &inventory, runtime_ok, false, None, &[],
                             &mut cache, steam, can_manage, fixture, context_ready, returning, false);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     action
                 };
                 assert_eq!(draw(&mut focus, false, false), PickerAction::None);
@@ -8355,7 +8355,7 @@ mod tests {
                     action = render_picker_body(true, &mut rows, &inventory, false, true, Some(notice),
                         &[], &mut cache, steam, true, false, true, false, false);
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,
@@ -8407,7 +8407,7 @@ mod tests {
                             &[], &mut cache, steam, true, false, true, blocked, false);
                     }
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let shown = output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text() == waiting.as_str()));
                 (action, shown)

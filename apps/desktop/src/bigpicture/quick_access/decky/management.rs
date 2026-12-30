@@ -8079,7 +8079,7 @@ mod m29c_stage_cancel_and_gating_tests {
                 }
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut out);
         nav
     }
 
@@ -8135,7 +8135,7 @@ mod m29c_stage_cancel_and_gating_tests {
                 _ => None,
             })
             .collect();
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut out);
         (nav, texts)
     }
 

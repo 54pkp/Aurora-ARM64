@@ -5517,7 +5517,7 @@ mod tests {
             let mut now = 0.0;
             let mut frame = |h: &mut Host, cover: bool, events: Vec<egui::Event>| {
                 now += 0.32;
-                ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
                 }, |ui| {
                     if cover && ui.ctx().current_pass_index() == 0 {
@@ -5528,7 +5528,8 @@ mod tests {
                     assert!(!ui.ctx().input(|i| i.events.iter().any(|event| matches!(
                         event, egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Key { .. }
                     ))));
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
             };
             h.gesture = Some(Instant::now());
             h.keyboard_request(json!({"type":"keyboard","id":41,"secret":false,
