@@ -4431,6 +4431,14 @@ impl BigPicture {
             return;
         }
         if self.chat_emoticon_picker {
+            if !self.drafts.quick_chat_open()
+                && let Some(target) = self.page().chat_target()
+                && self.drafts.back_from_emoticon_variants(target, self.page_focus_epoch)
+            {
+                let _ = self.focus.take_press();
+                self.focus.retire_drawer_pointer_for_repaint();
+                return;
+            }
             if self.is_steam_skin() && self.drafts.emoticon_search.editing {
                 // The real, current private search owner gets the edge on its
                 // next paint. A context-free Back never closes two layers.
