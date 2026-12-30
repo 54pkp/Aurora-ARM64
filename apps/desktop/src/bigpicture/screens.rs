@@ -18390,6 +18390,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     let ownership = store_library_provenance(&f.app.state, id,
         f.app.local.games.iter().any(|game| game.app_id == id));
+    let owned = ownership == Source::CurrentLicense;
+    let unowned = ownership == Source::NotInCurrentCatalog;
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
@@ -18501,8 +18503,6 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
     let p = ui.painter().clone();
-    let owned = ownership == Source::CurrentLicense;
-    let unowned = ownership == Source::NotInCurrentCatalog;
     let r = paint::wrapped(&p, pos2(tx, y), &details.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
     let mut ty = r.bottom() + 16.0 * s;
     let meta: Vec<String> = [details.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
