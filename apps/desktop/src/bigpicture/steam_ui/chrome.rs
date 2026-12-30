@@ -2512,17 +2512,29 @@ fn current_header_cloud(state: &client::State) -> HeaderCloud {
     HeaderCloud::from_current(state.header_cloud_presentation())
 }
 
-// Both status marks keep their separate real rail cells. A direct hover on
-// the cloud cell already has a native hover label, so do not lay a passive
-// focus-only download popup under it in the Tooltip layer. A held contact
-// in the independent download cell retains its rate disclosure.
-fn cloud_badge_hovered(layout: &TopBarLayout, cloud: HeaderCloud, clip: Rect,
-    pointer: Option<Pos2>) -> bool {
-    cloud.is_visible() && pointer.is_some_and(|pos| {
-        layout.live.and_then(|cells| cells.cloud_sync)
-            .and_then(|rect| header_clipped_cell(rect, clip))
-            .is_some_and(|rect| rect.is_positive() && rect.contains(pos))
-    })
+// The download focus popup yields only to a badge with same-frame ink
+// under the pointer. An explicit held download contact stays independent.
+fn header_activity_allows_rate_detail(ink: HeaderActivityInk, pointer: Option<Pos2>,
+    download_focused: bool, contact: bool) -> bool {
+    contact || (download_focused && !pointer.is_some_and(|pos| {
+        [ink.cloud, ink.recording_save].into_iter().flatten()
+            .any(|rect| rect.contains(pos))
+    }))
+}
+
+fn expose_header_activity(ui: &Ui, ink: HeaderActivityInk, cloud: HeaderCloud)
+    -> [Option<egui::Response>; 2]
+{
+    [
+        ink.cloud.zip(cloud.label()).and_then(|(rect, label)| {
+            expose_passive_header_status(ui, rect, "bp-header-cloud-sync", &label)
+        }),
+        ink.recording_save.and_then(|rect| {
+            expose_passive_header_status(
+                ui, rect, "bp-header-recording-save", t!("Saving recording clip…"),
+            )
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -3159,19 +3171,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         for action in HeaderStatusAction::ALL { contacts.retire(action); }
     }
     ui.ctx().data_mut(|data| data.insert_temp(contacts_id, contacts));
-    if let Some((anchor, detail, contact)) = rate_tip
-        && register_right && !suppressed && page == route_page && group == initial_group
-        && bp.page_focus_epoch == visit
-        && (contact || (bp.focus.current == Some(top_download_id())
-            && !cloud_badge_hovered(&paint_layout, cloud, ui.clip_rect(),
-                ui.input(|i| i.pointer.hover_pos()))))
-        && paint_layout.download_rect.and_then(|rect| visible_header_target(
-            rect, paint_layout.bar_rect, paint_layout.bar_rect.intersect(ui.clip_rect()).intersect(screen)))
-            == Some(anchor)
-        && !ui.ctx().will_discard()
-    {
-        let _ = paint_capsule_rate_detail(ui.ctx(), screen, anchor, paint_layout.bar_rect, chrome_s, &detail);
-    }
     appearance.expanded_search = matches!(paint_layout.live.map(|c| c.left), Some(Re5Left::Expanded));
     let search_active =
         (search_focused || (page == Page::Search && bp.search_osk_open)) && !suppressed;
@@ -3356,20 +3355,34 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         crate::shell::set_launcher_notice_header(ui.ctx(), clipped);
     }
     let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
-    if paint_header_activity_badges(&p, &paint_layout, cloud, recording_save,
-        f.now, animate_activity, high_contrast) && animate_activity {
+    let activity_ink = paint_header_activity_badges(
+        &p, &paint_layout, cloud, recording_save, f.now, animate_activity, high_contrast,
+    );
+    if activity_ink.pending_visible && animate_activity {
         // Only the visible real pending badges request a bounded animation wake.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
-    if !suppressed && ui.is_enabled() && let Some(cells) = paint_layout.live {
-        let cloud_label = cloud.label();
+    if let Some((anchor, detail, contact)) = rate_tip
+        && register_right && !suppressed && page == route_page && group == initial_group
+        && bp.page_focus_epoch == visit
+        && header_activity_allows_rate_detail(
+            activity_ink, ui.input(|i| i.pointer.hover_pos()),
+            bp.focus.current == Some(top_download_id()), contact,
+        )
+        && paint_layout.download_rect.and_then(|rect| visible_header_target(
+            rect, paint_layout.bar_rect, paint_layout.bar_rect.intersect(ui.clip_rect()).intersect(screen)))
+            == Some(anchor)
+        && !ui.ctx().will_discard()
+    {
+        let _ = paint_capsule_rate_detail(ui.ctx(), screen, anchor, paint_layout.bar_rect, chrome_s, &detail);
+    }
+    if !suppressed && ui.is_enabled() && paint_layout.live.is_some() {
+        let _ = expose_header_activity(ui, activity_ink, cloud);
         let download_label = dl_summary.filter(|d| d.focus_target().is_none())
             .map(|d| capsule_status(d.phase));
         let wifi_label = (!home_wifi_linked).then(|| header_wifi_reading(header_wifi));
         let battery_label = (!home_battery_linked).then(|| header_battery_reading(battery)).flatten();
         for (cell, key, label) in [
-            (cells.cloud_sync, "bp-header-cloud-sync", cloud_label.as_deref()),
-            (cells.recording_save, "bp-header-recording-save", recording_save.then(|| t!("Saving recording clip…"))),
             (paint_layout.recording_rect, "bp-header-recording-state", recording_header_label(recording)),
             (paint_layout.download_rect, "bp-header-download-state", download_label),
             (Some(paint_layout.wifi_rect), "bp-header-wifi-state", wifi_label.as_deref()),
@@ -4881,15 +4894,26 @@ mod tests {
             let cloud_rect = layout.live.unwrap().cloud_sync.expect("separate paired cloud cell");
             assert!(layout.bar_rect.contains_rect(dl) && layout.bar_rect.contains_rect(cloud_rect));
             assert!(!dl.intersect(cloud_rect).is_positive());
-            assert!(cloud_badge_hovered(&layout, cloud, screen, Some(cloud_rect.center())));
-            assert!(!cloud_badge_hovered(&layout, cloud, screen, Some(dl.center())));
-            assert!(!cloud_badge_hovered(&layout, cloud, Rect::NOTHING, Some(cloud_rect.center())));
-            assert!(!cloud_badge_hovered(&layout, HeaderCloud::Hidden, screen, Some(cloud_rect.center())));
             let mut pop = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 // Real shared badge painter and real passive rate geometry,
                 // no fabricated transfer or extra actionable cell.
-                paint_header_activity_badges(ui.painter(), &layout, cloud, false, 1.0, false, false);
+                let ink = paint_header_activity_badges(
+                    ui.painter(), &layout, cloud, false, 1.0, false, false,
+                );
+                assert!(!header_activity_allows_rate_detail(ink, Some(cloud_rect.center()), true, false));
+                assert!(header_activity_allows_rate_detail(ink, Some(dl.center()), true, false));
+                for (painter, state) in [
+                    (ui.painter().with_clip_rect(Rect::NOTHING), cloud),
+                    (ui.painter().clone(), HeaderCloud::Hidden),
+                ] {
+                    let no_ink = paint_header_activity_badges(
+                        &painter, &layout, state, false, 1.0, false, false,
+                    );
+                    assert!(header_activity_allows_rate_detail(
+                        no_ink, Some(cloud_rect.center()), true, false,
+                    ));
+                }
                 pop = paint_capsule_rate_detail(ui.ctx(), screen, dl, layout.bar_rect, s, &detail);
             });
             out.textures_delta.clear();
@@ -4902,6 +4926,100 @@ mod tests {
         state.apply(&client::Event::Link(client::Link::Offline));
         assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden);
         assert!(capsule_rate_detail(CapsulePhase::Offline, Some("1.0 Mbps")).is_none());
+    }
+
+    #[test]
+    fn w53_activity_labels_and_download_tooltip_follow_painted_badges() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(1353.5, 761.5));
+        let detail = capsule_rate_detail(CapsulePhase::Network, Some("1.0 Mbps")).unwrap();
+        for (scale, clock) in [(1.0_f32, "23:59"), (1.5, "dimanche 23 h 59")] {
+            ctx.set_pixels_per_point(scale);
+            let layout = re5_header_layout_with_activity(
+                screen, scale, Re5Left::Icon,
+                Re5Indicators { download: true, recording: true, battery: true,
+                    avatar: true, ..Default::default() },
+                true, None, Re5Activity { cloud_sync: true, recording_save: true,
+                    clock_ink_width: Some(160.0 * scale) },
+            );
+            let live = layout.live.unwrap();
+            let (cloud_cell, save_cell, dl) = (
+                live.cloud_sync.unwrap(), live.recording_save.unwrap(), layout.download_rect.unwrap(),
+            );
+            let bar = layout.bar_rect;
+            // The download remains wholly visible. The rejected status column
+            // still owns a positive rectangle, but it is less than a pixel wide.
+            let sliver = |cell: Rect| Rect::from_min_max(screen.min,
+                pos2(cell.left() + 0.20 / scale, screen.bottom()));
+            let cloud_sliver = sliver(cloud_cell);
+            let save_sliver = sliver(save_cell);
+            assert!(cloud_sliver.contains_rect(dl) && save_sliver.contains_rect(cloud_cell));
+            assert!(cloud_sliver.intersect(cloud_cell).is_positive());
+            assert!(save_sliver.intersect(save_cell).is_positive());
+            let mut status = sample_top_state();
+            status.clock_text = clock;
+            status.recording = HeaderRecording::BackgroundReplay;
+            status.battery_percent = Some(82);
+            status.download_summary = Some(HeaderDownload::Task {
+                phase: CapsulePhase::Network, progress: Some((0.42, "42%")),
+            });
+            for (clip, cloud, saving, pointer, contact, expected) in [
+                (screen, HeaderCloud::Syncing, true, cloud_cell.center(), false, (true, true, true, false)),
+                (cloud_sliver, HeaderCloud::Syncing, true, cloud_sliver.intersect(cloud_cell).center(),
+                    false, (false, false, false, true)),
+                (screen, HeaderCloud::Conflict, true, cloud_cell.center(), false, (true, true, true, false)),
+                (save_sliver, HeaderCloud::Conflict, true, save_sliver.intersect(save_cell).center(),
+                    false, (true, false, false, true)),
+                (screen, HeaderCloud::Failed, false, dl.center(), false, (true, false, false, true)),
+                (screen, HeaderCloud::Hidden, true, save_cell.center(), false, (false, true, true, false)),
+                (screen, HeaderCloud::Syncing, true, save_cell.center(), true, (true, true, true, true)),
+                (screen, HeaderCloud::Hidden, false, cloud_cell.center(), false, (false, false, false, true)),
+            ] {
+                let mut actual = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                }, |ui| {
+                    let p = ui.painter().with_clip_rect(clip);
+                    paint_top_bar_with_radio_and_full(&p, &layout, &status, Some(PageChrome::Home),
+                        None, HeaderWifi::Connected(Some(4)), false);
+                    let ink = paint_header_activity_badges(&p, &layout, cloud, saving, 1.0, true, false);
+                    let [cloud_label, save_label] = expose_header_activity(ui, ink, cloud);
+                    let anchor = visible_header_target(dl, bar, bar.intersect(clip)).unwrap();
+                    let show_rate = header_activity_allows_rate_detail(
+                        ink, ui.input(|i| i.pointer.hover_pos()), true, contact,
+                    );
+                    let rate = show_rate.then(|| paint_capsule_rate_detail(ui.ctx(), screen, anchor,
+                        bar, scale, &detail)).flatten();
+                    actual = Some((
+                        cloud_label.is_some(), save_label.is_some(), ink.pending_visible, rate.is_some(),
+                    ));
+                });
+                // Check the actual paint stream after the same context's
+                // font atlas upload, not just the candidate slot allocation.
+                textures.with_frame(&mut out, |frame, output| {
+                    assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                    assert_eq!(actual, Some(expected), "{cloud:?}, {clip:?}");
+                    let cloud_drawn = output.shapes.iter().any(|shape| {
+                        cloud_cell.contains_rect(shape.clip_rect)
+                            && match &shape.shape {
+                                egui::Shape::LineSegment { .. } => true,
+                                egui::Shape::Text(t) => t.galley.job.text == icons::REFRESH,
+                                _ => false,
+                            }
+                    });
+                    let text = |needle: &str, cell: Option<Rect>| output.shapes.iter().any(|shape| {
+                        cell.is_none_or(|r| r.contains_rect(shape.clip_rect))
+                            && matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == needle)
+                    });
+                    assert_eq!(cloud_drawn, expected.0);
+                    assert_eq!(text(icons::CLOCK, Some(save_cell)), expected.1);
+                    assert_eq!(text(&detail, None), expected.3);
+                });
+            }
+        }
     }
 
     #[test]
@@ -8754,7 +8872,7 @@ mod tests {
                 paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state, Some(PageChrome::Home),
                     None, HeaderWifi::Disconnected, false);
                 assert!(paint_header_activity_badges(ui.painter(), &layout, HeaderCloud::Conflict,
-                    true, 1.0, false, false));
+                    true, 1.0, false, false).pending_visible);
                 assert!(live.reason.unwrap().contains_rect(
                     paint_steam_connection_reason(ui.painter(), &layout, &connect).unwrap()));
                 assert!(header_notification_label(Some(state.unread_notifications)).ends_with(": 3"));
