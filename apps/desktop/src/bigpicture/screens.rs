@@ -11547,7 +11547,10 @@ fn detail_catalog_license(state:&client::State,id:AppId)->bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DetailPrimaryScope {
     pub(super) key: Id,
+    // Gear and secondary rows keep the original refresh/authority scope.
+    pub(super) legacy_key: Id,
     pub(super) actionable: bool,
+    pub(super) ordinary: bool,
     // Only ordinary Play/Install/Update may be replaced by a family remedy.
     family_start: bool,
     cancel_scope: Option<client::LaunchScope>,
@@ -11569,8 +11572,73 @@ fn detail_operation_receipt(action: MainAction, worker: Option<(AppId,u64)>, int
     Id::new((std::mem::discriminant(&action), worker, integrity))
 }
 
-fn detail_primary_release_matches(receipt: Option<Id>, current: Id, actionable: bool) -> bool {
+pub(super) fn detail_primary_release_matches(receipt: Option<Id>, current: Id, actionable: bool) -> bool {
     actionable && receipt == Some(current)
+}
+
+fn detail_primary_catalogue_identity(state: &client::State, id: AppId) -> Id {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // This is a snapshot of A's launch/install metadata, not the catalogue
+    // delivery turn. A fresh batch can contain the exact same authority for A.
+    let app = state.apps.as_ref().and_then(|apps| apps.get(&id));
+    app.is_some().hash(&mut h);
+    if let Some(app) = app {
+        (app.app_id, &app.name, &app.kind, app.parent, &app.install_dir, &app.install_script,
+            &app.supported_languages, app.library_sort.acquired).hash(&mut h);
+        app.launch.len().hash(&mut h);
+        for entry in &app.launch {
+            (&entry.executable, &entry.arguments, &entry.working_dir, &entry.description,
+                &entry.os_list, &entry.beta_key).hash(&mut h);
+        }
+        app.branches.len().hash(&mut h);
+        for branch in &app.branches {
+            (&branch.name, branch.build_id, branch.updated, branch.password).hash(&mut h);
+        }
+        app.depots.len().hash(&mut h);
+        for depot in &app.depots {
+            (depot.id, &depot.os, &depot.arch, &depot.language, &depot.realm,
+                depot.low_violence, depot.dlc_app, depot.shared_install, &depot.manifests).hash(&mut h);
+        }
+    }
+    Id::new((h.finish(), state.has_current_catalog_license(id)))
+}
+
+fn detail_primary_family_identity(state: &client::State, id: AppId) -> Id {
+    use client::family::{self, CopySource, LenderConflict, Ownership};
+    let status = family::inspect(state, id);
+    let source = match status.source {
+        CopySource::Sole(owner) | CopySource::Preferred(owner) => Some(owner),
+        _ => None,
+    };
+    let ownership = match &status.ownership {
+        Ownership::Excluded { owned_by_viewer } => Id::new(owned_by_viewer),
+        Ownership::Owned { family_copies, preferred_lender } => Id::new((family_copies, preferred_lender)),
+        Ownership::Borrowed { lender, owners, preferred_selected } => Id::new((lender, owners, preferred_selected)),
+        _ => Id::NULL,
+    };
+    let conflict = match status.conflict() {
+        Some(LenderConflict::AllCopiesInUse { lender, active_players, total_copies }) =>
+            Id::new((0u8, lender, active_players, total_copies)),
+        Some(LenderConflict::PreferredLenderBusy { lender, active_player, free_copies, total_copies }) =>
+            Id::new((1u8, lender, active_player, free_copies, total_copies)),
+        None => Id::NULL,
+    };
+    Id::new((status.scope, std::mem::discriminant(&status.source), source,
+        std::mem::discriminant(&status.ownership), ownership,
+        std::mem::discriminant(&status.availability), status.copy_counts(), conflict,
+        family::owned_app_missing_running_row(state, id),
+        state.inventory_access.as_ref().map(std::sync::Arc::as_ptr)))
+}
+
+fn detail_primary_copy_identity(copy: Option<&model::InstalledGame>) -> Id {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let volume = copy.and_then(|g| local::odin_storage::scanned_library(&g.library).ok())
+        .and_then(|id| Some((id.can_restore(), serde_json::to_vec(&id).ok()?)));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let volume: Option<()> = None;
+    Id::new((copy.map(|g| (g.app_id, &g.install_dir, &g.library, g.last_updated,
+        g.size_on_disk, g.last_update_bytes, std::mem::discriminant(&g.state))), volume))
 }
 
 pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> DetailPrimaryScope {
@@ -11637,36 +11705,44 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let pending_worker: Option<(AppId, u64)> = None;
     let integrity = crate::builtin::library::detail_integrity_stamp(state, id);
-    let key = Id::unique((
-        ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
-            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch),
-        (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
-            state.playing_revision, state.launching, f.app.local_rev, f.app.apps_rev),
-        (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
-            std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
-            licensed, soundtrack, std::mem::discriminant(&action), action_flags,
-            std::mem::discriminant(&target), cancel, shared_job,
-            exit_status.as_ref().map(std::mem::discriminant)),
-        (download, worker, native_job, state.download_queue.contains(&id),
-            cancel_scope.map(client::LaunchScope::turn_key),
-            detail_operation_receipt(action,pending_worker,integrity)),
-    ));
+    let session = (id, owner, state.steam_id, state.account.as_str(),
+        std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch);
+    let visit = (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
+        state.playing_revision, state.launching);
+    let presentation = (licensed, soundtrack, std::mem::discriminant(&action), action_flags,
+        std::mem::discriminant(&target), cancel, shared_job,
+        exit_status.as_ref().map(std::mem::discriminant));
+    let operation = (download, worker, native_job, state.download_queue.contains(&id),
+        cancel_scope.map(client::LaunchScope::turn_key),
+        detail_operation_receipt(action, pending_worker, integrity));
+    let legacy_key = Id::unique(("bp-detail-primary", session, visit, presentation, &operation,
+        (f.app.local_rev, f.app.apps_rev), client::family::state_fingerprint(state),
+        copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated, std::mem::discriminant(&g.state)))));
     let family_start = !soundtrack && target == GameButton::Normal
         && matches!(action, MainAction::Play | MainAction::Install | MainAction::Update);
-    DetailPrimaryScope { key, actionable: allowed, family_start, cancel_scope }
+    let ordinary = family_start && bp.is_steam_skin() && !bp.in_game();
+    let key = if ordinary {
+        Id::unique(("bp-detail-ordinary-primary", session, visit, presentation, operation,
+            detail_primary_copy_identity(copy.as_ref()), detail_primary_catalogue_identity(state, id),
+            detail_primary_family_identity(state, id), f.app.exiting))
+    } else {
+        legacy_key
+    };
+    DetailPrimaryScope { key, legacy_key, actionable: allowed, family_start, ordinary, cancel_scope }
 }
 
 #[cfg(test)]
 pub(super) fn synthetic_detail_operation_scope(key: Id, actionable: bool) -> DetailPrimaryScope {
-    DetailPrimaryScope { key, actionable, family_start: false, cancel_scope: None }
+    DetailPrimaryScope { key, legacy_key: key, actionable, ordinary: false, family_start: false, cancel_scope: None }
 }
 
 #[cfg(test)]
 pub(super) fn synthetic_family_detail_scope(state: &client::State, app: AppId) -> DetailPrimaryScope {
     // The renderer fixture supplies only synthetic installation/route data;
     // the family generation is the same live reducer fingerprint as above.
-    DetailPrimaryScope { key: Id::unique(("detail-family-fixture", app, client::family::state_fingerprint(state))),
-        actionable: detail_catalog_license(state, app), family_start: true, cancel_scope: None }
+    let key = Id::unique(("detail-family-fixture", app, client::family::state_fingerprint(state)));
+    DetailPrimaryScope { key, legacy_key: key, actionable: detail_catalog_license(state, app),
+        ordinary: false, family_start: true, cancel_scope: None }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -11843,7 +11919,8 @@ pub(crate) fn apply_game_detail_action(
     let original_cancel = if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
         let receipt = super::steam_ui::detail::take_primary_release(ui);
         let current = detail_primary_scope(bp, f, id);
-        if !detail_primary_release_matches(receipt,current.key,
+        let key = if action == GameDetailAction::OpenStorePage { current.legacy_key } else { current.key };
+        if !detail_primary_release_matches(receipt,key,
             action != GameDetailAction::PrimaryCta || current.actionable) {
             return;
         }
@@ -12241,7 +12318,7 @@ fn gear_host_model(
                 && row.library == game.library && row.install_dir == game.install_dir)
                 && matches.next().is_none()
         });
-    let key = detail_primary_scope(bp, f, id).key.with((phase, primary, show_primary, can_uninstall,
+    let key = detail_primary_scope(bp, f, id).legacy_key.with((phase, primary, show_primary, can_uninstall,
         cancel.map(client::LaunchScope::turn_key)));
     (GearHostModel {
         state: phase, primary, show_primary, can_uninstall,
