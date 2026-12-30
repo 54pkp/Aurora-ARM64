@@ -7354,6 +7354,7 @@
 "Game audio authorization unavailable" = "Autorisation audio du jeu indisponible"
 "Game audio recording failed" = "Échec de l’enregistrement audio du jeu"
 "No first approved recording frame" = "Aucune première image de capture autorisée"
+"Waiting for the approved game stream" = "En attente du flux de jeu autorisé"
 "Recording source unavailable" = "Source d’enregistrement indisponible"
 "Recording storage limit reached" = "Limite de stockage des enregistrements atteinte"
 "Replay capture ended unsuccessfully" = "La capture de rediffusion s’est terminée en erreur"
