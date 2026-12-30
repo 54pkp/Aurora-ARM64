@@ -13,6 +13,30 @@ pub(crate) struct Scope {
     pub layer: Layer,
 }
 
+// Detail selection is deliberately separate from logical/visible focus.
+// The only possible text is the existing four localized static labels.
+#[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
+pub(crate) enum DetailSelection { Activity, YourStuff, Community, GameInfo }
+impl DetailSelection {
+    pub(crate) fn label(self)->String {
+        match self {
+            Self::Activity=>i18n::steam_loc_or("#AppDetails_Tab_Activity",i18n::t!("Activity")),
+            Self::YourStuff=>i18n::steam_loc_or("#AppDetails_Tab_YourStuff",i18n::t!("Your stuff")),
+            Self::Community=>i18n::steam_loc_or("#AppDetails_Tab_Community",i18n::t!("Community")),
+            Self::GameInfo=>i18n::steam_loc_or("#AppDetails_Tab_GameInfo",i18n::t!("Game Info")),
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum DetailPresentation {
+    Painted(DetailSelection),
+    Switching{from:DetailSelection,to:DetailSelection},
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct DetailPresented {scope:Scope, visit:Id, presentation:DetailPresentation}
+#[derive(Clone,Copy)]
+struct DetailSeen {presented:DetailPresented,frame:u64,can_announce:bool}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp { frame: u64, pass: u64 }
 impl Stamp {
@@ -55,6 +79,8 @@ struct Pass {
     final_label: Option<Utterance>,
     empty_selection: bool,
     final_revoked: bool,
+    detail_scope:Option<Scope>,
+    detail_final:Option<DetailPresented>,
 }
 
 #[derive(Clone)]
@@ -73,6 +99,7 @@ struct Arbiter {
     // A real private owner/focus loss belongs to the whole ROOT frame,
     // even if egui discards its first pass and repaints an exposed row.
     revoked_frame: Option<u64>,
+    detail_seen:Option<DetailSeen>,
 }
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Effect { None, Cancel, Speak(String) }
@@ -82,7 +109,7 @@ impl Arbiter {
         if self.revoked_frame == Some(stamp.frame) { return; }
         self.pass = Some(Pass {
             stamp, enabled, scope: None, offers: Offers::default(), final_label: None,
-            empty_selection: false, final_revoked: true,
+            empty_selection: false, final_revoked: true, detail_scope:None,detail_final:None,
         });
     }
     fn layer(&mut self, stamp: Stamp, scope: Option<Scope>) {
@@ -92,7 +119,74 @@ impl Arbiter {
             pass.final_label = None;
             pass.empty_selection = false;
             pass.final_revoked = true;
+            // A later real Menu/QAM layer retires underlying detail ownership.
+            pass.detail_scope=None;
+            pass.detail_final=None;
         }
+    }
+    fn detail_layer(&mut self,stamp:Stamp,scope:Option<Scope>){
+        if let Some(pass)=self.pass.as_mut().filter(|p|p.stamp==stamp && p.enabled && p.scope.is_none()){
+            pass.detail_scope=scope.filter(|s|s.layer==Layer::Page);
+        }
+    }
+    fn select_detail(&mut self,stamp:Stamp,scope:Option<Scope>,visit:Id,presentation:DetailPresentation)->Effect{
+        if self.revoked_frame==Some(stamp.frame){return Effect::None;}
+        // A late underlying Detail candidate cannot even cancel a real
+        // foreground focus owner that has already acquired this pass.
+        if self.pass.as_ref().is_some_and(|p|p.stamp==stamp && p.scope.is_some()){
+            return Effect::None;
+        }
+        let Some(scope)=scope else{return self.revoke_frame(stamp);};
+        let Some(pass)=self.pass.as_mut().filter(|p|p.stamp==stamp && p.enabled
+            && p.scope.is_none() && p.detail_scope==Some(scope)
+            && p.offers.rows.is_empty() && !p.offers.ambiguous)
+            else{return self.revoke_frame(stamp);};
+        pass.detail_final=Some(DetailPresented{scope,visit,presentation});
+        pass.final_revoked=false;
+        Effect::None
+    }
+    fn finish_detail(&mut self,stamp:Stamp,next:DetailPresented)->Effect{
+        use DetailPresentation::*;
+        let previous=self.detail_seen.take().filter(|old|
+            old.frame.checked_add(1)==Some(stamp.frame) && old.presented.scope==next.scope
+                && old.presented.visit==next.visit);
+        let (announce,can_announce)=match next.presentation {
+            Switching{from,to}=>{
+                // Only a real preceding visible tab can authorize one
+                // immediately following painted target. Never speak the
+                // intent or late target on the switching frame.
+                let armed=from!=to && previous.is_some_and(|p|p.presented.presentation==Painted(from));
+                (None,armed)
+            }
+            Painted(tab)=>{
+                let announce=previous.is_some_and(|p|match p.presented.presentation {
+                    Painted(before)=>before!=tab,
+                    Switching{to,..}=>p.can_announce && to==tab,
+                });
+                (announce.then_some(tab),false)
+            }
+        };
+        self.detail_seen=Some(DetailSeen{presented:next,frame:stamp.frame,can_announce});
+        if let Some(tab)=announce{
+            let label=tab.label();
+            if label.is_empty() || label.len()>512 || label.chars().any(char::is_control){
+                return if self.last.take().is_some(){Effect::Cancel}else{Effect::None};
+            }
+            let utterance=Utterance{scope:next.scope,id:Id::new(("w52-detail-static-selection",tab)),label};
+            let effect=if self.last.as_ref()==Some(&utterance){Effect::None}
+                else{Effect::Speak(utterance.label.clone())};
+            self.last=Some(utterance);
+            return effect;
+        }
+        // After a successful announcement, stable actual paint preserves
+        // its managed ticket. Initial paint/reentry seeds silently.
+        let keep=match next.presentation {
+            Painted(tab)=>previous.is_some_and(|p|p.presented.presentation==Painted(tab))
+                && self.last.as_ref().is_some_and(|last|last.scope==next.scope
+                    && last.id==Id::new(("w52-detail-static-selection",tab))),
+            Switching{..}=>false,
+        };
+        if !keep && self.last.take().is_some(){Effect::Cancel}else{Effect::None}
     }
     fn offer(&mut self, stamp: Stamp, id: Id, focused: bool, label: &str) {
         if let Some(pass) = self.pass.as_mut().filter(|p| p.stamp == stamp && p.enabled && p.scope.is_some() && focused) {
@@ -105,6 +199,7 @@ impl Arbiter {
             // final owner identical to the painted owner may carry a short
             // dedupe pickup; a late cover/navigation/relogin must retire it.
             let admitted = final_scope.filter(|scope| pass.enabled && pass.scope == Some(*scope));
+            pass.detail_final=None;
             pass.final_revoked = admitted.is_none();
             pass.empty_selection = admitted.is_some() && actual.is_none();
             pass.final_label = admitted.zip(actual)
@@ -158,6 +253,10 @@ impl Arbiter {
         let previous = self.completed.replace(stamp);
         let mut pass = self.pass.take().filter(|p| p.stamp == stamp && p.enabled);
         let pickup = self.pickup.take();
+        if let Some(next)=pass.as_mut().and_then(|p|p.detail_final.take()) {
+            return self.finish_detail(stamp,next);
+        }
+        self.detail_seen=None;
         if let Some(next) = pass.as_mut().and_then(|p| p.final_label.take()) {
             let repeated = self.last.as_ref() == Some(&next)
                 || pickup.is_some_and(|p| {
@@ -191,6 +290,7 @@ impl Arbiter {
     fn retire(&mut self) -> Effect {
         self.pass = None;
         self.pickup = None;
+        self.detail_seen=None;
         if self.last.take().is_some() { Effect::Cancel } else { Effect::None }
     }
 }
@@ -223,6 +323,22 @@ pub(crate) fn begin_layer(ctx: &Context, scope: Option<Scope>) {
     let stamp = Stamp::now(ctx);
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).layer(stamp, scope));
 }
+/// An authenticated Detail page may register a separate static selection
+/// owner, never a general focus-label permission. A later begin_layer
+/// (Menu/QAM) removes it. No actual focus ID is supplied or moved.
+pub(crate) fn begin_detail_selection(ctx:&Context,scope:Option<Scope>){
+    if !root(ctx){return;}
+    let stamp=Stamp::now(ctx);
+    ctx.data_mut(|d|d.get_temp_mut_or_default::<Arbiter>(key()).detail_layer(stamp,scope));
+}
+
+pub(crate) fn select_detail_selection(ctx:&Context,scope:Option<Scope>,visit:Id,
+    presentation:DetailPresentation)->Effect{
+    if !root(ctx){return Effect::None;}
+    let stamp=Stamp::now(ctx);
+    ctx.data_mut(|d|d.get_temp_mut_or_default::<Arbiter>(key()).select_detail(stamp,scope,visit,presentation))
+}
+
 /// Public local labels only. The caller supplies its actual rendered hit;
 /// final ownership/visibility is checked separately.
 pub(crate) fn offer_reader_label(ctx: &Context, id: Id, focused: bool, label: &str) {
@@ -291,6 +407,78 @@ mod tests {
     fn paint(a: &mut Arbiter, t: Stamp, s: Scope, id: Id, text: &str, enabled: bool) {
         a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some(s), Some(id));
     }
+    // Pure reducer: no speech backend or actual device. Exact same
+    // retained owner/visit, not an invented logical focus.
+    fn detail_frame(a:&mut Arbiter,frame:u64,visit:Id,presentation:DetailPresentation,
+        retained:bool)->Effect{
+        let t=stamp(frame,frame);
+        a.begin(t,true);
+        a.layer(t,None);
+        let s=scope(Layer::Page);
+        a.detail_layer(t,Some(s));
+        assert_eq!(a.select_detail(t,Some(s),visit,presentation),Effect::None);
+        a.end(t,retained,true)
+    }
+
+    #[test]
+    fn w52_detail_selection_silent_initial_then_actual_painted_switch_once(){
+        use DetailPresentation as P;
+        use DetailSelection as T;
+        let mut a=Arbiter::default();
+        let visit=Id::new("detail-visit");
+        assert_eq!(detail_frame(&mut a,1,visit,P::Painted(T::Activity),true),Effect::None);
+        assert_eq!(detail_frame(&mut a,2,visit,P::Painted(T::Activity),true),Effect::None);
+        assert_eq!(detail_frame(&mut a,3,visit,P::Switching{from:T::Activity,to:T::YourStuff},true),Effect::None);
+        assert_eq!(detail_frame(&mut a,4,visit,P::Painted(T::YourStuff),true),Effect::Speak(T::YourStuff.label()));
+        assert_eq!(detail_frame(&mut a,5,visit,P::Painted(T::YourStuff),true),Effect::None);
+        assert_eq!(detail_frame(&mut a,6,visit,P::Switching{from:T::YourStuff,to:T::Community},true),Effect::Cancel);
+        assert_eq!(detail_frame(&mut a,7,visit,P::Painted(T::Community),true),Effect::Speak(T::Community.label()));
+        assert_eq!(detail_frame(&mut a,8,visit,P::Painted(T::Community),true),Effect::None);
+        // Directly presented change is also valid only on a consecutive
+        // fully visible same-visit retained frame, never a stale intent.
+        assert_eq!(detail_frame(&mut a,9,visit,P::Painted(T::GameInfo),true),Effect::Speak(T::GameInfo.label()));
+        assert_eq!(detail_frame(&mut a,10,visit,P::Painted(T::GameInfo),true),Effect::None);
+        assert_eq!(detail_frame(&mut a,11,Id::new("new-visit"),P::Painted(T::GameInfo),true),Effect::Cancel);
+        assert_eq!(detail_frame(&mut a,12,Id::new("new-visit"),P::Painted(T::GameInfo),true),Effect::None);
+    }
+
+    #[test]
+    fn w52_detail_selection_lost_paint_private_cover_and_higher_focus_never_late_speak(){
+        use DetailPresentation as P;
+        use DetailSelection as T;
+        let mut a=Arbiter::default();
+        let visit=Id::new("same-visit");
+        let page=scope(Layer::Page);
+        assert_eq!(detail_frame(&mut a,1,visit,P::Painted(T::Activity),true),Effect::None);
+        // Dropped retained frame: no delayed speech for the subsequent paint.
+        assert_eq!(detail_frame(&mut a,2,visit,P::Switching{from:T::Activity,to:T::Community},false),Effect::None);
+        assert_eq!(detail_frame(&mut a,3,visit,P::Painted(T::Community),true),Effect::None);
+        assert_eq!(detail_frame(&mut a,4,visit,P::Switching{from:T::Community,to:T::GameInfo},true),Effect::None);
+        let t=stamp(5,5);
+        a.begin(t,true);a.layer(t,None);a.detail_layer(t,Some(page));
+        assert_eq!(a.revoke_frame(t),Effect::None);
+        let later=stamp(5,6);
+        a.begin(later,true);a.layer(later,None);a.detail_layer(later,Some(page));
+        assert_eq!(a.select_detail(later,Some(page),visit,P::Painted(T::GameInfo)),Effect::None);
+        assert_eq!(a.end(later,true,true),Effect::None);
+        assert_eq!(detail_frame(&mut a,6,visit,P::Painted(T::GameInfo),true),Effect::None);
+        // A later foreground layer resets detail scope, retains its own
+        // actual offered focus and is never overwritten by Detail.
+        let t=stamp(7,7);let menu=scope(Layer::Menu);let row=Id::new("actual-menu-row");
+        a.begin(t,true);a.layer(t,None);a.detail_layer(t,Some(page));
+        a.layer(t,Some(menu));a.offer(t,row,true,"Public menu");
+        assert_eq!(a.select_public(t,Some(menu),Some(row),Some(row)),Effect::None);
+        assert_eq!(a.select_detail(t,Some(page),visit,P::Painted(T::Activity)),Effect::None);
+        assert_eq!(a.end(t,true,true),Effect::Speak("Public menu".into()));
+        assert_eq!(detail_frame(&mut a,8,visit,P::Painted(T::Activity),true),Effect::Cancel);
+        assert_eq!(detail_frame(&mut a,9,visit,P::Painted(T::Activity),true),Effect::None);
+        // Disabled and actual focus loss revoke the transition, no speech.
+        let t=stamp(10,10);a.begin(t,false);a.layer(t,None);a.detail_layer(t,Some(page));
+        assert_eq!(a.select_detail(t,Some(page),visit,P::Switching{from:T::Activity,to:T::YourStuff}),Effect::None);
+        assert_eq!(a.end(t,true,false),Effect::None);
+        assert_eq!(detail_frame(&mut a,11,visit,P::Painted(T::YourStuff),true),Effect::None);
+    }
+
     fn ui_frame(
         ctx: &Context, owner: Option<Scope>, offered: Option<(Id, &str)>,
         current: Option<(Scope, Id)>,

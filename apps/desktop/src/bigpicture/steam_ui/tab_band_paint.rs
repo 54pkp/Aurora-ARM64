@@ -509,15 +509,16 @@ pub(super) fn paint_detail_tab_strip(
     style: DetailTabStyle,
     addon: Option<SpTabAddon>,
     mut state: impl FnMut(usize, Rect, Rect) -> TabState,
-) {
+) -> bool {
     let DetailTabStyle { scale: s, high_contrast, .. } = style;
     if !primitives::rect_is_finite(strip) || !strip.is_positive() {
-        return;
+        return false;
     }
     let clipped = clip.intersect(strip).intersect(p.clip_rect());
     if !clipped.is_positive() {
-        return;
+        return false;
     }
+    let mut selected_label_painted=false;
     let p = p.with_clip_rect(clipped);
     // The dsh44 detail golden has the same 34px face on first paint and
     // after scrolling, with 16px side padding and an approximately 2px gap.
@@ -624,14 +625,21 @@ pub(super) fn paint_detail_tab_strip(
                 pos2(tx, face.top()),
                 pos2(tx + measured, face.bottom()),
             );
-            paint::line_galley(
-                &pp.with_clip_rect(label_lane),
+            let full_label=!galley.elided && galley.text()==label.as_str()
+                && galley.size().x>0.0 && galley.size().y>0.0;
+            let label_painter=pp.with_clip_rect(label_lane);
+            let actual=paint::line_galley(
+                &label_painter,
                 pos2(tx, y),
                 Align2::LEFT_CENTER,
                 label,
                 galley,
                 ink,
             );
+            if active_idx==i {
+                selected_label_painted=full_label && primitives::rect_is_finite(actual)
+                    && actual.is_positive() && label_painter.clip_rect().contains_rect(actual);
+            }
         }
         tx += measured;
         if let Some((value, w)) = count {
@@ -647,6 +655,7 @@ pub(super) fn paint_detail_tab_strip(
             detail_paint_status_badge(&pp, center, badge, style, hit.focused);
         }
     }
+    selected_label_painted
 }
 
 fn detail_stock_tab_label(
@@ -772,6 +781,39 @@ mod w37_tab_band_tests {
             let original = sample(band, 1, 2);
             assert_eq!(sample(cropped, 2, 1), original);
             assert_eq!(sample(cropped, 1, 2), original);
+        }
+    }
+
+    #[test]
+    fn w52_detail_tab_selected_receipt_only_from_complete_visible_actual_galley(){
+        let ctx=egui::Context::default();
+        let labels=["Activity","Your stuff","Community","Game info"];
+        let tabs=labels.map(|label|SpTabItem{id:Id::new(label),label,count:None,unread_dot:false});
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1600.0,900.0));
+        for scale in [1.0,1.25,1.42,1.5]{
+            for selected in 0..4 {
+                let mut result=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let strip=Rect::from_min_size(pos2(30.0,200.0),vec2(1400.0,64.0*scale));
+                    result=paint_detail_tab_strip(ui.painter(),strip,screen,&tabs,selected,GlyphFamily::Keyboard,
+                        DetailTabStyle{scale,high_contrast:false,native_rail:true},None,|_,_,_|TabState::default());
+                });
+                out.textures_delta.clear();
+                assert!(result,"selected {selected} at {scale}");
+                assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                    if t.galley.text()==labels[selected].to_uppercase() && !t.galley.elided)));
+            }
+        }
+        for (width,height) in [(15.0,44.0),(500.0,1.0),(0.0,44.0)]{
+            let mut result=true;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let strip=Rect::from_min_size(pos2(101.0,100.0),vec2(width,44.0));
+                let clip=Rect::from_min_size(strip.min,vec2(width,height));
+                result=paint_detail_tab_strip(ui.painter(),strip,clip,&tabs,1,GlyphFamily::Keyboard,
+                    DetailTabStyle{scale:1.5,high_contrast:false,native_rail:true},None,|_,_,_|TabState::default());
+            });
+            out.textures_delta.clear();
+            assert!(!result,"elided or clipped selection cannot publish");
         }
     }
 

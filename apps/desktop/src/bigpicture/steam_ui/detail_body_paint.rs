@@ -3,6 +3,13 @@
 use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
+// The tab painter returned a witness for its real, complete selected galley.
+// An invisible/disabled/discarded owner cannot promote that paint.
+pub(super) fn presented_detail_label(painted:bool,ui:&egui::Ui)->bool{
+    painted && ui.is_visible() && ui.is_enabled() && ui.opacity()>=0.99
+        && ui.ctx().viewport_id()==egui::ViewportId::ROOT && !ui.ctx().will_discard()
+}
+
 /// Wrap the detail soundtrack advice without creating a click/focus target.
 /// The returned height also keeps the real track list below the text at zoom.
 pub(super) fn paint_detail_soundtrack_notice(
