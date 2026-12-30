@@ -209,6 +209,37 @@ pub(in crate::bigpicture) fn poll_recording_policy_warm(current:Option<Recording
     if pending.retired || GAME_RECORDING_POLICIES.get().is_some_and(|cache|publish_policy_warm(cache,pending)){*slot=None;}
 }
 
+/// Per-game equivalent of the manager's non-Off mode-change preflight.
+/// A pending save in another game must not lock this game's preferences.
+/// This is only an offer filter; the manager still validates the actual choice.
+pub(in crate::bigpicture) fn recording_property_policy_hold(
+    game: AppId, launched_game: Option<AppId>, ctl: &RecordingControlSnapshot,
+) -> Option<&'static str> {
+    if game == 0 || launched_game != Some(game) || ctl.app_id != Some(game) { return None; }
+    if ctl.manual_ticket.is_some() { return Some("Manual recording stopped. Save or discard this recording."); }
+    if matches!(ctl.state.as_ref(), Some(RecordingState::Saving)) {
+        return Some("Wait for the manual recording to finish saving");
+    }
+    (ctl.recent == Some(RecentRecordingState::Saving)).then_some("Replay save is busy")
+}
+
+pub(in crate::bigpicture) fn recording_property_policy_offered(
+    initial: GameRecordingPolicy, next: GameRecordingPolicy, hold: Option<&str>,
+) -> bool {
+    // Keep both the current stored choice and the deliberate hard Off escape.
+    hold.is_none() || next == initial || next == GameRecordingPolicy::Disabled
+}
+
+/// A newer, same-game save has priority over a previous terminal receipt.
+/// In particular a disk-full failure is not a destination report for another game.
+pub(in crate::bigpicture) fn recording_property_feedback(
+    current: bool, state: Option<&RecordingState>, recent: Option<RecentRecordingState>,
+) -> Option<RecentRecordingState> {
+    if !current { return None; }
+    if matches!(state, Some(RecordingState::Saving)) { Some(RecentRecordingState::Saving) }
+    else { recent }
+}
+
 /// The chord runs in the uncovered game. A terminal receipt is independent
 /// of the next shortcut, while a pending save still occupies the worker.
 pub(in crate::bigpicture) fn recording_replay_instruction(
@@ -1088,6 +1119,46 @@ mod tests {
     }
 
     #[test]
+    fn w52_property_busy_choices_belong_only_to_the_original_game() {
+        use super::{GameRecordingPolicy as P, RecentRecordingState as Recent, RecordingState,
+            recording_property_policy_hold as hold, recording_property_policy_offered as offered,
+            recording_property_unknown};
+        let mut ctl = recording_property_unknown();
+        ctl.app_id = Some(42);
+        ctl.recent = Some(Recent::Saving);
+        let protected = hold(42, Some(42), &ctl);
+        assert_eq!(protected, Some("Replay save is busy"));
+        for initial in P::OPTIONS {
+            let visible: Vec<_> = P::OPTIONS.into_iter().filter(|next| offered(initial, *next, protected)).collect();
+            assert!(visible.contains(&initial) && visible.contains(&P::Disabled));
+            assert!(visible.iter().all(|next| *next == initial || *next == P::Disabled));
+            for foreign in [hold(43, Some(42), &ctl), hold(42, Some(43), &ctl), hold(42, None, &ctl)] {
+                assert!(foreign.is_none());
+                assert!(P::OPTIONS.into_iter().all(|next| offered(initial, next, foreign)));
+            }
+        }
+        ctl.state = Some(RecordingState::Saving);
+        assert_eq!(hold(42, Some(42), &ctl), Some("Wait for the manual recording to finish saving"));
+        ctl.manual_ticket = Some(9);
+        assert_eq!(hold(42, Some(42), &ctl), Some("Manual recording stopped. Save or discard this recording."));
+        ctl.manual_ticket = None;
+        ctl.state = Some(RecordingState::Idle);
+        ctl.recent = Some(Recent::Saved { duration_ms: 125 });
+        assert_eq!(hold(42, Some(42), &ctl), None);
+    }
+
+    #[test]
+    fn w52_property_full_destination_receipt_is_not_another_game_or_a_new_save() {
+        use super::{recording_property_feedback as feedback, RecentRecordingState as Recent, RecordingState};
+        use crate::app::client_lifecycle::RecordingSaveFailure;
+        let failed = Some(Recent::Failed { reason: RecordingSaveFailure::DestinationFull });
+        assert_eq!(feedback(true, Some(&RecordingState::Idle), failed), failed);
+        assert_eq!(feedback(true, Some(&RecordingState::Saving), failed), Some(Recent::Saving));
+        assert_eq!(feedback(false, Some(&RecordingState::Saving), failed), None);
+        assert_eq!(feedback(false, None, Some(Recent::Saved { duration_ms: 5 })), None);
+    }
+
+    #[test]
     fn w52_replay_hint_survives_a_receipt_only_for_the_active_background_game() {
         use super::{recording_replay_instruction as hint, RecentRecordingState, RecordingMode::*, RecordingState};
         let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
@@ -1236,6 +1307,12 @@ mod tests {
                 assert_eq!(short.height, 64.0 * scale);
                 let width = 280.0;
                 for inset in [(12.0 * scale).min(width * 0.08), 14.0 * scale] {
+                    let path = format!("/synthetic/{}/clip.mp4", "no_whitespace".repeat(25));
+                    let path_info = layout(painter, "Destination", &path, label_font.clone(),
+                        value_font.clone(), width, 64.0 * scale, scale, inset);
+                    assert!(path_info.stacked && !path_info.value.elided);
+                    assert_eq!(path_info.value.job.text, path);
+                    assert!(path_info.value.size().x <= width - 2.0 * inset + 1.0);
                     let info = layout(painter, "Save recent clip", &long, label_font.clone(),
                         value_font.clone(), width, 64.0 * scale, scale, inset);
                     assert!(info.stacked);

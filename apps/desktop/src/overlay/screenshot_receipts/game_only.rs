@@ -118,11 +118,28 @@ fn fresh_frame(now_ns: u64, pts_ns: u64) -> bool {
     pts_ns != 0 && now_ns.checked_sub(pts_ns).is_some_and(|age| age <= 150_000_000)
 }
 
+// Retain the actual one-shot surface lease, never another frame or FD clone.
+// The encoded PNG can be moved into bounded preparation; the same compositor
+// authority still owns each final storage predicate until the publisher returns.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::overlay) struct CapturedGameShot {
+    png: Option<Vec<u8>>,
+    snapshot: crate::odin_sway::game_capture::GameSnapshot,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl CapturedGameShot {
+    pub(in crate::overlay) fn take_png(&mut self) -> Option<Vec<u8>> {
+        if !self.is_live() { return None; }
+        self.png.take()
+    }
+    pub(in crate::overlay) fn is_live(&self) -> bool { self.snapshot.is_live() }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn capture(
     scope: &crate::bigpicture::system::recording::RecordingScope,
     allowed: &dyn Fn() -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<CapturedGameShot, String> {
     use crate::odin_sway::game_capture::open_game_snapshot_frames;
     use std::{os::unix::fs::FileExt, time::{Duration, Instant}};
 
@@ -190,9 +207,10 @@ pub(super) fn capture(
         .map_err(GameShotFailure::message)?;
     current()?;
     if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
-    // Dropping cancels before the held frame can send a release. The route
-    // revalidates the original request before any eventual publication.
-    Ok(png)
+    // Keep the original snapshot alive while the local publisher seals the
+    // same ROOT ticket. Dropping afterwards cancels before releasing the
+    // held frame; never reopen or ask for a second frame on a changed surface.
+    Ok(CapturedGameShot { png: Some(png), snapshot })
 }
 
 #[cfg(test)]
