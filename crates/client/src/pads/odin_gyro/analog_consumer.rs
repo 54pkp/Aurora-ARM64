@@ -155,6 +155,28 @@ mod tests {
     }
 
     #[test]
+    fn native_stick_handoff_keeps_an_independent_controllers_mapped_pair() {
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let project = |state: &mut (Option<Instant>, bool), ms, stamp: Option<u64>, raw, mapped| {
+            let allowed = allow_native_right(&mut state.0, &mut state.1, raw, mapped, stamp.map(at), at(ms));
+            finish_read(mapped, at(ms), at(ms), Duration::from_millis(20), allowed.then_some([900, -700]))
+        };
+        let (mut first, mut peer) = ((None, true), (None, true));
+        assert_eq!(project(&mut first, 1, Some(1), [0; 2], [0; 2]), Some([900, -700]));
+        // The peer's deliberate single-axis remap must survive intact, not
+        // share the first pad's gyro component or its release boundary.
+        assert_eq!(project(&mut peer, 2, Some(1), [0; 2], [0, -1300]), Some([0, -1300]));
+        assert_eq!(project(&mut first, 3, None, [0; 2], [0; 2]), Some([0; 2]));
+        assert_eq!(project(&mut peer, 4, Some(4), [0; 2], [0; 2]), Some([0; 2]));
+        assert_eq!(project(&mut first, 5, Some(2), [0; 2], [0; 2]), Some([0; 2]));
+        assert_eq!(project(&mut peer, 6, Some(6), [0; 2], [0; 2]), Some([900, -700]));
+        assert_eq!(project(&mut first, 7, Some(7), [17, 0], [0; 2]), Some([0; 2]));
+        assert_eq!(project(&mut first, 8, Some(7), [0; 2], [0; 2]), Some([0; 2]));
+        assert_eq!(project(&mut first, 9, Some(9), [0; 2], [0; 2]), Some([900, -700]));
+    }
+
+    #[test]
     fn scoped_gyro_resume_uses_current_saved_gate_response_and_connection_bias() {
         use crate::pads::{gyro_with_scoped_gate, gyro_with_scoped_response, GyroOutputCapability,
             LiveInput, ScopedAxisTuning, ScopedGyroGate, ScopedGyroMode, ScopedGyroResponse};
