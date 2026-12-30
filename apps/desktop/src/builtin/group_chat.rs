@@ -994,6 +994,7 @@ fn message_feed(
                             recipient: ChatRecipient::Group { group_id: g.id, chat_id }, attachment,
                         });
                     }
+                    let frame = ui.ctx().cumulative_frame_nr();
                     let text_enabled = !attachment_was_open && !attachments.opened()
                         && attachments.menu_frame != Some(frame);
                     let clicked = ui.add_enabled_ui(text_enabled, |ui| {
