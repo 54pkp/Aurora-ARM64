@@ -1128,12 +1128,6 @@ async fn duplicate_plugin_names_fail_closed_in_wire_and_snapshot_queries() {
             {"name":"Same","version":"2","load_type":1,"disabled":false}
         ]);
         let (mut client, mut peer) = sockets().await;
-        let mut wire = Wire {
-            socket: &mut client,
-            expected: None,
-            observed: false,
-            ignore_unsolicited_lifecycle_events: false,
-        };
         let server = async {
             let id = peer.expect("updater/get_version_info", json!([])).await;
             peer.answer(id, &dup_values["version"]).await;
@@ -1142,7 +1136,15 @@ async fn duplicate_plugin_names_fail_closed_in_wire_and_snapshot_queries() {
             peer.closed().await;
         };
         let (res, ()) = tokio::join!(async {
-            let out = wire.snapshot().await;
+            let out = {
+                let mut wire = Wire {
+                    socket: &mut client,
+                    expected: None,
+                    observed: false,
+                    ignore_unsolicited_lifecycle_events: false,
+                };
+                wire.snapshot().await
+            };
             drop(client);
             out
         }, server);
