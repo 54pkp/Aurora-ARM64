@@ -1937,7 +1937,7 @@ impl Menu {
     // never substitute time spent waiting for a UI render.
     fn native_confirm_target(&self) -> Option<Id> {
         if self.closing.is_some() || self.cancelled || self.wait_pointer_up { return None; }
-        if let Some(id) = self.view.confirm_id() {
+        if let Some(id) = self.confirm_control_id() {
             if self.stop_waits_for_presentation() { return None; }
             return (self.focus.current == Some(id) && self.reviewed.is_some()).then_some(id);
         }
@@ -2022,8 +2022,20 @@ impl Menu {
         accepted
     }
 
+    fn stop_information(&self) -> bool {
+        matches!(self.view, View::ConfirmStop(_))
+            && self.stop_review.is_some_and(|r| r.route.information().is_some())
+    }
+
+    fn confirm_control_id(&self) -> Option<Id> {
+        // A formerly destructive Stop widget and an informational Back must
+        // never share a retained keyboard, pad, or pointer target.
+        if self.stop_information() { Some(menu_id("stop-information-back")) }
+        else { self.view.confirm_id() }
+    }
+
     fn on_confirm(&self) -> bool {
-        self.view.confirm_id().is_some_and(|id| self.focus.current == Some(id))
+        self.confirm_control_id().is_some_and(|id| self.focus.current == Some(id))
     }
 
     // The launcher receives a second, owner-checked release from ConfirmHold.
@@ -2090,6 +2102,11 @@ impl Menu {
             self.set_view(View::Main);
             self.fence_after_back(true);
         } else {
+            if !scope_current {
+                // A vanished/replaced detail game no longer owns its old
+                // Stop opener, even when the next game has the same AppId.
+                self.parent_focus = None;
+            }
             self.blur();
         }
     }
@@ -4079,7 +4096,10 @@ pub(super) fn show_with_picture_scale(
                     }));
                 let live = live.filter(|_| review.source_current(bp));
                 review.observe(live, frame, now, full && now >= review.opened + 0.5, neutral);
-                if matches!(&action, Some(MenuAction::Stop(_))) && !review.fresh(live, frame) {
+                if (matches!(&action, Some(MenuAction::Stop(_)))
+                    || (review.route.information().is_some() && matches!(&action, Some(MenuAction::Cancel))))
+                    && !review.fresh(live, frame)
+                {
                     action = None;
                 }
             } else if matches!(&action, Some(MenuAction::Stop(_))) {
@@ -4102,7 +4122,9 @@ pub(super) fn show_with_picture_scale(
                 });
             }
         }
-        let default = if menu.view == View::Power { menu_id("back") } else { menu.view.default_item() };
+        let default = if menu.view == View::Power { menu_id("back") }
+            else if menu.stop_information() { menu_id("stop-information-back") }
+            else { menu.view.default_item() };
         menu.focus.end(&[default], default);
         scroll_body(
             &body_ui,
@@ -5029,7 +5051,9 @@ fn confirm_rows(
         View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
         View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
         View::ConfirmStop(id) => {
-            let label = if stop_route.is_some_and(GameStopReview::force_review) { t!("Force quit current game") } else { t!("Stop game") };
+            let label = if stop_information.is_some() { t!("Exit game") }
+                else if stop_route.is_some_and(GameStopReview::force_review) { t!("Force quit current game") }
+                else { t!("Stop game") };
             (label, label, icons::STOP, MenuAction::Stop(id))
         },
         View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
@@ -5094,8 +5118,8 @@ fn confirm_rows(
         rows.note(t!("Quitting Aurora may also end this game mode session."));
     }
     let read_only_stop = matches!(view, View::ConfirmStop(_)) && stop_information.is_some();
-    let cancel = rows.menu_button(menu_id("cancel"), icons::BACK,
-        if read_only_stop { t!("Back") } else { t!("Cancel") }, "", false);
+    let cancel = rows.menu_button(menu_id(if read_only_stop { "stop-information-back" } else { "cancel" }),
+        icons::BACK, if read_only_stop { t!("Back") } else { t!("Cancel") }, "", false);
     if read_only_stop {
         return cancel.then_some(MenuAction::Cancel);
     }
@@ -6050,7 +6074,9 @@ fn show_steam_modal(
                     (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit)
                 }
                 View::ConfirmStop(id) => {
-                    let label = if menu.stop_review.is_some_and(|r| r.route.force_review()) { t!("Force quit current game") } else { t!("Stop game") };
+                    let label = if menu.stop_review.is_some_and(|r| r.route.information().is_some()) { t!("Exit game") }
+                        else if menu.stop_review.is_some_and(|r| r.route.force_review()) { t!("Force quit current game") }
+                        else { t!("Stop game") };
                     (label, label, icons::STOP, MenuAction::Stop(id))
                 }
                 View::ConfirmSignOut => {
@@ -6130,20 +6156,29 @@ fn show_steam_modal(
             let Some(confirm_id) = view.confirm_id() else {
                 return None;
             };
-            let read_only_stop = matches!(view, View::ConfirmStop(_))
-                && menu.stop_review.is_some_and(|r| r.route.information().is_some());
+            let read_only_stop = menu.stop_information();
             let spec = SpConfirmModalSpec {
                 title: title.to_owned(),
                 body_lines,
                 warning_callout,
-                cancel_id: menu_id("cancel"),
-                cancel_label: t!("Cancel").to_owned(),
+                cancel_id: if read_only_stop { menu_id("stop-information-back") } else { menu_id("cancel") },
+                cancel_label: if read_only_stop { t!("Back").to_owned() } else { t!("Cancel").to_owned() },
                 confirm_id,
                 confirm_icon: (!read_only_stop).then_some(icon),
-                confirm_label: if read_only_stop { t!("Back").to_owned() } else { label.to_owned() },
+                confirm_label: label.to_owned(),
                 destructive: !read_only_stop,
             };
-            let (outcome, stop_presentation_complete) = if matches!(view, View::ConfirmStop(_)) {
+            let (outcome, stop_presentation_complete) = if let View::ConfirmStop(id) = view
+                && let Some(review) = menu.stop_review.filter(|_| read_only_stop)
+            {
+                let live = StopScope::current(bp, f, id).filter(|_| review.source_current(bp));
+                let frame = ui.ctx().cumulative_frame_nr();
+                steam_ui::modals::draw_stop_information_modal(
+                    ui, &mut menu.focus, &mut menu.scroll, screen, s, e,
+                    stick_delta + wheel, active, &spec, review.paint_scope(),
+                    ready && dir.is_none() && review.source_neutral(bp) && review.fresh(live, frame),
+                )
+            } else if matches!(view, View::ConfirmStop(_)) {
                 steam_ui::modals::draw_stop_confirm_modal(
                     ui, &mut menu.focus, &mut menu.scroll, screen, s, e,
                     // The modal owns wheel events and inertia. Keep the physical stick.
@@ -6183,10 +6218,15 @@ fn show_steam_modal(
                 }
                 if !reviewed_ready { ui.ctx().request_repaint(); }
             }
-            let action = steam_confirm_intent(
-                outcome, active, reviewed_ready, pressed == Some(confirm_id),
-                if read_only_stop { MenuAction::Cancel } else { confirm_action },
-            );
+            let action = if read_only_stop {
+                // This branch has no affirmative intent even if a stale
+                // response were to contain a positive activation.
+                (active && reviewed_ready && !outcome.dismissed_outside && outcome.cancel_activated)
+                    .then_some(MenuAction::Cancel)
+            } else {
+                steam_confirm_intent(outcome, active, reviewed_ready,
+                    pressed == Some(confirm_id), confirm_action)
+            };
             (action, outcome.dismissed_outside)
         }
     };
@@ -7251,6 +7291,83 @@ mod power_tests {
     }
 
     #[test]
+    fn w52_guide_information_back_requires_current_pad_and_b_wins_mixed_input() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 1;
+        let mut m = Menu::new(0.0);
+        m.set_view(View::RunningGame(42));
+        m.set_view(View::ConfirmStop(42));
+        seed_stop_route(&mut m, &state);
+        m.reviewed = Some(review_snapshot(m.view, &state, &PowerStatus::default()).0);
+        let original = m.view.confirm_id();
+        m.focus.current = original;
+        let r = m.stop_review.as_mut().unwrap();
+        r.observe(Some(r.scope), 2, 0.6, true, true);
+        assert!(m.capture_pad(Press::A));
+
+        let r = m.stop_review.as_mut().unwrap();
+        r.route = GameStopReview::Informational { submitted: true, receipt: None };
+        r.presented = None;
+        let back = m.confirm_control_id();
+        assert_eq!(back, Some(menu_id("stop-information-back")));
+        assert_ne!(back, original);
+        m.focus.current = back;
+        assert!(!m.release_pad(Some(Duration::from_millis(40))));
+        assert!(m.capture_pad(Press::A));
+        assert!(!m.release_pad(Some(Duration::from_millis(40))));
+        let r = m.stop_review.as_mut().unwrap();
+        r.observe(Some(r.scope), 3, 0.7, true, true);
+        assert!(r.fresh(Some(r.scope), 4));
+
+        assert!(m.capture_pad(Press::A));
+        assert!(m.release_pad(Some(Duration::from_millis(40))));
+        m.input(&[(Press::A, false)], 0.8);
+        assert_eq!(m.take_navigation(true), (None, true));
+        assert!(m.confirmed_stop(42, &state, 0.8, true).is_none());
+        assert!(m.capture_pad(Press::A));
+        assert!(m.release_pad(Some(Duration::from_millis(40))));
+        m.input(&[(Press::A, false), (Press::B, false)], 0.9);
+        assert_eq!(m.view, View::RunningGame(42));
+        assert_eq!(m.focus.current, Some(menu_id("stop")));
+        assert!(m.stop_review.is_none() && m.running_back_wait_for_draw);
+        m.input(&[(Press::A, false)], 0.91);
+        assert_eq!(m.take_navigation(true), (None, false));
+    }
+
+    #[test]
+    fn w52_exit_readback_replacement_never_restores_old_detail_opener() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 1;
+        for same_scope in [false, true] {
+            let mut menu = Menu::new(0.0);
+            let opener = menu_id("synthetic-replaced-detail-stop");
+            menu.capture_parent_focus(Some(opener));
+            menu.set_view(View::ConfirmStop(42));
+            seed_stop_route(&mut menu, &state);
+            let review = menu.stop_review.as_mut().unwrap();
+            review.from_detail = true;
+            review.route = GameStopReview::Informational { submitted: true, receipt: None };
+            // Scope loss means natural exit OR replacement, even same AppId.
+            // Explicitly leaving the still-current review retains its origin.
+            menu.retire_stale_stop_review(same_scope, false);
+            assert!(menu.closing.is_some());
+            assert!(menu.stop_review.is_none());
+            assert_eq!(menu.parent_focus, same_scope.then_some(opener));
+            assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
+        }
+    }
+
+    #[test]
     fn w52_exit_wait_reopen_rejects_old_launcher_and_native_confirm_edges() {
         let mut state = client::State::default();
         state.steam_id = 7;
@@ -7305,7 +7422,7 @@ mod power_tests {
             submitted: true, receipt: None,
         };
         assert!(m.confirmed_stop(42, &state, 120.0, true).is_none());
-        assert!(m.capture_pad(Press::A));
+        assert!(!m.capture_pad(Press::A), "old Stop is not the Back target");
         assert!(m.leave_to_parent());
         assert_eq!(m.view, View::Main);
         assert_eq!(m.focus.current, Some(menu_id("stop")));
