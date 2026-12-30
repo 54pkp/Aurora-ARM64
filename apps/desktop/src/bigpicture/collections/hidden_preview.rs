@@ -652,7 +652,8 @@ mod tests {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
         let mut action = Outcome::Stay;
         let mut preferred = None;
-        let mut out = ctx.run_ui(egui::RawInput {
+        use crate::bigpicture::test_ui::TestUi;
+        let out = ctx.run_unrendered(egui::RawInput {
             screen_rect: Some(rect), time: Some(tick as f64 / 10.0),
             events, focused: true, ..Default::default()
         }, |ui| {
@@ -660,7 +661,6 @@ mod tests {
             let (_, outcome) = draw(ui, focus, &mut preferred, state, scope, rows, rect, 16.0, 1.0, filter, false, foreground);
             action = outcome;
         });
-        out.textures_delta.clear();
         let labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => Some(text.galley.job.text.to_owned()),
             _ => None,
