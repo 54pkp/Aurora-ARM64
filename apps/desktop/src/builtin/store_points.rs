@@ -275,7 +275,7 @@ fn stable_cell(previous:Option<&Painted>, current:&Painted,cell:&Cell)->bool {
 
 struct Turn {
     active:bool, confirm:bool, dir:Option<Dir>, pointer:Pointer,
-    old:Option<Painted>, next:Painted, spent:bool,
+    old:Option<Painted>, next:Painted, spent:bool, restoring_preview:bool,
 }
 impl Turn {
     fn visit(&mut self,ui:&Ui,response:&egui::Response,target:Target,item:Option<&RewardItem>,
@@ -287,16 +287,16 @@ impl Turn {
         let cell=Cell{target,rect,item:item.cloned()};
         let stable=visible&&stable_cell(self.old.as_ref(),&self.next,&cell);
         if visible{self.next.cells.push(cell);}
-        if *restore==Some(target) {
+        if self.active && *restore==Some(target) {
             response.scroll_to_me(Some(Align::Center));
             response.request_focus();
             *focus=Some(target);
             if visible{*restore=None;}
             else{ui.ctx().request_repaint();}
-        }else if response.has_focus() && !self.pointer.held && self.dir.is_none(){
+        }else if self.active && !self.restoring_preview && response.has_focus() && !self.pointer.held && self.dir.is_none(){
             *focus=Some(target);
         }
-        if let Some(pos)=self.pointer.pressed && stable && rect.contains(pos) && response.contains_pointer(){
+        if let Some(pos)=self.pointer.pressed && !self.restoring_preview && stable && rect.contains(pos) && response.contains_pointer(){
             *contact=Some(Contact{target,rect,origin:pos,frame:self.next.frame});
         }
         let mut pointer_commit=false;
@@ -309,7 +309,7 @@ impl Turn {
             }else{*contact=Some(Contact{frame:self.next.frame,..old});}
         }
         let selected=*focus==Some(target) || response.has_focus();
-        let allowed=stable && !self.spent && self.dir.is_none()
+        let allowed=stable && !self.spent && !self.restoring_preview && self.dir.is_none()
             && (pointer_commit || (self.confirm&&selected&&!self.pointer.held&&!self.pointer.released));
         if allowed{self.spent=true;*focus=Some(target);}
         allowed
@@ -327,6 +327,7 @@ pub(super) struct Points {
     preview:Option<Preview>,
     focus:Option<Target>,
     restore:Option<Target>,
+    restoring_preview:bool,
     painted:Option<Painted>,
     contact:Option<Contact>,
     last_frame:Option<(egui::ViewportId,u64)>,
@@ -335,6 +336,28 @@ pub(super) struct Points {
 impl Points {
     fn retire_view(&mut self){
         self.preview=None;self.focus=None;self.restore=None;self.painted=None;self.contact=None;
+        self.restoring_preview=false;
+    }
+
+    fn return_from_preview(&mut self, opener: RewardKey, items: &[&RewardItem]) {
+        if self.preview.take().is_none() {
+            return;
+        }
+        // Never focus the tile at the old index if the exact opener is gone.
+        let fallback = match self.shelf {
+            Shelf::Game(_) => Shelf::Featured, // no Game row in the sidebar
+            shelf => shelf,
+        };
+        let target = if items.iter().any(|item| item.key() == Some(opener)) {
+            Target::Item(opener)
+        } else {
+            Target::Shelf(fallback)
+        };
+        self.restore = Some(target);
+        self.focus = self.restore;
+        self.restoring_preview = true;
+        self.painted = None;
+        self.contact = None;
     }
     // The actual Store market/transport transition can happen between
     // Points draws. Retire even if the next visible CatalogKey equals A
@@ -536,7 +559,10 @@ impl Store {
         let manual_scroll=ui.input(|i|i.smooth_scroll_delta.y!=0.0 ||
             i.pointer.primary_down()&&i.pointer.press_origin().zip(i.pointer.interact_pos())
                 .is_some_and(|(from,to)|from.distance(to)>6.0));
-        if manual_scroll{self.points.restore=None;self.points.contact=None;}
+        if manual_scroll{
+            if !self.points.restoring_preview { self.points.restore=None; }
+            self.points.contact=None;
+        }
         let raw_confirm=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
             egui::Event::Key{key:egui::Key::Enter|egui::Key::Space,pressed:true,repeat:false,modifiers,..}
                 if modifiers.is_none())));
@@ -553,13 +579,11 @@ impl Store {
             Load::Loading=>None,Load::Ready(r)=>Some(Ok(r.clone())),Load::Failed(e)=>Some(Err(e.clone()))
         }).collect::<Vec<Page>>();
         let items=current_items(&pages);
-        let mut retired=None;
-        if self.points.preview.as_ref().is_some_and(|p|!p.current(self.points.generation,&items)){
-            retired=self.points.preview.take().map(|p|p.key());
-        }
-        if let Some(key)=retired {
-            self.points.restore=items.iter().any(|item|item.key()==Some(key)).then_some(Target::Item(key));
-            self.points.focus=self.points.restore;self.points.painted=None;self.points.contact=None;
+        let retired = self.points.preview.as_ref()
+            .filter(|p| !p.current(self.points.generation, &items)).map(Preview::key);
+        if let Some(key) = retired {
+            self.points.return_from_preview(key, &items);
+            if active { ctx.toast(t!("Preview unavailable")); }
         }
 
         // The detail owns this view, not the catalog's buttons underneath.
@@ -576,8 +600,10 @@ impl Store {
             let key=preview.key();
             let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral);
             match choice{
-                Choice::Back=>{self.points.preview=None;self.points.restore=Some(Target::Item(key));
-                    self.points.focus=self.points.restore;self.points.painted=None;self.points.contact=None;ui.ctx().request_repaint();}
+                Choice::Back=>{
+                    self.points.return_from_preview(key, &items);
+                    ui.ctx().request_repaint();
+                }
                 Choice::OpenShop(url)=>{
                     if crate::links::external_browser_blocked_in_session(){
                         // Explicit choice only; keep native game mode intact.
@@ -627,13 +653,14 @@ impl Store {
                 .or_else(||more.then_some(Target::More)).or(Some(Target::Shelf(self.points.shelf)));
             self.points.focus=self.points.restore;
         }
-        if let Some(focus)=self.points.focus && let Some(dir)=dir
+        if !self.points.restoring_preview && let Some(focus)=self.points.focus && let Some(dir)=dir
             && let Some(target)=move_target(focus,dir,&keys,per,self.points.shelf,more){
             self.points.focus=Some(target);self.points.restore=Some(target);self.points.contact=None;
         }
         let generation=self.points.generation;
         let mut turn=Turn{active:active&&!manual_scroll,confirm,dir,pointer,old:self.points.painted.clone(),
-            next:Painted{frame,generation,cells:Vec::new()},spent:false};
+            next:Painted{frame,generation,cells:Vec::new()},spent:false,
+            restoring_preview:self.points.restoring_preview};
         if !active||(!pointer.held&&!pointer.released&&pointer.pressed.is_none()){self.points.contact=None;}
         let mut shelf_pick=None;let mut detail_pick=None;let mut footer_pick=None;let mut retry_first=false;
         ui.horizontal_top(|ui|{
@@ -700,6 +727,7 @@ impl Store {
                 }
             });
         });
+        if self.points.restore.is_none() { self.points.restoring_preview=false; }
         if let Some(shelf)=shelf_pick{
             self.points.shelf=shelf;self.points.key=None;self.points.retire_view();ui.ctx().request_repaint();
         }else if retry_first{
@@ -753,13 +781,7 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32,id:egui::Id,f
         if focused||resp.has_focus(){t.accent}else{t.border}),egui::StrokeKind::Inside);
 
     let pic = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(img, img));
-    if it.image.is_empty() || !w::paint_cover(ui, pic, &it.image, CornerRadius::same(4)) {
-        if it.image.is_empty() {
-            w::placeholder(ui, t, pic, &it.name, CornerRadius::same(4));
-        } else {
-            w::skeleton(ui, t, pic, CornerRadius::same(4));
-        }
-    }
+    point_reward_preview::paint_art(ui, t, pic, it, false, false);
 
     let body = Rect::from_min_max(pos2(pic.left(), pic.bottom() + 8.0), pos2(pic.right(), rect.bottom() - pad));
     let mut b = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
@@ -1017,6 +1039,29 @@ mod tests {
         assert_eq!(shop_url(&global),"https://store.steampowered.com/points/shop");
         assert_eq!(shop_url(&item),"https://store.steampowered.com/points/shop/app/440");
         assert!(!shop_url(&next).contains("/reward/"));
+    }
+
+    #[test]
+    fn w52_reward_return_restores_identity_and_retires_old_contact() {
+        let mut points = Points::default();
+        let a = RewardItem { defid: 41, class: class::STICKER, ..Default::default() };
+        let mut a_requoted = a.clone();
+        a_requoted.cost = Some(99);
+        let b = RewardItem { defid: 42, ..a.clone() };
+        let opener = a.key().unwrap();
+        points.shelf = Shelf::Game(7);
+        points.preview = Preview::new(&a, 0);
+        points.contact = Some(Contact { target: Target::Item(opener), rect: Rect::NOTHING,
+            origin: egui::Pos2::ZERO, frame: 8 });
+        points.return_from_preview(opener, &[&b, &a_requoted]);
+        assert!(points.preview.is_none() && points.contact.is_none() && points.restoring_preview);
+        assert_eq!(points.focus, Some(Target::Item(opener)), "reordered/repriced opener retains its identity");
+        assert_eq!(points.focus, points.restore);
+        points.preview = Preview::new(&a, 0);
+        points.return_from_preview(opener, &[&b]);
+        assert_eq!(points.restore, Some(Target::Shelf(Shelf::Featured)), "missing opener must not target its replacement");
+        points.retire_view();
+        assert!(!points.restoring_preview && points.focus.is_none());
     }
 
     #[test]

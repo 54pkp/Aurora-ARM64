@@ -80,12 +80,19 @@ const VARS: [&str; 10] = [
 /// A game profile's own colors (its `body.GameProfileTheme` rule), with
 /// Steam's default for any variable it leaves out.
 pub(crate) fn from_vars(vars: &[(String, String)]) -> Option<SteamTheme> {
-    if vars.is_empty() {
+    let default = CSS.iter().find(|(n, _)| *n == "Default")?.1;
+    let colors = VARS.map(|key| {
+        vars.iter().find(|(k, _)| k == key).and_then(|(_, value)| checked_css_color(value))
+    });
+    // A payload with no recognized, usable theme color is not a theme.
+    // Do not show Default/frosting as if it were this game profile's preview.
+    if colors.iter().all(Option::is_none) {
         return None;
     }
-    let default = CSS.iter().find(|(n, _)| *n == "Default")?.1;
-    let value = |i: usize| vars.iter().find(|(k, _)| k == VARS[i]).map(|(_, v)| v.as_str()).unwrap_or(default[i]);
-    Some(SteamTheme { frosted: true, ..build(|i| css_color(value(i)), Color32::BLACK) })
+    Some(SteamTheme {
+        frosted: true,
+        ..build(|i| colors[i].unwrap_or_else(|| css_color(default[i])), Color32::BLACK)
+    })
 }
 
 fn build(c: impl Fn(usize) -> Color32, swatch: Color32) -> SteamTheme {
@@ -124,22 +131,40 @@ fn parse_hex(s: &str) -> Option<Color32> {
 /// A CSS color as Steam writes them: `#hex`, `rgb()`/`rgba()` with commas
 /// or spaces and an optional `/ 50%` alpha, or `transparent`.
 fn css_color(s: &str) -> Color32 {
+    checked_css_color(s).unwrap_or(Color32::TRANSPARENT)
+}
+
+fn checked_css_color(s: &str) -> Option<Color32> {
     let s = s.trim();
     if s == "transparent" {
-        return Color32::TRANSPARENT;
+        return Some(Color32::TRANSPARENT);
     }
-    if let Some(c) = parse_hex(s) {
-        return c;
+    if s.starts_with('#') {
+        return parse_hex(s);
     }
-    let inner = s.split_once('(').and_then(|(_, r)| r.strip_suffix(')')).unwrap_or("");
-    let parts: Vec<&str> = inner.split([',', ' ', '/']).filter(|p| !p.is_empty()).collect();
-    let num = |i: usize| parts.get(i).and_then(|p| p.trim().parse::<f32>().ok()).unwrap_or(0.0);
+    let (func, args) = s.split_once('(')?;
+    if !matches!(func, "rgb" | "rgba") {
+        return None;
+    }
+    let parts = args.strip_suffix(')')?
+        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+        .filter(|p| !p.is_empty()).collect::<Vec<_>>();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    let channel = |i: usize| {
+        let value = parts[i].parse::<f32>().ok()?;
+        (0.0..=255.0).contains(&value).then_some(value as u8)
+    };
     let alpha = match parts.get(3) {
-        Some(a) if a.ends_with('%') => a.trim_end_matches('%').parse::<f32>().unwrap_or(100.0) / 100.0,
-        Some(a) => a.parse::<f32>().unwrap_or(1.0),
+        Some(a) if a.ends_with('%') => a.strip_suffix('%')?.parse::<f32>().ok()? / 100.0,
+        Some(a) => a.parse::<f32>().ok()?,
         None => 1.0,
     };
-    Color32::from_rgba_unmultiplied(num(0) as u8, num(1) as u8, num(2) as u8, (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    if !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    Some(Color32::from_rgba_unmultiplied(channel(0)?, channel(1)?, channel(2)?, (alpha * 255.0).round() as u8))
 }
 
 #[derive(Clone, Copy)]
@@ -297,7 +322,7 @@ impl SteamTheme {
 }
 
 pub(crate) fn get(id: &str) -> Option<SteamTheme> {
-    let id = if id.is_empty() { "Default" } else { id.trim_end_matches("Theme") };
+    let id = if id.is_empty() { "Default" } else { id.strip_suffix("Theme").unwrap_or(id) };
     let (_, v) = CSS.iter().find(|(name, _)| name.eq_ignore_ascii_case(id))?;
     let swatch = SWATCH.iter().find(|(n, _)| n.eq_ignore_ascii_case(id)).map(|(_, h)| css_color(h)).unwrap_or(Color32::BLACK);
     Some(build(|i| css_color(v[i]), swatch))
@@ -353,6 +378,24 @@ mod tests {
         assert!(clear.panel_fill().a() >= 150);
         assert_eq!(game.button, Color32::from_rgb(43, 52, 68));
         assert!(super::from_vars(&[]).is_none());
+    }
+
+    #[test]
+    fn w52_theme_preview_does_not_substitute_old_or_fabricated_colors() {
+        use egui::Color32;
+        let summer = super::get("SummerTheme").unwrap();
+        assert_ne!(super::get("Midnight").unwrap(), summer);
+        assert!(super::get("SummerThemeTheme").is_none());
+        assert!(super::get(" ").is_none());
+        assert_eq!(super::get("DefaultTheme"), super::get(""));
+        let field = "--gradient-background".to_owned();
+        for malformed in ["not-a-color", "rgb(7, bad, 9)", "rgb(256 80 0)", "rgba(4, 5, 6, NaN)", "#zz8822"] {
+            assert!(super::from_vars(&[(field.clone(), malformed.into())]).is_none());
+        }
+        assert!(super::from_vars(&[("--unknown-theme-variable".into(), "rgb(7, 8, 9)".into())]).is_none());
+        let clear = super::from_vars(&[(field, "transparent".into())]).unwrap();
+        assert_eq!(clear.background, Color32::TRANSPARENT, "valid transparent is not missing");
+        assert_eq!(super::get("SummerTheme"), Some(summer), "switching through unknown states does not affect known choices");
     }
 
     #[test]
