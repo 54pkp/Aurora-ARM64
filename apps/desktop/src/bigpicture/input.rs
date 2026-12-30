@@ -4197,6 +4197,32 @@ mod tests {
         }
     }
 
+    // Observe the channel between the reader and ROOT, not the internal Press
+    // used by the repeat calculation. These fixtures have no FPS target.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[derive(Debug, PartialEq)]
+    enum ReaderEdge {
+        Connected(usize),
+        FreshMove(u32, Dir),
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn reader_edges(rx: mpsc::Receiver<PadEvent>) -> Vec<ReaderEdge> {
+        rx.try_iter()
+            .map(|event| match event {
+                PadEvent::Connected(n) => ReaderEdge::Connected(n),
+                PadEvent::NavigationMove { source, dir, repeated: false, fps: None } => {
+                    ReaderEdge::FreshMove(source, dir)
+                }
+                PadEvent::NavigationMove { source, dir, repeated, fps } => panic!(
+                    "unexpected navigation: source={source} dir={dir:?} repeated={repeated} fps={}",
+                    fps.is_some()
+                ),
+                other => panic!("unexpected reader event: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn queued_taps_are_not_swallowed_without_a_resume_monitor() {
@@ -4209,11 +4235,10 @@ mod tests {
         }
         drop(send);
         read_pads(frames, tx, egui::Context::default());
-        let moves = rx.try_iter().filter_map(|e| match e {
-            PadEvent::Press(Press::Move(dir)) => Some(dir),
-            _ => None,
-        }).collect::<Vec<_>>();
-        assert_eq!(moves, [Dir::Right, Dir::Right]);
+        use ReaderEdge::{Connected, FreshMove};
+        assert_eq!(reader_edges(rx), [
+            Connected(1), FreshMove(7, Dir::Right), FreshMove(7, Dir::Right), Connected(0),
+        ]);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4308,12 +4333,21 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let sample = |id, buttons, lx| client::LauncherPadSample { id, buttons, lx, ..Default::default() };
             let drifting = sample(21, 0, 0.9);
+            let mut replacement = sample(23, BTN_DPAD_DOWN | BTN_A | BTN_GUIDE, 0.0);
+            replacement.touchpads[0].down = true;
+            replacement.touchpads[0].click = true;
             for pads in [
                 vec![sample(21, 0, 0.0), sample(22, 0, 0.0)],
                 vec![drifting, sample(22, 0, 0.0)],
                 vec![sample(22, BTN_DPAD_DOWN, 0.0), drifting],
-                vec![drifting, sample(23, BTN_DPAD_DOWN | BTN_A | BTN_GUIDE, 0.0)],
+                vec![drifting, replacement],
+                // A held contact/click and chord aren't new edges on the replacement.
+                vec![replacement, drifting],
+                // Releasing Guide/A and touch does not rearm the still-held Down.
+                vec![drifting, sample(23, BTN_DPAD_DOWN, 0.0)],
                 vec![sample(23, 0, 0.0), drifting],
+                vec![sample(23, BTN_DPAD_DOWN, 0.0), drifting],
+                vec![drifting, sample(23, 0, 0.0)],
                 vec![sample(23, BTN_DPAD_UP, 0.0), drifting],
                 vec![drifting],
                 vec![],
@@ -4322,20 +4356,15 @@ mod tests {
             }
             drop(send);
             read_pads(frames, tx, ctx);
-            let mut connected = Vec::new();
-            let mut presses = Vec::new();
-            for event in rx.try_iter() {
-                match event {
-                    PadEvent::Connected(n) => connected.push(n),
-                    PadEvent::Press(p) => presses.push(p),
-                    _ => panic!("replacement must not synthesize a confirm or touch"),
-                }
-            }
-            assert_eq!(connected, [2, 1, 0]);
+            use ReaderEdge::{Connected, FreshMove};
+            let edges = reader_edges(rx);
             if focused {
-                assert_eq!(presses, [Press::Move(Dir::Right), Press::Move(Dir::Down), Press::Move(Dir::Up)]);
+                assert_eq!(edges, [
+                    Connected(2), FreshMove(21, Dir::Right), FreshMove(22, Dir::Down),
+                    FreshMove(23, Dir::Down), FreshMove(23, Dir::Up), Connected(1), Connected(0),
+                ]);
             } else {
-                assert!(presses.is_empty());
+                assert_eq!(edges, [Connected(2), Connected(1), Connected(0)]);
             }
         }
     }
