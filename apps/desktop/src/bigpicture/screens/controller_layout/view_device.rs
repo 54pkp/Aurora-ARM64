@@ -205,9 +205,60 @@ pub(super) fn paint_handheld(p: &Painter, bounds: Rect) {
     }
 }
 
+/// Neutral pictogram for an unavailable layout. This deliberately does not
+/// draw any button, shortcut, action, physical model or focus target.
+pub(super) fn paint_unmapped(p: &Painter, bounds: Rect, desktop: bool) {
+    if !bounds.is_finite() || !bounds.is_positive() { return; }
+    let clip = p.clip_rect().intersect(bounds);
+    if !clip.is_finite() || !clip.is_positive() { return; }
+    let p = p.with_clip_rect(clip);
+    let point = |x: f32,y: f32| pos2(bounds.left()+x*bounds.width(),bounds.top()+y*bounds.height());
+    let stroke = Stroke::new((bounds.width()*0.004).clamp(1.0,3.0),OUTLINE);
+    if desktop {
+        // A screen-shaped surface icon only, not a keyboard/mouse assignment.
+        p.rect_stroke(Rect::from_min_max(point(0.17,0.08),point(0.83,0.77)),
+            CornerRadius::same(4),stroke,StrokeKind::Inside);
+        p.line_segment([point(0.50,0.77),point(0.50,0.92)],stroke);
+        p.line_segment([point(0.37,0.92),point(0.63,0.92)],stroke);
+    } else {
+        // Generic logical outline, deliberately not an inferred Xbox, Steam
+        // Deck or Odin chassis. No marks even at customary button positions.
+        let outline=[(0.07,0.77),(0.14,0.27),(0.23,0.12),(0.36,0.11),(0.43,0.18),
+            (0.57,0.18),(0.64,0.11),(0.77,0.12),(0.86,0.27),(0.93,0.77),
+            (0.91,0.91),(0.83,0.93),(0.69,0.68),(0.61,0.64),(0.39,0.64),
+            (0.31,0.68),(0.17,0.93),(0.09,0.91)];
+        p.add(Shape::closed_line(outline.into_iter().map(|(x,y)|point(x,y)).collect(),stroke));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m27i_unmapped_pictograms_have_no_physical_key_or_fill() {
+        let ctx=egui::Context::default();
+        let viewport=Rect::from_min_size(Pos2::ZERO,vec2(1400.0,900.0));
+        for (size,desktop) in [(vec2(400.0,188.0),false),(vec2(600.0,282.0),true),
+            (vec2(170.0,80.0),false),(vec2(170.0,80.0),true)] {
+            let bounds=Rect::from_min_size(pos2(80.0,70.0),size);
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),..Default::default()},|ui|{
+                paint_unmapped(ui.painter(),bounds,desktop);
+            });
+            let marks:Vec<_>=out.shapes.iter().filter(|shape|shape.clip_rect==bounds).collect();
+            assert_eq!(marks.len(),if desktop{3}else{1});
+            for mark in marks {
+                assert!(bounds.expand(0.01).contains_rect(mark.shape.visual_bounding_rect()));
+                match &mark.shape {
+                    Shape::Rect(r)=>assert_eq!(r.fill,Color32::TRANSPARENT),
+                    Shape::Path(p)=>assert_eq!(p.fill,Color32::TRANSPARENT),
+                    Shape::LineSegment{..}=>{},
+                    _=>panic!("no fabricated key, action, label or image in unmapped overview"),
+                }
+            }
+            out.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn w50_handheld_device_vector_is_bounded_nonempty_and_screen_transparent() {

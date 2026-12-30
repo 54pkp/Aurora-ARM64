@@ -279,15 +279,23 @@ fn choose_local_pad<'a, T>(pads: &'a [T], wanted: Option<&str>, id: impl Fn(&T) 
     }
 }
 
+fn current_view_pad<'a>(
+    snap: &'a client::DetectionSnapshot, devices: &ViewDevices, selected: Option<&client::pads::NativeEndpoint>,
+) -> Option<&'a client::pads::DetectedController> {
+    let pad = choose_local_pad(&snap.controllers, selected.map(|e| e.id()), |p| p.id.as_str())?;
+    let generation = devices.generation(&pad.id)?;
+    if let Some(e) = selected && (e.generation() != generation
+        || client::pads::native_edit_endpoint(pad).as_ref() != Some(e)) { return None; }
+    Some(pad)
+}
+
 fn native_local_layout(
     snap: &client::DetectionSnapshot, devices: &ViewDevices, selected: Option<&client::pads::NativeEndpoint>,
 ) -> Option<view_only::LocalView> {
-    let pad = choose_local_pad(&snap.controllers, selected.map(|e| e.id()), |p| p.id.as_str())?;
+    let pad = current_view_pad(snap, devices, selected)?;
     let buttons = pad.live.local_buttons.as_ref()?;
     let generation = devices.generation(&pad.id)?;
     if pad.backend != "SDL3" || !buttons.matches(&pad.id, generation) { return None; }
-    if let Some(e) = selected && (e.generation() != generation
-        || client::pads::native_edit_endpoint(pad).as_ref() != Some(e)) { return None; }
     Some(view_only::LocalView { buttons: buttons.clone(), handheld: pad.live.sdl_odin_source.clone(),
         transport: pad.live.transport_origin })
 }
@@ -852,7 +860,8 @@ fn may_read_local_preview(origin: &ViewOrigin, choice: &BindingChoice) -> bool {
     // saved local/file-backed choice, with no authenticated cache or network.
     !origin.online && origin.actor_login == 0 && origin.ui_login != 0
         && origin.visit.owner != 0 && model::account_id(origin.visit.owner) != 0
-        && origin.visit.game != 0 && view_only::explicit_preview_choice(choice)
+        && origin.visit.game != 0 && (view_only::explicit_preview_choice(choice)
+            || matches!(choice, BindingChoice::Template(client::TemplateChoice::BuiltIn(_))))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -942,8 +951,9 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
         _ => (ReadState::Failed, None),
     };
     let evidence = state.assets.as_ref().filter(|asset| asset.origin == key.origin && asset.choice == key.choice);
-    let local_preview = payload.local_preview.as_ref().filter(|_| local_result
-        && may_read_local_preview(&key.origin, &key.choice));
+    let local_preview = payload.local_preview.as_ref().filter(|document| local_result
+        && may_read_local_preview(&key.origin, &key.choice)
+        && view_only::exact_preview_document(&key.choice, document, key.origin.visit.game));
     if local_preview.is_some() { status = ReadState::Preview; }
     let Some(snapshot) = ViewLayoutSnapshot::from_resolved_snapshot(
         view.scope, &view.title, &view.choice, document.as_ref(),
@@ -1220,12 +1230,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
             return Some(0.0);
         }
         // A transient proof gap permits only a device-neutral sheet, never a layout or Browse.
-        let local = (witness == DeviceWitness::Current && origin.as_ref() == Some(&view.origin)
-            && saved == view.choice && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto
-            && owner_is_foreground(bp) && handoff::focused(ui.ctx()) && ui.is_enabled()
-            && read_revision_current(&view.origin, &view.choice))
+        let same_scope = witness == DeviceWitness::Current && origin.as_ref() == Some(&view.origin)
+            && saved == view.choice && owner_is_foreground(bp) && handoff::focused(ui.ctx()) && ui.is_enabled()
+            && read_revision_current(&view.origin, &view.choice);
+        let local = (same_scope && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto)
             .then(|| native_local_layout(&observed, &current, selected)).flatten();
-        bp.settings.layout_view.active.as_mut()?.snapshot.set_local_buttons(local);
+        let name = same_scope.then(|| current_view_pad(&observed, &current, selected))
+            .flatten().map(|pad| pad.name.as_str());
+        let snapshot = &mut bp.settings.layout_view.active.as_mut()?.snapshot;
+        snapshot.set_local_buttons(local);
+        snapshot.set_observed_device(name);
         witness
     } else { DeviceWitness::Current };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1998,6 +2012,43 @@ mod tests {
 
     fn synthetic_payload(document: Result<Option<LayoutDocument>, ()>) -> ReadPayload {
         ReadPayload { document, local_preview: None, template: None, cfg: None, gyro_cfg: Err(()) }
+    }
+
+    #[test]
+    fn m27i_offline_builtin_preview_rejects_other_document_and_retired_scope() {
+        let ctx=Context::default();
+        let (mut bp,mut origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+        origin.online=false; origin.actor_login=0;
+        let choice=BindingChoice::Template(client::TemplateChoice::BuiltIn(client::BuiltInTemplate::Keyboard));
+        let exact=client::binding_document(&choice,std::path::Path::new(""),0,origin.visit.game).unwrap();
+        assert!(may_read_local_preview(&origin,&choice));
+        let mut online=origin.clone(); online.online=true; online.actor_login=9;
+        assert!(!may_read_local_preview(&online,&choice));
+        let mut frame=ctx.run_ui(fixture_input(vec![]),|ui|{
+            assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
+            bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
+        });
+        frame.textures_delta.clear();
+        let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
+        let mut other=exact.clone();other.set_title("synthetic unrelated body");
+        let payload=|doc|ReadPayload{document:Err(()),local_preview:Some(doc),
+            template:None,cfg:None,gyro_cfg:Err(())};
+        let mut frame=ctx.run_ui(fixture_input(vec![]),|ui|{
+            assert!(publish_read(&mut bp.settings.layout_view,&key,payload(other.clone()),ui.ctx()));
+            let view=bp.settings.layout_view.active.as_mut().unwrap();
+            assert_eq!(view.read,Some(ReadState::Failed));
+            assert_eq!(view.snapshot.group_count(ViewSelection::default()),0);
+            view.read=Some(ReadState::Checking);
+            let mut retired=key.clone();retired.origin.preference_revision+=1;
+            assert!(!publish_read(&mut bp.settings.layout_view,&retired,payload(exact.clone()),ui.ctx()));
+            assert!(publish_read(&mut bp.settings.layout_view,&key,payload(exact.clone()),ui.ctx()));
+            let view=bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.read,Some(ReadState::Preview));
+            assert_eq!(view.snapshot.group_count(ViewSelection::default()),1);
+            assert_eq!(view.snapshot.group_count(ViewSelection{surface:ViewSurface::Desktop,group:0}),0);
+            assert!(view.gyro_document.is_none() && view.gyro_cfg.is_err());
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]
