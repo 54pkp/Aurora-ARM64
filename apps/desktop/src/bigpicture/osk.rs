@@ -58,6 +58,7 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
 
 #[inline]
 fn active_osk_theme(ctx: &egui::Context, state: &OskState) -> OskThemePreset {
+    if state.preview_only { return state.theme_preset; }
     ctx.data(|d| {
         d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
             .map(|prefs| prefs.theme)
@@ -1156,6 +1157,8 @@ impl GlobeLayoutSwitch {
 
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
+    // Fresh, display-only settings preview never owns real keyboard input or shell geometry.
+    preview_only: bool,
     pub cyrillic: bool,
     // None preserves the established EN/Pinyin/RU flags and fixtures.
     direct_layout: Option<OskInputLanguage>,
@@ -1289,6 +1292,7 @@ impl OskState {
 impl Default for OskState {
     fn default() -> Self {
         Self {
+            preview_only: false,
             cyrillic: false,
             direct_layout: None,
             native_layout_revision: 0,
@@ -5323,6 +5327,37 @@ fn paint_steam_launcher_osk_gutters(p: &Painter, screen: Rect, panel: Rect) {
     steam_osk::wash::paint_osk_wash(p, screen, panel, 1.0, false, |_, _, _, _| {});
 }
 
+/// Paint actual native caps with a fresh isolated state. No overlay host, target,
+/// input, global focus, shell reservation, assets, preference sync or writes.
+/// The unarmed renderer returns before any dispatch or retained input.
+pub(super) fn paint_theme_preview(
+    ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, prefs: &OskPreferences,
+) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !is_steam_skin(ui.ctx()) { return None; }
+    let mut state = OskState::default();
+    state.preview_only = true;
+    state.nav_sounds = false;
+    state.instant_menus = true;
+    let mut local = prefs.clone();
+    local.key_hover_haptics = false;
+    local.trigger_clicks = false;
+    state.apply_preferences(local);
+    let s = fit_steam_osk_height(screen, scale, &state);
+    let g = SteamOskGeometry::measure(s, &state);
+    let panel = g.panel(screen, false);
+    if !screen.contains_rect(panel) { return None; }
+    let mut picked = None;
+    let mut scratch = OskPassScratch::default();
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(screen));
+    child.set_clip_rect(screen.intersect(ui.clip_rect()));
+    let actions = draw_panel(&mut state, &mut child, t, s, screen, panel, false,
+        g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
+        OskInput::default(), None, [false; 2], false, false, false, None, None,
+        &mut picked, &mut scratch);
+    debug_assert!(actions.is_empty() && picked.is_none());
+    Some(panel)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
     state: &mut OskState,
@@ -5443,7 +5478,7 @@ fn draw_panel(
         }
     }
 
-    if ui.is_visible() {
+    if ui.is_visible() && !state.preview_only {
         reserve_keyboard_rect(ui.ctx(), panel.intersect(p.clip_rect()));
     }
 
@@ -5493,7 +5528,7 @@ fn draw_panel(
     // Modifier transitions are not covers. Their input is retired below,
     // but the newly painted legends must be armed for the next fresh press.
     let before_step = state.focus.current;
-    state.focus.begin(&panel_ui, input.dir, input.confirm);
+    if !state.preview_only { state.focus.begin(&panel_ui, input.dir, input.confirm); }
     // Honor only directions admitted by this Focus input frame. Then use the
     // last visible caps, not an unregistered target or a replayed raw direction.
     if let Some(dir) = state.focus.last_dir {

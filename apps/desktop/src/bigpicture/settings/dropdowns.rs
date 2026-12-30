@@ -2287,37 +2287,7 @@ pub(super) fn settings_keyboard_theme_swatch_rect(row: Rect, layout: SettingsDro
     ))
 }
 
-/// A paint-only sample of the current keyboard colors. It is part of the
-/// theme row, not another focus target, preview action, or external purchase.
-pub(super) fn paint_settings_keyboard_theme_swatch(
-    p: &Painter, rect: Rect, colors: crate::bigpicture::steam_skin_osk::OskSkinColors, scale: f32,
-) {
-    if !rect.is_positive() {
-        return;
-    }
-    let p = p.with_clip_rect(rect);
-    let s = primitives::sanitize_scale(scale);
-    p.rect_filled(rect, paint::radius(2.0 * s), steam_skin_settings::COLOR_SETTING_SELECTOR);
-    let board = rect.shrink2(vec2(rect.width() * 0.08, rect.height() * 0.18));
-    p.rect_filled(board, paint::radius(2.0 * s), colors.shell_bg);
-    let key = |x0, y0, x1, y1, color| {
-        let xy = |x, y| board.min + board.size() * vec2(x, y);
-        let key = Rect::from_min_max(xy(x0, y0), xy(x1, y1));
-        let r = paint::radius(0.65 * s);
-        p.rect_filled(key, r, color);
-        p.rect_stroke(key, r, egui::Stroke::new((0.5 * s).min(key.height() * 0.18), colors.border_subtle),
-            egui::StrokeKind::Inside);
-    };
-    for y in [0.16, 0.41] {
-        for i in 0..5 {
-            let x = 0.085 + 0.17 * i as f32;
-            key(x, y, x + 0.13, y + 0.18, colors.key_idle);
-        }
-    }
-    key(0.085, 0.67, 0.215, 0.85, colors.key_modifier);
-    key(0.255, 0.67, 0.725, 0.85, colors.key_idle);
-    key(0.765, 0.67, 0.895, 0.85, colors.key_accent);
-}
+
 
 fn audio_route_selector_key(section: usize, key: &str) -> bool {
     section == AUDIO && matches!(key, "audio-output-device" | "audio-input-source")
@@ -2830,12 +2800,14 @@ fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear()
 pub(super) fn layout_checklist_visible(bp: &BigPicture) -> bool { listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() }
 pub(super) fn settings_dropdown_open(bp: &BigPicture) -> bool {
     bp.settings.osk_position_dropdown.is_open()
-        || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
+        || bp.settings.osk_theme_dropdown.is_open() || bp.settings.keyboard_preview.is_open()
+        || bp.settings.listed_dropdown.is_open()
 }
 
 pub(super) enum VisibleSettingsDropdown {
     KeyboardPosition,
     KeyboardTheme,
+    KeyboardPreview,
 }
 
 pub(super) fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettingsDropdown> {
@@ -2846,6 +2818,8 @@ pub(super) fn visible_settings_dropdown(bp: &BigPicture) -> Option<VisibleSettin
         Some(VisibleSettingsDropdown::KeyboardPosition)
     } else if bp.settings.osk_theme_dropdown.is_open() {
         Some(VisibleSettingsDropdown::KeyboardTheme)
+    } else if bp.settings.keyboard_preview.is_open() {
+        Some(VisibleSettingsDropdown::KeyboardPreview)
     } else {
         None
     }
@@ -2859,6 +2833,7 @@ pub(in crate::bigpicture) fn settings_dropdown_visible(bp: &BigPicture) -> bool 
 pub(super) fn settings_dropdown_closed_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
     bp.settings.osk_position_dropdown.closed_this_frame(ctx)
         || bp.settings.osk_theme_dropdown.closed_this_frame(ctx)
+        || bp.settings.keyboard_preview.closed_this_frame(ctx)
         || bp.settings.listed_dropdown.closed_this_frame(ctx)
 }
 
@@ -2895,6 +2870,9 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
             }
             presses.clear(); return frame;
         }
+    }
+    if bp.settings.keyboard_preview.is_open() {
+        return keyboard_preview::capture(bp, ctx, presses, foreground, focused);
     }
     if !settings_dropdown_open(bp) {
         // Direct Back can close before the polled batch is routed this frame.
@@ -3044,6 +3022,11 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
+    if bp.settings.keyboard_preview.is_open() {
+        if keyboard_preview::current_valid(bp, f, ui) { draw_cancel_footer(bp); }
+        keyboard_preview::draw(bp, ui, f, screen);
+        return true;
+    }
     if listed_dropdown_root(bp) && bp.settings.section==DISPLAY
         && bp.settings.listed_dropdown.mode_preview.as_ref().is_some_and(|p|!p.detached) {
         draw_cancel_footer(bp);
@@ -3099,6 +3082,8 @@ pub(super) fn draw_settings_dropdown_host(
     match picker {
         VisibleSettingsDropdown::KeyboardPosition => resolve_osk_position_dropdown(bp, ui, screen, scale, input, save_osk),
         VisibleSettingsDropdown::KeyboardTheme => resolve_osk_theme_dropdown(bp, ui, screen, scale, input, save_osk),
+        // Only the real Frame-bearing host may validate and paint this child.
+        VisibleSettingsDropdown::KeyboardPreview => return false,
     }
     true
 }
@@ -4927,6 +4912,13 @@ pub(super) fn draw_choice(
     }
     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
     y += h + row_gap;
+    // Preserve the original selector columns. Give the adjacent button its
+    // own registered area; if measured text needs the full selector, use
+    // the next row rather than steal label width or overlap a touch target.
+    let preview = dropdown_layout.filter(|_| launcher_theme_row)
+        .map(|layout| keyboard_preview::button_rect(r, layout, row_gap));
+    let theme_hit = preview.filter(|button| r.contains_rect(*button))
+        .map_or(r, |button| Rect::from_min_max(r.min, pos2((button.left()-1.0).max(r.left()), r.bottom())));
     let (id, hit, shown) = if blocked_download_region {
         // Same measured row and short backend reason, but no focus stop,
         // pointer hit, action, or false highlighted selector. Keep the
@@ -4944,7 +4936,8 @@ pub(super) fn draw_choice(
         }
         (download_region_row_id(),Hit{focused:false,activated:false,glow:0.0,response:None},r)
     } else {
-        register_row(bp, &key, r)
+        let (id, hit, shown) = register_row(bp, &key, theme_hit);
+        (id, hit, if preview.is_some() { r } else { shown })
     };
     if steam_skin && hit.focused != predicted_focus {
         let (lc, nc, vc, fc) = choice_colors(hit.focused);
@@ -4989,10 +4982,6 @@ pub(super) fn draw_choice(
                 hit.focused.then_some(audio_full.as_deref()).flatten(),false);
         } else {
             paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
-        }
-        if let Some(preview) = settings_keyboard_theme_swatch_rect(shown, layout) {
-            let colors = crate::bigpicture::steam_skin_osk::OskSkinColors::for_preset(bp.settings.osk_prefs.theme);
-            paint_settings_keyboard_theme_swatch(q, preview, colors, layout.paint_scale);
         }
         let x = shown.left() + cols.label_left;
         let (label_top, label_bottom) = reader_face.as_ref().filter(|face| face.stacked)
@@ -5044,7 +5033,7 @@ pub(super) fn draw_choice(
                 font_size, child.ctx().pixels_per_point());
             body_input.activate_scoped(child, id, &hit, r, Some(selector), clip, Some(scope))
         } else {
-            body_input.activate(child, id, &hit, r, Some(selector))
+            body_input.activate(child, id, &hit, theme_hit, Some(selector))
         };
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
@@ -5064,6 +5053,26 @@ pub(super) fn draw_choice(
         }
         if !was_open && settings_dropdown_open(bp) {
             body_input.confirm(child.ctx(), activation);
+        }
+        if let Some(button) = preview {
+            if button.top() >= r.bottom() { y = button.bottom() + row_gap; }
+            let (preview_id, preview_hit, _) = register_row(bp, osk_position_dropdown::THEME_PREVIEW_ROW_KEY, button);
+            let scope = keyboard_preview::scope(bp, f, child.ctx());
+            let eligible = scope.is_some() && !settings_dropdown_open(bp)
+                && !settings_dropdown_closed_this_frame(bp, child.ctx());
+            keyboard_preview::paint_button(q, button, preview_hit.focused, eligible);
+            if let Some(response) = preview_hit.response.as_ref() {
+                response.clone().on_hover_text(if scope.is_some() { t!("Preview") } else { t!("Unavailable") });
+            }
+            let clip = row_clip.intersect(child.clip_rect()).intersect(q.clip_rect()).intersect(body_input.clip);
+            let witnessed = bp.settings.keyboard_preview.observe_button(child.ctx(),
+                scope.filter(|_| eligible), button, clip);
+            let edge = body_input.activate_scoped(child, preview_id, &preview_hit, button, Some(button),
+                clip, scope.map(|scope| scope.pointer_id()));
+            if eligible && witnessed && clip.contains_rect(button) && edge != Activation::None
+                && keyboard_preview::open(bp, f, child.ctx()) {
+                body_input.confirm(child.ctx(), edge);
+            }
         }
         return (y, picked_step);
     }

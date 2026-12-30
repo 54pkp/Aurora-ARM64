@@ -3363,28 +3363,55 @@ fn w25_keyboard_theme_keeps_label_and_selector_left_and_reserves_matching_swatch
 
 #[test]
 fn w25_keyboard_theme_swatch_uses_real_preset_colors_and_respects_clip() {
+    use crate::bigpicture::{osk, steam_skin_osk::OskSkinColors};
     let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
-    let rect = Rect::from_min_size(pos2(1768.0, 217.0), vec2(76.0, 76.0));
-    let clip = rect.translate(vec2(0.0, 3.0)).intersect(rect);
+    let rect = Rect::from_min_size(pos2(100.0, 170.0), vec2(1720.0, 700.0));
+    let clip = rect.shrink2(vec2(0.0, 3.0));
+    let actual = OskPreferences::default();
+    notifications::publish_osk_prefs(&ctx, &actual);
     let mut backgrounds = Vec::new();
     for preset in OskThemePreset::ALL {
-        let colors = super::super::steam_skin_osk::OskSkinColors::for_preset(preset);
+        let colors = OskSkinColors::for_preset(preset);
+        let prefs = OskPreferences { theme:preset, ..OskPreferences::default() };
+        let mut panel = Rect::NOTHING;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_settings_keyboard_theme_swatch(&ui.painter().with_clip_rect(clip), rect, colors, 1.9);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            child.set_clip_rect(clip);
+            panel = osk::paint_theme_preview(&mut child, &ui::Theme::default(), rect, 1.9, &prefs)
+                .expect("real native preview");
+            assert_eq!(child.ctx().data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
+                Some(actual.clone()), "preview must not publish its local theme");
+            // Default Steam Enter is intentionally neutral when not composing.
+            // Preserve the original accent-color coverage through the same
+            // native active-cap painter, without fabricating an active key in
+            // the real settings preview.
+            let active = Rect::from_min_size(rect.min+vec2(10.,10.),vec2(60.,40.));
+            use crate::bigpicture::steam_ui::osk::{self as native, SteamOskHostKey, SteamOskKeyKind};
+            native::paint_host_cap(child.painter(),active,SteamOskHostKey {
+                label:"",secondary_label:None,badge:None,kind:SteamOskKeyKind::ToggleOn,
+                compact_ime_face:false
+            },&colors,false,false,None,false,1.0);
         });
         out.textures_delta.clear();
         let shapes = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) => {
-                assert_eq!(s.clip_rect, clip);
+            egui::Shape::Rect(r) if rect.intersects(r.rect) => {
+                assert!(clip.contains_rect(s.clip_rect));
                 assert!(rect.contains_rect(r.rect));
                 Some(r)
             }
             _ => None,
         }).collect::<Vec<_>>();
-        assert!(shapes.iter().any(|r| r.fill == colors.shell_bg && r.rect != rect));
-        assert!(shapes.iter().any(|r| r.fill == colors.key_idle));
+        assert!(rect.contains_rect(panel));
+        assert!(shapes.iter().any(|r| r.fill == colors.shell_bg && r.rect == panel));
+        assert!(shapes.iter().filter(|r| r.fill == colors.key_idle).count() >= 10);
         assert!(shapes.iter().any(|r| r.fill == colors.key_accent));
+        if preset == OskThemePreset::SteamDeckDefault {
+            assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_modifier));
+        } else {
+            assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_accent));
+        }
         assert!(!backgrounds.contains(&colors.shell_bg));
         backgrounds.push(colors.shell_bg);
     }
