@@ -29,6 +29,13 @@ pub(super) struct CaptureKey {
     pub(super) launch: Option<std::time::Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RendererCaptureOwner {
+    pub(super) steam_id: u64,
+    pub(super) launch_epoch: u64,
+    pub(super) login_generation: u64,
+}
+
 impl CaptureKey {
     pub(super) fn is_current(self, owner: u32, active: Option<(AppId, std::time::Instant)>) -> bool {
         self.owner != 0 && self.owner == owner && self.launch.is_some() && active == self.launch.map(|t| (self.game, t))
@@ -78,19 +85,24 @@ impl CaptureKey {
 
     // Each admitted renderer has its own egui Context for its lifetime.
     // A second binding is permitted only for the very same original key.
-    pub(super) fn bind_renderer(self, ctx: &egui::Context) -> Option<Self> {
-        let id = egui::Id::new("aurora-runtime-screenshot-original-key");
+    pub(super) fn bind_renderer(
+        self, ctx: &egui::Context, owner: RendererCaptureOwner,
+    ) -> Option<Self> {
+        if owner.steam_id == 0 || model::account_id(owner.steam_id) != self.owner { return None; }
+        let id = egui::Id::unique("aurora-runtime-screenshot-original-key");
         ctx.data_mut(|data| {
-            if let Some(bound) = data.get_temp::<Self>(id) {
-                return (bound == self).then_some(bound);
+            if let Some(bound) = data.get_temp::<(Self, RendererCaptureOwner)>(id) {
+                return (bound == (self, owner)).then_some(bound.0);
             }
-            data.insert_temp(id, self);
+            data.insert_temp(id, (self, owner));
             Some(self)
         })
     }
 
-    pub(super) fn bound_renderer(ctx: &egui::Context) -> Option<Self> {
-        ctx.data(|data| data.get_temp(egui::Id::new("aurora-runtime-screenshot-original-key")))
+    pub(super) fn bound_renderer(ctx: &egui::Context, owner: RendererCaptureOwner) -> Option<Self> {
+        ctx.data(|data| data.get_temp::<(Self, RendererCaptureOwner)>(
+            egui::Id::unique("aurora-runtime-screenshot-original-key"),
+        )).filter(|(_, bound)| *bound == owner).map(|(key, _)| key)
     }
 }
 
@@ -223,10 +235,11 @@ fn w39_retired_renderer_must_have_original_admitted_scope() {
     assert!(CaptureKey::for_admitted_renderer(0, 11, None, true, true).is_none());
     assert!(CaptureKey::for_admitted_renderer(8, 11, active, true, true).is_none());
     let original = CaptureKey::for_admitted_renderer(7, 11, active, true, true).unwrap();
+    let owner = RendererCaptureOwner { steam_id: 11, launch_epoch: 1, login_generation: 2 };
     let old_ctx = egui::Context::default();
-    assert!(CaptureKey::bound_renderer(&old_ctx).is_none());
-    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
-    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
+    assert!(CaptureKey::bound_renderer(&old_ctx, owner).is_none());
+    assert_eq!(original.bind_renderer(&old_ctx, owner), Some(original));
+    assert_eq!(original.bind_renderer(&old_ctx, owner), Some(original));
     assert!(original.is_current(11, active));
     // The originally admitted connection can finish before the old scope is
     // retired, but its key must never be restamped with the next owner/launch.
@@ -236,12 +249,20 @@ fn w39_retired_renderer_must_have_original_admitted_scope() {
         7, 11, Some((7, time + Duration::from_millis(1))), true, true,
     ).unwrap();
     let other_owner = CaptureKey::for_admitted_renderer(7, 12, active, true, true).unwrap();
-    assert!(next.bind_renderer(&old_ctx).is_none());
-    assert!(other_owner.bind_renderer(&old_ctx).is_none());
-    assert_eq!(CaptureKey::bound_renderer(&old_ctx), Some(original));
+    let other = RendererCaptureOwner { steam_id: 12, ..owner };
+    let same_owner_new_login = RendererCaptureOwner { login_generation: 3, ..owner };
+    let same_owner_new_epoch = RendererCaptureOwner { launch_epoch: 2, ..owner };
+    let same_short_id_other_universe = RendererCaptureOwner { steam_id: (1 << 32) + 11, ..owner };
+    assert!(next.bind_renderer(&old_ctx, owner).is_none());
+    assert!(other_owner.bind_renderer(&old_ctx, other).is_none());
+    for stale in [other, same_owner_new_login, same_owner_new_epoch, same_short_id_other_universe] {
+        assert!(CaptureKey::bound_renderer(&old_ctx, stale).is_none());
+        assert!(original.bind_renderer(&old_ctx, stale).is_none());
+    }
+    assert_eq!(CaptureKey::bound_renderer(&old_ctx, owner), Some(original));
     assert!(!original.is_current(11, next.launch.map(|start| (7, start))));
     let new_ctx = egui::Context::default();
-    assert_eq!(next.bind_renderer(&new_ctx), Some(next));
+    assert_eq!(next.bind_renderer(&new_ctx, same_owner_new_login), Some(next));
 }
 
 #[cfg(test)]
