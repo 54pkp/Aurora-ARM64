@@ -3315,6 +3315,27 @@ fn retire_account_actions(actions: &mut Vec<Action>) {
     ));
 }
 
+// An authenticated handoff can happen in the event drain without any ROOT
+// paint (including A -> B -> A in one batch). Invalidate speech immediately
+// instead of relying on a future focus comparison to revoke the old offer.
+fn reader_login_handoff(
+    previous_owner: model::SteamId,
+    previous_logged_in: bool,
+    previous_epoch: u64,
+    state: &client::State,
+    admitted: &Event,
+    retire: impl FnOnce(),
+) -> bool {
+    let login_changed = previous_owner != state.steam_id
+        || previous_logged_in != (state.phase == client::state::Phase::LoggedIn)
+        || matches!(admitted, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_));
+    if login_changed || previous_epoch != state.launch_epoch {
+        retire();
+    }
+    login_changed
+}
+
 fn retire_login_notices(toasts: &mut Vec<Toast>, actions: &mut Vec<Action>, event: &Event) {
     if matches!(event, Event::LoggedIn { .. } | Event::LoginCancelled) {
         toasts.clear();
@@ -4702,6 +4723,34 @@ mod popup_policy_tests {
         assert_eq!(cards[0].until, 6.25);
         retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
         assert!(cards.is_empty());
+    }
+
+    #[test]
+    fn w52_reader_login_handoff_retires_each_fifo_identity_before_paint() {
+        use client::{Event, Link, state::Phase};
+        let mut state = client::State::default();
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 3;
+        let mut retirements = Vec::new();
+        // No root frame, speech backend, account storage or connection.
+        for (event, expected_change, expected_count) in [
+            (Event::Link(Link::Online), false, 0),
+            (Event::LaunchEpoch { owner: 9, epoch: 4 }, false, 0),
+            (Event::LaunchEpoch { owner: 7, epoch: 4 }, false, 1),
+            (Event::LaunchEpoch { owner: 7, epoch: 4 }, false, 1),
+            (Event::LoggedIn { steam_id: 9, account: "fixture-b".into() }, true, 2),
+            (Event::LoggedIn { steam_id: 7, account: "fixture-a".into() }, true, 3),
+            (Event::LoggedIn { steam_id: 7, account: "fixture-a".into() }, true, 4),
+            (Event::LoggedOut { reason: "fixture".into() }, true, 5),
+        ] {
+            let (owner, logged_in, epoch) =
+                (state.steam_id, state.phase == Phase::LoggedIn, state.launch_epoch);
+            state.apply(&event);
+            assert_eq!(super::reader_login_handoff(owner, logged_in, epoch, &state, &event,
+                || retirements.push(state.steam_id)), expected_change);
+            assert_eq!(retirements.len(), expected_count);
+        }
     }
 
     #[test]
@@ -7645,7 +7694,6 @@ impl SteamApp {
             let prior_play_revision = self.state.playing_revision;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_playing = self.state.playing;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_launch_epoch = self.state.launch_epoch;
             if matches!(&e, Event::GameLaunching { .. }) {
                 self.replay_exit_notice = None;
@@ -7831,9 +7879,12 @@ impl SteamApp {
             // QAM's account/login and game identities are independent of the
             // supervised client-lifecycle fence. A same-account LoggedIn is a
             // new authenticated login even if the numeric account is unchanged.
-            let login_changed = prev_steam_id != self.state.steam_id
-                || prior_login != (self.state.phase == client::state::Phase::LoggedIn)
-                || matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_));
+            let login_changed = reader_login_handoff(
+                prev_steam_id, prior_login, prior_launch_epoch, &self.state, admitted,
+                || crate::bigpicture::reader_resume_boundary(
+                    ctx, crate::bigpicture::system::accessibility::reader::ResumeBoundary::Retire,
+                ),
+            );
             if login_changed {
                 self.qam_login_generation = self.qam_login_generation.wrapping_add(1).max(1);
                 self.qam_report_draft = None;
