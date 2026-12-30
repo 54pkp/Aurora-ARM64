@@ -6242,6 +6242,7 @@ pub(super) fn enter_storage_details(
     let scroll = bp.scroller("rows");
     let finite = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
     let parent = StorageDetailParent {
+        opened_at: Instant::now(),
         selected,
         copy: None,
         copy_rank: None,
@@ -6882,6 +6883,283 @@ mod volume_snapshot_tests {
         }
     }
 
+
+    fn w53_storage_fixture(test: &str) -> bool {
+        const CHILD: &str = "AURORA_W53_M29ZW_STORAGE_FIXTURE";
+        const DONE: &str = "M29ZW_STORAGE_FIXTURE_DONE";
+        if std::env::var_os(CHILD).is_some() { return true; }
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &format!("{module}::{test}"), "--nocapture",
+            "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+            .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+            child.env(key, home.path());
+        }
+        let out = child.output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+        false
+    }
+
+    fn w53_storage_key(root: &std::path::Path, receipt: Instant, inode: u64) -> storage_details::VolumeKey {
+        storage_details::VolumeKey {
+            root: root.to_owned(), receipt,
+            mount: storage_details::MountInstance { canonical: root.to_owned(), dev: 8, inode,
+                mount: format!("41 1 8:1 / {} ro,nosuid,nodev - ext4 /dev/synthetic ro", root.display()) },
+        }
+    }
+
+    fn w53_storage_probe(ctx: &egui::Context, bp: &BigPicture, at: Instant,
+        keys: &[storage_details::VolumeKey], usage: local::storage_breakdown::VolumeStorageUsage)
+    {
+        let mounts: Arc<str> = Arc::from(keys.iter().map(|key| key.mount.mount.as_str())
+            .collect::<Vec<_>>().join("\n"));
+        let scope = ScanScope { visit: bp.page_since.to_bits(), owner: 71, login: 37,
+            session_owner: Some(71), demo: true, inventory_rev: 1,
+            libraries: keys.iter().map(|key| (key.root.clone(), Default::default())).collect(),
+            mounts: Some(mounts.clone()) };
+        let identities = keys.iter().map(|key| (key.root.clone(), key.mount.clone())).collect();
+        let readouts = Arc::new(keys.iter().map(|key| (key.root.clone(),
+            AccountedVolume { mount: key.mount.clone(), usage, app_usage_complete: true })).collect());
+        ctx.data_mut(|data| {
+            data.insert_temp(Id::unique(STORAGE_MOUNTS), (at, Some(mounts)));
+            data.insert_temp(Id::unique(STORAGE_SCAN), Arc::new(Mutex::new(StorageProbe {
+                scope, ticket: at, phase: ProbePhase::Ready {
+                    cache_size: None, identities, installable: Default::default(), readouts,
+                }, retained: None, first: FirstVolumeProbe::new(at),
+            })));
+        });
+    }
+
+    #[test]
+    fn w53_storage_copy_return_counts_unique_projection_ids_once() {
+        if !w53_storage_fixture("w53_storage_copy_return_counts_unique_projection_ids_once") { return; }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.account = "synthetic-owner".into();
+        app.state.steam_id = 71;
+        app.state.launch_epoch = 37;
+        let roots = [PathBuf::from("/fixture/a/SteamLibrary"), PathBuf::from("/fixture/b/SteamLibrary")];
+        app.local.libraries = roots.to_vec();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(STORAGE, 1.0);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 620.0));
+        for total in [100u32, 2_000] {
+            let now = Instant::now();
+            let original = w53_storage_key(&roots[0], now, 1);
+            let other = w53_storage_key(&roots[1], now, 2);
+            bp.settings.storage_cache = Some((now, roots.iter().map(|r| entry(r)).collect(), 0));
+            w53_storage_probe(&ctx, &bp, now, &[original.clone(), other.clone()], Default::default());
+            let mk_copy = |key: &storage_details::VolumeKey, app_id, leaf: String| {
+                storage_details::StorageCopyRow { app_id, install_dir: key.root.join(leaf),
+                    volume: storage_details::ReadOnlyLibrarySelection::from_volume(key) }
+            };
+            let make_rows = |selected: &storage_details::VolumeKey, copies: &[storage_details::StorageCopyRow]| {
+                let mut rows = vec![Row::StorageTabs {
+                    tabs: [selected, if selected.root == other.root { &original } else { &other }].into_iter().map(|key| storage_details::VolumeTab {
+                        key: key.clone(), title: "Steam Library".into(), capacity: "Known".into(),
+                        read_only: true, preferred: false, kind: hardware_info::StorageKind::InternalStorage,
+                    }).collect(), selected: selected.clone(),
+                }];
+                rows.extend(copies.iter().map(|copy| Row::Button {
+                    key: copy.row_key(), icon: icons::DRIVES, label: "Same name".into(),
+                    danger: false, checked: false, act: Act::InspectStorageCopy(copy.clone()),
+                }));
+                rows
+            };
+            let old = mk_copy(&original, 42, "original".into());
+            let mut copies: Vec<_> = (0..total - 1).map(|i| mk_copy(&original, i + 100, format!("game-{i}"))).collect();
+            copies.insert((total / 2) as usize, old.clone());
+            let rank = (total / 2) as usize;
+            let mut run = |selected: &storage_details::VolumeKey, expected, copies: &[storage_details::StorageCopyRow], pending| {
+                let rows = make_rows(selected, copies);
+                let projection = storage_details::StorageRootFocusRows::from_rows(&rows);
+                bp.settings.storage_copy_return = Some(StorageCopyReturn::manage_copy(71, 37, old.clone(), Some(rank), 31.0, 49.0));
+                let _ = storage_details::take_copy_return_work();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    ..Default::default() }, |ui| {
+                    let mut actions = Vec::new();
+                    let frame = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                        view: screen, pad: 20.0, now: 1.0, x: false, y: false, lt: false, rt: false,
+                        lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    let (_tx, rx) = mpsc::channel();
+                    if pending {
+                        bp.settings.storage_rx = Some(rx);
+                        assert!(!restore_storage_copy_anchor(&mut bp, &frame, &ctx, &projection, &rows));
+                        assert!(bp.settings.storage_copy_return.is_some());
+                        assert_eq!(storage_details::take_copy_return_work(), (0, 0));
+                        bp.settings.storage_rx = None;
+                    }
+                    bp.focus.begin(ui, None, true);
+                    assert!(restore_storage_copy_anchor(&mut bp, &frame, &ctx, &projection, &rows));
+                    assert!(bp.settings.storage_copy_return.is_none());
+                    assert_eq!(bp.focus.current, Some(expected));
+                    assert!(!bp.focus.take_press());
+                    assert!(actions.is_empty());
+                });
+                textures.finish(&mut out);
+                let (reads, lookups) = storage_details::take_copy_return_work();
+                assert_eq!(reads, copies.len() + 2, "read all projected IDs once");
+                assert!(lookups <= copies.len() + 3, "unique membership lookup per viable candidate");
+                assert_eq!(bp.scroller("rows").target, if selected.same_instance(&original) { 49.0 } else { 0.0 });
+            };
+            copies.swap(rank, total as usize - 1);
+            run(&original, old.row_id(), &copies, true);
+            copies.pop();
+            let next = copies[rank].row_id();
+            run(&original, next, &copies, false);
+            copies.push(mk_copy(&original, 42, "same-root-replacement".into()));
+            run(&original, next, &copies, false);
+            copies.pop();
+            copies.extend([old.clone(), old.clone()]);
+            run(&original, next, &copies, false);
+            copies.truncate(total as usize - 1);
+            let remounted = w53_storage_key(&roots[0], now, 3);
+            let mut replaced_mount: Vec<_> = copies.iter().map(|copy|
+                mk_copy(&remounted, copy.app_id, copy.install_dir.file_name().unwrap().to_string_lossy().into_owned())).collect();
+            replaced_mount.push(mk_copy(&remounted, 42, "original".into()));
+            run(&remounted, replaced_mount[rank].row_id(), &replaced_mount, false);
+            let moved = mk_copy(&other, 42, "other".into());
+            let moved_rows = [moved.clone()];
+            // The unrelated root is a focus hint only, never the old copy.
+            run(&other, moved.row_id(), &moved_rows, false);
+        }
+        println!("M29ZW_STORAGE_FIXTURE_DONE");
+    }
+
+    #[test]
+    fn w53_storage_detail_scroll_keeps_exact_extent_without_measuring_all_rows() {
+        if !w53_storage_fixture("w53_storage_detail_scroll_keeps_exact_extent_without_measuring_all_rows") { return; }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        use super::super::super::steam_ui::settings_paint;
+        use local::storage_breakdown::{VolumeCapacity, VolumeCategoryTotals, VolumeStorageUsage};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let roots = [PathBuf::from("/fixture/a/SteamLibrary"), PathBuf::from("/fixture/b/SteamLibrary")];
+        for (total, lang) in [(100u32, i18n::Lang::SimplifiedChinese), (2_000, i18n::Lang::French)] {
+            i18n::set_language(lang);
+            let now = Instant::now();
+            let key = w53_storage_key(&roots[0], now, 1);
+            let other = w53_storage_key(&roots[1], now, 2);
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(STORAGE, 1.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            let mut a = entry(&roots[0]);
+            a.breakdown.library = roots[0].clone();
+            a.breakdown.free_space_bytes = Some(0);
+            a.breakdown.games_bytes = u64::from(total) * 250;
+            a.cached_copies = (1..=total).map(|app_id| storage_details::CachedCopy {
+                app_id, name: if app_id % 9 == 0 {
+                    format!("一段很长的显示名称 {app_id} Édition française avec un nom qui occupe plusieurs lignes")
+                } else { format!("Synthetic game {app_id}") },
+                base_bytes: u64::from(app_id) * 430,
+                install_dir: roots[0].join(format!("game-{app_id}")),
+            }).collect();
+            a.cached_copies.push(storage_details::CachedCopy {
+                app_id: 1, name: "Conflicting copy".into(), base_bytes: 215,
+                install_dir: roots[0].join("conflict"),
+            });
+            let mut b = entry(&roots[1]);
+            b.breakdown.library = roots[1].clone();
+            b.breakdown.free_space_bytes = Some(0);
+            b.breakdown.games_bytes = 200;
+            b.cached_copies = vec![storage_details::CachedCopy {
+                app_id: 2, name: "Wrong root — do not draw".into(), base_bytes: 200,
+                install_dir: roots[1].join("other-library-app"),
+            }];
+            bp.settings.storage_cache = Some((now, vec![a, b], 0));
+            let sample = VolumeStorageUsage {
+                capacity: VolumeCapacity::measured(2_000_000, 0),
+                categories: Some(VolumeCategoryTotals { games: u64::from(total) * 250,
+                    dlc: Some(0), ..Default::default() }),
+            };
+            w53_storage_probe(&ctx, &bp, now, &[key.clone(), other.clone()], sample);
+            assert!(enter_storage_details(&mut bp, &roots, now,
+                storage_details::ReadOnlyLibrarySelection::from_volume(&key)));
+            apply_storage_transition_focus(&mut bp);
+            let mut frame = |bp: &mut BigPicture, pct, width, stick, anchor, valid, check_extent| {
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 560.0));
+                let _ = storage_details::take_detail_work();
+                let mut outcome = None;
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen),
+                    ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    if let Some(anchor) = anchor { bp.focus.redirect_direction(anchor); }
+                    assert_eq!(draw_storage_details_body(bp, ui, screen, 18.0, 1.0,
+                        &roots, now, false, valid, &[], stick), (false, None));
+                    let geometry = storage_details::test_detail_geometry(&ctx);
+                    let work = storage_details::take_detail_work();
+                    if check_extent {
+                        assert_eq!(storage_details::test_detail_full_extent(ui),
+                            Some(true));
+                    }
+                    if anchor.is_some() {
+                        assert_eq!(bp.focus.current, anchor);
+                        assert!(bp.focus.focused().is_some(), "off-screen exact anchor remains registered");
+                    }
+                    outcome = Some((geometry, work));
+                });
+                textures.finish(&mut out);
+                let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).collect();
+                assert!(!texts.iter().any(|text| text.contains("Wrong root") || text.contains("Conflicting copy")));
+                if !valid { assert!(!texts.iter().any(|text| text.contains("Synthetic game"))); }
+                outcome.unwrap()
+            };
+            let (base, cold) = frame(&mut bp, 100, 830.0, 0.0, None, true, true);
+            let (count, extent, anchor) = base.unwrap();
+            assert_eq!(count, total as usize - 1);
+            assert_eq!(cold[0], 1);
+            assert_eq!(cold[1], count + cold[3]);
+            assert!(cold[2] < 24 && cold[3] < 24, "{cold:?}");
+            bp.scroller("storage-details").pos = 900.0;
+            bp.scroller("storage-details").target = 900.0;
+            let (inertia, hot) = frame(&mut bp, 100, 830.0, 55.0, anchor, true, false);
+            assert_eq!(inertia.unwrap().1, extent);
+            assert_eq!(hot[0], 0);
+            assert_eq!(hot[1], hot[3], "hot frames lay out just their visible game rows");
+            assert!(hot[2] < 24 && hot[3] > 0 && hot[3] < 24, "{hot:?}");
+            assert!(bp.scroller("storage-details").target > extent - 700.0,
+                "host reveal reaches the full extent for the exact far anchor");
+            // The scroller can now inspect the final viewport normally.
+            let end_scroll = bp.scroller("storage-details").target;
+            bp.scroller("storage-details").pos = end_scroll;
+            let (end, end_work) = frame(&mut bp, 100, 830.0, 0.0, None, true, false);
+            assert_eq!(end.unwrap().1, extent);
+            assert_eq!(end_work[0], 0);
+            assert!(end_work[2] < 24 && end_work[3] > 0 && end_work[3] < 24, "{end_work:?}");
+            // Reflow uses the real local prefix and is the only list rescan.
+            let (narrow, reflow) = frame(&mut bp, 150, 310.0, 0.0, None, true, false);
+            assert!(narrow.unwrap().1 > extent);
+            assert_eq!(reflow[0], 0);
+            assert_eq!(reflow[1], count + reflow[3]);
+            let (invalid, work) = frame(&mut bp, 150, 310.0, 0.0, None, false, false);
+            assert!(invalid.is_none());
+            assert_eq!(work, [0; 4], "invalid evidence cannot use old game measurements");
+            assert_eq!(bp.focus.current, Some(storage_details::back_id()));
+            // Independently measured zero available bytes was valid above;
+            // an absent capacity is unknown and cannot certify the cached list.
+            w53_storage_probe(&ctx, &bp, now, &[key, other], VolumeStorageUsage::default());
+            let (unknown, work) = frame(&mut bp, 150, 310.0, 0.0, None, true, true);
+            assert_eq!(unknown.unwrap().0, 0);
+            assert_eq!(work, [1, 0, 0, 0]);
+        }
+        println!("M29ZW_STORAGE_FIXTURE_DONE");
+    }
 
     #[test]
     fn w38_default_install_drive_catalog_excludes_removed_and_unproved_candidates() {
@@ -8256,6 +8534,7 @@ fn draw_storage_details_body(
     bp.preferred = Some(storage_details::back_id());
     let drag_id = selection.row_id().with((
         "storage-detail-scroll",
+        parent.opened_at,
         selection.receipt(),
         copy.as_ref().map(storage_details::StorageCopyRow::row_id),
         bp.page_focus_epoch,
@@ -8295,7 +8574,7 @@ fn draw_storage_details_body(
     if !valid_scope { snapshot = storage_details::VolumeSnapshot::Expired; }
     let result = storage_details::draw_observed(
         ui, &mut bp.focus, body, origin, s, text, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage, media,
-        observed_storage_summary,
+        observed_storage_summary, Some(drag_id),
     );
     if result.back {
         if close_storage_details(bp) {
@@ -8361,6 +8640,7 @@ const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 
 #[derive(Clone)]
 pub(super) struct StorageDetailParent {
+    opened_at: Instant,
     pub(super) selected: storage_details::ReadOnlyLibrarySelection,
     pub(super) copy: Option<storage_details::StorageCopyRow>,
     copy_rank: Option<usize>,

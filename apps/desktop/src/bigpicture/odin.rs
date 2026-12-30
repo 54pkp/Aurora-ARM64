@@ -5805,6 +5805,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.bigpicture.odin.notice_clock = None;
         main_now
     };
+    if main.viewport_id() == ViewportId::ROOT {
+        // Reuse the sealed foreground observation already made for this exact
+        // owner/launch. This does not grant input or change scanout policy.
+        let notice_owner = owned.filter(|_| odin_session && !probe);
+        let foreground = hud_foreground.as_ref().filter(|proof|
+            notice_owner.is_some_and(|key| proof.matches(key))).cloned();
+        app.observe_controller_native_route(notice_owner, foreground, notice_now);
+    }
     if notice_now.is_finite() {
         if app.bigpicture.is_steam_skin() { crate::shell::coalesce_feedback(&mut app.toasts, notice_now); }
         else { app.toasts.retain(|t| t.until.is_finite() && t.until > notice_now); }

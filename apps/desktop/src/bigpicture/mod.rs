@@ -4062,7 +4062,7 @@ impl BigPicture {
         self.home_manage = None;
         self.steam_home_navigation = Default::default();
         #[cfg(target_os = "linux")]
-        { self.media = Default::default(); }
+        { self.media.retire_for_page_navigation(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

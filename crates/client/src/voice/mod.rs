@@ -142,6 +142,45 @@ impl LeaveDelivery {
     }
 }
 
+/// Fixed desktop regression trace. The queue has no runner, network, devices,
+/// or user profile. Only the two explicit synthetic Leave clicks are consumed.
+#[cfg(feature = "desktop-chat-roster-test")]
+#[doc(hidden)]
+pub fn replay_group_page_leave(mut draw: impl FnMut(&'static str, &crate::Client, VoiceCallScope)) {
+    let session = VoiceSessionScope { account: 0x7f10_0001_0000_000b, epoch: 3 };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut client = crate::Client::from_sender(tokio::sync::mpsc::unbounded_channel().0);
+    client.tx = crate::ClientTx::Engine(tx, Default::default());
+    let groups = ActiveGroups::default();
+    groups.test_replace_voice_room(22, 8);
+    client.voice_rooms.bind(session, groups.clone());
+    let mut machine = Machine::new(session.account, VoiceSettings::default());
+    machine.bind_session(session);
+    machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 22, room: 8 }));
+    let a = machine.call_scope().unwrap();
+    draw("submit", &client, a);
+    let first = rx.try_recv().expect("first click enqueued").voice_leave.expect("only a scoped Leave");
+    assert_eq!(first.call, a);
+    draw("queued", &client, a);
+    assert!(rx.try_recv().is_err(), "queued Leave must not retry");
+    first.process(&mut machine, |_| {}); // actor retains the same call: an exact rejection
+    draw("rejected", &client, a);
+    assert!(rx.try_recv().is_err(), "rejection alone must not retry");
+    draw("retry", &client, a);
+    let second = rx.try_recv().expect("fresh explicit retry").voice_leave.expect("only a scoped Leave");
+    assert_eq!(second.call, a);
+    second.process(&mut machine, |m| { m.handle_session(session, Input::Op(VoiceOp::Leave)); });
+    assert!(machine.call_scope().is_none());
+    draw("processed", &client, a); // stale UI still sees A as InCall
+    groups.test_replace_voice_room(23, 8);
+    draw("revoked", &client, a); // same stale UI, now without its lease
+    machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 23, room: 8 }));
+    let b = machine.call_scope().unwrap();
+    assert_ne!(a, b);
+    draw("replacement", &client, b);
+    assert!(rx.try_recv().is_err(), "no duplicate Leave, rejoin or media command");
+}
+
 /// One originating room submission. A room lease alone can be reused by several explicit attempts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomJoinStatus {

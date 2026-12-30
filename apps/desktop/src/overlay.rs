@@ -6256,6 +6256,50 @@ fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedba
         .collect()
 }
 
+fn requires_native_achievement_visibility() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64")) && is_odin_session()
+}
+
+fn native_hook_achievement_observation(
+    app: &SteamApp, renderer: Option<AppId>, now: Instant,
+) -> achievement_notifications::NativeHookAchievements {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use achievement_notifications::{HookAchievementOutput, HookAchievementScope, NativeHookAchievements};
+        use crate::odin_sway::game_scaling::{Scope, foreground_readback};
+
+        let scope = active_overlay_renderer(app.overlay.game.map(|(id, _)| id), app.state.playing)
+            .filter(|_| !app.demo && !app.exiting && app.state.phase == client::state::Phase::LoggedIn
+                && app.state.steam_id != 0 && app.state.launch_epoch != 0 && app.state.playing_revision != 0)
+            .map(|app_id| HookAchievementScope {
+                owner: app.state.steam_id,
+                login: app.state.launch_epoch,
+                app: app_id,
+                launch: app.state.playing_revision,
+            });
+        // Read the same sealed Sway observation used by the native game-output
+        // owner. It is independent of a HUD preference/scale result, the hook's
+        // synthetic focus, and whether a drawer is merely requested/open.
+        let output = scope
+            .filter(|scope| renderer == Some(scope.app) && !app.overlay.suspended)
+            .and_then(|scope| Scope::new(scope.owner, scope.login, scope.app, scope.launch))
+            .and_then(|scope| foreground_readback(scope, now))
+            .map(|proof| HookAchievementOutput {
+                connection: proof.connection_generation,
+                output: proof.output_generation,
+                resource: proof.resource_generation,
+                peer: proof.peer_pid,
+                birth: proof.peer_start_ticks,
+            });
+        NativeHookAchievements { scope, output }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (app, renderer, now);
+        Default::default()
+    }
+}
+
 /// One in-game overlay frame, when one is due: the game's input in, the UI
 /// run, the triangles out to the game.
 fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -6307,7 +6351,15 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
         app.overlay.last_toast_sig = toast_sig;
         s.wake_now();
     }
-    let notification_signature = if enabled && popups.achievements {
+    let native_ready = if requires_native_achievement_visibility() {
+        let now = Instant::now();
+        let renderer = (session_ok && enabled && popups.achievements).then_some(s.conn.app_id);
+        let observation = native_hook_achievement_observation(app, renderer, now);
+        app.overlay.achievement_notifications.native_hook_ready(observation, now)
+    } else {
+        true
+    };
+    let notification_signature = if enabled && popups.achievements && native_ready {
         app.overlay.achievement_notifications.visible_signature()
     } else {
         [0; achievement_notifications::MAX_VISIBLE_TOASTS]
@@ -6458,8 +6510,17 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     if notifications_enabled && app.overlay.game.is_some_and(|(id, _)| matches!(app.state.launch_modes.get(&id), Some(client::LaunchMode::HeadlessHost { .. }))) {
         app.overlay.achievement_notifications.poll(&app.client, ctx);
     }
-    let can_show = app.overlay.ingame.is_some() || app.overlay.is_visible() || app.overlay.game_front;
-    app.overlay.achievement_notifications.update(notifications_enabled && can_show, ctx);
+    if requires_native_achievement_visibility() {
+        let now = Instant::now();
+        let current = active_overlay_renderer(app.overlay.game.map(|(id, _)| id), app.state.playing);
+        let renderer = app.overlay.ingame.as_ref()
+            .filter(|s| notifications_enabled && s.is_active_for(current)).map(|s| s.conn.app_id);
+        let observation = native_hook_achievement_observation(app, renderer, now);
+        app.overlay.achievement_notifications.sync_native_hook(observation, ctx, now);
+    } else {
+        let can_show = app.overlay.ingame.is_some() || app.overlay.is_visible() || app.overlay.game_front;
+        app.overlay.achievement_notifications.update(notifications_enabled && can_show, ctx);
+    }
     let fallback_signature = if notifications_enabled && app.overlay.ingame.is_none() && app.overlay.game_front {
         app.overlay.achievement_notifications.visible_signature()
     } else {
@@ -7250,8 +7311,17 @@ fn content(
     sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
+    let native_hook = in_game_renderer && requires_native_achievement_visibility();
+    let native_ready = if native_hook {
+        let now = Instant::now();
+        let renderer = capture.filter(|_| notifications_enabled);
+        let observation = native_hook_achievement_observation(app, renderer, now);
+        app.overlay.achievement_notifications.native_hook_ready(observation, now)
+    } else {
+        true
+    };
+    let award_visible = notifications_enabled && native_ready && app.overlay.achievement_notifications.visible();
     let hud_toasts = app.overlay.hud_quiet.allowed(&app.toasts);
-    let award_visible = notifications_enabled && app.overlay.achievement_notifications.visible();
     if award_visible || !hud_toasts.is_empty() {
         let corner = popups.corner;
         let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
@@ -7272,6 +7342,14 @@ fn content(
                 app.overlay.achievement_notifications.yield_to_priority_feedback();
             }
             achievement_notifications::StackFootprint::default()
+        } else if award_visible && native_hook {
+            // The compositor can revoke or rotate the output after ROOT
+            // promoted the card or while computing this frame's layout.
+            let now = Instant::now();
+            let observation = native_hook_achievement_observation(app, capture, now);
+            app.overlay.achievement_notifications.show_native_hook_stack(
+                &ctx, chrome_t, placement, reduced_motion, observation, now,
+            )
         } else if award_visible {
             app.overlay.achievement_notifications.show_stack(&ctx, chrome_t, placement, reduced_motion)
         } else {

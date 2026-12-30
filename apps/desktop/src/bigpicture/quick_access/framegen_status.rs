@@ -255,7 +255,7 @@ pub(super) struct LayerReport {
 
 impl LayerReport {
     #[cfg(any(test, target_os = "linux"))]
-    fn seal_sample(
+    pub(super) fn seal_sample(
         mut self,
         stamp: std::time::SystemTime,
         wall: std::time::SystemTime,
@@ -885,6 +885,60 @@ impl ClockRecovery {
             _ => self.first = Some((stamp, until)),
         }
         self.confirmed
+    }
+}
+
+/// Visit-local epochs for the QAM layer reader. Only producer timestamps actually
+/// accepted in this open visit are tracked (once each, not once per UI frame).
+/// Known old file identities remain revoked if wall time later revisits them.
+#[derive(Default)]
+pub(super) struct QamReportEpoch {
+    pair: Option<(std::time::Instant, std::time::SystemTime)>,
+    mono_floor: Option<std::time::Instant>,
+    seen: std::collections::BTreeSet<std::time::SystemTime>,
+    retired: std::collections::BTreeSet<std::time::SystemTime>,
+    proof: ClockRecovery,
+}
+
+impl QamReportEpoch {
+    pub(super) fn observe_clock(&mut self, now: std::time::Instant, wall: std::time::SystemTime) -> bool {
+        let setback = if let Some((mono, previous)) = self.pair {
+            let Some(elapsed) = now.checked_duration_since(mono) else { return false };
+            previous.checked_add(elapsed).and_then(|expected| expected.duration_since(wall).ok())
+                .is_some_and(|skew| skew > HUD_CLOCK_SETBACK)
+        } else { false };
+        self.pair = Some((now, wall));
+        if setback {
+            self.retired.append(&mut self.seen);
+            self.output_boundary(now);
+            self.proof.rotated = true;
+        }
+        setback
+    }
+
+    pub(super) fn output_boundary(&mut self, now: std::time::Instant) {
+        self.mono_floor = Some(now);
+        self.proof.reset_scope();
+    }
+
+    pub(super) fn latest(&self) -> Option<std::time::SystemTime> { self.seen.last().copied() }
+
+    pub(super) fn allows(&mut self, stamp: std::time::SystemTime, report: LayerReport) -> bool {
+        // Once a pre-boundary seal identifies the file as old, a later worker
+        // must not launder the same producer timestamp by sealing it again.
+        if let Some((floor, (sampled, _))) = self.mono_floor.zip(report.sample_window)
+            && sampled < floor
+        {
+            self.retired.insert(stamp);
+        }
+        !self.retired.contains(&stamp)
+            && (self.mono_floor.is_none() || report.sample_window.is_some() || cfg!(test))
+    }
+
+    pub(super) fn confirm(&mut self, sample: Option<(std::time::SystemTime, std::time::Instant)>,
+        now: std::time::Instant) -> bool {
+        if let Some((stamp, _)) = sample { self.seen.insert(stamp); }
+        self.proof.accept(sample, now)
     }
 }
 

@@ -709,6 +709,92 @@ fn visible_save_request(submit: bool, preview: Option<DraftCardContent>) -> bool
     submit && preview.is_some()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy)]
+struct SwapPress {
+    contact: SwapContact,
+    target: usize,
+    projected: bool,
+}
+
+/// Native touch may also emit a primary mouse edge. Treat the native
+/// contact as authoritative; identical projections are not a second click.
+fn swap_pointer_target(
+    press: &mut Option<SwapPress>, events: &[egui::Event], mouse_down: bool,
+    hit: impl Fn(egui::Pos2) -> Option<usize>,
+) -> Option<usize> {
+    use egui::{Event, PointerButton, TouchPhase};
+
+    // Commit a retained press only at the end of an unambiguous batch.
+    let mut held = press.take();
+    let touch = held.is_some_and(|p| !matches!(p.contact, SwapContact::Mouse))
+        || events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    let prior = held;
+    if touch && prior.is_some_and(|p| p.contact == SwapContact::Mouse) { return None; }
+
+    let mut start = None;
+    let mut end = None;
+    let mut projected_start = None;
+    let mut projected_end = None;
+    let mut gone = false;
+    let mut result = None;
+    for event in events {
+        let (contact, phase, pos) = match *event {
+            Event::WindowFocused(false) => return None,
+            Event::PointerGone => {
+                if !touch && end.is_none() { return None; }
+                gone = true;
+                continue;
+            }
+            Event::PointerButton { button: PointerButton::Primary, pos, pressed, .. } if touch => {
+                if pressed {
+                    if projected_end.is_some() || projected_start.replace(pos).is_some() { return None; }
+                } else if projected_end.replace(pos).is_some() { return None; }
+                continue;
+            }
+            Event::PointerButton { button: PointerButton::Primary, pos, pressed, .. } =>
+                (SwapContact::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos),
+            Event::PointerMoved(pos) if !touch => (SwapContact::Mouse, TouchPhase::Move, pos),
+            Event::Touch { device_id, id, phase, pos, .. } => (SwapContact::Touch(device_id, id), phase, pos),
+            _ => continue,
+        };
+        match phase {
+            TouchPhase::Start if held.is_none() && start.is_none() && end.is_none() && !gone => {
+                start = Some(pos);
+                held = Some(SwapPress { contact, target: hit(pos)?, projected: false });
+            }
+            TouchPhase::Move if !touch && held.is_none() => {}
+            TouchPhase::Move if held.is_some_and(|p| p.contact == contact && hit(pos) == Some(p.target)) => {}
+            TouchPhase::End if end.is_none() && held.is_some_and(|p| p.contact == contact) => {
+                end = Some(pos);
+                result = held.take().map(|p| p.target).filter(|&target| hit(pos) == Some(target));
+            }
+            _ => return None, // Mixed contact, cancellation or an edge outside the owned gesture.
+        }
+    }
+
+    if touch {
+        let projected = prior.map_or(projected_start.is_some(), |p| p.projected);
+        if (projected_start.is_some() && projected_start != start)
+            || (projected_end.is_some() && projected_end != end)
+            || (end.is_some() && (projected != projected_end.is_some() || mouse_down))
+            || (end.is_none() && (gone || (held.is_some() && projected != mouse_down)))
+        {
+            return None;
+        }
+        if let Some(p) = &mut held { p.projected = projected; }
+    } else if held.is_some() && (!mouse_down || gone) {
+        return None;
+    }
+    *press = held;
+    result
+}
+
 // Identity is the fixed slot ordinal, never its possibly duplicate, empty
 // or long Unicode text. Keep the original owner/version witness.
 #[derive(Clone, Default)]
@@ -716,8 +802,8 @@ struct SwapEdit {
     first: Option<usize>,
     second: Option<usize>,
     focus: usize,
-    painted: Option<(u64, [Rect; 10])>,
-    press: Option<usize>,
+    painted: Option<(u64, [Rect; 10], i18n::Lang)>,
+    press: Option<SwapPress>,
 }
 
 impl SwapEdit {
@@ -747,50 +833,50 @@ impl SwapEdit {
         after.slots.iter().all(|text| valid_phrase(text)).then_some(after)
     }
 
-    fn input(&mut self, frame: u64, cells: [Rect;10], admitted: bool, save_enabled: bool,
-        nav: osk::OskInput, pointer: (bool,bool,bool,Option<egui::Pos2>)) -> Option<usize> {
+    fn input(&mut self, frame: u64, cells: [Rect;10], language: i18n::Lang,
+        admitted: bool, save_enabled: bool, nav: osk::OskInput,
+        events: &[egui::Event], mouse_down: bool) -> Option<usize> {
         use crate::bigpicture::focus::Dir;
-        // A reflow, mixed touch/controller gesture or nonconsecutive
-        // paint must not activate a newly located field or Save.
-        let stable = self.painted.as_ref().is_some_and(|(old, rects)|
-            old.checked_add(1) == Some(frame) && *rects == cells);
-        self.painted = Some((frame,cells));
-        if !admitted || !stable {
+        use egui::{Event, PointerButton};
+
+        let stable = self.painted.as_ref().is_some_and(|(old, rects, lang)|
+            old.checked_add(1) == Some(frame) && *rects == cells && *lang == language);
+        self.painted = Some((frame, cells, language));
+        if !admitted || !stable || events.iter().any(|e| matches!(e, Event::WindowFocused(false))) {
             self.press = None;
             return None;
         }
-        let (down,up,held,at) = pointer;
-        let hit = at.and_then(|pos| cells.iter().position(|rect| rect.contains(pos)))
-            .filter(|i| *i != 8 || save_enabled);
+        let visible = |i: usize| cells.get(i).is_some_and(|r| r.is_finite() && r.is_positive());
+        let enabled = |i| visible(i) && (i != 8 || save_enabled);
+        let hit = |pos: egui::Pos2| (0..cells.len()).find(|&i| enabled(i) && cells[i].contains(pos));
+
         if nav.toggle || nav.x || nav.y || nav.lt || nav.rt || nav.lb || nav.rb || nav.l3 {
-            self.press=None;
+            self.press = None;
             return None;
         }
         if nav.dir.is_some() || nav.confirm {
             let old_press = self.press.take().is_some();
-            if down || up || held || old_press { return None; }
+            let pointer_edges = events.iter().any(|e| matches!(e,
+                Event::PointerButton { button: PointerButton::Primary, .. } | Event::Touch { .. }));
+            if pointer_edges || mouse_down || old_press { return None; }
             if let Some(dir) = nav.dir {
                 let i = self.focus;
-                self.focus = match dir {
-                    Dir::Left if i%2==1 => i-1,
-                    Dir::Right if i%2==0 => i+1,
-                    Dir::Up if i>=2 => i-2,
-                    Dir::Down if i<8 => i+2,
+                let next = match dir {
+                    Dir::Left if i % 2 == 1 => i - 1,
+                    Dir::Right if i % 2 == 0 => i + 1,
+                    Dir::Up if i >= 2 => i - 2,
+                    Dir::Down if i < 8 => i + 2,
                     _ => i,
                 };
+                if visible(next) { self.focus = next; }
                 return None;
             }
-            return (nav.confirm && (self.focus != 8 || save_enabled)).then_some(self.focus);
+            return (nav.confirm && enabled(self.focus)).then_some(self.focus);
         }
-        if down { self.press = hit; }
-        if held && self.press != hit { self.press = None; }
-        if up {
-            let active = self.press.take().filter(|i| Some(*i)==hit)?;
-            self.focus = active;
-            return Some(active);
-        }
-        if !held && !down { self.press = None; }
-        None
+        if self.press.is_some_and(|p| !enabled(p.target)) { self.press = None; }
+        let target = swap_pointer_target(&mut self.press, events, mouse_down, hit)?;
+        self.focus = target;
+        Some(target)
     }
 }
 
@@ -825,6 +911,17 @@ fn schedule_pending_readback(ctx: &egui::Context, view: &Visit) {
     }
 }
 
+// Read the ordered raw events without copying private editor input. The
+// surface geometry is in root screen coordinates, just like these edges.
+fn swap_input(ctx: &egui::Context, edit: &mut SwapEdit, frame: u64, cells: [Rect;10],
+    admitted: bool, save_enabled: bool, nav: osk::OskInput) -> Option<usize> {
+    let language = i18n::language();
+    ctx.input(|i| edit.input(frame, cells, language,
+        admitted && i.raw.focused && i.viewport().focused != Some(false)
+            && i.viewport().minimized != Some(true),
+        save_enabled, nav, &i.raw.events, i.pointer.primary_down()))
+}
+
 fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
     mut draft:Draft,nav:osk::OskInput,draining:bool) {
     let ctx=ui.ctx();
@@ -843,11 +940,9 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
         p.text(panel.left_top(),Align2::LEFT_TOP,header,
             egui::FontId::proportional(font.size*(panel.width()/width.max(1.0)).min(1.0)),f.t.text);
         if ctx.current_pass_index()==0 && !ctx.will_discard() {
-            let pointer=ctx.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_released(),
-                i.pointer.primary_down(),i.pointer.interact_pos()));
             let can_save=edit.pair().is_some()&&!view.changed&&view.current.is_some();
-            if let Some(target)=edit.input(view.pass.frame,cells,
-                !draining && view.pass.frame>draft.opened_frame,can_save,nav,pointer) {
+            if let Some(target)=swap_input(ctx, &mut edit, view.pass.frame, cells,
+                !draining && view.pass.frame>draft.opened_frame,can_save,nav) {
                 match target {
                     0..=7=>edit.choose(target),
                     8 if edit.pair().is_some() && !view.changed && view.current.is_some()=>submit=true,
@@ -908,10 +1003,8 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
         cells[9]=screen;
         edit.focus=9;
         if ctx.current_pass_index()==0 && !ctx.will_discard() {
-            let pointer=ctx.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_released(),
-                i.pointer.primary_down(),i.pointer.interact_pos()));
-            cancel=edit.input(view.pass.frame,cells,
-                !draining&&view.pass.frame>draft.opened_frame,false,osk::OskInput{dir:None,confirm:nav.confirm && nav.dir.is_none(),..nav},pointer)==Some(9);
+            cancel=swap_input(ctx, &mut edit, view.pass.frame, cells,
+                !draining&&view.pass.frame>draft.opened_frame,false,nav)==Some(9);
         } else {edit.press=None;}
     } else {edit.press=None;edit.painted=None;}
     if cancel {
@@ -2148,32 +2241,191 @@ mod tests {
     }
 
     #[test]
+    fn w53_quick_chat_swap_exact_pointer_and_touch_edges() {
+        use crate::bigpicture::steam_skin_switch;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        const CHILD: &str = "AURORA_W53_QUICK_CHAT_SWAP_EDGES";
+        const DONE: &str = "w53-quick-chat-swap-edges-done";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip",
+                    "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1")
+                .output().expect("launch isolated offline Swap fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.demo = false;
+
+        let mouse = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let tap = |pos| vec![mouse(pos, true), mouse(pos, false)];
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(31), id: TouchId(id), phase, pos, force: None,
+        };
+        let wide = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let reflow = Rect::from_min_size(egui::Pos2::ZERO, vec2(1210.0, 700.0));
+        let narrow = Rect::from_min_size(egui::Pos2::ZERO, vec2(120.0, 130.0));
+        let outside = pos2(-10.0, -10.0);
+        let quiet = osk::OskInput::default();
+        let confirm = osk::OskInput { confirm: true, ..Default::default() };
+        let origin = (31.0, 47.0);
+
+        for scale in [1.0, 1.5] {
+            i18n::set_language(i18n::Lang::English);
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
+            let mut before = prefs::synthetic_snapshot(17, 44, "synthetic first");
+            before.slots[1] = "synthetic second".into();
+            let mut now = 1.0;
+            let mut render = |bp: &mut BigPicture, screen: Rect, owner, begin,
+                events: Vec<Event>, nav: osk::OskInput| {
+                now += 0.08;
+                app.state = quick_chat_login(owner, 3);
+                let mut actions = Vec::new();
+                let mut first = true;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+                }, |ui| {
+                    if !std::mem::take(&mut first) { return; }
+                    let ctx = ui.ctx();
+                    let scope = Scope { owner, epoch: 3, visit: bp.page_focus_epoch, viewport: ctx.viewport_id() };
+                    let observed = if owner == 17 { before.clone() }
+                        else { prefs::synthetic_snapshot(owner, 44, "other synthetic owner") };
+                    write(ctx, refresh_visit(scope, Pass::read(ctx), Some(observed), read(ctx)));
+                    let mut frame = Frame {
+                        app: &mut app, actions: &mut actions, t: ::ui::Theme::default(),
+                        s: scale, view: screen, pad: 24.0, now, x: false, y: false,
+                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                    };
+                    assert!(super::scope(bp, &frame, ctx) == Some(scope));
+                    if begin { open(bp, &mut frame, ctx, 0, true); }
+                    draw_editor(bp, ui, &mut frame, nav, false, false);
+                });
+                textures.finish(&mut output);
+                assert!(actions.iter().all(|a| matches!(a, Action::Toast(_))), "Swap must never insert chat");
+                (actions.len(), output.shapes)
+            };
+
+            let cells = swap_rects(wide, scale).unwrap().1;
+            let save = cells[8].center();
+            assert_eq!(render(&mut bp, wide, 17, true, vec![], quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, tap(cells[0].center()), quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, tap(cells[1].center()), quiet).0, 0);
+            let pair = || read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair();
+            assert_eq!(pair(), Some((0, 1)));
+
+            for down in [cells[2].center(), outside] {
+                assert_eq!(render(&mut bp, wide, 17, false,
+                    vec![mouse(down, true), mouse(save, false)], quiet).0, 0);
+                assert_eq!(pair(), Some((0, 1)));
+            }
+            assert_eq!(render(&mut bp, wide, 17, false,
+                vec![touch(1, TouchPhase::Start, save), touch(2, TouchPhase::End, save)], quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, vec![touch(1, TouchPhase::Cancel, save)], quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, vec![
+                mouse(save, true), Event::PointerMoved(outside), mouse(save, false),
+            ], quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, vec![
+                mouse(cells[2].center(), true), touch(8, TouchPhase::Start, save),
+                mouse(save, false), touch(8, TouchPhase::End, save),
+            ], quiet).0, 0);
+            assert_eq!(render(&mut bp, wide, 17, false, tap(save), confirm).0, 0);
+            assert_eq!(pair(), Some((0, 1)));
+
+            assert_eq!(render(&mut bp, wide, 17, false, vec![mouse(save, true)], quiet).0, 0);
+            let new_save = swap_rects(reflow, scale).unwrap().1[8].center();
+            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
+            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, true)], quiet).0, 0);
+            i18n::set_language(i18n::Lang::SimplifiedChinese);
+            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
+
+            // Both event streams report the same physical tap. Only one can
+            // reach the real offline-guarded CAS, and it leaves the draft live.
+            assert_eq!(render(&mut bp, reflow, 17, false, vec![
+                mouse(new_save, true), touch(3, TouchPhase::Start, new_save),
+                mouse(new_save, false), touch(3, TouchPhase::End, new_save), Event::PointerGone,
+            ], quiet).0, 1);
+            assert_eq!(render(&mut bp, reflow, 17, false, vec![], quiet).0, 0);
+            assert_eq!(pair(), Some((0, 1)));
+            assert!(read(&ctx).unwrap().current.as_ref() == Some(&before));
+
+            assert!(swap_rects(narrow, scale).is_none());
+            let cancel = narrow.center();
+            let (_, shapes) = render(&mut bp, narrow, 17, false, vec![], quiet);
+            assert!(shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(text) if text.galley.job.text == t!("Cancel"))));
+            assert_eq!(render(&mut bp, narrow, 17, false,
+                vec![mouse(outside, true), mouse(cancel, false)], quiet).0, 0);
+            assert_eq!(pair(), Some((0, 1)));
+            assert_eq!(render(&mut bp, narrow, 17, false, vec![touch(4, TouchPhase::Start, cancel)], quiet).0, 0);
+            assert_eq!(render(&mut bp, narrow, 17, false, vec![touch(4, TouchPhase::End, cancel)], quiet).0, 0);
+            assert!(read(&ctx).unwrap().draft.is_none());
+            assert_eq!(bp.focus.current, Some(swap_id()));
+            let rows = bp.scroller("rows");
+            assert_eq!((rows.pos, rows.target), origin);
+
+            render(&mut bp, wide, 17, true, vec![], quiet);
+            render(&mut bp, wide, 17, false, tap(cells[0].center()), quiet);
+            render(&mut bp, wide, 17, false, tap(cells[1].center()), quiet);
+            render(&mut bp, wide, 17, false, vec![mouse(save, true)], quiet);
+            assert_eq!(render(&mut bp, wide, 18, false, vec![mouse(save, false)], quiet).0, 0);
+            assert!(read(&ctx).unwrap().draft.is_none(), "a prior owner's gesture cannot survive a handoff");
+        }
+        i18n::set_language(i18n::Lang::English);
+        println!("{DONE}");
+    }
+
+    #[test]
     fn w52_fixed_quick_chat_swap_touch_and_controller_require_fresh_visible_gesture() {
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,360.0));
         let (_,cells)=swap_rects(screen,1.42*1.5).unwrap();
         let mut edit=SwapEdit::default();
         let nav=osk::OskInput{confirm:true,..Default::default()};
-        let none=(false,false,false,None);
-        assert_eq!(edit.input(1,cells,false,false,nav,none),None);
-        assert_eq!(edit.input(2,cells,true,true,nav,none),Some(0));
+        use egui::{Event, Modifiers, PointerButton};
+        let none = &[];
+        let language = i18n::Lang::English;
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(edit.input(1,cells,language,false,false,nav,none,false),None);
+        assert_eq!(edit.input(2,cells,language,true,true,nav,none,false),Some(0));
         edit.choose(0);
         let right=osk::OskInput{dir:Some(crate::bigpicture::focus::Dir::Right),confirm:true,..Default::default()};
-        assert_eq!(edit.input(3,cells,true,true,right,none),None);
-        assert_eq!(edit.input(4,cells,true,true,nav,none),Some(1));
+        assert_eq!(edit.input(3,cells,language,true,true,right,none,false),None);
+        assert_eq!(edit.input(4,cells,language,true,true,nav,none,false),Some(1));
         edit.choose(1);
         assert_eq!(edit.pair(),Some((0,1)));
         let quiet=osk::OskInput::default();
-        let a=Some(cells[8].center());
-        assert_eq!(edit.input(5,cells,true,true,quiet,(true,false,true,a)),None);
+        let a=cells[8].center();
+        assert_eq!(edit.input(5,cells,language,true,true,quiet,&[edge(a,true)],true),None);
         let (_,moved)=swap_rects(screen.translate(vec2(8.0,0.0)),1.42*1.5).unwrap();
-        assert_eq!(edit.input(6,moved,true,true,quiet,(false,true,false,a)),None);
-        let b=Some(moved[9].center());
-        assert_eq!(edit.input(7,moved,true,true,quiet,(true,false,true,b)),None);
-        assert_eq!(edit.input(8,moved,true,true,quiet,(false,true,false,b)),Some(9));
-        assert_eq!(edit.input(8,moved,true,true,nav,none),None);
-        let disabled=Some(moved[8].center());
-        assert_eq!(edit.input(9,moved,true,false,quiet,(true,false,true,disabled)),None);
-        assert_eq!(edit.input(10,moved,true,true,quiet,(false,true,false,disabled)),None);
+        assert_eq!(edit.input(6,moved,language,true,true,quiet,&[edge(a,false)],false),None);
+        let b=moved[9].center();
+        assert_eq!(edit.input(7,moved,language,true,true,quiet,&[edge(b,true)],true),None);
+        assert_eq!(edit.input(8,moved,language,true,true,quiet,&[edge(b,false)],false),Some(9));
+        assert_eq!(edit.input(8,moved,language,true,true,nav,none,false),None);
+        let disabled=moved[8].center();
+        assert_eq!(edit.input(9,moved,language,true,false,quiet,&[edge(disabled,true)],true),None);
+        assert_eq!(edit.input(10,moved,language,true,true,quiet,&[edge(disabled,false)],false),None);
         assert!(swap_rects(Rect::from_min_size(pos2(0.0,0.0),vec2(60.0,45.0)),2.0).is_none());
     }
 
@@ -2248,7 +2500,8 @@ mod tests {
             opened_frame: 4, preedit_back_frame: None, native_ime: Default::default(), ime_offered: None, pending_save: None, failed: false,
             swap: Some(SwapEdit {
                 first: Some(7), second: Some(1), focus: 8,
-                painted: Some((10, [Rect::NOTHING; 10])), press: Some(8),
+                painted: Some((10, [Rect::NOTHING; 10], i18n::Lang::English)),
+                press: Some(SwapPress { contact: SwapContact::Mouse, target: 8, projected: false }),
             }),
         };
         visit.park_on_back(&draft, false);

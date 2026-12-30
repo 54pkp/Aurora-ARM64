@@ -567,6 +567,113 @@ impl Stage {
     }
 }
 
+// A navigation hand-off contains the original worker's receiver, not a
+// second worker, destination, directory handle, slot, heartbeat or write ticket.
+enum ReturnedOutcome {
+    Waiting(oneshot::Receiver<Outcome>),
+    Known(Outcome),
+}
+
+pub(super) struct ClaimedReturn {
+    source: Key,
+    job: u64,
+    expires: Instant,
+    outcome: ReturnedOutcome,
+    shown_in: Option<u64>,
+}
+
+impl ClaimedReturn {
+    fn detach(key: &Key, job: u64, permit: &Permit, stage: &mut Stage,
+        presented: bool, now: Instant) -> Option<Self>
+    {
+        // Race retirement against the worker's original CAS. If cancellation
+        // won it is impossible for a write to acquire authority after this.
+        if permit.cancel() || permit.state.load(Ordering::Acquire) != Permit::CLAIMED
+            || job == 0 || presented {
+            return None;
+        }
+        let outcome = match std::mem::replace(stage, Stage::Finished(Outcome::Cancelled)) {
+            Stage::Copying { outcome, .. } => ReturnedOutcome::Waiting(outcome),
+            Stage::Finished(result) => ReturnedOutcome::Known(result),
+            _ => return None,
+        };
+        Some(Self { source: key.clone(), job, expires: now + Duration::from_secs(10 * 60),
+            outcome, shown_in: None })
+    }
+
+    pub(super) fn session(&self, owner: u64, login: u64, root: &Path, now: Instant) -> bool {
+        now < self.expires && owner != 0 && login != 0 && self.source.scope.owner == owner
+            && self.source.scope.login == login && self.source.steam_root == root
+    }
+
+    pub(super) fn carry(&self, now: Instant) -> bool {
+        now < self.expires && self.shown_in.is_none()
+    }
+
+    fn status(&mut self, current: &Key, menu: u64, now: Instant,
+        still_current: impl FnOnce() -> bool) -> Option<(u64, Option<Outcome>)> {
+        // Only the read side may ignore the visit. Never relax Key/CopyScope
+        // equality at either of the original worker authorization boundaries.
+        let origin = &self.source;
+        if !self.session(current.scope.owner, current.scope.login, &current.steam_root, now)
+            || current.scope.visit == 0 || current.scope.game != origin.scope.game
+            || current.app != origin.app || current.media_root != origin.media_root
+            || current.path != origin.path || current.stamp != origin.stamp
+            || self.shown_in.is_some_and(|shown| shown != menu) || !still_current() {
+            return None;
+        }
+        if let ReturnedOutcome::Waiting(rx) = &mut self.outcome {
+            match rx.try_recv() {
+                Ok(outcome) => self.outcome = ReturnedOutcome::Known(outcome),
+                Err(oneshot::error::TryRecvError::Closed) =>
+                    self.outcome = ReturnedOutcome::Known(Outcome::Unconfirmed),
+                Err(oneshot::error::TryRecvError::Empty) => return Some((self.job, None)),
+            }
+        }
+        match &self.outcome {
+            ReturnedOutcome::Known(outcome) => Some((self.job, Some(*outcome))),
+            ReturnedOutcome::Waiting(_) => None,
+        }
+    }
+
+    pub(super) fn notice(&mut self, job: u64, menu: u64) {
+        if job == self.job && matches!(self.outcome, ReturnedOutcome::Known(_)) {
+            self.shown_in = Some(menu);
+        }
+    }
+}
+
+pub(super) fn retire_modal(gallery: &mut Gallery) -> bool {
+    let Some(mut modal) = gallery.clip_export.take() else { return false; };
+    if let Some(receipt) = modal.take_return() { gallery.clip_receipt = Some(receipt); }
+    true
+}
+
+pub(super) fn prune(gallery: &mut Gallery, app: &SteamApp) {
+    if gallery.clip_receipt.as_ref().is_some_and(|r| app.demo || app.exiting
+        || app.login.cancelling || app.login.signing_in.is_some()
+        || app.state.phase != client::state::Phase::LoggedIn
+        || !r.session(app.state.steam_id, app.state.launch_epoch, &app.local.steam_root, Instant::now())
+        || r.shown_in.is_some_and(|menu| gallery.steam_overlay != Some(SteamMediaOverlay::Options)
+            || gallery.d01_instance != menu)) {
+        gallery.clip_receipt = None;
+    }
+}
+
+// This is a read-only Options row. It cannot acquire a Slot or create a
+// picker, and is absent from shelves, other cards and unrelated pages.
+pub(super) fn return_row(gallery: &mut Gallery, app: &SteamApp, scope: MediaD01Scope, ui: &Ui)
+    -> Option<(u64, &'static str)> {
+    gallery.clip_receipt.as_ref()?;
+    if !window_live(ui) { return None; }
+    gallery.d01_prepared_card(scope)?;
+    let source = Source::project(gallery, app, scope.into())?;
+    let album = gallery.album.as_ref()?;
+    let (job, outcome) = gallery.clip_receipt.as_mut()?.status(&source.key, gallery.d01_instance,
+        Instant::now(), || album.publication_clip_current())?;
+    Some((job, outcome.map_or_else(|| t!("Verifying the saved copy"), Outcome::message)))
+}
+
 pub(super) struct Modal {
     source: Source,
     origin: Id,
@@ -577,6 +684,7 @@ pub(super) struct Modal {
     fence: MediaD01KeyFence,
     leaving: Option<Exit>,
     status_scroll: Option<(Id, f32)>,
+    terminal_presented: bool,
 }
 
 impl Drop for Modal {
@@ -587,6 +695,11 @@ impl Drop for Modal {
 }
 
 impl Modal {
+    fn take_return(&mut self) -> Option<ClaimedReturn> {
+        ClaimedReturn::detach(&self.source.key, self.instance, &self.permit, &mut self.stage,
+            self.terminal_presented, Instant::now())
+    }
+
     fn current(&self, gallery: &Gallery, app: &SteamApp, id: AppId, visit: u64) -> bool {
         Source::project(gallery, app, scope(&app.state, id, visit))
             .is_some_and(|live| live.key == self.source.key)
@@ -649,7 +762,7 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> b
     let (selection, rx) = Selection::start(&f.app._rt, slot, window, choose, ui.ctx().clone());
     let modal = Modal { source, origin, instance, stage: Stage::Picking(rx), permit,
         selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: None,
-        status_scroll: None };
+        status_scroll: None, terminal_presented: false };
     bp.media.pending_focus = None;
     bp.focus.take_press();
     restore_focus(&mut bp.focus, modal.button());
@@ -698,7 +811,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         let same_selected_clip = bp.media.album.as_ref()
             .and_then(|album| album.entry_path(album.at)).as_deref() == Some(modal.source.key.path.as_path());
         let claimed = modal.permit.state.load(Ordering::Acquire) == Permit::CLAIMED;
-        if let Some(outcome) = changed_source_receipt(same_scope, same_selected_clip, claimed) {
+        if let Some(receipt) = modal.take_return() {
+            // Never publish a claimed job's status into a changed selection.
+            bp.media.clip_receipt = Some(receipt);
+            bp.media.trim_child_return_edge = true;
+            bp.focus.take_press();
+            ui.ctx().request_repaint();
+        } else if !claimed && let Some(outcome) = changed_source_receipt(same_scope, same_selected_clip, false) {
             f.app.toast(f.now, outcome.message(), "");
             finish(bp, ui, shot_focus_id());
         } else {
@@ -756,6 +875,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
     let scale = super::super::steam_views_scale(bp, ui, f)
         .min(area.width() / 586.0).min(area.height() / 250.0);
     if !area.is_finite() || !area.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        if let Some(receipt) = modal.take_return() { bp.media.clip_receipt = Some(receipt); }
         finish(bp, ui, shot_focus_id());
         return true;
     }
@@ -798,6 +918,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         pos2(card.right() - 24.0 * scale, button.top() - 8.0 * scale),
     ).intersect(painter.clip_rect());
     if status_area.is_positive() {
+        if terminal_result.is_some() && ready && media_d01_visible(ui, status_area, clip) {
+            modal.terminal_presented = true;
+        }
         let ink = steam_skin_views::STEAM_TEXT_SECONDARY;
         let galley = painter.layout(status, w::font(19.0 * scale * text_scale),
             ink, (status_area.width() - 6.0 * scale).max(1.0));
@@ -930,6 +1053,67 @@ mod tests {
             steam_root: "/steam".into(), media_root: "/managed/recordings".into(),
             path: "/managed/recordings/source.mp4".into(), stamp: FileStamp(1, 2, 3, 4, 5, (6, 7)), app: 42,
         }
+    }
+
+    #[test]
+    fn w53_claimed_copy_receipt_survives_original_return_only() {
+        let now = Instant::now();
+        for sent in [Some(Outcome::Saved), Some(Outcome::Unconfirmed), Some(Outcome::TargetExists), None] {
+            let key = recording_key();
+            let permit = Arc::new(Permit::new());
+            permit.pulse();
+            let mut calls = 0;
+            assert_eq!(commit_once(true, true, || permit.claim(), || { calls += 1; Ok(()) }), Ok(()));
+            let (tx, rx) = oneshot::channel();
+            // Exercise the production page-arrival reset. The anonymous
+            // descriptor is inert: this test opens no directory or media.
+            let source = Source { key: key.clone(), dir: Arc::new(super::super::tests::inert_gallery_handle()) };
+            let modal = Modal { source, origin: Id::new("origin"), instance: 11,
+                stage: Stage::Copying { outcome: rx, allow_link: None },
+                permit: Arc::clone(&permit), selection: None, fence: Default::default(),
+                leaving: None, status_scroll: None, terminal_presented: false };
+            let mut gallery = Gallery { clip_export: Some(modal), ..Default::default() };
+            gallery.retire_for_page_navigation();
+            assert!(gallery.clip_export.is_none());
+            gallery.retire_for_page_navigation(); // B cannot consume A's pending proof
+            let mut receipt = gallery.clip_receipt.take().unwrap();
+            assert!(!permit.open());
+            assert!(receipt.carry(now));
+            let mut back = key.clone();
+            back.scope.visit += 2;
+            let mut wrong = back.clone();
+            wrong.scope.game += 1;
+            assert_eq!(receipt.status(&wrong, 3, now, || panic!("do not touch another game")), None);
+            assert_eq!(receipt.status(&back, 3, now, || false), None);
+            assert_eq!(receipt.status(&back, 3, now, || true), Some((11, None)));
+            if let Some(expected) = sent { tx.send(expected).unwrap(); } else { drop(tx); }
+            for n in 0..7 {
+                let mut other = back.clone();
+                match n {
+                    0 => other.scope.owner += 1, 1 => other.scope.login += 1,
+                    2 => other.steam_root.push("other"), 3 => other.media_root.push("other"),
+                    4 => other.app += 1, 5 => other.path.set_file_name("other.mp4"),
+                    _ => other.stamp.1 += 1,
+                }
+                assert_eq!(receipt.status(&other, 4, now, || panic!("wrong source")), None);
+            }
+            let expected = sent.unwrap_or(Outcome::Unconfirmed);
+            assert_eq!(receipt.status(&back, 4, now, || true), Some((11, Some(expected))));
+            receipt.notice(10, 4); // stale presentation of a different job
+            assert!(receipt.carry(now));
+            receipt.notice(11, 4);
+            assert_eq!(receipt.status(&back, 4, now, || true), Some((11, Some(expected))));
+            assert_eq!(receipt.status(&back, 5, now, || true), None);
+            assert!(!receipt.carry(now));
+            assert_eq!(receipt.status(&back, 4, receipt.expires, || panic!("expired")), None);
+            assert!(!permit.claim());
+            assert_eq!(calls, 1);
+        }
+        let permit = Permit::new();
+        permit.pulse();
+        let mut stage = Stage::Finished(Outcome::Cancelled);
+        assert!(ClaimedReturn::detach(&recording_key(), 3, &permit, &mut stage, false, now).is_none());
+        assert!(!permit.claim()); // revoked before CLAIM: nothing can publish or reappear
     }
 
     #[test]
