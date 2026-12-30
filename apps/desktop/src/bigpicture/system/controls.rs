@@ -928,7 +928,7 @@ pub struct Controls {
     pub saved_wifi: Vec<SavedWifiNetwork>,
     pub wifi_detail: Option<WifiConnectionDetail>,
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
-    scoped_wifi_readback: Option<ScopedWifiReadback>,
+    scoped_wifi_readback: Option<(ScopedWifiReadback, Instant)>,
     ethernet_readback: Option<EthernetReadback>,
     default_route_interfaces: [DefaultRoute<String>; 2],
     connected_details_association: Option<(String, u64)>,
@@ -1287,7 +1287,15 @@ impl Controls {
 
     /// AP, address families and proxy are one fresh publication, not joined by SSID.
     pub(crate) fn scoped_wifi_readback(&self) -> Option<&ScopedWifiReadback> {
+        self.scoped_wifi_readback.as_ref().map(|(group, _)| group)
+    }
+
+    /// The page's visit floor further restricts the already admitted group.
+    /// This is the start of the worker observation, not receipt delivery.
+    pub(crate) fn scoped_wifi_readback_after(&self, opened: Instant) -> Option<&ScopedWifiReadback> {
         self.scoped_wifi_readback.as_ref()
+            .filter(|(_, sampled_at)| *sampled_at > opened)
+            .map(|(group, _)| group)
     }
 
     /// Only a confirmed idle radio can be toggled; queue_radio and its
@@ -5230,7 +5238,7 @@ impl State {
                         && self.wifi_route_floor.is_none_or(|floor| stamp.follows(floor))
                         && self.network_details_wake_floor.is_none_or(|floor| stamp.new_detail_after(floor))
                 })
-                .map(|(group, _)| group.clone());
+                .map(|(group, stamp)| (group.clone(), stamp.at));
             state.wifi_network_details = self.report.wifi.as_ref()
                 .and_then(|snap| snap.scoped_details.as_ref())
                 .filter(|(_, at)| now.saturating_duration_since(*at) < WIFI_DETAIL_VALID)
@@ -6853,6 +6861,26 @@ impl SystemMonitor {
         s.report.wifi_route_details = readback.map(|group| (group, stamp));
         s.network_details_at = Some(at);
         s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces.map(DefaultRoute::from), stamp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_offline_wifi_details(
+        &self, generation: u64, started: Instant, delivered: Instant,
+        group: Option<ScopedWifiReadback>, wired: Option<EthernetReadback>,
+    ) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.network_generation = s.network_generation.max(generation);
+        let stamp = NetworkObservation { generation, at: started };
+        let job = Job { read_wifi: true, read_ethernet: wired.is_some(),
+            network_generation: generation, ..Job::default() };
+        let report = Report {
+            network_generation: generation,
+            wifi_route_details: group.map(|group| (group, stamp)),
+            wifi_read_finished: Some(delivered),
+            ethernet_readback: wired.map(|wired| (Some(wired), stamp)),
+            ..Default::default()
+        };
+        s.complete_job(job, report, None);
     }
 
     #[cfg(test)]
