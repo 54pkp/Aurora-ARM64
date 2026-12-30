@@ -98,6 +98,8 @@ pub(super) struct ViewLayoutSnapshot {
     pad_input: bool,
     browse_available: bool,
     local_buttons: Option<LocalView>,
+    // Passive name from the current device observation, never a layout witness.
+    observed_device: Option<String>,
     // Actual parsed saved explicit source only. Never a resolved/runtime
     // receipt, and never a Desktop or Auto/Workshop substitution.
     preview_document: Option<DocumentView>,
@@ -298,11 +300,10 @@ impl DocumentView {
             preset_keys.push(None);
             groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: overrides });
         }
-        if groups.is_empty() {
-            gamepad_groups.push(0);
-            preset_keys.push(None);
-            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: Vec::new() });
-        }
+        // An empty document (e.g. the built-in Gamepad file has no explicit
+        // overrides) does not attest any preset or effective base binding.
+        // Keep a real explicitly declared empty preset, but do not synthesize
+        // an empty Mappings group that would suppress Browse and imply a layout.
         let desktop_group = match desktop_candidates.as_slice() {
             [(index, true)] => Some(*index),
             _ => None,
@@ -338,6 +339,15 @@ impl DocumentView {
 pub(super) fn explicit_preview_choice(choice: &BindingChoice) -> bool {
     use client::{BindingChoice::*, TemplateChoice};
     matches!(choice, Custom(_) | Community(_) | LocalFile(_) | Template(TemplateChoice::Installed(_)))
+}
+
+// A supplied built-in preview must equal the actual compiled-in document.
+// Never accept an editor cache, invented default, or same-title VDF as that
+// source. This uses the existing enum-only read (no root/account/file lookup).
+pub(super) fn exact_preview_document(choice: &BindingChoice, doc: &LayoutDocument, game: model::AppId) -> bool {
+    explicit_preview_choice(choice) || matches!(choice, BindingChoice::Template(client::TemplateChoice::BuiltIn(_)))
+        && client::binding_document(choice, std::path::Path::new(""), 0, game)
+            .is_some_and(|builtin| builtin.write() == doc.write())
 }
 
 fn gyro_mode_caption(mode:ScopedGyroMode)->&'static str{
@@ -395,8 +405,8 @@ impl ViewLayoutSnapshot {
                 .map_or_else(|| selected_source.to_owned(),
                     |name| format!("{selected_source} · {name}"))
         });
-        let preview_source = preview_document.filter(|_| resolved_document.is_none()
-            && explicit_preview_choice(saved_choice));
+        let preview_source = preview_document.filter(|doc| resolved_document.is_none()
+            && exact_preview_document(saved_choice, doc, id));
         let preview_projection = preview_source.map(DocumentView::from_document).filter(|preview|
             preview.gamepad_groups.iter().any(|&idx| preview.groups.get(idx)
                 .is_some_and(|group| group.mapping_uncertain || !group.bindings.is_empty())));
@@ -413,6 +423,7 @@ impl ViewLayoutSnapshot {
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
             resolved_digest, saved_gyro:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
             rear_device:None, rear_retired:false, pad_input:false, browse_available:false, local_buttons:None,
+            observed_device:None,
             preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
@@ -494,7 +505,7 @@ impl ViewLayoutSnapshot {
             }
         }
 
-        if resolved_document.is_none() && local_doc.is_some() && out.preview_document.is_none() {
+        if resolved_document.is_none() && preview_source.is_some() && out.preview_document.is_none() {
             // Unprojectable/legacy preview stays an explicitly labeled text
             // fallback. A real selectable group uses its own command rows
             // instead of flattening every other action set beneath it.
@@ -634,6 +645,7 @@ impl ViewLayoutSnapshot {
             (Some(super::ReadState::Checking),_) => t!("Checking layout"),
             (Some(super::ReadState::Missing | super::ReadState::Ready),ViewSurface::Desktop) => t!("No desktop mapping"),
             (Some(super::ReadState::Missing),ViewSurface::Gamepad) => t!("No source layout"),
+            (Some(super::ReadState::Ready),ViewSurface::Gamepad) if self.document.is_some() => t!("No binding"),
             _ => super::layout_unresolved(),
         }
     }
@@ -650,6 +662,13 @@ impl ViewLayoutSnapshot {
     }
 
     pub(super) fn set_local_buttons(&mut self, value: Option<LocalView>) { self.local_buttons = value; }
+
+    pub(super) fn set_observed_device(&mut self, value: Option<&str>) {
+        // This is metadata only, never part of current source/owner proof.
+        // Bound the displayed name and remove control/directional markers.
+        self.observed_device = value.and_then(metadata_caption).map(|label|
+            label.chars().take(96).collect::<String>());
+    }
 
     fn may_show_local_buttons(&self, selection: ViewSelection) -> bool {
         selection.surface == ViewSurface::Gamepad && self.choice == BindingChoice::Auto
@@ -1288,6 +1307,40 @@ fn paint_local_schematic(ui: &Ui, left: f32, top: f32, width: f32, s: f32, group
     bottom
 }
 
+// Missing source has a non-actionable overview, not a simulated mapping.
+// It follows the actual compact Back/Browse controls so their hit positions,
+// witness/retirement behavior and shoulder navigation remain unchanged.
+fn paint_unmapped_overview(ui: &Ui, left: f32, top: f32, width: f32, s: f32,
+    selection: ViewSelection, observed: Option<&str>) -> f32 {
+    if width < 2.0 { return top; }
+    let gap = (12.0*s).min(width*0.05).max(1.0);
+    let card_w = (536.0*s).min(width).max(1.0);
+    let x = left + (width-card_w)*0.5;
+    let p = ui.painter();
+    let title = t!("Controller");
+    let name = observed.unwrap_or(t!("Unavailable"));
+    let inner_w = (card_w-2.0*gap).max(1.0);
+    let title_g = cfg_paint::summary_text(p,title,inner_w,18.0*s,SpPalette::HIGH_EMPHASIS);
+    let name_g = cfg_paint::summary_text(p,name,inner_w,15.0*s,SpPalette::GREYNEUTRAL_12);
+    let head_h = title_g.size().y + name_g.size().y + 3.0*gap;
+    let diagram_w = (card_w*0.78).min(400.0*s).max(1.0);
+    let diagram = Rect::from_min_size(pos2(x+(card_w-diagram_w)*0.5,top+head_h),
+        vec2(diagram_w,diagram_w*0.47));
+    let card = Rect::from_min_max(pos2(x,top),pos2(x+card_w,diagram.bottom()+gap));
+    let clipped = p.with_clip_rect(ui.clip_rect().intersect(card));
+    clipped.rect_filled(card,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
+    let title_ink = paint::line_galley(&clipped,pos2(card.center().x,top+gap+title_g.size().y*0.5),
+        egui::Align2::CENTER_CENTER,title,title_g.clone(),SpPalette::HIGH_EMPHASIS);
+    let name_ink = paint::line_galley(&clipped,pos2(card.center().x,top+2.0*gap+title_g.size().y+name_g.size().y*0.5),
+        egui::Align2::CENTER_CENTER,name,name_g,SpPalette::GREYNEUTRAL_12);
+    view_device::paint_unmapped(&clipped,diagram,selection.surface==ViewSurface::Desktop);
+    // The illustration is passive, so only actual readable text can
+    // obstruct the notice. Do not consume right-side toast space with a
+    // fictitious control footprint.
+    protect_view_binding_paint(ui,[title_ink,name_ink],clipped.clip_rect());
+    card.bottom()
+}
+
 fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) -> f32 {
     paint_document_diagram_focused(ui, rect, scale, device, group, None)
 }
@@ -1566,12 +1619,18 @@ pub(super) fn draw_selected(
     let group = rear.as_ref().or(source_group);
     let preview_identity = snapshot.preview_identity.as_ref().filter(|_| selection.surface == ViewSurface::Gamepad);
     let mut status = if let Some(identity) = preview_identity {
-        format!("{}\n{identity}", t!("Preview only. No settings will be written."))
+        let preview = format!("{}\n{identity}", t!("Preview only. No settings will be written."));
+        if source_group.is_none() { format!("{preview}\n{}",t!("No mappings to preview.")) } else { preview }
     } else if source_group.is_some() {
         let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
         if let Some(identity)=snapshot.resolved_identity.as_ref() {
             format!("{status}\n{identity}")
         } else { status }
+    } else if selection.surface == ViewSurface::Gamepad && let Some(identity)=snapshot.resolved_identity.as_ref() {
+        // Parsed, exact source with no group is known metadata, not a proven
+        // mapped controller. Keep provenance and explicitly missing bindings.
+        format!("{}  {}\n{}\n{}",t!("Read-only"),snapshot.unresolved_caption(selection.surface),
+            t!("Saved layout. Runtime bindings not verified."),identity)
     } else if rear.is_some() {
         format!("{} · {}\n{}",t!("Read-only"),snapshot.unresolved_caption(selection.surface),
             t!("Saved layout. Runtime bindings not verified."))
@@ -1654,6 +1713,12 @@ pub(super) fn draw_selected(
             } else {
                 y=paint_local_schematic(ui,left,y,width,s,&local_group)+gap;
             }
+        } else {
+            // Even when the SDL mapping proof is absent, both surfaces have a
+            // real, explanatory body. Only the current passive device name is
+            // eligible here, with a neutral outline carrying no key/action.
+            y=paint_unmapped_overview(ui,left,y,width,s,selection,
+                snapshot.observed_device.as_deref())+gap;
         }
     } else {
         // One short source-kind cue above actual mapping, no duplicate
@@ -1797,6 +1862,86 @@ mod tests {
         "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
     }"#;
 
+
+    #[test]
+    fn m27i_exact_builtin_overrides_but_no_invented_default_or_desktop() {
+        let scope=visit();
+        let gamepad=ViewSelection::default();
+        let desktop=ViewSelection{surface:ViewSurface::Desktop,group:0};
+        let empty_choice=BindingChoice::Template(TemplateChoice::BuiltIn(BuiltInTemplate::Gamepad));
+        let empty=client::binding_document(&empty_choice,std::path::Path::new(""),0,scope.visit.game).unwrap();
+        let mut sheet=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&empty_choice,
+            Some(&empty),None,None,None,"en").unwrap();
+        sheet.set_source_read(Some(super::super::ReadState::Ready));
+        sheet.set_browse_available(true);
+        assert!(sheet.resolved_identity.is_some());
+        assert_eq!(sheet.unresolved_caption(gamepad.surface),t!("No binding"));
+        assert!(!sheet.has_source_mapping(gamepad) && !sheet.has_source_mapping(desktop));
+        assert!(sheet.can_browse(gamepad) && sheet.can_browse(desktop));
+        assert_eq!(sheet.group_count(gamepad),0);
+        let choice=BindingChoice::Template(TemplateChoice::BuiltIn(BuiltInTemplate::Keyboard));
+        let doc=client::binding_document(&choice,std::path::Path::new(""),0,scope.visit.game).unwrap();
+        let preview=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,None,
+            Some(&doc),None,None,"en").unwrap();
+        assert!(preview.resolved_identity.is_none() && preview.resolved_digest.is_none());
+        assert!(preview.preview_identity.is_some() && preview.has_source_mapping(gamepad));
+        assert!(!preview.has_source_mapping(desktop));
+        let group=preview.displayed_document(gamepad).unwrap().group(gamepad).unwrap();
+        assert!(group.bindings.iter().any(|b|b.control==Some(Control::A)&&
+            b.label==Output::parse("key_press SPACE").unwrap().display_label()));
+        let forged=LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let rejected=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,None,
+            Some(&forged),None,None,"en").unwrap();
+        assert!(rejected.preview_identity.is_none() && rejected.preview_document.is_none());
+        assert!(rejected.details.is_empty());
+        let auto=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&BindingChoice::Auto,
+            None,Some(&doc),None,None,"en").unwrap();
+        assert!(!auto.has_source_mapping(gamepad) && auto.preview_identity.is_none());
+    }
+
+    #[test]
+    fn m27i_missing_body_is_passive_and_current_name_retires_across_surfaces() {
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let mut sheet=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        sheet.set_browse_available(true);
+        for (width,scale) in [(1788.0,1.38),(620.0,1.5),(304.0,2.07)] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+20.0,1600.0));
+            for (state, name) in [(super::super::ReadState::Checking,None),
+                (super::super::ReadState::Missing,Some("Current observed controller")),
+                (super::super::ReadState::Failed,None)] {
+                sheet.set_source_read(Some(state));
+                sheet.set_observed_device(name);
+                for surface in [ViewSurface::Gamepad,ViewSurface::Desktop] {
+                    let selection=ViewSelection{surface,group:0};
+                    let mut focus=Focus::default();
+                    focus.current=Some(scope.surface_id(surface));
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                        focus.begin(ui,None,false);
+                        let (height,intent)=draw_selected(ui,&mut focus,10.0,40.0,width,scale,scope,
+                            &sheet,&choice,selection,false,true);
+                        assert_eq!(intent,None);
+                        assert!(height>150.0,"the unavailable body must be real, not only the tiny tabs");
+                        assert!(focus.exists(scope.back_id()));
+                        assert_eq!(focus.exists(scope.browse_id()),state!=super::super::ReadState::Checking);
+                        assert!(!focus.exists(scope.key(1)),"empty overview never fabricates an actionable binding");
+                    });
+                    out.textures_delta.clear();
+                    let has=|wanted:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
+                        egui::Shape::Text(t) if t.galley.text().contains(wanted)));
+                    assert!(has(t!("Controller")));
+                    assert_eq!(has("Current observed controller"),name.is_some());
+                    assert!(has(sheet.unresolved_caption(surface)));
+                    assert!(!has(t!("Face Buttons")) && !has(t!("Unassigned")));
+                }
+            }
+        }
+        sheet.set_observed_device(Some("Old device"));
+        sheet.set_observed_device(None);
+        assert!(sheet.observed_device.is_none());
+    }
 
     #[test]
     fn w52_native_layout_only_after_auto_missing_never_desktop_saved_or_preview() {
