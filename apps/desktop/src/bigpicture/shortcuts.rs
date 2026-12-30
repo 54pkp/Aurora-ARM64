@@ -569,27 +569,85 @@ fn program_home() -> Option<PathBuf> {
     std::env::var_os(key).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
-fn program_roots() -> Vec<PathBuf> {
-    let mut candidates: Vec<_> = program_home().into_iter().collect();
-    if cfg!(target_os="linux") { candidates.extend(["/run/media", "/mnt", "/opt"].map(PathBuf::from)); }
-    let mut result = Vec::new();
-    for path in candidates {
-        if !path.is_absolute() || is_denied_cover_path(&path) || path.ancestors().any(|a|
-            std::fs::symlink_metadata(a).map_or(true, |m| local::is_symlink_or_reparse(&m))) { continue; }
-        if let Ok(root) = std::fs::canonicalize(&path)
-            && root.parent().is_some() && root.is_dir() && !is_denied_cover_path(&root)
-            && !result.contains(&root) { result.push(root); }
+/// Bounded catalog scan budgets so large or slow directories cannot stall the
+/// UI thread or exhaust memory.
+const PROGRAM_SCAN_MAX_ENTRIES: usize = 2048;
+const PROGRAM_SCAN_MAX_ROWS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgramScanLimits {
+    max_entries: usize,
+    max_rows: usize,
+}
+
+impl Default for ProgramScanLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: PROGRAM_SCAN_MAX_ENTRIES,
+            max_rows: PROGRAM_SCAN_MAX_ROWS,
+        }
     }
-    result
+}
+
+static NEXT_PROGRAM_BROWSER_INSTANCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_program_browser_instance() -> u64 {
+    NEXT_PROGRAM_BROWSER_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn default_installed_catalogs() -> Option<Vec<PathBuf>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    // User entries shadow same-id system entries, including Hidden=true tombstones.
+    let mut catalogs: Vec<_> = program_home()
+        .map(|p| p.join(".local/share/applications"))
+        .into_iter()
+        .collect();
+    catalogs.extend(
+        ["/usr/share/applications", "/var/lib/flatpak/exports/share/applications"]
+            .map(PathBuf::from),
+    );
+    Some(catalogs)
+}
+
+enum ProgramPathCheck {
+    Valid(PathBuf),
+    Excluded,
+    IoError,
+}
+
+fn program_file_path_classified(path: &Path, root: &Path) -> ProgramPathCheck {
+    if !path.is_absolute()
+        || !path.starts_with(root)
+        || is_denied_cover_path(path)
+        || in_private_cover_store(path)
+    {
+        return ProgramPathCheck::Excluded;
+    }
+    for ancestor in path.ancestors().take_while(|a| a.starts_with(root)) {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if local::is_symlink_or_reparse(&meta) => return ProgramPathCheck::Excluded,
+            Ok(_) => {}
+            Err(_) => return ProgramPathCheck::IoError,
+        }
+    }
+    let canon = match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(_) => return ProgramPathCheck::IoError,
+    };
+    if !canon.starts_with(root) || is_denied_cover_path(&canon) || in_private_cover_store(&canon) {
+        return ProgramPathCheck::Excluded;
+    }
+    ProgramPathCheck::Valid(canon)
 }
 
 fn program_file_path(path: &Path, root: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || !path.starts_with(root) || is_denied_cover_path(path) || in_private_cover_store(path) { return None; }
-    let canon = std::fs::canonicalize(path).ok()?;
-    if !canon.starts_with(root) || is_denied_cover_path(&canon) || in_private_cover_store(&canon)
-        || path.ancestors().take_while(|a| a.starts_with(root)).any(|p|
-            std::fs::symlink_metadata(p).map_or(true, |m| local::is_symlink_or_reparse(&m))) { return None; }
-    Some(canon)
+    match program_file_path_classified(path, root) {
+        ProgramPathCheck::Valid(canon) => Some(canon),
+        ProgramPathCheck::Excluded | ProgramPathCheck::IoError => None,
+    }
 }
 
 fn program_file_type(path: &Path, meta: &std::fs::Metadata) -> bool {
@@ -602,30 +660,144 @@ fn program_file_type(path: &Path, meta: &std::fs::Metadata) -> bool {
     { false }
 }
 
-fn load_desktop(path: &Path) -> Option<DesktopProgram> {
+// Bind a listed program row to the exact file version (and parsed `.desktop`
+// definition/digest) observed when the snapshot was captured. Reopening by
+// path alone would let a same-name replacement inherit the old label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgramSourceVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    object: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl ProgramSourceVersion {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        if !meta.is_file() || local::is_symlink_or_reparse(meta) {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            object: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        })
+    }
+}
+
+enum DesktopLoadOutcome {
+    Loaded(DesktopProgram, ProgramSourceVersion, [u8; 32]),
+    Skipped,
+    IoError,
+}
+
+fn load_desktop_outcome(path: &Path) -> DesktopLoadOutcome {
     // The caller has validated the canonical target. Never read a stream,
     // device or unbounded file, including if a file was swapped after listing.
     const MAX: u64 = 128 * 1024;
-    if !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return DesktopLoadOutcome::IoError,
+    };
+    if !sym_meta.is_file() || local::is_symlink_or_reparse(&sym_meta) {
+        return DesktopLoadOutcome::Skipped;
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os="linux")]
-    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); }
-    let f = opts.open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX { return None; }
-    let mut raw = String::new();
-    f.take(MAX + 1).read_to_string(&mut raw).ok()?;
-    if raw.len() > MAX as usize { return None; }
-    let mut app = parse_desktop_program(&raw)?;
-    // Preserve symlink spelling for multicall binaries; validate both names.
-    let valid = |p: &Path| p.is_absolute() && !is_denied_cover_path(p)
-        && std::fs::canonicalize(p).is_ok_and(|real| !is_denied_cover_path(&real) && real.is_file());
-    if !app.exe.is_absolute() {
-        app.exe = std::env::split_paths(&std::env::var_os("PATH")?).filter(|d| d.is_absolute())
-            .map(|d| d.join(&app.exe)).find(|p| valid(p))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    valid(&app.exe).then_some(app)
+    let mut f = match opts.open(path) {
+        Ok(file) => file,
+        Err(_) => return DesktopLoadOutcome::IoError,
+    };
+    let meta = match f.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return DesktopLoadOutcome::IoError,
+    };
+    if !meta.is_file() || meta.len() > MAX {
+        return DesktopLoadOutcome::Skipped;
+    }
+    let Some(version) = ProgramSourceVersion::of(&meta) else {
+        return DesktopLoadOutcome::IoError;
+    };
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(16 * 1024));
+    if (&mut f).take(MAX + 1).read_to_end(&mut bytes).is_err() {
+        return DesktopLoadOutcome::IoError;
+    }
+    if bytes.len() > MAX as usize {
+        return DesktopLoadOutcome::Skipped;
+    }
+    let after = f.metadata().ok().as_ref().and_then(ProgramSourceVersion::of);
+    let at_path = std::fs::symlink_metadata(path)
+        .ok()
+        .as_ref()
+        .and_then(ProgramSourceVersion::of);
+    if bytes.len() as u64 != version.len || after != Some(version) || at_path != Some(version) {
+        return DesktopLoadOutcome::IoError;
+    }
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return DesktopLoadOutcome::Skipped;
+    };
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(Sha256::digest(raw.as_bytes()).as_slice());
+    let Some(mut app) = parse_desktop_program(&raw) else {
+        return DesktopLoadOutcome::Skipped;
+    };
+    // Preserve symlink spelling for multicall binaries; validate both names.
+    let valid = |p: &Path| {
+        p.is_absolute()
+            && !is_denied_cover_path(p)
+            && std::fs::canonicalize(p).is_ok_and(|real| !is_denied_cover_path(&real) && real.is_file())
+    };
+    if !app.exe.is_absolute() {
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return DesktopLoadOutcome::Skipped;
+        };
+        let Some(found) = std::env::split_paths(&path_var)
+            .filter(|d| d.is_absolute())
+            .map(|d| d.join(&app.exe))
+            .find(|p| valid(p))
+        else {
+            return DesktopLoadOutcome::Skipped;
+        };
+        app.exe = found;
+    }
+    if valid(&app.exe) {
+        DesktopLoadOutcome::Loaded(app, version, hash)
+    } else {
+        DesktopLoadOutcome::Skipped
+    }
+}
+
+fn load_desktop(path: &Path) -> Option<DesktopProgram> {
+    match load_desktop_outcome(path) {
+        DesktopLoadOutcome::Loaded(app, _, _) => Some(app),
+        DesktopLoadOutcome::Skipped | DesktopLoadOutcome::IoError => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgramItemProof {
+    resolved_path: PathBuf,
+    program: DesktopProgram,
+    version: ProgramSourceVersion,
+    desktop_sha256: Option<[u8; 32]>,
+    shadowing_catalogs: Vec<PathBuf>,
+}
+
+enum ProgramItemLoad {
+    Loaded(ProgramItemProof),
+    Skipped,
+    IoError,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -639,6 +811,101 @@ impl ProgramSource {
         match self {
             Self::File { path, .. } => path,
             Self::Installed { entry, .. } => entry,
+        }
+    }
+
+    fn load_proof(&self, shadowing_catalogs: &[PathBuf]) -> ProgramItemLoad {
+        match self {
+            Self::File { root, path } => {
+                let canon = match program_file_path_classified(path, root) {
+                    ProgramPathCheck::Valid(canon) => canon,
+                    ProgramPathCheck::Excluded => return ProgramItemLoad::Skipped,
+                    ProgramPathCheck::IoError => return ProgramItemLoad::IoError,
+                };
+                if canon.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop")) {
+                    return match load_desktop_outcome(&canon) {
+                        DesktopLoadOutcome::Loaded(program, version, hash) => {
+                            ProgramItemLoad::Loaded(ProgramItemProof {
+                                resolved_path: canon,
+                                program,
+                                version,
+                                desktop_sha256: Some(hash),
+                                shadowing_catalogs: Vec::new(),
+                            })
+                        }
+                        DesktopLoadOutcome::Skipped => ProgramItemLoad::Skipped,
+                        DesktopLoadOutcome::IoError => ProgramItemLoad::IoError,
+                    };
+                }
+                let meta = match std::fs::symlink_metadata(&canon) {
+                    Ok(meta) => meta,
+                    Err(_) => return ProgramItemLoad::IoError,
+                };
+                if !program_file_type(&canon, &meta) {
+                    return ProgramItemLoad::Skipped;
+                }
+                let Some(version) = ProgramSourceVersion::of(&meta) else {
+                    return ProgramItemLoad::IoError;
+                };
+                let Some(stem) = canon.file_stem().and_then(|s| s.to_str()) else {
+                    return ProgramItemLoad::Skipped;
+                };
+                ProgramItemLoad::Loaded(ProgramItemProof {
+                    resolved_path: canon.clone(),
+                    program: DesktopProgram {
+                        name: stem.to_owned(),
+                        exe: canon,
+                        args: vec![],
+                    },
+                    version,
+                    desktop_sha256: None,
+                    shadowing_catalogs: Vec::new(),
+                })
+            }
+            Self::Installed { catalog, entry } => {
+                if entry.parent() != Some(catalog)
+                    || !entry.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop"))
+                {
+                    return ProgramItemLoad::Skipped;
+                }
+                if !shadowing_catalogs.is_empty() {
+                    let Some(file_name) = entry.file_name() else {
+                        return ProgramItemLoad::Skipped;
+                    };
+                    let shadowed = shadowing_catalogs.iter().any(|higher| {
+                        !matches!(
+                            std::fs::symlink_metadata(higher.join(file_name)),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                    });
+                    if shadowed {
+                        return ProgramItemLoad::Skipped;
+                    }
+                }
+                // Flatpak exports use symlinks to the application checkout.
+                let path = match std::fs::canonicalize(entry) {
+                    Ok(path) => path,
+                    Err(_) => return ProgramItemLoad::IoError,
+                };
+                let flatpak = catalog == Path::new("/var/lib/flatpak/exports/share/applications")
+                    && path.starts_with("/var/lib/flatpak/app");
+                if (!flatpak && !path.starts_with(catalog)) || is_denied_cover_path(&path) {
+                    return ProgramItemLoad::Skipped;
+                }
+                match load_desktop_outcome(&path) {
+                    DesktopLoadOutcome::Loaded(program, version, hash) => {
+                        ProgramItemLoad::Loaded(ProgramItemProof {
+                            resolved_path: path,
+                            program,
+                            version,
+                            desktop_sha256: Some(hash),
+                            shadowing_catalogs: shadowing_catalogs.to_vec(),
+                        })
+                    }
+                    DesktopLoadOutcome::Skipped => ProgramItemLoad::Skipped,
+                    DesktopLoadOutcome::IoError => ProgramItemLoad::IoError,
+                }
+            }
         }
     }
 
@@ -663,6 +930,15 @@ impl ProgramSource {
     }
 }
 
+impl ProgramItemProof {
+    fn verify(&self, source: &ProgramSource) -> Option<DesktopProgram> {
+        match source.load_proof(&self.shadowing_catalogs) {
+            ProgramItemLoad::Loaded(fresh) if fresh == *self => Some(fresh.program),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProgramRow { Folder(PathBuf), Item(ProgramSource) }
 
@@ -679,6 +955,7 @@ fn program_entry_id(instance: u64, revision: u64, row: &ProgramRow) -> Id {
     Id::unique(("bp-program-entry", instance, revision, row))
 }
 
+#[cfg(test)]
 fn order_program_rows(rows: &mut [(String, ProgramRow)]) -> Vec<Option<(String, String)>> {
     let is_item = |row: &ProgramRow| matches!(row, ProgramRow::Item(_));
     rows.sort_by_cached_key(|(name, row)| (is_item(row), name.to_lowercase(), row.path().to_path_buf()));
@@ -701,79 +978,787 @@ fn order_program_rows(rows: &mut [(String, ProgramRow)]) -> Vec<Option<(String, 
     titles
 }
 
-struct ProgramBrowser {
-    installed: bool,
-    roots: Vec<PathBuf>,
-    directory: Option<(PathBuf, PathBuf)>, // (active root, directory), None = listed roots.
-    rows: Vec<(String, ProgramRow)>,
-    disambiguated: Vec<Option<(String, String)>>,
+fn order_program_entries(entries: &mut [ProgramEntry]) -> Vec<Option<(String, String)>> {
+    let is_item = |row: &ProgramRow| matches!(row, ProgramRow::Item(_));
+    entries.sort_by_cached_key(|entry| (
+        is_item(&entry.row),
+        entry.name.to_lowercase(),
+        entry.row.path().to_path_buf(),
+    ));
+    let mut titles = Vec::with_capacity(entries.len());
+    for group in entries.chunk_by(|a, b|
+        is_item(&a.row) == is_item(&b.row) && same_display_name(&a.name, &b.name))
+    {
+        for (i, entry) in group.iter().enumerate() {
+            titles.push((group.len() > 1).then(|| {
+                let source = entry.row.path().file_name().and_then(|name| name.to_str())
+                    .filter(|name| !name.chars().any(char::is_control))
+                    .unwrap_or_default();
+                (format!("#{} · {}", i + 1, entry.name), source.to_owned())
+            }));
+        }
+    }
+    titles
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProgramCatalogTarget {
+    Installed { catalogs: Option<Vec<PathBuf>> },
+    Roots { custom: Option<Vec<PathBuf>> },
+    Directory { root: PathBuf, dir: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramSnapshotStatus {
+    /// Complete scan finished with zero errors and zero matching entries.
+    Empty,
+    /// Complete scan finished with zero errors and at least one entry.
+    Ready,
+    /// Bounded scan stopped at the configured limit and/or encountered I/O errors.
+    Incomplete { truncated: bool, errors: usize },
+    /// Root, directory, or catalog is missing, unreadable, invalid, or unsupported.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramEmptyState {
+    Loading,
+    Empty,
+    Unavailable,
+    Incomplete,
+}
+
+impl ProgramEmptyState {
+    fn presentation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Loading => (icons::REFRESH, t!("Loading…")),
+            Self::Empty => (icons::FOLDER, t!("No results")),
+            Self::Unavailable => (icons::WARNING, t!("Unavailable")),
+            Self::Incomplete => (icons::WARNING, t!("Incomplete")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgramRowGestureTarget {
     instance: u64,
     revision: u64,
+    row: ProgramRow,
+    proof: Option<ProgramItemProof>,
+}
+
+#[derive(Clone)]
+struct ProgramEntry {
+    name: String,
+    row: ProgramRow,
+    proof: Option<ProgramItemProof>,
+    gesture: Option<PickerGesture<ProgramRowGestureTarget>>,
+}
+
+struct ProgramScanResult {
+    instance: u64,
+    revision: u64,
+    target: ProgramCatalogTarget,
+    status: ProgramSnapshotStatus,
+    discovered_roots: Option<Vec<PathBuf>>,
+    entries: Vec<ProgramEntry>,
+    disambiguated: Vec<Option<(String, String)>>,
+}
+
+struct ProgramSnapshot {
+    instance: u64,
+    revision: u64,
+    target: ProgramCatalogTarget,
+    status: ProgramSnapshotStatus,
+    entries: Vec<ProgramEntry>,
+    disambiguated: Vec<Option<(String, String)>>,
+}
+
+struct PendingProgramScan {
+    instance: u64,
+    revision: u64,
+    target: ProgramCatalogTarget,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: std::sync::Arc<std::sync::Mutex<Option<ProgramScanResult>>>,
+}
+
+impl Drop for PendingProgramScan {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+enum ProgramScanDriver {
+    Async(tokio::runtime::Handle, egui::Context),
+    #[cfg(test)]
+    Sync,
+    #[cfg(test)]
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramFocusOutcome {
+    Preserved(Id),
+    Fallback(Id),
+}
+
+fn scan_program_catalog(
+    instance: u64,
+    revision: u64,
+    target: ProgramCatalogTarget,
+    limits: ProgramScanLimits,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<ProgramScanResult> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut entries: Vec<ProgramEntry> = Vec::new();
+    let mut discovered_roots: Option<Vec<PathBuf>> = None;
+    let status = match &target {
+        ProgramCatalogTarget::Installed { catalogs } => {
+            let Some(catalogs) = catalogs.as_ref().filter(|list| !list.is_empty()) else {
+                return Some(ProgramScanResult {
+                    instance,
+                    revision,
+                    target,
+                    status: ProgramSnapshotStatus::Unavailable,
+                    discovered_roots: None,
+                    entries: Vec::new(),
+                    disambiguated: Vec::new(),
+                });
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut readable_catalogs = 0usize;
+            let mut errors = 0usize;
+            let mut inspected = 0usize;
+            let mut truncated = false;
+            for (catalog_idx, catalog) in catalogs.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                if !catalog.is_absolute() || is_denied_cover_path(catalog) {
+                    errors += 1;
+                    continue;
+                }
+                match std::fs::symlink_metadata(catalog) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => {
+                        errors += 1;
+                        continue;
+                    }
+                }
+                if std::fs::canonicalize(catalog).ok().as_ref() != Some(catalog) {
+                    errors += 1;
+                    continue;
+                }
+                let files = match std::fs::read_dir(catalog) {
+                    Ok(rd) => {
+                        readable_catalogs += 1;
+                        rd
+                    }
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let shadowing = &catalogs[..catalog_idx];
+                for entry_res in files {
+                    if cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    if inspected >= limits.max_entries {
+                        truncated = true;
+                        break;
+                    }
+                    inspected += 1;
+                    let e = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => {
+                            errors += 1;
+                            continue;
+                        }
+                    };
+                    let path = e.path();
+                    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop"))
+                        || !seen.insert(e.file_name())
+                    {
+                        continue;
+                    }
+                    let source = ProgramSource::Installed {
+                        catalog: catalog.clone(),
+                        entry: path,
+                    };
+                    match source.load_proof(shadowing) {
+                        ProgramItemLoad::Loaded(proof) => {
+                            if entries.len() >= limits.max_rows {
+                                truncated = true;
+                                break;
+                            }
+                            entries.push(ProgramEntry {
+                                name: proof.program.name.clone(),
+                                row: ProgramRow::Item(source),
+                                proof: Some(proof),
+                                gesture: None,
+                            });
+                        }
+                        ProgramItemLoad::Skipped => {}
+                        ProgramItemLoad::IoError => {
+                            errors += 1;
+                        }
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+            if readable_catalogs == 0 {
+                ProgramSnapshotStatus::Unavailable
+            } else if truncated || errors > 0 {
+                ProgramSnapshotStatus::Incomplete { truncated, errors }
+            } else if entries.is_empty() {
+                ProgramSnapshotStatus::Empty
+            } else {
+                ProgramSnapshotStatus::Ready
+            }
+        }
+        ProgramCatalogTarget::Directory { root, dir } => {
+            let valid = match program_file_path_classified(dir, root) {
+                ProgramPathCheck::Valid(valid) => valid,
+                ProgramPathCheck::Excluded | ProgramPathCheck::IoError => {
+                    return Some(ProgramScanResult {
+                        instance,
+                        revision,
+                        target,
+                        status: ProgramSnapshotStatus::Unavailable,
+                        discovered_roots: None,
+                        entries: Vec::new(),
+                        disambiguated: Vec::new(),
+                    });
+                }
+            };
+            let files = match std::fs::read_dir(&valid) {
+                Ok(rd) => rd,
+                Err(_) => {
+                    return Some(ProgramScanResult {
+                        instance,
+                        revision,
+                        target,
+                        status: ProgramSnapshotStatus::Unavailable,
+                        discovered_roots: None,
+                        entries: Vec::new(),
+                        disambiguated: Vec::new(),
+                    });
+                }
+            };
+            let mut errors = 0usize;
+            let mut inspected = 0usize;
+            let mut truncated = false;
+            for entry_res in files {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                if inspected >= limits.max_entries {
+                    truncated = true;
+                    break;
+                }
+                inspected += 1;
+                let e = match entry_res {
+                    Ok(e) => e,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.chars().any(char::is_control) {
+                    continue;
+                }
+                let path = match program_file_path_classified(&e.path(), root) {
+                    ProgramPathCheck::Valid(path) => path,
+                    ProgramPathCheck::Excluded => continue,
+                    ProgramPathCheck::IoError => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let meta = match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                if meta.is_dir() {
+                    if entries.len() >= limits.max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    entries.push(ProgramEntry {
+                        name,
+                        row: ProgramRow::Folder(path),
+                        proof: None,
+                        gesture: None,
+                    });
+                } else if program_file_type(&path, &meta) {
+                    let source = ProgramSource::File {
+                        root: root.clone(),
+                        path,
+                    };
+                    match source.load_proof(&[]) {
+                        ProgramItemLoad::Loaded(proof) => {
+                            if entries.len() >= limits.max_rows {
+                                truncated = true;
+                                break;
+                            }
+                            entries.push(ProgramEntry {
+                                name,
+                                row: ProgramRow::Item(source),
+                                proof: Some(proof),
+                                gesture: None,
+                            });
+                        }
+                        ProgramItemLoad::Skipped => {}
+                        ProgramItemLoad::IoError => {
+                            errors += 1;
+                        }
+                    }
+                }
+            }
+            if truncated || errors > 0 {
+                ProgramSnapshotStatus::Incomplete { truncated, errors }
+            } else if entries.is_empty() {
+                ProgramSnapshotStatus::Empty
+            } else {
+                ProgramSnapshotStatus::Ready
+            }
+        }
+        ProgramCatalogTarget::Roots { custom } => {
+            let (candidates, strict_missing) = match custom {
+                Some(list) => (list.clone(), true),
+                None => {
+                    let mut list: Vec<_> = program_home().into_iter().collect();
+                    if cfg!(target_os = "linux") {
+                        list.extend(["/run/media", "/mnt", "/opt"].map(PathBuf::from));
+                    }
+                    (list, false)
+                }
+            };
+            let mut valid_roots = Vec::new();
+            let mut errors = 0usize;
+            let mut truncated = false;
+            for path in candidates {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                if !path.is_absolute() || is_denied_cover_path(&path) {
+                    errors += 1;
+                    continue;
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Err(err) if !strict_missing && err.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                    Ok(meta) if local::is_symlink_or_reparse(&meta) || !meta.is_dir() => {
+                        if strict_missing {
+                            errors += 1;
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                if !strict_missing
+                    && path.ancestors().any(|a| {
+                        std::fs::symlink_metadata(a)
+                            .map_or(true, |m| local::is_symlink_or_reparse(&m))
+                    })
+                {
+                    errors += 1;
+                    continue;
+                }
+                let Ok(root) = std::fs::canonicalize(&path) else {
+                    errors += 1;
+                    continue;
+                };
+                if root.parent().is_none() || !root.is_dir() || is_denied_cover_path(&root) {
+                    errors += 1;
+                    continue;
+                }
+                if std::fs::read_dir(&root).is_err() {
+                    errors += 1;
+                    continue;
+                }
+                if !valid_roots.contains(&root) {
+                    if entries.len() >= limits.max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    entries.push(ProgramEntry {
+                        name: root.display().to_string(),
+                        row: ProgramRow::Folder(root.clone()),
+                        proof: None,
+                        gesture: None,
+                    });
+                    valid_roots.push(root);
+                }
+            }
+            discovered_roots = Some(valid_roots);
+            if entries.is_empty() {
+                ProgramSnapshotStatus::Unavailable
+            } else if truncated || errors > 0 {
+                ProgramSnapshotStatus::Incomplete { truncated, errors }
+            } else {
+                ProgramSnapshotStatus::Ready
+            }
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let disambiguated = order_program_entries(&mut entries);
+    Some(ProgramScanResult {
+        instance,
+        revision,
+        target,
+        status,
+        discovered_roots,
+        entries,
+        disambiguated,
+    })
+}
+
+struct ProgramBrowser {
+    installed: bool,
+    installed_catalogs: Option<Vec<PathBuf>>,
+    roots: Vec<PathBuf>,
+    roots_override: Option<Vec<PathBuf>>,
+    directory: Option<(PathBuf, PathBuf)>, // (active root, directory), None = listed roots.
+    snapshot: Option<ProgramSnapshot>,
+    pending: Option<PendingProgramScan>,
+    limits: ProgramScanLimits,
+    instance: u64,
+    revision: u64,
+    driver: ProgramScanDriver,
+    focused_row: Option<(ProgramRow, Option<ProgramItemProof>)>,
+    preserve_focus: Option<(ProgramRow, Option<ProgramItemProof>)>,
+    fallback_focus: Id,
+    pending_reveal: Option<Id>,
 }
 
 impl ProgramBrowser {
-    fn new(instance: u64) -> Self {
+    fn open(runtime: tokio::runtime::Handle, wake: egui::Context) -> Self {
+        let installed = cfg!(target_os = "linux");
         let mut this = Self {
-            installed: cfg!(target_os="linux"), roots: program_roots(), directory: None,
-            rows: vec![], disambiguated: vec![], instance, revision: 0,
+            installed,
+            installed_catalogs: default_installed_catalogs(),
+            roots: Vec::new(),
+            roots_override: None,
+            directory: None,
+            snapshot: None,
+            pending: None,
+            limits: ProgramScanLimits::default(),
+            instance: next_program_browser_instance(),
+            revision: 0,
+            driver: ProgramScanDriver::Async(runtime, wake),
+            focused_row: None,
+            preserve_focus: None,
+            fallback_focus: program_mode_id(installed),
+            pending_reveal: None,
         };
-        this.reload();
+        let _ = this.start_scan(false, program_mode_id(installed));
         this
     }
-    fn enter(&mut self, path: &Path) -> bool {
-        let root = if let Some((root, _)) = &self.directory { root } else {
-            let Some(root) = self.roots.iter().find(|r| r.as_path() == path) else { return false };
-            root
-        };
-        let Some(dir) = program_file_path(path, root).filter(|p| p.is_dir()) else { return false };
-        self.directory = Some((root.clone(), dir));
-        self.reload(); true
-    }
-    fn up(&mut self) -> bool {
-        if self.installed { return false; }
-        let Some((root, dir)) = self.directory.take() else { return false };
-        if dir != root && let Some(parent) = dir.parent().and_then(|p| program_file_path(p, &root)) {
-            self.directory = Some((root, parent));
+
+    #[cfg(test)]
+    fn new_with_driver(
+        installed: bool,
+        installed_catalogs: Option<Vec<PathBuf>>,
+        roots: Vec<PathBuf>,
+        limits: ProgramScanLimits,
+        driver: ProgramScanDriver,
+    ) -> Self {
+        Self {
+            installed,
+            installed_catalogs,
+            roots: roots.clone(),
+            roots_override: Some(roots),
+            directory: None,
+            snapshot: None,
+            pending: None,
+            limits,
+            instance: next_program_browser_instance(),
+            revision: 0,
+            driver,
+            focused_row: None,
+            preserve_focus: None,
+            fallback_focus: program_mode_id(installed),
+            pending_reveal: None,
         }
-        self.reload(); true
     }
-    fn reload(&mut self) {
-        self.rows.clear();
-        self.disambiguated.clear();
-        self.revision = self.revision.wrapping_add(1);
+
+    #[cfg(test)]
+    fn new_sync_files(roots: Vec<PathBuf>) -> Self {
+        Self::new_with_driver(false, None, roots, ProgramScanLimits::default(), ProgramScanDriver::Sync)
+    }
+
+    fn current_target(&self) -> ProgramCatalogTarget {
         if self.installed {
-            if !cfg!(target_os="linux") { return; }
-            // User entries shadow same-id system entries, including Hidden=true tombstones.
-            let mut catalogs: Vec<_> = program_home().map(|p| p.join(".local/share/applications")).into_iter().collect();
-            catalogs.extend(["/usr/share/applications", "/var/lib/flatpak/exports/share/applications"].map(PathBuf::from));
-            let mut seen = std::collections::HashSet::new();
-            for catalog in catalogs {
-                if !catalog.is_absolute() || is_denied_cover_path(&catalog) || std::fs::canonicalize(&catalog).ok().as_ref() != Some(&catalog) { continue; }
-                let Ok(files) = std::fs::read_dir(&catalog) else { continue };
-                for e in files.flatten() {
-                    let path = e.path();
-                    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("desktop")) || !seen.insert(e.file_name()) { continue; }
-                    let source = ProgramSource::Installed { catalog: catalog.clone(), entry: path };
-                    if let Some(app) = source.choice() { self.rows.push((app.name, ProgramRow::Item(source))); }
-                }
+            ProgramCatalogTarget::Installed {
+                catalogs: self.installed_catalogs.clone(),
             }
         } else if let Some((root, dir)) = &self.directory {
-            let Some(valid) = program_file_path(dir, root) else { return };
-            let Ok(files) = std::fs::read_dir(valid) else { return };
-            for e in files.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name.chars().any(char::is_control) { continue; }
-                let Some(path) = program_file_path(&e.path(), root) else { continue };
-                let Ok(meta) = std::fs::metadata(&path) else { continue };
-                let row = if meta.is_dir() { ProgramRow::Folder(path) } else if program_file_type(&path, &meta) {
-                    ProgramRow::Item(ProgramSource::File { root: root.clone(), path })
-                } else { continue };
-                self.rows.push((name, row));
+            ProgramCatalogTarget::Directory {
+                root: root.clone(),
+                dir: dir.clone(),
             }
         } else {
-            self.rows.extend(self.roots.iter().map(|r| (r.display().to_string(), ProgramRow::Folder(r.clone()))));
+            ProgramCatalogTarget::Roots {
+                custom: self.roots_override.clone(),
+            }
         }
-        self.disambiguated = order_program_rows(&mut self.rows);
+    }
+
+    fn is_scanning(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> &[ProgramEntry] {
+        self.snapshot.as_ref().map_or(&[], |snap| snap.entries.as_slice())
+    }
+
+    #[cfg(test)]
+    fn status(&self) -> Option<ProgramSnapshotStatus> {
+        self.snapshot.as_ref().map(|snap| snap.status)
+    }
+
+    fn inline_status_banner(&self) -> Option<(&'static str, &'static str)> {
+        let snap = self.snapshot.as_ref()?;
+        if snap.entries.is_empty() {
+            return None;
+        }
+        if self.is_scanning() {
+            Some((icons::REFRESH, t!("Loading…")))
+        } else if matches!(
+            snap.status,
+            ProgramSnapshotStatus::Incomplete { truncated, errors } if truncated || errors > 0
+        ) {
+            Some((icons::WARNING, t!("Incomplete")))
+        } else {
+            None
+        }
+    }
+
+    fn empty_state(&self) -> Option<ProgramEmptyState> {
+        let Some(snap) = &self.snapshot else {
+            return Some(ProgramEmptyState::Loading);
+        };
+        if !snap.entries.is_empty() {
+            return None;
+        }
+        if self.is_scanning() {
+            return Some(ProgramEmptyState::Loading);
+        }
+        Some(match snap.status {
+            ProgramSnapshotStatus::Unavailable => ProgramEmptyState::Unavailable,
+            ProgramSnapshotStatus::Incomplete { truncated, errors } if truncated || errors > 0 => {
+                ProgramEmptyState::Incomplete
+            }
+            ProgramSnapshotStatus::Empty
+            | ProgramSnapshotStatus::Ready
+            | ProgramSnapshotStatus::Incomplete { .. } => ProgramEmptyState::Empty,
+        })
+    }
+
+    fn select_mode(&mut self, installed: bool) -> Option<ProgramFocusOutcome> {
+        let same_mode = self.installed == installed;
+        self.installed = installed;
+        self.start_scan(same_mode, program_mode_id(installed))
+    }
+
+    fn refresh(&mut self, fallback: Id) -> Option<ProgramFocusOutcome> {
+        self.start_scan(true, fallback)
+    }
+
+    fn refresh_after_change(&mut self, fallback: Id) -> Option<ProgramFocusOutcome> {
+        self.start_scan(false, fallback)
+    }
+
+    fn enter(&mut self, path: &Path) -> bool {
+        let root = if let Some((root, _)) = &self.directory {
+            root
+        } else {
+            let Some(root) = self.roots.iter().find(|r| r.as_path() == path) else {
+                return false;
+            };
+            root
+        };
+        let root = root.clone();
+        let Some(dir) = program_file_path(path, &root).filter(|p| p.is_dir()) else {
+            return false;
+        };
+        self.directory = Some((root, dir));
+        let _ = self.start_scan(false, program_mode_id(false));
+        true
+    }
+
+    fn up(&mut self) -> bool {
+        if self.installed {
+            return false;
+        }
+        let Some((root, dir)) = self.directory.take() else {
+            return false;
+        };
+        if dir != root
+            && let Some(parent) = dir.parent().and_then(|p| program_file_path(p, &root))
+        {
+            self.directory = Some((root, parent));
+        }
+        let _ = self.start_scan(false, program_mode_id(false));
+        true
+    }
+
+    fn start_scan(
+        &mut self,
+        preserve_same_target: bool,
+        fallback: Id,
+    ) -> Option<ProgramFocusOutcome> {
+        self.pending = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.pending_reveal = None;
+        self.fallback_focus = fallback;
+        let target = self.current_target();
+        let same_target = preserve_same_target
+            && self.snapshot.as_ref().is_some_and(|snap| snap.target == target);
+        if same_target {
+            self.preserve_focus = self.focused_row.clone();
+            if let Some(snap) = &mut self.snapshot {
+                for entry in &mut snap.entries {
+                    entry.gesture = None;
+                }
+            }
+        } else {
+            self.snapshot = None;
+            self.focused_row = None;
+            self.preserve_focus = None;
+        }
+        let instance = self.instance;
+        let revision = self.revision;
+        let limits = self.limits;
+        match &self.driver {
+            ProgramScanDriver::Async(rt, wake) => {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let job_cancel = std::sync::Arc::clone(&cancel);
+                let job_result = std::sync::Arc::clone(&result);
+                let job_target = target.clone();
+                let wake = wake.clone();
+                self.pending = Some(PendingProgramScan {
+                    instance,
+                    revision,
+                    target,
+                    cancel,
+                    result,
+                });
+                rt.spawn_blocking(move || {
+                    if let Some(scanned) =
+                        scan_program_catalog(instance, revision, job_target, limits, &job_cancel)
+                        && !job_cancel.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        if let Ok(mut slot) = job_result.lock() {
+                            *slot = Some(scanned);
+                        }
+                        wake.request_repaint();
+                    }
+                });
+                None
+            }
+            #[cfg(test)]
+            ProgramScanDriver::Sync => {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                scan_program_catalog(instance, revision, target, limits, &cancel)
+                    .and_then(|scanned| self.apply_scan_result(scanned))
+            }
+            #[cfg(test)]
+            ProgramScanDriver::Manual => {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+                self.pending = Some(PendingProgramScan {
+                    instance,
+                    revision,
+                    target,
+                    cancel,
+                    result,
+                });
+                None
+            }
+        }
+    }
+
+    fn poll_scan(&mut self) -> Option<ProgramFocusOutcome> {
+        let finished = {
+            let pending = self.pending.as_ref()?;
+            let mut guard = pending.result.try_lock().ok()?;
+            guard.take()
+        };
+        let result = finished?;
+        let pending = self.pending.take()?;
+        if result.instance != self.instance
+            || result.revision != self.revision
+            || result.target != self.current_target()
+            || pending.instance != self.instance
+            || pending.revision != self.revision
+            || pending.target != result.target
+        {
+            return None;
+        }
+        self.apply_scan_result(result)
+    }
+
+    fn apply_scan_result(&mut self, result: ProgramScanResult) -> Option<ProgramFocusOutcome> {
+        if result.instance != self.instance
+            || result.revision != self.revision
+            || result.target != self.current_target()
+        {
+            return None;
+        }
+        if self.pending.as_ref().is_some_and(|p| p.revision == result.revision) {
+            self.pending = None;
+        }
+        if let Some(roots) = result.discovered_roots {
+            self.roots = roots;
+        }
+        let preserved = self.preserve_focus.take();
+        let snapshot = ProgramSnapshot {
+            instance: result.instance,
+            revision: result.revision,
+            target: result.target,
+            status: result.status,
+            entries: result.entries,
+            disambiguated: result.disambiguated,
+        };
+        let outcome = if let Some((want_row, want_proof)) = preserved
+            && let Some(surviving) = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.row == want_row && entry.proof == want_proof)
+        {
+            let id = program_entry_id(snapshot.instance, snapshot.revision, &surviving.row);
+            self.focused_row = Some((surviving.row.clone(), surviving.proof.clone()));
+            self.pending_reveal = Some(id);
+            ProgramFocusOutcome::Preserved(id)
+        } else {
+            self.focused_row = None;
+            self.pending_reveal = None;
+            ProgramFocusOutcome::Fallback(self.fallback_focus)
+        };
+        self.snapshot = Some(snapshot);
+        Some(outcome)
     }
 }
 
@@ -814,13 +1799,14 @@ mod w37_program_tests {
         for denied in ["/sys/class", "/proc/self", "/dev/null", "/etc/passwd", "/run/vela-npu/power"] {
             assert!(is_denied_cover_path(Path::new(denied)));
         }
-        let mut b = ProgramBrowser { installed: false, roots: vec![root.clone()], directory: None, rows: vec![], disambiguated: vec![], instance: 0, revision: 0 };
-        b.reload(); assert_eq!(b.rows.len(), 1);
+        let mut b = ProgramBrowser::new_sync_files(vec![root.clone()]);
+        let _ = b.refresh(program_mode_id(false));
+        assert_eq!(b.entries().len(), 1);
         assert!(b.enter(&root)); assert!(b.enter(&games)); assert!(b.directory.is_some());
         assert!(!b.enter(root.parent().unwrap()));
-        let names: Vec<_> = b.rows.iter().map(|r| r.0.as_str()).collect();
+        let names: Vec<_> = b.entries().iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"Game.AppImage") && !names.contains(&"shortcuts.vdf") && !names.contains(&"notes.txt"));
-        let source = b.rows.iter().find_map(|(_, r)| if let ProgramRow::Item(s) = r { Some(s.clone()) } else { None }).unwrap();
+        let source = b.entries().iter().find_map(|e| if let ProgramRow::Item(s) = &e.row { Some(s.clone()) } else { None }).unwrap();
         assert_eq!(source.choice().unwrap().exe, file);
         let sep = std::path::MAIN_SEPARATOR;
         let traversal = PathBuf::from(format!("{}{sep}..{sep}Games", games.display()));
@@ -851,6 +1837,587 @@ mod w37_program_tests {
         assert_eq!(app.exe, bin); assert_eq!(app.name, "My Game"); assert_eq!(app.args, ["--level", "2"]);
         std::fs::write(&path, "[Desktop Entry]\nHidden=true\nName=My Game\nExec=now-missing-aurora-executable\n").unwrap();
         assert!(source.choice().is_none());
+    }
+}
+
+#[cfg(test)]
+mod m29c_program_catalog_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn desktop_entry_text(name: &str, exe: &Path, args: &str) -> String {
+        let escaped = exe.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+        if args.is_empty() {
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=\"{escaped}\"\n")
+        } else {
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=\"{escaped}\" {args}\n")
+        }
+    }
+
+    #[test]
+    fn m29c_distinguishes_known_empty_from_missing_unreadable_and_large_bounded_dirs() {
+        assert_eq!(ProgramScanLimits::default().max_entries, PROGRAM_SCAN_MAX_ENTRIES);
+        assert_eq!(ProgramScanLimits::default().max_rows, PROGRAM_SCAN_MAX_ROWS);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let empty_dir = root.join("Empty");
+        let vanish_dir = root.join("Vanish");
+        let large_dir = root.join("Large");
+        let noise_dir = root.join("NoiseOnly");
+        let catalog_empty = root.join("CatalogEmpty");
+        let catalog_missing = root.join("CatalogMissing");
+        let catalog_not_dir = root.join("CatalogNotDir");
+        for dir in [&empty_dir, &vanish_dir, &large_dir, &noise_dir, &catalog_empty] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(&catalog_not_dir, b"not a directory").unwrap();
+
+        // Known empty Files dir -> Empty ("No results"), not Unavailable/Incomplete.
+        let mut browser = ProgramBrowser::new_sync_files(vec![root.clone()]);
+        let _ = browser.refresh(program_mode_id(false));
+        assert_eq!(browser.status(), Some(ProgramSnapshotStatus::Ready));
+        assert!(browser.enter(&root));
+        assert!(browser.enter(&empty_dir));
+        assert_eq!(browser.status(), Some(ProgramSnapshotStatus::Empty));
+        assert_eq!(browser.empty_state(), Some(ProgramEmptyState::Empty));
+        assert_eq!(browser.empty_state().unwrap().presentation().1, t!("No results"));
+
+        // Missing Files dir (removed after entering) -> Unavailable, NOT Empty.
+        assert!(browser.up());
+        assert!(browser.enter(&vanish_dir));
+        assert_eq!(browser.status(), Some(ProgramSnapshotStatus::Empty));
+        std::fs::remove_dir(&vanish_dir).unwrap();
+        let _ = browser.refresh(program_refresh_id());
+        assert_eq!(browser.status(), Some(ProgramSnapshotStatus::Unavailable));
+        assert_eq!(browser.empty_state(), Some(ProgramEmptyState::Unavailable));
+        assert_eq!(browser.empty_state().unwrap().presentation().1, t!("Unavailable"));
+
+        // Large Files dir hits bounded limits -> Incomplete with explicit banner.
+        for i in 0..45 {
+            std::fs::write(large_dir.join(format!("app-{i:03}.AppImage")), b"synthetic").unwrap();
+        }
+        let mut bounded = ProgramBrowser::new_with_driver(
+            false,
+            None,
+            vec![root.clone()],
+            ProgramScanLimits { max_entries: 32, max_rows: 12 },
+            ProgramScanDriver::Sync,
+        );
+        let _ = bounded.refresh(program_mode_id(false));
+        assert!(bounded.enter(&root));
+        assert!(bounded.enter(&large_dir));
+        assert_eq!(
+            bounded.status(),
+            Some(ProgramSnapshotStatus::Incomplete { truncated: true, errors: 0 })
+        );
+        assert_eq!(bounded.entries().len(), 12);
+        assert_eq!(bounded.inline_status_banner().map(|(_, s)| s), Some(t!("Incomplete")));
+        assert_eq!(bounded.empty_state(), None);
+
+        // Large non-matching dir that hits max_entries with 0 rows -> Incomplete, NOT Empty!
+        for i in 0..35 {
+            std::fs::write(noise_dir.join(format!("note-{i:03}.txt")), b"text").unwrap();
+        }
+        assert!(bounded.up());
+        assert!(bounded.enter(&noise_dir));
+        assert!(bounded.entries().is_empty());
+        assert_eq!(
+            bounded.status(),
+            Some(ProgramSnapshotStatus::Incomplete { truncated: true, errors: 0 })
+        );
+        assert_eq!(bounded.empty_state(), Some(ProgramEmptyState::Incomplete));
+        assert_eq!(bounded.empty_state().unwrap().presentation().1, t!("Incomplete"));
+
+        // Installed mode: unsupported (None), missing-only, known-empty, and partial error.
+        let mut unsupported = ProgramBrowser::new_with_driver(
+            true, None, vec![], ProgramScanLimits::default(), ProgramScanDriver::Sync,
+        );
+        let _ = unsupported.refresh(program_mode_id(true));
+        assert_eq!(unsupported.status(), Some(ProgramSnapshotStatus::Unavailable));
+
+        let mut missing_only = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![catalog_missing.clone()]),
+            vec![],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Sync,
+        );
+        let _ = missing_only.refresh(program_mode_id(true));
+        assert_eq!(missing_only.status(), Some(ProgramSnapshotStatus::Unavailable));
+
+        let mut known_empty_installed = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![catalog_empty.clone(), catalog_missing.clone()]),
+            vec![],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Sync,
+        );
+        let _ = known_empty_installed.refresh(program_mode_id(true));
+        assert_eq!(known_empty_installed.status(), Some(ProgramSnapshotStatus::Empty));
+
+        // One readable empty catalog + one invalid/unreadable catalog -> Incomplete, NOT Empty.
+        let mut partial_installed = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![catalog_empty.clone(), catalog_not_dir]),
+            vec![],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Sync,
+        );
+        let _ = partial_installed.refresh(program_mode_id(true));
+        assert_eq!(
+            partial_installed.status(),
+            Some(ProgramSnapshotStatus::Incomplete { truncated: false, errors: 1 })
+        );
+        assert_eq!(partial_installed.empty_state(), Some(ProgramEmptyState::Incomplete));
+
+        // Cancelled scan produces None without returning partial rows.
+        let cancelled = AtomicBool::new(true);
+        assert!(scan_program_catalog(
+            1,
+            1,
+            ProgramCatalogTarget::Directory { root: root.clone(), dir: large_dir },
+            ProgramScanLimits::default(),
+            &cancelled,
+        ).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let unreadable = root.join("Unreadable");
+            std::fs::create_dir(&unreadable).unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let actually_unreadable = std::fs::read_dir(&unreadable).is_err();
+            if actually_unreadable {
+                let target = ProgramCatalogTarget::Directory { root: root.clone(), dir: unreadable.clone() };
+                let res = scan_program_catalog(1, 1, target, ProgramScanLimits::default(), &AtomicBool::new(false)).unwrap();
+                assert_eq!(res.status, ProgramSnapshotStatus::Unavailable);
+                let cat_res = scan_program_catalog(
+                    1,
+                    1,
+                    ProgramCatalogTarget::Installed { catalogs: Some(vec![catalog_empty, unreadable.clone()]) },
+                    ProgramScanLimits::default(),
+                    &AtomicBool::new(false),
+                ).unwrap();
+                assert_eq!(cat_res.status, ProgramSnapshotStatus::Incomplete { truncated: false, errors: 1 });
+            }
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn m29c_desktop_replacement_before_first_selection_rejected_without_inheriting_old_label() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let user_cat = root.join("user-apps");
+        let sys_cat = root.join("sys-apps");
+        let files_dir = root.join("files-dir");
+        for dir in [&user_cat, &sys_cat, &files_dir] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let bin = std::env::current_exe().unwrap();
+        let sys_desktop = sys_cat.join("game.desktop");
+        std::fs::write(&sys_desktop, desktop_entry_text("Trusted Game", &bin, "--profile alpha")).unwrap();
+
+        let mut browser = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![user_cat.clone(), sys_cat.clone()]),
+            vec![root.clone()],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Sync,
+        );
+        let _ = browser.refresh(program_mode_id(true));
+        assert_eq!(browser.entries().len(), 1);
+        let (orig_source, orig_proof) = match (&browser.entries()[0].row, &browser.entries()[0].proof) {
+            (ProgramRow::Item(src), Some(proof)) => (src.clone(), proof.clone()),
+            _ => panic!("expected installed item with proof"),
+        };
+        assert_eq!(orig_proof.program.name, "Trusted Game");
+        assert_eq!(orig_proof.program.args, ["--profile", "alpha"]);
+
+        // Same-name replacement with different Exec args before first selection -> rejected!
+        std::fs::write(&sys_desktop, desktop_entry_text("Trusted Game", &bin, "--profile tampered")).unwrap();
+        assert!(orig_proof.verify(&orig_source).is_none());
+
+        // Exercise the production action handler: must reject, leave draft.chosen=None, toast & refresh.
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut draft = CreateProgram { ctx: ctx.clone(), browser: Some(browser), ..Default::default() };
+        let toast = apply_program_browser_action(
+            &mut bp,
+            &ctx,
+            &mut draft,
+            ProgramBrowserPick::Item(orig_source.clone(), orig_proof.clone()),
+        );
+        assert_eq!(toast, Some(t!("The shortcut list changed. Review it and select again.")));
+        assert!(draft.chosen.is_none());
+        assert!(draft.chosen_witness.is_none());
+        assert!(draft.browser.is_some());
+
+        // Refreshed browser now carries the new proof; replacing Name before selection also rejects.
+        let refreshed = draft.browser.as_ref().unwrap();
+        let new_proof = refreshed.entries()[0].proof.clone().unwrap();
+        assert_eq!(new_proof.program.args, ["--profile", "tampered"]);
+        std::fs::write(&sys_desktop, desktop_entry_text("Renamed App", &bin, "--profile tampered")).unwrap();
+        assert!(new_proof.verify(&orig_source).is_none());
+
+        // Refresh to accept Renamed App, then shadow it from higher-priority user_cat -> rejected!
+        let _ = draft.browser.as_mut().unwrap().refresh(program_refresh_id());
+        let renamed_proof = draft.browser.as_ref().unwrap().entries()[0].proof.clone().unwrap();
+        assert_eq!(renamed_proof.program.name, "Renamed App");
+        assert!(renamed_proof.verify(&orig_source).is_some());
+        std::fs::write(user_cat.join("game.desktop"), desktop_entry_text("Shadow App", &bin, "--shadow")).unwrap();
+        assert!(renamed_proof.verify(&orig_source).is_none());
+
+        // Files mode `.desktop` replacement and `.AppImage` replacement before selection -> rejected!
+        let local_desktop = files_dir.join("local.desktop");
+        let local_img = files_dir.join("Runner.AppImage");
+        std::fs::write(&local_desktop, desktop_entry_text("Local Original", &bin, "--one")).unwrap();
+        std::fs::write(&local_img, b"original-payload").unwrap();
+        let mut files_browser = ProgramBrowser::new_sync_files(vec![root.clone()]);
+        let _ = files_browser.refresh(program_mode_id(false));
+        assert!(files_browser.enter(&root));
+        assert!(files_browser.enter(&files_dir));
+        let (desk_src, desk_proof) = files_browser.entries().iter().find_map(|e| {
+            (e.name == "local.desktop").then(|| match (&e.row, &e.proof) {
+                (ProgramRow::Item(s), Some(p)) => (s.clone(), p.clone()),
+                _ => panic!("expected desktop item"),
+            })
+        }).unwrap();
+        let (img_src, img_proof) = files_browser.entries().iter().find_map(|e| {
+            (e.name == "Runner.AppImage").then(|| match (&e.row, &e.proof) {
+                (ProgramRow::Item(s), Some(p)) => (s.clone(), p.clone()),
+                _ => panic!("expected file item"),
+            })
+        }).unwrap();
+        assert!(desk_proof.verify(&desk_src).is_some());
+        assert!(img_proof.verify(&img_src).is_some());
+        std::fs::write(&local_desktop, desktop_entry_text("Local Replaced", &bin, "--two")).unwrap();
+        std::fs::write(&local_img, b"replaced-with-different-size-payload").unwrap();
+        assert!(desk_proof.verify(&desk_src).is_none());
+        assert!(img_proof.verify(&img_src).is_none());
+    }
+
+    #[test]
+    fn m29c_mode_aba_late_scan_cancellation_and_surviving_source_focus() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let cat = root.join("apps");
+        std::fs::create_dir(&cat).unwrap();
+        let bin = std::env::current_exe().unwrap();
+        let desk_a = cat.join("a.desktop");
+        let desk_b = cat.join("b.desktop");
+        std::fs::write(&desk_a, desktop_entry_text("Same Title", &bin, "--id a")).unwrap();
+        std::fs::write(&desk_b, desktop_entry_text("Same Title", &bin, "--id b")).unwrap();
+
+        let mut browser = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![cat.clone()]),
+            vec![root.clone()],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Manual,
+        );
+
+        // Mode A (Installed, rev 1)
+        assert_eq!(browser.refresh(program_mode_id(true)), None);
+        assert!(browser.is_scanning());
+        assert_eq!(browser.empty_state(), Some(ProgramEmptyState::Loading));
+        let rev_a1 = browser.revision;
+        let target_a = browser.current_target();
+        let cancel_a1 = std::sync::Arc::clone(&browser.pending.as_ref().unwrap().cancel);
+
+        // Switch to Mode B (Files, rev 2) -> cancels A1 and clears old snapshot
+        assert_eq!(browser.select_mode(false), None);
+        assert!(cancel_a1.load(Ordering::Acquire));
+        let rev_b = browser.revision;
+        let target_b = browser.current_target();
+        let cancel_b = std::sync::Arc::clone(&browser.pending.as_ref().unwrap().cancel);
+
+        // Switch BACK to Mode A (Installed, rev 3 — Mode A-B-A) -> cancels B
+        assert_eq!(browser.select_mode(true), None);
+        assert!(cancel_b.load(Ordering::Acquire));
+        let rev_a3 = browser.revision;
+        assert!(rev_a3 > rev_b && rev_b > rev_a1);
+
+        // Simulate late scan results from A1 (same instance & same target, stale rev!),
+        // from B (wrong target & stale rev), and from a foreign browser instance.
+        let fresh_flag = AtomicBool::new(false);
+        let late_a1 = scan_program_catalog(
+            browser.instance, rev_a1, target_a.clone(), browser.limits, &fresh_flag,
+        ).unwrap();
+        let late_b = scan_program_catalog(
+            browser.instance, rev_b, target_b, browser.limits, &fresh_flag,
+        ).unwrap();
+        let foreign_instance = scan_program_catalog(
+            browser.instance + 99, rev_a3, target_a.clone(), browser.limits, &fresh_flag,
+        ).unwrap();
+        assert_eq!(browser.apply_scan_result(late_a1), None);
+        assert_eq!(browser.apply_scan_result(late_b), None);
+        assert_eq!(browser.apply_scan_result(foreign_instance), None);
+        assert!(browser.snapshot.is_none());
+
+        // Apply current A3 snapshot -> accepted.
+        let res_a3 = scan_program_catalog(
+            browser.instance, rev_a3, target_a.clone(), browser.limits, &fresh_flag,
+        ).unwrap();
+        assert_eq!(
+            browser.apply_scan_result(res_a3),
+            Some(ProgramFocusOutcome::Fallback(program_mode_id(true)))
+        );
+        assert_eq!(browser.entries().len(), 2);
+
+        // Focus exact source b.desktop, then reorder list & remove a.desktop, then same-mode refresh!
+        let b_entry = browser.entries().iter().find(|e| e.row.path() == desk_b.as_path()).unwrap();
+        let b_row = b_entry.row.clone();
+        let b_proof = b_entry.proof.clone();
+        let old_b_id = program_entry_id(browser.instance, rev_a3, &b_row);
+        browser.focused_row = Some((b_row.clone(), b_proof.clone()));
+
+        std::fs::remove_file(&desk_a).unwrap();
+        std::fs::write(cat.join("00_new.desktop"), desktop_entry_text("AAA New", &bin, "--id 0")).unwrap();
+
+        // Same-mode selection triggers explicit refresh!
+        assert_eq!(browser.select_mode(true), None);
+        let rev_a4 = browser.revision;
+        assert_eq!(rev_a4, rev_a3 + 1);
+        // Old same-target snapshot stays visible with Loading… banner while refreshing.
+        assert_eq!(browser.inline_status_banner().map(|(_, s)| s), Some(t!("Loading…")));
+        let res_a4 = scan_program_catalog(
+            browser.instance, rev_a4, target_a.clone(), browser.limits, &fresh_flag,
+        ).unwrap();
+        let expected_b_id = program_entry_id(browser.instance, rev_a4, &b_row);
+        assert_ne!(expected_b_id, old_b_id);
+        assert_eq!(
+            browser.apply_scan_result(res_a4),
+            Some(ProgramFocusOutcome::Preserved(expected_b_id))
+        );
+
+        // Now replace b.desktop with a different definition (same name, same path, different args)
+        // and refresh: focus MUST NOT stay attached to the replaced definition!
+        std::fs::write(&desk_b, desktop_entry_text("Same Title", &bin, "--id replaced")).unwrap();
+        assert_eq!(browser.refresh(program_refresh_id()), None);
+        let rev_a5 = browser.revision;
+        let res_a5 = scan_program_catalog(
+            browser.instance, rev_a5, target_a, browser.limits, &fresh_flag,
+        ).unwrap();
+        assert_eq!(
+            browser.apply_scan_result(res_a5),
+            Some(ProgramFocusOutcome::Fallback(program_refresh_id()))
+        );
+    }
+
+    #[test]
+    fn m29c_held_a_late_scan_and_150pct_layout_never_open_different_item() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let bin = std::env::current_exe().unwrap();
+        let desk = root.join("alpha.desktop");
+        std::fs::write(&desk, desktop_entry_text("Alpha", &bin, "--one")).unwrap();
+
+        let source = ProgramSource::Installed { catalog: root.clone(), entry: desk.clone() };
+        let proof_v1 = match source.load_proof(&[]) {
+            ProgramItemLoad::Loaded(p) => p,
+            _ => panic!("expected proof"),
+        };
+        let mut entry = ProgramEntry {
+            name: "Alpha".into(),
+            row: ProgramRow::Item(source.clone()),
+            proof: Some(proof_v1.clone()),
+            gesture: None,
+        };
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let s = 1.5_f32;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let scope = PickerWriteScope {
+            owner: 7,
+            login: (3, 4),
+            visit: 11,
+            epoch: 12,
+            viewport: ctx.viewport_id(),
+        };
+
+        // 1. Verify 150% layout geometry: toolbar buttons (including Refresh), path breadcrumb,
+        //    Incomplete status banner, and rows fit inside the right pane without overlap.
+        let mut row_rect = Rect::NOTHING;
+        let mut pane_clip = view;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let pane = zoo::paint_paged_subpage_chrome(
+                ui.painter(),
+                view,
+                t!("Choose…"),
+                &[(t!("Installed"), false, false), (t!("Files"), true, false)],
+                s,
+            );
+            pane_clip = pane.intersect(view);
+            let mut y = 16.0 * s;
+            zoo::paint_zoo_section_heading(ui.painter(), pane.left(), &mut y, pane.width(), t!("Choose…"), true, s);
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+            let btn_step = btn_h + 10.0 * s;
+            let mut left = pane.left();
+            let mut btn_rects = Vec::new();
+            for (icon, label) in [
+                (icons::FOLDER, t!("Installed")),
+                (icons::FOLDER, t!("Files")),
+                (icons::REFRESH, t!("Refresh")),
+                (icons::BACK, t!("Parent folder")),
+                (icons::BACK, t!("Back")),
+            ] {
+                let est_w = program_browser_control_width(ui.painter(), icon, label, pane.width(), s);
+                if left > pane.left() && left + est_w > pane.right() {
+                    left = pane.left();
+                    y += btn_step;
+                }
+                let r = Rect::from_min_size(pos2(left, y), vec2(est_w, btn_h));
+                assert!(r.right() <= pane.right() + 0.5);
+                assert!(r.height() >= paint::MIN_HIT_TARGET_PX);
+                for prev in &btn_rects {
+                    assert!(!r.intersects(*prev), "toolbar overlap at 150%");
+                }
+                btn_rects.push(r);
+                left = r.right() + 12.0 * s;
+            }
+            let toolbar_bottom = y + btn_h;
+            y += btn_h + 18.0 * s;
+            assert!(y >= toolbar_bottom);
+
+            let path_bar = Rect::from_min_size(pos2(pane.left(), y), vec2(pane.width(), 34.0 * s));
+            let inner = path_bar.shrink2(vec2(zoo::CARD_PAD_CSS * s, 0.0));
+            let galley = cover_breadcrumb_galley(ui.painter(), &root.join("LongSubfolder").join("Games"), inner.width(), s);
+            assert!(galley.size().x <= inner.width() + 1.0);
+            y = path_bar.bottom() + 10.0 * s;
+
+            let banner = paint_program_browser_status_banner(
+                ui.painter(), pane.left(), &mut y, pane.width(), s, true, SpPalette::GREYNEUTRAL_11,
+                icons::WARNING, t!("Incomplete"),
+            );
+            assert!(banner.top() >= path_bar.bottom());
+            assert!(y >= banner.bottom());
+
+            let row_h = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            row_rect = Rect::from_min_size(pos2(pane.left(), y), vec2(pane.width(), row_h));
+            assert!(row_rect.top() >= banner.bottom());
+            assert!(pane_clip.contains_rect(row_rect));
+        }).textures_delta.clear();
+
+        // 2. Multi-frame held-A & late-scan/revision-change guard using production program_browser_row_press.
+        let mut bp = BigPicture::default();
+        let instance = 42;
+        let rev1 = 1;
+        let id_rev1 = program_entry_id(instance, rev1, &entry.row);
+        bp.focus.current = Some(id_rev1);
+
+        // Frame 1 (first appearance): held A (recording_fresh_a=false) -> rejected.
+        // Even fresh A on first appearance (no prior settled frame) -> rejected.
+        for (press, fresh_a, rev, scanning, expect_open) in [
+            (true, false, rev1, false, false), // frame 1: held A on first frame
+            (true, false, rev1, false, false), // frame 2: still held A (not fresh)
+            (true, true,  rev1, true,  false), // frame 3: fresh A while refreshing -> blocked!
+            (false, false, rev1, false, false), // frame 4: settled idle frame establishes witness
+            (true, true,  rev1 + 1, false, false), // frame 5: late/new revision arrived -> witness invalid!
+            (false, false, rev1 + 1, false, false), // frame 6: settled idle on rev2 establishes witness
+            (true, true,  rev1 + 1, false, true),  // frame 7: fresh A on settled rev2 -> accepted!
+        ] {
+            let id = program_entry_id(instance, rev, &entry.row);
+            bp.focus.current = Some(id);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                bp.recording_fresh_a = fresh_a;
+                bp.focus.begin(ui, None, press);
+                let before = bp.focus.controller_press_on(id);
+                let hit = zoo::zoo_action_row(
+                    ui, &mut bp.focus, id, row_rect, pane_clip, Some(icons::FOLDER),
+                    "Alpha", t!("Select"), false, false, s,
+                );
+                let picked = program_browser_row_press(
+                    &mut bp, ui, &mut entry, instance, rev, id, row_rect, pane_clip,
+                    &hit, before, Some(scope), true, !scanning,
+                );
+                assert_eq!(picked.is_some(), expect_open);
+            }).textures_delta.clear();
+        }
+
+        // 3. Pointer down on rev2, then scan changes revision to rev3 before pointer release -> rejected!
+        let rev2 = rev1 + 1;
+        let rev3 = rev1 + 2;
+        let at = row_rect.center();
+        let down_ev = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let up_ev = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        for (step, (rev, events, expect_open)) in [
+            (rev2, vec![], false),        // visible before down
+            (rev2, vec![down_ev], false), // pointer down on rev2
+            (rev3, vec![up_ev], false),   // revision changed before release -> must NOT open!
+        ].into_iter().enumerate() {
+            let id = program_entry_id(instance, rev, &entry.row);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
+                bp.recording_fresh_a = false;
+                bp.focus.begin(ui, None, false);
+                let before = bp.focus.controller_press_on(id);
+                let hit = zoo::zoo_action_row(
+                    ui, &mut bp.focus, id, row_rect, pane_clip, Some(icons::FOLDER),
+                    "Alpha", t!("Select"), false, false, s,
+                );
+                let picked = program_browser_row_press(
+                    &mut bp, ui, &mut entry, instance, rev, id, row_rect, pane_clip,
+                    &hit, before, Some(scope), true, true,
+                );
+                assert_eq!(picked.is_some(), expect_open);
+                if step == 1 {
+                    assert!(entry.gesture.as_ref().and_then(|g| g.down).is_some());
+                }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m29c_async_driver_polls_bounded_snapshot_and_cancels_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let bin = std::env::current_exe().unwrap();
+        let cat = root.join("async-apps");
+        std::fs::create_dir(&cat).unwrap();
+        std::fs::write(cat.join("one.desktop"), desktop_entry_text("Async Game", &bin, "--ok")).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut browser = ProgramBrowser::new_with_driver(
+            true,
+            Some(vec![cat]),
+            vec![root],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Async(rt.handle().clone(), ctx),
+        );
+        assert_eq!(browser.refresh(program_mode_id(true)), None);
+        assert!(browser.is_scanning());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(outcome) = browser.poll_scan() {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for async catalog scan");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(outcome, ProgramFocusOutcome::Fallback(program_mode_id(true)));
+        assert!(!browser.is_scanning());
+        assert_eq!(browser.status(), Some(ProgramSnapshotStatus::Ready));
+        assert_eq!(browser.entries().len(), 1);
+        assert_eq!(browser.entries()[0].name, "Async Game");
+
+        // Dropping a browser with an active pending scan flips its cancel flag immediately.
+        let mut dropping = ProgramBrowser::new_with_driver(
+            false,
+            None,
+            vec![],
+            ProgramScanLimits::default(),
+            ProgramScanDriver::Manual,
+        );
+        assert_eq!(dropping.refresh(program_refresh_id()), None);
+        let cancel = std::sync::Arc::clone(&dropping.pending.as_ref().unwrap().cancel);
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(dropping);
+        assert!(cancel.load(Ordering::Acquire));
     }
 }
 
@@ -1182,6 +2749,7 @@ struct CreateProgramParent {
 #[derive(Default)]
 struct CreateProgram {
     chosen: Option<(ProgramSource, DesktopProgram)>,
+    chosen_witness: Option<ProgramItemProof>,
     browser: Option<ProgramBrowser>,
     ctx: egui::Context,
     parent: Option<CreateProgramParent>,
@@ -1652,17 +3220,271 @@ pub(super) fn open_create_program(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
 fn create_choose_id() -> Id { Id::unique("bp-program-choose") }
 fn create_add_id() -> Id { Id::unique("bp-program-save") }
 fn program_mode_id(installed: bool) -> Id { Id::unique(("bp-program-mode", installed)) }
+fn program_refresh_id() -> Id { Id::unique("bp-program-refresh") }
 
 fn program_focus(bp: &mut BigPicture, id: Id) {
     bp.focus.current = Some(id);
     bp.preferred = Some(id);
+    bp.focus.by_pointer = false;
     bp.focus.moved = true;
+    bp.focus.pause_frame();
     *bp.scroller("page") = Default::default();
 }
 
-fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, draft: &mut CreateProgram) -> f32 {
-    enum Pick { Mode(bool), Up, Close, Row(ProgramRow) }
-    let browser = draft.browser.as_ref().expect("program view");
+enum ProgramBrowserPick {
+    Mode(bool),
+    Refresh,
+    Up,
+    Close,
+    Folder(PathBuf),
+    Item(ProgramSource, ProgramItemProof),
+}
+
+fn program_browser_control_width(
+    painter: &egui::Painter,
+    icon: &str,
+    label: &str,
+    width: f32,
+    s: f32,
+) -> f32 {
+    let text = format!("{icon}  {label}");
+    (paint::text_width(painter, &text, ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
+        .max(zoo::BUTTON_MIN_WIDTH_CSS * s)
+        .min(width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_program_browser_status_banner(
+    painter: &egui::Painter,
+    x: f32,
+    y: &mut f32,
+    width: f32,
+    s: f32,
+    steam_skin: bool,
+    text_dim: egui::Color32,
+    icon: &str,
+    label: &str,
+) -> Rect {
+    let banner_h = (36.0 * s).max(28.0);
+    let banner_rect = Rect::from_min_size(pos2(x, *y), vec2(width, banner_h));
+    let text = format!("{icon}  {label}");
+    if steam_skin {
+        zoo::paint_field_card(painter, banner_rect, false, s);
+        zoo::paint_zoo_line(
+            painter,
+            pos2(banner_rect.left() + zoo::CARD_PAD_CSS * s, banner_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &text,
+            zoo::ZooTypeStyle::BodySmall,
+            (banner_rect.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
+            s,
+        );
+    } else {
+        paint::line(
+            painter,
+            pos2(x, banner_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &text,
+            ui::widgets::font_medium(18.0 * s),
+            text_dim,
+            width,
+        );
+    }
+    *y = banner_rect.bottom() + 10.0 * s;
+    banner_rect
+}
+
+#[allow(clippy::too_many_arguments)]
+fn program_row_hit(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    name: &str,
+    status: &str,
+) -> super::focus::Hit {
+    if !ui.clip_rect().intersects(rect) {
+        let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        if f.is_steam_skin() && hit.focused {
+            bp.focus.hide_ring();
+        }
+        return hit;
+    }
+    if f.is_steam_skin() {
+        zoo::zoo_action_row(ui, &mut bp.focus, id, rect, ui.clip_rect(), Some(icon), name, status, false, false, f.s)
+    } else {
+        compact_row(bp, ui, f, id, rect, icon, name, status)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn program_browser_row_press(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    entry: &mut ProgramEntry,
+    snap_instance: u64,
+    snap_revision: u64,
+    id: Id,
+    hit_rect: Rect,
+    clip: Rect,
+    hit: &super::focus::Hit,
+    before: bool,
+    scope: Option<PickerWriteScope>,
+    settled: bool,
+    can_activate: bool,
+) -> Option<ProgramBrowserPick> {
+    let candidate = if can_activate {
+        scope
+            .filter(|_| super::recording_full_rect(hit_rect, clip))
+            .map(|scope| {
+                (
+                    scope,
+                    ProgramRowGestureTarget {
+                        instance: snap_instance,
+                        revision: snap_revision,
+                        row: entry.row.clone(),
+                        proof: entry.proof.clone(),
+                    },
+                )
+            })
+    } else {
+        None
+    };
+    let selected = picker_visible_press(
+        bp,
+        ui,
+        &mut entry.gesture,
+        candidate,
+        hit_rect,
+        clip,
+        hit,
+        before,
+        settled,
+    );
+    if selected {
+        match (&entry.row, &entry.proof) {
+            (ProgramRow::Folder(path), _) => Some(ProgramBrowserPick::Folder(path.clone())),
+            (ProgramRow::Item(source), Some(proof)) => {
+                Some(ProgramBrowserPick::Item(source.clone(), proof.clone()))
+            }
+            (ProgramRow::Item(_), None) => None,
+        }
+    } else {
+        if can_activate
+            && scope.is_some()
+            && before
+            && bp.recording_fresh_a
+            && hit.activated
+            && !ui.input(picker_pointer_busy)
+        {
+            reveal_picker_control(bp, ui, id, hit_rect, clip);
+        }
+        None
+    }
+}
+
+fn apply_program_browser_scan_outcome(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    outcome: ProgramFocusOutcome,
+) {
+    match outcome {
+        ProgramFocusOutcome::Preserved(id) => {
+            bp.focus.current = Some(id);
+            bp.preferred = Some(id);
+            bp.focus.by_pointer = false;
+            bp.focus.pause_frame();
+        }
+        ProgramFocusOutcome::Fallback(id) => {
+            program_focus(bp, id);
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn apply_program_browser_action(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    draft: &mut CreateProgram,
+    action: ProgramBrowserPick,
+) -> Option<&'static str> {
+    let browser = draft.browser.as_mut().expect("program view");
+    let mut toast = None;
+    let mut reset_scroll_focus = None;
+    let mut immediate_outcome = None;
+    match action {
+        ProgramBrowserPick::Mode(installed) => {
+            if browser.installed != installed {
+                let _ = browser.select_mode(installed);
+                reset_scroll_focus = Some(program_mode_id(installed));
+            } else {
+                immediate_outcome = browser.refresh(program_mode_id(installed));
+                bp.focus.pause_frame();
+            }
+        }
+        ProgramBrowserPick::Refresh => {
+            immediate_outcome = browser.refresh(program_refresh_id());
+            bp.focus.pause_frame();
+        }
+        ProgramBrowserPick::Up => {
+            browser.up();
+            reset_scroll_focus = Some(program_mode_id(false));
+        }
+        ProgramBrowserPick::Close => {
+            draft.browser = None;
+            reset_scroll_focus = Some(draft.focus_id());
+        }
+        ProgramBrowserPick::Folder(path) => {
+            if browser.enter(&path) {
+                reset_scroll_focus = Some(program_mode_id(false));
+            } else {
+                let _ = browser.refresh_after_change(program_refresh_id());
+                toast = Some(t!("The shortcut list changed. Review it and select again."));
+                reset_scroll_focus = Some(program_refresh_id());
+            }
+        }
+        ProgramBrowserPick::Item(source, proof) => {
+            if let Some(choice) = proof.verify(&source) {
+                draft.chosen = Some((source, choice));
+                draft.chosen_witness = Some(proof);
+                draft.browser = None;
+                reset_scroll_focus = Some(create_add_id());
+            } else {
+                let _ = browser.refresh_after_change(program_refresh_id());
+                toast = Some(t!("The shortcut list changed. Review it and select again."));
+                reset_scroll_focus = Some(program_refresh_id());
+            }
+        }
+    }
+    if let Some(focus) = reset_scroll_focus {
+        program_focus(bp, focus);
+    } else if let Some(outcome) = immediate_outcome {
+        apply_program_browser_scan_outcome(bp, ctx, outcome);
+    }
+    ctx.request_repaint();
+    toast
+}
+
+fn program_browser_ui(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    top: f32,
+    draft: &mut CreateProgram,
+    scope: Option<PickerWriteScope>,
+) -> f32 {
+    let browser = draft.browser.as_mut().expect("program view");
+    if let Some(outcome) = browser.poll_scan() {
+        apply_program_browser_scan_outcome(bp, ui.ctx(), outcome);
+    }
+    let installed = browser.installed;
+    let current_dir = browser.directory.as_ref().map(|(_, dir)| dir.clone());
+    let is_scanning = browser.is_scanning();
+    let inline_banner = browser.inline_status_banner();
+    let empty_state = browser.empty_state();
+    let pending_reveal = browser.pending_reveal;
     let s = f.s;
     let steam_skin = f.is_steam_skin();
     let (x, width) = if steam_skin {
@@ -1671,8 +3493,8 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             f.view,
             t!("Choose…"),
             &[
-                (t!("Installed"), browser.installed, false),
-                (t!("Files"), !browser.installed, false),
+                (t!("Installed"), installed, false),
+                (t!("Files"), !installed, false),
             ],
             s,
         );
@@ -1690,18 +3512,22 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let mut left = x;
     let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
     let btn_row_step = if steam_skin { btn_h + 10.0 * s } else { 82.0 * s };
+    let (repeat_key, pointer_busy) = ui.input(|i| {
+        let repeat = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+        }));
+        (repeat, picker_pointer_busy(i))
+    });
     let mut control = |bp: &mut BigPicture, id, icon, label, kind, operation| {
         let est_w = if steam_skin {
-            let text = format!("{icon}  {label}");
-            (paint::text_width(ui.painter(), &text, ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
-                .max(zoo::BUTTON_MIN_WIDTH_CSS * s)
-                .min(width)
+            program_browser_control_width(ui.painter(), icon, label, width, s)
         } else {
             paint::pill_width(ui, true, label, s)
         };
         if left > x && left + est_w > x + width {
             left = x; y += btn_row_step;
         }
+        let before = bp.focus.controller_press_on(id);
         let (rect, hit) = if steam_skin {
             let r = Rect::from_min_size(pos2(left, y), vec2(est_w, btn_h));
             let idle = if matches!(kind, Kind::Primary) {
@@ -1716,83 +3542,149 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         };
         paint::qa_record_control(ui.painter(), rect, label);
         left = rect.right() + 12.0 * s;
-        if accepts_input(bp, ui) && hit.activated { next = Some(operation); }
+        let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let fresh_controller = before && bp.recording_fresh_a && !repeat_key && !pointer_busy;
+        if accepts_input(bp, ui) && hit.activated && (primary_click || fresh_controller) && next.is_none() {
+            next = Some(operation);
+        }
     };
-    for (installed, label) in [(true, t!("Installed")), (false, t!("Files"))] {
-        control(bp, program_mode_id(installed), icons::FOLDER, label,
-            if browser.installed == installed { Kind::Primary } else { Kind::Secondary }, Pick::Mode(installed));
-    }
-    if !browser.installed && browser.directory.is_some() {
-        control(bp, Id::unique("bp-program-parent"), icons::BACK, t!("Parent folder"), Kind::Secondary, Pick::Up);
-    }
-    control(bp, Id::unique("bp-program-back"), icons::BACK, t!("Back"), Kind::Secondary, Pick::Close);
-    y += if steam_skin { btn_h + 18.0 * s } else { 86.0 * s };
-    if steam_skin && let Some((_, dir)) = &browser.directory {
-        let path_bar = Rect::from_min_size(pos2(x, y), vec2(width, 34.0 * s));
-        zoo::paint_field_card(ui.painter(), path_bar, false, s);
-        let dir_str = dir.to_string_lossy();
-        zoo::paint_zoo_line(
-            ui.painter(),
-            pos2(path_bar.left() + zoo::CARD_PAD_CSS * s, path_bar.center().y),
-            egui::Align2::LEFT_CENTER,
-            &dir_str,
-            zoo::ZooTypeStyle::BodySmall,
-            (path_bar.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
-            s,
+    for (mode, label) in [(true, t!("Installed")), (false, t!("Files"))] {
+        control(
+            bp,
+            program_mode_id(mode),
+            icons::FOLDER,
+            label,
+            if installed == mode { Kind::Primary } else { Kind::Secondary },
+            ProgramBrowserPick::Mode(mode),
         );
-        y = path_bar.bottom() + 10.0 * s;
     }
-    bp.preferred = Some(program_mode_id(browser.installed));
+    control(bp, program_refresh_id(), icons::REFRESH, t!("Refresh"), Kind::Secondary, ProgramBrowserPick::Refresh);
+    if !installed && current_dir.is_some() {
+        control(bp, Id::unique("bp-program-parent"), icons::BACK, t!("Parent folder"), Kind::Secondary, ProgramBrowserPick::Up);
+    }
+    control(bp, Id::unique("bp-program-back"), icons::BACK, t!("Back"), Kind::Secondary, ProgramBrowserPick::Close);
+    y += if steam_skin { btn_h + 18.0 * s } else { 86.0 * s };
+    if !installed && let Some(dir) = &current_dir {
+        if steam_skin {
+            let path_bar = Rect::from_min_size(pos2(x, y), vec2(width, 34.0 * s));
+            zoo::paint_field_card(ui.painter(), path_bar, false, s);
+            let inner = path_bar.shrink2(vec2(zoo::CARD_PAD_CSS * s, 0.0));
+            let painter = ui.painter().with_clip_rect(inner);
+            let galley = cover_breadcrumb_galley(&painter, dir, inner.width(), s);
+            let at = pos2(inner.left(), inner.center().y);
+            let text = egui::Align2::LEFT_CENTER.anchor_size(at, galley.size());
+            painter.galley(
+                text.min - galley.rect.min.to_vec2(),
+                galley,
+                zoo::ZooTypeStyle::BodySmall.spec().color,
+            );
+            y = path_bar.bottom() + 10.0 * s;
+        } else {
+            paint::line(
+                ui.painter(),
+                pos2(x, y + 14.0 * s),
+                egui::Align2::LEFT_CENTER,
+                &dir.to_string_lossy(),
+                ui::widgets::font_medium(18.0 * s),
+                f.t.text_dim,
+                width,
+            );
+            y += 38.0 * s;
+        }
+    }
+    if let Some((banner_icon, banner_label)) = inline_banner {
+        let _ = paint_program_browser_status_banner(
+            ui.painter(), x, &mut y, width, s, steam_skin, f.t.text_dim, banner_icon, banner_label,
+        );
+    }
+    bp.preferred = Some(pending_reveal.unwrap_or_else(|| {
+        if empty_state.is_some_and(|st| matches!(st, ProgramEmptyState::Unavailable | ProgramEmptyState::Incomplete)) {
+            program_refresh_id()
+        } else {
+            program_mode_id(installed)
+        }
+    }));
     let row_h = if steam_skin { (56.0 * s).max(paint::MIN_HIT_TARGET_PX) } else { 70.0 * s };
     let row_step = if steam_skin { row_h + zoo::CARD_GAP_CSS * s } else { 80.0 * s };
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let settled = picker_page_settled(bp, ui, f);
     let mut visible = Vec::new();
-    for (i, (name, row)) in browser.rows.iter().enumerate() {
-        let id = program_entry_id(browser.instance, browser.revision, row);
-        let r = Rect::from_min_size(pos2(x, y), vec2(width, row_h));
-        let action = if matches!(row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
-        let (title, value) = browser.disambiguated.get(i).and_then(Option::as_ref)
-            .map_or((name.as_str(), action), |(title, source)| {
-                (title.as_str(), if source.is_empty() { action } else { source.as_str() })
-            });
-        if shortcut_hit(bp, ui, f, id, r, icons::FOLDER, title, value) { next = Some(Pick::Row(row.clone())); }
-        visible.push(id); y += row_step;
+    let mut focused_row_now: Option<(ProgramRow, Option<ProgramItemProof>)> = None;
+    let mut reveal_rect: Option<(Id, Rect)> = None;
+    if let Some(snapshot) = browser.snapshot.as_mut() {
+        let snap_instance = snapshot.instance;
+        let snap_revision = snapshot.revision;
+        for (i, entry) in snapshot.entries.iter_mut().enumerate() {
+            let id = program_entry_id(snap_instance, snap_revision, &entry.row);
+            let r = Rect::from_min_size(pos2(x, y), vec2(width, row_h));
+            let hit_rect = if steam_skin {
+                Rect::from_center_size(
+                    r.center(),
+                    vec2(
+                        r.width().max(paint::MIN_HIT_TARGET_PX),
+                        r.height().max(paint::MIN_HIT_TARGET_PX),
+                    ),
+                )
+            } else {
+                r
+            };
+            let action = if matches!(entry.row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
+            let (title, value) = snapshot.disambiguated.get(i).and_then(Option::as_ref)
+                .map_or((entry.name.as_str(), action), |(title, source)| {
+                    (title.as_str(), if source.is_empty() { action } else { source.as_str() })
+                });
+            let before = bp.focus.controller_press_on(id);
+            let hit = program_row_hit(bp, ui, f, id, r, icons::FOLDER, title, value);
+            if hit.focused {
+                focused_row_now = Some((entry.row.clone(), entry.proof.clone()));
+            }
+            if pending_reveal == Some(id) {
+                reveal_rect = Some((id, hit_rect));
+            }
+            let can_activate = !is_scanning && next.is_none();
+            if let Some(picked) = program_browser_row_press(
+                bp, ui, entry, snap_instance, snap_revision, id, hit_rect, clip,
+                &hit, before, scope, settled, can_activate,
+            ) {
+                next = Some(picked);
+            }
+            visible.push(id);
+            y += row_step;
+        }
+    }
+    if let Some(focused) = focused_row_now
+        && !is_scanning
+    {
+        browser.focused_row = Some(focused);
+    }
+    if let Some((id, rect)) = reveal_rect {
+        browser.pending_reveal = None;
+        if !clip.contains_rect(rect) {
+            reveal_picker_control(bp, ui, id, rect, clip);
+        }
     }
     if visible.is_empty() {
-        empty(bp, ui, f, y, icons::FOLDER, t!("No results"), "", None); y += 300.0 * s;
+        let (icon, title) = empty_state.unwrap_or(ProgramEmptyState::Loading).presentation();
+        empty(bp, ui, f, y, icon, title, "", None);
+        y += 300.0 * s;
     } else {
         let jump = page_target(bp, f, 1, row_step, visible.iter().copied());
         apply_page_target(bp, jump);
     }
-    if let Some(action) = next {
-        let browser = draft.browser.as_mut().expect("program view");
-        let focus = match action {
-            Pick::Mode(installed) => {
-                if browser.installed != installed { browser.installed = installed; browser.reload(); }
-                program_mode_id(installed)
-            }
-            Pick::Up => { browser.up(); program_mode_id(false) }
-            Pick::Close => { draft.browser = None; draft.focus_id() }
-            Pick::Row(ProgramRow::Folder(path)) => { browser.enter(&path); program_mode_id(false) }
-            Pick::Row(ProgramRow::Item(source)) => {
-                if let Some(choice) = source.choice() {
-                    draft.chosen = Some((source, choice)); draft.browser = None; create_add_id()
-                } else {
-                    browser.reload();
-                    f.actions.push(Action::Toast(t!("Choose a program and enter a name.").into()));
-                    program_mode_id(browser.installed)
-                }
-            }
-        };
-        program_focus(bp, focus);
-        ui.ctx().request_repaint();
+    if let Some(action) = next
+        && let Some(message) = apply_program_browser_action(bp, ui.ctx(), draft, action)
+    {
+        f.actions.push(Action::Toast(message.into()));
     }
     y - top + 30.0 * s
 }
 
 fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
+    let scope = picker_write_scope(bp, ui, f, &picker)
+        .filter(|_| picker_uncontested(bp, f) && !f.y);
     let draft = picker.create_program.as_mut().expect("create picker");
     if draft.browser.is_some() {
-        let height = program_browser_ui(bp, ui, f, top, draft);
+        let height = program_browser_ui(bp, ui, f, top, draft, scope);
         bp.shortcut_picker = Some(picker);
         return height;
     }
@@ -1871,17 +3763,22 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         bp.shortcut_picker = Some(picker);
         close_picker(bp);
     } else if choose_hit {
-        let browser = ProgramBrowser::new(ui.ctx().cumulative_frame_nr());
+        let browser = ProgramBrowser::open(f.app._rt.handle().clone(), ui.ctx().clone());
         program_focus(bp, program_mode_id(browser.installed));
         draft.browser = Some(browser);
         bp.shortcut_picker = Some(picker);
     } else if save_hit && detail_input_allowed(bp, ui, f)
         && let Some((source, chosen)) = &draft.chosen
     {
-        let result = if source.choice().as_ref() != Some(chosen) {
+        let verified = draft.chosen_witness.as_ref().map_or_else(
+            || source.choice().as_ref() == Some(chosen),
+            |proof| proof.verify(source).as_ref() == Some(chosen),
+        );
+        let result = if !verified {
             draft.chosen = None;
+            draft.chosen_witness = None;
             program_focus(bp, create_choose_id());
-            Some(Err(t!("Choose a program and enter a name.")))
+            Some(Err(t!("The shortcut list changed. Review it and select again.")))
         } else {
             with_library(f.app, f.actions, |lib, ctx| {
                 active_shortcut_count(lib, ctx.state, picker.owner)?;
@@ -6152,7 +8049,7 @@ mod tests {
         draft.chosen = Some((ProgramSource::File { root, path: path.clone() },
             DesktopProgram { name: "Example".into(), exe: path, args: vec![] }));
         assert_eq!(draft.focus_id(), create_add_id());
-        draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], disambiguated: vec![], instance: 0, revision: 0 });
+        draft.browser = Some(ProgramBrowser::new_sync_files(vec![]));
         picker.create_program = Some(draft); bp.shortcut_picker = Some(picker);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.flash = Some((crate::bigpicture::input::Press::B, ui.input(|i| i.time)));
