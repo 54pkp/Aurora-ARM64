@@ -10933,6 +10933,19 @@ impl SteamApp {
         Some(voice_root_ptt::Scope { call: grant.call, capture_revision: grant.capture_revision, binding })
     }
 
+    // Shared root and mapped-layer media permission. Hidden ROOT is checked
+    // by its own callback; a focused Odin drawer may be the real foreground.
+    pub(crate) fn soundtrack_media_unlocked(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.discard_resume_input || self.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending()) {
+            return false;
+        }
+        !self.demo && !self.exiting && !self.confirm_exit && !self.login.cancelling
+            && self.login.signing_in.is_none() && self.state.phase == Phase::LoggedIn
+            && self.state.online() && self.state.steam_id != 0 && self.state.launch_epoch != 0
+            && !self.bigpicture.is_lock_screen_active() && !self.bigpicture.pin_modal_open()
+    }
+
     fn voice_root_context_open(&self, ctx: &egui::Context, attached: bool) -> bool {
         self.bigpicture.voice_context_open(ctx, attached && !self.demo && !self.hidden && !self.exiting)
             && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
@@ -11332,6 +11345,12 @@ impl eframe::App for SteamApp {
         if finish_memory_trim(ctx, &mut self.pending_memory_trim) {
             crate::release_memory();
         }
+    }
+
+    fn native_media_key(&mut self, key: eframe::NativeMediaKey) -> bool {
+        if self.hidden || !self.soundtrack_media_unlocked() { return false; }
+        let Some(ticket) = crate::bigpicture::soundtrack::capture_media_key(key) else { return false };
+        crate::bigpicture::soundtrack::dispatch_media_key(self, ticket)
     }
 
     /// Scroll faster than egui's default (Settings → Accessibility → Scroll

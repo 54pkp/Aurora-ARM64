@@ -2379,6 +2379,7 @@ impl Drawer {
     }
 
     fn receive(&mut self, main: &Context, app: &mut SteamApp) -> bool {
+        let mut media = Vec::new();
         loop {
             let msg = match self.runtime.as_mut() {
                 Some(rt) => rt.host.events.try_recv(),
@@ -2400,11 +2401,27 @@ impl Drawer {
                     self.parked = false;
                     return false;
                 }
-                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Consume only when this real mapped surface still owns
+                    // keyboard focus after all buffered leave/configure events.
+                    if self.mapped && !self.closing && self.editor.is_none()
+                        && self.navigation.is_none() && self.keyboard_focus == Some(true)
+                        && !self.sheet.is_lock_screen_active() && !self.sheet.pin_modal_open()
+                    {
+                        for ticket in media {
+                            if super::soundtrack::dispatch_media_key(app, ticket) {
+                                self.dirty = true;
+                                main.request_repaint();
+                            }
+                        }
+                    }
+                    return true;
+                }
                 Ok(Message::Configure(_, _)) if self.closing=>{
                     if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
                 }
                 Ok(Message::Configure(size,epoch)) => {
+                    media.clear();
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
                     let first=self.input_epoch==0 && self.size.is_none();
                     if self.input_epoch != 0 && self.input_epoch != epoch {
@@ -2489,6 +2506,7 @@ impl Drawer {
                     }
                 }
                 Ok(Message::KeyboardFocus(focus)) => {
+                    if focus != Some(true) { media.clear(); }
                     // The game text editor intentionally leaves focus with
                     // the game and uses text-input-v3 activation instead.
                     if !self.closing && self.editor.is_none()
@@ -2518,6 +2536,11 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
+                Ok(Message::MediaKey(epoch, ticket)) if self.input_epoch != 0 && epoch == self.input_epoch
+                    && self.mapped && !self.closing && self.keyboard_focus == Some(true) && self.editor.is_none()
+                    && self.navigation.is_none() && app.soundtrack_media_unlocked() => {
+                    media.push(ticket);
+                }
                 Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch => {
                     let battery_edge = matches!(&e, egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
@@ -2537,7 +2560,7 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
-                Ok(Message::Input(_) | Message::InputStamped(..) | Message::ManagedHudPresented(_)
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::MediaKey(..) | Message::ManagedHudPresented(_)
                     | Message::ManagedOutput{..} | Message::ShortcutHudObserved{..})=>{}
             }
         }
@@ -4288,7 +4311,7 @@ impl ToastOverlay {
                         self.managed_ack = Some(draw);
                     }
                 }
-                Ok(Message::Input(_) | Message::InputStamped(..) | Message::KeyboardFocus(_) | Message::Text(_)
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::MediaKey(..) | Message::KeyboardFocus(_) | Message::Text(_)
                     | Message::FloatingPlacement { .. } | Message::NotInserted | Message::CommitSent) => {}
             }
         }
