@@ -3,7 +3,7 @@
 use super::{EntryScope, Visit, reader::{self, Access, FrameInput, Intent, Position, Problem}};
 use super::super::{DrawerRows, Gap12};
 use crate::bigpicture::system::power::{self, DiscussionLocalSession};
-use client::{Client, State, hub::big_picture_topics::Language,
+use client::{Client, State, hub::big_picture_topics::{Language, TopicId, ROOT_URL},
     session::{group_board::{BoardFailure, BoardStatus, GroupBoardVisit, LocalAccess, LocalGate},
         group_read_scope::GroupReadStatus}};
 use std::time::{Duration, Instant, SystemTime};
@@ -139,6 +139,44 @@ fn problem(failure: BoardFailure) -> Problem {
     }
 }
 
+/// One current Steam notice, not a URL or a grant to load the topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture::quick_access) struct NotificationDiscussion {
+    id: u64,
+    time: u64,
+    topic: TopicId,
+}
+
+impl NotificationDiscussion {
+    /// Only the pre-existing fixed board can be handed to this local reader.
+    /// Never transport the served href or inherit its query/fragment.
+    pub fn classify(notice: &model::Notification) -> Option<Option<Self>> {
+        if notice.kind != 3 { return None; }
+        let data = serde_json::from_str::<serde_json::Value>(&notice.data).ok()?;
+        let suffix = data.get("url")?.as_str()?.trim().strip_prefix(ROOT_URL)?;
+        let path = suffix.split(['?', '#']).next().unwrap_or("");
+        let number = path.strip_suffix('/').unwrap_or(path);
+        let topic = (!number.starts_with('0') && number.len() <= 20
+            && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| number.parse::<u64>().ok().and_then(TopicId::new)).flatten();
+        Some(topic.filter(|_| notice.id != 0 && notice.time != 0)
+            .map(|topic| Self { id: notice.id, time: notice.time, topic }))
+    }
+
+    fn index(self, items: &[model::Notification]) -> Option<usize> {
+        let mut matching = items.iter().enumerate().filter(|(_, notice)| notice.id == self.id);
+        let (index, row) = matching.next()?;
+        (matching.next().is_none()
+            && index < super::super::super::steam_ui::qam::activity::MAX_NOTIFICATIONS
+            && Self::classify(row) == Some(Some(self))).then_some(index)
+    }
+
+    pub fn current(self, state: &State) -> Option<(u64, usize)> {
+        if !state.notification_live() { return None; }
+        Some((self.id, self.index(&state.notifications.as_ref()?.items)?))
+    }
+}
+
 struct Active {
     ticket: reader::Ticket,
     visit: GroupBoardVisit,
@@ -149,6 +187,7 @@ pub(in crate::bigpicture::quick_access) struct Host {
     view: reader::View,
     opener: Option<Position>,
     entry: Option<EntryScope>,
+    notice: Option<NotificationDiscussion>,
     identity: Option<Identity>,
     access: Option<Access>,
     probe: Probe,
@@ -157,7 +196,11 @@ pub(in crate::bigpicture::quick_access) struct Host {
     board: Option<Active>,
     last_frame: Option<u64>,
 }
-pub(in crate::bigpicture::quick_access) enum Navigation { Position(Position), Exit(Position) }
+pub(in crate::bigpicture::quick_access) enum Navigation {
+    Position(Position),
+    Exit(Position),
+    ExitNotification { notice: Option<NotificationDiscussion>, opener: Position },
+}
 
 impl Host {
     #[cfg(test)]
@@ -170,20 +213,33 @@ impl Host {
         self.opener=Some(opener);
         self.entry=Some(entry);
     }
+    pub fn open_notification(&mut self, opener: Position, entry: EntryScope, notice: NotificationDiscussion) {
+        self.open_scoped(opener, entry);
+        self.notice = Some(notice);
+    }
+    pub fn is_notification(&self) -> bool { self.notice.is_some() }
     pub fn is_open(&self) -> bool { self.opener.is_some() }
     pub fn focus(&self) -> egui::Id { self.view.focus() }
     pub fn retire(&mut self) -> Option<Position> {
         let original = self.opener.take();
         self.view.close();
-        self.entry = None; self.identity = None; self.access = None;
+        self.entry = None; self.notice = None; self.identity = None; self.access = None;
         self.board = None; self.last_frame = None;
         self.probe.retire();
         original
     }
+    fn exit(&mut self, position: Position, restore_notice: bool) -> Navigation {
+        let notice = self.notice;
+        self.retire();
+        match notice {
+            Some(notice) => Navigation::ExitNotification { notice: restore_notice.then_some(notice), opener: position },
+            None => Navigation::Exit(position),
+        }
+    }
     fn navigate(&mut self, intent: Intent) -> Option<Navigation> {
         match intent {
             Intent::Restore(pos) => { self.board = None; Some(Navigation::Position(pos)) }
-            Intent::Exit(pos) => { self.retire(); Some(Navigation::Exit(pos)) }
+            Intent::Exit(pos) => Some(self.exit(pos, true)),
             Intent::Read { .. } => None,
         }
     }
@@ -198,9 +254,8 @@ impl Host {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let continuous = self.last_frame.is_none_or(|prior| prior == frame || prior.checked_add(1)==Some(frame));
-        if !foreground || !continuous {
-            let original = self.retire()?;
-            return Some(Navigation::Exit(original));
+        if !foreground || !continuous || self.notice.is_some_and(|notice| notice.current(state).is_none()) {
+            return Some(self.exit(opener, false));
         }
         self.last_frame = Some(frame);
         if self.identity != Some(identity) {
@@ -209,8 +264,7 @@ impl Host {
             let changed=self.identity.map_or_else(||self.entry.is_some_and(|entry|entry!=identity.entry()),
                 |previous|!previous.same_origin(identity));
             if changed {
-                let original=self.retire()?;
-                return Some(Navigation::Exit(original));
+                return Some(self.exit(opener, false));
             }
             // Same origin losing online state displays the real offline
             // reason, with no retained board, old page, or local proof.
@@ -233,7 +287,7 @@ impl Host {
         }
         let scope = reader::Scope { visit: identity.visit, language: identity.language,
             authorization_epoch: self.authorization_epoch };
-        let mut landing = self.view.observe(Some(scope), current, opener)
+        let mut landing = self.view.observe_from(Some(scope), current, opener, self.notice.map(|notice| notice.topic))
             .map(Navigation::Position);
         // B is already a scoped fresh native edge. No network call; it
         // wins even when the ordinary body gate suppresses this return pass.
@@ -299,6 +353,35 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m24k_discussion_notice_requires_exact_current_unique_service_event() {
+        let make = |id, time, url: &str| model::Notification {
+            id, time, kind: 3, data: serde_json::json!({"url":url}).to_string(), ..Default::default()
+        };
+        let topic = make(7, 120, &format!("{ROOT_URL}42/?ctp=2#c123"));
+        let neighbor = make(9, 160, &format!("{ROOT_URL}77/"));
+        let key = NotificationDiscussion::classify(&topic).unwrap().unwrap();
+        assert_eq!(key.topic, TopicId::new(42).unwrap());
+        assert_eq!(key.index(&[topic.clone(), neighbor.clone()]), Some(0));
+        assert_eq!(key.index(&[neighbor.clone(), topic.clone()]), Some(1));
+        assert_eq!(key.index(&[neighbor.clone()]), None);
+        assert_eq!(key.index(&[neighbor.clone(), topic.clone(), topic.clone()]), None);
+        assert_eq!(key.index(&[make(7, 121, &format!("{ROOT_URL}42/"))]), None);
+        assert_eq!(key.index(&[make(7, 120, &format!("{ROOT_URL}77/"))]), None);
+        assert_eq!(NotificationDiscussion::classify(&make(7, 120, &format!("{ROOT_URL}42/extra"))), Some(None));
+        assert_eq!(NotificationDiscussion::classify(&make(7, 120, "https://steamcommunity.com/app/10/discussions/0/42/")), None);
+        let mut state = State::default();
+        state.apply(&client::Event::Link(client::Link::Online));
+        let owner = 76561197965010010;
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic-notification".into() });
+        let access = std::sync::Arc::new(());
+        state.apply(&client::Event::Notifications(model::Notifications { items: vec![neighbor, topic], ..Default::default() }));
+        state.apply(&client::Event::NotificationAccess { owner, ticket: std::sync::Arc::downgrade(&access) });
+        assert_eq!(key.current(&state), Some((7, 1)));
+        drop(access);
+        assert_eq!(key.current(&state), None, "premature ticket loss must invalidate the source");
+    }
+
     #[test]
     fn w52_qam_group_host_unknown_local_source_cannot_admit() {
         let mut gates = LocalAccess { normal_visible_entry: LocalGate::Clear,
