@@ -1,6 +1,9 @@
 //! Community: friends, 1:1 chat, and group chats.
 
-use super::chat_image_picker::{IMAGE_EXTENSIONS, ImagePicker};
+use super::chat_image_picker::{
+    AttachmentSurface, IMAGE_EXTENSIONS, ImagePicker, image_draft, observe_attachment_surface,
+    replace_image_draft,
+};
 use super::group_chat::{self, ChatTarget, GroupUiState};
 use ui::widgets::EditMenu;
 use i18n::t;
@@ -432,18 +435,36 @@ impl Sender for Client {
 pub(super) enum AttachmentChoice {
     Picker,
     Preview(ChatAttachment),
+    RemoveDraft,
+    Canceled,
 }
 
 /// The actual shared paperclip menu. Choosing a file never grants send authority.
-pub(super) fn attachment_menu_choice(ui: &mut Ui, t: &Theme, in_overlay: bool) -> Option<AttachmentChoice> {
+pub(super) fn attachment_menu_choice(
+    ui: &mut Ui, t: &Theme, in_overlay: bool, draft: Option<std::path::PathBuf>,
+) -> Option<AttachmentChoice> {
     let button = w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0);
     egui::Popup::menu(&button).show(|ui| {
+        if let Some(path) = draft {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(w::text(name.as_ref(), 12.0, t.text_dim));
+            if w::button(ui, t, None, t!("Preview"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                ui.close();
+                return Some(AttachmentChoice::Preview(ChatAttachment::Image(path)));
+            }
+            if w::button(ui, t, None, t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                ui.close();
+                return Some(AttachmentChoice::RemoveDraft);
+            }
+            ui.separator();
+        }
         if w::button(ui, t, Some(icons::IMAGE), t!("Upload an image"), w::Kind::Ghost, w::Size::Sm).clicked() {
             ui.close();
             if in_overlay { return Some(AttachmentChoice::Picker); }
-            return rfd::FileDialog::new()
+            return Some(rfd::FileDialog::new()
                 .add_filter(t!("Images").to_string(), IMAGE_EXTENSIONS)
-                .pick_file().map(|path| AttachmentChoice::Preview(ChatAttachment::Image(path)));
+                .pick_file().map(|path| AttachmentChoice::Preview(ChatAttachment::Image(path)))
+                .unwrap_or(AttachmentChoice::Canceled));
         }
         if w::button(ui, t, Some(icons::CAMERA), t!("Upload last screenshot"), w::Kind::Ghost, w::Size::Sm).clicked() {
             ui.close();
@@ -484,13 +505,18 @@ pub(super) fn attachment_review(
         ChatAttachment::LastScreenshot => t!("Send your most recent local Steam or Aurora screenshot to this chat?").to_string(),
         ChatAttachment::TradeOfferUrl => t!("Share your Steam trade offer URL with this chat?").to_string(),
     };
+    let ctx = ui.ctx();
+    let error_id = egui::Id::unique(("chat-image-review-error", ctx.viewport_id()));
+    let unavailable = ctx.data(|d| d.get_temp::<egui::Id>(error_id) == Some(id));
+    let can_submit = can_submit && !unavailable;
     let mut send = false;
     let mut cancel = false;
-    let modal = w::modal(ui.ctx(), id).show(ui.ctx(), |ui| {
+    let modal = w::modal(ctx, id).show(ctx, |ui| {
         ui.set_max_width(340.0);
         ui.label(w::text_bold(t!("Send attachment"), 18.0, t.text));
         ui.label(w::text(description, 13.0, t.text_dim));
         if let Some(reason) = offline { ui.label(w::text(reason, 12.0, t.text_dim)); }
+        if unavailable { ui.label(w::text(t!("Image is no longer available"), 12.0, t.text_dim)); }
         ui.horizontal(|ui| {
             send = ui.add_enabled_ui(can_submit, |ui| {
                 w::button(ui, t, Some(icons::SEND), t!("Send"), w::Kind::Primary, w::Size::Sm).clicked()
@@ -498,8 +524,21 @@ pub(super) fn attachment_review(
             cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
         });
     });
-    let dismissed = modal.should_close();
-    review_decision(can_submit, send, cancel, dismissed)
+    let decision = review_decision(can_submit, send, cancel, modal.should_close());
+    if decision == AttachmentReview::Submit
+        && let ChatAttachment::Image(path) = attachment
+        && (!path.is_file() || std::fs::File::open(path).is_err())
+    {
+        // Only recheck a user-selected path on an explicit Send. The actor
+        // still performs the actual bounded read/validation before upload.
+        ctx.data_mut(|d| d.insert_temp(error_id, id));
+        ctx.request_repaint();
+        return AttachmentReview::Keep;
+    }
+    if unavailable && decision == AttachmentReview::Cancel {
+        ctx.data_mut(|d| d.remove::<egui::Id>(error_id));
+    }
+    decision
 }
 
 pub(super) fn attachment_offline_reason(state: &State) -> Option<&'static str> {
@@ -520,49 +559,44 @@ fn direct_attachment_open(ui: &Ui, state: &State, recipient: ChatRecipient) -> b
 }
 
 pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool) -> bool {
-    // Keep the existing direct-chat integration scoped as well: never resume
-    // a picker/preview after leaving its rendered visit or changing login.
     let ctx = ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let draft_id = direct_attachment_id(ui, state, recipient);
     let picker_id = draft_id.with("image-picker");
-    let seen_id = draft_id.with("seen-frame");
     let selected_id = draft_id.with("selected-frame");
-    let previous = ctx.data_mut(|d| {
-        let previous = d.get_temp::<u64>(seen_id);
-        d.insert_temp(seen_id, frame);
-        previous
-    });
-    let continuous = previous.is_some_and(|old| old == frame || old.checked_add(1) == Some(frame));
-    if !continuous || state.steam_id == 0 || state.launch_epoch == 0 {
-        ctx.data_mut(|d| {
-            d.remove::<ImagePicker>(picker_id);
-            d.remove::<ChatAttachment>(draft_id);
-            d.remove::<u64>(selected_id);
-        });
-    }
+    let pending_image = image_draft(&ctx, state.steam_id, state.launch_epoch, recipient);
     if state.steam_id == 0 || state.launch_epoch == 0 {
         ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
         return false;
     }
     if direct_attachment_open(ui, state, recipient) {
         ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
-    } else if let Some(choice) = attachment_menu_choice(ui, t, in_overlay) {
+    } else if let Some(choice) = attachment_menu_choice(ui, t, in_overlay, pending_image) {
         match choice {
             AttachmentChoice::Picker => {
                 let picker = ImagePicker::new();
                 ctx.data_mut(|d| d.insert_temp(picker_id, picker));
             }
-            AttachmentChoice::Preview(attachment) => ctx.data_mut(|d| {
-                d.insert_temp(draft_id, attachment);
-                d.insert_temp(selected_id, frame);
-            }),
+            AttachmentChoice::Preview(attachment) => {
+                if let ChatAttachment::Image(path) = &attachment {
+                    replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
+                }
+                ctx.data_mut(|d| {
+                    d.insert_temp(draft_id, attachment);
+                    d.insert_temp(selected_id, frame);
+                });
+            }
+            AttachmentChoice::RemoveDraft => {
+                replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, None);
+            }
+            AttachmentChoice::Canceled => {}
         }
         ctx.request_repaint();
         return true; // require a fresh confirmation frame after either selection path
     }
     if let Some(picker) = ctx.data_mut(|d| d.remove_temp::<ImagePicker>(picker_id)) {
         if let Some(path) = picker.show(ui, t, picker_id) {
+            replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
             ctx.data_mut(|d| {
                 d.insert_temp(draft_id, ChatAttachment::Image(path));
                 d.insert_temp(selected_id, frame);
@@ -573,7 +607,11 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client
     }
     let Some((attachment, selected_frame)) = ctx.data(|d| d.get_temp::<ChatAttachment>(draft_id).zip(d.get_temp::<u64>(selected_id))) else { return false };
     let offline = attachment_offline_reason(state);
-    let result = attachment_review(ui, t, draft_id, &attachment, offline.is_none() && frame > selected_frame, offline);
+    let result = attachment_review(ui, t, draft_id.with(("review", selected_frame)), &attachment,
+        offline.is_none() && frame > selected_frame, offline);
+    if result != AttachmentReview::Keep && matches!(&attachment, ChatAttachment::Image(_)) {
+        replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, None);
+    }
     if result == AttachmentReview::Submit {
         client.send(Command::SendChatAttachment { recipient, attachment });
     }
@@ -609,7 +647,10 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
 pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender,
     friend: SteamId, input: &mut String, height: f32, in_overlay: bool)
     -> (Option<Action>, Option<crate::app::VisibleChatReceipt>) {
-    let notice_attachment_was_open = direct_attachment_open(ui, state, ChatRecipient::Friend(friend));
+    let recipient = ChatRecipient::Friend(friend);
+    let attachment_id = direct_attachment_id(ui, state, recipient);
+    observe_attachment_surface(ui.ctx(), AttachmentSurface::Direct(attachment_id));
+    let notice_attachment_was_open = direct_attachment_open(ui, state, recipient);
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
     let visit = super::chat_render::observe_direct_preview(ui.ctx(), state.steam_id, state.launch_epoch,
