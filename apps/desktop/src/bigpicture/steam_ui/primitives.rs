@@ -922,11 +922,17 @@ impl egui::load::BytesLoader for ResidentCoverCache {
     }
 
     fn forget(&self, uri: &str) {
+        let retired = |art: &ResidentArt| crate::sized_images::forgotten_image_matches(&art.uri_hint, uri);
         self.entries.lock().retain_mut(|(_, entry)| {
-            if entry.fade.as_ref().and_then(|f| f.base.as_ref()).is_some_and(|(p, _)| p.uri_hint == uri) {
+            // The fade base can belong to the forgotten source while the
+            // incoming art is valid and different. Clear just the fade in
+            // that case; never reveal a retired base on the next lookup.
+            if entry.fade.as_ref().and_then(|f| f.base.as_ref()).is_some_and(|(p, _)| retired(p)) {
                 entry.fade = None;
             }
-            entry.art.as_ref().is_none_or(|p| p.uri_hint != uri)
+            // Keep the prior exact-forget policy for a retired current art:
+            // remove its whole entry instead of promoting any former base.
+            entry.art.as_ref().is_none_or(|p| !retired(p))
         });
     }
 
@@ -5076,6 +5082,87 @@ mod tests {
             assert_eq!(cache.ready(&ctx,key,art.clone(),1.2,false).opacity,1.0);
             assert_eq!(cache.retain_other_bucket(&ctx,key,&[uri],px*2.0).unwrap().id,art.texture.id);
         });
+    }
+
+    #[test]
+    fn m29yg_context_forget_raw_removes_retired_resident_art_and_fade_but_not_other_source() {
+        use egui::load::SizedTexture;
+        let ctx = egui::Context::default();
+        let cache = Arc::new(ResidentCoverCache::default());
+        ctx.add_bytes_loader(cache.clone());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        const RAW: &str = "file:///aurora-local-art/1234567890abcdef1234567890abcdef.png";
+        const OTHER: &str = "file:///aurora-local-art/1234567890abcdef1234567890abcdef.webp";
+        let px = vec2(64.0, 96.0);
+        let fit = w::sized_url(RAW, px, true);
+        let blur = format!("{fit}{}", w::BLUR_SUFFIX);
+        let bottom = format!("{fit}{}", w::BLUR_BOTTOM_SUFFIX);
+        let other_uri = w::sized_url(OTHER, px, true);
+        let old_handle = ctx.load_texture("m29yg-retired-synthetic", egui::ColorImage::filled([64, 96], Color32::RED), egui::TextureOptions::LINEAR);
+        let other_handle = ctx.load_texture("m29yg-retained-synthetic", egui::ColorImage::filled([64, 96], Color32::GREEN), egui::TextureOptions::LINEAR);
+        let old_id = old_handle.id();
+        let other_id = other_handle.id();
+        let art = |id, uri: &str| ResidentArt { texture: SizedTexture::new(id, px), uri_hint: uri.into() };
+        let key = |app_id| ResidentCoverKey {
+            account: 7, app_id, kind: CapsuleCoverKind::Portrait,
+            source: Id::new(("m29yg-resident", app_id)),
+        };
+        let (fit_key, current_key, base_key, other_key, exact_key) =
+            (key(42), key(43), key(44), key(45), key(46));
+
+        let mut paint = ctx.run_ui(egui::RawInput { time: Some(0.02), ..Default::default() }, |_| {
+            cache.ready(&ctx, fit_key, art(old_id, &fit), 0.0, true);
+            cache.ready(&ctx, exact_key, art(old_id, RAW), 0.0, true);
+            cache.ready(&ctx, current_key, art(other_id, &other_uri), 0.0, true);
+            cache.ready(&ctx, current_key, art(old_id, &bottom), 0.01, false);
+            cache.ready(&ctx, base_key, art(old_id, &blur), 0.0, true);
+            cache.ready(&ctx, base_key, art(other_id, &other_uri), 0.01, false);
+            cache.ready(&ctx, other_key, art(other_id, &other_uri), 0.0, true);
+            let entries = cache.entries.lock();
+            let entry = |key| &entries.iter().find(|(k, _)| *k == key).unwrap().1;
+            assert_eq!(entry(current_key).art.as_ref().unwrap().uri_hint, bottom);
+            assert_eq!(entry(base_key).fade.as_ref().unwrap().base.as_ref().unwrap().0.uri_hint, blur);
+            assert_eq!(entry(base_key).visible_art(0.02).unwrap().texture.id, old_id);
+        });
+        textures.with_frame(&mut paint, |frame, _| {
+            assert_eq!(frame.image(old_id).unwrap().pixels[0], Color32::RED);
+            assert_eq!(frame.image(other_id).unwrap().pixels[0], Color32::GREEN);
+        });
+
+        // This is the real egui callback used by local_art, not a direct call
+        // to a private helper. Keep the old managed texture handle alive so
+        // liveness alone cannot mask a missing resident-cache invalidation.
+        ctx.forget_image(RAW);
+        assert!(cover_is_live(&ctx, SizedTexture::new(old_id, px)));
+        {
+            let entries = cache.entries.lock();
+            assert!(!entries.iter().any(|(k, _)| [fit_key, current_key, exact_key].contains(k)));
+            let remaining = &entries.iter().find(|(k, _)| *k == base_key).unwrap().1;
+            assert!(remaining.fade.is_none());
+            assert_eq!(remaining.art.as_ref().unwrap().texture.id, other_id);
+            assert!(entries.iter().any(|(k, _)| *k == other_key));
+        }
+        let mut next = ctx.run_ui(egui::RawInput { time: Some(0.03), ..Default::default() }, |_| {
+            for k in [fit_key, current_key, exact_key] {
+                assert!(cache.lookup_live(&ctx, k).is_none(), "no retired texture can reappear from loading/fade");
+            }
+            assert_eq!(cache.lookup_live(&ctx, base_key).unwrap().0.id, other_id);
+            assert_eq!(cache.lookup_live(&ctx, other_key).unwrap().0.id, other_id);
+        });
+        textures.with_frame(&mut next, |frame, _| {
+            assert_eq!(frame.image(other_id).unwrap().pixels[0], Color32::GREEN);
+        });
+        // Native texture free is consumed by the same explicit renderer,
+        // not a bare clear or a simulated dimension-only cache.
+        drop(old_handle);
+        let mut released = ctx.run_ui(egui::RawInput { time: Some(0.04), ..Default::default() }, |_| {});
+        textures.finish(&mut released);
+        assert!(textures.image(old_id).is_none());
+        assert_eq!(textures.image(other_id).unwrap().pixels[0], Color32::GREEN);
+        drop(other_handle);
+        let mut end = ctx.run_ui(egui::RawInput { time: Some(0.05), ..Default::default() }, |_| {});
+        textures.finish(&mut end);
+        assert!(textures.image(other_id).is_none());
     }
 
     #[test]
