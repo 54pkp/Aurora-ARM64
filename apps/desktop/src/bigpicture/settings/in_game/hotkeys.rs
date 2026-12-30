@@ -12,12 +12,12 @@ const RECENT: &str = "w52-recording-save30-shortcut";
 fn which(key: &str) -> Option<Which> {
     match key { GUIDE => Some(Which::Guide), QUICK => Some(Which::Quick), MANUAL => Some(Which::Manual), RECENT => Some(Which::Recent), _ => None }
 }
-fn title(which: Which) -> &'static str {
+fn title(which: Which) -> String {
     match which {
-        Which::Guide => t!("Main Menu shortcut key(s)"),
-        Which::Quick => t!("Quick Access Menu shortcut key(s)"),
-        Which::Manual => t!("Manual recording"),
-        Which::Recent => t!("Save last 30 seconds"),
+        Which::Guide => t!("Main Menu shortcut key(s)").to_owned(),
+        Which::Quick => t!("Quick Access Menu shortcut key(s)").to_owned(),
+        Which::Manual => format!("{} / {}", t!("Start recording"), t!("Stop recording")),
+        Which::Recent => t!("Save last 30 seconds").to_owned(),
     }
 }
 fn value(chord: Option<&menu_chords::Chord>) -> String {
@@ -37,7 +37,7 @@ fn conflict_caption(target: ConflictTarget) -> String {
     let owner=match target {
         ConflictTarget::Fixed(FixedAction::Screenshot)=>format!("{} (F12)",t!("Screenshot")),
         ConflictTarget::Fixed(FixedAction::ExitBigPicture)=>format!("{} (Shift+Ctrl+B / Shift+Esc)",t!("Exit Big Picture")),
-        ConflictTarget::Menu(which)=>title(which).to_owned(),
+        ConflictTarget::Menu(which)=>title(which),
     };
     format!("{} · {}",t!("Shortcut already in use"),owner)
 }
@@ -49,6 +49,11 @@ pub(super) fn card_value(app: &crate::app::SteamApp, key: &str) -> Option<(Strin
     let which = which(key)?;
     let scope = (!app.demo && !app.exiting).then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
     let view = app.prefs.menu_chord_view(scope);
+    Some((saved_binding_label(&view, which), scope.is_some() && !view.pending))
+}
+
+// A preference readback only, never an indication that the runtime is armed.
+fn saved_binding_label(view: &MenuChordView, which: Which) -> String {
     let chord=view.pair.get(which);
     let label = value(chord);
     let text = if view.pending { format!("{} · {}", label, t!("Pending")) }
@@ -58,7 +63,15 @@ pub(super) fn card_value(app: &crate::app::SteamApp, key: &str) -> Option<(Strin
             // opening it explains the exact owning fixed action.
             format!("{} · {}",label,t!("Shortcut already in use"))
         } else { label };
-    Some((text, scope.is_some() && !view.pending))
+    text
+}
+
+pub(super) fn recording_binding_row(view: &MenuChordView) -> Row {
+    Row::Info {
+        label: t!("Hotkeys").into(),
+        value: [Which::Manual, Which::Recent].map(|which|
+            format!("{}: {}", title(which), saved_binding_label(view, which))).join("\n"),
+    }
 }
 
 /// Official card CSS: 64 high, 12 inset, button 160x40 / right aligned.
@@ -145,6 +158,20 @@ fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
     })
 }
 
+// Multiple physical presses have no unique candidate, even if one is a
+// repeat that the lower reducer normally ignores. Keep no raw key history.
+fn ambiguous_recording_keys(events: &[egui::Event]) -> bool {
+    let mut fresh = false;
+    let mut count = 0;
+    for event in events {
+        if let egui::Event::Key { pressed: true, repeat, .. } = event {
+            fresh |= !repeat;
+            count += 1;
+        }
+    }
+    fresh && count > 1
+}
+
 fn capture_modified(events: &[egui::Event], held: egui::Modifiers) -> bool {
     held != egui::Modifiers::NONE || events.iter().any(|event| match event {
         egui::Event::ModifiersChanged(modifiers)
@@ -192,7 +219,22 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
             _ => true,
         }));
     }
+    let ambiguous = !waiting && draft.which.recording() && ctx.current_pass_index() == 0
+        && !ctx.will_discard() && ctx.cumulative_frame_nr() > draft.frame
+        && ctx.input(|i| ambiguous_recording_keys(&i.events));
+    let before = ambiguous.then(|| draft.value.clone());
     let edge = menu_chords::take_draft_edge(ctx, draft);
+    if let Some(previous) = before
+        && edge != DraftEdge::Cancel
+    {
+        // Do not leave the previous candidate silently confirmable. Even a
+        // fresh+repeat batch must not borrow another action or replace it.
+        draft.update(previous);
+        draft.reserved = None;
+        draft.conflict = false;
+        draft.invalid = true;
+        return (CaptureKeys::Competing, DraftEdge::None, false, false);
+    }
     if waiting {
         (CaptureKeys::Competing, if edge == DraftEdge::Cancel { edge } else { DraftEdge::None }, true, clear)
     } else {
@@ -291,6 +333,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                     t!("Reset to default"), t!("Cancel"))
             } else { t!("Press a key combination").to_owned() };
             ui.label(egui::RichText::new(instruction).size(16.0*scale));
+            if draft.which.recording() {
+                ui.label(format!("{}: {}", t!("Current binding"), saved_binding_label(&view, draft.which)));
+            }
             let text = value(draft.value.as_ref());
             ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
                 egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
@@ -356,17 +401,26 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         confirm_intent(edge, confirm, key_batch, pointer)) {
         let current = Visit::current(bp,f,ctx).map(edit_scope);
         if owns_capture(&draft, current, bp.focus.current)
+            && f.app.prefs.menu_chord_view(Some(draft.scope.owner)) == view
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
-            && f.app.prefs.request_menu_chords(draft.scope.owner,view,replacement)
         {
-            close_capture(bp,f,ctx,&draft);
-            return;
+            if draft.which.recording() && replacement == view.pair {
+                // A valid duplicate confirmation (including clearing an
+                // already unbound key) does not warrant a preference write.
+                f.app.toast(f.now, t!("Hotkeys"), t!("Shortcut unchanged"));
+                close_capture(bp, f, ctx, &draft);
+                return;
+            }
+            if f.app.prefs.request_menu_chords(draft.scope.owner,view,replacement) {
+                close_capture(bp,f,ctx,&draft);
+                return;
+            }
         }
     }
     menu_chords::store_draft(ctx,Some(draft));
 }
 
-fn begin_row(key: &'static str, title: &'static str, visit: Option<Visit>, frame: u64,
+fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
     which: Which, shown: MenuChordView) -> Row
 {
     action_row(key, "", title, act(move |bp,f,ctx| {
@@ -397,7 +451,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let frame = ctx.cumulative_frame_nr();
     rows.push(Row::Info { label:t!("Hotkeys").into(),value:String::new() });
     for (key, which) in [(GUIDE, Which::Guide), (QUICK, Which::Quick), (MANUAL, Which::Manual), (RECENT, Which::Recent)] {
-        rows.push(begin_row(key, title(which), visit, frame, which, shown.clone()));
+        rows.push(begin_row(key, &title(which), visit, frame, which, shown.clone()));
     }
 }
 
@@ -411,12 +465,92 @@ mod tests {
     }
 
     #[test]
+    fn m26j_recording_binding_conflict_clear_and_summary_use_committed_pair() {
+        use menu_chords::Chord;
+        let chord = |key: &str| -> Chord {
+            serde_json::from_value(serde_json::json!({
+                "key": key, "shift": true, "ctrl": true, "alt": false
+            })).unwrap()
+        };
+        let defaults = menu_chords::MenuChords::default();
+        let scope = synthetic_draft().scope;
+        for (which, other) in [(Which::Manual, Which::Recent), (Which::Recent, Which::Manual)] {
+            let mut draft = Draft::new(scope, which, defaults.clone(), 5);
+            assert_eq!(value(draft.initial.get(which)), t!("Not bound"));
+            draft.update(Some(chord("R")));
+            let configured = ConfirmationView::from_draft(&draft)
+                .confirmed(&draft, true, false, true).unwrap();
+            assert_eq!(value(configured.get(which)), chord("R").label());
+            assert_eq!(configured.get(which).and_then(Chord::recording_symbol), Some('r'));
+            let mut second = Draft::new(scope, other, configured.clone(), 8);
+            second.update(Some(chord("R")));
+            assert_eq!(conflict_target(&second), Some(ConflictTarget::Menu(which)));
+            assert!(ConfirmationView::from_draft(&second).confirmed(&second,true,false,true).is_none());
+            second.update(Some(chord("K")));
+            let both = second.replacement().unwrap();
+            assert_eq!(value(both.get(other)), chord("K").label());
+            let mut clear = Draft::new(scope, which, both.clone(), 12);
+            clear.update(None);
+            assert_eq!(value(clear.initial.get(which)), chord("R").label());
+            assert_eq!(value(clear.value.as_ref()), t!("Not bound"));
+            let cleared = clear.replacement().unwrap();
+            assert_eq!(value(cleared.get(which)), t!("Not bound"));
+            assert_eq!(cleared.get(other), both.get(other));
+            let mut reset = Draft::new(scope,other,cleared,14);
+            reset.reset();
+            assert_eq!(reset.replacement(), Some(defaults.clone()));
+        }
+    }
+
+    #[test]
+    fn m26j_mixed_recording_keys_retire_confirmable_candidate_until_new_selection() {
+        let mods = egui::Modifiers { shift: true, ctrl: true, command: true, ..egui::Modifiers::NONE };
+        let press = |key, repeat| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat, modifiers: mods,
+        };
+        for events in [
+            vec![press(egui::Key::K,false), press(egui::Key::K,false)],
+            vec![press(egui::Key::K,false), press(egui::Key::R,false)],
+            vec![press(egui::Key::K,false), press(egui::Key::R,true)],
+            vec![press(egui::Key::K,true), press(egui::Key::R,false)],
+        ] {
+            let ctx = egui::Context::default();
+            let mut d = Draft::new(synthetic_draft().scope,Which::Recent,menu_chords::MenuChords::default(),0);
+            let k = serde_json::from_value(serde_json::json!({
+                "key":"M", "shift":true, "ctrl":true, "alt":false
+            })).unwrap();
+            d.update(Some(k));
+            let old = d.value.clone();
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                // Inject already-normalized synthetic input just as the existing capture tests do.
+                ctx.input_mut(|i| i.events.extend(events.clone()));
+                let (_,edge,_,_) = capture_edge(ctx,&mut d);
+                assert_eq!(edge,DraftEdge::None);
+                assert_eq!(d.value,old);
+                assert!(d.invalid && d.replacement().is_none());
+                assert!(ConfirmationView::from_draft(&d).confirmed(&d,true,false,true).is_none());
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                ctx.input_mut(|i| i.events.push(press(egui::Key::K,false)));
+                capture_edge(ctx,&mut d);
+                assert_eq!(d.replacement().unwrap().get(Which::Recent)
+                    .and_then(menu_chords::Chord::recording_symbol),Some('k'));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_hotkey_cross_action_feedback_requires_clear_or_explicit_other_binding_change() {
         let mut draft=synthetic_draft();
         let original=draft.initial.clone();
         draft.update(original.get(Which::Quick).cloned());
         assert_eq!(conflict_target(&draft),Some(ConflictTarget::Menu(Which::Quick)));
-        assert!(conflict_caption(conflict_target(&draft).unwrap()).contains(title(Which::Quick)));
+        assert!(conflict_caption(conflict_target(&draft).unwrap()).contains(title(Which::Quick).as_str()));
         assert!(ConfirmationView::from_draft(&draft).pair.is_none());
         draft.reserved=Some(FixedAction::Screenshot);
         draft.conflict=true;
