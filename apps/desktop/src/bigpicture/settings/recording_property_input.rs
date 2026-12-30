@@ -3,7 +3,10 @@
 
 use egui::Id;
 use model::AppId;
-use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
+use crate::bigpicture::system::recording::{
+    self, RecordingCapabilityReadback, RecordingManager, RecordingMode, RecordingReadbackPhase,
+    RecordingState, SaveJobPhase,
+};
 use crate::bigpicture::{RecordingControlSnapshot, project_recording_controls, recording_identity};
 use crate::app::{SteamApp, client_lifecycle::RecordingSurface};
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -26,6 +29,7 @@ fn recording_property_try_observe<T, R>(manager: Option<&Mutex<T>>,
 pub(in crate::bigpicture) struct SettingsSaveFeedback {
     pub label: String,
     pub busy: bool,
+    pub state: RecentRecordingState,
     pub cancel: Option<SettingsSaveCancel>,
 }
 
@@ -57,16 +61,16 @@ impl SettingsSaveCancel {
 pub(in crate::bigpicture) fn observed_settings_save(
     app: &SteamApp, game: Option<AppId>,
 ) -> Option<SettingsSaveFeedback> {
-    use crate::bigpicture::system::recording::SaveJobPhase;
     if app.recording_private_surface() { return None; }
     let launch = recording_identity(app).filter(|launch| game.is_none_or(|game| launch.1 == game))?;
     let login = app.state.launch_epoch;
     let (scope, job, state) = app.recording_ui.settings_save_reentry(launch, login, Instant::now())?;
     let mut cancel = None;
     let busy = matches!(state, RecentRecordingState::Saving);
-    let label = match state {
-        RecentRecordingState::Saving => {
-            let manager = RecordingManager::try_global()?.try_lock().ok()?;
+    // The exact lifecycle receipt proves admission even during a worker-lock
+    // miss. Only the finer phase and cancellation require a fresh worker read.
+    let phase = if busy {
+        RecordingManager::try_global().and_then(|global| global.try_lock().ok()).and_then(|manager| {
             let phase = manager.try_recording_save_phase(scope, job)?;
             if phase.can_cancel() && !app.recording_ui.has_review()
                 && app.recording_ui.pending_qam_save(launch, login) == Some((scope, job, false))
@@ -74,20 +78,31 @@ pub(in crate::bigpicture) fn observed_settings_save(
             {
                 cancel = Some(SettingsSaveCancel { scope: scope.clone(), login, job });
             }
-            if phase == SaveJobPhase::Cancelling {
-                i18n::t!("Cancelling recording save…").to_owned()
-            } else {
-                i18n::t!("Saving recording clip…").to_owned()
-            }
-        }
+            Some(phase)
+        })
+    } else { None };
+    Some(SettingsSaveFeedback { label: recording_save_status(state, phase), busy, state, cancel })
+}
+
+pub(in crate::bigpicture) fn recording_save_status(state: RecentRecordingState, phase: Option<SaveJobPhase>) -> String {
+    match state {
+        RecentRecordingState::Saving if phase == Some(SaveJobPhase::Cancelling) =>
+            i18n::t!("Cancelling recording save…").into(),
+        RecentRecordingState::Saving => i18n::t!("Saving recording clip…").into(),
         RecentRecordingState::Saved { duration_ms } => {
             let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
-            i18n::t!("Clip saved locally ({seconds}s)", seconds = seconds).to_owned()
-        },
-        RecentRecordingState::Failed { reason } => reason.message().to_owned(),
-    };
-    Some(SettingsSaveFeedback { label, busy, cancel })
+            i18n::t!("Clip saved locally ({seconds}s)", seconds = seconds).into()
+        }
+        RecentRecordingState::Failed { reason } => reason.message().into(),
+    }
 }
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::bigpicture) struct RecordingPropertyReadback {
+    pub source: Option<RecordingCapabilityReadback>,
+    pub backend_unavailable: Option<&'static str>,
+}
+
 
 pub(in crate::bigpicture) fn try_recording_property_config() -> Option<(RecordingMode, u16)> {
     recording_property_try_observe(RecordingManager::try_global(), |manager|
@@ -95,19 +110,23 @@ pub(in crate::bigpicture) fn try_recording_property_config() -> Option<(Recordin
 }
 
 pub(in crate::bigpicture) fn try_recording_property_snapshot(app: &SteamApp)
-    -> Option<(RecordingMode, u16, RecordingControlSnapshot, Option<&'static str>)>
+    -> Option<(RecordingMode, u16, RecordingControlSnapshot, RecordingPropertyReadback)>
 {
     recording_property_try_observe(RecordingManager::try_global(), |manager| {
         let config = manager.config();
         let ctl = project_recording_controls(app, RecordingSurface::Settings, manager, true)?;
+        // Both reads remain passive and are bound to this exact projected target.
+        let target = (!app.recording_private_surface() && !app.demo && !app.exiting)
+            .then(|| app.recording_ui.target(recording_identity(app))).flatten()
+            .filter(|scope| ctl.app_id == Some(scope.app_id));
+        let source = target.and_then(|scope| manager.scope_capability_readback(scope));
         let backend_unavailable = if matches!(ctl.state.as_ref(), Some(RecordingState::Idle))
             && ctl.can_review && !ctl.reviewing && !ctl.awaiting_return
             && !ctl.review_elsewhere && ctl.manual_ticket.is_none()
         {
-            app.recording_ui.target(recording_identity(app)).and_then(|scope|
-                manager.try_qam_readback(scope).and_then(|(_, readiness)| readiness.err()))
+            target.and_then(|scope| manager.try_qam_readback(scope).and_then(|(_, readiness)| readiness.err()))
         } else { None };
-        Some((config.mode, config.buffer_minutes, ctl, backend_unavailable))
+        Some((config.mode, config.buffer_minutes, ctl, RecordingPropertyReadback { source, backend_unavailable }))
     }).flatten()
 }
 
@@ -340,18 +359,43 @@ pub(in crate::bigpicture) fn recording_property_feedback(
     else { recent }
 }
 
-/// The chord runs in the uncovered game. A terminal receipt is independent
-/// of the next shortcut, while a pending save still occupies the worker.
+/// Shared status for Settings and Properties. A coarse Recording state does
+/// not prove the approved stream started. Sanitize the source's failure.
+pub(in crate::bigpicture) fn recording_live_label(source: Option<RecordingCapabilityReadback>) -> Option<&'static str> {
+    Some(match source?.phase {
+        RecordingReadbackPhase::Starting => i18n::t!("Waiting for the approved game stream"),
+        RecordingReadbackPhase::Healthy { .. } => i18n::t!("Recording"),
+        RecordingReadbackPhase::Stopping => i18n::t!("Recording is busy"),
+        RecordingReadbackPhase::Failed { reason } => recording::capture_unavailable_label(reason),
+        RecordingReadbackPhase::Idle => return None,
+    })
+}
+
+pub(in crate::bigpicture) fn recording_storage_issue(
+    state: Option<RecentRecordingState>, safe_capture_label: Option<&str>,
+) -> bool {
+    use crate::app::client_lifecycle::RecordingSaveFailure::*;
+    let reasons = [StorageLimit, DestinationFull, FilesystemQuota];
+    matches!(state, Some(RecentRecordingState::Failed { reason }) if reasons.contains(&reason))
+        || safe_capture_label.is_some_and(|label| reasons.iter().any(|reason| reason.message() == label))
+}
+
+/// The chord still runs in the uncovered game. Only the same source's
+/// healthy readback with a nonempty closed window can advertise it.
 pub(in crate::bigpicture) fn recording_replay_instruction(
     target: Option<AppId>,
     mode: RecordingMode,
     state: Option<&RecordingState>,
-    recent: Option<&RecentRecordingState>,
+    source: Option<RecordingCapabilityReadback>,
+    recent: Option<RecentRecordingState>,
 ) -> Option<(&'static str, &'static str)> {
     let game = target?;
     (mode == RecordingMode::Background
         && matches!(state, Some(RecordingState::Recording { app_id: Some(id), .. }) if *id == game)
-        && !matches!(recent, Some(RecentRecordingState::Saving)))
+        && source.is_some_and(|readback| matches!(readback.phase, RecordingReadbackPhase::Healthy { .. })
+            && readback.sealed_replay_ms.is_some_and(|ms| ms > 0))
+        && !matches!(recent, Some(RecentRecordingState::Saving))
+        && !recording_storage_issue(recent, None))
         .then(|| (
             i18n::t!("Save up to 30 seconds of available footage"),
             i18n::t!("Return to the game and press Guide + Select to save a clip."),
@@ -1303,33 +1347,61 @@ mod tests {
     }
 
     #[test]
-    fn w52_replay_hint_survives_a_receipt_only_for_the_active_background_game() {
-        use super::{recording_replay_instruction as hint, RecentRecordingState, RecordingMode::*, RecordingState};
+    fn w52_replay_hint_tracks_preparing_available_saving_failed_and_a_new_game() {
+        use super::{recording_replay_instruction as hint,
+            recording_live_label, recording_save_status, recording_storage_issue, RecordingCapabilityReadback, RecordingReadbackPhase as Phase,
+            RecentRecordingState as Recent, RecordingMode::*, RecordingState, SaveJobPhase};
+        use crate::app::client_lifecycle::RecordingSaveFailure as Failed;
         let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
-        let saved = RecentRecordingState::Saved { duration_ms: 12_345 };
-        let initial = hint(Some(7), Background, Some(&active), None);
+        let healthy = Phase::Healthy { started_unix_secs: 1 };
+        let source = |phase, sealed_replay_ms| Some(RecordingCapabilityReadback {phase, sealed_replay_ms});
+        let ready = source(healthy, Some(2_000));
+        let check = |game, readback, receipt| hint(game, Background, Some(&active), readback, receipt);
+
+        // Same game and coarse state throughout; only a verified, closed
+        // interval advertises the shortcut, even on a re-entered Settings view.
+        assert!(check(Some(7), None, None).is_none());
+        assert!(check(Some(7), source(Phase::Starting, Some(2_000)), None).is_none());
+        assert!(check(Some(7), source(healthy, Some(0)), None).is_none());
+        assert!(check(Some(7), source(healthy, None), None).is_none());
+        assert_eq!(recording_live_label(source(Phase::Starting, Some(0))),
+            Some(i18n::t!("Waiting for the approved game stream")));
+        let initial = check(Some(7), ready, None);
         assert_eq!(initial, Some((
             i18n::t!("Save up to 30 seconds of available footage"),
             i18n::t!("Return to the game and press Guide + Select to save a clip."),
         )));
-        assert_eq!(hint(Some(7), Background, Some(&active), Some(&saved)), initial);
-        let failed = RecentRecordingState::Failed {
-            reason: crate::app::client_lifecycle::RecordingSaveFailure::Writeback,
-        };
-        assert_eq!(hint(Some(7), Background, Some(&active), Some(&failed)), initial);
-        assert!(hint(Some(7), Background, Some(&active), Some(&RecentRecordingState::Saving)).is_none());
+        assert!(check(Some(7), ready, Some(Recent::Saving)).is_none());
+        assert_eq!(recording_save_status(Recent::Saving, None), i18n::t!("Saving recording clip…"));
+        assert_eq!(recording_save_status(Recent::Saving, Some(SaveJobPhase::Cancelling)),
+            i18n::t!("Cancelling recording save…"));
+        for reason in [Failed::StorageLimit, Failed::DestinationFull, Failed::FilesystemQuota] {
+            let failure = Recent::Failed { reason };
+            assert_eq!(recording_save_status(failure, None), reason.message());
+            assert!(recording_storage_issue(Some(failure), None));
+            assert!(recording_storage_issue(None, Some(reason.message())));
+            assert!(check(Some(7), ready, Some(failure)).is_none());
+        }
+        let full = source(Phase::Failed { reason: "Recording destination volume is full" }, Some(2_000));
+        assert_eq!(recording_live_label(full), Some(Failed::DestinationFull.message()));
+        assert!(check(Some(7), full, None).is_none());
+        let mux = Recent::Failed { reason: Failed::UnverifiedOutput };
+        assert_eq!(recording_save_status(mux, None), Failed::UnverifiedOutput.message());
+        assert!(!recording_storage_issue(Some(mux), None));
+        assert_eq!(check(Some(7), ready, Some(mux)), initial);
+        assert_eq!(check(Some(7), ready, Some(Recent::Saved { duration_ms: 12_345 })), initial);
         for mode in [Manual, Off] {
-            assert!(hint(Some(7), mode, Some(&active), Some(&saved)).is_none());
+            assert!(hint(Some(7), mode, Some(&active), ready, None).is_none());
         }
         for target in [None, Some(8)] {
-            assert!(hint(target, Background, Some(&active), Some(&saved)).is_none());
+            assert!(check(target, ready, None).is_none());
         }
         for stopped in [
             RecordingState::Idle,
             RecordingState::Saving,
             RecordingState::Unavailable { reason: "Recording authorization revoked" },
         ] {
-            assert!(hint(Some(7), Background, Some(&stopped), Some(&saved)).is_none());
+            assert!(hint(Some(7), Background, Some(&stopped), ready, None).is_none());
         }
     }
 

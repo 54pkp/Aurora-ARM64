@@ -11,22 +11,23 @@ use super::{RecordingSettingsAuthority,RecordingSettingsButton};
 /// starting. Only the same-source backend readback can confirm live capture.
 pub(super) fn session_status(readback: Option<recording::RecordingCapabilityReadback>,
     fallback: Option<&RecordingState>) -> String {
+    use crate::bigpicture::settings::recording_property_input::recording_live_label;
     use recording::RecordingReadbackPhase as Phase;
-    match readback.map(|read| read.phase) {
-        Some(Phase::Starting) => t!("Waiting for the approved game stream"),
-        Some(Phase::Healthy { .. }) => t!("Recording"),
-        Some(Phase::Stopping) => t!("Recording is busy"),
-        Some(Phase::Failed { reason }) => i18n::tr(reason),
-        Some(Phase::Idle) => t!("Idle"),
-        None => match fallback {
-            // Exact pending writeback is meaningful even when capture is no
-            // longer live. No terminal success may be inferred from it.
-            Some(RecordingState::Saving) => t!("Saving"),
-            Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
+    // An exact pending writeback wins over a capture phase on the same source.
+    // Neither a pending writeback nor an unknown worker is a published clip.
+    if matches!(fallback, Some(RecordingState::Saving)) {
+        return t!("Saving").into();
+    }
+    recording_live_label(readback).unwrap_or_else(|| {
+        if matches!(readback.map(|read| read.phase), Some(Phase::Idle)) {
+            return t!("Idle");
+        }
+        match fallback {
+            Some(RecordingState::Unavailable { reason }) => recording::capture_unavailable_label(reason),
             None => t!("Recording requires the active game and exclusive output"),
             _ => t!("Unknown"),
-        },
-    }.to_owned()
+        }
+    }).into()
 }
 
 pub(super) fn no_session(control:&RecordingControlSnapshot,authority:&RecordingSettingsAuthority,
@@ -97,6 +98,55 @@ fn wrap(p:&Painter,text:&str,font:FontId,ink:Color32,width:f32)->Arc<egui::Galle
     let mut job=egui::text::LayoutJob::simple(text.into(),font,ink,width.max(1.0));
     job.wrap.break_anywhere=true;
     p.layout_job(job)
+}
+
+/// Geometry of the Manage card: the actually painted button is the input
+/// rectangle. Status growth can wrap or move it, but cannot enlarge its hit
+/// into status text or authorize a clipped release.
+pub(super) struct ManageCard {
+    pub card: Rect,
+    pub button: Rect,
+    pub heading: Arc<egui::Galley>,
+    pub status: Arc<egui::Galley>,
+    pub hint: Arc<egui::Galley>,
+    pub action: Arc<egui::Galley>,
+    pub heading_at: Pos2,
+    pub status_at: Pos2,
+    pub hint_at: Pos2,
+}
+
+impl ManageCard {
+    pub(super) fn measure(
+        painter: &Painter, at: Pos2, width: f32, s: f32, min_h: f32,
+        heading: &str, status: &str, hint: &str, action: &str,
+        title_font: FontId, desc_font: FontId,
+    ) -> Self {
+        let pad = (12.0 * s).min(width * 0.08);
+        let inner = (width - 2.0 * pad).max(1.0);
+        let gap = 12.0 * s;
+        let stacked = inner < 350.0 * s;
+        let ink = Color32::PLACEHOLDER;
+        let action_width = painter.layout_no_wrap(action.to_owned(), title_font.clone(), ink).size().x;
+        let button_w = (action_width + 32.0 * s).clamp(160.0 * s, 300.0 * s)
+            .min(if stacked { inner } else { inner * 0.45 });
+        let text_w = if stacked { inner } else { inner - button_w - gap };
+        let heading = wrap(painter, heading, title_font.clone(), ink, text_w);
+        let status = wrap(painter, status, desc_font.clone(), ink, text_w);
+        let hint = wrap(painter, hint, desc_font, ink, text_w);
+        let action = wrap(painter, action, title_font, ink, button_w - 16.0 * s);
+        let heading_at = at + vec2(pad, 12.0 * s);
+        let status_at = heading_at + vec2(0.0, heading.size().y + 4.0 * s);
+        let hint_at = status_at + vec2(0.0, status.size().y + 12.0 * s);
+        let text_h = hint_at.y - heading_at.y + hint.size().y;
+        let button_h = crate::bigpicture::paint::row_height(40.0, s).max(action.size().y + 12.0 * s);
+        let content_h = if stacked { text_h + gap + button_h } else { text_h.max(button_h) };
+        let card = Rect::from_min_size(at, vec2(width, min_h.max(content_h + 24.0 * s)));
+        let button = Rect::from_min_size(
+            pos2(card.right() - pad - button_w, heading_at.y + if stacked { text_h + gap } else { 0.0 }),
+            vec2(button_w, button_h),
+        );
+        Self {card, button, heading, status, hint, action, heading_at, status_at, hint_at}
+    }
 }
 
 struct Block { galley:Arc<egui::Galley>,at:Pos2,area:Rect,ink:Color32 }
@@ -236,10 +286,58 @@ mod tests {
         assert_eq!(status(P::Starting), t!("Waiting for the approved game stream"));
         assert_eq!(status(P::Healthy { started_unix_secs: 10 }), t!("Recording"));
         assert_eq!(status(P::Stopping), t!("Recording is busy"));
-        assert_eq!(status(P::Failed { reason: "Recording save cancelled" }), i18n::tr("Recording save cancelled"));
+        assert_eq!(status(P::Failed { reason: "Recording destination volume is full" }),
+            t!("Recording destination volume is full"));
+        assert_eq!(status(P::Failed { reason: "untrusted backend details" }),
+            t!("Recording source unavailable"));
+        assert_eq!(session_status(Some(R { phase: P::Stopping, sealed_replay_ms: None }),
+            Some(&RecordingState::Saving)), t!("Saving"));
         assert_eq!(status(P::Idle), t!("Idle"));
         assert_eq!(session_status(None, Some(&coarse)), t!("Unknown"));
         assert_eq!(session_status(None, Some(&RecordingState::Saving)), t!("Saving"));
+    }
+
+    #[test]
+    fn w52_property_manage_card_wraps_status_and_preserves_complete_touch_target() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for s in [1.0, 1.5] {
+                // Same fixed viewport widths at both text scales: the 500
+                // point lane transitions from side-by-side to stacked.
+                for width in [300.0, 500.0, 900.0] {
+                    for status in [
+                        "Game recording is disabled for all games.\nSaving recording clip…",
+                        "The recording destination file system has exceeded its storage quota.",
+                        "The recorder could not verify the exported clip; no successful save was reported.",
+                    ] {
+                        let layout = ManageCard::measure(ui.painter(), pos2(10.0, 10.0), width, s, 96.0 * s,
+                            "Enregistrement de parties", status, "Existing recordings remain on this device.",
+                            "Gérer les enregistrements de parties", FontId::proportional(18.0 * s),
+                            FontId::proportional(15.0 * s));
+                        let heading = Rect::from_min_size(layout.heading_at, layout.heading.size());
+                        let note = Rect::from_min_size(layout.status_at, layout.status.size());
+                        let hint = Rect::from_min_size(layout.hint_at, layout.hint.size());
+                        for (rect, text) in [(heading, &layout.heading), (note, &layout.status), (hint, &layout.hint)] {
+                            assert!(layout.card.expand(0.5).contains_rect(rect));
+                            assert!(!rect.intersects(layout.button));
+                            assert!(!text.elided);
+                        }
+                        assert_eq!(layout.status.job.text, status);
+                        assert!(layout.button.width() >= 44.0 && layout.button.height() >= 44.0);
+                        assert!(layout.card.contains_rect(layout.button));
+                        assert!(layout.action.size().x <= layout.button.width() + 0.5);
+                        assert!(layout.action.size().y <= layout.button.height());
+                        assert!(!layout.button.contains(note.center()));
+                        let viewport = layout.card.with_max_y(layout.button.center().y);
+                        assert!(!viewport.contains_rect(layout.button));
+                        if width == 500.0 {
+                            assert_eq!(layout.button.top() > hint.bottom(), s == 1.5);
+                        }
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     fn idle_control()->RecordingControlSnapshot {

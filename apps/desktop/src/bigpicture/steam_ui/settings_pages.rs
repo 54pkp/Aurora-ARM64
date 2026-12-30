@@ -8077,6 +8077,9 @@ mod categories {
             use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
                 recording_controls, recording_identity};
             use super::RecordingSettingsButton as B;
+            use crate::bigpicture::settings::recording_property_input::{
+                observed_settings_save, recording_replay_instruction, recording_save_status,
+            };
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
             let control = recording_controls(f.app, surface);
@@ -8099,10 +8102,17 @@ mod categories {
                     retained_target.as_ref(), |_| source,
                 ), source)
             };
-            let no_session = super::recording_summary::no_session(&control,&visit.authority,
+            let reentry = (!bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.activate_product.is_open()).then(|| observed_settings_save(f.app, None)).flatten();
+            let feedback = reentry.as_ref().map(|save| save.state).or(control.recent);
+            let no_session = feedback.is_none() && super::recording_summary::no_session(&control,&visit.authority,
                 visit.discard_review.is_some() || visit.consent_started.is_some()
                 || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return());
-            let status = if control.awaiting_return {
+            let status = if let Some(save) = &reentry {
+                save.label.clone()
+            } else if let Some(feedback) = feedback {
+                recording_save_status(feedback, None)
+            } else if control.awaiting_return {
                 t!("Return to the game to start recording").to_owned()
             } else if control.reviewing {
                 t!("Record only this game, without audio").to_owned()
@@ -8181,11 +8191,7 @@ mod categories {
             }
             let retained_index=rows.len();
             rows.push(retained_replay);
-            let reentry = (!bp.pin_modal_open() && !bp.is_lock_screen_active()
-                && !bp.activate_product.is_open()).then(||
-                crate::bigpicture::settings::recording_property_input::observed_settings_save(f.app, None)).flatten();
             if let Some(save) = reentry.as_ref() {
-                rows.push(Row::Info { label: t!("Recording status").into(), value: save.label.clone() });
                 if let Some(cancel) = save.cancel.clone() {
                     let key = format!("rec-job-cancel-{:?}-{}", cancel.witness(), visit.lease);
                     let viewport = ctx.viewport_id();
@@ -8206,21 +8212,16 @@ mod categories {
                         }),
                     });
                 }
-                if save.busy { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
-            } else if let Some(recent) = &control.recent {
-                let value = match recent {
-                    RecentRecordingState::Saving => t!("Saving recording clip…").into(),
-                    RecentRecordingState::Saved { duration_ms } =>
-                        format!("{} ({:.1}s)", t!("Clip saved locally"), *duration_ms as f64 / 1000.0),
-                    RecentRecordingState::Failed { reason } => reason.message().into(),
-                };
-                rows.push(Row::Info { label: t!("Recording status").into(), value });
             }
-            if global_mode != RecordingMode::Off
-                && let Some((label, instruction)) =
-                    crate::bigpicture::settings::recording_property_input::recording_replay_instruction(
-                        control.app_id, mode, control.state.as_ref(), control.recent.as_ref(),
-                    )
+            if feedback == Some(RecentRecordingState::Saving) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if global_mode != RecordingMode::Off && !f.app.recording_private_surface()
+                && let Some((label, instruction)) = recording_replay_instruction(
+                    control.app_id, mode, control.state.as_ref(),
+                    source.filter(|_| retained_target.as_ref().map(|scope| scope.app_id) == control.app_id),
+                    feedback,
+                )
             {
                 rows.push(Row::Info { label: label.into(), value: instruction.into() });
             }
