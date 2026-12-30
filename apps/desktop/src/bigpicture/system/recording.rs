@@ -4179,6 +4179,12 @@ impl RecordingManager {
 
     pub(crate) fn try_qam_save_job_phase(&self, scope: &RecordingScope, job: u64) -> Option<SaveJobPhase> {
         if !self.qam_save_job_scope_current(scope) { return None; }
+        self.try_recording_save_phase(scope, job)
+    }
+
+    /// Passive settings read of an already admitted, exact worker after a
+    /// view/suspend transition. This is not the live-output cancellation gate.
+    pub(crate) fn try_recording_save_phase(&self, scope: &RecordingScope, job: u64) -> Option<SaveJobPhase> {
         let status = self.async_save.try_lock().ok()?;
         if status.cancel_exits.contains_key(&job) && status.completed.get(&job)
             .is_some_and(|receipt| receipt.scope.as_ref() == Some(scope))
@@ -4590,7 +4596,20 @@ impl RecordingManager {
         probe.snapshot(Instant::now())
     }
 
+    /// A settings screen has no authority to project an unrelated global
+    /// worker or its error. Keep the read passive and scoped to current capture.
+    pub(crate) fn scoped_settings_status(&self, scope: Option<&RecordingScope>) -> &'static str {
+        let state = scope.and_then(|scope| self.try_state_for_scope(scope));
+        match state {
+            Some(RecordingState::Recording { .. }) => i18n::t!("Recording"),
+            Some(RecordingState::Unavailable { reason }) => capture_unavailable_label(reason),
+            Some(RecordingState::Idle | RecordingState::Saving) => i18n::t!("No active recording"),
+            None => i18n::t!("No authorized game recording session"),
+        }
+    }
+
     /// Non-destructive inspection: do not consume the media gallery's save receipt.
+    #[cfg(test)]
     pub(crate) fn display_status(&mut self) -> String {
         self.sync_async_state();
         let state = self.state();
@@ -12396,6 +12415,7 @@ mod w33_qam_readback_tests {
             jobs.save_permits.insert(3, p.clone());
             jobs.save_permits.insert(4, other.clone());
             assert_eq!(manager.try_qam_save_job_phase(&scope, 3), None);
+            assert_eq!(manager.try_recording_save_phase(&scope, 3), None);
             assert!(!manager.try_cancel_qam_save_job(&scope, 3));
         }
         assert_eq!(manager.try_qam_save_job_phase(&scope, 3), Some(SaveJobPhase::WritingClip));
@@ -12411,6 +12431,12 @@ mod w33_qam_readback_tests {
         assert!(!manager.try_cancel_qam_save_job(&scope, 0));
         assert!(!manager.try_cancel_qam_save_job(&scope, 4)); // never attached to a real worker
         manager.observed = Some((scope.clone(), Instant::now() - Duration::from_secs(2)));
+        assert_eq!(manager.try_recording_save_phase(&scope, 3), Some(SaveJobPhase::WritingClip));
+        assert_eq!(manager.try_recording_save_phase(&scope, 4), None); // no real worker
+        assert_eq!(manager.try_recording_save_phase(&scope, 5), None); // no admitted job
+        assert_eq!(manager.try_recording_save_phase(
+            &RecordingScope { output: "different".into(), ..scope.clone() }, 3), None);
+        assert_eq!(manager.try_qam_save_job_phase(&scope, 3), None);
         assert!(!manager.try_cancel_qam_save_job(&scope, 3));
         manager.observed = Some((scope.clone(), Instant::now()));
         assert!(manager.try_cancel_qam_save_job(&scope, 3));
