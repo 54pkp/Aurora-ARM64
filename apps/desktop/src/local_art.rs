@@ -933,12 +933,14 @@ static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
                 work.key, work.id, &root, readback, Instant::now(),
             );
             if let Some((status, mut wakes, retired)) = finished {
+                let proved = witness.is_some();
                 work.receipt.finish_with_preview(status, witness);
                 wakes.retain(|w| w.ctx != work.wake.ctx || w.view != work.wake.view);
                 for wake in std::iter::once(work.wake).chain(wakes) {
                     if let Some(uri) = &retired {
                         wake.ctx.forget_image(uri);
                     }
+                    publish_hero_invalidation(&wake.ctx, (app, kind), status, proved);
                     wake.repaint();
                 }
             } else {
@@ -949,6 +951,18 @@ static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
     });
     Mutator { queue, available: worker.is_ok() }
 });
+
+fn publish_hero_invalidation(ctx: &egui::Context, (app, kind): ArtKey, status: ChangeStatus, proved: bool) {
+    if kind == "hero" && status == ChangeStatus::Applied && proved {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("home-hero-custom-change", app)), true));
+    }
+}
+
+/// Consume the app-scoped successfully read-back Hero publication only.
+/// Failed/superseded writes do not retire an otherwise valid presentation.
+pub(crate) fn take_hero_invalidation(ctx: &egui::Context, app: model::AppId) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(("home-hero-custom-change", app)))).unwrap_or(false)
+}
 
 pub(crate) fn change(
     ctx: &egui::Context,
@@ -1423,6 +1437,21 @@ mod tests {
         let newer = pending(&mut reg, key, now + REVALIDATE);
         reg.publish(&newer, &root, read_source(&root, key.0, key.1, "png", newer.revision), now);
         assert!(reg.source_for(&uri).is_none());
+    }
+
+    #[test]
+    fn m29yg_hero_invalidation_is_one_shot_app_bound_and_requires_successful_readback() {
+        let ctx = egui::Context::default();
+        let cleared = mutation_readback(Ok(ChangeWrite::Reset), false, || None);
+        assert_eq!(cleared.status,ChangeStatus::Applied);
+        publish_hero_invalidation(&ctx,(42,"hero"),cleared.status,cleared.publication.is_some());
+        assert!(!take_hero_invalidation(&ctx,43));
+        assert!(take_hero_invalidation(&ctx,42));
+        assert!(!take_hero_invalidation(&ctx,42));
+        publish_hero_invalidation(&ctx,(42,"capsule"),ChangeStatus::Applied,true);
+        publish_hero_invalidation(&ctx,(42,"hero"),ChangeStatus::Applied,false);
+        publish_hero_invalidation(&ctx,(42,"hero"),ChangeStatus::Failed(ChangeError::Readback),true);
+        assert!(!take_hero_invalidation(&ctx,42));
     }
 
     #[test]

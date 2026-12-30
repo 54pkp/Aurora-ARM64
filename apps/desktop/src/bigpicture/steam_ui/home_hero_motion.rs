@@ -46,8 +46,9 @@ struct Art {
 
 impl Art {
     fn retain_for_pass(&self, ctx: &Context) -> bool {
-        self._owner.is_some()
-            || crate::image_cache::retain_linear_still_for_pass(ctx, &self.uri, self.texture.id)
+        gap15::registered_hero_source_current(&self.uri)
+            && (self._owner.is_some()
+                || crate::image_cache::retain_linear_still_for_pass(ctx, &self.uri, self.texture.id))
     }
 
     fn same_source(&self, next: &Self) -> bool {
@@ -474,6 +475,48 @@ impl Scene {
         self.retain_visible_layers_with_resident(ctx, app, animate, animate, now);
     }
 
+    fn retire_custom_app(&mut self, ctx: &Context, app: AppId) {
+        custom::invalidate_app(ctx, app);
+        let affected = |a: &Art| a.app == app && (a._owner.is_some() || gap15::is_registered_hero_source(&a.uri));
+        if self.active.as_ref().is_some_and(affected) {
+            self.active = None;
+            self.focus_away_at = None;
+            self.clip_reanchor = false;
+        }
+        if self.inactive.as_ref().is_some_and(affected) { self.inactive = None; }
+        if self.failed_retarget.as_ref().is_some_and(|a| a.app == app && (a.custom || gap15::is_registered_hero_source(&a.uri))) {
+            self.failed_retarget = None;
+        }
+        if self.held_upgrade.as_ref().is_some_and(|a| a.app == app) || self.failed_held_resize.as_ref().is_some_and(|a| a.app == app) {
+            self.clear_held_upgrade(ctx);
+        }
+        if self.warm_probe.as_ref().is_some_and(|a| a.app == app) {
+            self.warm_probe = None;
+            self.preloaded = None;
+        }
+    }
+
+    /// A retained GPU handle/previous URI is not permission to paint a source
+    /// that was removed or replaced while a fallback decode is still pending.
+    fn retire_invalid_sources(&mut self, ctx: &Context) {
+        let valid = |a: &Art| gap15::registered_hero_source_current(&a.uri)
+            && (a._owner.is_none() || custom::is_current_frame(ctx, a.app, &a.uri, a.texture.id));
+        if self.active.as_ref().is_some_and(|a| !valid(a)) {
+            self.active = None;
+            self.focus_away_at = None;
+            self.clip_reanchor = false;
+        }
+        if self.inactive.as_ref().is_some_and(|a| !valid(a)) { self.inactive = None; }
+        if self.preloaded.as_ref().is_some_and(|uri| !gap15::registered_hero_source_current(uri)) {
+            self.preloaded = None;
+            self.warm_probe = None;
+        }
+        if self.failed_retarget.as_ref().is_some_and(|a| !gap15::registered_hero_source_current(&a.uri)
+            || (a.custom && !custom::is_current_frame(ctx, a.app, &a.uri, a.texture.id))) {
+            self.failed_retarget = None;
+        }
+    }
+
     fn retain_visible_layers_with_resident(
         &mut self,
         ctx: &Context,
@@ -739,7 +782,9 @@ fn poll(
     keep: [Option<AppId>; 2],
     resident: Option<&Art>,
 ) -> (Option<Art>, Option<String>, bool, Option<Duration>) {
-    match custom::frame(ui.ctx(), art, app, paint, keep) {
+    let registered = gap15::registered_hero_url(art, app);
+    if registered.is_none() {
+        match custom::frame(ui.ctx(), art, app, paint, keep) {
         Ok(Some(custom::Frame { uri, handle, next_frame })) => {
             let tex = SizedTexture::from_handle(&handle);
             return (
@@ -756,8 +801,9 @@ fn poll(
         }
         Err(()) => return (None, None, true, None),
         Ok(None) => {}
+        }
     }
-    let urls = gap15::hero_urls(ui, art.map(|(root, rt, _)| (root, rt)), app);
+    let (urls, stock_pending) = gap15::hero_lookup(ui, art, app, registered);
     if matches!(paint, custom::Paint::Preload { .. }) {
         // Decode only. TexturePoll would allocate a GPU handle for every
         // visited neighbor, even if it never becomes the selected Hero.
@@ -775,7 +821,7 @@ fn poll(
                 _ => {}
             }
         }
-        return (None, None, urls.is_empty(), None);
+        return (None, None, stock_pending, None);
     }
 
     // A resident is admitted only for this exact AppID, after the per-pass
@@ -788,6 +834,7 @@ fn poll(
         texture,
         _owner: None,
     });
+    let pending = pending || (ready.is_none() && stock_pending);
     (ready, uri, pending, None)
 }
 
@@ -981,6 +1028,21 @@ pub(super) fn paint(
         custom::set_wake_allowed(ctx, false);
     }
     scene.select(app, index, now);
+    // Consume successful readback even while covered. No new I/O or decode
+    // is admitted here; old custom textures cannot survive a clear/replacement.
+    let known_apps = [Some(app), scene.active.as_ref().map(|a| a.app), scene.inactive.as_ref().map(|a| a.app), scene.failed_retarget.as_ref().map(|a| a.app), scene.warm_probe.map(|a| a.app)];
+    for changed in known_apps.into_iter().flatten() {
+        if crate::local_art::take_hero_invalidation(ctx, changed) {
+            scene.retire_custom_app(ctx, changed);
+        }
+    }
+    if owns_surface && (scene.active.as_ref().is_some_and(|a| a.app == app && a._owner.is_some())
+            || scene.inactive.as_ref().is_some_and(|a| a.app == app && a._owner.is_some()))
+        && gap15::registered_hero_url(sources, app).is_some()
+    {
+        scene.retire_custom_app(ctx, app);
+    }
+    scene.retire_invalid_sources(ctx);
     if !visible {
         custom::retire_repaint(ctx);
         // Keep selection across scrolling below the Hero; a hidden pane
@@ -1099,6 +1161,11 @@ pub(super) fn paint(
             scene.custom_keep(),
             resident,
         );
+        // The poll can publish a replacement or confirmed miss. Do not keep
+        // an outgoing/return ticket to that now-retired version.
+        scene.retire_invalid_sources(ctx);
+        let retiring_pose = retiring_pose.filter(|(a, _)| gap15::registered_hero_source_current(&a.uri)
+            && (a._owner.is_none() || custom::is_current_frame(ctx, a.app, &a.uri, a.texture.id)));
         if !(hold && pending && current.is_none()) {
             clip_due = next_frame;
             scene.present_retiring(current, pending, now, moving, retiring_pose);
@@ -1229,6 +1296,58 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m29yg_retired_custom_layer_cannot_survive_pending_fallback_or_reversal() {
+        let ctx = Context::default();
+        let art = |app, uri: &str, id| Art { app, uri: uri.into(),
+            texture: SizedTexture { id: egui::TextureId::Managed(id), size: vec2(64.0,32.0) }, _owner: None };
+        let old = art(42,"file:///aurora-local-art/m29yg-synthetic-retired",41);
+        let other = art(43,"fixture:stock",42);
+        let mut scene = Scene { selection: Some((42,0)), active: Some(old.clone()),
+            inactive: Some(other.clone()), transition_at: 1.0,
+            failed_retarget: Some(FailedRetarget { app: 42, missed: 43, uri: old.uri.clone(), texture: old.texture, custom: false, elapsed: 0.2 }),
+            ..Default::default() };
+        scene.retire_invalid_sources(&ctx);
+        assert!(scene.active.is_none());
+        assert!(scene.failed_retarget.is_none());
+        assert_eq!(scene.inactive.as_ref().unwrap().app,43);
+        scene.present(None,true,1.1,true); // selected fallback is pending, no old custom layer
+        assert!(scene.active.is_none());
+        assert!(scene.inactive.as_ref().is_none_or(|a| a.app != 42));
+        scene.active = Some(other);
+        scene.inactive = Some(old);
+        scene.retire_custom_app(&ctx,42);
+        assert!(scene.inactive.is_none());
+        assert_eq!(scene.active.as_ref().unwrap().app,43);
+    }
+
+    #[test]
+    fn m29yg_vertical_registered_candidate_falls_through_real_loader_pending_then_stock() {
+        let ctx = Context::default();
+        let fixture = std::sync::Arc::new(StillFixture::default());
+        ctx.add_image_loader(fixture.clone());
+        crate::image_cache::install_bounded_texture_loader(&ctx);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,320.0));
+        let custom = "fixture:vertical-custom".to_owned();
+        let stock = "fixture:stock-hero".to_owned();
+        let urls = vec![custom.clone(),stock.clone()];
+        for ready in [false,true] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                ui.set_clip_rect(rect);
+                let custom_uri = home_hero_uri(&custom,rect.size(),ctx.pixels_per_point());
+                let stock_uri = home_hero_uri(&stock,rect.size(),ctx.pixels_per_point());
+                fixture.0.lock().unwrap().insert(custom_uri, Some(std::sync::Arc::new(egui::ColorImage::filled([16,64],Color32::WHITE))));
+                fixture.set(&stock_uri,ready);
+                let (texture,uri,pending) = poll_urls(ui,rect,&urls);
+                assert_eq!(uri.as_deref(),Some(stock_uri.as_str()));
+                assert_eq!(texture.is_some(),ready);
+                assert_eq!(pending,!ready);
+            });
+            // The signed cumulative helper owns and consumes actual deltas.
+            crate::test_textures::finish_frame(&ctx,&mut output);
+        }
+    }
+
     #[derive(Default)]
     struct StillFixture(std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<egui::ColorImage>>>>);
 
