@@ -920,11 +920,11 @@ mod tests {
                     paint_dialog_backdrop(&second, view, scale, 1.0, make);
                     paint_power_backdrop(&second, view, scale, 1.0, make);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.rect == view && r.fill == dim)).count(), 1);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(m) if m.rect == view)).count(), usize::from(has_glow));
-                out.textures_delta.clear();
 
                 // Case B: full-screen modal followed by drawer_screen modal and Power modal.
                 let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -933,11 +933,11 @@ mod tests {
                     paint_dialog_backdrop(&p, drawer_screen, scale, 1.0, make);
                     paint_power_backdrop(&p, screen, scale, 1.0, make);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.fill == dim)).count(), 1);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(_))).count(), usize::from(has_glow));
-                out.textures_delta.clear();
 
                 // Case C: body-rect modal followed by full-screen modal, then a third full-screen modal.
                 let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -946,6 +946,7 @@ mod tests {
                     paint_dialog_backdrop(&p, screen, scale, 1.0, make);
                     paint_dialog_backdrop(&p, screen, scale, 1.0, make);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let veils: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
                     Shape::Rect(r) if r.fill == dim => Some(r.rect),
                     _ => None,
@@ -960,7 +961,6 @@ mod tests {
                     Shape::Callback(m) if m.rect == view)).count(), usize::from(has_glow));
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(_))).count(), usize::from(has_glow));
-                out.textures_delta.clear();
 
                 // Case D: Power modal first, then Dialog modal on the same aperture.
                 let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -968,11 +968,11 @@ mod tests {
                     paint_power_backdrop(&p, screen, scale, 1.0, make);
                     paint_dialog_backdrop(&p, screen, scale, 1.0, make);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.rect == screen && r.fill == dim)).count(), 1);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(_))).count(), usize::from(has_glow));
-                out.textures_delta.clear();
             }
         }
     }
@@ -991,8 +991,8 @@ mod tests {
             paint_power_backdrop(&p, root, 1.42, 0.001, make);
             paint_launcher_qam_backdrop(&p, root, 220.0, 1.42, 0.001, make);
         });
+        crate::test_textures::finish_frame(&ctx, &mut tail);
         assert!(tail.shapes.is_empty());
-        tail.textures_delta.clear();
 
         // Animating parent (0.35) + settled child (1.0): single veil raised to 217, one blur only.
         for (first_ext, second_ext) in [(0.35_f32, 1.0_f32), (1.0_f32, 0.35_f32)] {
@@ -1001,13 +1001,13 @@ mod tests {
                 paint_dialog_backdrop(&p, root, 1.42, first_ext, make);
                 paint_dialog_backdrop(&p, root, 1.42, second_ext, make);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let veils: Vec<Color32> = out.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Rect(r) if r.rect == root => Some(r.fill),
                 _ => None,
             }).collect();
             assert_eq!(veils, vec![Color32::from_black_alpha(217)]);
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count(), 1);
-            out.textures_delta.clear();
         }
     }
 
@@ -1027,6 +1027,7 @@ mod tests {
                 paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 0.45, make);
                 paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 1.0, make);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let veils: Vec<(Rect, u8)> = out.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Rect(r) if r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 => {
                     Some((r.rect, r.fill.a()))
@@ -1035,7 +1036,6 @@ mod tests {
             }).collect();
             assert_eq!(veils, vec![(exposed, 179), (footer, 179)]);
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count(), 2);
-            out.textures_delta.clear();
 
             // Left menu footer dim followed by QAM backdrop in the same pass: footer never double-darkens or reblurs.
             let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
@@ -1044,6 +1044,7 @@ mod tests {
                 assert!(has_live_glass_veil(&ctx, footer));
                 paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 1.0, make);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let footer_veils: Vec<u8> = out.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Rect(r) if r.rect == footer => Some(r.fill.a()),
                 _ => None,
@@ -1054,7 +1055,6 @@ mod tests {
                 _ => None,
             }).collect();
             assert_eq!(callbacks, vec![exposed]);
-            out.textures_delta.clear();
         }
     }
 

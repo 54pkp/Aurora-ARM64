@@ -2248,11 +2248,11 @@ mod tests {
                     paint_dialog_backdrop(&p, body, 1.42, 1.0);
                     paint_power_backdrop(&p, body, 1.42, 1.0, true);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.fill == d01)).count(), 1);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(_))).count(), usize::from(has_glow));
-                out.textures_delta.clear();
 
                 // Dialog first on full root, then preset in the same pass: preset leaves
                 // its slots as Noop so nothing double-darkens or reblurs.
@@ -2264,11 +2264,11 @@ mod tests {
                     paint_dialog_backdrop(&p, root, 1.42, 1.0);
                     assert!(paint_root_qam_preset_backdrop(&p, root, body, 1.42));
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Rect(r) if r.fill == d01)).count(), 1);
                 assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
                     Shape::Callback(_))).count(), usize::from(has_glow));
-                out.textures_delta.clear();
             }
         }
 
@@ -2290,11 +2290,11 @@ mod tests {
             assert!(!prior.pair.load(Ordering::Acquire));
             assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
         });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let cb_rects: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
             Shape::Callback(m) => Some(m.rect),
             _ => None,
         }).collect();
         assert_eq!(cb_rects, vec![footer, Rect::from_min_max(pos2(90.0, 20.0), pos2(320.0, 170.0))]);
-        out.textures_delta.clear();
     }
 }
