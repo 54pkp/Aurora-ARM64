@@ -173,6 +173,20 @@ pub(crate) fn main_menu_item_id(key: &str) -> Id {
     Id::unique(("bp-menu", key))
 }
 
+// Permanent routes are logical focus targets, distinct from the active-page
+// marker and from an actionable row presentation.
+pub(crate) fn is_permanent_root_item(id:Id)->bool {
+    ["home","library","store","friends","media","downloads","settings","power"]
+        .into_iter().any(|key|main_menu_item_id(key)==id)
+}
+
+fn root_center_offset(view_h:f32,logical_h:f32,content_h:f32,bias:f32)->f32 {
+    // The actual host aperture can clip an otherwise centered idle grid.
+    // Center in the usable height; a short view must scroll from the top.
+    ((view_h.min(logical_h)-content_h)*0.5+bias).max(0.0)
+        .min((view_h-content_h).max(0.0))
+}
+
 pub(crate) fn running_game_item_id() -> Id {
     main_menu_item_id("running-app")
 }
@@ -531,6 +545,16 @@ impl MainMenuSelection {
         self.clear_presentation();
     }
 
+    // Reversal of the same root may keep the logical opener owner. Never
+    // copy row admission, previous pointer contacts or actionable receipts.
+    pub(crate) fn root_focus_known(&self,id:Id)->bool {
+        is_permanent_root_item(id) || self.running_root_owner.is_some_and(|owner|owner.opener()==Some(id))
+    }
+    pub(crate) fn inherit_root_owner(&mut self,previous:&Self) {
+        self.running_root_owner=previous.running_root_owner;
+        self.clear();
+    }
+
     fn clear_presentation(&mut self) {
         self.stamp = None;
         self.previous.clear();
@@ -538,7 +562,7 @@ impl MainMenuSelection {
         self.next.clear();
     }
 
-    fn observe_running_root(&mut self, owner: RunningRootOwner, focus: &mut Focus) -> bool {
+    fn observe_running_root(&mut self, owner: RunningRootOwner, focus: &mut Focus, fallback:Id) -> bool {
         let Some(old) = self.running_root_owner.replace(owner) else { return false };
         if old == owner {
             return false;
@@ -548,7 +572,7 @@ impl MainMenuSelection {
         // with a different owner. Ordinary rows keep their semantic focus.
         focus.take_press();
         if old.opener().is_some_and(|opener| focus.current == Some(opener)) {
-            focus.current = Some(main_menu_item_id("home"));
+            focus.current = Some(fallback);
             focus.by_pointer = false;
             focus.moved = true;
         }
@@ -891,6 +915,8 @@ pub(crate) fn draw_with_shortcut(
     }
 
     let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
+    let idle_rows = build_idle_menu_rows(model);
+    let fallback = idle_rows.iter().find(|row|row.active_route).map_or(main_menu_item_id("home"),|row|row.id);
     let mut stage_changed = false;
     if active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
         let owner = RunningRootOwner {
@@ -902,7 +928,7 @@ pub(crate) fn draw_with_shortcut(
             shortcut: shortcut.map(|game| game.identity),
         };
         if !running_panel {
-            stage_changed = selection.observe_running_root(owner, focus);
+            stage_changed = selection.observe_running_root(owner, focus, fallback);
         } else if selection.running_root_owner.is_none() {
             // Returning from a directly restored RunningGame pane should
             // inherit its first live owner, not whichever game is next.
@@ -1018,7 +1044,6 @@ pub(crate) fn draw_with_shortcut(
         body_ui.painter().rect_filled(seam, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
     }
 
-    let idle_rows = build_idle_menu_rows(model);
     let pad_y = 12.0 * s;
     let row_h = layout.row_height;
     // The eight reference rows form one contiguous grid, including Downloads → Settings.
@@ -1030,8 +1055,8 @@ pub(crate) fn draw_with_shortcut(
         + divider_h
         + if has_running { row_h + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
-    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.2 * g.unit))
-        .max(0.0).min((viewport.height()-content_h).max(0.0));
+    let top_offset = root_center_offset(viewport.height(),center_h,content_h,
+        idle_grid.map_or(0.0,|g|2.2*g.unit));
     let left_content_h=content_h+top_offset;
     // Clamp before painting as well as after input. On a pane/scale change,
     // the previous extent can otherwise paint an empty last row for one frame.
@@ -1215,7 +1240,6 @@ pub(crate) fn draw_with_shortcut(
         );
         menu::scroll_body_with_wheel(&right_ui, focus, scroll, right, height, stick_delta, active, true, wheel);
     } else {
-        let home = main_menu_item_id("home");
         // The host normally restores the opener on Back. A surviving child
         // id (e.g. after a pane switch in the same frame) also identifies its
         // exact parent; never replace another valid root selection with Home.
@@ -1224,10 +1248,10 @@ pub(crate) fn draw_with_shortcut(
                 build_running_game_rows(game).iter().any(|row| row.id == id)));
         let local_child_selected = focus.current.is_some_and(|id| !focus.exists(id)
             && local_rows.iter().any(|row| row.id == id));
-        if child_selected { focus.end(&[running_game_item_id(), home], home); }
+        if child_selected { focus.end(&[running_game_item_id(), fallback], fallback); }
         else if let Some(running) = shortcut.filter(|_| local_child_selected) {
-            focus.end(&[running_shortcut_item_id(running.identity), home], home);
-        } else { focus.end(&[home], home); }
+            focus.end(&[running_shortcut_item_id(running.identity), fallback], fallback);
+        } else { focus.end(&[fallback], fallback); }
         primitives::sp_scroll_fades(
             body_ui.painter(), viewport, scroll_pos, left_content_h, SpPalette::GREYNEUTRAL_2, s,
         );
@@ -1971,6 +1995,86 @@ mod tests {
             push_shape(&c.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn m25a_root_centering_uses_real_clipped_aperture_and_overflow_starts_at_top() {
+        for s in [1.0,1.42,1.5] {
+            let content=8.0*48.0*s+24.0*s;
+            let full=content+160.0*s;
+            let clipped=content+48.0*s;
+            let bias=2.2*s/1.9;
+            let offset=root_center_offset(clipped,full,content,bias);
+            assert!((offset-(24.0*s+bias)).abs()<0.001);
+            assert_eq!(root_center_offset(content-8.0*s,full,content,bias),0.0);
+            assert_eq!(root_center_offset(content,full,content,bias),0.0);
+        }
+        assert!(is_permanent_root_item(main_menu_item_id("library")));
+        assert!(is_permanent_root_item(main_menu_item_id("power")));
+        assert!(!is_permanent_root_item(running_game_item_id()));
+    }
+
+    #[test]
+    fn m25a_running_owner_replacement_restores_active_route_not_home() {
+        let mut selection=MainMenuSelection::default();
+        let mut focus=Focus::default();
+        focus.current=Some(running_game_item_id());
+        let library=main_menu_item_id("library");
+        let owner=RunningRootOwner{owner:7,login:8,account:None,playing_revision:10,app:Some(42),shortcut:None};
+        assert!(!selection.observe_running_root(owner,&mut focus,library));
+        assert!(selection.root_focus_known(running_game_item_id()));
+        let mut next=MainMenuSelection::default();next.inherit_root_owner(&selection);
+        assert!(next.stamp.is_none()&&next.previous.is_empty());
+        assert!(next.observe_running_root(RunningRootOwner{playing_revision:11,app:Some(43),..owner},&mut focus,library));
+        assert_eq!(focus.current,Some(library));
+        assert!(focus.moved&&!focus.by_pointer);
+        assert!(next.observe_running_root(RunningRootOwner{playing_revision:12,app:None,..owner},&mut focus,library));
+        assert_eq!(focus.current,Some(library));
+    }
+
+    #[test]
+    fn m25a_root_power_reveal_in_short_view_keeps_route_marker_and_real_rows() {
+        let screen=Rect::from_min_size(pos2(19.0,13.0),vec2(640.0,360.0));
+        let body=Rect::from_min_max(screen.min+vec2(0.0,42.0),screen.max-vec2(0.0,40.0));
+        for s in [1.0,1.42,1.5] {
+            for running in [false,true] {
+                let ctx=egui::Context::default();
+                paint::set_reduced_motion_ctx(&ctx,true);
+                let model=MainMenuModel{running_game:running.then(||MainMenuRunningGame{
+                    app_id:42,name:"Synthetic long game title ".repeat(10),icon_uri:None,
+                    in_game:false,can_resume:true,notes_available:false,recording_available:false,
+                    recording:None,can_switch_windows:false,
+                }),..sample_idle_model(MainMenuRoute::Home)};
+                let rows=build_idle_menu_rows(&model);
+                assert!(rows[0].active_route&&!rows[1].active_route);
+                let mut focus=Focus::default();focus.current=Some(rows[1].id);
+                let mut scroll=Scroller::default();let mut selection=MainMenuSelection::default();let mut time=0.0;
+                let grid=(!running).then(||IdleLauncherGrid::from_chrome_body(body,s)).flatten();
+                let mut frame=|dir|{
+                    time+=1.0/30.0;
+                    let mut target=None;
+                    ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|ui|{
+                        focus.begin_drawer(ui,dir,false,|_|false,true);
+                        target=draw_with_shortcut(&mut focus,&mut scroll,&mut selection,MainMenuScope::default(),
+                            ui,screen,s,1.0,0.0,false,true,false,false,&model,None,grid,Some(body),false).0;
+                    }).textures_delta.clear();
+                    (target,focus.current,focus.focused().map(|(r,_)|r),scroll.pos)
+                };
+                assert_eq!(frame(None).1,Some(rows[1].id));
+                for row in &rows[2..] {
+                    let (act,current,_,_)=frame(Some(Dir::Down));
+                    assert_eq!(act,None);assert_eq!(current,Some(row.id));
+                }
+                for _ in 0..90{frame(None);}
+                let (act,current,rect,pos)=frame(None);
+                assert!(act.is_none()&&pos>0.0);
+                assert_eq!(current,Some(main_menu_item_id("power")));
+                assert!(body.contains_rect(rect.unwrap()));
+                drop(frame);
+                assert!(selection.previous.iter().any(|row|row.id==main_menu_item_id("power")
+                    && row.target==MainMenuTarget::Power && body.contains_rect(row.rect)));
+            }
+        }
     }
 
     #[test]

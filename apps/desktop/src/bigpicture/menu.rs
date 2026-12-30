@@ -1417,6 +1417,13 @@ struct MenuParentScope {
     viewport: egui::ViewportId,
 }
 
+#[derive(Clone,Copy)]
+struct RootReopenBookmark {
+    scope:MenuParentScope,
+    focus:Id,
+    scroll:f32,
+}
+
 pub struct Menu {
     guide_pin_fence: Option<GuidePinFence>,
     stop_pad_presentation: Option<(StopScope, u64)>,
@@ -1453,6 +1460,7 @@ pub struct Menu {
     parent_focus: Option<Id>,
     parent_scope: Option<MenuParentScope>,
     parent_retired: bool,
+    root_reopen:Option<RootReopenBookmark>,
     navigated: bool,
     view: View,
     stop_from_running_menu: bool,
@@ -1537,6 +1545,7 @@ impl Menu {
             parent_focus: None,
             parent_scope: None,
             parent_retired: false,
+            root_reopen:None,
             navigated: false,
             focus,
             scroll: Scroller::default(),
@@ -1563,6 +1572,17 @@ impl Menu {
                 next.parent_focus = previous.parent_focus;
                 next.parent_scope = previous.parent_scope;
                 next.parent_retired = previous.parent_retired;
+                // A rapid reverse-close is still the same root menu. Keep
+                // only its logical focus and sampled scroll (no old gesture,
+                // momentum, row admission or child confirmation).
+                if steam_skin && previous.view==View::Main && !previous.parent_retired
+                    && let (Some(scope),Some(focus))=(previous.parent_scope,previous.focus.current)
+                    && previous.main_menu_selection.root_focus_known(focus)
+                    && previous.scroll.pos.is_finite() && previous.scroll.pos>=0.0
+                {
+                    next.root_reopen=Some(RootReopenBookmark{scope,focus,scroll:previous.scroll.pos});
+                    next.main_menu_selection.inherit_root_owner(&previous.main_menu_selection);
+                }
             }
             next.fence_after_back(true);
         }
@@ -1590,6 +1610,17 @@ impl Menu {
     }
 
     fn observe_parent_scope(&mut self, scope: MenuParentScope, current: &mut Option<Id>) {
+        if let Some(bookmark)=self.root_reopen.take() {
+            if bookmark.scope==scope && self.parent_scope==Some(scope) && !self.parent_retired
+                && self.view==View::Main && !self.navigated
+            {
+                self.focus.current=Some(bookmark.focus);
+                self.focus.by_pointer=false;
+                self.scroll.pos=bookmark.scroll;
+                self.scroll.target=bookmark.scroll;
+            }
+            // On mismatch the fresh default remains; never recapture on ABA.
+        }
         let avatar = steam_ui::chrome::top_avatar_id();
         if self.parent_scope.is_none() {
             self.parent_scope = Some(scope);
@@ -1662,6 +1693,7 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.root_reopen=None;
         // Internal child actions only borrow the running-pane scroll. Preserve
         // it for the same account/login/app/playing revision and exact child;
         // never use it after a new game or an unrelated parent takes ownership.
@@ -6925,6 +6957,36 @@ mod tests {
         assert!((open_r.right() - 1920.0).abs() < 0.01);
         assert!((open_r.left() - (1920.0 - 380.0)).abs() < 0.01);
         assert!((out_open_r.right() - open_r.left()).abs() < 0.01);
+    }
+
+    #[test]
+    fn m25a_fast_root_reopen_keeps_same_owner_focus_and_scroll_without_old_input() {
+        use steam_ui::main_menu::MainMenuScope;
+        let origin=Id::new("m25a-fixture-library-card");
+        let scope=MenuParentScope{menu:MainMenuScope{owner:7,login:3,playing_revision:4,page:5,account:Some((7,11))},
+            surface:super::super::PictureSurface::Launcher,viewport:egui::ViewportId::ROOT};
+        let old=||{
+            let mut menu=Menu::new(0.0);let mut parent=Some(origin);
+            menu.observe_parent_scope(scope,&mut parent);
+            menu.focus.current=Some(menu_id("library"));
+            menu.scroll.pos=48.0;menu.scroll.target=96.0;
+            menu.press=true;menu.closing=Some(1.0);menu
+        };
+        let mut same=Menu::open_from(Some(old()),1.1,true);
+        let mut parent=Some(origin);same.observe_parent_scope(scope,&mut parent);
+        assert_eq!(same.focus.current,Some(menu_id("library")));
+        assert_eq!((same.scroll.pos,same.scroll.target),(48.0,48.0));
+        assert!(!same.press&&same.wait_pointer_up&&same.cancelled);
+        assert!(same.root_reopen.is_none());
+        let mut restored=None;same.restore_parent_focus(&mut restored);assert_eq!(restored,Some(origin));
+        let mut changed=Menu::open_from(Some(old()),1.1,true);
+        let replacement=MenuParentScope{menu:MainMenuScope{page:6,..scope.menu},..scope};
+        changed.observe_parent_scope(replacement,&mut parent);
+        assert_eq!(changed.focus.current,Some(menu_id("home")));
+        assert_eq!((changed.scroll.pos,changed.scroll.target),(0.0,0.0));
+        changed.observe_parent_scope(scope,&mut parent);
+        assert_eq!(changed.focus.current,Some(menu_id("home")));
+        assert!(changed.root_reopen.is_none()&&changed.parent_retired);
     }
 
     #[test]
