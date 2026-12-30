@@ -474,14 +474,16 @@ fn accessibility_view_change(
 pub(super) fn accessibility_view_slider(view: crate::bigpicture::system::display_ergonomics::ViewScalePreference, step: StepAct) -> Row {
     // Even while Auto is active this rail edits the confirmed manual target,
     // not the responsive screen's current multiplier. No edit on paint or A.
+    // Keep the native single-header card without a fabricated second note line;
+    // Display owns the Auto switch description and Reader speaks the live status.
     let restore = view.manual_restore_value();
     let mut row = display_view_slider(restore, false, step);
     if let Row::Choice { label, note, value, wide_slider: Some(slider), .. } = &mut row {
         *label = display::accessibility_view_label();
+        note.clear();
         slider.kind = WideSliderKind::AccessibilityViewScale;
         if view.is_auto() {
             *value = t!("Automatic").into();
-            *note = display::auto_view_scale_status(None, restore);
         }
     }
     row
@@ -535,10 +537,11 @@ fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
     let field = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(500., 28.));
     for (i, manual) in SIZES.into_iter().enumerate() {
         let saved = View::Manual(manual);
-        let Row::Choice { label, value, wide_slider: Some(slider), slider_fraction: Some(fraction),
+        let Row::Choice { label, note, value, wide_slider: Some(slider), slider_fraction: Some(fraction),
             at_start, at_end, .. } = accessibility_view_slider(saved, step_act(|_,_,_,_| {}))
             else { panic!("actual Accessibility view slider") };
         assert_eq!(label, display::accessibility_view_label());
+        assert!(note.is_empty());
         assert_eq!(value, format!("{}%", (manual * 100.0).round() as u32));
         assert_eq!(slider.kind, WideSliderKind::AccessibilityViewScale);
         assert_eq!(slider.steps, SIZES.len());
@@ -557,7 +560,7 @@ fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
         let Row::Choice { value, note, wide_slider: Some(editable), slider_fraction, at_start, at_end, .. } =
             accessibility_view_slider(auto, step_act(|_,_,_,_| {})) else { unreachable!() };
         assert_eq!(value, t!("Automatic")); // never label the saved manual target as active
-        assert_eq!(note, display::auto_view_scale_status(None, manual));
+        assert!(note.is_empty()); // no fabricated second line on the official Accessibility scale card
         assert!(editable.enabled);
         assert_eq!(slider_fraction, Some(fraction));
         assert_eq!((at_start, at_end), (i == 0, i + 1 == SIZES.len()));
@@ -573,8 +576,9 @@ fn w52_accessibility_view_manual_detents_default_and_auto_do_not_alias_text() {
         assert_eq!(auto.request_auto(false), Some(saved));
     }
     assert!((view_slider_fraction(DEFAULT_BP_SCALE) - 0.2).abs() < 1e-5);
-    let Row::Choice { value, slider_fraction: Some(fraction), .. } =
+    let Row::Choice { note, value, slider_fraction: Some(fraction), .. } =
         accessibility_view_slider(View::Manual(1.42), step_act(|_,_,_,_| {})) else { unreachable!() };
+    assert!(note.is_empty());
     assert_eq!(value, "142%");
     assert!((0.8..1.0).contains(&fraction));
 }
