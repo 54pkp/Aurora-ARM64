@@ -300,6 +300,7 @@ struct NativeShelfRatings {
     worker: Option<NativeShelfRatingsWorker>,
     known: HashMap<AppId, Vec<u32>>,
     retry_at: Option<Instant>,
+    fresh_retry: bool,
 }
 
 impl NativeShelfRatings {
@@ -509,7 +510,7 @@ impl Store {
     fn native_shelf_page_at(
         &mut self, ctx: &Ctx, kind: NativeShelf, visit: u64, allow_start: bool,
         rating_now: Instant,
-        start_ratings: impl FnOnce(&Self, Vec<AppId>) -> NativeShelfRatingsWorker,
+        start_ratings: impl FnOnce(&Self, Vec<AppId>, bool) -> NativeShelfRatingsWorker,
     ) -> Option<NativeShelfPage> {
         let scope=self.native_shelf_scope(ctx)?;
         if self.native_shelf.as_ref().is_none_or(|read|read.scope!=scope || read.kind!=kind || read.visit!=visit) {
@@ -589,7 +590,7 @@ impl Store {
                     NativeShelfClassification::Unavailable { can_retry: remaining.is_zero() }
                 } else {
                     if allow_start && read.ratings.worker.is_none() {
-                        let worker = start_ratings(self, unknown);
+                        let worker = start_ratings(self, unknown, read.ratings.fresh_retry);
                         self.native_shelf.as_mut()?.ratings.worker = Some(worker);
                     }
                     NativeShelfClassification::Checking
@@ -639,7 +640,9 @@ impl Store {
             }
             // Keep the page and previous positive/negative evidence. Only
             // still-unclassified apps may join the next request.
-            self.native_shelf.as_mut().expect("validated native shelf").ratings.retry_at = None;
+            let ratings = &mut self.native_shelf.as_mut().expect("validated native shelf").ratings;
+            ratings.retry_at = None;
+            ratings.fresh_retry = true;
             return true;
         }
         let read=self.native_shelf.as_mut().expect("validated native shelf");
@@ -2789,11 +2792,13 @@ mod tests {
         #[derive(Default)]
         struct Provider {
             ids: Vec<Vec<u32>>,
+            fresh: Vec<bool>,
             outputs: Vec<super::Shared<HashMap<u32, Vec<u32>>>>,
         }
         impl Provider {
-            fn start(&mut self, store: &Store, ids: Vec<u32>) -> NativeShelfRatingsWorker {
+            fn start(&mut self, store: &Store, ids: Vec<u32>, fresh: bool) -> NativeShelfRatingsWorker {
                 self.ids.push(ids);
+                self.fresh.push(fresh);
                 let slot = Arc::new(Mutex::new(Load::Loading));
                 self.outputs.push(slot.clone());
                 (slot, store.rt.spawn(std::future::pending::<()>()).abort_handle())
@@ -2809,7 +2814,7 @@ mod tests {
             store: &mut Store, cx: &extensions::Ctx, provider: &mut Provider, allow: bool, now: Instant,
         ) -> (super::NativeShelfStamp, Vec<u32>, Class, bool) {
             let page = store.native_shelf_page_at(cx, NativeShelf::Specials, 3, allow, now,
-                |s, ids| provider.start(s, ids)).unwrap();
+                |s, ids, fresh| provider.start(s, ids, fresh)).unwrap();
             let NativeShelfStatus::Ready { items, classification, .. } = page.status else {
                 panic!("fixture must stay on its live catalog receipt");
             };
@@ -2906,6 +2911,8 @@ mod tests {
             assert!(!store.native_shelf_action_at(cx,&fresh,NativeShelfAction::Open(44),retry));
             assert!(!store.native_shelf_action_at(cx,&fresh,NativeShelfAction::RetryRatings,retry));
             assert_eq!(provider.ids, [vec![42,43],vec![42],vec![44],vec![44],vec![44]]);
+            assert_eq!(provider.fresh, [false,true,false,true,false],
+                "only explicit retries bypass reusable data, never first paint or a new market");
         });
     }
 

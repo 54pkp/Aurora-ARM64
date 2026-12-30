@@ -1467,13 +1467,14 @@ impl Store {
         !ids.iter().any(|id| self.hidden.contains(id))
     }
 
-    fn fetch_shelf_ratings(&self, ids: Vec<AppId>) -> more::NativeShelfRatingsWorker {
+    fn fetch_shelf_ratings(&self, ids: Vec<AppId>, fresh: bool) -> more::NativeShelfRatingsWorker {
         let api = self.api.clone();
         self.fetch_abortable(async move {
             let requested: HashSet<_> = ids.iter().copied().collect();
             // Only a returned, requested app supplies classification. Never
             // manufacture an empty descriptor list for an omitted app.
-            Ok(api.browse(&ids).await?.into_iter()
+            let items = if fresh { api.browse_fresh(&ids).await? } else { api.browse(&ids).await? };
+            Ok(items.into_iter()
                 .filter(|item| requested.contains(&item.app_id))
                 .map(|item| (item.app_id, item.content_descriptors))
                 .collect())
