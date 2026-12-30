@@ -3281,6 +3281,9 @@ struct TrimModalState {
     source_stamp: Option<recording::TrimSourceStamp>,
     label: String,
     size_bytes: u64,
+    // The physical header is rechecked on the pinned decoder input. The editor
+    // timeline may be shorter: never extend it past the owned publication.
+    header_duration_ms: u64,
     total_duration_ms: u64,
     range: ClipTrimRangeMs,
     return_focus: Id,
@@ -3314,6 +3317,7 @@ impl TrimModalState {
             source_stamp: None,
             label,
             size_bytes,
+            header_duration_ms: total_duration_ms,
             total_duration_ms,
             range,
             return_focus,
@@ -3345,10 +3349,33 @@ impl TrimModalState {
         Some(state)
     }
 
+    // Both controller entry points bind the same authority used by selection
+    // playback and owned export. Read the receipt on the opening edge, never
+    // on every paint. A shorter receipt narrows the rail, not the file witness.
+    fn open_owned(album: &Album, owner: u64, view_game: AppId, return_focus: Id) -> Option<Self> {
+        if owner == 0 || album.sources.get(album.at) != Some(&EntrySource::Recordings) { return None; }
+        let path = album.current_local_path()?;
+        let root = album.recordings_path.as_deref()?;
+        if path.parent() != Some(root) { return None; }
+        let app = album_entry_app_id(album, album.at, view_game)?;
+        let asset = recording::owned_recording_assets(root, owner).remove(&path)?;
+        if asset.scope.account != owner || asset.scope.app_id != app || asset.path != path {
+            return None;
+        }
+        let measured = trim_offer(Some(album))?;
+        let mut state = Self::open_bound(path, album.label.clone(), album.current_size_bytes()?,
+            measured, return_focus, album.inspected?)?;
+        if state.source_stamp != Some(asset.publication_stamp()) { return None; }
+        let limit = measured.min(asset.duration_ms);
+        state.range = checked_trim_range_ms(0, limit, measured)?;
+        state.total_duration_ms = limit;
+        Some(state)
+    }
+
     fn review_key(&self)->Option<TrimReviewKey> {
         if !self.can_export(){return None;}
         Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
-            range:self.range,total:self.total_duration_ms})
+            range:self.range,total:self.total_duration_ms,header_ms:self.header_duration_ms})
     }
 
     fn step_start(&mut self, delta_ms: i64) {
@@ -3553,6 +3580,13 @@ impl TimelinePointerSample {
     fn read(ui: &Ui, hit: Rect, clip: Rect, response: Option<&egui::Response>) -> Self {
         let primary = egui::PointerButton::Primary;
         let clip = clip.intersect(ui.clip_rect());
+        // A real click makes Response::clicked_by read the context's input too.
+        // Snapshot the response before ui.input takes the non-reentrant context lock.
+        let clicked = response.is_some_and(|r| r.clicked_by(primary));
+        let down_on = response.is_some_and(|r| r.is_pointer_button_down_on());
+        let stopped = response.is_some_and(|r| r.drag_stopped());
+        let drag_x = response.and_then(|r| r.interact_pointer_pos())
+            .filter(|pos| clip.contains(*pos)).map(|pos| pos.x);
         ui.input(|i| {
             let mut presses = 0;
             let mut releases = 0;
@@ -3600,17 +3634,13 @@ impl TimelinePointerSample {
                 }
             }
             live &= presses <= 1 && releases <= 1;
-            let clicked = response.is_some_and(|r| r.clicked_by(primary));
-            let down_on = response.is_some_and(|r| r.is_pointer_button_down_on());
-            let stopped = response.is_some_and(|r| r.drag_stopped());
             Self {
                 live,
                 pressed: presses != 0 || i.pointer.primary_pressed(),
                 down: i.pointer.primary_down(),
                 captured_press: (clicked || down_on || stopped)
                     && press.is_some_and(|pos| hit.contains(pos) && clip.contains(pos)),
-                drag_x: response.and_then(|r| r.interact_pointer_pos())
-                    .filter(|pos| clip.contains(*pos)).map(|pos| pos.x),
+                drag_x,
                 released_x: release.filter(|pos| (clicked || stopped) && clip.contains(*pos))
                     .map(|pos| pos.x),
                 touch,
@@ -3754,11 +3784,18 @@ struct TrimReviewKey {
     source: PathBuf,
     stamp: recording::TrimSourceStamp,
     range: ClipTrimRangeMs,
-    total: u64,
+    total: u64,      // editable end: min(measured header, owned publication)
+    header_ms: u64,  // exact source header witness, not the selectable end
 }
 impl TrimReviewKey {
+    fn same_source_timeline(&self, other: &Self) -> bool {
+        self.source == other.source && self.stamp == other.stamp
+            && self.header_ms == other.header_ms && self.total == other.total
+    }
+
     fn current(&self) -> bool {
         recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
+            && self.total <= self.header_ms
             && checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total).is_some()
     }
     #[cfg(test)]
@@ -3852,7 +3889,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&Atomic
     use std::io::{Seek,SeekFrom};
     if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
     let mut source=pinned_trim_source(key)?;
-    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.total)
+    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.header_ms)
         || source.seek(SeekFrom::Start(0)).is_err()
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
@@ -3997,8 +4034,7 @@ impl UnconfirmedTrim {
         // It must nevertheless have the same owner, login and game authority.
         old.same_login(Some(visit.owner), visit.login_epoch, &visit.steam_root)
             && old.uid == visit.uid && old.view_game == visit.view_game
-            && self.job.root == root && self.job.key.source == visible.source
-            && self.job.key.stamp == visible.stamp && self.job.key.total == visible.total
+            && self.job.root == root && self.job.key.same_source_timeline(visible)
             && self.job.trace.scope.get().is_some_and(|scope|
                 scope.account == visit.owner && (visit.view_game == 0 || scope.app_id == visit.view_game))
     }
@@ -4299,8 +4335,7 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
 
 fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<TrimModalState> {
     let visible = draft.review_key()?;
-    if visible.source != job.key.source || visible.stamp != job.key.stamp
-        || visible.total != job.key.total || !job.key.current() { return None; }
+    if !visible.same_source_timeline(&job.key) || !job.key.current() { return None; }
     draft.range = job.key.range;
     draft.cursor_ms = job.key.range.start_ms;
     draft.record_presentation(0, false);
@@ -5057,6 +5092,7 @@ pub(in crate::bigpicture) struct Gallery {
     card_thumbs: CardThumbCache,
     preview_visit: Option<u64>,
     clip_versions: ClipVersions,
+    shot_thumb_versions: ClipVersions,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
     failed: bool,
@@ -5675,6 +5711,57 @@ impl Gallery {
         }
     }
 
+    // Renew only the previous/current clipped window, using the same bounded
+    // metadata lease as video cards. Do not reopen arbitrary pathnames,
+    // decode the image every tick or walk an account's album on paint.
+    fn poll_visible_shot_versions(&mut self, app: &SteamApp, ctx: &egui::Context,
+        window: &[(usize, &CardThumbKey)])
+    {
+        for (_, key) in window {
+            if supported(&key.path) { self.shot_thumb_versions.note_visible(key); }
+        }
+        let album = self.album.as_ref();
+        let wake = ctx.clone();
+        let revoked = self.shot_thumb_versions.advance(None, Instant::now(), ctx, |keys, tx| {
+            let requests: Vec<_> = keys.into_iter().map(|key| {
+                let dir = window.iter().find(|(_, visible)| *visible == &key)
+                    .and_then(|(i, _)| album?.entry_dir_handle(*i))
+                    .filter(|(_, root)| Some(*root) == key.path.parent())
+                    .map(|(dir, _)| Arc::clone(dir));
+                (key, dir)
+            }).collect();
+            app._rt.spawn_blocking(move || {
+                let mut checked = Vec::with_capacity(requests.len());
+                for (key, dir) in requests {
+                    if tx.is_closed() { return; }
+                    let at = Instant::now();
+                    let live = dir.as_deref().zip(key.path.parent())
+                        .is_some_and(|(held, root)| current_card_key(root, held, &key));
+                    checked.push((key, live.then_some(at)));
+                }
+                if tx.send(checked).is_ok() { wake.request_repaint(); }
+            });
+        });
+        for key in &revoked { self.card_thumbs.revoke(key); }
+        if !revoked.is_empty() { self.refresh = true; }
+    }
+
+    fn retire_changed_screenshot(&mut self) -> bool {
+        if self.texture.is_some() && self.album.as_ref().is_some_and(|a|
+            a.current_kind() == Some(MediaKind::Screenshot) && !a.current_screenshot_preview())
+        {
+            self.texture = None;
+            self.shot_error = Some(ShotError::Missing);
+            self.refresh = true;
+            if let Some(a) = &mut self.album {
+                a.inspected = None;
+                a.selected_id = None;
+            }
+            return true;
+        }
+        false
+    }
+
     fn presented_local_texture(&self) -> Option<&egui::TextureHandle> {
         let texture = self.texture.as_ref()?;
         if let Some(album) = &self.album {
@@ -5705,7 +5792,11 @@ impl Gallery {
                 ctx.request_repaint();
             }
             status
-        } else { ClipVersion::Current };
+        } else {
+            let status = self.shot_thumb_versions.status(key, Instant::now());
+            if status == ClipVersion::Revoked { return CardThumb::Failed(CardThumbError::Unreadable); }
+            status
+        };
         let album = self.album.as_ref();
         let thumb = self.card_thumbs.get_or_try_request(key, |tx| {
             let dir = album.and_then(|a| a.entry_dir_handle(row.index)).map(|(dir, _)| Arc::clone(dir));
@@ -5804,6 +5895,7 @@ impl Gallery {
     fn open_local_steam_fullscreen(&mut self, focus: &mut super::super::focus::Focus,
         origin: Id, login: u64, visit: u64)
     {
+        if self.retire_changed_screenshot() { focus.take_press(); return; }
         self.open_fullscreen(focus, origin);
         self.remember_asset_return(login, visit);
     }
@@ -6039,11 +6131,7 @@ impl Gallery {
         if let Some(crop) = self.crop.take() {
             let target = crop.return_focus;
             drop(crop); // revoke any not-yet-published crop before returning
-            self.step = 0;
-            self.page_step = 0;
-            self.select_index = None;
-            self.pending_focus = Some(target);
-            self.trim_child_return_edge = true;
+            crop_review::restore_opener(self, Some(target));
             return true;
         }
         if self.game_picker_keyboard && self.steam_overlay == Some(SteamMediaOverlay::SelectGame) {
@@ -6679,6 +6767,7 @@ impl Gallery {
         self.page_paint = None;
         self.texture = None;
         self.card_thumbs = Default::default();
+        self.shot_thumb_versions = Default::default();
         self.recording_seen.clear();
         self.recording_receipts_seeded = false;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
@@ -7303,8 +7392,9 @@ impl Gallery {
                     if steam && passive && wanted.is_none() && !fresh && !switch && !tab_changed
                         && (previously_inspected || rejected_previous)
                     {
+                        // Passive refresh is not a Viewer Next/Previous instruction.
                         let target = passive_origin.as_ref().and_then(|origin|
-                            origin.exact_or_distinct(&a, prev_at));
+                            origin.for_passive_preview(&a, prev_at, front));
                         let (image, _) = if front {
                             a.load_gallery_selection_while(target.as_ref(), &current)
                         } else { a.load_gallery_selection(target.as_ref()) };
@@ -7580,6 +7670,36 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
     { let _ = (scope, f, ctx, id); false }
 }
 
+impl BigPicture {
+    // A saved receipt dirties only the gallery already looking at that account
+    // and game. It is not a View ticket, a path, or permission to open a page.
+    pub(crate) fn note_local_screenshot_saved(&mut self, owner: u64, login: u64,
+        root: &Path, game: AppId, path: &Path)
+    {
+        let Page::Media(page) = self.page() else { return; };
+        if self.active && !self.pin_modal_open() && !self.launch_dialog
+            && self.quick_access.is_none() && self.menu.is_none()
+            && !self.is_surface_pin_restricted(super::super::system::family_pin::RestrictedSurface::Settings)
+            && self.media.admits_capture_refresh(owner, login, root, game, path, page, self.page_focus_epoch)
+        {
+            self.media.refresh = true;
+        }
+    }
+}
+
+impl Gallery {
+    fn admits_capture_refresh(&self, owner: u64, login: u64, root: &Path, game: AppId,
+        path: &Path, page: AppId, visit: u64) -> bool
+    {
+        login != 0 && visit != 0 && self.preview_visit == Some(visit)
+            && supported(path) && location(root, owner, game).as_deref()
+                .is_some_and(|parent| Some(parent) == path.parent())
+            && (page == 0 || page == game) && self.matches_login(owner, page, root, login)
+            && !self.shared && self.tab != MediaTab::Clips && self.storage_visit.is_none()
+            && self.explicit_replay.is_none() && !self.replay_destination_failed
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
@@ -7592,6 +7712,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
     if visit_changed {
+        gallery.shot_thumb_versions = Default::default();
         gallery.retire_viewer_preview();
         gallery.viewer_index = None;
         gallery.crop = None;
@@ -7644,11 +7765,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.media.steam_shelf_return = None;
             bp.media.pending_focus = None;
         }
+        if bp.media.fullscreen && bp.media.cloud_fullscreen.is_none() { bp.media.retire_changed_screenshot(); }
         bp.media.poll_clip_versions(f.app, ui.ctx());
         bp.media.apply_pending_focus(&mut bp.focus);
     }
     if !steam_skin {
-        if bp.media.crop.take().is_some() { bp.focus.take_press(); }
+        if bp.media.crop.take().is_some() {
+            bp.media.asset_return = None;
+            bp.media.asset_return_pending = false;
+            bp.focus.take_press();
+        }
         if bp.media.clip_export.take().is_some() { bp.focus.take_press(); }
         bp.media.d01_cancel_edge = false;
         bp.media.steam_shelf_return = None;
@@ -8470,6 +8596,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             || cloud.is_none() && same && bp.media.pending.is_none() && bp.media.texture.is_none()
                 && !bp.media.refresh
         {
+            if cloud.is_none() && same && steam_skin
+                && bp.media.asset_return.as_ref().is_some_and(|a| supported(&a.path))
+            {
+                // End a vanished or failed local preview with feedback, not an
+                // indefinite Loading frame or the title of a surviving neighbor.
+                f.app.toast(f.now, t!("Preview unavailable"), "");
+            }
             bp.media.close_fullscreen(&mut bp.focus);
             ui.ctx().request_repaint();
         } else {
@@ -8522,7 +8655,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 if let Some(shot) = &cloud {
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER,
                         &shot.title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
-                } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
+                } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()
+                    && (!steam_skin || a.current_kind() != Some(MediaKind::Screenshot) || a.inspected.is_some())) {
                     let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
                         Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
@@ -8705,13 +8839,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
         && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(source_path,album.label.clone(),size_bytes,duration,clip_trim_action_id(),album.inspected?)
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, clip_trim_action_id()));
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
             ui.ctx().request_repaint();
@@ -8998,6 +9129,14 @@ impl MediaD01Origin {
     fn requested_index(&self, album: &Album) -> Option<usize> {
         self.path.as_ref()?;
         self.find(album)
+    }
+
+    fn for_passive_preview(&self, album: &Album, previous: usize, front: bool) -> Option<Self> {
+        if front && self.path.as_deref().is_some_and(supported) {
+            self.requested_index(album).map(|_| self.clone())
+        } else {
+            self.exact_or_distinct(album, previous)
+        }
     }
 
     fn exact_or_distinct(&self, album: &Album, previous: usize) -> Option<Self> {
@@ -10040,6 +10179,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let window: Vec<_> = visible_positions.into_iter()
         .filter_map(|i| page_items.get(i).and_then(|row| row.thumb.as_ref().map(|key| (row.index, key))))
         .collect();
+    bp.media.poll_visible_shot_versions(f.app, ui.ctx(), &window);
     let keys: Vec<_> = window.iter().map(|(_, key)| *key).collect();
     bp.media.card_thumbs.begin_window(bp.page_focus_epoch, &keys);
     let album = bp.media.album.as_ref();
@@ -11152,20 +11292,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && next_tab.is_none()
         && bp.media.step == 0
         && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(
-                source_path,
-                album.label.clone(),
-                size_bytes,
-                duration,
-                active_tile,
-                album.inspected?,
-            )
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, active_tile));
         if let Some(trim_state) = pending_trim {
             bp.media.remember_asset_return(f.app.state.launch_epoch,bp.page_focus_epoch);
             bp.media.begin_trim(&mut bp.focus, trim_state);
@@ -11367,6 +11497,88 @@ mod tests {
             scope.tab, None, None, &mut dirs, &|| true).unwrap().unwrap();
         let index = ViewerIndex { scope, dirs, assets: Default::default(), receipt_dir: None };
         (path, album, index)
+    }
+
+    #[test]
+    fn w52_capture_receipt_refreshes_matching_open_shelf_without_choosing_a_photo() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let owner = model::account_to_steam_id(7);
+        let path = location(root, owner, 42).unwrap().join("quick.png");
+        let mut g = Gallery { scope: Some((owner, 0, root.into())), scope_login_epoch: 8,
+            preview_visit: Some(9), ..Default::default() };
+        assert!(g.admits_capture_refresh(owner, 8, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 9, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 0, 10));
+        assert!(!g.admits_capture_refresh(owner + 1, 8, root, 42, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 43, &path, 0, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &root.join("quick.png"), 0, 9));
+        g.scope = Some((owner, 42, root.into()));
+        assert!(g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 41, 9));
+        g.shared = true;
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        g.shared = false;
+        g.tab = MediaTab::Clips;
+        assert!(!g.admits_capture_refresh(owner, 8, root, 42, &path, 42, 9));
+        assert!(g.select_index.is_none() && g.pending_focus.is_none());
+    }
+
+    #[test]
+    fn w52_screenshot_preview_and_crop_keep_the_original_across_insert_and_replacement() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = location(root, 7, 42).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let png = |name: &str, color: [u8; 4]| {
+            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(path.join(name)).unwrap();
+        };
+        let scan = || {
+            let mut dirs = ViewerDirs::default();
+            scan_filtered_while(root, 7, 42, false, SortOrder::Name, MediaTab::Screenshots,
+                None, None, &mut dirs, &|| true).unwrap().unwrap()
+        };
+        png("b.png", [220, 0, 0, 255]);
+        png("c.png", [0, 0, 220, 255]);
+        let mut album = scan();
+        let origin = MediaD01Origin::capture(&album, 0).unwrap();
+        let red = album.load_d01_target(&origin).unwrap().unwrap();
+        assert_eq!(red.pixels[0], egui::Color32::from_rgb(220, 0, 0));
+        let old_key = CardThumbKey { path: path.join("b.png"), stamp: album.inspected.unwrap() };
+        let opener = album.tile_focus_id(0);
+        let mut g = Gallery { scope: Some((7, 42, root.into())), scope_login_epoch: 8,
+            preview_visit: Some(9), album: Some(album), steam_grid_offset: 730.0,
+            steam_shelf_anchor: Some((opener, 0.25)), ..Default::default() };
+        g.remember_asset_return(8, 9);
+        png("a.png", [0, 220, 0, 255]);
+        let mut reordered = scan();
+        let exact = origin.for_passive_preview(&reordered, 0, true).unwrap();
+        assert_eq!(exact.requested_index(&reordered), Some(1));
+        assert_eq!(reordered.load_d01_target(&exact).unwrap().unwrap().pixels[0], red.pixels[0]);
+        assert_eq!(crop_review::restore_opener(&mut g, Some(opener)), shot_focus_id());
+        let pose = g.asset_return.as_ref().unwrap();
+        assert!(g.asset_return_pending && g.refresh && g.trim_child_return_edge);
+        assert_eq!((pose.resolve(&reordered), pose.offset, pose.anchor_fraction), (Some(1), 730.0, Some(0.25)));
+
+        // The pathname and format are unchanged, but new pixels live in a new file.
+        png("replacement.png", [0, 220, 0, 255]);
+        std::fs::rename(path.join("replacement.png"), &old_key.path).unwrap();
+        let mut changed = scan();
+        let (dir, parent) = changed.entry_dir(1).unwrap();
+        assert!(!current_card_key(parent, dir, &old_key));
+        let fresh = MediaD01Origin::capture(&changed, 1).unwrap();
+        assert_ne!(fresh.stamp, Some(old_key.stamp));
+        assert!(origin.for_passive_preview(&changed, 1, true).is_none());
+        assert_ne!(pose.resolve(&changed), Some(1)); // Back may focus a distinct verified neighbor
+        let (missing, prepared) = changed.load_gallery_selection(None);
+        assert!(matches!(missing, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(changed.inspected.is_none() && changed.selected_id.is_none());
+        let new_image = changed.load_d01_target(&fresh).unwrap().unwrap();
+        assert_eq!(new_image.pixels[0], egui::Color32::from_rgb(0, 220, 0));
+        crop_review::restore_opener(&mut g, None);
+        assert!(g.asset_return.is_none() && !g.asset_return_pending);
     }
 
     #[test]
@@ -14830,7 +15042,7 @@ mod tests {
             .stderr(std::process::Stdio::null()).status().unwrap();
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
-            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000};
+            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000,header_ms:4_000};
         let cancel=AtomicBool::new(false);
         let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
             key.range,&||true).expect("decoded presentation bounds");
@@ -14840,6 +15052,15 @@ mod tests {
         let center=|im:&egui::ColorImage|im.pixels[(im.size[1]/2)*im.size[0]+im.size[0]/2];
         let r=center(&red);let b=center(&blue);
         assert!(r.r()>150&&r.b()<80);assert!(b.b()>150&&b.r()<80);
+        // Same pinned 4 s source but an owned publication ending at 1.957 s:
+        // its final millisecond must still decode red, not the physical blue tail.
+        let limited=TrimReviewKey { range:ClipTrimRangeMs{start_ms:1_956,end_ms:1_957},
+            total:1_957,..key.clone() };
+        let ends=recording::trim_preview_endpoints(&pinned_trim_source(&limited).unwrap(),
+            limited.range,&||true).unwrap();
+        assert_eq!(ends,[(19,1_900_000);2]);
+        let last=center(&seek_trim_frame(&limited,&ffmpeg,ends[1].0,&cancel).unwrap());
+        assert!(last.r()>150&&last.b()<80);
         cancel.store(true,Ordering::Release);
         assert!(seek_trim_frame(&key,&ffmpeg,a,&cancel).is_err());
     }
@@ -15479,6 +15700,53 @@ mod tests {
         assert_eq!(media_asset_return_index(&a, original, 1, [
             (1, a.clone(), replaced)
         ]), None);
+    }
+
+    #[test]
+    fn w52_owned_crop_controller_preview_export_share_the_shorter_timeline() {
+        for (header, published) in [(493u32,431u64), (431,493), (475,1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let rec = root.join("recordings");
+            std::fs::create_dir(&rec).unwrap();
+            let source = rec.join("aurora_clip_42_100.mp4");
+            let bytes = synthetic_movie_ms(header);
+            std::fs::write(&source, &bytes).unwrap();
+            let scope = recording::RecordingScope { account:7, app_id:42, session:3, output:"fixture".into() };
+            recording::persist_fixture_recording_asset(&rec,&scope,1,&source,published).unwrap();
+            let assets = recording::owned_recording_assets(&rec,7);
+            let mut album = scan_filtered_impl(&root.join("steam"),7,42,false,SortOrder::Name,
+                MediaTab::Clips,Some(&rec),Some(&assets)).unwrap().unwrap();
+            let arrival = RecordingArrival { scope,job_id:1,path:source.clone(),duration_ms:published };
+            assert!(arrival.load_into(&mut album,||true,|_,_|None).is_some());
+            let open = |owner,game| TrimModalState::open_owned(&album,owner,game,clip_trim_action_id());
+            assert!(open(8,42).is_none() && open(7,43).is_none());
+
+            let mut draft = open(7,0).unwrap();
+            let limit = published.min(u64::from(header));
+            let full = draft.review_key().unwrap();
+            assert_eq!((full.header_ms,full.total,full.bounds_ms()),(u64::from(header),limit,(0,limit)));
+            assert_eq!(open(7,42).unwrap().review_key().unwrap(),full);
+            draft.step_start(i64::MAX);  // controller "+" clamps at the last legal 1ms
+            draft.step_end(i64::MAX);
+            assert!(draft.place_cursor(limit));
+            let visit = (7,3,1);
+            let cursor = draft.scrub_key(visit).unwrap();
+            let key = draft.review_key().unwrap();
+            assert_eq!(key.bounds_ms(),(limit-1,limit));
+            assert!(cursor.last);
+            assert_eq!(cursor.source.range,key.range);
+            assert!(!draft.place_cursor(limit+1));
+            assert!(draft.request_motion_preview(key.clone(),visit));
+            let preview = draft.take_motion_preview(visit,true,false).unwrap();
+            assert_eq!(preview,key);
+            let job = TrimJob { root:rec.clone(),key:key.clone(),job_id:2,trace:Arc::default() };
+            let reopened = take_trim_recheck_draft(open(7,42).unwrap(),&job).unwrap();
+            assert_eq!(reopened.review_key(),Some(preview));
+            assert_eq!(reopened.cursor_ms,limit-1);
+            assert!(!reopened.reviewed);
+            assert_eq!(std::fs::read(&source).unwrap(),bytes);
+        }
     }
 
     #[test]

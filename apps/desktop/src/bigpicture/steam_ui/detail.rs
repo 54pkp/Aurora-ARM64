@@ -1308,11 +1308,7 @@ pub(crate) fn draw(
     let family_key = Id::unique(("detail-family-recheck", ui.ctx().viewport_id()));
     let (mut family, family_display_deadline) =
         if steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0 {
-            let mut cache = ui.ctx().data(|d| d.get_temp::<FamilyRecheck>(family_key)).unwrap_or_default();
-            let detail = super::super::identity::family_detail_with_display_deadline(
-                &f.app.state, model.app_id, &mut cache);
-            ui.ctx().data_mut(|d| d.insert_temp(family_key, cache));
-            detail
+            current_family_detail(ui, &f.app.state, model.app_id)
         } else {
             ui.ctx().data_mut(|d| d.remove::<FamilyRecheck>(family_key));
             (None, None)
@@ -2254,6 +2250,31 @@ fn w49_detail_family_deadline_uses_visible_content_not_visit_alone() {
     assert!(family_display_area_visible(clip, beyond, visible));
     assert!(!family_display_area_visible(clip, beyond, scrolled_above));
     assert!(!family_display_area_visible(Rect::NOTHING, visible, visible));
+}
+
+// The painter and final dispatch must sample the identical visit-local
+// negative guard. Nothing in this projection grants or reserves a copy.
+fn current_family_detail(ui: &Ui, state: &client::State, app: AppId) -> (Option<FamilyDetail>, Option<Instant>) {
+    let key = Id::unique(("detail-family-recheck", ui.ctx().viewport_id()));
+    let mut cache = ui.ctx().data(|d| d.get_temp::<FamilyRecheck>(key)).unwrap_or_default();
+    let detail = super::super::identity::family_detail_with_display_deadline(state, app, &mut cache);
+    ui.ctx().data_mut(|d| d.insert_temp(key, cache));
+    detail
+}
+
+fn family_primary_release_admitted(family: Option<&FamilyDetail>, opens_store: bool) -> bool {
+    let remedy = family.and_then(|detail| detail.remedy);
+    if opens_store { remedy == Some(FamilyRemedy::ViewStore) } else { remedy.is_none() }
+}
+
+/// Final admission for an ordinary start/transfer CTA or its Store remedy.
+/// The existing client-side launch and catalogue checks still own permission.
+pub(in crate::bigpicture) fn family_primary_release_current(
+    bp: &BigPicture, ui: &Ui, f: &Frame<'_>, app: AppId, opens_store: bool,
+) -> bool {
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || app == 0 { return true; }
+    let (family, _) = current_family_detail(ui, &f.app.state, app);
+    family_primary_release_admitted(family.as_ref(), opens_store)
 }
 
 fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) -> Option<FamilyRemedy> {
@@ -12258,6 +12279,136 @@ mod tests {
         assert!(attempt.observe(None,4,now).is_none());
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(client::family::FamilyRecheckOffer::current_availability(&state,app).is_none());
+    }
+
+
+    #[test]
+    fn w52_m20_family_focus_live_reducer_retires_retry_play_contacts_and_focus() {
+        use client::Event;
+        use model::{FamilyPlayingMember, FamilyRunningApp};
+        let app = 10;
+        let mut state = client::State::default();
+        w16_owned_detail_login(&mut state, app, 41);
+        // Use a verified synthetic family with one borrowed (not personal)
+        // copy. The existing personal-copy exception gets its own tests below.
+        let mut catalogue = state.family.as_ref().unwrap().as_ref().unwrap().clone();
+        catalogue.family.as_mut().unwrap().shared[0].owners = vec![8];
+        state.apply(&Event::Family { steam_id: 7, result: Ok(catalogue) });
+        assert!(client::family::inspect(&state, app).is_borrowed());
+        let report = |state: &mut client::State, occupied: bool| {
+            state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+                FamilyRunningApp { app_id: app, playing_members: if occupied {
+                    vec![FamilyPlayingMember { member: 8, owner: 8 }]
+                } else { vec![] } }
+            ] });
+        };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = app;
+        model.primary_cta = PrimaryCtaKind::Play;
+        let play = detail_play_id(app);
+        let gear = detail_gear_id(app);
+        bp.focus.current = Some(play);
+        let visit = Id::new(("w52-m20-family-detail-visit", app));
+        // No app host, command channel, Steam account, or launch is reached.
+        // Actual reducer projection, retry ownership, renderer and gesture
+        // receipt are used, rather than constructing an available FamilyDetail.
+        let mut frame = |state: &client::State, events, press: bool, selected: Option<Id>| {
+            let mut result = (None, None, None, None, None, false, None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                if let Some(id) = selected { bp.focus.current = Some(id); }
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                let (family, deadline) = current_family_detail(ui, state, app);
+                let scope = super::super::super::screens::synthetic_family_detail_scope(state, app);
+                let secondary = Some(scope.key.with(visit));
+                let witness = family.as_ref().filter(|detail|
+                    detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available)
+                    .and_then(|_| super::super::super::identity::copy_review_witness(state, app));
+                let review = observe_family_review_binding(ui, secondary, witness);
+                let offer = (family_primary_remedy(&model.primary_cta, family.as_ref()) == Some(FamilyRemedy::NoAction))
+                    .then(|| client::family::FamilyRecheckOffer::current_availability(state, app)).flatten();
+                let retry = observe_family_availability(ui, Some(visit), offer);
+                let remedy = detail_family_remedy(&model.primary_cta, family.as_ref(), retry);
+                let (_, action, auxiliary, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
+                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: family.as_ref(),
+                    primary_scope: Some(scope), secondary_scope: secondary,
+                }, &model, None, None, None, None, DetailNavView {
+                    family_review_binding: review, family_availability_retry: retry,
+                    family_display_deadline: deadline, ..Default::default()
+                }, None);
+                let hit = ui.ctx().read_response(play).map(|r| r.interact_rect.center());
+                let receipt = take_primary_release(ui);
+                if receipt.is_some() { assert_eq!(receipt, Some(scope.key)); }
+                result = (action, auxiliary, bp.focus.current, bp.preferred, hit,
+                    bp.focus.exists(play), remedy, family_primary_release_admitted(family.as_ref(), false));
+            }).textures_delta.clear();
+            result
+        };
+        let initial = frame(&state, vec![], false, None);
+        assert_eq!(initial.6, Some(FamilyRemedy::RetryAvailability));
+        assert_eq!(initial.2, Some(play));
+        assert!(!initial.7, "Retry is not a launch grant");
+        let at = initial.4.expect("actual retry hit");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+        };
+        let down = || vec![egui::Event::PointerMoved(at), pointer(true)];
+        let up = || vec![pointer(false)];
+        assert_eq!(frame(&state, down(), false, None).0, None);
+        // The open page receives real occupancy while Retry is held.
+        report(&mut state, true);
+        let occupied = frame(&state, up(), false, None);
+        assert_eq!((occupied.0, occupied.1), (None, None));
+        assert_eq!(occupied.6, Some(FamilyRemedy::NoAction));
+        assert_eq!(occupied.2, Some(gear));
+        assert_eq!(occupied.3, Some(gear));
+        assert!(!occupied.5 && !occupied.7);
+        // Real license + exact free row restore Play, but do not steal a
+        // deliberate Gear focus or promote the previous retry contact.
+        state.apply(&w16_detail_catalog(7, 41, 1, None));
+        state.apply(&w16_detail_catalog(7, 41, 1, Some(&[app])));
+        assert!(state.has_current_catalog_license(app));
+        report(&mut state, false);
+        let ready = frame(&state, vec![], false, None);
+        assert_eq!(ready.6, None);
+        assert!(ready.5 && ready.7);
+        assert_eq!(ready.3, Some(play));
+        assert_eq!(ready.2, Some(gear));
+        assert_eq!(frame(&state, vec![], false, Some(play)).0, None);
+        assert_eq!(frame(&state, vec![], true, None).0, Some(GameDetailAction::PrimaryCta));
+
+        // Real occupancy changes between pointer-down and release.
+        assert_eq!(frame(&state, down(), false, None).0, None);
+        report(&mut state, true);
+        let blocked = frame(&state, up(), false, None);
+        assert_eq!((blocked.0, blocked.1), (None, None));
+        assert!(!blocked.7);
+        assert_eq!(blocked.2, Some(gear));
+        report(&mut state, false);
+        // A controller edge on the newly returned CTA cannot use the old
+        // paint even when the opener ID has been restored.
+        assert_eq!(frame(&state, vec![], true, Some(play)).0, None);
+        assert_eq!(frame(&state, vec![], true, None).0, Some(GameDetailAction::PrimaryCta));
+        assert_eq!(frame(&state, down(), false, None).0, None);
+        // ABA between paints: the same Play label returns, but the two real
+        // reducer publications retire the old running-report generation.
+        report(&mut state, true);
+        report(&mut state, false);
+        assert_eq!(frame(&state, up(), false, None).0, None);
+        assert_eq!(frame(&state, down(), false, None).0, None);
+        assert_eq!(frame(&state, up(), false, None).0, Some(GameDetailAction::PrimaryCta));
     }
 
     #[test]

@@ -26,9 +26,40 @@ impl FamilyReceiptStamp {
     }
 }
 
+/// Local readout/throttle identity, not an admission or permission token.
+/// This is the same weak connection witness used by client::family::ScopedValue.
+struct ReadScope {
+    owner: SteamId,
+    epoch: u64,
+    connection: Option<std::sync::Weak<()>>,
+}
+
+impl ReadScope {
+    fn current(state: &State) -> Option<Self> {
+        Some(Self {
+            owner: active_account(state)?,
+            epoch: state.launch_epoch,
+            connection: state.inventory_access.as_ref().map(std::sync::Arc::downgrade),
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch
+            && match (&self.connection, &other.connection) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FamilyReadout {
+    scope: Option<ReadScope>,
     receipt: Option<Receipt>,
+    // Generic error status only; an unadmitted or old State.family error
+    // does not become the current page's result.
+    failure: Option<FamilyReceiptStamp>,
     last_refresh: Option<(SteamId, u64, FamilyReceiptStamp)>,
     // Reason only: never keep or expose the expired roster or copy data.
     expired_receipt: Option<(SteamId, u64)>,
@@ -136,10 +167,34 @@ fn remaining(received: FamilyReceiptStamp, now: FamilyReceiptStamp) -> Option<Du
 
 impl FamilyReadout {
     pub(super) fn revoke(&mut self) {
+        self.scope = None;
         self.receipt = None;
+        self.failure = None;
         self.last_refresh = None;
         self.expired_receipt = None;
         self.retry = None;
+    }
+
+    fn sync_scope(&mut self, state: &State) {
+        let next = ReadScope::current(state);
+        let same = self.scope.as_ref().zip(next.as_ref()).is_some_and(|(a,b)| a.same(b));
+        if !same {
+            // Rotation from no credential to a live one, or replacement with
+            // the same owner/epoch, must not leave an old two-minute throttle.
+            self.revoke();
+            self.scope = next;
+        }
+    }
+
+    fn current_failure(&mut self, state: &State, now: FamilyReceiptStamp) -> bool {
+        if self.failure.is_some_and(|stamp| remaining(stamp, now).is_some())
+            && state.family.as_ref().is_some_and(Result::is_err)
+        {
+            true
+        } else {
+            self.failure = None;
+            false
+        }
     }
 
     fn update_retry(&mut self, state: &State, now: FamilyReceiptStamp) {
@@ -168,6 +223,7 @@ impl FamilyReadout {
     /// Dispatch a real LoadFamily only for the same online, non-demo account.
     /// Passive redraws cannot flood a failed request; the user may retry sooner.
     pub(super) fn begin_refresh(&mut self, state: &State, now: FamilyReceiptStamp, manual: bool) -> bool {
+        self.sync_scope(state);
         self.update_retry(state, now);
         let Some(owner) = active_account(state) else { return false };
         let has_current = self.current(state, now).is_some();
@@ -179,7 +235,7 @@ impl FamilyReadout {
             && wait_left(at, now, interval).is_some()) {
             return false;
         }
-        let retry = manual && (state.family.as_ref().is_some_and(Result::is_err)
+        let retry = manual && (self.current_failure(state, now)
             || self.expired_receipt == Some((owner, state.launch_epoch))
             || self.retry.is_some_and(|retry| retry.timed_out));
         // The Settings caller submits LoadFamily synchronously when this
@@ -192,6 +248,7 @@ impl FamilyReadout {
         // counted copy activity are not the result of this refresh. This
         // retires only the settings readout, not the client's launch evidence.
         self.receipt = None;
+        self.failure = None;
         self.last_refresh = Some((owner, state.launch_epoch, now));
         true
     }
@@ -202,6 +259,7 @@ impl FamilyReadout {
     pub(super) fn observe(
         &mut self, state: &State, event: &Event, received: Option<FamilyReceiptStamp>, now: FamilyReceiptStamp,
     ) {
+        self.sync_scope(state);
         let me = active_account(state);
         self.update_retry(state, now);
         // LaunchEpoch retires State.family even when the account and link
@@ -250,26 +308,35 @@ impl FamilyReadout {
             }
             // New failures, missing stamps and unverified content must not
             // fall back to a previously valid receipt or disk cache.
-            self.receipt = received
+            let admitted = received
                 .filter(|stamp| remaining(*stamp, now).is_some())
                 // An already queued reply predating the refresh cannot restore
-                // the previous roster while we wait for an updated snapshot.
+                // the previous roster OR present an old transport error.
                 .filter(|stamp| !self.last_refresh.is_some_and(|(owner, epoch, requested)|
-                    owner == *steam_id && epoch == state.launch_epoch && stamp.monotonic < requested.monotonic))
-                .and_then(|received| {
-                    let snapshot = Snapshot::verified(*steam_id, result.as_ref().ok()?)?;
+                    owner == *steam_id && epoch == state.launch_epoch && stamp.monotonic < requested.monotonic));
+            self.receipt = None;
+            self.failure = None;
+            if let Some(received) = admitted {
+                if result.is_err() && state.family.as_ref().is_some_and(Result::is_err) {
+                    // Keep only generic failure + freshness; never raw text.
+                    self.failure = Some(received);
+                } else if let Some(snapshot) = result.as_ref().ok()
+                    .and_then(|status| Snapshot::verified(*steam_id, status)) {
                     let occupancy_scope = family_guard_scope(state)
                         .filter(FamilyGuardScope::has_connection_identity);
                     let authority=client::family::ScopedValue::new(state, ());
-                    Some(Receipt { owner: *steam_id, epoch: state.launch_epoch, received, snapshot, occupancy_scope, authority })
-                });
-            if self.receipt.is_some() || result.is_err() {
+                    self.receipt = Some(Receipt { owner: *steam_id, epoch: state.launch_epoch,
+                        received, snapshot, occupancy_scope, authority });
+                }
+            }
+            if self.receipt.is_some() || self.failure.is_some() {
                 self.expired_receipt = None;
             }
         }
     }
 
     pub(super) fn rows(&mut self, ctx: &egui::Context, state: &State, now: FamilyReceiptStamp) -> Vec<Row> {
+        self.sync_scope(state);
         self.update_retry(state, now);
         if let Some(retry) = self.retry {
             let status = if let Some(left) = retry.wait(now) {
@@ -294,7 +361,12 @@ impl FamilyReadout {
         }
         let status = if active_account(state).is_none() {
             family_unavailable_reason(state)
-        } else if state.family.as_ref().is_some_and(Result::is_err) {
+        } else if self.current_failure(state, now) {
+            // In-game readers may not perform automatic refreshes, but still
+            // retire even generic old failure status at its real deadline.
+            if let Some(left) = self.failure.and_then(|stamp| remaining(stamp, now)) {
+                ctx.request_repaint_after(left);
+            }
             t!("Could not verify your Steam Family.")
         } else if self.expired_receipt.is_some() {
             t!("Family data expired. Refresh Steam Family to check again.")
@@ -1188,6 +1260,64 @@ mod tests {
             result: Ok(fixture("Original", 7)) }, Some(now), now);
         page.revoke();
         assert!(page.current(&state, now).is_none());
+    }
+
+    #[test]
+    fn w52_family_network_detail_reentry_rotates_throttle_and_only_admits_stamped_failure() {
+        let ctx = egui::Context::default();
+        let start = FamilyReceiptStamp::now();
+        let requested = advance(start, Duration::from_secs(2));
+        let got = advance(requested, Duration::from_secs(1));
+        let retry = advance(requested, MAX_AGE);
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let read = |page: &mut FamilyReadout, state: &State, now| english(|| page.rows(&ctx, state, now));
+        let single = |value: &str| vec![("Family data".to_owned(), value.to_owned())];
+        let fail = || Event::Family { steam_id: 7, result: Err("Synthetic old error".into()) };
+
+        apply(&mut page, &mut state, login(7), None, start);
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 8 }, None, start);
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, start);
+        assert!(!page.begin_refresh(&state, start, false));
+        assert_eq!(read(&mut page, &state, start), single("Connect to Steam to manage your family."));
+        apply(&mut page, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }), None, start);
+        assert_eq!(read(&mut page, &state, start), single("Reconnecting…"));
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, requested);
+        assert!(page.begin_refresh(&state, requested, false));
+        // An unstamped or already queued error did reach the base state, but
+        // is not proof of the visible page's current read.
+        for stamp in [None, Some(start)] {
+            apply(&mut page, &mut state, fail(), stamp, got);
+            assert!(state.family.as_ref().is_some_and(Result::is_err));
+            assert_eq!(read(&mut page, &state, got), single("Not verified for this session"));
+            assert!(!page.begin_refresh(&state, got, false));
+        }
+        apply(&mut page, &mut state, fail(), Some(got), got);
+        assert_eq!(read(&mut page, &state, got), single("Could not verify your Steam Family."));
+        assert!(page.begin_refresh(&state, retry, false));
+        assert_eq!(read(&mut page, &state, retry), single("Not verified for this session"));
+
+        // The first real credential and then a replacement within the same
+        // owner/epoch must each retire the previous presentation/throttle.
+        let first = Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) };
+        let new = advance(retry, Duration::from_millis(1));
+        apply(&mut page, &mut state, first, None, new);
+        assert!(page.begin_refresh(&state, new, false));
+        assert!(!page.begin_refresh(&state, new, false));
+        let next = advance(new, Duration::from_millis(1));
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 7, key: std::sync::Arc::new(()),
+        }, None, next);
+        assert!(page.begin_refresh(&state, next, false));
+        assert_eq!(read(&mut page, &state, next), single("Not verified for this session"));
+        apply(&mut page, &mut state, fail(), Some(got), next);
+        assert_eq!(read(&mut page, &state, next), single("Not verified for this session"));
+        let fresh = advance(next, Duration::from_secs(1));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(FamilyStatus::default()),
+        }, Some(fresh), fresh);
+        assert!(read(&mut page, &state, fresh).contains(&("Steam Family".into(), "Not a member".into())));
+        assert!(!page.begin_refresh(&state, fresh, false));
     }
 
     #[test]

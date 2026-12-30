@@ -301,15 +301,39 @@ fn paint_expanded_steam_achievement(
 
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
+        self.start_at(app_id, unix_seconds());
+    }
+
+    fn start_at(&mut self, app_id: AppId, since: u64) {
         self.retire_active();
         *self = Self { quiet: self.quiet, private: self.private, last_since: self.last_since, ..Self::default() };
         if app_id == 0 {
             return;
         }
-        let since = unix_seconds();
         // The IPC poll reply echoes seconds, not a request ID. Do not accept a
         // previous generation's reply if two starts land in the same second.
         self.stored_since = since;
+        self.last_since = since.max(self.last_since.saturating_add(1));
+        self.session = Some((app_id, self.last_since));
+    }
+
+    /// A renderer replacement is not a new authenticated game launch. Retire
+    /// every old presentation and poll generation but retain the same launch's
+    /// consumed completion identities. Only an actual start admits a new app.
+    pub(super) fn restart_renderer(&mut self, app_id: AppId) {
+        self.restart_renderer_at(app_id, unix_seconds());
+    }
+
+    fn restart_renderer_at(&mut self, app_id: AppId, since: u64) {
+        if app_id == 0 || !self.session.is_some_and(|(id, _)| id == app_id) {
+            // In particular, a renderer arriving after account retirement
+            // cannot recreate the absent achievement session by itself.
+            self.start_at(0, since);
+            return;
+        }
+        self.clear_presentation();
+        self.next_poll = None;
+        self.stored_since = self.stored_since.max(since);
         self.last_since = since.max(self.last_since.saturating_add(1));
         self.session = Some((app_id, self.last_since));
     }
@@ -439,6 +463,12 @@ impl Notifications {
             return;
         }
         for (id, a) in achievements {
+            // The actual producer is a completion-only watch. A locked
+            // snapshot/progress row must not reserve the real unlock's ID or
+            // consume its presentation slot, even if received on this route.
+            if !a.unlocked || (a.unlock_time != 0 && a.unlock_time < since) {
+                continue;
+            }
             if !self.seen.insert(*id) {
                 continue;
             }
@@ -466,7 +496,9 @@ impl Notifications {
             return;
         }
         for a in achievements {
-            if a.unlock_time != 0 && a.unlock_time < self.stored_since { continue; }
+            // Stored receipts carry only confirmed completion, not progress.
+            // Keep the previous generation/dated checks before deduplication.
+            if !a.unlocked || (a.unlock_time != 0 && a.unlock_time < self.stored_since) { continue; }
             match achievement_dedup_key(a) {
                 Some(key) => {
                     let delivery=self.seen_keys.entry(key).or_default();
@@ -805,8 +837,8 @@ mod tests {
         let mut n = Notifications::default();
         n.start(7);
         n.enqueue_stored(7, &[
-            Achievement { name: name.into(), global_percent: 2.0, ..Default::default() },
-            Achievement { name: "Synthetic next unlock".into(), ..Default::default() },
+            Achievement { name: name.into(), global_percent: 2.0, unlocked: true, ..Default::default() },
+            Achievement { name: "Synthetic next unlock".into(), unlocked: true, ..Default::default() },
         ]);
         let now = Instant::now();
         let first_pending = n.queue.front().unwrap().admitted + PENDING_TOAST_TTL;
@@ -859,24 +891,24 @@ mod tests {
         let mut n = Notifications::default();
         n.start(7);
         n.session = Some((7, 1));
-        n.enqueue(7, 1, &[(1, Achievement::default())]);
-        n.enqueue_stored(7, &[Achievement::default()]);
+        n.enqueue(7, 1, &[(1, Achievement { unlocked: true, ..Achievement::default() })]);
+        n.enqueue_stored(7, &[Achievement { unlocked: true, ..Achievement::default() }]);
         let _ = n.advance(Instant::now(), true);
         assert!(n.visible() && n.ready_len() == 2);
         n.set_quiet(true);
-        n.enqueue(7, 1, &[(2, Achievement::default())]);
-        n.enqueue_stored(7, &[Achievement::default()]);
+        n.enqueue(7, 1, &[(2, Achievement { unlocked: true, ..Achievement::default() })]);
+        n.enqueue_stored(7, &[Achievement { unlocked: true, ..Achievement::default() }]);
         assert!(n.queue.is_empty() && !n.visible() && n.active.is_none());
         n.set_quiet(false);
         let (_, since) = n.session.unwrap();
         assert!(since > 1);
-        n.enqueue(7, 1, &[(2, Achievement::default())]);
+        n.enqueue(7, 1, &[(2, Achievement { unlocked: true, ..Achievement::default() })]);
         assert!(n.queue.is_empty());
-        n.enqueue(7, since, &[(3, Achievement::default())]);
+        n.enqueue(7, since, &[(3, Achievement { unlocked: true, ..Achievement::default() })]);
         assert_eq!(n.queue.len(), 1);
         n.set_quiet(true);
         n.start(8);
-        n.enqueue_stored(8, &[Achievement::default()]);
+        n.enqueue_stored(8, &[Achievement { unlocked: true, ..Achievement::default() }]);
         assert!(n.queue.is_empty());
     }
 
@@ -885,7 +917,7 @@ mod tests {
         let mut notices = Notifications::default();
         notices.start(440);
         notices.stored_since = 20;
-        let row = |at| Achievement { name: "Unlocked".into(), unlock_time: at, ..Achievement::default() };
+        let row = |at| Achievement { name: "Unlocked".into(), unlock_time: at, unlocked: true, ..Achievement::default() };
         let now = Instant::now();
         notices.enqueue_stored_at(440, &[row(19)], now, 20);
         notices.enqueue_stored_at(730, &[row(20)], now, 20);
@@ -902,7 +934,7 @@ mod tests {
         let mut notices = Notifications::default();
         notices.start(440);
         let (_, since) = notices.session.unwrap();
-        let unlock = [(42, Achievement::default())];
+        let unlock = [(42, Achievement { unlocked: true, ..Achievement::default() })];
         notices.enqueue(730, since, &unlock);
         notices.enqueue(440, since - 1, &unlock);
         assert!(notices.queue.is_empty());
@@ -982,10 +1014,10 @@ mod tests {
     fn a_zero_app_clears_the_overlay_without_a_polling_session() {
         let mut notices = Notifications::default();
         notices.start(12);
-        notices.enqueue_stored(12, &[Achievement::default()]);
+        notices.enqueue_stored(12, &[Achievement { unlocked: true, ..Achievement::default() }]);
         assert_eq!(notices.queue.len(), 1);
         notices.start(0);
-        notices.enqueue_stored(12, &[Achievement::default()]);
+        notices.enqueue_stored(12, &[Achievement { unlocked: true, ..Achievement::default() }]);
         assert!(notices.session.is_none() && notices.next_poll.is_none() && notices.queue.is_empty());
     }
 
@@ -1008,14 +1040,131 @@ mod tests {
     }
 
     #[test]
+    fn w52_achievement_queue_locked_rows_never_consume_true_completion() {
+        let now = Instant::now();
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let (_, epoch) = n.session.unwrap();
+        let progress = Achievement {
+            name: "Synthetic progress".into(), icon: "current".into(),
+            ..Default::default()
+        };
+        // Repeated progress/locked snapshots have neither a toast nor a
+        // consumed internal key, no matter which completion-shaped input
+        // they accidentally reached. A dated pre-generation receipt is
+        // rejected before consuming the exact same ID as well.
+        n.enqueue_at(7, epoch, &[(17, progress.clone()), (17, progress.clone())], now, 100);
+        n.enqueue_stored_at(7, &[progress.clone(), progress.clone()], now, 100);
+        let stale = Achievement { unlocked: true, unlock_time: 99, ..progress.clone() };
+        n.enqueue_at(7, epoch, &[(17, stale.clone())], now, 100);
+        n.enqueue_stored_at(7, &[stale], now, 100);
+        assert!(n.seen.is_empty() && n.seen_keys.is_empty());
+        assert!(n.queue.is_empty() && n.waiting.is_empty() && n.active.is_none());
+        let completed = Achievement { unlocked: true, unlock_time: 100, ..progress.clone() };
+        n.enqueue_stored_at(7, &[completed.clone()], now, 100);
+        n.enqueue_at(7, epoch, &[(17, completed.clone()), (17, completed.clone())], now, 100);
+        n.enqueue_stored_at(7, &[progress, completed], now, 100);
+        assert_eq!(n.ready_len(), 1);
+        assert_eq!(n.seen.len(), 1);
+        assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
+        let visible = n.active.as_ref().unwrap();
+        assert!(visible.achievement.unlocked);
+        assert_eq!(visible.achievement.icon, "current");
+        assert_eq!(visible.begin_paint_at(now), Some(TOAST_DURATION));
+        assert_eq!(n.advance(now + TOAST_DURATION, true), None);
+    }
+
+    #[test]
+    fn w52_achievement_queue_renderer_restart_retires_cards_but_not_consumed_ids() {
+        let now = Instant::now();
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let (_, epoch) = n.session.unwrap();
+        let first = Achievement { name: "Game A".into(), icon: "A-art".into(),
+            unlocked: true, unlock_time: 100, ..Default::default() };
+        let next = Achievement { name: "Queued A".into(), icon: "A-queued".into(),
+            ..first.clone() };
+        n.enqueue_at(7, epoch, &[(1, first.clone()), (2, next.clone())], now, 100);
+        assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(now), Some(TOAST_DURATION));
+        n.next_poll = Some(now + POLL_INTERVAL);
+        // Same-second renderer connection loss/replacement, not GameStarted.
+        n.restart_renderer_at(7, 100);
+        let (_, retry) = n.session.unwrap();
+        assert!(retry > epoch);
+        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.next_poll.is_none());
+        assert_eq!(n.seen.len(), 2);
+        // A late reply of the retired poll, then an undated stored duplicate
+        // and a new-poll duplicate of the first receipt cannot revive art.
+        n.enqueue_at(7, epoch, &[(3, next.clone())], now, 101);
+        n.enqueue_stored_at(7, &[Achievement { unlock_time: 0, ..first.clone() }], now, 101);
+        n.enqueue_at(7, retry, &[(1, Achievement { unlock_time: retry, ..first.clone() })], now, retry);
+        assert!(n.queue.is_empty());
+        let independent = Achievement { name: "Fresh A".into(), icon: "A-fresh".into(),
+            unlock_time: retry, ..first.clone() };
+        n.enqueue_at(7, retry, &[(3, independent)], now, retry);
+        assert_eq!(n.queue.len(), 1);
+        assert_eq!(n.queue[0].achievement.icon, "A-fresh");
+
+        // A new AppId (or same-App relaunch through start) truly resets
+        // identity. Reused numeric key belongs only to the new game.
+        n.start_at(8, 102);
+        let (_, current) = n.session.unwrap();
+        n.enqueue_at(7, retry, &[(8, next)], now, current);
+        n.enqueue_stored_at(7, &[first.clone()], now, current);
+        assert!(n.queue.is_empty());
+        let b = Achievement { name: "Game B".into(), icon: "B-art".into(),
+            unlock_time: current, ..first };
+        n.enqueue_at(8, current, &[(1, b)], now, current);
+        assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
+        assert_eq!(n.active.as_ref().unwrap().achievement.icon, "B-art");
+        n.start_at(0, 103);
+        n.restart_renderer_at(8, 103);
+        assert!(n.session.is_none() && n.queue.is_empty() && n.active.is_none());
+    }
+
+    #[test]
+    fn w52_achievement_queue_renderer_reconnect_preserves_private_quiet_and_relaunch() {
+        let now = Instant::now();
+        let mut n = Notifications::default();
+        n.set_private(true);
+        n.start_at(7, 100);
+        let (_, epoch) = n.session.unwrap();
+        let row = Achievement { name: "Private A".into(), icon: "private-A".into(),
+            description: "private caption".into(), unlocked: true, ..Default::default() };
+        n.enqueue_stored_at(7, &[row.clone()], now, 100);
+        assert!(n.queue[0].achievement.icon.is_empty());
+        n.restart_renderer_at(7, 100);
+        n.set_private(false);
+        n.enqueue_stored_at(7, &[row.clone()], now, 101);
+        assert!(n.queue.is_empty(), "retired redacted receipt cannot restore its preview");
+        n.set_quiet(true);
+        n.restart_renderer_at(7, 102);
+        assert!(n.quiet);
+        n.enqueue_stored_at(7, &[Achievement { name: "Quiet".into(), ..row.clone() }], now, 102);
+        assert!(n.queue.is_empty());
+        n.set_quiet(false);
+        n.start_at(7, n.last_since.saturating_add(1));
+        let (_, fresh) = n.session.unwrap();
+        assert!(fresh > epoch);
+        let row = Achievement { unlock_time: fresh, ..row };
+        n.enqueue_at(7, epoch, &[(1, row.clone())], now, fresh);
+        assert!(n.queue.is_empty());
+        n.enqueue_at(7, fresh, &[(1, row)], now, fresh);
+        assert_eq!(n.queue.len(), 1);
+        assert_eq!(n.queue[0].achievement.icon, "private-A");
+    }
+
+    #[test]
     fn stored_and_polled_unlocks_deduplicate_across_the_session() {
         let mut n = Notifications::default();
         n.start(440);
         let (_, since) = n.session.unwrap();
 
-        let first = Achievement { name: "First Blood".into(), ..Achievement::default() };
-        let first_dirty = Achievement { name: "  first\nblood  ".into(), ..Achievement::default() };
-        let second = Achievement { name: "Legend".into(), ..Achievement::default() };
+        let first = Achievement { name: "First Blood".into(), unlocked: true, ..Achievement::default() };
+        let first_dirty = Achievement { name: "  first\nblood  ".into(), unlocked: true, ..Achievement::default() };
+        let second = Achievement { name: "Legend".into(), unlocked: true, ..Achievement::default() };
 
         // Stored unlock followed by duplicate stored and polled unlock queues once.
         n.enqueue_stored(440, &[first.clone(), first_dirty.clone()]);
@@ -1057,7 +1206,7 @@ mod tests {
         assert_eq!(n.waiting.len(),2);
         n.start(8);
         assert!(n.waiting.is_empty()&&n.queue.is_empty());
-        n.enqueue(7,since,&[(11,Achievement::default())]);
+        n.enqueue(7,since,&[(11,Achievement { unlocked: true, ..Achievement::default() })]);
         assert!(n.queue.is_empty());
     }
 
@@ -1071,9 +1220,9 @@ mod tests {
         n.set_quiet(true);n.set_quiet(false);
         let (_,second)=n.session.unwrap();
         assert!(initial<first&&first<second);
-        n.enqueue(7,first,&[(7,Achievement::default())]);
+        n.enqueue(7,first,&[(7,Achievement { unlocked: true, ..Achievement::default() })]);
         assert!(n.queue.is_empty());
-        for id in 1..=5 { n.enqueue(7,second,&[(id,Achievement::default())]); }
+        for id in 1..=5 { n.enqueue(7,second,&[(id,Achievement { unlocked: true, ..Achievement::default() })]); }
         assert_eq!(n.queue.len(),3);
         assert_eq!(n.waiting.len(),2);
         n.set_quiet(true);
@@ -1084,7 +1233,7 @@ mod tests {
     fn privacy_mode_redacts_achievement_and_chat_previews_deterministically() {
         let mut n = Notifications::default();
         n.start(570);
-        let secret = Achievement { name: "Secret Boss".into(), icon: "https://example.invalid/boss.png".into(), ..Achievement::default() };
+        let secret = Achievement { name: "Secret Boss".into(), icon: "https://example.invalid/boss.png".into(), unlocked: true, ..Achievement::default() };
         n.enqueue_stored(570, &[secret.clone()]);
         let ctx = egui::Context::default();
         n.update(true, &ctx);
@@ -1129,7 +1278,7 @@ mod tests {
         let mut n = Notifications::default();
         n.start(100);
         for i in 0..(MAX_QUEUED_TOASTS + 20) {
-            n.enqueue_stored(100, &[Achievement { name: format!("Ach {i}"), ..Achievement::default() }]);
+            n.enqueue_stored(100, &[Achievement { name: format!("Ach {i}"), unlocked: true, ..Achievement::default() }]);
         }
         assert_eq!(n.queue.len(), MAX_QUEUED_TOASTS);
 
@@ -1150,6 +1299,7 @@ mod tests {
             description: "Synthetic private description".into(),
             icon: "synthetic-icon".into(),
             global_percent: 1.25,
+            unlocked: true,
             ..Default::default()
         };
         assert!(matches!(notices.steam_achievement_kind(&first),
@@ -1254,7 +1404,7 @@ mod tests {
             let theme = Theme::aurora();
             let mut notices = Notifications::default();
             notices.start(7);
-            notices.enqueue_stored(7, &[Achievement { name: name.into(), description: "Jeu terminé".into(), ..Default::default() }]);
+            notices.enqueue_stored(7, &[Achievement { name: name.into(), description: "Jeu terminé".into(), unlocked: true, ..Default::default() }]);
             let _ = notices.advance(Instant::now(), true);
             notices.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
             // The same physical aperture at two logical scales; use real fonts
@@ -1317,7 +1467,7 @@ mod tests {
             let mut notices = Notifications::default();
             notices.start(7);
             notices.enqueue_stored(7, &[Achievement {
-                name: title.into(), description: description.into(), ..Default::default()
+                name: title.into(), description: description.into(), unlocked: true, ..Default::default()
             }]);
             let _ = notices.advance(Instant::now(), true);
             notices.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
@@ -1382,6 +1532,7 @@ mod tests {
                 name: "Golden Path".into(),
                 description: "Solve the mountain door".into(),
                 global_percent: 4.2,
+                unlocked: true,
                 ..Achievement::default()
             }],
         );

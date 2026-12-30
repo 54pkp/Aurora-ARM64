@@ -3467,6 +3467,10 @@ fn exact_cal_device<T:PartialEq>(snap:&client::DetectionSnapshot, expected:&T,
     if pads.next().is_some(){return None;}
     CalDevice::from_pad(pad)
 }
+/// An explicit user selection only. Do not turn a missing selection into the first pad.
+pub(super) fn overview_requested_endpoint(bp: &BigPicture) -> Option<&NativeEndpoint> {
+    bp.settings.layout.native_endpoint.as_ref()
+}
 /// Same exact selected source as the native editor; no poll, implicit
 /// fallback to a different endpoint, configuration write or new capability.
 pub(super) fn overview_selected_endpoint(bp:&BigPicture, observed:&client::DetectionSnapshot)->Option<NativeEndpoint>{
@@ -4100,7 +4104,7 @@ impl OverviewCatalogOrigin {
 
 /// A focus/scroll return only; never authorizes a layout save.
 struct CatalogOpener {
-    choice: BindingChoice,
+    item: Item,
     visit: Visit,
     login: (u64, u64),
     tab: usize,
@@ -4346,6 +4350,7 @@ pub(in crate::bigpicture) struct Picker {
     private_set_edit: Option<PrivateSetEdit>,
     private_save: Option<personal_save::Pending>,
     private_set_return: Option<PrivateSetOperation>,
+    private_return_drain: bool,
     private_set_status: Option<&'static str>,
 }
 
@@ -4962,6 +4967,7 @@ impl Picker {
         self.virtual_menu_paint = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
+        self.private_return_drain = false;
         if matches!(view, View::R5(_)) {
             if self.rear_scope().is_some() {
                 self.r5_editor_transition = true;
@@ -5064,6 +5070,7 @@ impl Picker {
     }
 
     fn retire_device_inputs(&mut self) {
+        self.retire_catalog_device_preview();
         self.displayed = None;
         self.displayed_request = None;
         self.catalog_search.finish(false);
@@ -5131,16 +5138,16 @@ impl Picker {
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
-            || (self.private_set_return == Some(PrivateSetOperation::LegacyStartup)
-                && self.displayed != Some(self.epoch)) {
+            || (self.private_set_return.is_some() && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
         }
         if self.view == View::Closed {
             return false;
         }
-        if self.private_set_return == Some(PrivateSetOperation::LegacyStartup) {
+        if self.view == View::Browse && self.private_set_return.is_some() {
             self.private_set_return = None;
+            self.private_return_drain = false;
         }
         if self.view == View::Templates && self.catalog_search.editing() {
             self.catalog_search.finish(false);
@@ -6625,8 +6632,9 @@ fn draw_steam_configurator_editor(
         }
     }
     if let Some(tab) = tab_change.unique() {
-        if picker.private_set_return == Some(PrivateSetOperation::LegacyStartup) {
+        if picker.private_set_return.is_some() {
             picker.private_set_return = None;
+            picker.private_return_drain = false;
         }
         picker.steam_nav_tab = Some(tab);
         picker.steam_section = section_for_nav_tab(tab);
@@ -6988,7 +6996,14 @@ fn draw_steam_configurator_editor(
                         parent:set.name.clone(),layer:None,control});
                     if picker.private_set_return.as_ref()==Some(&op){
                         picker.private_set_return=None;
+                        picker.private_return_drain=true;
+                        bp.focus.take_press();
+                        bp.focus.suppress_drawer_pointer();
                         restore_template_focus(bp,row_key("prim",idx));
+                        let actual=cfg_paint::BindingRowControlLayout::compute(
+                            layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS),cs).primary_btn;
+                        summary_reveal(bp,actual,top,body_clip,cs);
+                        ui.ctx().request_repaint();
                     }
                     let (primary,gear)=paint_binding_glyph(bp,&mut y,idx,Some(glyph),label,&value,false);
                     if (primary||gear)&&!bp.focus.moved{
@@ -7021,6 +7036,18 @@ fn draw_steam_configurator_editor(
                     ui.ctx().request_repaint();
                     return view.height();
                 }
+            }
+            if matches!(&picker.private_set_return,Some(PrivateSetOperation::Author(action_set_editor::Operation::Ordinary{layer:None,..})))
+                && !matches!(&shown,DisplayState::Checking)
+            {
+                // Same set/control cannot be proved by the current source.
+                // Never redirect to a different binding with the same label.
+                picker.private_set_return=None;
+                picker.private_return_drain=true;
+                bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
+                restore_template_focus(bp,Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
+                ui.ctx().request_repaint();
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Back Grip Buttons"));
@@ -7501,10 +7528,38 @@ fn draw_steam_configurator_editor(
                 y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, message);
             }
             let can_manage = private_rows.is_some() && private_set_surface(bp, ui, f, scope);
-            let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|
-                (PrivateSetOperation::Rename(key.clone()), summary_caption(title),true)).collect::<Vec<_>>()).unwrap_or_default();
-            let author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default().into_iter()
-                .map(|(op,label,enabled)|(PrivateSetOperation::Author(op),label,enabled));
+            let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|{
+                let label=summary_caption(title);
+                let label=if rows.iter().filter(|(_,name)|summary_caption(name)==label).count()>1{
+                    format!("{label} ({key})")
+                }else{label};
+                (PrivateSetOperation::Rename(key.clone()),label,true)
+            }).collect::<Vec<_>>()).unwrap_or_default();
+            let author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default();
+            if !matches!(&display,DisplayState::Checking) {
+                let return_op=picker.private_set_return.clone();
+                let resolved=match return_op.as_ref(){
+                    Some(PrivateSetOperation::Author(op)) if can_manage=>
+                        op.return_target(&author_rows).map(PrivateSetOperation::Author),
+                    Some(PrivateSetOperation::Rename(key)) if can_manage=>
+                        if manage_rows.iter().filter(|(op,_,enabled)|*enabled&&matches!(op,PrivateSetOperation::Rename(actual) if actual==key)).count()==1{
+                            return_op.clone()
+                        }else{Some(PrivateSetOperation::Add)},
+                    Some(PrivateSetOperation::Add) if can_manage=>return_op.clone(),
+                    _=>None,
+                };
+                if matches!(return_op,Some(PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_)|PrivateSetOperation::Add)){
+                    picker.private_set_return=resolved;
+                    if picker.private_set_return.is_none(){
+                        picker.private_return_drain=true;
+                        bp.focus.take_press();
+                        bp.focus.suppress_drawer_pointer();
+                        restore_template_focus(bp,Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            let author_rows=author_rows.into_iter().map(|(op,label,enabled)|(PrivateSetOperation::Author(op),label,enabled));
             let operations = std::iter::once((PrivateSetOperation::Add, t!("Add Action Set").to_owned(),true))
                 .chain(manage_rows).chain(author_rows);
             for (i, (op, label, enabled)) in operations.enumerate() {
@@ -7520,12 +7575,21 @@ fn draw_steam_configurator_editor(
                 }else{base_card.height()};
                 let card=Rect::from_min_size(base_card.min,vec2(base_card.width(),height));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-                let action_id = if let PrivateSetOperation::Author(author)=&op{
-                    Id::unique(("bp-private-author", scope.owner,id,scope.opened,epoch,author.stable_id()))
-                }else{row_key("private-set",i)};
-                if can_manage && picker.private_set_return.as_ref() == Some(&op) {
+                let action_id = match &op{
+                    PrivateSetOperation::Author(author)=>
+                        Id::unique(("bp-private-author", scope.owner,id,scope.opened,epoch,author.stable_id())),
+                    PrivateSetOperation::Rename(key)=>
+                        Id::unique(("bp-private-rename-set",scope.owner,id,scope.opened,epoch,key)),
+                    _=>row_key("private-set",i),
+                };
+                if can_manage && enabled && picker.private_set_return.as_ref() == Some(&op) {
                     picker.private_set_return = None;
+                    picker.private_return_drain=true;
+                    bp.focus.take_press();
+                    bp.focus.suppress_drawer_pointer();
                     restore_template_focus(bp, action_id);
+                    summary_reveal(bp,controls.inline_action_btn,top,body_clip,cs);
+                    ui.ctx().request_repaint();
                 }
                 let hit = (can_manage&&enabled).then(|| bp.focus.item(ui, action_id, controls.inline_action_btn, body_clip, Place::Page));
                 let focused = hit.as_ref().is_some_and(|hit| hit.focused);
@@ -7751,7 +7815,11 @@ fn draw_steam_choose_config(
         opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
     let personal_restored = picker.return_personal_catalog.take().filter(|opener|
         opener.current(scope, catalog_login(f), picker.catalog_search.revision));
-    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, opener.scroll))
+    let (restored_row, catalog_scroll) = restored.as_ref()
+        .map_or((None, 0.0), |opener| opener.return_position(&picker.selection.items));
+    // A removed, ambiguous or replaced record returns to the tab header,
+    // not to the scroll position and focus of a different row.
+    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, catalog_scroll))
         .or_else(|| template_restored.as_ref().map(|opener| (0, opener.scroll)))
         .or_else(|| personal_restored.as_ref().map(|opener| (opener.tab, opener.scroll)));
     let top = if let Some((tab, position)) = restore_scroll {
@@ -8030,7 +8098,7 @@ fn draw_steam_choose_config(
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,&value,None);
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision,
                 active_tab, community_browse::choice_key(&item.choice)));
-            if (restored.as_ref().is_some_and(|opener| opener.choice == item.choice)
+            if (restored_row == Some(idx)
                 || personal_restored.as_ref().is_some_and(|opener|
                     opener.target == PersonalReturnTarget::Catalog(item.choice.clone())))
                 && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1
@@ -8190,7 +8258,7 @@ fn draw_steam_choose_config(
         picker.return_from_undo = false;
         if exact_catalog_index(&picker.selection.items, &selected).is_some_and(|index| picker.selection.select(index)) {
             picker.catalog_opener = picker.selection.preview.as_ref().map(|item| CatalogOpener {
-                choice: item.choice.clone(),
+                item: item.clone(),
                 visit: scope,
                 login: catalog_login(f),
                 tab: active_tab,
@@ -10004,8 +10072,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 if finish{
                     let opener=match edit.op{
-                        PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{parent,..})=>
-                            PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent}),
+                        PrivateSetOperation::Author(author)=>
+                            PrivateSetOperation::Author(author.after_saved(&edit.source.document)),
                         op=>op,
                     };
                     picker.switch(View::Browse);picker.private_set_return=Some(opener);
@@ -10093,7 +10161,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let before = picker.epoch;
     let read_only_scope = super::controller_view::live_origin(bp, ui, f, id);
-    let sampled_roster = editor_input_roster(&client::poll_controllers());
+    let sampled_snapshot=client::poll_controllers();
+    let pad_neutral=(bp.pads==0||!sampled_snapshot.controllers.is_empty())
+        && command_editor::face_neutral(sampled_snapshot.controllers.iter().map(|pad|(pad.live.raw_buttons,pad.live.buttons)));
+    let sampled_roster = editor_input_roster(&sampled_snapshot);
     let devices_changed = picker.sync_device_roster(bp.pads, sampled_roster);
     let input_frame = ui.ctx().cumulative_frame_nr();
     if devices_changed {
@@ -10166,6 +10237,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let mut ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
+    // An author return is focus-only until the real current row has been
+    // resolved and the old face/keyboard/contact input has drained. A fresh
+    // B still follows Picker::back, independently of this confirm gate.
+    let author_return=matches!(&picker.private_set_return,
+        Some(PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_)|PrivateSetOperation::Add));
+    if picker.view==View::Browse && (author_return||picker.private_return_drain){
+        if author_return && !uses_full_steam_editor(bp,ui,f) {
+            picker.private_set_return=None;
+            picker.private_return_drain=true;
+        }
+        let (neutral,_)=command_editor::raw_neutral(ui,pad_neutral);
+        ready=false;
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        if !author_return && neutral && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(){
+            picker.private_return_drain=false;
+            ui.ctx().request_repaint();
+        }else{
+            // Bounded repaint while the real pending/held return drains;
+            // no synthetic press or scroll target can grant activation.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+        }
+    }
     let personal_view = matches!(picker.view, View::TemplatePreview(_) | View::PersonalTemplates);
     let wants_personal_display = matches!(picker.view, View::PersonalTemplates)
         || matches!(picker.view, View::TemplatePreview(template) if snapshot_template_supported(template));
@@ -10550,7 +10644,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
                 let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
                 let actual_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
-                let action_allowed=draft.allow_pass(actual_pass);
+                let (neutral,repeating)=command_editor::raw_neutral(ui,pad_neutral);
+                let action_allowed=draft.allow_pass(actual_pass,neutral,repeating);
                 if !action_allowed { bp.focus.take_press(); }
                 match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,
                     selected_row,s,owner,review.origin.id(scope,epoch),false){
@@ -11332,7 +11427,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if let Some(record) = result {
                                 if let Some(opener) = picker.catalog_opener.take() {
                                     picker.personal_catalog_opener = Some(PersonalCatalogOpener {
-                                        target: PersonalReturnTarget::Catalog(opener.choice), visit: opener.visit,
+                                        target: PersonalReturnTarget::Catalog(opener.item.choice), visit: opener.visit,
                                         login: opener.login, tab: opener.tab, search_revision: picker.catalog_search.revision,
                                         scroll: opener.scroll,
                                     });
@@ -14523,6 +14618,23 @@ mod tests {
     }
 
     #[test]
+    fn w52_private_author_back_consumes_unpainted_return_but_fresh_back_can_leave(){
+        let op=PrivateSetOperation::Author(action_set_editor::Operation::RenameLayer{
+            parent:"fixture-parent".into(),key:"fixture-layer".into()});
+        let mut picker=Picker{view:View::Browse,epoch:5,displayed:None,
+            private_set_return:Some(op.clone()),private_return_drain:true,..Default::default()};
+        picker.selection.undo=Some(BindingChoice::Auto);
+        assert!(picker.back());
+        assert!(picker.view==View::Browse);
+        assert_eq!(picker.private_set_return,Some(op));
+        picker.displayed=Some(picker.epoch);
+        assert!(picker.back());
+        assert!(picker.view==View::Closed);
+        assert!(picker.private_set_return.is_none()&&!picker.private_return_drain);
+        assert_eq!(picker.selection.undo,Some(BindingChoice::Auto));
+    }
+
+    #[test]
     fn w52_action_set_return_key_is_focus_only_and_rejects_changed_source() {
         let visit = Visit { owner: 7, game: 42, opened: 3 };
         let root = Path::new("synthetic-root");
@@ -14669,12 +14781,12 @@ mod tests {
         replaced.5 = Some(4);
         assert!(!review.matches(visit, login, &first.choice, Some(&replaced)));
         assert!(!review.matches(Visit { opened: 10, ..visit }, login, &first.choice, Some(&review.device)));
-        let mut picker = Picker { view: View::CachedCommunity, catalog_opener: Some(CatalogOpener { choice:first.choice.clone(), visit, login, tab:3, scroll:240.0 }),
+        let mut picker = Picker { view: View::CachedCommunity, catalog_opener: Some(CatalogOpener { item:first.clone(), visit, login, tab:3, scroll:240.0 }),
             community_review: Some(review), ..Default::default() };
         assert!(picker.back() && picker.catalog_refresh_pending);
         assert!(picker.community_review.is_none());
         let opener = picker.return_catalog.take().unwrap();
-        assert_eq!(opener.choice, first.choice);
+        assert_eq!(opener.item.choice, first.choice);
         assert!(opener.current(visit, login));
         assert_eq!((opener.tab, opener.scroll), (3, 240.0));
     }
@@ -15071,7 +15183,8 @@ mod tests {
     }
 
     fn test_catalog_opener(choice: BindingChoice) -> CatalogOpener {
-        CatalogOpener { choice, visit: Visit { owner: 7, game: 42, opened: 3 },
+        CatalogOpener { item: Item { choice, title: "Same title".into(), kind: "fixture".into() },
+            visit: Visit { owner: 7, game: 42, opened: 3 },
             login: (8, 9), tab: 1, scroll: 240.0 }
     }
 
@@ -15103,7 +15216,7 @@ mod tests {
         assert!(p.selection.preview.is_none() && p.selection.undo.is_none());
         assert!(p.back() && p.view == View::Templates);
         let opener = p.return_catalog.take().unwrap();
-        assert_eq!(opener.choice, chosen);
+        assert_eq!(opener.item.choice, chosen);
         assert_eq!((opener.tab, opener.scroll), (1, 240.0));
         assert_eq!(p.catalog_search.query, "same");
         assert!(opener.current(visit, (8, 9)));
@@ -15160,7 +15273,7 @@ mod tests {
         assert!(!p.cached_preview_matches(Some(&changed)));
         assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
         assert!(p.document.is_none() && p.preview_origin.is_none());
-        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(choice));
+        assert_eq!(p.return_catalog.map(|opener| opener.item.choice), Some(choice));
     }
 
     #[test]
@@ -15236,7 +15349,7 @@ mod tests {
         assert!(p.cached_community_preview(visit, login).is_none() && p.selection.preview.is_none());
         assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
         let opener = p.return_catalog.as_ref().unwrap();
-        assert_eq!((&opener.choice, opener.tab, opener.scroll), (&choice, 3, 240.0));
+        assert_eq!((&opener.item.choice, opener.tab, opener.scroll), (&choice, 3, 240.0));
         assert!(opener.current(visit, login) && !opener.current(Visit { game: 43, ..visit }, login));
     }
 
@@ -15275,7 +15388,7 @@ mod tests {
         p.pending = Some(rx);
         assert!(p.back() && p.view == View::Templates);
         assert_eq!(p.choose_tab, 3);
-        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(BindingChoice::Community(41)));
+        assert_eq!(p.return_catalog.map(|opener| opener.item.choice), Some(BindingChoice::Community(41)));
         assert!(tx.send(Reply::Checked(true)).is_err());
     }
 

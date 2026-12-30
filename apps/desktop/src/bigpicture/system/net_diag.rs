@@ -440,6 +440,33 @@ pub(crate) struct WifiNetworkDetails {
     pub(crate) proxy: HttpProxyState,
 }
 
+// Pure readback host address ranking, shared by the scoped Wi-Fi producer
+// and display. A useful local address is not a connectivity result.
+// DNS and default-route gateway still have their own validation.
+pub(crate) fn ipv4_host_rank(value: &str) -> Option<u8> {
+    let (literal, prefix) = if let Some((literal, bits)) = value.split_once('/') {
+        if !bits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (literal, Some(bits.parse::<u8>().ok().filter(|&bits| bits <= 32)?))
+    } else {
+        (value, None)
+    };
+    let ip = literal.parse::<std::net::Ipv4Addr>().ok()?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return None;
+    }
+    // A prefix can establish a directed broadcast; /31 and /32 have no
+    // such host slot. Do not infer a subnet from a bare address.
+    if let Some(bits @ 0..=30) = prefix {
+        let host_mask = u32::MAX >> bits;
+        if u32::from(ip) & host_mask == host_mask {
+            return None;
+        }
+    }
+    Some(u8::from(!ip.is_link_local()))
+}
+
 /// NetworkManager's per-device, per-family reachability, not a transport
 /// route, saved Wi-Fi preference, or Steam session assertion.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -530,18 +557,30 @@ impl WifiRouteWitness {
             && self.default4 == closing.default4 && self.default6 == closing.default6
     }
 
-    pub(super) fn stable_reachability(&self, closing: &Self, ipv6: &WifiIpv6Readback) -> WifiReachability {
+    pub(super) fn stable_reachability(&self, closing: &Self,
+        detail: &WifiConnectionDetail, ipv6: &WifiIpv6Readback) -> WifiReachability {
         if self.ap.is_none() || !self.same_routes(closing) || self.connectivity != closing.connectivity {
             return WifiReachability::Unknown;
         }
-        // Positive reachability without the corresponding IP config object
-        // is contradictory. Do not borrow the other address family's proof.
+        // The same actual address family must prove both a usable address and
+        // the sampled NM connectivity. The bare config object can persist
+        // with no address or link-local-only DHCP after a transition. A
+        // positive v4 result must never borrow v6's valid address, or vice
+        // versa. Preserve explicit negative observations and unknowns.
         let mut values = self.connectivity;
-        for (value, present) in values.iter_mut().zip([self.ip4.is_some(), self.ip6.is_some()]) {
+        let v4 = ipv4_host_rank(&detail.ip4_address);
+        let v6 = ipv6.address.and_then(|(ip,bits)|
+            (bits<=128).then(|| ipv6_scope_rank(ip)).flatten());
+        let usable = [self.ip4.is_some() && v4.is_some(), self.ip6.is_some() && v6.is_some()];
+        for (value, present) in values.iter_mut().zip(usable) {
             if !present && matches!(*value, Some(2..=4)) { *value = None; }
         }
-        // A link-local or ULA-only IPv6 receipt is meaningful local evidence,
-        // but cannot independently prove globally scoped Internet access.
+        // Link-local IPv4 or link-local/ULA-only IPv6 are real local
+        // addresses, not independent evidence of full Internet reachability.
+        // A non-link-local private IPv4 is perfectly valid behind NAT;
+        // the actual per-interface NM observation (not a gateway guess)
+        // is still required. Do not infer reachability from default4/6.
+        if values[0] == Some(4) && v4 != Some(1) { values[0] = None; }
         if values[1] == Some(4) && !ipv6.has_global_address() { values[1] = None; }
         WifiReachability::classify(values)
     }
@@ -1452,31 +1491,6 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
         ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_unspecified())
     }
 
-    // Only IP4.ADDRESS uses this ranking; DNS and gateway still have their
-    // own validation. A useful local address is not a connectivity result.
-    fn ipv4_host_rank(value: &str) -> Option<u8> {
-        let (literal, prefix) = if let Some((literal, bits)) = value.split_once('/') {
-            if !bits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (literal, Some(bits.parse::<u8>().ok().filter(|&bits| bits <= 32)?))
-        } else {
-            (value, None)
-        };
-        let ip = literal.parse::<std::net::Ipv4Addr>().ok()?;
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
-            return None;
-        }
-        // A prefix can establish a directed broadcast; /31 and /32 have no
-        // such host slot. Do not infer a subnet from a bare address.
-        if let Some(bits @ 0..=30) = prefix {
-            let host_mask = u32::MAX >> bits;
-            if u32::from(ip) & host_mask == host_mask {
-                return None;
-            }
-        }
-        Some(u8::from(!ip.is_link_local()))
-    }
 
     fn ipv6(value: &str, device: &str) -> Option<std::net::Ipv6Addr> {
         let (literal, zone) = value.split_once('%').map_or((value, None), |(ip, zone)| (ip, Some(zone)));
@@ -2220,6 +2234,42 @@ IP4.DNS[2]:8.8.8.8
             assert_eq!(sample.routes.gateway4, "192.0.2.1");
             assert_eq!(sample.routes.dns, ["192.0.2.53"]);
         }
+    }
+
+    #[test]
+    fn w52_wifi_reachability_requires_usable_same_family_address_before_aggregation(){
+        use WifiReachability::*;
+        let witness=|connectivity|WifiRouteWitness{ap:Some("fixture-ap".into()),
+            ip4:Some("fixture-ip4".into()),ip6:Some("fixture-ip6".into()),
+            default4:false,default6:false,connectivity};
+        let v6=|ip:&str|WifiIpv6Readback{address:Some((ip.parse().unwrap(),64)),gateway:None};
+        let unknown6=WifiIpv6Readback::default();
+        let check=|value,ip4:&str,ip6:&WifiIpv6Readback|{
+            let w=witness(value);
+            let detail=WifiConnectionDetail{device:"wlan-fixture".into(),ip4_address:ip4.into(),..Default::default()};
+            w.stable_reachability(&w,&detail,ip6)
+        };
+        for invalid in ["","0.0.0.0/0","127.0.0.1/8","239.0.0.1/24","192.0.2.255/24","192.0.2.2/33"]{
+            assert_eq!(check([Some(4),Some(0)],invalid,&v6("2001:db8::2")),Unknown);
+            assert_eq!(check([Some(4),Some(3)],invalid,&v6("2001:db8::2")),Limited);
+            assert_eq!(check([Some(2),Some(0)],invalid,&v6("2001:db8::2")),Unknown);
+            assert_eq!(check([Some(3),Some(0)],invalid,&unknown6),Unknown);
+            assert_eq!(check([Some(0),Some(4)],invalid,&v6("2001:db8::2")),Full);
+        }
+        assert_eq!(check([Some(4),Some(0)],"169.254.2.9/16",&unknown6),Unknown);
+        assert_eq!(check([Some(3),Some(0)],"169.254.2.9/16",&unknown6),Limited);
+        assert_eq!(check([Some(4),Some(0)],"10.8.0.9/24",&unknown6),Full);
+        assert_eq!(check([Some(0),Some(4)],"10.8.0.9/24",&v6("fe80::2")),Unknown);
+        assert_eq!(check([Some(0),Some(4)],"10.8.0.9/24",&v6("fd00::2")),Unknown);
+        assert_eq!(check([Some(0),Some(4)],"10.8.0.9/24",&v6("::")),Unknown);
+        assert_eq!(check([Some(0),Some(3)],"",&v6("fe80::2")),Limited);
+        assert_eq!(check([Some(1),Some(1)],"",&unknown6),NoInternet);
+        assert_eq!(check([Some(1),Some(0)],"",&unknown6),Unknown);
+        let detail=WifiConnectionDetail{device:"wlan-fixture".into(),ip4_address:"192.0.2.41/24".into(),..Default::default()};
+        let old=witness([Some(4),Some(0)]);
+        assert_eq!(old.stable_reachability(&witness([Some(3),Some(0)]),&detail,&unknown6),Unknown);
+        let mut replaced=old.clone();replaced.ip4=Some("replacement-ip4".into());
+        assert_eq!(old.stable_reachability(&replaced,&detail,&unknown6),Unknown);
     }
 
     #[test]

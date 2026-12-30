@@ -3019,9 +3019,17 @@ mod chrome_footer_material_tests {
         super::install_chrome_footer_test_fonts(&ctx);
         for cell_size in [vec2(8.0,9.0), vec2(42.0,30.0)] {
             let cell=Rect::from_min_size(pos2(20.0,20.0),cell_size);
-            for (pct,charging,full,checks,bolts) in [
-                (80,true,true,2,0), (100,true,false,0,1),
-                (100,false,true,0,0), (101,true,true,0,0),
+            for (pct,charging,full,checks,bolts,fill) in [
+                // Observed stopped (e.g. a charge limit) is not Full and
+                // does not claim the green charge/bolt indicator.
+                (80,false,false,0,0,Some(SpPalette::HIGH_EMPHASIS)),
+                (80,true,true,2,0,Some(SpPalette::PLAY_GREEN)),
+                (100,true,false,0,1,Some(SpPalette::PLAY_GREEN)),
+                (100,false,true,0,0,Some(SpPalette::HIGH_EMPHASIS)),
+                (4,false,false,0,0,Some(SpPalette::DESTRUCTIVE_RED)),
+                (15,false,false,0,0,Some(SpPalette::BATTERY_LOW_YELLOW)),
+                (4,true,false,0,1,Some(SpPalette::PLAY_GREEN)),
+                (101,true,true,0,0,None),
             ] {
                 let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(bounds), ..Default::default() }, |ui| {
                     let p=ui.painter().with_clip_rect(cell);
@@ -3038,6 +3046,18 @@ mod chrome_footer_material_tests {
                 assert!(shapes.iter().all(|shape|!matches!(&shape.shape,
                     egui::Shape::Rect(r) if !cell.contains_rect(r.rect))));
                 assert_eq!(shapes.is_empty(),pct>100);
+                if let Some(fill)=fill {
+                    // The inner energy fill is an actual rectangle with no
+                    // outline, distinct from the stroke/cap and overlaid glyph.
+                    assert!(shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(r) if r.fill==fill && r.rect.is_positive()
+                            && r.rect.center().x < cell.center().x
+                            && cell.contains_rect(r.rect) && r.stroke.is_empty())));
+                    if !charging && fill != SpPalette::PLAY_GREEN {
+                        assert!(!shapes.iter().any(|shape|matches!(&shape.shape,
+                            egui::Shape::Rect(r) if r.fill==SpPalette::PLAY_GREEN)));
+                    }
+                }
             }
         }
         let cell=Rect::from_min_size(pos2(20.0,10.0),vec2(130.0,42.0));

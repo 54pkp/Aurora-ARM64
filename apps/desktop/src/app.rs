@@ -3098,6 +3098,7 @@ fn new_group_message(
 
 pub struct Toast {
     kind: ToastKind,
+    replay_output: Option<String>,
     pub title: String,
     pub body: String,
     pub until: f64,
@@ -3120,7 +3121,7 @@ impl Toast {
         } else {
             details()
         };
-        Self { kind, title, body, until: Self::deadline(now) }
+        Self { replay_output: None, kind, title, body, until: Self::deadline(now) }
     }
 
     pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
@@ -3163,6 +3164,14 @@ impl Toast {
         }
     }
 
+    // The job key already binds owner, game, instance and login. The source
+    // itself belongs to the verified asset, not the currently painted card.
+    pub(crate) fn replay_source_matches(&self, scope: Option<&crate::bigpicture::system::recording::RecordingScope>) -> bool {
+        self.replay_feedback_key().is_none_or(|key| scope.is_some_and(|scope|
+            key.account == scope.account && key.app_id == scope.app_id && key.session == scope.session
+                && !scope.output.is_empty() && self.replay_output.as_deref() == Some(scope.output.as_str())))
+    }
+
     #[cfg(test)]
     fn refresh_visible(queue: &mut Vec<Self>, policy: PopupPolicy, newly_private: bool, screenshots_allowed: bool) {
         Self::refresh_visible_with(queue, |_| policy, newly_private, screenshots_allowed);
@@ -3191,37 +3200,60 @@ impl Toast {
 
     #[cfg(test)]
     pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn scoped_screenshot_for_test(owner: model::SteamId, epoch: u64,
         login_generation: u64, launch: std::time::Instant, receipt: ScreenshotNoticeReceipt,
         title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
+        Self { replay_output: None, kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
             owner, app: 12, epoch, login_generation, launch, receipt,
         }), title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn download_complete_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn replay_feedback_for_test(key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_replay_queued_card_only_survives_its_verified_output() {
+    use crate::bigpicture::system::recording::RecordingScope as Scope;
+    let source = Scope { account: 11, app_id: 22, session: 33, output: "fixture-A".into() };
+    let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+    let mut card = Toast::replay_feedback_for_test(key, "fixture", "", 10.0);
+    assert!(!card.replay_source_matches(Some(&source))); // missing original proof
+    card.replay_output = Some(source.output.clone());
+    assert!(card.replay_source_matches(Some(&source)));
+    assert!(!card.replay_source_matches(None));
+    let next = Scope { output: "fixture-B".into(), ..source.clone() };
+    for other in [&next, &Scope { session: 34, ..source.clone() },
+        &Scope { app_id: 23, ..source.clone() }, &Scope { account: 12, ..source.clone() }] {
+        assert!(!card.replay_source_matches(Some(other)));
+    }
+    let mut queue = vec![card, Toast::feedback_for_test("unrelated", "", 10.0)];
+    queue.retain(|toast| toast.replay_source_matches(Some(&next)));
+    queue.retain(|toast| toast.replay_source_matches(Some(&source)));
+    assert_eq!(queue.len(), 1); // A -> B -> A cannot revive A's retired card
+    assert_eq!(queue[0].title, "unrelated");
 }
 
 // The event FIFO may cross a login boundary before either renderer paints.
@@ -4460,7 +4492,7 @@ mod popup_policy_tests {
         assert!(!make_policy(account(7)(capture)).allows_sound(capture));
         assert!(make_policy(account(8)(capture)).allows(capture));
 
-        let toast = |kind| Toast { kind, title: String::new(), body: String::new(), until: 5.0 };
+        let toast = |kind| Toast { replay_output: None, kind, title: String::new(), body: String::new(), until: 5.0 };
         let mut shown = vec![toast(replay), toast(capture), toast(ToastKind::Screenshot { saved: true })];
         Toast::refresh_visible_with(&mut shown, |kind| {
             account(7)(kind).map(|key| make_policy(Some(key))).unwrap_or(global)
@@ -6892,6 +6924,15 @@ impl SteamApp {
             && proof.current(&self.state, self.qam_identity_epochs().0, covered || self.replay_feedback_covered(), false))
     }
 
+    // Status-only: using the existing verified in-memory publication avoids
+    // opening or rehashing clip files from a menu paint.
+    pub(crate) fn verified_hud_replay_ms(&self, scope: &crate::bigpicture::system::recording::RecordingScope, job: u64) -> Option<u64> {
+        let proof = self.replay_navigation.as_ref()?;
+        (proof.asset.job_id == job && &proof.asset.scope == scope
+            && proof.current(&self.state, self.qam_identity_epochs().0, self.replay_feedback_covered(), true))
+            .then_some(proof.asset.duration_ms)
+    }
+
     fn replay_popup_allowed(&self, proof: &ReplayNavigationProof) -> bool {
         let Some(key) = self.notification_app_owner().and_then(|o| AppNotificationKey::new(o, proof.key.app_id))
             else { return false; };
@@ -6936,7 +6977,14 @@ impl SteamApp {
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.bigpicture
             .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
-        self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
+        let replay_output = match kind {
+            ToastKind::ReplayFeedback(key) => {
+                let Some(proof) = self.replay_navigation.as_ref().filter(|proof| proof.key == key) else { return };
+                Some(proof.asset.scope.output.clone())
+            }
+            _ => None,
+        };
+        self.toasts.push(Toast { kind, replay_output, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
     fn chat_notice_common_clear(&self) -> bool {
@@ -7016,8 +7064,11 @@ impl SteamApp {
         let covered = self.replay_feedback_covered();
         let state = &self.state;
         crate::bigpicture::ReplayExitNotice::retire_if_blocked(&mut self.replay_exit_notice, state, covered);
+        let launch = state.playing.map(|id| (state.steam_id, id, state.playing_revision));
+        let target = self.recording_ui.target(launch);
         self.toasts.retain(|toast| {
-            toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered))
+            toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered)
+                && (state.playing.is_none() || toast.replay_source_matches(target)))
         });
         // Do not allow old proof to revive after a private cover, reconnect,
         // re-login or different launch, even when no toast remains visible.

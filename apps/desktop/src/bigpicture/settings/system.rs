@@ -123,6 +123,225 @@ struct AudioProbeSnapshot {
     graph: Option<AudioGraph>,
     edit: Option<AudioEditOutcome>,
     invalidates: bool,
+    game_ceiling: Option<u8>,
+}
+
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[derive(Clone)]
+pub(in crate::bigpicture) struct GameAudioChoice {
+    pub key: String,
+    pub label: String,
+    pub selected: bool,
+    pub current: bool,
+    pub enabled: bool,
+    ticket: AudioTicket,
+    request: SettingsAudioRequest,
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl GameAudioChoice {
+    pub fn stamp(&self) -> (u64,u64) { (self.ticket.visit,self.ticket.request) }
+    pub fn same_choice(&self, other:&Self) -> bool {
+        self.ticket==other.ticket && self.key==other.key
+            && self.request.target==other.request.target && self.request.edit==other.request.edit
+    }
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn game_audio_choices(snap:&SettingsAudioSnapshot,kind:SettingsAudioKind,ticket:AudioTicket,ceiling:u8,
+    managed_ready:bool,fallback:&str)->Option<Vec<GameAudioChoice>> {
+    let current=snap.current(kind)?;
+    let policy=snap.policy.as_ref()?;
+    let index=SettingsRoutePolicy::index(kind)?;
+    let ready=managed_ready&&policy.includes(&current.target)
+        &&(kind!=SettingsAudioKind::Input||snap.captures_idle==Some(true));
+    let label=|node:&SettingsAudioNode|super::super::quick_access::qam_friendly_output_label(&node.label,fallback);
+    let current_label=label(current);
+        let configured=policy.configured[index].as_deref();
+        let mut choices=Vec::new();
+        let follow=SettingsAudioRequest {target:current.target.clone(),edit:SettingsAudioEdit::FollowDefault {
+            policy:policy.clone(),ceiling,input_mute:current.mute}};
+        choices.push(GameAudioChoice{key:"route:default".into(),label:format!("{} ({})",t!("Default"),current_label),
+            selected:configured.is_none(),current:false,enabled:ready && configured.is_some()
+                && follow.clear_default_if_fresh(snap).is_some(),ticket,request:follow});
+        let mut nodes=snap.nodes.iter().filter(|n|n.target.kind==kind && n.target.serial>0
+            && !n.target.name.is_empty()&&policy.includes(&n.target)).collect::<Vec<_>>();
+        nodes.sort_by_key(|n|n.target.menu_key());
+        if nodes.windows(2).any(|pair|pair[0].target.menu_key()==pair[1].target.menu_key()){
+            return None;
+        }
+        let labels=nodes.iter().map(|node|label(node)).collect::<Vec<_>>();
+        for (i,node) in nodes.iter().enumerate() {
+            let duplicate=labels.iter().filter(|name|name.as_str()==labels[i].as_str()).count()>1;
+            let ordinal=duplicate.then(||labels[..=i].iter().filter(|name|name.as_str()==labels[i].as_str()).count());
+            let selected=configured==Some(node.target.name.as_str());
+            let request=SettingsAudioRequest{target:node.target.clone(),edit:SettingsAudioEdit::Pin{
+                previous:Some(current.target.clone()),policy:policy.clone(),ceiling,input_mute:node.mute}};
+            choices.push(GameAudioChoice{key:node.target.menu_key(),label:audio_route_display(&labels[i],ordinal),
+                selected,current:node.target==current.target,
+                enabled:ready && !selected && request.command_if_fresh(snap).is_some(),
+                ticket,request});
+        }
+    Some(choices)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(in crate::bigpicture) struct GameAudioView {
+    pub choices: Vec<GameAudioChoice>,
+    pub current: String,
+    pub reason: &'static str,
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Default)]
+pub(in crate::bigpicture) struct GameAudioReadback {
+    readback: SettingsAudioReadback,
+    invocation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl GameAudioReadback {
+    pub fn begin(&mut self, invocation:std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.retire();
+        self.invocation=Some(invocation);
+    }
+    pub fn retire(&mut self) {
+        self.readback.retire();
+        self.invocation=None;
+    }
+    fn live(&self)->bool {
+        self.invocation.as_ref().is_some_and(|lease|lease.load(std::sync::atomic::Ordering::Acquire))
+    }
+    // This is deliberately not a Settings page visit. Only the contained,
+    // independently admitted QAM child can hold this readback and its lease.
+    pub fn view(&mut self,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
+        direction: super::super::steam_ui::qam::quick_settings::AudioDirection)->GameAudioView {
+        use super::super::steam_ui::qam::quick_settings::AudioDirection;
+        use std::sync::atomic::Ordering;
+        let empty=|reason|GameAudioView { choices:Vec::new(),current:t!("Unknown").into(),reason };
+        if !self.live() || !bp.in_game_normal_play() || f.app.demo || f.app.exiting {
+            self.retire();return empty(t!("Unavailable"));
+        }
+        let now=Instant::now();
+        self.readback.observe_visit(AudioVisitKey::current(bp,f,ctx),ctx.cumulative_frame_nr(),now);
+        if let Some(edit)=self.readback.poll() {
+            f.actions.push(Action::Toast(audio_feedback_text(audio_edit_feedback(edit,|_,_| AudioFeedback::Unconfirmed))));
+        }
+        let busy=AUDIO_SETTINGS_PENDING.load(Ordering::Acquire)||settings_managed_audio_busy(bp);
+        let cached=Some(bp.sys_status.controls.settings_output_generation());
+        let joined=self.readback.fresh(now).and_then(|s|s.graph.as_ref().map(|g|(s,g)))
+            .is_some_and(|(s,g)|g.verified.current(SettingsAudioKind::Output).is_some_and(|node|
+                bp.sys_status.controls.settings_output_matches(node,g.output_port(&node.target),
+                    g.output_epoch,s.ticket.output_generation,now)));
+        let observed=self.readback.fresh(now).and_then(|s|
+            s.graph.as_ref()?.verified.current(SettingsAudioKind::Input).map(|n|(s.observed_at,n)))
+            .filter(|_|!busy);
+        let reads=bp.system.request_settings_audio(ctx,!busy,!joined,observed,&bp.sys_status.controls);
+        let generation=reads.map(|r|r.output_generation);
+        let waiting=reads.is_some_and(|r|r.waiting_before);
+        let coherent=settings_audio_generation_matches(self.readback.fresh(now).map(|s|s.ticket),cached,generation);
+        let output_join=coherent && joined && reads.is_some_and(|r|r.output_projection_current);
+        if !busy && self.readback.needs_coherent_probe(now,waiting,!output_join)
+            && let Some(ticket)=self.readback.issue_with_output_generation(now,generation) {
+            let (tx,rx)=std::sync::mpsc::channel();
+            self.readback.rx=Some(rx);
+            let ctx=ctx.clone();
+            let invocation=self.invocation.clone().unwrap();
+            let visit=self.readback.visit.as_ref().unwrap().live.clone();
+            f.app._rt.spawn(async move {
+                if !invocation.load(Ordering::Acquire)||!visit.load(Ordering::Acquire){return;}
+                let ceiling=audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct;
+                let sample=settings_audio_sample().await;
+                if !invocation.load(Ordering::Acquire)||!visit.load(Ordering::Acquire){return;}
+                let mut packet=AudioProbeSnapshot::new(ticket,sample,None);
+                packet.game_ceiling=Some(ceiling);
+                if packet.graph.is_none(){packet.invalidates=true;}
+                let _=tx.send(packet);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            });
+        }
+        ctx.request_repaint_after(self.readback.repaint_in(now));
+        let Some(packet)=self.readback.fresh(now) else {
+            return empty(if busy {t!("Applying audio change…")}else if self.readback.rx.is_some(){t!("Checking audio devices…")}else{t!("Audio backend unavailable")});
+        };
+        let Some(graph)=packet.graph.as_ref() else{return empty(t!("Audio backend unavailable"));};
+        let kind=match direction{AudioDirection::Input=>SettingsAudioKind::Input,AudioDirection::Output=>SettingsAudioKind::Output};
+        let snap=&graph.verified;
+        let Some(current)=snap.current(kind) else{return empty(t!("No verified audio device"));};
+        let label=|node:&SettingsAudioNode|super::super::quick_access::qam_friendly_output_label(&node.label,direction.gain_label());
+        let current_label=label(current);
+        let Some(policy)=snap.policy.as_ref() else{return GameAudioView{current:current_label,..empty(t!("Unavailable"))};};
+        let Some(ceiling)=packet.game_ceiling else{return empty(t!("Checking audio devices…"));};
+        let managed=match direction {
+            AudioDirection::Output=>output_join && settings_master_volume_available(bp.sys_status.can_set_volume,bp.sys_status.volume_percent,Some(current)),
+            AudioDirection::Input=>coherent && reads.is_some_and(|r|r.mixer_projection_current)
+                && bp.sys_status.can_set_mic && bp.sys_status.controls.mic_source_id.is_some()
+                && bp.sys_status.controls.settings_mic_source_matches(current)
+                && bp.sys_status.controls.mic_volume_pct.is_some() && bp.sys_status.controls.mic_muted.is_some()
+                && current.volume.is_some() && current.mute.is_some(),
+        };
+        let capture_idle=kind!=SettingsAudioKind::Input || snap.captures_idle==Some(true);
+        let ready=!busy && managed && capture_idle && policy.includes(&current.target);
+        let Some(choices)=game_audio_choices(snap,kind,packet.ticket,ceiling,ready,direction.gain_label()) else{
+            return GameAudioView{current:current_label,..empty(t!("Unavailable"))};
+        };
+        let reason=if busy{t!("Applying audio change…")}else if !capture_idle{
+            t!("Input selection is unavailable while capture is active or unverified.")
+        }else if !ready{t!("Read-only")}else{""};
+        GameAudioView{choices,current:current_label,reason}
+    }
+    pub fn submit(&mut self,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,choice:GameAudioChoice)->bool {
+        use std::sync::atomic::Ordering;
+        if !choice.enabled||!self.live()||!bp.in_game_normal_play()||f.app.demo||f.app.exiting
+            ||settings_managed_audio_busy(bp){return false;}
+        let now=Instant::now();
+        let Some(packet)=self.readback.fresh(now).filter(|s|s.ticket==choice.ticket) else{return false;};
+        let Some(graph)=packet.graph.as_ref() else{return false;};
+        let request=choice.request;
+        let snap=&graph.verified;
+        let expected=graph.routes.clone();
+        let clear=matches!(request.edit,SettingsAudioEdit::FollowDefault{..});
+        if (if clear{request.clear_default_if_fresh(snap).is_none()}else{request.command_if_fresh(snap).is_none()}){return false;}
+        let generation=Some(bp.sys_status.controls.settings_output_generation());
+        if packet.ticket.output_generation!=generation{return false;}
+        let output_guard=if request.target.kind==SettingsAudioKind::Output {
+            let Some(current)=snap.current(SettingsAudioKind::Output) else{return false;};
+            let Some(epoch)=graph.output_epoch else{return false;};
+            let Some(current_port)=graph.output_port(&current.target) else{return false;};
+            let Some(requested_port)=graph.output_port(&request.target) else{return false;};
+            if !bp.sys_status.can_set_volume||!bp.sys_status.controls.settings_output_matches(current,Some(current_port),Some(epoch),
+                packet.ticket.output_generation,now){return false;}
+            let Some(lease)=bp.sys_status.controls.settings_output_lease()else{return false;};
+            Some(SettingsOutputWriteGuard{epoch,lease,current:current.target.clone(),current_port:current_port.clone(),
+                requested:request.target.clone(),requested_port:requested_port.clone()})
+        }else{
+            let Some(current)=snap.current(SettingsAudioKind::Input)else{return false;};
+            if snap.captures_idle!=Some(true)||!bp.sys_status.can_set_mic
+                ||!bp.sys_status.controls.settings_mic_source_matches(current)
+                ||bp.sys_status.controls.mic_muted.is_none()||bp.sys_status.controls.mic_volume_pct.is_none(){return false;}
+            None
+        };
+        let Some(visit)=self.readback.visit.as_ref().map(|v|v.live.clone())else{return false;};
+        let Some(invocation)=self.invocation.clone()else{return false;};
+        if AUDIO_SETTINGS_PENDING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return false;}
+        let pending=AudioSettingsPending;
+        let Some(ticket)=self.readback.issue_with_output_generation(now,generation)else{return false;};
+        // Never retain a pre-write graph as authority for a second request.
+        self.readback.snapshot=None;
+        let (tx,rx)=std::sync::mpsc::channel();self.readback.rx=Some(rx);
+        let ctx=ctx.clone();
+        let wake=current_wake_epoch();
+        let deadline=now+AUDIO_EXPIRES;
+        f.app._rt.spawn(async move {
+            let sample=settings_audio_execute(&request,&expected,&visit,output_guard.as_ref(),Some((invocation.as_ref(),wake,deadline))).await
+                .map_err(|_|AudioSampleError::Unavailable);
+            let edit=if sample.is_ok(){AudioEditOutcome::Confirmed{preferred_sink:None,dock:None}}else{AudioEditOutcome::Unconfirmed};
+            let mut packet=AudioProbeSnapshot::new(ticket,sample,Some(edit));
+            if invocation.load(Ordering::Acquire)&&visit.load(Ordering::Acquire){
+                packet.game_ceiling=Some(audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct);
+                let _=tx.send(packet);
+            }
+            drop(pending);ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        true
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -310,7 +529,7 @@ impl AudioProbeSnapshot {
             Ok(SampledAudio { observed_at, graph }) => (observed_at, Some(graph)),
             Err(_) => (Instant::now(), None),
         };
-        Self { ticket, observed_at, graph, edit, invalidates }
+        Self { ticket, observed_at, graph, edit, invalidates, game_ceiling: None }
     }
 }
 
@@ -2205,6 +2424,37 @@ mod w50_audio_node_and_mixer_readback {
             "Settings\n └─ Default Configured Devices:", (2,3), &snapshot);
         assert!(snapshot.policy.is_some());
         snapshot
+    }
+
+    #[test]
+    fn w52_game_qam_audio_choices_exact_direction_capture_and_disconnect() {
+        let mut snap=graph();
+        let now=Instant::now();
+        let ticket=AudioTicket{visit:7,request:9,started_at:now,output_generation:Some(2)};
+        let output=game_audio_choices(&snap,SettingsAudioKind::Output,ticket,100,true,"Output").unwrap();
+        let input=game_audio_choices(&snap,SettingsAudioKind::Input,ticket,100,true,"Input").unwrap();
+        for (choices,kind) in [(&output,SettingsAudioKind::Output),(&input,SettingsAudioKind::Input)] {
+            assert_eq!(choices.len(),2);
+            assert!(choices[0].selected&&!choices[0].enabled);
+            assert!(choices[1].current&&choices[1].enabled);
+            assert!(choices.iter().all(|c|c.request.target.kind==kind&&c.stamp()==(7,9)));
+            assert_ne!(choices[1].key,choices[1].request.target.name);
+            assert!(matches!(&choices[1].request.edit,SettingsAudioEdit::Pin{..}));
+        }
+        for capture in [None,Some(false)] {
+            snap.captures_idle=capture;
+            let choices=game_audio_choices(&snap,SettingsAudioKind::Input,ticket,100,true,"Input").unwrap();
+            assert!(choices.iter().all(|c|!c.enabled));
+            assert!(game_audio_choices(&snap,SettingsAudioKind::Output,ticket,100,true,"Output").unwrap()[1].enabled);
+        }
+        snap.captures_idle=Some(true);
+        let read_only=game_audio_choices(&snap,SettingsAudioKind::Input,ticket,100,false,"Input").unwrap();
+        assert!(read_only.iter().all(|c|!c.enabled));
+        let newer=game_audio_choices(&snap,SettingsAudioKind::Input,AudioTicket{request:10,..ticket},100,true,"Input").unwrap();
+        assert!(!input[1].same_choice(&newer[1]));
+        snap.nodes.retain(|node|node.target.kind!=SettingsAudioKind::Input);
+        assert!(game_audio_choices(&snap,SettingsAudioKind::Input,ticket,100,true,"Input").is_none());
+        assert!(game_audio_choices(&snap,SettingsAudioKind::Output,ticket,100,true,"Output").is_some());
     }
 
     fn selector(snap: &SettingsAudioSnapshot, kind: SettingsAudioKind, ready: bool, why: &str,
@@ -7353,10 +7603,14 @@ impl AudioRouteIdentity {
 async fn settings_audio_execute(
     request: &SettingsAudioRequest, expected: &AudioRouteIdentity, visit_live: &std::sync::atomic::AtomicBool,
     output_guard:Option<&SettingsOutputWriteGuard>,
+    game_invocation: Option<(&std::sync::atomic::AtomicBool,u64,Instant)>,
 ) -> Result<SampledAudio, ()> {
     use std::sync::atomic::Ordering;
+    let live = || visit_live.load(Ordering::Acquire)
+        && game_invocation.is_none_or(|(lease,wake,deadline)|lease.load(Ordering::Acquire)
+            && current_wake_epoch()==wake&&Instant::now()<deadline);
     let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
-    if !visit_live.load(Ordering::Acquire) { return Err(()); }
+    if !live() { return Err(()); }
     let before = settings_audio_sample().await.map_err(|_| ())?;
     if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
@@ -7369,7 +7623,7 @@ async fn settings_audio_execute(
     if cookie != expected.server.cookie
         || [sink, source] != [expected.names[0].as_deref(), expected.names[1].as_deref()]
         || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino))
-        || !visit_live.load(Ordering::Acquire) {
+        || !live() {
         return Err(());
     }
     if let SettingsAudioEdit::Pin { policy, ceiling, .. }
@@ -7381,7 +7635,7 @@ async fn settings_audio_execute(
     // One write, no fallback to another namespace, no replay on timeout. A
     // separate CLI connection cannot make the preceding check an atomic CAS;
     // the successful receipt always requires matching server/object readback.
-    if !visit_live.load(Ordering::Acquire) { return Err(()); }
+    if !live() { return Err(()); }
     if let Some(clear_args) = clear_args {
         let SettingsAudioEdit::FollowDefault { policy, ceiling, .. } = &request.edit else { return Err(()); };
         let (runtime, socket) = settings_wire_peer(expected.server).ok_or(())?;
@@ -7398,7 +7652,7 @@ async fn settings_audio_execute(
             || request.target.kind == SettingsAudioKind::Output
                 && audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct < *ceiling
             || output_guard.is_some_and(|guard|!guard.epoch_current())
-            || !visit_live.load(Ordering::Acquire) { return Err(()); }
+            || !live() { return Err(()); }
         settings_wire_snapshot_tool(&runtime,"/usr/bin/wpctl",&clear_args,64*1024).await.ok_or(())?;
         if settings_wire_peer(expected.server) != Some((runtime,socket))
             || settings_wpctl_stamp() != policy.clear_binary() { return Err(()); }
@@ -7412,16 +7666,30 @@ async fn settings_audio_execute(
             if cookie!=expected.server.cookie
                 || [sink,source]!=[expected.names[0].as_deref(),expected.names[1].as_deref()]
                 || settings_audio_peer().as_ref()!=Some(&(peer.clone(),dev,ino))
-                || !guard.matches_raw(&raw) || !visit_live.load(Ordering::Acquire) {return Err(());}
+                || !guard.matches_raw(&raw) || !live() {return Err(());}
         }
         let args = args.ok_or(())?;
+        if game_invocation.is_some() && request.target.kind == SettingsAudioKind::Input {
+            // The game-side input direction is particularly sensitive:
+            // verify capture-idle, exact selected source and mute again at
+            // the final read boundary before the only route command.
+            let last = settings_audio_sample().await.map_err(|_| ())?;
+            if last.graph.routes != *expected
+                || request.command_if_fresh(&last.graph.verified).as_ref() != Some(&args)
+                || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino))
+                || !live() { return Err(()); }
+            if let SettingsAudioEdit::Pin { policy, .. } = &request.edit {
+                if settings_wire_peer(expected.server).map(|(_, s)| s) != Some(policy.socket) { return Err(()); }
+            }
+        }
+        if !live() { return Err(()); }
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         settings_audio_pactl(&peer, &refs).await.ok_or(())?;
     }
     for attempt in 0..5 {
-        if !visit_live.load(Ordering::Acquire) { return Err(()); }
+        if !live() { return Err(()); }
         let after = settings_audio_sample().await.map_err(|_| ())?;
-        if after.graph.routes.server != expected.server || !visit_live.load(Ordering::Acquire) { return Err(()); }
+        if after.graph.routes.server != expected.server || !live() { return Err(()); }
         if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
             && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
             return Ok(after);
@@ -7482,7 +7750,7 @@ fn submit_settings_audio(
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref()).await.map_err(|_| AudioSampleError::Unavailable);
+            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref(),None).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);
@@ -7741,8 +8009,7 @@ mod w19_audio_freshness_tests {
                 output_ports:Vec::new(),output_epoch:None,
                 verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None, policy: None },
                 bt_cards,
-            }),
-        }
+            }), game_ceiling: None }
     }
 
     #[test]
@@ -7823,8 +8090,7 @@ mod w19_audio_freshness_tests {
         stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()), dock: None });
         assert!(state.accept(later, stale).is_none());
         assert!(state.accept(later, AudioProbeSnapshot {
-            ticket: a, observed_at: later, graph: None, edit: Some(AudioEditOutcome::Unconfirmed), invalidates: true,
-        }).is_none());
+            ticket: a, observed_at: later, graph: None, edit: Some(AudioEditOutcome::Unconfirmed), invalidates: true, game_ceiling: None }).is_none());
         let current = state.fresh(later).unwrap().graph.as_ref().unwrap();
         assert_eq!(current.routes.server, server(2));
         assert!(current.bt_cards.is_empty());
@@ -7839,7 +8105,7 @@ mod w19_audio_freshness_tests {
         state.accept(t, packet(a, t, server(1), true));
         let later = t + Duration::from_secs(2);
         let b = state.issue(later).unwrap();
-        state.accept(later, AudioProbeSnapshot { ticket: b, observed_at: later, graph: None, edit: None, invalidates: false });
+        state.accept(later, AudioProbeSnapshot { ticket: b, observed_at: later, graph: None, edit: None, invalidates: false, game_ceiling: None });
         assert_eq!(state.fresh(later).unwrap().observed_at, t);
         let expired = t + Duration::from_secs(6);
         assert!(state.needs_probe(expired));
@@ -7901,7 +8167,7 @@ mod w19_audio_freshness_tests {
         state.accept(t, packet(a, t, server(1), true));
         let now = t + Duration::from_secs(2);
         let b = state.issue(now).unwrap();
-        state.accept(now, AudioProbeSnapshot { ticket: b, observed_at: now, graph: None, edit: None, invalidates: true });
+        state.accept(now, AudioProbeSnapshot { ticket: b, observed_at: now, graph: None, edit: None, invalidates: true, game_ceiling: None });
         assert!(state.fresh(now).is_none());
         assert!(state.needs_probe(now));
     }

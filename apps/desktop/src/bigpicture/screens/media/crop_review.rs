@@ -510,6 +510,7 @@ pub(super) fn begin(
     let worker_permit = Arc::clone(&permit);
     let stage = work(f.app, ui.ctx(), move || source.read(worker_permit))
         .map_or_else(Stage::Error, Stage::Reading);
+    bp.media.remember_asset_return(key.login, key.visit);
     let state = Modal {
         key, instance, return_focus: origin, stage, permit,
         fence: MediaD01KeyFence::default(), shown_as: None, seen_review: None,
@@ -636,9 +637,28 @@ fn terminal_close_allowed(ready: bool, pass: usize, discard: bool, just_arrived:
     ready && pass == 0 && !discard && !just_arrived
 }
 
-fn close(bp: &mut BigPicture, ui: &Ui, target: Id) {
-    bp.media.trim_child_return_edge = true;
-    bp.media.pending_focus = Some(target);
+// Preserve the opened asset and its scroll position, not just its old button.
+pub(super) fn restore_opener(g: &mut Gallery, origin: Option<Id>) -> Id {
+    g.trim_child_return_edge = true;
+    g.step = 0;
+    g.page_step = 0;
+    g.select_index = None;
+    let target = match origin {
+        Some(original) if !g.schedule_player_asset_return() => original,
+        Some(_) => shot_focus_id(), // neutral until the anchored scan resolves
+        None => {
+            g.asset_return = None;
+            g.asset_return_pending = false;
+            g.steam_shelf_return = None;
+            shot_focus_id()
+        }
+    };
+    g.pending_focus = Some(target);
+    target
+}
+
+fn close(bp: &mut BigPicture, ui: &Ui, origin: Option<Id>) {
+    let target = restore_opener(&mut bp.media, origin);
     restore_focus(&mut bp.focus, target);
     bp.focus.take_press();
     ui.ctx().request_repaint();
@@ -649,8 +669,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     // No positive action, repaint liveness or feedback for a vanished owner,
     // changed root/tab/source, another visit, or a non-input-owned frame.
     if !modal.current(&bp.media, f.app, page, bp.page_focus_epoch) || !window_live(ui) {
-        close(bp, ui, shot_focus_id());
+        close(bp, ui, None);
         return true;
+    }
+    // The in-memory row can outlive the file. Never retain the old editable
+    // pixels; an already-issued save still owns its real terminal receipt.
+    if matches!(&modal.stage, Stage::Reading(_) | Stage::Edit { .. } | Stage::Previewing(_)
+        | Stage::Review { .. } | Stage::Adjusting(_))
+        && !bp.media.album.as_ref().is_some_and(Album::current_screenshot_preview)
+    {
+        modal.permit.revoke();
+        modal.stage = Stage::Error(CropError::Stale);
+        modal.seen_review = None;
+        modal.shown_as = None;
+        restore_focus(&mut bp.focus, modal.action("cancel"));
+        bp.focus.take_press();
     }
     if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
         && !matches!(&modal.stage, Stage::Saving(save) if save.cancel_requested)
@@ -665,7 +698,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         Some(Poll::Saved) => {
             bp.media.refresh = true;
             f.app.toast(f.now, t!("Cropped copy saved"), "");
-            close(bp, ui, modal.return_focus);
+            close(bp, ui, Some(modal.return_focus));
             return true;
         }
         Some(Poll::Changed | Poll::SavedAfterCancel) => {
@@ -686,7 +719,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     let scale = super::super::steam_views_scale(bp, ui, f)
         .min(area.width() / 765.0).min(area.height() / 470.0);
     if !area.is_positive() || !scale.is_finite() || scale <= 0.0 {
-        close(bp, ui, modal.return_focus);
+        close(bp, ui, Some(modal.return_focus));
         return true;
     }
     let target = Rect::from_center_size(area.center(), vec2(745.0, 450.0) * scale);
@@ -900,13 +933,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
             ui.ctx().request_repaint();
             return true;
         }
-        close(bp, ui, modal.return_focus);
+        close(bp, ui, Some(modal.return_focus));
         return true;
     }
     if adjust || positive {
         bp.focus.take_press();
         if !modal.current(&bp.media, f.app, page, bp.page_focus_epoch) {
-            close(bp, ui, shot_focus_id());
+            close(bp, ui, None);
             return true;
         }
         let old = std::mem::replace(&mut modal.stage, Stage::Error(CropError::Cancelled));

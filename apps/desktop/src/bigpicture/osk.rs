@@ -4431,12 +4431,13 @@ fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &
     let live_high_contrast = ctx.data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    let scale_pct = ctx
-        .data(|d| {
-            d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
-                .map(|prefs| prefs.sanitized().scale_pct)
-        })
-        .unwrap_or(state.prefs.scale_pct);
+    let scale_pct = if state.preview_only {
+        // A preview is isolated: never size its local preset from another owner.
+        state.prefs.scale_pct
+    } else {
+        ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+            .map(|prefs| prefs.sanitized().scale_pct)).unwrap_or(state.prefs.scale_pct)
+    };
     let preferred=if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
         steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
     } else {
@@ -4496,6 +4497,46 @@ impl OskState {
         steam_extra_pages
     }
 
+    fn measure_search_dock(&self,ctx:&egui::Context,screen:Rect,host_scale:f32,anchor:Rect)
+        ->(Rect,Option<Rect>,bool)
+    {
+        let metrics=SteamOskGeometry::measure(effective_steam_osk_scale(ctx,screen,host_scale,self),self);
+        let top=metrics.search_dock_top(screen,self,anchor);
+        let shell=metrics.panel(screen,top);
+        (shell,search_field_outside_shell(screen,anchor,shell,top),top)
+    }
+
+    /// Search body draws before the expanded header and OSK. Its reserved
+    /// header band has the same vertical extent as the actual search cell
+    /// (the right indicator cluster only changes that cell's width).
+    /// Reuse the real dock and relocated field geometry. Reserve a complete
+    /// horizontal result band, not a fake hit under either panel or field.
+    /// This is only layout: the actual header still owns its field and the
+    /// subsequent current-frame dock receipt; no input authority is issued.
+    pub(super) fn search_results_band(&mut self,ctx:&egui::Context,screen:Rect,host_scale:f32,
+        header_band:Rect)->Option<Rect>
+    {
+        if !is_steam_skin(ctx)||!screen.is_finite()||!screen.is_positive()
+            ||!header_band.is_finite()||!header_band.is_positive()||self.cancel_owner
+        {return None;}
+        // Same existing idempotent overlay preparation as the real header.
+        // Never use an earlier field_rect/foreign avoid_rect to pick the dock.
+        self.prepare_overlay_preferences(ctx);
+        let (shell,field,top)=self.measure_search_dock(ctx,screen,host_scale,header_band);
+        let shell=shell.intersect(screen);
+        if !shell.is_finite()||!shell.is_positive(){return None;}
+        let mut band=screen;
+        if top {
+            band.min.y=shell.bottom().max(field.map_or(shell.bottom(),|r|r.bottom()));
+        }else{
+            band.max.y=shell.top();
+            if let Some(field)=field.filter(|r|*r!=header_band.intersect(screen)){
+                band.max.y=band.bottom().min(field.top());
+            }
+        }
+        Some(band.intersect(screen))
+    }
+
     pub(super) fn prepare_search_field(&mut self, ctx: &egui::Context, screen: Rect,
         host_scale: f32, anchor: Rect) -> Option<Rect> {
         self.search_dock_frame = None;
@@ -4507,10 +4548,7 @@ impl OskState {
         // adjusted field is then the one real owner's rect; do not feed it
         // back into the dock choice during this same frame.
         self.field_rect = Some(anchor);
-        let metrics = SteamOskGeometry::measure(
-            effective_steam_osk_scale(ctx, screen, host_scale, self), self);
-        let top = metrics.search_dock_top(screen, self, anchor);
-        let field = search_field_outside_shell(screen, anchor, metrics.panel(screen, top), top);
+        let (_,field,top)=self.measure_search_dock(ctx,screen,host_scale,anchor);
         self.field_rect = field;
         self.search_dock_frame = Some(SearchDockFrame {
             frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), screen, field, top,
@@ -5342,20 +5380,36 @@ pub(super) fn paint_theme_preview(
     local.key_hover_haptics = false;
     local.trigger_clicks = false;
     state.apply_preferences(local);
-    let s = fit_steam_osk_height(screen, scale, &state);
+    // Choose the real overlay scale against its viewport, not the smaller
+    // preview aperture; the native geometry applies the OSK preference once.
+    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, &state);
+    let s = fit_steam_osk_height(screen, overlay_s, &state);
     let g = SteamOskGeometry::measure(s, &state);
-    let panel = g.panel(screen, false);
-    if !screen.contains_rect(panel) { return None; }
-    let mut picked = None;
-    let mut scratch = OskPassScratch::default();
-    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(screen));
-    child.set_clip_rect(screen.intersect(ui.clip_rect()));
-    let actions = draw_panel(&mut state, &mut child, t, s, screen, panel, false,
-        g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
-        OskInput::default(), None, [false; 2], false, false, false, None, None,
-        &mut picked, &mut scratch);
-    debug_assert!(actions.is_empty() && picked.is_none());
-    Some(panel)
+    // Five interactive rows have a minimum height. When the full native grid
+    // cannot fit even at minimum scale, shrink its PAINT only, including Done.
+    // No live key geometry or hit target is changed or made interactive.
+    let factor = (screen.height() / g.total).min(1.0);
+    if !factor.is_finite() || factor <= 0.0 { return None; }
+    let (source, tr) = if factor < 1.0 {
+        (Rect::from_min_size(egui::Pos2::ZERO, vec2(screen.width()/factor, g.total)),
+            egui::emath::TSTransform::new(screen.min.to_vec2(), factor))
+    } else { (screen, egui::emath::TSTransform::IDENTITY) };
+    if !source.is_finite() || !source.is_positive() { return None; }
+    let panel = g.panel(source, false);
+    let clip = tr.inverse().mul_rect(screen.intersect(ui.clip_rect())).intersect(source);
+    let mut render = |ui: &mut Ui| {
+        let mut picked = None;
+        let mut scratch = OskPassScratch::default();
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(source));
+        child.set_clip_rect(clip);
+        let actions = draw_panel(&mut state, &mut child, t, s, source, panel, false,
+            g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
+            OskInput::default(), None, [false; 2], false, false, false, None, None,
+            &mut picked, &mut scratch);
+        debug_assert!(actions.is_empty() && picked.is_none());
+    };
+    if factor < 1.0 { ui.with_visual_transform(tr, render); } else { render(ui); }
+    Some(tr.mul_rect(panel).intersect(screen))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14970,6 +15024,12 @@ mod tests {
                     state.avoid_rect = Some(Rect::from_min_size(pos2(20.0, 900.0), vec2(200.0, 45.0)));
                     if composing { state.pinyin.push('n'); }
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let header=Rect::from_min_max(screen.min,pos2(screen.right(),anchor.bottom()));
+                        let prior_field=state.field_rect;
+                        let body=state.search_results_band(ui.ctx(),screen,1.42,header)
+                            .expect("current Search body reserve");
+                        assert_eq!(state.field_rect,prior_field,"body never owns the Search editor");
+                        assert!(state.search_dock_frame.is_none(),"body never issues a dock receipt");
                         let field = state.prepare_search_field(ui.ctx(), screen, 1.42, anchor).expect("safe Search field");
                         let plan = state.search_dock_frame.expect("current frame dock");
                         let metrics = SteamOskGeometry::measure(
@@ -14979,8 +15039,16 @@ mod tests {
                         assert!(screen.contains_rect(field) && !field.intersect(shell).is_positive());
                         assert_eq!(state.field_rect, Some(field));
                         assert_eq!(plan.top, position == OskPositionMode::DockTop);
-                        if plan.top { assert_eq!(field.top(), shell.bottom()); }
-                        else { assert_eq!(field, anchor); }
+                        if plan.top {
+                            assert_eq!(field.top(), shell.bottom());
+                            assert_eq!(body.top(),field.bottom());
+                        }else{
+                            assert_eq!(field, anchor);
+                            assert_eq!(body.bottom(),shell.top());
+                        }
+                        let visible=body.intersect(Rect::from_min_max(
+                            pos2(screen.left(),header.bottom()),pos2(screen.right(),screen.bottom()-40.0)));
+                        assert!(!visible.intersect(shell).is_positive()&&!visible.intersect(field).is_positive());
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), Some(plan.top));
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
                     });
@@ -15346,6 +15414,26 @@ mod tests {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 let prefs = OskPreferences { enabled_languages: vec![lang], current_layout: Some(lang), ..Default::default() };
                 let ctx = m5_steam_context();
+                // The strict extra-character painter requires a real glyph
+                // cmap and ink. Bare egui's 0.37 default fonts omit U+037E
+                // and U+0387, while the app's bundled Inter contains both
+                // (and every tested scalar). Pin that production asset in
+                // this fixture, never the machine's fonts or user theme.
+                let mut fonts = egui::FontDefinitions::default();
+                let default_fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                let faces: [(&str, &[u8], egui::FontFamily); 4] = [
+                    ("alt-direct-regular", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Regular.ttf"), egui::FontFamily::Proportional),
+                    ("alt-direct-medium", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Medium.ttf"), egui::FontFamily::Name("medium".into())),
+                    ("alt-direct-semibold", include_bytes!("../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf"), egui::FontFamily::Name("semibold".into())),
+                    ("alt-direct-bold", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Bold.ttf"), egui::FontFamily::Name("bold".into())),
+                ];
+                for (name, bytes, family) in faces {
+                    fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+                    fonts.families.entry(family).or_insert_with(|| default_fallback.clone()).insert(0, name.into());
+                }
+                fonts.families.entry(egui::FontFamily::Name("regular".into()))
+                    .or_insert_with(|| default_fallback.clone()).insert(0, "alt-direct-regular".into());
+                ctx.set_fonts(fonts.clone());
                 let mut state = w41_steam_fixture();
                 state.apply_preferences(prefs.clone());
                 state.sync_target(Id::unique("alt-direct-symbol-anonymous"), "");
@@ -15358,9 +15446,14 @@ mod tests {
                 let id = SteamExtraPage::Symbols.key_id(row,col);
                 let hit = w41_cap_rect(&state,id);
                 assert!(hit.is_positive());
-                assert!(shapes.iter().any(|painted| matches!(&painted.shape,
-                    egui::Shape::Text(t) if t.galley.job.text == expected.to_string()
-                    && hit.contains(t.pos+t.galley.size()*0.5))));
+                assert!(shapes.iter().any(|painted| {
+                    let egui::Shape::Text(t) = &painted.shape else { return false };
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    t.galley.job.text == expected.to_string() && !t.galley.elided
+                        && hit.contains(t.pos+t.galley.size()*0.5)
+                        && ink.is_positive() && ink.is_finite()
+                        && hit.contains_rect(ink) && painted.clip_rect.contains_rect(ink)
+                }), "{lang:?} at {scale}: exact U+{:04X} visible inside its real cap", expected as u32);
                 assert!(frame(&mut state,1.2,w18_osk_pointer_edge(hit.center(),true)).0.is_empty());
                 assert_eq!(frame(&mut state,1.3,w18_osk_pointer_edge(hit.center(),false)).0,[OverlayAction::Char(expected)]);
                 assert!(!state.composing());
@@ -15373,6 +15466,7 @@ mod tests {
                 let i = row*8+col;
                 assert_eq!(compact.rows()[i/6].chars().nth(i%6),Some(expected));
                 let cctx=egui::Context::default();
+                cctx.set_fonts(fonts);
                 let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.0,260.0));
                 let cap=compact.compact_cap_id(i/6,i%6);
                 let mut draw=|at,events|{
@@ -15387,6 +15481,45 @@ mod tests {
                 assert!(screen.contains_rect(rect)&&rect.is_positive());
                 assert!(draw(2.1,w18_osk_pointer_edge(rect.center(),true)).is_none());
                 assert_eq!(draw(2.2,w18_osk_pointer_edge(rect.center(),false)),Some(Key::Char(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_alt_direct_missing_default_greek_glyph_has_honest_visible_codepoint_and_exact_action() {
+        // Pinned epaint 0.37 default proportional/fallback cmap has neither
+        // Greek punctuation scalar. Don't pretend its lookalike is the glyph.
+        for (col, expected, label) in [(4usize, '\u{037e}', "U+037E"), (5, '\u{0387}', "U+0387")] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let ctx = m5_steam_context();
+                let mut state = w41_steam_fixture();
+                state.apply_preferences(OskPreferences {
+                    enabled_languages: vec![OskInputLanguage::ElGr],
+                    current_layout: Some(OskInputLanguage::ElGr), ..Default::default()
+                });
+                state.sync_target(Id::unique("alt-direct-missing-symbol-anonymous"), "");
+                state.set_steam_extra_page(SteamExtraPage::Symbols);
+                let frame = |state: &mut OskState, at, events| {
+                    w41_steam_synthetic_frame(&ctx, state, scale, at, events, OskInput::default())
+                };
+                assert!(frame(&mut state, 1.0, vec![]).0.is_empty());
+                let (_, shapes) = frame(&mut state, 1.1, vec![]);
+                let hit = w41_cap_rect(&state, SteamExtraPage::Symbols.key_id(2, col));
+                assert!(hit.is_positive());
+                assert!(shapes.iter().any(|painted| {
+                    let egui::Shape::Text(t) = &painted.shape else { return false };
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    t.galley.job.text == label && !t.galley.elided && ink.is_positive()
+                        && hit.contains_rect(ink) && painted.clip_rect.contains_rect(ink)
+                }), "exact fallback {label} at {scale}");
+                assert!(!shapes.iter().any(|painted| matches!(&painted.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == expected.to_string()
+                        && hit.contains(t.pos + t.galley.size() * 0.5))));
+                assert!(frame(&mut state, 1.2, w18_osk_pointer_edge(hit.center(), true)).0.is_empty());
+                assert_eq!(frame(&mut state, 1.3, w18_osk_pointer_edge(hit.center(), false)).0,
+                    [OverlayAction::Char(expected)]);
+                assert!(!state.composing());
+                assert!(frame(&mut state, 1.4, vec![]).0.is_empty());
             }
         }
     }

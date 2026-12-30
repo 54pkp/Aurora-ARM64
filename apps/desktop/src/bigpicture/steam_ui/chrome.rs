@@ -521,14 +521,31 @@ fn with_connection_activity(
     }
 }
 
+/// The saved-login actor receipt can lag a frame behind an admitted user action.
+/// A queued cached start is not an attempt to reach Steam. Nothing here changes
+/// authentication, starts work, or consumes a receipt.
+fn current_login_status(state: &client::State, login: &crate::login::LoginForm) -> SteamConnectionStatus {
+    use client::state::Phase;
+    use SteamConnectionStatus as S;
+    if matches!(&state.phase, Phase::LoggedOut | Phase::Connecting) {
+        if login.cancelling {
+            return S::NotSignedIn;
+        }
+        if login.signing_in.is_some() {
+            return if login.loading_offline { S::Pending } else { S::Connecting };
+        }
+    }
+    let current_error = (!login.cancelling && login.signing_in.is_none())
+        .then(|| login.connection_error.as_ref().map(|card| card.message.as_str())).flatten();
+    steam_status_from_observations(state, current_error)
+}
+
 pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
     if f.app.demo || f.app.exiting { return SteamConnectionStatus::NotSignedIn; }
     let login = &f.app.login;
-    let error = (!login.cancelling && login.signing_in.is_none())
-        .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
     with_connection_activity(
         with_offline_presentation(
-            steam_status_from_observations(&f.app.state, error),
+            current_login_status(&f.app.state, login),
             login.offline_once == crate::login::OfflineOnce::Active,
             f.app.prefs.wants_offline,
         ),
@@ -536,10 +553,20 @@ pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
     )
 }
 
-// Never paint a disconnected avatar as online just because a cached Persona
-// survived a transport loss. Steam link and presence are separate facts.
-fn connected_presence(link: client::Link, presence: UserPresence) -> UserPresence {
-    if link == client::Link::Online { presence } else { UserPresence::Offline }
+// The avatar's neutral strip is also the fallback for absent evidence. A
+// default Online link before login, Wi-Fi bars, a cached game, or a missing
+// self persona is not evidence of public online presence.
+fn header_presence(state: &client::State) -> UserPresence {
+    if crate::offline_ui::session_owner(state).is_none() || !state.online() {
+        return UserPresence::Offline;
+    }
+    let Some(me) = state.me() else { return UserPresence::Offline; };
+    match me.state {
+        model::PersonaState::Offline | model::PersonaState::Invisible => UserPresence::Offline,
+        _ if state.playing.is_some() || me.in_game() => UserPresence::InGame,
+        model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
+        _ => UserPresence::Online,
+    }
 }
 
 // A transport failure outranks a radio notice; an online Steam client does
@@ -2140,6 +2167,36 @@ fn collect_home_status_targets(
     }
 }
 
+/// A single already accepted host snapshot supplies both status ink and the
+/// Power link's explanation. The native detail formatter is read-only: it
+/// distinguishes Charging / Full / Stopped / Discharging / Unknown without
+/// inferring an applied charge limit or probing the system again.
+fn header_battery_reading(status: &super::super::system::SystemStatus) -> Option<String> {
+    let percent = status.battery_percent.filter(|pct| *pct <= 100)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let _ = percent;
+        Some(status.battery_detail())
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { Some(format!("{percent}%")) }
+}
+
+/// Reserve the three-digit decimal shape for a present percent reading when text
+/// is enlarged, rather than sliding adjacent controls as it changes digits.
+/// The painter still fits the exact measured current value into its own cell.
+fn header_battery_reserved_ink(
+    ctx: &egui::Context, percent: Option<u8>, enabled: bool, factor: f32, text_unit: f32,
+) -> Option<f32> {
+    if !enabled || !factor.is_finite() || factor <= 1.0 || !text_unit.is_finite() || text_unit <= 0.0
+        || !percent.is_some_and(|pct| pct <= 100)
+    { return None; }
+    Some(ctx.fonts_mut(|fonts| {
+        let g = fonts.layout_no_wrap("100%".into(), w::font_medium(14.0 * text_unit), SpPalette::HIGH_EMPHASIS);
+        primitives::chrome_galley_bounds(&g).width()
+    }))
+}
+
 /// Use the already published geometry and existing Settings gate; expose
 /// static labels without leaking provider values into the QA label.
 fn draw_home_status_links(
@@ -2150,6 +2207,7 @@ fn draw_home_status_links(
     pointer_at: Option<Pos2>,
     now: f64,
     wifi: HeaderWifi,
+    battery_reading: Option<&str>,
 ) -> Option<(Id, Rect)> {
     let mut focused = None;
     for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
@@ -2166,10 +2224,11 @@ fn draw_home_status_links(
                 };
                 // Only a static, non-identifying radio state enters the
                 // tooltip/accessibility text. QA keeps the same navigation ID.
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {reason}")));
-                resp.clone().on_hover_text(format!("{} · {reason}", t!("Wi-Fi")));
-            } else if let Some(percent) = bp.sys_status.battery_percent.filter(|pct| *pct <= 100) {
-                let reading = format!("{label} · {}: {percent}%", t!("Battery"));
+                let radio = format!("{} · {reason}", t!("Wi-Fi"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {radio}")));
+                resp.clone().on_hover_text(radio);
+            } else if let Some(detail) = battery_reading {
+                let reading = format!("{label} · {}: {detail}", t!("Battery"));
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reading.as_str()));
                 resp.clone().on_hover_text(reading);
             } else {
@@ -2459,6 +2518,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
     let battery_percent = bp.sys_status.battery_percent.filter(|pct| *pct <= 100);
+    let battery_reading = matches!(&route_page, Page::Tab(Tab::Home))
+        .then(|| header_battery_reading(&bp.sys_status)).flatten();
+    let battery_charging = battery_percent.is_some() && bp.sys_status.battery_charging;
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     let battery_full = bp.sys_status.header_battery_full();
     #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
@@ -2555,9 +2617,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         });
         let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
             .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
-        let battery_ink_width = (text_factor > 1.0 && battery_text)
-            .then(|| battery_percent.map(|pct| ink_width(format!("{pct}%"), w::font_medium(14.0 * text_unit))))
-            .flatten();
+        let battery_ink_width = header_battery_reserved_ink(
+            &frame_ctx, battery_percent, battery_text, text_factor, text_unit);
         let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
             matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
             .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
@@ -2835,7 +2896,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if !primary_down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if register_right {
-        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi)
+        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi, battery_reading.as_deref())
     } else {
         None
     };
@@ -2975,21 +3036,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
-    let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
-        UserPresence::InGame
-    } else if let Some(m) = me {
-        match m.state {
-            model::PersonaState::Offline | model::PersonaState::Invisible => UserPresence::Offline,
-            model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
-            _ => UserPresence::Online,
-        }
-    } else if f.app.state.online() {
-        UserPresence::Online
-    } else {
-        UserPresence::Offline
-    };
-
-    let presence = connected_presence(f.app.state.link, presence);
+    let presence = header_presence(&f.app.state);
     let download_summary = dl_summary.map(|summary| HeaderDownload::Task {
         phase: summary.phase,
         progress: download_amount.as_ref().map(|(fraction, label)| (*fraction, label.as_str())),
@@ -3019,7 +3066,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bluetooth,
         wifi_strength,
         battery_percent,
-        battery_charging: bp.sys_status.battery_charging,
+        battery_charging,
         clock_text: &clock_text,
         avatar_initials: &initials,
         presence,
@@ -4279,7 +4326,7 @@ mod tests {
                                 i.pointer.interact_pos(),
                             ));
                             contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
-                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown);
+                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown, None);
                         });
                         out.textures_delta.clear();
                     };
@@ -4341,7 +4388,7 @@ mod tests {
                         assert!(cells.iter().all(Option::is_none));
                         let mut contacts = HeaderStatusGate::default();
                         contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
-                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown).is_none());
+                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown, None).is_none());
                     });
                     out.textures_delta.clear();
                 }
@@ -7053,6 +7100,55 @@ mod tests {
     }
 
     #[test]
+    fn w52_header_battery_numeric_reservation_keeps_neighbor_targets_across_digits() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        for (width, scale) in [(420.0,1.5),(720.0,1.42),(1353.5,1.5),(1920.0,1.5)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width,720.0));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let height = header_height_with_text(screen, scale, 1.5);
+                let nominal = re5_header_nominal_unit(scale, height);
+                let unit = nominal * 1.5;
+                let flags = Re5Indicators { controller:true, download:true, settings:true,
+                    support:true, bell:true, chat:true, recording:true, party:true,
+                    bluetooth:true, battery:true, avatar:true };
+                let reason = Some(600.0 * nominal);
+                let layout = |pct| re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,
+                    reason,Re5Activity::default(),Re5TextSizing { factor:1.5,
+                        battery_ink_width:header_battery_reserved_ink(ui.ctx(),pct,true,1.5,unit),
+                        download_ink_width:None });
+                let l = layout(Some(100));
+                assert!(l.battery_rect.unwrap().is_positive() && l.bell_rect.is_positive());
+                assert!(l.live.unwrap().reason.unwrap().is_positive());
+                for percent in [0, 4, 9, 10, 80, 99] {
+                    let other = layout(Some(percent));
+                    assert_eq!(other.battery_rect,l.battery_rect);
+                    assert_eq!(other.bell_rect,l.bell_rect);
+                    assert_eq!(other.live.unwrap().reason,l.live.unwrap().reason);
+                    assert_eq!(other.wifi_rect,l.wifi_rect);
+                    assert_eq!(other.clock_rect,l.clock_rect);
+                }
+                for percent in [None,Some(101)] {
+                    assert!(header_battery_reserved_ink(ui.ctx(),percent,true,1.5,unit).is_none());
+                }
+                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),false,1.5,unit).is_none());
+                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),true,1.0,nominal).is_none());
+                let absent = re5_header_layout_with_text(screen,scale,Re5Left::Icon,
+                    Re5Indicators { battery:false,..flags }, true,reason,Re5Activity::default(),
+                    Re5TextSizing { factor:1.5,battery_ink_width:None,download_ink_width:None });
+                assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+                assert!(absent.bell_rect.is_positive() && absent.live.unwrap().reason.unwrap().is_positive());
+            });
+            out.textures_delta.clear();
+        }
+        let mut status = super::super::super::system::SystemStatus::default();
+        assert!(header_battery_reading(&status).is_none());
+        status.battery_percent=Some(101);
+        status.battery_charging=true;
+        assert!(header_battery_reading(&status).is_none(), "invalid source cannot create a percentage");
+    }
+
+    #[test]
     fn w52_root_chrome_text_search_caret_uses_the_painted_font_and_clip() {
         let ctx = egui::Context::default();
         install_chrome_footer_test_fonts(&ctx);
@@ -7317,6 +7413,47 @@ mod tests {
         assert!(S::Reconnecting.settings_link(true));
         assert!(!S::Online.settings_link(true));
         assert!(!S::OfflineMode.settings_link(false));
+    }
+
+    #[test]
+    fn w52_offline_banner_tracks_saved_login_cache_and_recovery_without_radio_inference() {
+        use client::state::Phase;
+        use SteamConnectionStatus as S;
+        let mut state = client::State::default();
+        let mut login = crate::login::LoginForm::default();
+        let wifi = HeaderWifi::from_observation(Some(true), false, Some(4));
+        let status = |s: &client::State, l: &crate::login::LoginForm| {
+            with_offline_presentation(current_login_status(s, l), false, false)
+        };
+
+        assert_eq!(status(&state, &login), S::NotSignedIn); // actor defaults to Link::Online
+        login.connection_error = Some(crate::offline_ui::ConnectionError {
+            account: "fixture".into(), message: "connection refused".into(), offline_ready: true,
+        });
+        assert_eq!(status(&state, &login), S::ConnectionFailed);
+        login.signing_in = Some("fixture".into());
+        assert_eq!(status(&state, &login), S::Connecting); // queued retry supersedes old card
+        login.loading_offline = true;
+        state.phase = Phase::Connecting;
+        assert_eq!(status(&state, &login), S::Pending); // cache loading is not a Steam connection
+        login.cancelling = true;
+        assert_eq!(status(&state, &login), S::NotSignedIn);
+        login.cancelling = false;
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.link = client::Link::Offline;
+        for _ in 0..2 { // UIW87: Home can be available across repeated online=false frames.
+            assert_eq!(status(&state, &login), S::CachedOffline);
+            assert_eq!(wifi, HeaderWifi::Connected(Some(4)));
+        }
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert_eq!(status(&state, &login), S::Reconnecting);
+        state.link = client::Link::Online;
+        assert_eq!(status(&state, &login), S::Online);
+        assert_eq!(status(&state, &login).notice(), None); // no stuck badge after page changes
+        assert_eq!(HeaderWifi::from_observation(Some(false), false, Some(4)), HeaderWifi::Disconnected);
+        assert_eq!(status(&state, &login), S::Online); // Ethernet, for example, needs no association
     }
 
     #[test]
@@ -8408,8 +8545,23 @@ mod w14_shell_footer_tests {
 
     #[test]
     fn w14_steam_link_does_not_inherit_cached_presence() {
-        assert_eq!(connected_presence(client::Link::Offline,UserPresence::InGame),UserPresence::Offline);
-        assert_eq!(connected_presence(client::Link::Reconnecting{attempt:1,retry_in:0},UserPresence::Online),UserPresence::Offline);
-        assert_eq!(connected_presence(client::Link::Online,UserPresence::Offline),UserPresence::Offline);
+        use client::state::Phase;
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.personas.insert(7, model::Persona { steam_id: 7, state: model::PersonaState::Online,
+            game_app_id: Some(42), ..Default::default() });
+        assert_eq!(header_presence(&state), UserPresence::Offline, "default Link::Online is not a login");
+        state.phase = Phase::LoggedIn;
+        assert_eq!(header_presence(&state), UserPresence::InGame);
+        for link in [client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 0 }] {
+            state.link = link;
+            assert_eq!(header_presence(&state), UserPresence::Offline);
+        }
+        state.link = client::Link::Online;
+        state.personas.get_mut(&7).unwrap().state = model::PersonaState::Invisible;
+        assert_eq!(header_presence(&state), UserPresence::Offline, "recovery respects invisible presence");
+        state.personas.clear();
+        assert_eq!(header_presence(&state), UserPresence::Offline, "a live link without a persona is neutral");
     }
 }
