@@ -539,6 +539,8 @@ enum FullTarget { App(AppId), Retry }
 
 #[derive(Clone)]
 struct FullPaint {
+    // Reflow invalidates previous-frame activation, not the AppID return anchor.
+    geometry: (u32, u32),
     visit: u64,
     frame: u64,
     targets: Vec<FullTarget>,
@@ -610,6 +612,23 @@ fn full_target_after_move(targets: &[FullTarget], focus: Option<FullTarget>,
         crate::bigpicture::focus::Dir::Down => i.map_or_else(|| targets.first().copied(), |i| targets.get((i+1).min(targets.len().saturating_sub(1))).copied()),
         _ => focus,
     }
+}
+
+// egui already maps logical points through the device scale. Apply the live
+// Big Picture UI preference once, not the physical pixels-per-point again.
+fn native_full_row_scale(native: bool, live_pct: Option<u8>) -> f32 {
+    if native { (f32::from(live_pct.unwrap_or(100)) / 100.0).clamp(1.0, 2.0) } else { 1.0 }
+}
+
+fn native_full_row_height(scale: f32) -> f32 { 84.0 * scale }
+
+#[test]
+fn m29c_embedded_full_row_tracks_logical_scale_once() {
+    for (pct, expected) in [(100, 84.0), (142, 119.28), (150, 126.0), (200, 168.0)] {
+        assert!((native_full_row_height(native_full_row_scale(true, Some(pct))) - expected).abs() < 0.01);
+        assert_eq!(native_full_row_height(native_full_row_scale(false, Some(pct))), 84.0);
+    }
+    assert_eq!(native_full_row_scale(true, None), 1.0);
 }
 
 fn full_confirm_target(previous: Option<&HashSet<FullTarget>>, target: FullTarget,
@@ -998,7 +1017,7 @@ impl Store {
     pub(crate) fn cached_details(&self, id: AppId) -> Option<Arc<Details>> {
         let slot = self.details.get(&id)?;
         match &*slot.lock().unwrap() {
-            Load::Ready(d) if d.app_id == id => Some(d.clone()),
+            Load::Ready(d) if detail_payload_matches(id, d) => Some(d.clone()),
             _ => None,
         }
     }
@@ -1012,11 +1031,62 @@ impl Store {
             self.bump_cart_titles();
         }
         match &*self.details[&id].lock().unwrap() {
-            Load::Ready(d) if d.app_id == id => Some(Ok(d.clone())),
+            Load::Ready(d) if detail_payload_matches(id, d) => Some(Ok(d.clone())),
             Load::Ready(_) => Some(Err(format!("app {id} isn't available in the store"))),
             Load::Failed(error) => Some(Err(error.clone())),
             Load::Loading => None,
         }
+    }
+
+    // A new result for the same AppID is not a continuation of the old
+    // action surface. Consumers can use this only for the accepted payload.
+    pub(crate) fn detail_action_generation(&self, id: AppId) -> Option<u64> {
+        self.cached_details(id)?;
+        self.details_generations.get(&id).copied()
+    }
+
+    pub(crate) fn detail_current_offer(&self, ctx: &Ctx, details: &Details) -> DetailOffer {
+        let offer = detail_offer(details);
+        if offer != DetailOffer::Paid {
+            return offer;
+        }
+        let wallet = ctx.state.wallet.map(|w| w.1);
+        match detail_paid_terms(details) {
+            Some((currency, _)) if wallet.is_none_or(|code|
+                model::currency(code).0.eq_ignore_ascii_case(currency)) => offer,
+            _ => DetailOffer::Unavailable,
+        }
+    }
+
+    // Same AppDetails, market, language and denomination; never borrow
+    // another edition's amount or use an app-level price as a package quote.
+    pub(crate) fn detail_cart_package(
+        &self,
+        ctx: &Ctx,
+        id: AppId,
+        details: &Details,
+    ) -> Option<(u32, u64, String)> {
+        if !detail_payload_matches(id, details)
+            || self.detail_current_offer(ctx, details) != DetailOffer::Paid
+            || self.detail_session != (ctx.state.steam_id, ctx.state.launch_epoch)
+        {
+            return None;
+        }
+        let current = self.cached_details(id)?;
+        if !std::ptr::eq(details, current.as_ref()) {
+            return None;
+        }
+        let wallet = ctx.state.wallet.map(|w| w.1);
+        let market = model::store_country(wallet, ctx.state.country.trim())?;
+        let (currency, _) = detail_paid_terms(details)?;
+        if !market.eq_ignore_ascii_case(&self.locale.0) {
+            return None;
+        }
+        let package = details.package_id.filter(|&package| package != 0)?;
+        details.edition_options.package_query(id, &market, currency, &self.locale.1, package)?;
+        let groups = details.edition_options.for_current(id, &market, currency)?;
+        let amount = detail_named_package_amount(groups, package, currency)?;
+        Some((package, amount, currency.to_owned()))
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
@@ -1670,6 +1740,15 @@ impl Store {
         self.front_data()
     }
 
+    /// Retry only a failed slot still owned by the current session and locale.
+    /// Dropping its destination cannot change a successful or in-flight read.
+    pub(crate) fn retry_front(&mut self, ctx: &Ctx) {
+        if ctx.state.online() && self.sync_locale(ctx) && matches!(self.front_data(), Some(Err(_))) {
+            self.front = None;
+            let _ = self.front_for(ctx);
+        }
+    }
+
     /// A fresh visit replaces any earlier native generation, even for the
     /// same text. One ranked response supplies both rows and any server total.
     pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
@@ -1822,6 +1901,10 @@ impl Store {
 
     /// AuroraDefault keeps the existing list-only lookup and visibility checks.
     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
+        if !ctx.state.online() {
+            self.tv_search = None;
+            return None;
+        }
         if !self.sync_locale(ctx) {
             return None;
         }
@@ -1834,6 +1917,16 @@ impl Store {
             Load::Loading => None,
             Load::Ready(items) => Some(Ok(items.clone())),
             Load::Failed(error) => Some(Err(error.clone())),
+        }
+    }
+
+    pub(crate) fn retry_search(&mut self, ctx: &Ctx, query: &str) {
+        if query.is_empty() || !ctx.state.online() || !self.sync_locale(ctx) { return; }
+        let failed = self.tv_search.as_ref().is_some_and(|(term, slot)|
+            term == query && matches!(&*slot.lock().unwrap(), Load::Failed(_)));
+        if failed {
+            self.tv_search = None;
+            let _ = self.search_for(ctx, query);
         }
     }
 
@@ -2431,7 +2524,7 @@ impl Extension for Store {
             };
             if let Some(id) = bg_app {
                 let bg_url = self.details.get(&id).and_then(|s| match &*s.lock().unwrap() {
-                    Load::Ready(d) if d.app_id == id => Some(d.background.clone()),
+                    Load::Ready(d) if detail_payload_matches(id, d) => Some(d.background.clone()),
                     _ => None,
                 });
                 // Keep the existing App age/content gate on its own art too.
@@ -2587,6 +2680,73 @@ fn exact_detail_browse(id: AppId, items: Vec<BrowseInfo>) -> store::Result<Arc<B
         return Err(store::Error::NotFound(id));
     }
     Ok(Arc::new(item))
+}
+
+fn desktop_detail_owned(ctx: &Ctx, id: AppId) -> bool {
+    ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id))
+        || ctx.local.games.iter().any(|g| g.app_id == id)
+}
+
+fn detail_payload_matches(id: AppId, d: &Details) -> bool {
+    id != 0 && d.app_id == id && !d.name.trim().is_empty()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DetailOffer {
+    ComingSoon,
+    FreeTrial,
+    TrialWithoutLicenseOffer,
+    Free,
+    Paid,
+    Unavailable,
+}
+
+pub(crate) fn detail_offer(d: &Details) -> DetailOffer {
+    if d.coming_soon {
+        DetailOffer::ComingSoon
+    } else if d.kind == "demo" {
+        if d.is_free { DetailOffer::FreeTrial } else { DetailOffer::TrialWithoutLicenseOffer }
+    } else if d.is_free {
+        DetailOffer::Free
+    } else if detail_paid_terms(d).is_some() {
+        DetailOffer::Paid
+    } else {
+        DetailOffer::Unavailable
+    }
+}
+
+pub(crate) fn detail_demo_label() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Demo",
+        i18n::Lang::SimplifiedChinese => "\u{8bd5}\u{73a9}\u{7248}",
+        i18n::Lang::Russian => "\u{414}\u{435}\u{43c}\u{43e}\u{432}\u{435}\u{440}\u{441}\u{438}\u{44f}",
+        i18n::Lang::French => "D\u{e9}mo",
+        i18n::Lang::Spanish => "Demo",
+    }
+}
+
+fn detail_paid_terms(d: &Details) -> Option<(&str, u64)> {
+    let price = d.price.as_ref()?;
+    let currency = price.currency.trim();
+    let amount = price.final_.filter(|&amount| amount > 0 && i64::try_from(amount).is_ok())?;
+    (currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .then_some((currency, amount))
+}
+
+fn detail_named_package_amount(
+    groups: &[store::edition_options::EditionGroup],
+    package: u32,
+    currency: &str,
+) -> Option<u64> {
+    if package == 0 {
+        return None;
+    }
+    let mut rows = groups.iter().flat_map(|g| &g.packages).filter(|p| p.package_id == package);
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    row.price.as_ref()?.amount_for_currency(currency).filter(|&amount| amount > 0)
 }
 
 fn detail_columns(total: f32) -> (f32, f32, bool) {
@@ -3453,8 +3613,11 @@ impl Store {
         targets.extend(rows.iter().map(|item| FullTarget::App(item.app_id)));
         let active = native.as_ref().is_some_and(|n| n.active && n.owner == key.owner && n.login == key.login)
             && ui.is_enabled() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+        let live_pct = ui.ctx().data(|d| d.get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct")));
+        let row_scale = native_full_row_scale(native.is_some(), live_pct);
+        let geometry = (row_scale.to_bits(), ui.available_width().to_bits());
         let stable = native.as_ref().zip(read.painted.as_ref()).is_some_and(|(n,paint)|
-            n.visit == paint.visit && paint.frame.checked_add(1) == Some(n.frame) && paint.targets == targets);
+            n.visit == paint.visit && paint.frame.checked_add(1) == Some(n.frame) && paint.geometry == geometry && paint.targets == targets);
         if !read.focus.is_some_and(|target| targets.contains(&target)) {
             read.focus = rows.first().map(|item| FullTarget::App(item.app_id)).or_else(|| targets.first().copied());
         }
@@ -3505,7 +3668,7 @@ impl Store {
         }
         for item in &rows {
             let target = FullTarget::App(item.app_id);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),84.0),Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),native_full_row_height(row_scale)),Sense::hover());
             let id = ui.make_persistent_id(("store-full-search",read.generation,native.as_ref().map(|n|n.visit),item.app_id));
             let resp = ui.interact(rect,id,Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let focused = native.is_some() && read.focus == Some(target);
@@ -3526,7 +3689,7 @@ impl Store {
             ui.add_space(8.0);
         }
         read.painted = native.as_ref().filter(|_| active).map(|n| FullPaint {
-            visit:n.visit,frame:n.frame,targets,visible,
+            visit:n.visit,frame:n.frame,geometry,targets,visible,
         });
         if retry_clicked {
             self.full_search = None;
@@ -3572,14 +3735,20 @@ impl Store {
     fn paint_search_result_row(&self, ui: &mut Ui, t: &Theme, item: &Item, rect: Rect, resp: &egui::Response) {
         let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
         ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
-        let img = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(137.0, 64.0));
+        let scale = rect.height() / 84.0;
+        let image_w = (137.0 * scale).min(rect.width().max(0.0) * 0.36);
+        let image_h = image_w * (64.0 / 137.0);
+        let img = Rect::from_min_size(pos2(rect.left() + 10.0 * scale, rect.center().y - image_h * 0.5), vec2(image_w, image_h));
         w::image_or_skeleton(ui, t, img, &item.header, t.corner_small());
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(img.right() + 16.0, rect.top()), rect.max - vec2(16.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let right = (rect.right() - 16.0 * scale).max(rect.left());
+        let left = (img.right() + 16.0 * scale).min(right);
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()))).layout(Layout::left_to_right(Align::Center)));
+        c.set_clip_rect(ui.clip_rect().intersect(rect));
         c.vertical(|ui| {
-            ui.add_space(18.0);
-            ui.label(w::text_semibold(&item.name, 16.0, t.text));
+            ui.add_space(18.0 * scale);
+            ui.label(w::text_semibold(&item.name, 16.0 * scale, t.text));
             if item.windows {
-                ui.label(w::text(icons::WINDOWS, 13.0, t.text_faint));
+                ui.label(w::text(icons::WINDOWS, 13.0 * scale, t.text_faint));
             }
         });
         c.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3718,13 +3887,18 @@ impl Store {
             ui.add_space(28.0);
 
             // Purchase box.
-            let free_claim = self.free_claim(ctx, id);
-            let owned = if d.is_free { free_claim == FreeClaim::Owned } else {
-                ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id)
-            };
+            let offer = self.detail_current_offer(ctx, &d);
+            let free = matches!(offer, DetailOffer::Free | DetailOffer::FreeTrial);
+            let free_claim = if free { self.free_claim(ctx, id) } else { FreeClaim::Unknown };
+            let owned = if free { free_claim == FreeClaim::Owned } else { desktop_detail_owned(ctx, id) };
+            let cart_package = self.detail_cart_package(ctx, id, &d);
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let title = if d.is_free { t!("Play {name}", name = d.name) } else { t!("Buy {name}", name = d.name) };
+                let title = match offer {
+                    DetailOffer::Paid if !owned && cart_package.is_some() => t!("Buy {name}", name = d.name).to_string(),
+                    DetailOffer::Free if !owned => t!("Play {name}", name = d.name).to_string(),
+                    _ => d.name.clone(),
+                };
                 let title_width = ui.painter().layout_no_wrap(title.to_string(), w::font_bold(18.0), t.text).size().x;
                 let action_stack = stacked || ui.available_width() < 680.0
                     || title_width > ui.available_width() * 0.5;
@@ -3750,52 +3924,55 @@ impl Store {
                             if w::button(ui, t, Some(icons::BOOKS), t!("In your library"), w::Kind::Play, w::Size::Lg).clicked() {
                                 ctx.navigate("library", Some(id.to_string()));
                             }
-                            // Like Steam: you can still buy copies, as gifts.
-                            if let Some(pkg) = d.package_id.filter(|_| !d.is_free) {
+                            // Preserve the owned route independently of store sale
+                            // evidence. Gift controls still require the exact package.
+                            if let Some((pkg, amount, currency)) = &cart_package {
                                 ui.add_space(8.0);
-                                let price = d.price.as_ref().map(|p| (p.label(), p.original_label(), p.discount));
-                                self.purchase_actions(ui, t, ctx, id, Some(pkg), &d.name, price.clone(), true);
-                                ui.add_space(8.0);
-                                if let Some((label, original, discount)) = &price {
-                                    w::price_tag(ui, t, &crate::builtin::localized_price_label(label), original.as_deref(), *discount);
+                                let price = Some((store::Price::format(*amount, currency), None, 0));
+                                self.purchase_actions(ui, t, ctx, id, Some(*pkg), &d.name, price.clone(), true);
+                                if let Some((label, _, _)) = &price {
+                                    w::price_tag(ui, t, label, None, 0);
                                 }
                             }
-                        } else if d.is_free {
+                        } else if free {
                             let label = match free_claim {
                                 FreeClaim::Ready => t!("Add to library"),
                                 FreeClaim::Waiting => t!("Waiting for confirmation"),
                                 _ => t!("License not confirmed"),
                             };
-                            let r = ui.add_enabled_ui(free_claim == FreeClaim::Ready, |ui|
-                                w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
-                            if r.clicked() { self.claim_free(ctx, id); }
+                            let generation = self.detail_action_generation(id);
+                            let r = ui.push_id(("store-detail-free", id, generation, offer), |ui| {
+                                ui.add_enabled_ui(generation.is_some() && free_claim == FreeClaim::Ready, |ui|
+                                    w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner
+                            }).inner;
+                            if r.clicked() && self.view == View::App(id)
+                                && !more::purchase_review_interrupted(ui)
+                            {
+                                self.claim_free(ctx, id);
+                            }
                             ui.add_space(8.0);
+                            if offer == DetailOffer::FreeTrial {
+                                ui.label(w::text_semibold(detail_demo_label(), 15.0, t.text));
+                            }
                             ui.label(w::text_semibold(t!("Free"), 15.0, t.text));
-                        } else if d.coming_soon {
+                        } else if offer == DetailOffer::ComingSoon {
                             w::pill(ui, t!("Coming soon"), t.text, t.raised);
                             ui.add_space(8.0);
                             self.purchase_actions(ui, t, ctx, id, None, &d.name, None, false);
-                        } else {
-                            let price = d.price.as_ref().map(|p| (p.label(), p.original_label(), p.discount));
-                            self.purchase_actions(ui, t, ctx, id, d.package_id, &d.name, price, false);
+                        } else if let Some((pkg, amount, currency)) = &cart_package {
+                            let label = store::Price::format(*amount, currency);
+                            self.purchase_actions(ui, t, ctx, id, Some(*pkg), &d.name, Some((label.clone(), None, 0)), false);
                             ui.add_space(8.0);
-                            if let Some(p) = &d.price {
-                                if let Some(c) = p.final_ {
-                                    self.log_price(id, c);
-                                }
+                            w::price_tag(ui, t, &label, None, 0);
+                            if let Some((_, cents)) = detail_paid_terms(&d) { self.log_price(id, cents); }
+                        } else {
+                            if offer == DetailOffer::TrialWithoutLicenseOffer {
+                                ui.label(w::text_semibold(detail_demo_label(), 15.0, t.text));
                             }
-                            match &d.price {
-                                Some(p) => {
-                                    if let Some((label, original, discount)) = item_price_tag(p) {
-                                        w::price_tag(ui, t, &label, original.as_deref(), discount);
-                                    }
-                                }
-                                None => {
-                                    if let Some(text) = crate::builtin::localized_details_price(&d) {
-                                        ui.label(w::text_semibold(text, 15.0, t.text));
-                                    }
-                                }
-                            }
+                            // No payload evidence for a purchasable local package.
+                            // Do not diagnose a region lock from silence alone.
+                            ui.label(w::text_semibold(t!("Unavailable"), 15.0, t.text_dim));
+                            self.purchase_actions(ui, t, ctx, id, None, &d.name, None, false);
                         }
                     });
                 });
@@ -4822,7 +4999,7 @@ impl Store {
         // actual tap. A hidden, replaced, paid or missing item cannot send.
         if self.free_claim(ctx, id) != FreeClaim::Ready
             || !self.cached_details(id).is_some_and(|d| {
-                d.is_free
+                matches!(detail_offer(&d), DetailOffer::Free | DetailOffer::FreeTrial)
                     && (self.allowed.contains(&id)
                         || !d
                             .content_descriptors
@@ -5026,11 +5203,22 @@ mod tests {
             !with_ctx(&state, &tx, |cx| store.claim_free(cx, 80)),
             "no accepted free item yet"
         );
+        for (name, coming_soon) in [("   ", false), ("Synthetic trial", true)] {
+            store.set_details_slot(80, std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
+                std::sync::Arc::new(super::Details {
+                    app_id: 80, name: name.into(), kind: "demo".into(), is_free: true,
+                    coming_soon, ..Default::default()
+                }),
+            ))));
+            assert!(!with_ctx(&state, &tx, |cx| store.claim_free(cx, 80)));
+            assert!(rx.try_recv().is_err(), "invalid payload cannot send a command");
+        }
         store.set_details_slot(
             80,
             std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
                 std::sync::Arc::new(super::Details {
                     app_id: 80,
+                    name: "Synthetic free game".into(),
                     is_free: true,
                     ..Default::default()
                 }),
@@ -6132,6 +6320,58 @@ mod tests {
     }
 
     #[test]
+    fn m28v_detail_ignores_empty_or_wrong_payload_and_does_not_infer_a_license_offer() {
+        use super::{detail_offer, detail_payload_matches, DetailOffer, Details};
+        let mut d = Details { app_id: 42, ..Default::default() };
+        assert!(!detail_payload_matches(42, &d));
+        d.name = "   ".into();
+        assert!(!detail_payload_matches(42, &d));
+        d.name = "Synthetic".into();
+        assert!(!detail_payload_matches(43, &d));
+        assert!(detail_payload_matches(42, &d));
+
+        // A package ID, a zero amount or a formatted string isn't a free
+        // license, a payable offer, or proof about the reason for absence.
+        d.package_id = Some(10);
+        d.price_text = Some("Free".into());
+        assert_eq!(detail_offer(&d), DetailOffer::Unavailable);
+        d.price = Some(store::Price { final_: Some(0), currency: "USD".into(), ..Default::default() });
+        assert_eq!(detail_offer(&d), DetailOffer::Unavailable);
+        d.kind = "demo".into();
+        assert_eq!(detail_offer(&d), DetailOffer::TrialWithoutLicenseOffer);
+        d.is_free = true;
+        assert_eq!(detail_offer(&d), DetailOffer::FreeTrial);
+        d.coming_soon = true;
+        assert_eq!(detail_offer(&d), DetailOffer::ComingSoon);
+        d.coming_soon = false;
+        d.is_free = false;
+        d.kind = "game".into();
+        d.price.as_mut().unwrap().final_ = Some(100);
+        assert_eq!(detail_offer(&d), DetailOffer::Paid);
+    }
+
+    #[test]
+    fn m28v_package_quote_never_borrows_another_edition_or_region() {
+        use store::edition_options::{EditionGroup, EditionPackage, EditionPrice};
+        let row = |package_id, amount, currency: &str| EditionPackage {
+            package_id,
+            name: None,
+            price: Some(EditionPrice { final_in_minor_units: amount, currency: currency.into() }),
+        };
+        let mut groups = vec![EditionGroup { key: None, title: None, packages: vec![
+            row(20, 2319, "USD"), row(10, 1099, "USD"), row(30, 1499, "EUR"),
+        ] }];
+        let observe = super::detail_named_package_amount;
+        assert_eq!(observe(&groups, 10, "USD"), Some(1099));
+        assert_eq!(observe(&groups, 20, "USD"), Some(2319));
+        assert_eq!(observe(&groups, 30, "USD"), None);
+        assert_eq!(observe(&groups, 99, "USD"), None);
+        groups[0].packages.push(row(10, 1099, "USD"));
+        assert_eq!(observe(&groups, 10, "USD"), None);
+        assert_eq!(observe(&groups, 20, "USD"), Some(2319));
+    }
+
+    #[test]
     fn free_price_region_labels_and_free_claim_guards_are_accurate() {
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             // Unpriced / coming-soon / region-unavailable items never claim "Free".
@@ -6233,6 +6473,56 @@ mod tests {
         let mut actions = Vec::new();
         let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
         (f(&mut ctx), actions)
+    }
+
+    // Use the real Store/Ctx and cache generations. Its current-thread executor is
+    // never driven: scheduling is observable as the Loading destination, not an HTTP request.
+    #[test]
+    fn m29c_store_front_and_search_retry_single_current_slot_without_transport() {
+        use std::sync::{Arc, Mutex};
+        let (_rt, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        with_ctx(&state, &tx, |cx| assert!(store.sync_locale(cx)));
+        let front = Arc::new(Mutex::new(super::Load::Failed("fixture error".into())));
+        store.front = Some(front.clone());
+        assert!(with_ctx(&state, &tx, |cx| store.front_for(cx)).unwrap().is_err());
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        let started = store.front.clone().unwrap();
+        assert!(!Arc::ptr_eq(&started, &front));
+        assert!(matches!(&*started.lock().unwrap(), super::Load::Loading));
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        assert!(Arc::ptr_eq(store.front.as_ref().unwrap(), &started));
+        let results = Arc::new(Mutex::new(super::Load::Failed("fixture search".into())));
+        store.tv_search = Some(("a".into(), results.clone()));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "b"));
+        assert!(Arc::ptr_eq(&store.tv_search.as_ref().unwrap().1, &results));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        let search = store.tv_search.as_ref().unwrap().1.clone();
+        assert!(!Arc::ptr_eq(&search, &results));
+        assert!(matches!(&*search.lock().unwrap(), super::Load::Loading));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        assert!(Arc::ptr_eq(&store.tv_search.as_ref().unwrap().1, &search));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        store.front = Some(front.clone());
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        assert!(Arc::ptr_eq(&front, store.front.as_ref().unwrap()));
+        with_ctx(&state, &tx, |cx| assert!(store.search_for(cx, "a").is_none()));
+        assert!(store.tv_search.is_none());
+        // A same query in the next login cannot revive the previous failed workers.
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        store.tv_search = Some(("a".into(), results));
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        assert!(store.front.is_none() && store.tv_search.is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -415,6 +415,14 @@ impl DiscoveryAction {
         Self::Ignore,
     ];
 
+    pub(crate) fn enabled(self, advancing: bool, wished: Option<bool>) -> bool {
+        match self {
+            Self::Next | Self::Ignore => !advancing,
+            Self::AddToWishlist => wished.is_some(),
+            Self::ViewStorePage => true,
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Next => i18n::t!("Next"),
@@ -439,10 +447,22 @@ pub(crate) struct DiscoveryQueueCardSpec<'a> {
     pub discount_percent: Option<u8>,
     pub compat: CompatTier,
     pub focused_action: Option<DiscoveryAction>,
-    pub wishlisted: bool,
+    pub wished: Option<bool>,
+    pub next_label: &'a str,
+    pub advancing: bool,
 }
 
 impl<'a> DiscoveryQueueCardSpec<'a> {
+    fn action_label(&self, action: DiscoveryAction) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        match (action, self.wished) {
+            (DiscoveryAction::Next, _) => Cow::Borrowed(self.next_label),
+            (DiscoveryAction::AddToWishlist, None) => Cow::Owned(format!("{} · {}", i18n::t!("Wishlist"), i18n::t!("Unavailable"))),
+            (DiscoveryAction::AddToWishlist, Some(true)) => Cow::Borrowed(i18n::t!("On your wishlist")),
+            _ => Cow::Borrowed(action.label()),
+        }
+    }
+
     pub(crate) fn progress_label(&self) -> String {
         let total = self.queue_total;
         let label = i18n::t!("Discovery queue");
@@ -852,9 +872,12 @@ pub(crate) fn paint_discovery_card(
         if !rect_is_valid(*rect) {
             continue;
         }
-        let focused = spec.focused_action == Some(*action);
+        let enabled = action.enabled(spec.advancing, spec.wished);
+        let focused = enabled && spec.focused_action == Some(*action);
         let r = paint::radius(6.0 * s);
-        let (fill, ink) = if focused {
+        let (fill, ink) = if !enabled {
+            (pal.card_bg, pal.text_muted)
+        } else if focused {
             (pal.focus_fill, pal.focus_ink)
         } else {
             (pal.surface_raised, pal.text_primary)
@@ -871,17 +894,13 @@ pub(crate) fn paint_discovery_card(
             p.rect_stroke(*rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
         }
 
-        let label = if *action == DiscoveryAction::AddToWishlist && spec.wishlisted {
-            i18n::t!("On your wishlist")
-        } else {
-            action.label()
-        };
+        let label = spec.action_label(*action);
         let action_clip = rect.intersect(p.clip_rect());
         if rect_is_valid(action_clip) {
             let label_rect = rect.shrink2(vec2((6.0 * s).min(rect.width() * 0.20), 0.0));
             super::steam_skin_views::fit_label(
                 &p.with_clip_rect(action_clip), label_rect, Align2::CENTER_CENTER,
-                label, discovery_font(w::font_semibold(15.0 * s), label_rect), ink,
+                label.as_ref(), discovery_font(w::font_semibold(15.0 * s), label_rect), ink,
             );
         }
     }
@@ -2077,7 +2096,7 @@ mod tests {
             let spec = DiscoveryQueueCardSpec {
                 queue_index: 1, queue_total: 1, title: "Fixture", tags: &[],
                 price_label: "", original_price_label: None, discount_percent: None,
-                compat: CompatTier::Playable, focused_action: None, wishlisted: false,
+                compat: CompatTier::Playable, focused_action: None, wished: Some(false), next_label: i18n::t!("Next"), advancing: false,
             };
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -2173,7 +2192,7 @@ mod tests {
         let mut spec = DiscoveryQueueCardSpec {
             queue_index:0,queue_total:0,title:"Fixture",tags:&[],price_label:"",
             original_price_label:None,discount_percent:None,compat:CompatTier::Unknown,
-            focused_action:None,wishlisted:false,
+            focused_action:None,wished: Some(false), next_label: i18n::t!("Next"), advancing: false,
         };
         let label=i18n::t!("Discovery queue");
         assert_eq!(spec.progress_label(),format!("{label} · 0 / 0"));
@@ -2194,7 +2213,7 @@ mod tests {
             queue_index:1,queue_total:6,title:"Synthetic title 超长",tags:&["合成标签","Some tag"],
             price_label:"¥108.00", original_price_label:Some("¥200.00 long comparison"),
             discount_percent:Some(46),compat:CompatTier::Playable,
-            focused_action:Some(DiscoveryAction::Next),wishlisted:false,
+            focused_action:Some(DiscoveryAction::Next),wished: Some(false), next_label: i18n::t!("Next"), advancing: false,
         };
         for (size,scale) in [(vec2(320.0,240.0),1.5),(vec2(1280.0,720.0),1.42)] {
             let screen=Rect::from_min_size(pos2(0.0,0.0),size);
@@ -2249,7 +2268,7 @@ mod tests {
                 queue_index: 1, queue_total: 2, title: "Fixture", tags: &[],
                 price_label: quote, original_price_label: None,
                 discount_percent: details.price.as_ref().map(|p| p.discount),
-                compat: CompatTier::Unknown, focused_action: None, wishlisted: false,
+                compat: CompatTier::Unknown, focused_action: None, wished: Some(false), next_label: i18n::t!("Next"), advancing: false,
             };
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
@@ -2307,9 +2326,18 @@ mod tests {
             discount_percent: None,
             compat: CompatTier::DeckVerified,
             focused_action: Some(DiscoveryAction::Next),
-            wishlisted: false,
+            wished: Some(false), next_label: i18n::t!("Next"), advancing: false,
         };
         assert_eq!(spec.progress_label(), format!("{} · 1 / 12", i18n::t!("Discovery queue")));
+        let mut last = DiscoveryQueueCardSpec { next_label: i18n::t!("Finish queue"), wished: None, ..spec };
+        assert_eq!(last.action_label(DiscoveryAction::Next), i18n::t!("Finish queue"));
+        assert!(!DiscoveryAction::AddToWishlist.enabled(false, last.wished));
+        assert_eq!(last.action_label(DiscoveryAction::AddToWishlist), format!("{} · {}", i18n::t!("Wishlist"), i18n::t!("Unavailable")));
+        last.next_label = i18n::t!("Saving…");
+        last.advancing = true;
+        assert_eq!(last.action_label(DiscoveryAction::Next), i18n::t!("Saving…"));
+        assert!(!DiscoveryAction::Next.enabled(last.advancing, Some(false)));
+        assert!(!DiscoveryAction::Ignore.enabled(last.advancing, Some(true)));
     }
 
     // --- Sparkline Normalization Tests ---
