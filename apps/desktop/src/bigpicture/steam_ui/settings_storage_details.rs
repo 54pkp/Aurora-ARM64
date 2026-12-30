@@ -1006,7 +1006,10 @@ pub(super) enum VolumeSnapshot<'a> {
     RootMissing,
     Duplicate,
     Ready { receipt: Instant, entries: &'a [StorageEntry] },
-    Accounted { receipt: Instant, entries: &'a [StorageEntry], usage: VolumeStorageUsage },
+    Accounted {
+        receipt: Instant, entries: &'a [StorageEntry], usage: VolumeStorageUsage,
+        app_usage_complete: bool,
+    },
 }
 
 use local::storage_breakdown::VolumeStorageUsage;
@@ -1014,6 +1017,10 @@ use local::storage_breakdown::VolumeStorageUsage;
 impl VolumeSnapshot<'_> {
     fn volume_usage(self) -> Option<VolumeStorageUsage> {
         match self { Self::Accounted { usage, .. } => Some(usage), _ => None }
+    }
+
+    fn copy_inventory(self) -> Option<bool> {
+        match self { Self::Accounted { app_usage_complete, .. } => Some(app_usage_complete), _ => None }
     }
 }
 
@@ -1025,6 +1032,7 @@ struct VolumeUsage {
     music: u64,
     volume_sample: bool,
     omitted_copies: usize,
+    inventory_unknown: bool,
 }
 
 impl VolumeUsage {
@@ -1052,6 +1060,7 @@ impl VolumeUsage {
             music: b.soundtracks_bytes,
             volume_sample: false,
             omitted_copies,
+            inventory_unknown: false,
         }
     }
 
@@ -1071,6 +1080,7 @@ impl VolumeUsage {
             music: c.music,
             volume_sample: true,
             omitted_copies,
+            inventory_unknown: false,
         }
     }
 
@@ -1219,16 +1229,21 @@ fn observed_volume<'a>(
 }
 
 fn volume_detail(
-    entry: &StorageEntry, account: Option<VolumeStorageUsage>, summarize: impl FnOnce(&StorageEntry) -> String,
+    entry: &StorageEntry, snapshot: VolumeSnapshot<'_>, summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> (DetailView, VolumeUsage) {
-    let (games, omitted) = if entry_is_observed(entry) {
-        storage_top_apps::detail_games(entry)
-    } else { (Vec::new(), 0) };
-    let (summary, usage) = match account {
+    let copies = match snapshot.copy_inventory() {
+        Some(complete) => storage_top_apps::accounted_detail_games(entry, complete),
+        None if entry_is_observed(entry) => Some(storage_top_apps::detail_games(entry)),
+        _ => None,
+    };
+    let inventory_unknown = copies.is_none();
+    let (games, omitted) = copies.unwrap_or_default();
+    let (summary, mut usage) = match snapshot.volume_usage() {
         Some(usage) => (accounted_capacity_caption(usage).unwrap_or_else(|| t!("Unknown").to_owned()),
             VolumeUsage::from_accounting(usage, omitted)),
         None => (summarize(entry), VolumeUsage::from_entry(entry, omitted)),
     };
+    usage.inventory_unknown = inventory_unknown;
     (DetailView { library: entry.path.display().to_string(), summary, games }, usage)
 }
 
@@ -1238,7 +1253,7 @@ fn observed_detail(
     snapshot: VolumeSnapshot<'_>,
     summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
-    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, snapshot.volume_usage(), summarize))
+    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, snapshot, summarize))
 }
 
 fn observed_detail_copy(
@@ -1980,7 +1995,7 @@ fn append_observed_rows_phase(
         }
     };
     let account = snapshot.volume_usage();
-    let (view, usage) = volume_detail(entry, account, |_| String::new());
+    let (view, usage) = volume_detail(entry, snapshot, |_| String::new());
     let values = usage.categories(media, true);
     let total = match account {
         Some(volume) => volume.capacity.and_then(|c| local::storage_breakdown::VolumeCapacity::measured(c.total, c.available))
@@ -2003,12 +2018,21 @@ fn append_observed_rows_phase(
         segments: total.map_or_else(Vec::new, |total| volume_segments(values, total)),
     });
 
+    if usage.inventory_unknown {
+        out.push(Row::Info { label: t!("Installed games").into(), value: t!("Unknown").into() });
+        return true;
+    }
     let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false, !played.is_empty());
     let mut games = view.games;
     titles.sort(&mut games, order, played);
     let copies = storage_top_apps::copy_by_app(entry);
     for game in games {
-        let Some(copy) = copies.get(&game.app_id) else { continue };
+        let Some(copy) = copies.get(&game.app_id) else {
+            // An exact accounted secondary root can display its copies but
+            // cannot grant the legacy Inspect/Manage action or publish cards.
+            out.push(Row::Info { label: game.name, value: list_amount(game.bytes) });
+            continue;
+        };
         let target = StorageCopyRow {
             volume: selected.clone(), app_id: copy.app_id, install_dir: copy.install_dir.clone(),
         };
@@ -2124,7 +2148,7 @@ pub(super) fn draw_observed(
         }
     }) {
         Ok(entry) => {
-            let (mut view, usage) = volume_detail(entry, snapshot.volume_usage(), summarize);
+            let (mut view, usage) = volume_detail(entry, snapshot, summarize);
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
                 Some(usage), None, copy.filter(|_| can_manage && selected.volume().is_some()),
@@ -2645,7 +2669,9 @@ fn draw_detail(
             ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
         }
         if view.games.is_empty() {
-            let reason = if usage.is_some_and(|usage| usage.omitted_copies != 0) {
+            let reason = if usage.is_some_and(|usage| usage.inventory_unknown) {
+                t!("Unknown")
+            } else if usage.is_some_and(|usage| usage.omitted_copies != 0) {
                 t!("Duplicate or unknown entries")
             } else {
                 t!("None found")
@@ -3927,6 +3953,43 @@ mod tests {
     }
 
 
+    #[test]
+    fn accounted_secondary_root_paints_only_its_own_copies_without_copy_actions() {
+        use super::super::Row;
+        let ctx = egui::Context::default();
+        let receipt = Instant::now();
+        let mut other = w37_observed_entry("/fixture/a/Games", 40, 17);
+        let mut secondary = w37_observed_entry("/fixture/b/Games", 40, 23);
+        other.cached_copies[0].name = "Former tab".to_owned();
+        secondary.cached_copies[0].name = "Current tab".to_owned();
+        secondary.free_bytes = None;
+        secondary.breakdown.free_space_bytes = None;
+        let entries = [other, secondary];
+        let key = root_focus_volume("/fixture/b/Games", 2, receipt);
+        let selection = ReadOnlyLibrarySelection::from_volume(&key);
+        let usage = VolumeStorageUsage {
+            capacity: local::storage_breakdown::VolumeCapacity::measured(100, 40),
+            categories: Some(Default::default()),
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            for complete in [true, false] {
+                let mut rows = Vec::new();
+                assert!(append_observed_rows(&mut rows, ctx, &selection,
+                    VolumeSnapshot::Accounted { receipt, entries: &entries, usage, app_usage_complete: complete },
+                    |_| panic!("secondary root never mints a copy action")));
+                assert_eq!(root_capacity(ctx, &key).unwrap().values[5], Some(40));
+                assert_eq!(rows.iter().any(|row| matches!(row, Row::Info { label, .. }
+                    if label == "Current tab")), complete);
+                assert!(!rows.iter().any(|row| matches!(row, Row::Info { label, .. }
+                    if label == "Former tab")));
+                assert_eq!(rows.iter().any(|row| matches!(row, Row::Info { label, value }
+                    if label == t!("Installed games") && value == t!("Unknown"))), !complete);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
     fn w37_observed_entry(path: &str, free: u64, app: u32) -> StorageEntry {
         let path = PathBuf::from(path);
         StorageEntry {
@@ -4320,7 +4383,7 @@ mod tests {
         assert!(!observed_detail_copy(&selected, fresh, &old_app));
         current.volume = ReadOnlyLibrarySelection::from_visible_row(old, &b.path);
         assert!(!observed_detail_copy(&selected, fresh, &current));
-        let (view, sizes) = volume_detail(fresh, None, |_| String::new());
+        let (view, sizes) = volume_detail(fresh, VolumeSnapshot::Ready { receipt, entries: &entries }, |_| String::new());
         assert_eq!(sizes.observed[5], Some(0)); // full drive, not unknown
         assert_eq!(view.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
 

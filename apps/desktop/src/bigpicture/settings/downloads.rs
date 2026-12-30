@@ -1841,6 +1841,9 @@ use local::storage_breakdown::{VolumeAccountSnapshot, VolumeStorageUsage};
 struct AccountedVolume {
     mount: storage_details::MountInstance,
     usage: VolumeStorageUsage,
+    // Display evidence for every exact member of this accounted volume;
+    // distinct from the legacy free-space/action gate on one root.
+    app_usage_complete: bool,
 }
 type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
 
@@ -1864,17 +1867,32 @@ fn bind_volume_readouts(
         }
         for root in &volume.roots {
             let Some(current) = after.get(root) else { continue; };
-            readouts.insert(root.clone(), AccountedVolume { mount: current.clone(), usage: volume.usage });
+            readouts.insert(root.clone(), AccountedVolume {
+                mount: current.clone(), usage: volume.usage,
+                app_usage_complete: volume.app_usage_complete && volume.usage.categories.is_some(),
+            });
         }
     }
     Arc::new(readouts)
 }
 
+fn sampled_volume_readout<'a>(
+    readouts: &'a VolumeReadouts, receipt: Instant, selected: &storage_details::VolumeKey,
+) -> Option<&'a AccountedVolume> {
+    if receipt != selected.receipt { return None; }
+    readouts.get(&selected.root).filter(|row| row.mount == selected.mount)
+}
+
 fn sampled_volume(
     readouts: &VolumeReadouts, receipt: Instant, selected: &storage_details::VolumeKey,
 ) -> Option<VolumeStorageUsage> {
-    if receipt != selected.receipt { return None; }
-    readouts.get(&selected.root).filter(|row| row.mount == selected.mount).map(|row| row.usage)
+    sampled_volume_readout(readouts, receipt, selected).map(|row| row.usage)
+}
+
+fn retain_measured_storage_copies(
+    legacy_free: Option<u64>, readout: Option<&AccountedVolume>,
+) -> bool {
+    legacy_free.is_some() || readout.is_some_and(|row| row.app_usage_complete)
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 type InstallDriveIdentity = local::odin_storage::LibraryId;
@@ -3081,11 +3099,16 @@ fn append_storage_volume(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
-    let usage = if let Some(key) = key.as_ref() {
-        sampled_volume(&readouts, receipt, key)
-    } else { legacy_usage(index) };
-    let snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
-        storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
+    let sample = if let Some(key) = key.as_ref() {
+        sampled_volume_readout(&readouts, receipt, key)
+    } else {
+        indexed.iter().find(|(candidate, _)| *candidate == index)
+            .and_then(|(_, key)| sampled_volume_readout(&readouts, receipt, key))
+    };
+    let snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
+        storage_details::VolumeSnapshot::Accounted {
+            receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
+        });
     // Media navigation keeps its independent owner and legacy action proof.
     let media = if retained.is_none() && bp.is_steam_skin() {
         storage_media_rows(bp, f, ctx, &selected)
@@ -4476,7 +4499,13 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                 };
                 entries.push(StorageEntry {
                     path, free_bytes, summary, breakdown, per_game: detailed.per_game,
-                    cached_copies: if free_bytes.is_some() { cached_copies } else { Vec::new() },
+                    // Complete paint-only copies may be retained for a secondary root.
+                    // Every Action/Manage/Install caller still needs the original proof.
+                    cached_copies: if retain_measured_storage_copies(free_bytes, sample) {
+                        cached_copies
+                    } else {
+                        Vec::new()
+                    },
                     orphaned: detailed.orphaned, mount_summary, verified_removable_mount,
                 });
             }
@@ -6609,6 +6638,38 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn shared_volume_copy_inventory_requires_the_exact_complete_accounting_receipt() {
+        let first = PathBuf::from("/fixture/a/Games");
+        let second = PathBuf::from("/fixture/b/Games");
+        let mount = |path: &PathBuf, inode| storage_details::MountInstance {
+            canonical: path.clone(), dev: 11, inode, mount: "fixture-volume".into(),
+        };
+        let identities = VolumeIdentities::from([
+            (first.clone(), mount(&first, 1)), (second.clone(), mount(&second, 2)),
+        ]);
+        let mut usage = sample_volume_fixture(120, 0);
+        usage.categories = Some(local::storage_breakdown::VolumeCategoryTotals::default());
+        let receipt = Instant::now();
+        let selected = storage_details::VolumeKey { root: second.clone(),
+            mount: identities[&second].clone(), receipt };
+        let bind = |usage, app_usage_complete| bind_volume_readouts(vec![VolumeAccountSnapshot {
+            roots: vec![first.clone(), second.clone()], usage, app_usage_complete,
+        }], &identities, &identities);
+        let complete = bind(usage, true);
+        assert!(retain_measured_storage_copies(None, sampled_volume_readout(&complete, receipt, &selected)));
+        for readouts in [bind(usage, false), bind(sample_volume_fixture(120, 0), true)] {
+            let sample = sampled_volume_readout(&readouts, receipt, &selected);
+            assert!(sample.is_some(), "valid capacity independently remains readable");
+            assert!(!retain_measured_storage_copies(None, sample));
+        }
+        let changed = storage_details::VolumeKey { mount: mount(&second, 3), ..selected.clone() };
+        assert!(sampled_volume_readout(&complete, receipt, &changed).is_none());
+        assert!(sampled_volume_readout(&complete, receipt + Duration::from_nanos(1), &selected).is_none());
+        assert!(!retain_measured_storage_copies(None, None));
+        assert!(retain_measured_storage_copies(Some(0), None), "measured zero remains a valid legacy sentinel");
+    }
+
+    #[test]
     fn m24s_storage_summary_tracks_current_receipt_mount_and_library_once() {
         let a = PathBuf::from("/fixture/drive/shared-1");
         let b = PathBuf::from("/fixture/drive/shared-2");
@@ -6769,7 +6830,8 @@ mod volume_snapshot_tests {
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
             first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
                 readouts: Arc::new(identities.iter().map(|(root, mount)| (root.clone(),
-                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default() })).collect()),
+                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default(),
+                        app_usage_complete: false })).collect()),
                 identities, installable: Default::default() } };
         let refresh = now + STORAGE_REFRESH_AGE;
         retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
@@ -7199,13 +7261,15 @@ fn draw_storage_details_body(
             {
                 snapshot = storage_details::VolumeSnapshot::Expired;
             } else {
-                let usage = match (&scan.phase, selection.volume()) {
+                let sample = match (&scan.phase, selection.volume()) {
                     (ProbePhase::Ready { readouts, .. }, Some(key)) if valid_scope && scan.ticket == receipt =>
-                        sampled_volume(readouts, receipt, key),
+                        sampled_volume_readout(readouts, receipt, key),
                     _ => None,
                 };
-                snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
-                    storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
+                snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
+                    storage_details::VolumeSnapshot::Accounted {
+                        receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
+                    });
             }
         }
         ui.ctx().request_repaint_after(MOUNT_CHECK_INTERVAL);
