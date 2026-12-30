@@ -1,7 +1,9 @@
 use super::friend_request::{FriendRequestBook, FriendRequestScope};
 use crate::{FriendRequestAction, FriendRequestDecision, FriendRequestReceipt};
 use crate::{Event, Link, State};
-use model::{ChatMessage, Relationship};
+#[cfg(any(test, debug_assertions))]
+use model::ChatMessage;
+use model::Relationship;
 use proto::CMsgClientFriendsList;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ fn packet(present: bool, full: bool) -> CMsgClientFriendsList {
     list
 }
 
+#[cfg(any(test, debug_assertions))]
 fn roster(
     emit: &mut impl FnMut(&'static str, Event),
     book: &mut FriendRequestBook,
@@ -49,6 +52,7 @@ fn roster(
     emit(typed, Event::FriendRequestRoster(current));
 }
 
+#[cfg(any(test, debug_assertions))]
 fn history(times: &[u64]) -> Event {
     Event::History {
         friend: PEER,
@@ -88,6 +92,7 @@ fn login(emit: &mut impl FnMut(&'static str, Event), epoch: u64) {
 /// Replay one closed synthetic trace through the actor's real typed publisher
 /// and the public reducer. The observer cannot mutate this state or issue
 /// commands; there is deliberately no factory for caller-selected principals.
+#[cfg(any(test, debug_assertions))]
 pub fn replay(mut observe: impl FnMut(&'static str, &State, &Event)) {
     let mut state = State::default();
     let mut book = FriendRequestBook::default();
@@ -142,6 +147,7 @@ pub fn replay(mut observe: impl FnMut(&'static str, &State, &Event)) {
 
 /// A fixed, non-network search roster trace sharing the chat test publisher.
 /// No caller-supplied identity, relationship or packet can mint a witness.
+#[cfg(any(test, debug_assertions))]
 pub fn replay_search_roster(mut observe: impl FnMut(&'static str, &State)) {
     let mut state = State::default();
     let mut book = FriendRequestBook::default();
