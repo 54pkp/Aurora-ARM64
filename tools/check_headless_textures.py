@@ -38,6 +38,7 @@ REASONS = {
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
     "loop-cache-reset": "a loop recreates the cache for an outer Context's frames; keep the cache with its Context",
+    "misplaced-frame-cache": "FrameTextures is local to the caller; the consuming helper has no binding for this receiver",
     "temporary-frame-cache": "temporary FrameTextures::default() loses resident textures; retain a cache for the Context",
     "direct-field": "only a field of a fresh FullOutput is taken; texture delta is lost",
     "unconsumed-output": "bound FullOutput reaches overwrite/scope end without an evident texture consumer or transfer",
@@ -699,6 +700,82 @@ class Syntax:
                     return True
         return False
 
+    def misplaced_cache_uses(self, path: str):
+        """An unused caller cache and a sibling helper consuming its name.
+
+        This is a positive refactoring witness, not a general unresolved-name
+        check. Only link unqualified statement calls to an unambiguous free fn
+        in the very same module. Unknown receivers alone are never findings.
+        """
+        def import_contains(pos: int, name: str) -> bool:
+            if self.at(pos) != "use":
+                return False
+            end = next((p for p in self.siblings(pos + 1, self.scope_end(pos))
+                        if self.at(p) == ";"), self.scope_end(pos))
+            return name in self.t[pos + 1:end]
+
+        reported = set()
+        for i, word in enumerate(self.t):
+            if word != "FrameTextures" or not self.seq(i + 1, "::", "default", "(", ")", ";"):
+                continue
+            caller = self.parent[i]
+            if self.at(caller) != "{" or not self.function[i] or self.function[caller]:
+                continue  # Only a direct local in an ordinary function body.
+            module = self.parent[caller]
+            if module >= 0 and self.at(module - 2) != "mod":
+                continue
+            start = self.statement_start(i)
+            if self.at(start) != "let":
+                continue
+            k = start + 1 + int(self.at(start + 1) == "mut")
+            cache = self.at(k)
+            if (not IDENT.fullmatch(cache) or cache == "_" or self.at(k + 1) != "="
+                    or not self.simple_path(self.t[k + 2:i + 1])):
+                continue
+            end = self.pair[caller]
+            if self.t[caller + 1:end].count(cache) != 1:
+                continue  # Used, passed to a helper, captured, or shadowed.
+            if any(w == "use" and import_contains(j, "*")
+                   for j, w in enumerate(self.t[caller + 1:end], caller + 1)):
+                continue  # A local import may supply a different callee.
+            items = list(self.siblings(module + 1, self.pair.get(module, len(self.t))))
+            # Named module imports/statics can supply the bare receiver. For
+            # imports, count group and alias names too rather than guessing.
+            if any((self.at(j) in {"static", "const"} and self.at(j + 1 + int(self.at(j + 1) == "mut")) == cache)
+                   or import_contains(j, cache)
+                   for j in items):
+                continue
+            direct = Counter(self.at(j) for j in self.siblings(i + 6, end)
+                             if IDENT.fullmatch(self.at(j)) and self.at(j - 1) in {";", "}"}
+                             and self.at(j + 1) == "(" and self.at(self.pair[j + 1] + 1) == ";")
+            owner = next((j for j in reversed(items) if j < caller and self.seq(j, "fn", self.function[i])), None)
+            if owner is None:
+                continue
+            for callee, count in direct.items():
+                # A parameter, local, import or nested item of the same name
+                # could shadow the sibling called here.
+                if callee == self.function[i] or self.t[owner + 2:end].count(callee) != count:
+                    continue
+                defs = [j for j in items if self.seq(j, "fn", callee)]
+                if len(defs) != 1 or self.at(defs[0] + 2) != "(":
+                    continue
+                args = defs[0] + 2
+                body = self.pair[args] + 1
+                if self.at(body) != "{" or cache in self.t[args + 1:body]:
+                    continue
+                limit = self.pair[body]
+                # Any other spelling of the name may introduce a local/alias,
+                # pattern, closure parameter or import. Nested items and local
+                # glob imports are ambiguous; leave those to the Rust compiler.
+                consumers = {use for use, _, _ in self.consumed_frames(body + 1, limit, [cache])}
+                if not consumers or any(w == "fn" or (w == cache and j not in consumers)
+                                        or (w == "use" and import_contains(j, "*"))
+                                        for j, w in enumerate(self.t[body + 1:limit], body + 1)):
+                    continue
+                for use in sorted(consumers - reported):
+                    yield self.evidence(use, use + 6, "misplaced-frame-cache", path)
+                reported.update(consumers)
+
     def scan(self, path: str) -> list[Finding]:
         findings = []
         reported_forgets = set()
@@ -778,6 +855,9 @@ class Syntax:
                 if word == "(" and op not in reported_forgets and self.mem_forget(op) and self.obvious_forget(op):
                     start = self.statement_start(op)
                     findings.append(self.evidence(start, self.pair[op] + 1, "explicit-discard", path, op))
+        extra = list(self.misplaced_cache_uses(path)) if "FrameTextures" in self.t else []
+        findings.extend(extra)
+        if extra or "forget" in self.t:
             findings.sort(key=lambda finding: finding.line)
         return findings
 
