@@ -1149,7 +1149,8 @@ mod tests {
         let now = Instant::now();
         let first_pending = n.queue.front().unwrap().admitted + PENDING_TOAST_TTL;
         assert_eq!(n.advance(now, true), Some(first_pending));
-        let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(500.0, 260.0));
+        // This fixture exercises two real visible cards below the 76pt open strip.
+        let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(500.0, 340.0));
         let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, true);
         let theme = Theme::aurora();
         let draws_name = |n: &Notifications| {
