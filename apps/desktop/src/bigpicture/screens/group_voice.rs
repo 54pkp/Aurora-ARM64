@@ -148,6 +148,7 @@ pub(super) struct GroupEntry {
 /// Passive projection shared with the Quick Access drawer. Keep safety controls
 /// when the target retires, but not media facts from its last roster snapshot.
 pub(in crate::bigpicture) struct CallMedia {
+    scope: model::voice::VoiceCallScope,
     mic_problem: bool,
     input_pending: bool,
     capture_verified: bool,
@@ -176,6 +177,13 @@ pub(super) fn ordered_party_people(
     by_id.into_values().flatten().collect()
 }
 
+fn party_roster_scope_current(
+    observed: model::voice::VoiceCallScope, requested: model::voice::VoiceCallScope,
+    settings_session: Option<model::voice::VoiceSessionScope>,
+) -> bool {
+    observed == requested && settings_session == Some(requested.session)
+}
+
 impl CallMedia {
     /// The QAM caller first validates the live room lease via current_call_media.
     /// Recheck the call scope/phase before deriving any private roster readout.
@@ -183,8 +191,17 @@ impl CallMedia {
         &self, state: &State, scope: model::voice::VoiceCallScope,
     ) -> Vec<PartyReadout> {
         use model::voice::CallTarget;
-        if !matches!(scope.target, CallTarget::Room { .. }) { return Vec::new(); }
-        if friends_voice::call_playback_readout(state, scope).is_none() { return Vec::new(); }
+        // The full group page already withholds participants when Settings
+        // still belongs to a retired login. QAM otherwise accepts an
+        // Unverified playback projection and paints the old roster's names
+        // and sound-off flags alongside it. Keep safety controls and passive
+        // route status available, but never pair those with unbound people.
+        if !matches!(scope.target, CallTarget::Room { .. })
+            || !party_roster_scope_current(self.scope, scope, state.voice_settings.readback.session)
+            || friends_voice::call_playback_readout(state, scope).is_none()
+        {
+            return Vec::new();
+        }
         let Some(call) = state.voice.call.as_ref() else { return Vec::new(); };
         let people = ordered_party_people(&call.people, scope.session.account);
         let mut names: Vec<_> = people.iter().map(|person| {
@@ -228,7 +245,7 @@ pub(in crate::bigpicture) fn current_call_media(
         && !live_room(scope.session, group, room) { return None; }
     let call = state.voice.call.as_ref()?;
     let input_pending = friends_voice::call_device_change_pending(state, scope, true);
-    Some(CallMedia { mic_problem: !input_pending && call.mic_problem.is_some(), input_pending,
+    Some(CallMedia { scope, mic_problem: !input_pending && call.mic_problem.is_some(), input_pending,
         capture_verified: !call.muted && friends_voice::activity_route_current(state, scope, true),
         muted: call.muted, talking: friends_voice::self_speaking(state, scope, call), output })
 }
@@ -716,6 +733,94 @@ mod tests {
         state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
         assert!(read(&state, true).is_none());
         assert_eq!(state.voice_settings.readback.capture, None);
+    }
+
+    #[test]
+    fn w52_m25d_group_hud_events_keep_listening_and_talking_independent_and_retire_roster() {
+        use client::{Event, State};
+        use model::voice::{CallPhase, CallTarget, Participant, VoiceCallScope, VoiceEvent, VoiceSessionScope};
+        let (mut state, session) = w52_room_mic_status_fixture();
+        state.account = "synthetic".into();
+        let old = state.voice_call_scope.unwrap();
+        let read = |s: &State, expected: VoiceCallScope| super::current_call_media(s, expected,
+            |owner, group, room| owner == expected.session
+                && matches!(expected.target, CallTarget::Room { group: g, room: r } if g == group && r == room));
+        let mut settings = state.voice_settings.clone();
+        settings.push_to_talk = true;
+        settings.push_to_talk_key = "V".into();
+        settings.input_volume = 1.0;
+        settings.output_volume = 1.0;
+        settings.readback.session = Some(session);
+        settings.readback.capture = Some((old, 9));
+        settings.readback.input_device.verified_route = Some((old, "synthetic-in".into()));
+        settings.readback.output_device.verified_route = Some((old, "synthetic-out".into()));
+        state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+        let mut voice = state.voice.clone();
+        let call = voice.call.as_mut().unwrap();
+        call.muted = false;
+        call.mic_problem = None;
+        call.speaker_problem = None;
+        call.people = vec![
+            Participant { steam_id: session.account, ..Default::default() },
+            Participant { steam_id: 9, stream_revision: 2, talking: true, ..Default::default() },
+        ];
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        let labels = |s: &State, scope| read(s, scope).unwrap().party_roster(s, scope)
+            .into_iter().map(|row| (row.activity, row.sound_off)).collect::<Vec<_>>();
+        let idle = i18n::t!("In voice chat");
+        let talking = i18n::t!("Talking");
+        let muted = i18n::t!("Muted");
+        assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
+        assert_ne!(read(&state, old).unwrap().mic_label(), talking);
+        // Actor emits a positive sample only after an authorized PTT press,
+        // and an empty local sample after release; no actual key/audio here.
+        voice.call.as_mut().unwrap().people[0].talking = true;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert_eq!(labels(&state, old), vec![(talking, false), (talking, false)]);
+        voice.call.as_mut().unwrap().people[0].talking = false;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
+        // Mute dominates a lagging positive local sample; playback remains.
+        let call = voice.call.as_mut().unwrap();
+        call.muted = true;
+        call.people[0].talking = true;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert_eq!(labels(&state, old), vec![(muted, false), (talking, false)]);
+        assert_eq!(read(&state, old).unwrap().mic_label(), muted);
+        // Output off does not mutate any member's microphone state.
+        voice.call.as_mut().unwrap().deaf = true;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert_eq!(labels(&state, old), vec![(muted, true), (idle, false)]);
+        let retired = read(&state, old).unwrap();
+        voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert!(read(&state, old).is_none());
+        assert!(retired.party_roster(&state, old).is_empty());
+        state.apply(&Event::VoiceScope(None));
+        let next_session = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        state.apply(&Event::VoiceSessionScope(Some(next_session)));
+        let next = VoiceCallScope { session: next_session, generation: old.generation + 1,
+            target: CallTarget::Room { group: 23, room: 8 } };
+        let call = voice.call.as_mut().unwrap();
+        call.target = next.target;
+        call.phase = CallPhase::InCall;
+        call.people = vec![Participant { steam_id: 11, stream_revision: 3, talking: true, ..Default::default() }];
+        call.deaf = false;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        state.apply(&Event::VoiceScope(Some(next)));
+        // The new state/scope can precede the new Settings; an old receipt
+        // cannot authorize the QAM roster even with the same room number.
+        state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+        assert!(read(&state, next).is_some(), "Leave/safety and pending output status survive");
+        assert!(labels(&state, next).is_empty());
+        assert!(read(&state, old).is_none());
+        settings.readback.session = Some(next_session);
+        settings.readback.output_device.verified_route = Some((next, "synthetic-new-out".into()));
+        settings.readback.capture = None;
+        settings.readback.input_device.verified_route = None;
+        state.apply(&Event::Voice(VoiceEvent::Settings(settings)));
+        assert_eq!(labels(&state, next), vec![(talking, false)]);
+        assert!(retired.party_roster(&state, next).is_empty(), "old media cannot adopt a replacement");
     }
 
     #[test]
