@@ -5947,8 +5947,9 @@ fn retire_accessibility_scale_preview(bp: &mut BigPicture, ctx: &egui::Context) 
     // Move only the controls from the vanished preview, never the category
     // rail or an unrelated editor. A retained click cannot choose another row.
     let focus = bp.focus.current.or(bp.settings.last_focus);
-    if ["disp-scale-save", "disp-scale-cancel"].into_iter()
-        .any(|key| focus == Some(Id::unique(("bp-set-row", ACCESSIBILITY, key))))
+    if preview.visit == bp.page_focus_epoch
+        && ["disp-scale-save", "disp-scale-cancel"].into_iter()
+            .any(|key| focus == Some(Id::unique(("bp-set-row", ACCESSIBILITY, key))))
     {
         bp.focus.take_press();
         focus_scale_row(bp, ACCESSIBILITY, preview.owner);
@@ -6041,6 +6042,24 @@ fn m27e_accessibility_native_order_keeps_reader_and_text_reachable() {
     assert_eq!(names(&legacy)[0], "disp-acc-text-scale");
 }
 
+fn current_accessibility_text_value(preview: Option<SettingsScalePreview>, visit: u64, observed: u8) -> u8 {
+    preview.filter(|p| p.visit == visit).and_then(|p| p.text())
+        .filter(|(expected, next)| *expected == observed && (100..=150).contains(next))
+        .map_or(observed, |(_, next)| next)
+}
+
+#[test]
+fn m28g_accessibility_text_preview_rejects_other_visit_and_changed_saved_value() {
+    let draft=SettingsScalePreview { section:ACCESSIBILITY, frame:7, visit:12,
+        owner:ScaleFocusOwner::Text, edit:ScaleEdit::Text{expected:120,next:130}, deadline:None };
+    assert_eq!(current_accessibility_text_value(Some(draft),12,120),130);
+    assert_eq!(current_accessibility_text_value(Some(draft),13,120),120);
+    assert_eq!(current_accessibility_text_value(Some(draft),12,140),140);
+    let invalid=SettingsScalePreview{edit:ScaleEdit::Text{expected:120,next:151},..draft};
+    assert_eq!(current_accessibility_text_value(Some(invalid),12,120),120);
+    assert_eq!(current_accessibility_text_value(None,12,120),120);
+}
+
 fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool,
     ctx: Option<&egui::Context>, frame: Option<&Frame>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -6073,8 +6092,8 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
         .position(|m| *m == cb_mode)
         .unwrap_or(0);
     let observed = bp.settings.accessibility_cfg.ui_text_scale_pct;
-    let txt_pct = ctx.and_then(|ctx| scale_preview(ctx, bp.settings.section))
-        .and_then(|preview| preview.text()).map_or(observed, |(_, next)| next);
+    let txt_pct = current_accessibility_text_value(
+        ctx.and_then(|ctx| scale_preview(ctx, bp.settings.section)), bp.page_focus_epoch, observed);
     let scoped = ctx.is_some() && steam_ui;
     let min = TEXT_SCALE_STEPS[0];
     let max = TEXT_SCALE_STEPS[TEXT_SCALE_STEPS.len() - 1];
@@ -6250,7 +6269,8 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
         if native_appearance && let Some(f) = frame {
             restore_retired_accessibility_scale_focus(bp, f, ctx, &rows, ticket);
         }
-        if !unavailable && let Some(preview) = scale_preview(ctx, ACCESSIBILITY) {
+        if !unavailable && let Some(preview) = scale_preview(ctx, ACCESSIBILITY)
+            .filter(|p| p.visit == bp.page_focus_epoch && p.matches_saved(observed, saved_view)) {
             if let Some(index) = accessibility_preview_row_index(&rows, preview.owner) {
                 rows.splice(index + 1..index + 1, scale_preview_actions(bp, ctx));
             }

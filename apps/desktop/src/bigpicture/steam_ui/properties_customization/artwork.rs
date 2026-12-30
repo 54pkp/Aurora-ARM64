@@ -13,21 +13,28 @@ type PreviewImage = (egui::load::SizedTexture, Rect);
 struct PreviewVersion {
     app: AppId,
     kind: &'static str,
+    active: bool,
     custom: Option<String>,
     receipt: Receipt,
 }
 
 impl PreviewVersion {
-    fn read(app: AppId, kind: &'static str, bound: bool, feedback: Option<&ChangeFeedback>) -> Self {
+    fn read(
+        app: AppId,
+        kind: &'static str,
+        active: bool,
+        bound: bool,
+        feedback: Option<&ChangeFeedback>,
+    ) -> Self {
         // Read status before the source, and only probe the bound app/type.
         let receipt = feedback.and_then(|view| view.status(kind));
-        let custom = bound.then(|| custom_art(app, kind)).flatten();
-        Self { app, kind, custom, receipt }
+        let custom = (active && bound).then(|| custom_art(app, kind)).flatten();
+        Self { app, kind, active, custom, receipt }
     }
 
     fn source(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
-        if is_pending(self.receipt) {
+        if !self.active || self.app == 0 || is_pending(self.receipt) {
             return None;
         }
         if let Some(custom) = self.custom.as_deref() {
@@ -42,13 +49,24 @@ impl PreviewVersion {
         }))
     }
 
+    fn same_source_slot(&self, other: &Self) -> bool {
+        self.app == other.app
+            && self.kind == other.kind
+            && self.active == other.active
+            && self.custom == other.custom
+    }
+
     fn still_current(
         &self,
         latest: &Self,
         uri: &str,
         registered: impl FnOnce(&str) -> bool,
     ) -> bool {
-        self == latest && !is_pending(latest.receipt) && registered(uri)
+        self == latest
+            && latest.active
+            && latest.app != 0
+            && !is_pending(latest.receipt)
+            && registered(uri)
     }
 }
 
@@ -113,14 +131,60 @@ fn receipt_label(
     }
 }
 
-fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> Option<PreviewImage> {
-    if !visible.is_positive() {
-        return None;
+#[derive(Debug, PartialEq)]
+enum PreviewResolve {
+    Ready(PreviewImage),
+    Loading,
+    Unavailable,
+}
+
+impl PreviewResolve {
+    fn into_image(self) -> Option<PreviewImage> {
+        match self {
+            Self::Ready(image) => Some(image),
+            Self::Loading | Self::Unavailable => None,
+        }
     }
-    let uri = uri.filter(|uri| is_registered_uri(uri))?;
-    let texture = w::load_contained_texture(ui, uri, bounds.size())?;
-    let target = contain(bounds, texture.size)?;
-    target.intersect(visible).is_positive().then_some((texture, target))
+
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+}
+
+fn preview_placeholder(paint_pending: bool, loading: bool) -> &'static str {
+    if paint_pending {
+        t!("Saving…")
+    } else if loading {
+        t!("Loading…")
+    } else {
+        t!("Preview unavailable")
+    }
+}
+
+fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> PreviewResolve {
+    if !visible.is_positive() {
+        return PreviewResolve::Unavailable;
+    }
+    let Some(uri) = uri.filter(|uri| !uri.is_empty() && is_registered_uri(uri)) else {
+        return PreviewResolve::Unavailable;
+    };
+    if let Some(texture) = w::load_contained_texture(ui, uri, bounds.size()) {
+        return match contain(bounds, texture.size)
+            .filter(|target| target.intersect(visible).is_positive())
+        {
+            Some(target) => PreviewResolve::Ready((texture, target)),
+            None => PreviewResolve::Unavailable,
+        };
+    }
+    if w::image_state(ui, uri) == w::ImageState::Loading {
+        PreviewResolve::Loading
+    } else {
+        PreviewResolve::Unavailable
+    }
 }
 
 fn draw_preview(
@@ -151,12 +215,14 @@ fn draw_preview(
         );
         return;
     }
-    painter.text(
+    paint::line(
+        &painter,
         bounds.center(),
         Align2::CENTER_CENTER,
         placeholder,
-        egui::FontId::proportional(11.0 * s),
+        w::font(11.0 * s),
         Color32::WHITE,
+        (bounds.width() - 8.0 * s).max(1.0),
     );
 }
 
@@ -204,6 +270,7 @@ pub(in crate::bigpicture) fn draw(
         && ui.opacity() >= 0.99
         && !ui.ctx().will_discard()
         && property_view_clear(bp, ui, app, has_inline_confirm);
+    let page_active = app != 0 && bp.page() == Page::GameManage(app);
     let mut first = !sort_available && available;
     let row_height = if odin_body { card_detail_h } else { row_h };
     let row_step = row_height + if odin_body { card_gap } else { 0.0 };
@@ -213,7 +280,13 @@ pub(in crate::bigpicture) fn draw(
         ("hero", t!("Custom background")),
         ("logo", t!("Custom logo")),
     ] {
-        let version = PreviewVersion::read(app, kind, binding.is_some(), feedback.as_ref());
+        let version = PreviewVersion::read(
+            app,
+            kind,
+            page_active,
+            binding.is_some(),
+            feedback.as_ref(),
+        );
         let receipt = version.receipt;
         let pending = is_pending(receipt);
         let custom = &version.custom;
@@ -221,11 +294,13 @@ pub(in crate::bigpicture) fn draw(
             Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 58.0 * s));
         let visible = preview.intersect(clip).intersect(ui.clip_rect());
         let source = version.source();
-        let image = resolve_preview(ui, preview, visible, source.as_deref());
-        let preview_ready = image.is_some()
+        let resolved = resolve_preview(ui, preview, visible, source.as_deref());
+        let preview_loading = resolved.is_loading();
+        let preview_ready = resolved.is_ready()
             && source.as_deref().is_some_and(is_registered_uri)
             && visible.contains(preview.min)
             && visible.contains(preview.max);
+        let image = resolved.into_image();
         y += if odin_body {
             58.0 * s + card_gap
         } else {
@@ -351,9 +426,17 @@ pub(in crate::bigpicture) fn draw(
             && let Some(view) = feedback.as_mut()
         {
             match choose_custom_art(ui.ctx(), app, kind) {
-                Ok(None) => {} // Cancelled picker never queues a write.
+                Ok(None) => {
+                    // Cancelled picker never queues a write or leaks a modal
+                    // release into another row.
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.focus.take_press();
+                }
                 Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
-                Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
+                Err(error) => {
+                    view.record(kind, ChangeOperation::Import, Err(error));
+                    ui.ctx().request_repaint();
+                }
             }
         }
 
@@ -377,36 +460,54 @@ pub(in crate::bigpicture) fn draw(
             && let Some(view) = feedback.as_mut()
             && !is_pending(view.status(kind))
         {
-            view.record(
-                kind,
-                ChangeOperation::Reset,
-                clear_custom_art(ui.ctx(), app, kind),
-            );
+            let outcome = clear_custom_art(ui.ctx(), app, kind);
+            if outcome.is_err() {
+                ui.ctx().request_repaint();
+            }
+            view.record(kind, ChangeOperation::Reset, outcome);
         }
 
         // Change/Reset can invalidate a candidate in this very pass. A worker
         // can also publish a new custom source while the old/default texture
         // resolves. Only submit a texture once the same app/type still selects
         // it, even when the old URI remains registered or is a default URL.
-        let (image, paint_pending, source_changed) =
+        let (image, paint_pending, loading) =
             if let Some(uri) = source.as_deref().filter(|_| image.is_some()) {
-                let latest = PreviewVersion::read(app, kind, binding.is_some(), feedback.as_ref());
+                let latest = PreviewVersion::read(
+                    app,
+                    kind,
+                    page_active,
+                    binding.is_some(),
+                    feedback.as_ref(),
+                );
                 let current = version.still_current(&latest, uri, is_registered_uri);
                 if !current {
                     ui.ctx().request_repaint();
                 }
-                (image.filter(|_| current), is_pending(latest.receipt), !current)
+                (
+                    image.filter(|_| current),
+                    is_pending(latest.receipt),
+                    !current && latest.active && latest.app != 0,
+                )
             } else {
-                let latest_receipt = feedback.as_ref().and_then(|view| view.status(kind));
-                (None, is_pending(latest_receipt), false)
+                let latest = PreviewVersion::read(
+                    app,
+                    kind,
+                    page_active,
+                    binding.is_some(),
+                    feedback.as_ref(),
+                );
+                let source_changed = !version.same_source_slot(&latest);
+                if source_changed {
+                    ui.ctx().request_repaint();
+                }
+                (
+                    None,
+                    is_pending(latest.receipt),
+                    (source_changed || preview_loading) && latest.active && latest.app != 0,
+                )
             };
-        let placeholder = if paint_pending {
-            t!("Saving…")
-        } else if source_changed {
-            t!("Loading…")
-        } else {
-            t!("Preview unavailable")
-        };
+        let placeholder = preview_placeholder(paint_pending, loading);
         draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
     }
     if let Some(feedback) = feedback {
@@ -467,7 +568,11 @@ mod tests {
         let app = 410;
         for kind in ["capsule", "hero", "logo"] {
             let version = |custom: Option<&str>, receipt| PreviewVersion {
-                app, kind, custom: custom.map(str::to_owned), receipt,
+                app,
+                kind,
+                active: true,
+                custom: custom.map(str::to_owned),
+                receipt,
             };
             let default = version(None, None);
             let selected = version(Some("synthetic:first"), None);
@@ -527,6 +632,165 @@ mod tests {
             assert!(!focus_change_after_reset(
                 available, pending, custom, focused
             ));
+        }
+    }
+
+    #[test]
+    fn w52_m28g_resolve_preview_distinguishes_loading_from_decode_failure_and_scales_cleanly() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        const LOADING_URI: &str = "https://cdn.example/m28g/loading.png";
+        const BROKEN_URI: &str = "https://cdn.example/m28g/broken.png";
+        const HERO_URI: &str = "https://cdn.example/m28g/hero.png";
+
+        struct SyntheticPreviewLoader {
+            ready: AtomicBool,
+        }
+
+        impl TextureLoader for SyntheticPreviewLoader {
+            fn id(&self) -> &str {
+                "w52-m28g-synthetic-preview-loader"
+            }
+
+            fn load(
+                &self,
+                _: &egui::Context,
+                uri: &str,
+                _: egui::TextureOptions,
+                _: SizeHint,
+            ) -> TextureLoadResult {
+                let base = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+                match base {
+                    LOADING_URI => {
+                        if self.ready.load(Ordering::Acquire) {
+                            Ok(TexturePoll::Ready {
+                                texture: SizedTexture::new(
+                                    egui::TextureId::User(2801),
+                                    vec2(600.0, 900.0),
+                                ),
+                            })
+                        } else {
+                            Ok(TexturePoll::Pending { size: None })
+                        }
+                    }
+                    BROKEN_URI => Err(LoadError::Loading("HTTP 404 not found".into())),
+                    HERO_URI => Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(
+                            egui::TextureId::User(2802),
+                            vec2(1920.0, 620.0),
+                        ),
+                    }),
+                    _ => Err(LoadError::NotSupported),
+                }
+            }
+
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        for scale in [0.85_f32, 1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let loader = Arc::new(SyntheticPreviewLoader {
+                ready: AtomicBool::new(false),
+            });
+            ctx.add_texture_loader(loader.clone());
+            let bounds = Rect::from_min_size(pos2(16.0, 24.0), vec2(214.0 * scale, 58.0 * scale));
+            let visible = bounds;
+            loader.ready.store(false, Ordering::Release);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(
+                    resolve_preview(ui, bounds, visible, Some(LOADING_URI)),
+                    PreviewResolve::Loading
+                );
+                assert_eq!(preview_placeholder(false, true), t!("Loading…"));
+                assert_eq!(preview_placeholder(true, true), t!("Saving…"));
+                assert_eq!(
+                    resolve_preview(ui, bounds, visible, Some(BROKEN_URI)),
+                    PreviewResolve::Unavailable
+                );
+                assert_eq!(preview_placeholder(false, false), t!("Preview unavailable"));
+                assert_eq!(
+                    resolve_preview(
+                        ui,
+                        bounds,
+                        visible,
+                        Some("file:///aurora-local-art/unregistered-m28g.png")
+                    ),
+                    PreviewResolve::Unavailable
+                );
+                match resolve_preview(ui, bounds, visible, Some(HERO_URI)) {
+                    PreviewResolve::Ready((tex, target)) => {
+                        assert_eq!(tex.id, egui::TextureId::User(2802));
+                        assert!(bounds.expand(0.001).contains_rect(target));
+                    }
+                    other => panic!("expected ready hero preview, got {other:?}"),
+                }
+            });
+            out.textures_delta.clear();
+
+            loader.ready.store(true, Ordering::Release);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                match resolve_preview(ui, bounds, visible, Some(LOADING_URI)) {
+                    PreviewResolve::Ready((tex, target)) => {
+                        assert_eq!(tex.id, egui::TextureId::User(2801));
+                        assert!(bounds.expand(0.001).contains_rect(target));
+                        assert!((target.center() - bounds.center()).length() < 0.01);
+                    }
+                    other => panic!("expected loaded capsule preview, got {other:?}"),
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_m28g_game_switch_and_inactive_page_never_expose_stale_thumbnail() {
+        for kind in ["capsule", "hero", "logo"] {
+            let active_a = PreviewVersion {
+                app: 510,
+                kind,
+                active: true,
+                custom: Some("synthetic:a".into()),
+                receipt: None,
+            };
+            let inactive_a = PreviewVersion {
+                active: false,
+                ..PreviewVersion {
+                    app: 510,
+                    kind,
+                    active: true,
+                    custom: Some("synthetic:a".into()),
+                    receipt: None,
+                }
+            };
+            let zero_app = PreviewVersion {
+                app: 0,
+                kind,
+                active: true,
+                custom: None,
+                receipt: None,
+            };
+            let active_b = PreviewVersion {
+                app: 511,
+                kind,
+                active: true,
+                custom: None,
+                receipt: None,
+            };
+            assert!(inactive_a.source().is_none());
+            assert!(zero_app.source().is_none());
+            assert!(!active_a.still_current(&inactive_a, "synthetic:a", |_| true));
+            assert!(!active_a.still_current(&active_b, "synthetic:a", |_| true));
+            assert!(!active_a.same_source_slot(&inactive_a));
+            assert!(!active_a.same_source_slot(&active_b));
+            assert!(active_a.still_current(&active_a, "synthetic:a", |_| true));
         }
     }
 }

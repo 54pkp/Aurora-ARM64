@@ -5902,6 +5902,33 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             assert!(bp.settings.root_rendered && bp.settings.root_row_ids.windows(3)
                 .any(|group| group==[theme,preview,shop]),
                 "the real rendered and permitted theme/preview/shop rows must be adjacent");
+            // M28G: real provider and body registration order, including the last
+            // stock layout/trackpad controls and the later appearance extensions.
+            let row_id = |key: &str| Id::unique(("bp-set-row", KEYBOARD, key));
+            let haptic = row_id("osk-haptic-strength");
+            let desktop = osk_position_dropdown::root_focus_id();
+            let overlay = row_id("osk-position-overlay");
+            let edit = row_id(dropdowns::keyboard_layout_picker::EDIT_KEY);
+            let trigger = row_id("osk-trigger-clicks");
+            let sensitivity = row_id("osk-trackpad-sens");
+            let extensions = [row_id("osk-scale"), row_id("osk-opacity")];
+            let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx);
+            let mut stock = vec![theme, preview, shop, haptic, desktop, overlay, edit];
+            stock.extend(before.enabled_languages.iter().map(|layout|
+                row_id(&visit.option_key(&format!("osk-current:{}", layout.bcp47())))));
+            stock.extend([trigger, sensitivity]);
+            let ids = &bp.settings.root_row_ids;
+            let index = |id| ids.iter().position(|row| *row == id).expect("actual keyboard row");
+            assert!(stock.windows(2).all(|pair| index(pair[1]) == index(pair[0]) + 1),
+                "official controls must stay contiguous, not be displaced by extension rails");
+            assert_eq!(&ids[ids.len()-2..], &extensions);
+            assert!(index(sensitivity) < index(extensions[0]));
+            for i in 1..=8 {
+                let quick = row_id(&format!("osk-quick-chat-{i}"));
+                if ids.contains(&quick) {
+                    assert!(index(sensitivity) < index(quick) && index(quick) < index(extensions[0]));
+                }
+            }
             assert_eq!(paint(&mut bp, Some(Dir::Right), false, false, vec![], density), (Some(theme), false));
             neutral(&mut bp, &mut paint);
             assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], density), (Some(shop), false));
@@ -5949,6 +5976,37 @@ fn w52_keyboard_preview_dpad_root_modal_return_and_touch() {
             paint(&mut bp, None, false, false, touch(pos, true), new_dpr);
             paint(&mut bp, None, false, false, touch(pos, false), new_dpr);
             assert!(!crate::builtin::store::Store::native_points_present(&ctx));
+
+            // Close the preview and walk the real ordered root to the position
+            // dropdown and the layout editor. Their B paths must restore the
+            // semantic row and actual scroll target, without touching prefs.
+            assert_eq!(paint(&mut bp, None, false, true, vec![], new_dpr), (Some(preview), false));
+            for target in [shop, haptic, desktop] {
+                for _ in 0..4 { paint(&mut bp, None, false, false, vec![], new_dpr); }
+                assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], new_dpr), (Some(target), false));
+            }
+            for _ in 0..8 { paint(&mut bp, None, false, false, vec![], new_dpr); }
+            let desktop_scroll = bp.scroller("rows").target;
+            paint(&mut bp, None, true, false, vec![], new_dpr);
+            assert!(bp.settings.osk_position_dropdown.is_open());
+            paint(&mut bp, None, false, false, vec![], new_dpr);
+            assert_eq!(paint(&mut bp, None, false, true, vec![], new_dpr), (Some(desktop), false));
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(bp.scroller("rows").target, desktop_scroll);
+
+            for target in [overlay, edit] {
+                for _ in 0..4 { paint(&mut bp, None, false, false, vec![], new_dpr); }
+                assert_eq!(paint(&mut bp, Some(Dir::Down), false, false, vec![], new_dpr), (Some(target), false));
+            }
+            for _ in 0..8 { paint(&mut bp, None, false, false, vec![], new_dpr); }
+            let edit_scroll = bp.scroller("rows").target;
+            assert!(edit_scroll >= desktop_scroll);
+            paint(&mut bp, None, true, false, vec![], new_dpr);
+            assert!(settings_dropdown_open(&bp), "actual layout editor opens");
+            paint(&mut bp, None, false, false, vec![], new_dpr);
+            assert_eq!(paint(&mut bp, None, false, true, vec![], new_dpr), (Some(edit), false));
+            assert!(!settings_dropdown_open(&bp));
+            assert_eq!(bp.scroller("rows").target, edit_scroll);
         }
     });
 }

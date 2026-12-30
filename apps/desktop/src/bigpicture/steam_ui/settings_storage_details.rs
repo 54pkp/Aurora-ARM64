@@ -552,7 +552,12 @@ impl StorageRootFocusRows {
 
         let mut game = self.copies.iter().filter(valid).filter(|copy| copy.app_id == old.app_id);
         if let Some(copy) = game.next().filter(|_| game.next().is_none()) {
-            return Some(copy.row);
+            // Only another library root can be the navigation hint for a
+            // moved game. At the old root, a different mount or install
+            // directory is not the old copy, even if AppID is unique.
+            if old.volume.volume().is_some_and(|volume| volume.root != copy.volume.root) {
+                return Some(copy.row);
+            }
         }
 
         rank.and_then(|rank| self.copies.iter().enumerate()
@@ -2860,6 +2865,39 @@ mod tests {
         let neighbors = root_focus_rows(&available, &[available.clone()], &[neighbor, another.clone()]);
         assert_eq!(neighbors.copy_return_focus(&old, rank), Some(another.row_id()));
         assert_eq!(StorageRootFocusRows::default().copy_return_focus(&old, rank), None);
+    }
+
+    #[test]
+    fn w52_m28j_storage_return_does_not_adopt_sole_same_app_at_original_root() {
+        let at = Instant::now();
+        let original = root_focus_volume("/fixture/original/Steam", 7, at);
+        let old = root_focus_copy(&original, 42, "Original copy");
+        let before = root_focus_rows(&original, &[original.clone()], &[old.clone()]);
+        let rank = before.copy_rank(old.row_id());
+        assert_eq!(rank, Some(0));
+
+        let now = at + Duration::from_millis(1);
+        let refreshed = VolumeKey { receipt: now, ..original.clone() };
+        let still_original = root_focus_copy(&refreshed, 42, "Original copy");
+        let ready = root_focus_rows(&refreshed, &[refreshed.clone()], &[still_original.clone()]);
+        assert_eq!(ready.copy_return_focus(&old, rank), Some(still_original.row_id()));
+
+        let another_install = root_focus_copy(&refreshed, 42, "Other install");
+        let rescanned = root_focus_rows(&refreshed, &[refreshed.clone()], &[another_install]);
+        assert_eq!(rescanned.copy_return_focus(&old, rank), Some(refreshed.tab_id()));
+
+        let remounted = root_focus_volume("/fixture/original/Steam", 9, now);
+        let unrelated = root_focus_copy(&remounted, 42, "Original copy");
+        let neighbor = root_focus_copy(&remounted, 45, "Neighbor");
+        let replaced = root_focus_rows(&remounted, &[remounted.clone()], &[unrelated, neighbor.clone()]);
+        assert_eq!(replaced.copy_return_focus(&old, rank), Some(neighbor.row_id()));
+        assert_eq!(replaced.copy_return_focus(&old, None), Some(remounted.tab_id()));
+
+        let destination = root_focus_volume("/fixture/destination/Steam", 10, now);
+        let moved = root_focus_copy(&destination, 42, "Original copy");
+        let after_move = root_focus_rows(&destination, &[destination.clone()], &[moved.clone()]);
+        assert_eq!(after_move.copy_return_focus(&old, rank), Some(moved.row_id()));
+        assert!(!old.same_card(&moved), "navigation must not transfer action identity");
     }
 
     #[test]

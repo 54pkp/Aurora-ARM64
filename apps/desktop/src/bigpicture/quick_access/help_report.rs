@@ -39,6 +39,12 @@ impl Presentation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RetiredEditor {
+    AwaitingPaint,
+    Painted(u64),
+}
+
 #[derive(Default)]
 pub(super) struct Flow {
     account: Option<(u64, u64)>,
@@ -48,7 +54,7 @@ pub(super) struct Flow {
     discussions: help_discussions::LinkCopy,
     presentation: Presentation,
     editor: Option<Editor>,
-    retired_editor: bool,
+    retired_editor: Option<RetiredEditor>,
     pub tour: Option<u8>,
 }
 
@@ -64,7 +70,7 @@ impl Flow {
         self.scope = scope.filter(|_| visible && owner.is_some());
     }
     pub(super) fn leave(&mut self) {
-        self.retired_editor |= self.editor.take().is_some();
+        self.cancel_editor();
         self.discussions.observe(None);
         self.presentation = Presentation::default();
         self.stage = Stage::Home;
@@ -145,10 +151,12 @@ impl Flow {
         self.presentation = Presentation::default();
         true
     }
-    pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor }
+    pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor.is_some() }
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
     pub(super) fn cancel_editor(&mut self) {
-        if self.editor.take().is_some() { self.retired_editor = true; }
+        if self.editor.take().is_some() {
+            self.retired_editor = Some(RetiredEditor::AwaitingPaint);
+        }
     }
     pub(super) fn editor_press(&mut self, p: Press, from_keys: bool) {
         if let Some(editor) = &mut self.editor && !from_keys {
@@ -178,10 +186,20 @@ impl Flow {
             if let Some(e) = self.editor.take() {
                 if commit { self.commit_draft(e.text); }
             }
-            self.retired_editor = true;
+            self.retired_editor = Some(RetiredEditor::Painted(ui.ctx().cumulative_frame_nr()));
             ui.ctx().request_repaint();
         } else if self.editor.is_none() {
-            self.retired_editor = false;
+            let frame = ui.ctx().cumulative_frame_nr();
+            // A sizing/discarded pass can paint again in this same frame.
+            // Keep old input owned by the retired editor throughout it.
+            self.retired_editor = match self.retired_editor {
+                Some(RetiredEditor::AwaitingPaint) => {
+                    ui.ctx().request_repaint();
+                    Some(RetiredEditor::Painted(frame))
+                }
+                Some(RetiredEditor::Painted(retired)) if retired == frame => self.retired_editor,
+                _ => None,
+            };
         }
     }
 }
@@ -565,6 +583,55 @@ mod tests {
             paint(&mut flow, 1.18, vec![key(Key::Escape, true)], false, false);
             assert!(!flow.owns_input());
             assert_eq!(flow.stage, Stage::Editing, "repeat does not back out a second time");
+        }
+    }
+
+    #[test]
+    fn w52_m28j_report_retirement_shields_additional_paints_in_the_same_frame() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
+        let theme = ui::Theme::daylight();
+        for route_hidden in [false, true] {
+            let ctx = Context::default();
+            let mut flow = Flow::default();
+            flow.observe(Some(scope()), true);
+            assert!(flow.open());
+            flow.restore_draft("synthetic local draft".into());
+            flow.edit(ctx.cumulative_frame_nr());
+
+            let _ = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                if route_hidden {
+                    flow.observe(Some(scope()), false);
+                } else {
+                    flow.editor_press(Press::B, false);
+                }
+                flow.draw_editor(ui, screen, 1.5, &theme, 1.0, !route_hidden);
+                assert!(!flow.editor_open());
+                assert!(flow.owns_input());
+                // A repeated paint within the retirement frame must not
+                // expose the report's parent rows to the ending input batch.
+                flow.draw_editor(ui, screen, 1.5, &theme, 1.0, !route_hidden);
+                assert!(flow.owns_input());
+                assert_eq!(flow.draft(), "synthetic local draft");
+                assert!(!flow.copy_requested());
+            });
+
+            let _ = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                events: vec![key(Key::Enter, true)],
+                ..Default::default()
+            }, |ui| {
+                flow.capture_text(ui.ctx(), !route_hidden);
+                flow.draw_editor(ui, screen, 1.5, &theme, 1.05, !route_hidden);
+                assert!(!flow.owns_input());
+                assert_eq!(flow.stage, if route_hidden { Stage::Home } else { Stage::Editing });
+                assert_eq!(flow.draft(), "synthetic local draft");
+                assert!(!flow.copy_requested());
+            });
         }
     }
 
