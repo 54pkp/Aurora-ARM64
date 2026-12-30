@@ -2,7 +2,7 @@
 //! client State; this module cannot create a snapshot, issue RPCs or infer a
 //! group from names or favorites.
 use std::collections::{BTreeMap,BTreeSet,HashMap};
-use egui::{Id,Pos2,Rect,Ui};
+use egui::{Id,Rect,Ui};
 use crate::app::FriendCategoryPrefs;
 
 pub(super) type Revision = (u64,u64,u64,u64);
@@ -97,15 +97,15 @@ pub(super) struct Presented {
     scope:Option<Id>,
     frame:u64,
     rows:HashMap<Id,Rect>,
-    pointer:Option<(Id,Rect)>,
+    focused:Option<Id>,
+    tap:super::chat_emoticons::VisibleTap,
     consumed:Option<u64>,
 }
 pub(super) struct InputGate {
     key:Id,
     previous:Presented,
     current:Presented,
-    press:Option<Pos2>,
-    release:Option<Pos2>,
+    released:Option<Id>,
     busy:bool,
     presentable:bool,
     active:bool,
@@ -120,42 +120,42 @@ impl InputGate {
         if previous.scope!=Some(scope)||(previous.frame.checked_add(1)!=Some(frame)&&previous.frame!=frame)||!presentable{
             previous=Presented::default();
         }
-        let (press,release,busy,ambiguous)=ui.input(|i|{
-            let(mut p,mut r)=(None,None);let mut ambiguous=false;
-            for event in &i.raw.events {
-                if let egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,..}=event {
-                    if *pressed{ambiguous|=p.replace(*pos).is_some()||r.is_some();}
-                    else{ambiguous|=r.replace(*pos).is_some();}
-                }
-            }
-            (p,r,i.pointer.primary_down()||i.pointer.primary_pressed()||i.pointer.primary_released()||p.is_some()||r.is_some(),ambiguous)
-        });
-        if ambiguous||!presentable||(active&&press.is_some()){previous.pointer=None;}
-        let current=Presented{scope:Some(scope),frame,rows:HashMap::new(),pointer:previous.pointer,consumed:None};
-        Self{key,previous,current,press:if ambiguous{None}else{press},release:if ambiguous{None}else{release},
-            busy,presentable,active:active&&!ambiguous}
+        // Use the preceding paint to bind the gesture once per frame, not
+        // separately for each row. The actual release must still match the
+        // current live ID and complete rectangle in allow().
+        let busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+            || i.pointer.primary_released() || i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Touch { .. } | egui::Event::PointerButton { button:egui::PointerButton::Primary, .. })));
+        let mut tap = if active { previous.tap } else { Default::default() };
+        let released = if active {
+            let targets: Vec<_> = previous.rows.iter().map(|(&id, &rect)| (id, rect)).collect();
+            tap.release(ui, &targets)
+        } else { None };
+        let current=Presented{scope:Some(scope),frame,rows:HashMap::new(),focused:None,tap,consumed:None};
+        Self{key,previous,current,released,busy,presentable,active}
     }
 
     pub(super) fn allow(&mut self,id:Id,rect:Rect,clip:Rect,hit:&super::Hit)->bool {
         let presented=self.presentable&&rect.is_positive()&&clip.contains_rect(rect);
-        if presented {self.current.rows.insert(id,rect);}
+        if presented {
+            self.current.rows.insert(id,rect);
+            if hit.focused {self.current.focused=Some(id);}
+        }
         let ready=self.active&&presented&&self.previous.rows.get(&id)==Some(&rect);
         let enabled=hit.response.as_ref().is_some_and(|r|r.enabled());
-        if ready&&enabled&&self.press.is_some_and(|p|rect.contains(p)){self.current.pointer=Some((id,rect));}
-        if !ready||!hit.activated||self.current.consumed==Some(self.current.frame){return false;}
+        if !ready||!enabled||!hit.activated||self.current.consumed==Some(self.current.frame){return false;}
         let clicked=hit.response.as_ref().is_some_and(|r|r.clicked());
-        let touch=self.current.pointer==Some((id,rect))&&self.release.is_some_and(|p|rect.contains(p))
+        let touch=self.released==Some(id)
             &&hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
-        let controller=!clicked&&!self.busy&&hit.focused;
+        let controller=!clicked&&!self.busy&&hit.focused&&self.previous.focused==Some(id);
         if touch||controller{
-            self.current.pointer=None;self.current.consumed=Some(self.current.frame);true
+            self.current.consumed=Some(self.current.frame);true
         }else{false}
     }
-    pub(super) fn finish(mut self,ui:&Ui){
-        if self.release.is_some()||!self.presentable{self.current.pointer=None;}
-        if self.current.pointer.is_some_and(|(id,r)|self.current.rows.get(&id)!=Some(&r)){
-            self.current.pointer=None;
-        }
+    pub(super) fn finish(self,ui:&Ui){
+        // A replayed layout pass has no fresh physical input; do not erase
+        // the contact saved by the first pass in the same viewport/frame.
+        if self.presentable && self.previous.scope == self.current.scope && self.previous.frame == self.current.frame { return; }
         ui.data_mut(|d|d.insert_temp(self.key,self.current));
     }
 }
@@ -241,7 +241,18 @@ mod tests{
         };
         step(new_scope,new_id,moved,false,vec![egui::Event::PointerMoved(pointer),fresh(true)],false);
         step(new_scope,new_id,moved,false,vec![fresh(false)],true);
-        for scale in [1.0,1.42,1.5]{
+        let touch=|device,contact,phase| egui::Event::Touch {
+            device_id:egui::TouchDeviceId(device),id:egui::TouchId(contact),phase,pos:pointer,force:None
+        };
+        // A second device/contact or a cancelled contact cannot borrow the
+        // same projected primary release, even at the unchanged row centre.
+        step(new_scope,new_id,moved,false,vec![touch(1,4,egui::TouchPhase::Start),fresh(true)],false);
+        step(new_scope,new_id,moved,false,vec![touch(8,4,egui::TouchPhase::End),fresh(false)],false);
+        step(new_scope,new_id,moved,false,vec![touch(1,4,egui::TouchPhase::Start),fresh(true)],false);
+        step(new_scope,new_id,moved,false,vec![touch(1,4,egui::TouchPhase::Cancel),fresh(false)],false);
+        step(new_scope,new_id,moved,false,vec![touch(1,9,egui::TouchPhase::Start),fresh(true)],false);
+        step(new_scope,new_id,moved,false,vec![touch(1,9,egui::TouchPhase::End),fresh(false)],true);
+        for scale in [1.0,1.25,1.42,1.5]{
             let (label,count)=header_text_rects(rect,scale,60.0*scale);
             assert!(rect.contains_rect(label)&&rect.contains_rect(count));
             assert!(label.right()<count.left()&&count.width()>0.0);

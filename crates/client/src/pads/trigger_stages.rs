@@ -15,7 +15,7 @@ impl Axis {
     /// The returned deny flag is for the mapped source clocks, including the
     /// neutral retirement/re-arm sample. It is not a virtual analog axis.
     fn sample(&mut self, raw: i16, config: DualStageTriggerConfig, floor: f32,
-        boundary: bool) -> (TriggerOutput, bool) {
+        boundary: bool, present:bool) -> (TriggerOutput, bool) {
         if !floor.is_finite() {
             *self = Self::default();
             return (TriggerOutput::default(), true);
@@ -39,6 +39,12 @@ impl Axis {
                 full_pull_threshold: config.full_pull_threshold.max(floor + 0.05),
                 ..config
             });
+        }
+        if !present {
+            self.release_floor=if self.waiting{self.release_floor.min(floor)}else{floor};
+            self.waiting=true;
+            self.state.reset();
+            return (TriggerOutput::default(), true);
         }
         if self.waiting {
             if value <= self.release_floor {
@@ -69,9 +75,101 @@ pub(super) struct Sample {
 impl TriggerStages {
     pub(super) fn sample(&mut self, raw: [i16; 2], config: [DualStageTriggerConfig; 2],
         floor: f32, boundary: bool) -> Sample {
-        let (left, left_blocked) = self.axes[0].sample(raw[0], config[0], floor, boundary);
-        let (right, right_blocked) = self.axes[1].sample(raw[1], config[1], floor, boundary);
+        self.sample_with_presence(raw,config,floor,boundary,[true;2])
+    }
+
+    pub(super) fn sample_with_presence(&mut self, raw:[i16;2],config:[DualStageTriggerConfig;2],
+        floor:f32,boundary:bool,present:[bool;2])->Sample {
+        let (left, left_blocked) = self.axes[0].sample(raw[0], config[0], floor, boundary,present[0]);
+        let (right, right_blocked) = self.axes[1].sample(raw[1], config[1], floor, boundary,present[1]);
         Sample { outputs: [left, right], blocked: [left_blocked, right_blocked] }
+    }
+}
+
+// Analog output is independent of the soft/full digital stages. Once
+// a physical source had an explicit route, revocation/remap requires a
+// genuine physical release even when the next frame returns to legacy.
+use crate::input_config::NativeTriggerOptions;
+use std::time::{Duration, Instant};
+type AnalogLease = (u64,u64,u64,u64);
+#[derive(Default)]
+struct AnalogAxis {
+    options: NativeTriggerOptions,
+    waiting: bool,
+    floor: Option<f32>,
+    release_floor: f32,
+}
+#[derive(Default)]
+pub(super) struct AnalogTriggers {
+    identity: Option<(AnalogLease,serde_json::Value)>,
+    axes: [AnalogAxis;2],
+    last: Option<Instant>,
+}
+impl AnalogTriggers {
+    pub(super) fn required_sources(&self)->[bool;2] {
+        self.axes.each_ref().map(|axis| !axis.options.is_default() || axis.waiting)
+    }
+    pub(super) fn has_boundary(&self) -> bool {
+        self.required_sources().into_iter().any(|required|required)
+    }
+    pub(super) fn revoke(&mut self) {
+        self.identity=None;
+        self.last=None;
+        for axis in &mut self.axes {
+            if !axis.options.is_default() {
+                let floor=axis.floor.unwrap_or(0.0);
+                axis.release_floor=if axis.waiting {axis.release_floor.min(floor)} else {floor};
+                axis.waiting=true;
+            }
+        }
+    }
+    pub(super) fn sample(&mut self, route: Option<(AnalogLease,&serde_json::Value,[NativeTriggerOptions;2])>,
+        raw:[i16;2], floor:f32, caps:[bool;2], now:Instant, mut value:impl FnMut(usize, NativeTriggerOptions)->u8) -> [u8;2] {
+        if !floor.is_finite() {
+            self.revoke();
+            return [0;2];
+        }
+        let floor=floor.clamp(0.0,0.5);
+        let options=route.map_or([NativeTriggerOptions::default();2],|(_,_,options)|options);
+        let boundary=match (&self.identity,route) {
+            (Some((lease,scope)),Some((next,next_scope,_)))=>*lease!=next || scope!=next_scope,
+            (None,None)=>false,
+            _=>true,
+        } || self.last.is_some_and(|at| now.checked_duration_since(at).is_none_or(|d| d>Duration::from_millis(250)));
+        if boundary { self.identity=route.map(|(lease,scope,_)|(lease,scope.clone())); }
+        self.last=Some(now);
+        let [left,right]=[options[0].output.target(0),options[1].output.target(1)];
+        let valid=options.iter().all(|v|v.valid()) && (left.is_none()||right.is_none()||left!=right);
+        let mut out=[0;2];
+        for (side,axis) in self.axes.iter_mut().enumerate() {
+            let next=options[side];
+            let previous=axis.floor.unwrap_or(floor);
+            let adjusted=!axis.options.is_default() || !next.is_default();
+            if axis.options!=next || (boundary && adjusted) || (adjusted && axis.floor!=Some(floor)) || !valid {
+                axis.release_floor=if axis.waiting { axis.release_floor.min(previous).min(floor) }
+                    else { previous.min(floor) };
+                axis.waiting=true;
+            }
+            axis.options=next;axis.floor=Some(floor);
+            // Loss of hardware proof cannot manufacture the release of an
+            // explicit source; retain a guarded zero until it is proved again.
+            if (adjusted || axis.waiting) && !caps[side] {
+                axis.release_floor=if axis.waiting {axis.release_floor.min(previous).min(floor)}
+                    else {previous.min(floor)};
+                axis.waiting=true;
+                continue;
+            }
+            if axis.waiting {
+                if valid && f32::from(raw[side].max(0))/32767.0 <= axis.release_floor {
+                    axis.waiting=false;
+                }
+                continue;
+            }
+            if valid && let Some(target)=next.output.target(side) {
+                out[target]=value(side,next);
+            }
+        }
+        out
     }
 }
 
@@ -86,6 +184,68 @@ mod tests {
     }
     fn output(soft_active: bool, full_active: bool) -> TriggerOutput {
         TriggerOutput { soft_active, full_active }
+    }
+
+    #[test]
+    fn w52_trigger_analog_swaps_off_and_rearms_only_affected_physical_sources() {
+        use crate::input_config::NativeTriggerOutput::*;
+        let s=serde_json::json!({"set":"fixture"});
+        let mut gate=AnalogTriggers::default();
+        let now=Instant::now();
+        let mut pick=|lease:Option<AnalogLease>,opts:[NativeTriggerOptions;2],scope:&serde_json::Value,raws:[i16;2],ms:u64|{
+            gate.sample(lease.map(|g|(g,scope,opts)),raws,0.1,[true;2],now+Duration::from_millis(ms),
+                |side,_| (f32::from(raws[side].max(0))/32767.0*255.0).round() as u8)
+        };
+        let first=(1,2,3,4);
+        let mut opts=[NativeTriggerOptions::default();2];
+        assert_eq!(pick(None,opts,&s,[raw(0.6),raw(0.8)],0),[153,204]);
+        opts[0].output=Rt;opts[1].output=Lt;
+        assert_eq!(pick(Some(first),opts,&s,[raw(0.6),raw(0.8)],1),[0,0]);
+        assert_eq!(pick(Some(first),opts,&s,[0,raw(0.8)],2),[0,0]);
+        assert_eq!(pick(Some(first),opts,&s,[raw(0.6),raw(0.8)],3),[0,153]);
+        assert_eq!(pick(Some(first),opts,&s,[raw(0.6),0],4),[0,153]);
+        assert_eq!(pick(Some(first),opts,&s,[raw(0.6),raw(0.8)],5),[204,153]);
+        opts[0].output=Off;opts[1].output=Rt;
+        assert_eq!(pick(Some((1,2,3,5)),opts,&s,[raw(0.6),raw(0.8)],6),[0,0]);
+        assert_eq!(pick(Some((1,2,3,5)),opts,&s,[0,0],7),[0,0]);
+        assert_eq!(pick(Some((1,2,3,5)),opts,&s,[raw(0.6),raw(0.8)],8),[0,204]);
+        assert_eq!(pick(None,opts,&s,[raw(0.6),raw(0.8)],9),[0,0]);
+        assert_eq!(pick(None,opts,&s,[0,0],10),[0,0]);
+        assert_eq!(pick(None,opts,&s,[raw(0.6),raw(0.8)],11),[153,204]);
+    }
+
+    #[test]
+    fn w52_trigger_analog_missing_axis_never_counts_as_release_or_replays_held_input() {
+        use crate::input_config::NativeTriggerOutput::*;
+        let mut gate=AnalogTriggers::default();
+        let scope=serde_json::json!({"set":"fixture"});
+        let opts=[NativeTriggerOptions{output:Lt,start_pct:Some(10),..Default::default()},Default::default()];
+        let route=Some(((1,2,3,4),&scope,opts));
+        let now=Instant::now();
+        let mut sample=|route,caps,raws:[i16;2],ms:u64|gate.sample(route,raws,0.1,caps,now+Duration::from_millis(ms),|side,_|if raws[side]>0{200}else{0});
+        assert_eq!(sample(route,[true;2],[0,0],0),[0,0]);
+        assert_eq!(sample(route,[true;2],[raw(0.8),raw(0.8)],1),[200,200]);
+        assert_eq!(sample(route,[false,true],[0,raw(0.8)],2),[0,200]);
+        assert_eq!(sample(route,[true;2],[raw(0.8),raw(0.8)],3),[0,200]);
+        assert_eq!(sample(route,[true;2],[0,raw(0.8)],4),[0,200]);
+        assert_eq!(sample(route,[true;2],[raw(0.8),raw(0.8)],5),[200,200]);
+        assert_eq!(sample(None,[false,true],[0,raw(0.8)],6),[0,200]);
+        assert_eq!(sample(None,[true;2],[raw(0.8),raw(0.8)],7),[0,200]);
+    }
+
+    #[test]
+    fn w52_trigger_digital_clock_does_not_rearm_from_missing_analog_source() {
+        let mut stages=TriggerStages::default();
+        let cfg=[config(Mode::SimpleThreshold);2];
+        stages.sample_with_presence([0;2],cfg,0.1,true,[true;2]);
+        assert_eq!(stages.sample_with_presence([raw(0.95);2],cfg,0.1,false,[true;2]).outputs,
+            [output(true,true);2]);
+        assert_eq!(stages.sample_with_presence([0,raw(0.95)],cfg,0.1,false,[false,true]).blocked,[true,false]);
+        assert_eq!(stages.sample_with_presence([raw(0.95);2],cfg,0.1,false,[true;2]).outputs,
+            [output(false,false),output(true,true)]);
+        assert_eq!(stages.sample_with_presence([0,raw(0.95)],cfg,0.1,false,[true;2]).blocked,[true,false]);
+        assert_eq!(stages.sample_with_presence([raw(0.95);2],cfg,0.1,false,[true;2]).outputs,
+            [output(true,true);2]);
     }
 
     #[test]

@@ -2585,6 +2585,10 @@ fn notice_form_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("launcher-notice-form", viewport))
 }
 
+fn settings_target_notice_key(viewport: egui::ViewportId, popup: bool) -> egui::Id {
+    egui::Id::unique(("w52-protected-settings-target", viewport, popup))
+}
+
 fn storage_capacity_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w52-protected-storage-capacity", viewport))
 }
@@ -2642,6 +2646,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let storage = storage_capacity_key(input.viewport_id);
         let header = notice_header_key(input.viewport_id);
         let form = notice_form_key(input.viewport_id);
+        let settings_targets = [false, true].map(|popup| settings_target_notice_key(input.viewport_id, popup));
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
@@ -2650,6 +2655,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
             data.remove::<ToastStorageCapacity>(storage);
             data.remove::<ToastPaintFootprint>(header);
             data.remove::<ToastFormFootprint>(form);
+            for key in settings_targets { data.remove::<ToastPaintFootprint>(key); }
         });
     }
 }
@@ -2658,6 +2664,12 @@ fn reserve_toast_paint_rect(ctx: &egui::Context, key: egui::Id, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() { return; }
     let rect = rect.intersect(ctx.content_rect());
     if !rect.is_finite() || !rect.is_positive() { return; }
+    record_toast_paint_rect(ctx, key, rect);
+}
+
+// The settings row producer can also attest that its current logical target
+// has no visible pixels. That must supersede the un-clipped footer fallback.
+fn record_toast_paint_rect(ctx: &egui::Context, key: egui::Id, rect: Rect) {
     // Register before the first publication. begin_pass takes a fresh plugin
     // snapshot, so even the next layout pass of this frame retires this receipt.
     if ctx.plugin_opt::<ToastPaintLifecycle>().is_none() {
@@ -2732,6 +2744,23 @@ fn painted_notice_form(ctx: &egui::Context) -> Option<ToastFormFootprint> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<ToastFormFootprint>(key))
         .filter(|stamp| stamp.frame == frame && stamp.pass == pass)
+}
+
+/// The settings painter supplies only the actual clipped current target. A
+/// popup supersedes background form focus; its true paint bounds also protect
+/// the current controls and Cancel even though they use a separate Focus.
+pub(crate) fn protect_visible_settings_target(ctx: &egui::Context, clipped: Rect) {
+    let clipped = if clipped.is_finite() { clipped.intersect(ctx.content_rect()) } else { Rect::NOTHING };
+    let visible = if clipped.is_finite() && clipped.is_positive() { clipped } else { Rect::NOTHING };
+    record_toast_paint_rect(ctx, settings_target_notice_key(ctx.viewport_id(), false), visible);
+}
+
+pub(crate) fn protect_visible_settings_popup(ctx: &egui::Context, clipped: Rect) {
+    reserve_toast_paint_rect(ctx, settings_target_notice_key(ctx.viewport_id(), true), clipped);
+}
+
+fn painted_settings_notice_target(ctx: &egui::Context, popup: bool) -> Option<Rect> {
+    current_toast_paint_rect(ctx, settings_target_notice_key(ctx.viewport_id(), popup))
 }
 
 pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
@@ -3034,16 +3063,21 @@ fn render_toasts(
     let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 5] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
-    let form = steam_skin.then(|| painted_notice_form(ctx)).flatten();
+    let settings_popup = steam_skin.then(|| painted_settings_notice_target(ctx, true)).flatten();
+    let settings_target = steam_skin.then(|| painted_settings_notice_target(ctx, false)).flatten();
+    // An actual settings popup has its own focus/input owner. The underlying
+    // form, even when still drawn, no longer owns a focused target.
+    let form = (steam_skin && settings_popup.is_none()).then(|| painted_notice_form(ctx)).flatten();
     let form_first = form.as_ref().and_then(|f| f.first);
     let switches = form.as_ref().map_or(&[][..], |f| f.switches.as_slice());
-    let focused = chrome.and_then(|c| c.focused).map(|r| r.intersect(viewport))
+    let focused = if settings_popup.is_some() { None } else { settings_target.or_else(|| chrome.and_then(|c| c.focused)) }
+        .filter(|r| r.is_finite()).map(|r| r.intersect(viewport))
         .filter(|r| r.is_finite() && r.is_positive())
         // Both actual tab hit slots already belong to the same union. A
         // redundant focused-tab edge would otherwise split the solver's
         // search widths differently when LB/RB changes selection.
         .filter(|r| !controller_view_tabs.is_some_and(|tabs|tabs.contains_rect(*r)));
-    let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
+    let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some() || settings_popup.is_some();
     // egui Area first rounds its fixed origin to UI coordinates, then to
     // physical pixels and UI coordinates again. Reserve that displacement
     // (and the frame layout's UI rounding) *inside* the clear rectangle.
@@ -3087,7 +3121,7 @@ fn render_toasts(
     let mut moved = None;
     if scoped_slot {
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
-        let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
+        let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
             .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
             .chain(controller_view_tabs).chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
@@ -3106,7 +3140,7 @@ fn render_toasts(
             // A nearer opposite-half slot must not prevent a same-half full
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
-            if moved.is_none() && (!storage.is_empty() || protected
+            if moved.is_none() && (!storage.is_empty() || protected || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
                 || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()) {
                 // Preserve the complete label/body and font sizes: try a
                 // bounded set of narrower cards, re-measuring at each width.
@@ -3311,6 +3345,145 @@ fn w52_notice_corner_prefers_complete_requested_half_before_nearer_opposite() {
 }
 
 #[cfg(test)]
+#[test]
+fn w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry() {
+    use crate::app::Toast;
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_ui::{gap5_picker, primitives::SpDropdownOutcome};
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let r = |l, t, right, b| Rect::from_min_max(egui::pos2(l, t), egui::pos2(right, b));
+    let screen = r(0.0, 0.0, 1280.0, 820.0);
+    let footer = r(0.0, 760.0, 1280.0, 820.0);
+    let header = r(0.0, 0.0, 1280.0, 60.0);
+    let first = r(40.0, 110.0, 370.0, 154.0);
+    let body = r(420.0, 80.0, 1250.0, 754.0);
+    let names = ["Option 01", "Option 02", "Option 03", "Option 04", "Option 05",
+        "Option 06", "Option 07", "Option 08", "Option 09", "Option 10", "Option 11",
+        "Option 12", "Option 13", "Option 14", "Cancel"];
+    fn card_of(shape: &egui::Shape, ink: Rect) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| card_of(s, ink)),
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.fill.a() > 0
+                && rect.rect.expand(0.01).contains_rect(ink) => Some(rect.rect),
+            _ => None,
+        }
+    }
+    // Explicit 100%, actual Odin Auto 1.42 and explicit 150%, with their
+    // physical pixel rounding (including the fractional-DPR card boundary).
+    for (scale, ppp) in [(1.0, 1.0), (1.42, 1.42), (1.5, 1.42)] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let theme = Theme::default();
+        let mut root_focus = Focus::default();
+        let mut popup_focus = Focus::default();
+        let row_id = egui::Id::unique("anonymous-settings-fixture");
+        let popup_id = egui::Id::unique("anonymous-position-fixture");
+        let mut cards = vec![Toast::chat_for_test("Fixture contact A", "Anonymous activity A", 5.0)];
+        let frame = |cards: &mut Vec<Toast>, root_focus: &mut Focus, popup_focus: &mut Focus,
+                     now, row: Option<(Rect, Rect)>, popup, reduced, title: &str, text: &str| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let mut protected = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert_eq!(painted_settings_notice_target(ui.ctx(), false), None);
+                assert_eq!(painted_settings_notice_target(ui.ctx(), true), None);
+                set_toast_top_inset(ui.ctx(), Some(header.bottom()));
+                set_launcher_notice_header(ui.ctx(), header);
+                ui.painter().rect_filled(first, 0, egui::Color32::DARK_GRAY);
+                protect_visible_form_field(ui.ctx(), Some(first), None);
+                root_focus.begin_drawer(ui, None, false, |_| false, false);
+                if let Some((logical, clip)) = row {
+                    root_focus.current = Some(row_id);
+                    let hit = root_focus.item(ui, row_id, logical, clip, Place::Bar);
+                    assert!(hit.focused && !hit.activated);
+                    let visible = logical.intersect(clip).intersect(ui.clip_rect());
+                    if visible.is_finite() && visible.is_positive() {
+                        ui.painter().with_clip_rect(visible).rect_filled(logical, 2, egui::Color32::WHITE);
+                    }
+                    protect_visible_settings_target(ui.ctx(), visible);
+                    let expected = if visible.is_finite() && visible.is_positive() { visible } else { Rect::NOTHING };
+                    assert_eq!(painted_settings_notice_target(ui.ctx(), false), Some(expected));
+                    if expected.is_positive() { protected = Some(expected); }
+                }
+                // The ordinary footer has only the logical underlying row,
+                // precisely the old fallback when that row is clipped or the
+                // native listbox is the actual current input owner.
+                set_steam_chrome_footprint(ui.ctx(), footer, 1.0, row.map(|(logical, _)| logical), false);
+                if popup {
+                    popup_focus.begin_drawer(ui, None, false, |_| false, false);
+                    assert_eq!(gap5_picker::show_settings_options(ui, popup_focus, body, popup_id,
+                        &names, Some(0), scale, scale, Some(names.len() - 1)), SpDropdownOutcome::Open);
+                    let card = painted_settings_notice_target(ui.ctx(), true).expect("actual listbox paint");
+                    let selected = popup_focus.focused().expect("current native option").0;
+                    assert!(card.contains_rect(selected));
+                    protected = Some(card);
+                }
+                let before = (root_focus.current, popup_focus.current);
+                render_toasts(cards, ui.ctx(), &theme, 48.0, scale, true, reduced, false,
+                    ToastCorner::TopRight, now, None);
+                assert_eq!((root_focus.current, popup_focus.current), before);
+            });
+            out.textures_delta.clear();
+            let ink = |wanted: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == wanted => {
+                    assert!(!t.galley.elided);
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    assert!(shape.clip_rect.expand(0.01).contains_rect(ink));
+                    Some(ink)
+                }
+                _ => None,
+            });
+            let paint = match (ink(title), ink(text)) {
+                (Some(a), Some(b)) => {
+                    let (card, clip) = out.shapes.iter().find_map(|shape|
+                        card_of(&shape.shape, a.union(b)).map(|card| (card, shape.clip_rect)))
+                        .expect("complete background behind both real anonymous lines");
+                    assert!(clip.expand(0.01).contains_rect(card));
+                    assert!(screen.contains_rect(card));
+                    if let Some(target) = protected {
+                        assert!(!card.intersects(target), "current control covered at {scale}: {card:?} / {target:?}");
+                        assert!(!clip.shrink(0.01).intersects(target));
+                    }
+                    Some(card)
+                }
+                (None, None) => None,
+                _ => panic!("partial anonymous toast"),
+            };
+            (paint, protected)
+        };
+        let title = "Fixture contact A";
+        let text = "Anonymous activity A";
+        let _ = frame(&mut cards, &mut root_focus, &mut popup_focus, 0.5, None, false, true, title, text);
+        let normal = frame(&mut cards, &mut root_focus, &mut popup_focus, 1.0, None, false, true, title, text)
+            .0.expect("ordinary complete card");
+        let row = r(normal.left()-70.0, normal.top()+8.0, normal.right()-8.0, normal.top()+42.0);
+        assert!(normal.intersects(row));
+        let clipped = r(row.left(), row.top()+12.0, row.right(), row.bottom()+10.0);
+        let moved = frame(&mut cards, &mut root_focus, &mut popup_focus, 1.5, Some((row, clipped)), false, true, title, text);
+        assert!(moved.0.is_some() && moved.1.is_some_and(|actual| actual == row.intersect(clipped)));
+        let empty = r(row.left(), row.bottom()+5.0, row.right(), row.bottom()+10.0);
+        let retired = frame(&mut cards, &mut root_focus, &mut popup_focus, 2.0, Some((row, empty)), false, true, title, text)
+            .0.expect("offscreen logical focus must not retain the avoidance");
+        assert_eq!(retired, normal);
+        let (paint, popup) = frame(&mut cards, &mut root_focus, &mut popup_focus, 2.5,
+            Some((row, empty)), true, true, title, text);
+        assert!(normal.intersects(popup.expect("real native listbox intersects the old corner")));
+        assert!(paint.is_some(), "complete card fits outside real listbox");
+        cards.push(Toast::chat_for_test("Fixture contact B", "Anonymous activity B", 7.0));
+        assert!(frame(&mut cards, &mut root_focus, &mut popup_focus, 3.0, Some((row, empty)),
+            true, false, "Fixture contact B", "Anonymous activity B").0.is_some());
+        assert_eq!(cards.iter().map(|card| card.until).collect::<Vec<_>>(), vec![5.0, 7.0]);
+        let restored = frame(&mut cards, &mut root_focus, &mut popup_focus, 5.5, None,
+            false, true, "Fixture contact B", "Anonymous activity B").0.expect("new toast returns to anchor");
+        assert!(restored.right() >= normal.right()-1.0 && restored.top() <= normal.top()+1.0);
+        assert_eq!(cards.len(), 1);
+        assert!(frame(&mut cards, &mut root_focus, &mut popup_focus, 7.0, None,
+            false, true, "Fixture contact B", "Anonymous activity B").0.is_none());
+        assert!(cards.is_empty());
+    }
+}
+
 #[test]
 fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
     use crate::app::Toast;
@@ -3548,10 +3721,18 @@ fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
         assert_eq!(ctx.current_pass_index(), passes);
         assert!(painted_qam_panel_rect(ctx).is_none());
         assert!(painted_controller_notice_row(ctx).is_none());
+        assert!(painted_settings_notice_target(ctx, false).is_none());
+        assert!(painted_settings_notice_target(ctx, true).is_none());
         if passes == 0 {
             reserve_qam_panel_rect(ctx, panel);
             reserve_qam_panel_rect(ctx, panel_suffix);
             protect_visible_controller_row(ctx, row);
+            protect_visible_settings_target(ctx, Rect::NOTHING);
+            assert_eq!(painted_settings_notice_target(ctx, false), Some(Rect::NOTHING));
+            protect_visible_settings_target(ctx, row);
+            protect_visible_settings_popup(ctx, panel);
+            assert_eq!(painted_settings_notice_target(ctx, false), Some(row));
+            assert_eq!(painted_settings_notice_target(ctx, true), Some(panel));
             assert_eq!(painted_qam_panel_rect(ctx), Some(panel.union(panel_suffix)));
             assert_eq!(painted_controller_notice_row(ctx), Some(row));
             ctx.request_discard("verify discarded toast paint receipts retire");
@@ -3566,6 +3747,8 @@ fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
     assert_eq!(passes, 2);
     assert!(painted_qam_panel_rect(&ctx).is_none());
     assert!(painted_controller_notice_row(&ctx).is_none());
+    assert!(painted_settings_notice_target(&ctx, false).is_none());
+    assert!(painted_settings_notice_target(&ctx, true).is_none());
 }
 
 #[cfg(test)]

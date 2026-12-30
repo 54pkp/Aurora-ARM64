@@ -18,7 +18,8 @@
 
 #define AURORA_RATE 48000u
 #define AURORA_STRIDE 4u
-#define AURORA_MAX_FRAMES 960u
+#define AURORA_PREFERRED_FRAMES 960u
+#define AURORA_MAX_FRAMES (16384u / AURORA_STRIDE)
 #define AURORA_MAX_LINKS 8u
 
 struct aurora_pw_clock {
@@ -188,7 +189,7 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
     params[0]=spa_pod_builder_add_object(&b,SPA_TYPE_OBJECT_ParamBuffers,SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8,2,16),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-        SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int((int)(AURORA_MAX_FRAMES*AURORA_STRIDE),(int)AURORA_STRIDE,16384),
+        SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int((int)(AURORA_PREFERRED_FRAMES*AURORA_STRIDE),(int)AURORA_STRIDE,(int)(AURORA_MAX_FRAMES*AURORA_STRIDE)),
         SPA_PARAM_BUFFERS_stride, SPA_POD_Int((int)AURORA_STRIDE));
     if (!params[0] || pw_stream_update_params(s->stream,params,1)<0) s->fault=1;
 }
@@ -284,6 +285,15 @@ int aurora_pw_clock(struct aurora_pw *s,struct aurora_pw_clock *out) {
     return 1;
 }
 
+/* 'requested' is in application frames. For an unspecified quantum keep
+ * the established 20ms fallback, not the entire maximum writable plane. */
+static uint32_t output_frames(uint32_t capacity_bytes,uint64_t requested) {
+    uint32_t cap=capacity_bytes/AURORA_STRIDE;
+    if (cap>AURORA_MAX_FRAMES) cap=AURORA_MAX_FRAMES;
+    if (!requested) requested=AURORA_PREFERRED_FRAMES;
+    return requested<cap ? (uint32_t)requested : cap;
+}
+
 int aurora_pw_begin(struct aurora_pw *s,uint32_t *nframes) {
     if (!s || s->fault) return -1;
     if (!s->ready || !s->streaming || !s->format_ok || !s->route_ready || s->pending) return 0;
@@ -293,9 +303,7 @@ int aurora_pw_begin(struct aurora_pw *s,uint32_t *nframes) {
     if (!b->buffer || b->buffer->n_datas!=1) goto invalid;
     struct spa_data *d=&b->buffer->datas[0];
     if (!d->data || !d->chunk || d->maxsize<AURORA_STRIDE) goto invalid;
-    uint32_t n=d->maxsize/AURORA_STRIDE;
-    if (n>AURORA_MAX_FRAMES) n=AURORA_MAX_FRAMES;
-    if (b->requested && b->requested<n) n=(uint32_t)b->requested;
+    uint32_t n=output_frames(d->maxsize,b->requested);
     if (!n) goto invalid;
     s->pending=b;s->pending_frames=n;*nframes=n;
     return 1;

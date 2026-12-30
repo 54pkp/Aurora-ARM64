@@ -24,7 +24,7 @@ mod native_commands;
 mod trigger_stages;
 mod stick_ring;
 mod axis_controls;
-pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide, NativeTouchMode};
+pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide, NativeTouchMode, NativeTriggerOptions, NativeTriggerOutput};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -80,6 +80,23 @@ pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCa
     if roster.0.elapsed()>ActionDeviceDuration::from_millis(250)
         || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint){return None;}
     let proof=NATIVE_TOUCH_ENDPOINTS.get()?.try_lock().ok()?;
+    if proof.0!=roster.0 || proof.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
+    let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
+    let (one,caps)=matches.next()?;
+    (one==endpoint && matches.next().is_none()).then_some(*caps)
+}
+// A zero SDL axis sample is not capability evidence. Publish each actual
+// side from the same physical connection roster; do not infer from model/name.
+type NativeTriggerSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,[bool;2])>);
+static NATIVE_TRIGGER_ENDPOINTS:OnceLock<Mutex<NativeTriggerSnapshot>>=OnceLock::new();
+fn publish_native_trigger_endpoints(now:ActionDeviceInstant,devices:Vec<(NativeEndpoint,[bool;2])>){
+    *NATIVE_TRIGGER_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+}
+pub fn native_trigger_capabilities(endpoint:&NativeEndpoint)->Option<[bool;2]>{
+    let roster=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    if roster.0.elapsed()>ActionDeviceDuration::from_millis(250)
+        || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint){return None;}
+    let proof=NATIVE_TRIGGER_ENDPOINTS.get()?.try_lock().ok()?;
     if proof.0!=roster.0 || proof.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
     let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
     let (one,caps)=matches.next()?;
@@ -1819,6 +1836,55 @@ fn apply_trigger_ergonomics(
     shaped.clamp(0.0, 1.0)
 }
 
+/// Explicit analog saturation endpoints are percentages of physical trigger
+/// travel. Keep the calibrated neutral floor, existing response curve and
+/// digital stage thresholds independent. An impossible overlap with the
+/// current physical calibration is unavailable (zero), never a synthetic press.
+fn scoped_trigger_analog(raw: i16, legacy: u8, cal_floor: f32,
+    config: haptics::DualStageTriggerConfig, curve: Option<crate::input_config::TriggerCurvePreset>,
+    options: NativeTriggerOptions) -> u8 {
+    if !options.valid() || !cal_floor.is_finite() { return 0; }
+    if options.start_pct.is_none() && options.end_pct.is_none() { return legacy; }
+    let floor=cal_floor.clamp(0.0,0.5);
+    let cfg=config.clamped();
+    let start=options.start_pct.map_or(floor,|pct| f32::from(pct)/100.0).max(floor);
+    let end=options.end_pct.map_or(cfg.full_pull_threshold.max(floor+0.05),|pct| f32::from(pct)/100.0);
+    if end<=start { return 0; }
+    let value=f32::from(raw.max(0))/32767.0;
+    if value<=start {return 0;}
+    if value>=end {return 255;}
+    let t=(value-start)/(end-start);
+    use crate::input_config::TriggerCurvePreset::*;
+    let shaped=match curve.unwrap_or(Linear) {
+        Linear=>t, Relaxed=>t.powf(1.5), Aggressive=>t.powf(0.65),
+        HairTrigger=>if value>=cfg.soft_pull_threshold {1.0}else{t},
+    };
+    (shaped.clamp(0.0,1.0)*255.0).round() as u8
+}
+#[cfg(test)]
+#[test]
+fn w52_scoped_trigger_analog_range_keeps_default_and_digital_projection_independent() {
+    let config=haptics::DualStageTriggerConfig::default();
+    let raw=|v:f32|(v*32767.0).round() as i16;
+    let default=NativeTriggerOptions::default();
+    assert_eq!(scoped_trigger_analog(raw(0.5),77,0.1,config,None,default),77);
+    let options=NativeTriggerOptions{start_pct:Some(20),end_pct:Some(80),..default};
+    let project=|v|scoped_trigger_analog(raw(v),77,0.1,config,None,options);
+    assert_eq!((project(0.1),project(0.5),project(0.95)),(0,128,255));
+    let blocked=NativeTriggerOptions{start_pct:Some(0),end_pct:Some(20),..default};
+    assert_eq!(scoped_trigger_analog(raw(0.9),77,0.4,config,None,blocked),0);
+    let dedicated=NativeTriggerOptions{output:NativeTriggerOutput::Off,..default};
+    let mut gate=trigger_stages::TriggerStages::default();
+    gate.sample([0;2],[config;2],0.1,true);
+    let output=gate.sample([32767;2],[config;2],0.1,false);
+    assert!(output.outputs[0].full_active && output.outputs[1].full_active);
+    // Analog mode does not modify either digital configuration.
+    assert_eq!(scoped_trigger_analog(32767,255,0.1,config,None,dedicated),255);
+    let mut pad=crate::vpad::VirtualPadState{lt:0,rt:103,..Default::default()};
+    NativeProjection{full_lt:true,..Default::default()}.apply(&mut pad);
+    assert_eq!((pad.lt,pad.rt),(255,103));
+}
+
 /// Carry physical samples separately from game-output samples. Gyro triggers and
 /// controller diagnostics still observe the real paddle state even when remaps are off.
 #[derive(Clone, Copy)]
@@ -2606,10 +2672,10 @@ fn gyro_trigger(
 /// or revoked route emits neutral on affected axes once, and reacquisition
 /// awaits a genuine centered stick/released pad, not an idle timeout.
 #[derive(Default)]
-struct NativeAxisGate { lease:Option<(u64,u64,u64,u64)>,armed:bool, sticks:axis_controls::StickGate }
+struct NativeAxisGate { lease:Option<(u64,u64,u64,u64)>,armed:bool, sticks:axis_controls::StickGate, triggers:trigger_stages::AnalogTriggers }
 impl NativeAxisGate {
     fn revoke(&mut self) {
-        self.lease=None; self.armed=false; self.sticks.revoke();
+        self.lease=None; self.armed=false; self.sticks.revoke(); self.triggers.revoke();
     }
     fn project(&mut self,route:Option<((u64,u64,u64,u64),ScopedAxisTuning)>,
         state:&mut crate::vpad::VirtualPadState,pads:&mut [TouchpadFinger;2]){
@@ -3167,7 +3233,7 @@ impl NativeSourceGate {
     fn sample_native_sources(&mut self, route:Option<NativeProgramRoute<'_>>,
         buttons:u16, triggers:[i16;2], configs:[haptics::DualStageTriggerConfig;2],
         floor:f32, pads:[TouchpadFinger;2], stick_touch:[Option<bool>;2],
-        now:ActionDeviceInstant)->(u32,u32) {
+        present:[bool;2], now:ActionDeviceInstant)->(u32,u32) {
         let Some((generation,device,scopes,_,_))=route else {
             self.trigger_stages=Default::default();
             return (0,0);
@@ -3177,7 +3243,7 @@ impl NativeSourceGate {
         let gap=self.last_sample.is_some_and(|at| now.checked_duration_since(at)
             .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
         let boundary=self.route_identity_changed((generation,device),scopes) || gap;
-        let sample=self.trigger_stages.sample(triggers,configs,floor,boundary);
+        let sample=self.trigger_stages.sample_with_presence(triggers,configs,floor,boundary,present);
         let mut blocked=0;
         if sample.blocked[0] {blocked|=NativeSource::LtSoft.bit()|NativeSource::LtFull.bit();}
         if sample.blocked[1] {blocked|=NativeSource::RtSoft.bit()|NativeSource::RtFull.bit();}
@@ -3633,6 +3699,7 @@ mod sdl_dyn {
         pub button: unsafe extern "C" fn(Gp, i32) -> bool,
         pub has_button: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub axis: unsafe extern "C" fn(Gp, i32) -> i16,
+        pub has_axis: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub rumble: unsafe extern "C" fn(Gp, u16, u16, u32) -> bool,
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub set_sensor_enabled: Option<unsafe extern "C" fn(Gp, i32, bool) -> bool>,
@@ -3782,6 +3849,7 @@ mod sdl_dyn {
             button: f!("SDL_GetGamepadButton"),
             has_button: opt!("SDL_GamepadHasButton"),
             axis: f!("SDL_GetGamepadAxis"),
+            has_axis: opt!("SDL_GamepadHasAxis"),
             rumble: f!("SDL_RumbleGamepad"),
             has_sensor: opt!("SDL_GamepadHasSensor"),
             set_sensor_enabled: opt!("SDL_SetGamepadSensorEnabled"),
@@ -3967,6 +4035,15 @@ mod sdl_dyn {
     }
 
     #[cfg(target_os = "windows")]
+    /// Existing SDL handle only; inability to prove capability never
+    /// manufactures a physical side or changes the legacy read path.
+    pub fn native_trigger_capabilities(sdl:&Sdl,gp:Gp)->[bool;2] {
+        sdl.has_axis.map_or([false;2],|has| {
+            if !unsafe{(sdl.connected)(gp)} {return [false;2];}
+            [unsafe{has(gp,4)},unsafe{has(gp,5)}]
+        })
+    }
+
     pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
         read_raw_with_sensor_poll(sdl, gp, true)
     }
@@ -8080,6 +8157,7 @@ mod platform {
             let mut gyro_devices=Vec::new();
             let mut native_devices=Vec::new();
             let mut native_touch_devices=Vec::new();
+            let mut native_trigger_devices=Vec::new();
             let mut action_devices = Vec::new();
             gyro_events.clear();
             let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl,&mut gyro_events);
@@ -8247,9 +8325,13 @@ mod platform {
                 let (native_touch_caps,native_touch_physical)=if native_endpoint.is_some(){
                     sdl_dyn::native_touch_sample(sdl,o.gp,o.vendor==0x28de && matches!(o.product,0x1205|0x12f0))
                 }else{Default::default()};
+                let native_trigger_caps=if native_endpoint.is_some(){
+                    sdl_dyn::native_trigger_capabilities(sdl,o.gp)
+                }else{[false;2]};
                 if let Some(endpoint)=native_endpoint{
                     native_devices.push(endpoint.clone());
                     native_touch_devices.push((endpoint.clone(),native_touch_caps));
+                    native_trigger_devices.push((endpoint.clone(),native_trigger_caps));
                 }
                 let device = sole_input.then(|| serde_json::json!({
                     "id": &device_id,
@@ -8541,7 +8623,10 @@ mod platform {
                         let combined=crate::input_config::merge_native_sources(v2.as_ref(),legacy.as_ref());
                         let mut native_route=combined.as_ref();
                         // A D-pad-only saved setting must not gate unrelated axes.
-                        let tune_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode==super::NativeDpadMode::Unchanged || t.axis_adjusted()));
+                        let tune_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|
+                            (t.dpad_mode==super::NativeDpadMode::Unchanged && !t.trigger_adjusted())
+                            || t.axis_adjusted_without_triggers()));
+                        let trigger_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.trigger_adjusted()));
                         let dpad_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode!=super::NativeDpadMode::Unchanged));
                         // Only this independently matched vpad receives the
                         // new route. Legacy selection and gyro retain the old sole gate.
@@ -8578,16 +8663,27 @@ mod platform {
                         let program_route=native_route.as_ref().map(|r|
                             (r.generation,r.command_device_generation(),Some(r.command_scopes()),&r.entries,&r.commands));
                         let source_now=Instant::now();
+                        let legacy_analog=[physical_base.lt,physical_base.rt];
+                        let trigger_configs=[ergo.left_trigger,ergo.right_trigger];
+                        let curve=game_cfg.as_ref().map(|g|g.trigger_curve);
+                        let analog=o.native_axis_gate.triggers.sample(
+                            trigger_route.and_then(|r|r.tuning.map(|t|(r.generation,r.command_scopes().0,t.triggers()))),
+                            triggers,pad_cal.trigger_threshold,native_trigger_caps,source_now, |side,options|
+                                super::scoped_trigger_analog(triggers[side],legacy_analog[side],pad_cal.trigger_threshold,
+                                    trigger_configs[side],curve,options));
+                        physical_base.lt=analog[0];physical_base.rt=analog[1];
+                        let required=o.native_axis_gate.triggers.required_sources();
+                        let present=std::array::from_fn(|i| !required[i] || native_trigger_caps[i]);
                         let (raw,trigger_blocked)=o.native_source_gate.sample_native_sources(program_route,
                             physical_buttons,triggers,[ergo.left_trigger,ergo.right_trigger],
-                            pad_cal.trigger_threshold,native_pads,[None,None],source_now);
+                            pad_cal.trigger_threshold,native_pads,[None,None],present,source_now);
                         gated_touch[0]=native_pads[0];gated_touch[1]=native_pads[1];
                         let raw=raw|super::touch_bits(2,gated_touch[2]);
                         // A capability loss cannot leave a fresh prior edge
                         // looking current to the editor; retire this endpoint's
                         // recorded edges at the established route boundary.
                         if let Some(r)=native_route{
-                            let affected=touch_blocked & r.entries.keys().chain(r.commands.keys())
+                            let affected=(touch_blocked|trigger_blocked) & r.entries.keys().chain(r.commands.keys())
                                 .fold(0,|bits,s|bits|s.bit());
                             crate::input_config::revoke_native_source_receipts_mask(&device_id,affected);
                         }
@@ -8615,6 +8711,10 @@ mod platform {
                         }else{physical_base};
                         base.lx=physical_base.lx;base.ly=physical_base.ly;
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
+                        // A reconstructed button frame must not resurrect the
+                        // original analog mapping. Explicit digital commands
+                        // are applied afterwards and keep their own priority.
+                        base.lt=physical_base.lt;base.rt=physical_base.rt;
                         menu.neutralize_sticks(&mut base);
                         native.apply(&mut base);
                         menu.input.apply(&mut base);
@@ -8647,12 +8747,14 @@ mod platform {
                         }
                         // Recheck at the actual write boundary; a revoked
                         // route cannot leak already projected synthetic input.
-                        let revoked=native_route.into_iter().chain(tune_route).chain(dpad_route).any(|r|!r.still_current()
-                            || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
+                        let revoked=native_route.into_iter().chain(tune_route).chain(dpad_route).chain(trigger_route).any(|r|!r.still_current()
+                            || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active())
+                            || (trigger_route.is_some() && sdl_dyn::native_trigger_capabilities(sdl,o.gp)!=native_trigger_caps);
                         if revoked{
                             let tuned=tune_route.is_some();
                             let neutral_dpad=o.native_dpad_gate.has_boundary();
                             let dual=o.native_axis_gate.sticks.has_boundary();
+                            let analog=o.native_axis_gate.triggers.has_boundary();
                             native_route=None;o.native_source_gate=Default::default();o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                             o.native_dpad_gate.revoke();
                             vstate=if !unsafe{(sdl.connected)(o.gp)}{Default::default()}else if neutral_dpad{
@@ -8661,6 +8763,7 @@ mod platform {
                             }else{untuned_physical_base};
                             if tuned || dual{vstate.rx=0;vstate.ry=0;}
                             if dual{vstate.lx=0;vstate.ly=0;}
+                            if analog{vstate.lt=0;vstate.rt=0;}
                         }
                         let connected = unsafe { (sdl.connected)(o.gp) };
                         let gyro_now = Instant::now();
@@ -8984,6 +9087,7 @@ mod platform {
             super::publish_action_input_devices(action_devices);
             let native_publication=super::publish_native_endpoints(native_devices);
             super::publish_native_touch_endpoints(native_publication,native_touch_devices);
+            super::publish_native_trigger_endpoints(native_publication,native_trigger_devices);
             super::publish_native_gyro_endpoints(gyro_devices);
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
@@ -10225,7 +10329,7 @@ mod w25_native_sample_tests {
             let now=start+ActionDeviceDuration::from_millis(ms);
             let triggers=travel.map(|v|(v*32767.0).round() as i16);
             let (raw,blocked)=gate.sample_native_sources(route,0,triggers,cfg,0.1,
-                [Default::default();2],[None,None],now);
+                [Default::default();2],[None,None],[true;2],now);
             gate.project_programs(route,raw,blocked,now).buttons
         };
         assert_eq!(advance(&mut gate,r7,[0.15,0.0],0),0);
@@ -10272,7 +10376,7 @@ mod w25_native_sample_tests {
         let mut advance=|configs,travel:f32,ms|{
             let now=start+ActionDeviceDuration::from_millis(ms);
             let (raw,blocked)=gate.sample_native_sources(route,0,[(travel*32767.0).round() as i16,0],
-                configs,0.1,[Default::default();2],[None,None],now);
+                configs,0.1,[Default::default();2],[None,None],[true;2],now);
             gate.project_programs(route,raw,blocked,now).buttons
         };
         assert_eq!(advance(base,0.0,0),0);

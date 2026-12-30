@@ -786,6 +786,45 @@ struct VoiceManageLayout {
     scale: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManageField { Name, Search }
+
+const INVITE_PAGE_SIZE: usize = 8;
+
+#[derive(Clone, Copy)]
+enum InviteReveal { Search, Member(SteamId) }
+
+#[derive(Clone, Default)]
+struct InvitePicker {
+    query: String,
+    page: usize,
+    last_choice: Option<SteamId>,
+    reveal: Option<InviteReveal>,
+}
+
+impl InvitePicker {
+    fn matches(needle: &str, id: SteamId, name: &str) -> bool {
+        needle.is_empty() || name.to_lowercase().contains(needle) || id.to_string().contains(needle)
+    }
+
+    fn identity_fits(width: f32, scale: f32, measured: f32) -> bool {
+        width.is_finite() && scale.is_finite() && scale > 0.0 && measured.is_finite()
+            && measured > 0.0 && width - 28.0 * scale >= measured.ceil()
+    }
+
+    // Never restore a replacement by position. A surviving identity may have
+    // crossed a page boundary when an earlier friend disappeared.
+    fn restore(&mut self, sorted: &[SteamId], reveal: InviteReveal) -> Option<SteamId> {
+        if let InviteReveal::Member(id) = reveal && let Ok(index) = sorted.binary_search(&id) {
+            self.page = index / INVITE_PAGE_SIZE;
+            Some(id)
+        } else {
+            self.page = 0;
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ManageForm {
     kind: ManageKind,
@@ -794,8 +833,8 @@ struct ManageForm {
     visit: u64,
     name: String,
     selected: Vec<SteamId>,
-    page: usize,
-    keyboard: bool,
+    picker: InvitePicker,
+    keyboard: Option<ManageField>,
     phase: ManagePhase,
     first: u64,
     armed: Option<(Id,u64)>,
@@ -895,7 +934,7 @@ impl ManageForm {
             let outcome=pending.receive().map(|r|manage_outcome(intent,r)).unwrap_or(ManageOutcome::Unknown);
             self.phase = ManagePhase::Result(intent.clone(), outcome);
         }
-        self.keyboard = false;
+        self.keyboard = None;
         self.armed = None;
         self.armed_rect = None;
         self.tap = super::chat_emoticons::VisibleTap::default();
@@ -1081,7 +1120,8 @@ fn manage_row(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: Id, left: f32, y:
         // it until the entire actual target is present.
         let hit = sp_row_action(ui,&mut bp.focus,id,rect,clip,label,detail,None,false,s);
         if let Some(r) = &hit.response {
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,label));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
+                detail.map_or_else(|| label.to_owned(), |detail| format!("{label}, {detail}"))));
         }
         return ManageHit { focused: complete && hit.focused, activated: complete && hit.activated,
             pointer_click: hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)), rect };
@@ -1109,11 +1149,11 @@ fn review_lines(intent: &ManageIntent, state: &client::State) -> Vec<String> {
         ManageIntent::Create {name,friends} => {
             let mut lines=vec![format!("{}: {}",t!("Group name"),name.as_deref().unwrap_or(t!("Default"))),
                 t!("Invite selected friends: {n}",n=friends.len())];
-            lines.extend(friends.iter().map(|id| friend_name(state,*id)));
+            lines.extend(friends.iter().map(|&id| format!("#{id} · {}", friend_name(state,id))));
             lines
         }
-        ManageIntent::Invite {group,friend} => vec![format!("{}: {}",t!("Group"),group_name(state,*group)),
-            format!("{}: {}",t!("Invite friend"),friend_name(state,*friend)), t!("A group invitation will be sent; it does not join them automatically.").into()],
+        ManageIntent::Invite {group,friend} => vec![format!("{}: #{group} · {}",t!("Group"),group_name(state,*group)),
+            format!("{}: #{friend} · {}",t!("Invite friend"),friend_name(state,*friend)), t!("A group invitation will be sent; it does not join them automatically.").into()],
         ManageIntent::Voice {group,name} => vec![format!("{}: {}",t!("Group"),group_name(state,*group)),
             format!("{}: {}",t!("Channel name"),name), t!("Creates a voice channel without joining or opening the microphone.").into()],
     }
@@ -1205,7 +1245,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     if let Some(form)=state.form.as_mut() {form.visit=bp.page_focus_epoch;form.reset(frame);}
                 } else if permitted {
                     state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
-                        selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:frame,armed:None,
+                        selected:vec![],picker: Default::default(), keyboard: None,phase:ManagePhase::Edit,first:frame,armed:None,
                         armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
                 }
                 state.open=state.form.is_some();
@@ -1237,28 +1277,43 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     form.poll(ui.ctx(),frame);
     manage_note(ui,f,left,&mut y,width,s,kind_label(form.kind));
     let permitted = login == Some(form.login) && manage_permitted(&f.app.state,form.login,form.kind);
-    let editable = active && permitted && !form.keyboard;
+    let editable = active && permitted && form.keyboard.is_none();
     let cancel_id=form.key("cancel",0);
     if let Some(message)=form.status {manage_note(ui,f,left,&mut y,width,s,message);}
     if !permitted {manage_note(ui,f,left,&mut y,width,s,t!("Current permission lost; no request will be sent"));}
-    if form.keyboard {
-        // Genuine launcher OSK edits only the local draft. Done is not Create.
-        let field=form.key("name",0);
+    if let Some(editing) = form.keyboard {
+        // The search buffer is local to this visit, separate from the name
+        // sent for explicit review. Done never selects a friend or submits.
+        let field = form.key(match editing { ManageField::Name => "name", ManageField::Search => "search" }, 0);
+        let draft = match editing { ManageField::Name => &mut form.name, ManageField::Search => &mut form.picker.query };
+        let mut close = false;
         let nav=super::super::osk::OskInput{dir:bp.focus.last_dir, confirm:active && frame>form.first && bp.focus.take_press(),
             x:f.x,y:f.y,lt:f.lt,rt:f.rt,lb:f.lb,rb:f.rb,..Default::default()};
         bp.focus.pause_frame();
-        bp.osk.sync_target(field,&form.name);
+        bp.osk.sync_target(field, draft);
         if active && permitted && frame>form.first {
-            super::super::osk::edit_physical_segment(&mut bp.osk,&mut form.name,ui.ctx(),true,false,true,false);
+            super::super::osk::edit_physical_segment(&mut bp.osk, draft,ui.ctx(),true,false,true,false);
             let actions=super::super::osk::draw_overlay(&mut bp.osk,ui,&f.t,f.s,ui.max_rect(),f.now,t!("Done"),nav);
             for a in actions {
-                let result=super::super::osk::apply_overlay_action(&mut bp.osk,&mut form.name,a,Some(100),false);
+                let result=super::super::osk::apply_overlay_action(&mut bp.osk, draft,a,Some(100),false);
                 if result.hide || result.submitted {
-                    form.keyboard=false; bp.osk.reset_focus(); bp.focus.current=Some(field); form.reset(frame);break;
+                    close = true; break;
                 }
             }
         }
-        manage_note(ui,f,left,&mut y,width,s,&form.name);
+        manage_note(ui,f,left,&mut y,width,s,draft);
+        if close {
+            if editing == ManageField::Search {
+                form.picker.page = 0;
+                form.picker.reveal = Some(InviteReveal::Search);
+            }
+            form.keyboard = None;
+            bp.osk.reset_focus();
+            bp.focus.take_press();
+            bp.focus.redirect_direction(field);
+            bp.preferred = Some(field);
+            form.reset(frame);
+        }
         ui.ctx().request_repaint();
     } else {
         match form.phase.clone() {
@@ -1283,25 +1338,55 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                         manage_note(ui,f,left,&mut y,width,s,t!("Enter a channel or group name of at most 100 characters"));
                     }
                     if form.stable_hit(name_id,frame,hit,ui) && !bp.focus.moved {
-                        form.keyboard=true;bp.osk.reset_focus();bp.focus.pause_frame();form.reset(frame);ui.ctx().request_repaint();
+                        form.keyboard=Some(ManageField::Name);bp.osk.reset_focus();bp.focus.pause_frame();form.reset(frame);ui.ctx().request_repaint();
                     }
                 }
                 if matches!(form.kind,ManageKind::Create | ManageKind::Invite(_)) {
                     let group=match form.kind{ManageKind::Invite(g)=>Some(g),_=>None};
-                    let mut candidates:Vec<_>=f.app.state.friends.keys().copied()
-                        .filter(|id|eligible_friend(&f.app.state,form.login,group,*id)).collect();
+                    let search = form.key("search", 0);
+                    let needle = form.picker.query.trim().to_lowercase();
+                    let mut candidates: Vec<_> = f.app.state.friends.keys().copied()
+                        .filter(|&id| eligible_friend(&f.app.state, form.login, group, id))
+                        .filter(|&id| needle.is_empty() || InvitePicker::matches(&needle, id, &friend_name(&f.app.state, id)))
+                        .collect();
                     candidates.sort_unstable();
-                    const PAGE:usize=8;
-                    let pages=candidates.len().div_ceil(PAGE).max(1);
-                    form.page=form.page.min(pages-1);
+                    let pages = candidates.len().div_ceil(INVITE_PAGE_SIZE).max(1);
+                    form.picker.page = form.picker.page.min(pages - 1);
+                    if editable && let Some(reveal) = form.picker.reveal.take() {
+                        let id = form.picker.restore(&candidates, reveal);
+                        let focus = id.map_or(search, |id| form.key("friend", id));
+                        bp.focus.take_press();
+                        bp.focus.retire_drawer_pointer_for_repaint();
+                        bp.focus.redirect_direction(focus);
+                        bp.preferred = Some(focus);
+                        form.reset(frame);
+                    }
+                    let query = (!needle.is_empty()).then_some(form.picker.query.as_str());
+                    let hit = manage_row(bp, ui, f, search, left, &mut y, width, s, t!("Search friends"), query, editable);
+                    if form.stable_hit(search, frame, hit, ui) && !bp.focus.moved {
+                        form.keyboard = Some(ManageField::Search);
+                        bp.osk.reset_focus(); bp.focus.pause_frame(); form.reset(frame);
+                        ui.ctx().request_repaint();
+                    }
                     manage_note(ui,f,left,&mut y,width,s,&t!("Selected: {n}",n=form.selected.len()));
-                    if candidates.is_empty(){manage_note(ui,f,left,&mut y,width,s,t!("No eligible friends"));}
-                    for id in candidates.into_iter().skip(form.page*PAGE).take(PAGE) {
+                    if candidates.is_empty() {
+                        manage_note(ui, f, left, &mut y, width, s, if needle.is_empty() {t!("No eligible friends")} else {t!("No results")});
+                    }
+                    for &id in candidates.iter().skip(form.picker.page * INVITE_PAGE_SIZE).take(INVITE_PAGE_SIZE) {
                         let key=form.key("friend",id);
                         let chosen=form.selected.contains(&id);
-                        let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,&friend_name(&f.app.state,id),
-                            Some(if chosen{t!("Selected")}else{t!("Select")}),editable);
+                        // Equal or truncated display names cannot substitute for identity.
+                        // Give the entire second line to the same ID shown on review;
+                        // eliding a trailing status could otherwise hide its last digit.
+                        let identity = format!("#{id}");
+                        let name = friend_name(&f.app.state, id);
+                        let title = format!("{} · {name}", if chosen {t!("Selected")} else {t!("Select")});
+                        let id_width = ui.painter().layout_no_wrap(identity.clone(),
+                            super::w::font(super::super::steam_skin::SpTypography::FIELD_DESC * s), f.t.text).size().x;
+                        let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,&title,
+                            Some(&identity),editable && InvitePicker::identity_fits(width, s, id_width));
                         if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {
+                            form.picker.last_choice = Some(id);
                             if chosen{form.selected.retain(|old|*old!=id);}
                             else if matches!(form.kind,ManageKind::Invite(_)){form.selected=vec![id];}
                             else if form.selected.len()<64{form.selected.push(id);}
@@ -1309,18 +1394,25 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                             form.reset(frame);
                         }
                     }
-                    for (tag,label,can,next) in [("previous",t!("Previous"),form.page>0,form.page.saturating_sub(1)),
-                        ("next",t!("Next"),form.page+1<pages,form.page+1)] {
+                    for (tag,label,can,next) in [("previous",t!("Previous"),form.picker.page>0,form.picker.page.saturating_sub(1)),
+                        ("next",t!("Next"),form.picker.page+1<pages,form.picker.page+1)] {
                         let key=form.key(tag,0);
                         let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,label,None,editable&&can);
-                        if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {form.page=next;form.reset(frame);}
+                        if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {
+                            form.picker.page=next; form.reset(frame);
+                            // These rows belonged to the old page. Reveal only
+                            // during the next actual registration, after revalidation.
+                            form.picker.reveal = Some(candidates.get(next * INVITE_PAGE_SIZE)
+                                .copied().map_or(InviteReveal::Search, InviteReveal::Member));
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
                 let review=form.key("review",0);
                 let intent=form.intent().filter(|i|i.valid(&f.app.state,form.login));
                 if intent.is_none(){manage_note(ui,f,left,&mut y,width,s,t!("Check the name, selected friends, and current permissions before review"));}
-                let hit=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&!form.keyboard);
-                if !form.keyboard && form.stable_hit(review,frame,hit,ui) && !bp.focus.moved
+                let hit=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&form.keyboard.is_none());
+                if form.keyboard.is_none() && form.stable_hit(review,frame,hit,ui) && !bp.focus.moved
                     && let Some(intent)=intent {form.phase=ManagePhase::Review(intent);form.reset(frame);bp.preferred=Some(cancel_id);}
             }
             ManagePhase::Review(intent) => {
@@ -1344,9 +1436,13 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 if form.stable_hit(back,frame,hit,ui) && !bp.focus.moved {
                     form.phase = ManagePhase::Edit;
                     form.reset(frame);
-                    let opener = form.key("review", 0);
-                    bp.focus.current = Some(opener);
-                    bp.preferred = Some(opener);
+                    if matches!(form.kind, ManageKind::Create | ManageKind::Invite(_)) {
+                        form.picker.reveal = Some(form.picker.last_choice
+                            .map_or(InviteReveal::Search, InviteReveal::Member));
+                    } else {
+                        let opener = form.key("review", 0);
+                        bp.focus.redirect_direction(opener); bp.preferred = Some(opener);
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -2547,7 +2643,7 @@ mod tests {
         let (_, login, _) = group_ticket_fixture();
         let mut form = ManageForm {
             kind: ManageKind::Voice(3), login, place: GroupManagePlace::Voice(3), visit: 5,
-            name: "fixture".into(), selected: vec![], page: 0, keyboard: false, phase: ManagePhase::Edit,
+            name: "fixture".into(), selected: vec![], picker: Default::default(), keyboard: None, phase: ManagePhase::Edit,
             first: 1, armed: None, armed_rect: None, tap: Default::default(), voice_layout: None,
             return_focus: Id::unique("fixture-entry"), status: None,
             refreshed_unknown: false,
@@ -2639,7 +2735,7 @@ mod tests {
     fn w52_invite_revoke_manage_row_requires_current_geometry_and_physical_tap() {
         let (_, login, _) = group_ticket_fixture();
         let mut form = ManageForm { kind: ManageKind::Invite(3), login, place: GroupManagePlace::Group(3),
-            visit: 5, name: String::new(), selected: vec![2], page: 0, keyboard: false,
+            visit: 5, name: String::new(), selected: vec![2], picker: Default::default(), keyboard: None,
             phase: ManagePhase::Edit, first: 0, armed: None, armed_rect: None,
             tap: Default::default(), voice_layout: None, return_focus: Id::new("fixture-entry"),
             status: None, refreshed_unknown: false };
@@ -2675,6 +2771,52 @@ mod tests {
     }
 
     #[test]
+    fn m21_invite_search_returns_only_original_visible_member_after_reorder() {
+        let owner = 76_561_000_000_000_000u64;
+        let roster: Vec<_> = (1..=160).map(|n| owner + n).collect();
+        let same = "联机邀请邀請".repeat(35) + " ΑΛΦΑ";
+        assert!(InvitePicker::matches("αλφα", roster[88], &same));
+        assert!(InvitePicker::matches("邀请", roster[0], &same));
+        assert!(!InvitePicker::matches("absent", roster[88], &same));
+        assert_eq!(roster.iter().filter(|&&id| InvitePicker::matches(&roster[88].to_string(), id, &same)).count(), 1);
+        let mut picker = InvitePicker { query: "邀请".into(), page: 11, last_choice: Some(roster[88]), ..Default::default() };
+        let target = InviteReveal::Member(picker.last_choice.unwrap());
+        assert_eq!(picker.restore(&roster, target), Some(roster[88]));
+        assert_eq!(picker.page, 11);
+        // A preceding deletion moves the original row to the previous page.
+        assert_eq!(picker.restore(&roster[1..], target), Some(roster[88]));
+        assert_eq!(picker.page, 10);
+        // A replaced/filtered-out contact does not transfer focus by ordinal.
+        assert_eq!(picker.restore(&roster[89..], target), None);
+        assert_eq!(picker.page, 0);
+        assert_eq!(picker.restore(&[], target), None);
+        assert_eq!(picker.restore(&roster, InviteReveal::Search), None);
+        assert_eq!(picker.query, "邀请");
+    }
+
+    #[test]
+    fn m21_invite_unique_id_must_fit_at_each_resolved_scale() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(super::super::w::font(12.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let identity = "#76561198000000001".to_owned();
+                let measured = ui.painter().layout_no_wrap(identity,
+                    super::super::w::font(super::super::super::steam_skin::SpTypography::FIELD_DESC * scale),
+                    egui::Color32::WHITE).size().x;
+                let required = 28.0 * scale + measured.ceil();
+                assert!(InvitePicker::identity_fits(required + 1.0, scale, measured));
+                assert!(!InvitePicker::identity_fits(required - 1.0, scale, measured));
+                assert!(!InvitePicker::identity_fits(f32::NAN, scale, measured));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w52_invite_revoke_selected_friend_does_not_revive_same_number_review() {
         let (mut state, login, _) = group_ticket_fixture();
         state.chat_groups.get_mut(&3).unwrap().my_rank = 50;
@@ -2682,7 +2824,7 @@ mod tests {
         let intent = ManageIntent::Invite { group: 3, friend: 2 };
         assert!(intent.valid(&state, login));
         let mut form = ManageForm { kind: ManageKind::Invite(3), login, place: GroupManagePlace::Group(3),
-            visit: 5, name: String::new(), selected: vec![2], page: 0, keyboard: false,
+            visit: 5, name: String::new(), selected: vec![2], picker: Default::default(), keyboard: None,
             phase: ManagePhase::Review(intent), first: 1, armed: None, armed_rect: None,
             tap: Default::default(), voice_layout: None, return_focus: Id::new("fixture-entry"),
             status: None, refreshed_unknown: false };
@@ -2834,7 +2976,7 @@ mod tests {
     fn w32_group_management_draft_reconfirmation_and_cancel_do_not_dispatch() {
         let (_,login,_tickets)=group_ticket_fixture();
         let mut form=ManageForm{kind:ManageKind::Voice(3),login,place:GroupManagePlace::Group(3),visit:5,
-            name:"voice".into(),selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:1,
+            name:"voice".into(),selected:vec![],picker: Default::default(), keyboard: None,phase:ManagePhase::Edit,first:1,
             armed:None,armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
         let before=form.intent().unwrap();
         let review=form.key("review",0);

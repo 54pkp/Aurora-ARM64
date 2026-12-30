@@ -259,6 +259,18 @@ fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> boo
     rows.len() == seen.len() && next.iter().all(|r| r.id != 0 && seen.insert(r.id))
 }
 
+/// If an explicit pagination/retry anchor still owns focus after the
+/// receipt, land on the first newly visible row, not the moving bottom
+/// button. An empty/filtered result retains the actual notice anchor.
+/// A failed read owns no old content and returns to the heading.
+fn read_receipt_focus(screen:Id,previous:Stage,previous_count:usize,stage:Stage,
+    rows:&[FriendThreadComment],anchor_focused:bool)->Option<Id>{
+    if !anchor_focused || !matches!(previous,Stage::LoadingOlder|Stage::LoadingFirst) {return None;}
+    if !stage.has_verified_content(){return Some(screen.with("heading"));}
+    rows.get(previous_count).map(|row|screen.with((row.id,0)))
+        .or(Some(status_thread::home_history_anchor(screen)))
+}
+
 impl Reader {
     fn set_failed(&mut self, stage: Stage) {
         self.visit.cancel_actions();
@@ -484,7 +496,22 @@ pub(super) fn page(
             bp.focus.current=Some(screen.with("heading"));
             bp.focus.take_press(); bp.recording_fresh_a=false;
         }
+        let previous=reader.stage;
+        let previous_count=reader.rows.len();
+        let previous_revision=reader.revision;
+        let anchor_focused=bp.focus.current==Some(status_thread::home_history_anchor(screen));
         reader.poll();
+        if reader.revision!=previous_revision {
+            if let Some(focus)=read_receipt_focus(screen,previous,previous_count,reader.stage,
+                &reader.rows,anchor_focused){
+                bp.focus.current=Some(focus);
+                bp.focus.by_pointer=false;
+                bp.focus.moved=true;
+                bp.focus.take_press();
+                bp.recording_fresh_a=false;
+                ui.ctx().request_repaint();
+            }
+        }
         reader.action_poll(bp,f,ui.ctx());
         if reader.stage == Stage::Initial {
             reader.begin(f, ui.ctx(), false);
@@ -504,7 +531,7 @@ pub(super) fn page(
     let source=origin.source(bp,f.app);
     let mut selection=None;
     let action_active=display && real_pass && reader.pending.is_none();
-    let (height, action) = status_thread::draw_scoped_with_prefix(bp,ui,f,top,screen,revision,
+    let (height, action) = status_thread::draw_home_scoped_with_prefix(bp,ui,f,top,screen,revision,
         stage,rows,display&&reader.cursor.is_some(),real_pass&&!reader.actions.engaged(),
         |bp,ui,f,left,width,y,bounds|{
             if let Some(post)=source {
@@ -669,6 +696,25 @@ mod tests {
         assert!(!actions.engaged() && actions.draft.is_empty());
         assert_eq!(actions.availability,(None,None));
         assert_eq!(actions.feedback,Some("Action unconfirmed. Reload before trying again."));
+    }
+
+    #[test]
+    fn w52_home_thread_expanding_comments_preserves_exact_old_reader_position() {
+        let scope=Id::new(("synthetic-reader",1u64));
+        let anchor=status_thread::home_history_anchor(scope);
+        let same_named_other=status_thread::home_history_anchor(scope.with(2));
+        assert_ne!(anchor,same_named_other);
+        let rows=[comment(10),comment(20),comment(30),comment(40)];
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,true),
+            Some(scope.with((30u64,0i32))));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Filtered,&rows[..2],true),Some(anchor));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Limit,&rows,true),
+            Some(scope.with((30u64,0i32))));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Unknown,&[],true),Some(scope.with("heading")));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Error,&[],true),Some(scope.with("heading")));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Empty,&[],true),Some(anchor));
+        assert_eq!(read_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,false),None);
+        assert_eq!(read_receipt_focus(scope,Stage::Ready,2,Stage::Ready,&rows,true),None);
     }
 
     #[test]

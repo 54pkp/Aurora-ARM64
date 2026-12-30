@@ -116,6 +116,79 @@ pub(super) fn paint_trigger_axis(p: &Painter, card: Rect, s: f32, axis: &str, av
     }
 }
 
+/// Each choice is a complete immutable scoped CAS proposal. Two physical
+/// triggers cannot silently compete for one virtual analog axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TriggerField { Output(bool), Start(bool), End(bool) }
+impl TriggerField {
+    pub(super) fn fields(right: bool) -> [Self;3] {
+        [Self::Output(right),Self::Start(right),Self::End(right)]
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Output(_) => t!("Analog output trigger"),
+            Self::Start(_) => t!("Analog deadzone start"),
+            Self::End(_) => t!("Analog deadzone end"),
+        }
+    }
+    fn right(self)->bool {match self {Self::Output(r)|Self::Start(r)|Self::End(r)=>r}}
+    pub(super) fn supported(self,caps:[bool;2])->bool {caps[usize::from(self.right())]}
+    fn output_label(right:bool,mode:client::pads::NativeTriggerOutput)->String {
+        use client::pads::NativeTriggerOutput::*;
+        match mode {Inherit=>format!("{} ({})",if right{"RT"}else{"LT"},t!("Inherit")),
+            Off=>t!("Off").into(),Lt=>"LT".into(),Rt=>"RT".into()}
+    }
+    pub(super) fn current(self,tuning:ScopedAxisTuning)->String {
+        let option=tuning.triggers()[usize::from(self.right())];
+        match self {
+            Self::Output(right)=>Self::output_label(right,option.output),
+            Self::Start(_)=>option.start_pct.map_or_else(||t!("Inherit").into(),|p|format!("{p}%")),
+            Self::End(_)=>option.end_pct.map_or_else(||t!("Inherit").into(),|p|format!("{p}%")),
+        }
+    }
+    fn choices(self,tuning:ScopedAxisTuning,caps:[bool;2])->Vec<(String,ScopedAxisTuning)> {
+        use client::pads::NativeTriggerOutput::*;
+        let right=self.right();
+        let mut rows=Vec::new();
+        if !self.supported(caps) {return rows;}
+        let mut push=|label:String,next:ScopedAxisTuning| {
+            let changed=tuning.triggers().into_iter().zip(next.triggers()).zip(caps)
+                .all(|((prior,next),proved)|prior==next || proved);
+            if next.valid() && changed && !rows.iter().any(|(_,prior)|*prior==next) {rows.push((label,next));}
+        };
+        match self {
+            Self::Output(_)=>{
+                for mode in [Inherit,Off,Lt,Rt] {
+                    let mut next=tuning;next.trigger_mut(right).output=mode;
+                    push(Self::output_label(right,mode),next);
+                }
+                // Explicit pair proposals are the only way to change the
+                // other physical trigger. Keep each side's deadzones.
+                let mut swap=tuning;swap.left_trigger.output=Rt;swap.right_trigger.output=Lt;
+                push(t!("Swap triggers").into(),swap);
+                let mut restore=tuning;restore.left_trigger.output=Inherit;restore.right_trigger.output=Inherit;
+                push(t!("Restore both trigger outputs").into(),restore);
+            }
+            Self::Start(_) | Self::End(_)=>{
+                for value in std::iter::once(None).chain((0..=100).map(Some)) {
+                    let mut next=tuning;let options=next.trigger_mut(right);
+                    if matches!(self,Self::Start(_)) {options.start_pct=value;}else{options.end_pct=value;}
+                    push(value.map_or_else(||t!("Inherit").into(),|p|format!("{p}%")),next);
+                }
+            }
+        }
+        rows
+    }
+    pub(super) fn options(self,tuning:ScopedAxisTuning,caps:[bool;2])->(Vec<String>,usize) {
+        let rows=self.choices(tuning,caps);
+        let selected=rows.iter().position(|(_,next)|*next==tuning).unwrap_or(usize::MAX);
+        (rows.into_iter().map(|(label,_)|label).collect(),selected)
+    }
+    pub(super) fn next(self,tuning:ScopedAxisTuning,caps:[bool;2],index:usize)->Option<ScopedAxisTuning> {
+        self.choices(tuning,caps).get(index).map(|(_,next)|*next)
+    }
+}
+
 // Each gear expands only its own physical source. All proposals travel
 // through the same immutable native-axis CAS ticket as the legacy controls.
 use client::pads::{NativeStickMode, NativeStickSide, ScopedAxisTuning};
@@ -323,6 +396,49 @@ mod tests {
         unavailable.readback_failed=true;
         assert_eq!(deadzone_readback(&unavailable,43),DeadzoneReadback::Unavailable);
         assert!(stick_deadzone_edit(&unavailable,43,&unavailable.get(43),DeadzoneReadback::Explicit(10),10).is_none());
+    }
+
+    #[test]
+    fn w52_trigger_analog_choices_keep_exact_side_ranges_and_explicit_pair_edits() {
+        use client::pads::NativeTriggerOutput::*;
+        let mut prior=ScopedAxisTuning::default();prior.left_trigger.start_pct=Some(10);
+        prior.right_trigger.end_pct=Some(85);
+        let output=TriggerField::Output(false);
+        let (labels,selected)=output.options(prior,[true;2]);
+        assert_eq!(output.next(prior,[true;2],selected),Some(prior));
+        assert!(!labels.iter().any(|l|l=="RT")); // right owns RT
+        let swap=output.next(prior,[true;2],labels.iter().position(|l|l==t!("Swap triggers")).unwrap()).unwrap();
+        assert_eq!((swap.left_trigger.output,swap.right_trigger.output),(Rt,Lt));
+        assert_eq!((swap.left_trigger.start_pct,swap.right_trigger.end_pct),(Some(10),Some(85)));
+        let start=TriggerField::Start(true);
+        let (labels,_)=start.options(swap,[true;2]);
+        assert!(!labels.iter().any(|l|l=="85%"||l=="100%"));
+        let next=start.next(swap,[true;2],labels.iter().position(|l|l=="20%").unwrap()).unwrap();
+        assert_eq!(next.right_trigger.start_pct,Some(20));
+        assert_eq!(next.left_trigger,swap.left_trigger);
+        assert!(start.next(swap,[true;2],usize::MAX).is_none());
+        let output=TriggerField::Output(true);
+        let (labels,_)=output.options(next,[true;2]);
+        let off=output.next(next,[true;2],labels.iter().position(|l|l==t!("Off")).unwrap()).unwrap();
+        assert_eq!(off.right_trigger.output,Off);
+        assert_eq!(off.left_trigger,next.left_trigger);
+        assert!(TriggerField::Output(true).options(prior,[true,false]).0.is_empty());
+        let one=TriggerField::Output(false).options(prior,[true,false]).0;
+        assert!(!one.iter().any(|l|l==t!("Swap triggers")));
+        let tab=ConfiguratorNavTab::ALL.iter().position(|&tab|tab==ConfiguratorNavTab::Triggers).unwrap();let visit=Visit{owner:7,game:42,opened:3};
+        let mut ids=std::collections::HashSet::new();
+        for side in 0..2 {for field in 0..3{
+            let origin=ReviewOrigin::Card(tab,"drop",20+side*3+field);
+            assert!(ids.insert(origin.id(visit,9)));
+            let kind=ReviewKind::TriggerAnalog(TriggerField::fields(side==0)[field],[true;2]);
+            let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                kind,origin,scope:visit,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
+                devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
+                axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+            }),..Default::default()};
+            assert!(picker.back());
+            assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
+        }}
     }
 
     #[test]
