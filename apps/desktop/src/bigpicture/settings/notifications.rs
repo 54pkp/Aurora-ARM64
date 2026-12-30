@@ -2755,9 +2755,11 @@ fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPrefer
 }
 
 fn osk_layout_rows(
-    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,native:bool,
+    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
+    native: bool, recent: Option<osk_prefs::OskInputLanguage>,
 ) -> Vec<Row> {
     let before = prefs.clone();
+    let marked = if native { prefs.settings_current_layout(lang, recent) } else { prefs.current_layout };
     let mut rows = vec![
         Row::Info {
             label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
@@ -2772,7 +2774,7 @@ fn osk_layout_rows(
         },
     ];
     for &input in &prefs.enabled_languages {
-        let selected = prefs.current_layout == Some(input);
+        let selected = marked == Some(input);
         let before = prefs.clone();
         rows.push(Row::Button {
             key: visit.option_key(&format!("osk-current:{}", input.bcp47())),
@@ -3150,7 +3152,8 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }),
         ),
     ]);
-    out.extend(osk_layout_rows(&prefs, lang, visit,bp.is_steam_skin()&&!bp.in_game()));
+    let recent = bp.osk.recent_settings_layout(&prefs, lang);
+    out.extend(osk_layout_rows(&prefs, lang, visit, bp.is_steam_skin() && !bp.in_game(), recent));
     // Native order: active keyboards, then trackpad input, then quick chat.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
     let expected = prefs.trigger_clicks;
