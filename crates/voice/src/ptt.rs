@@ -174,7 +174,13 @@ impl Held {
             return false;
         }
         let Some(i) = KEYS.iter().position(|k| *k == key) else { return false; };
-        self.keys[i].publish(down, Some(call))
+        let key = &mut self.keys[i];
+        // A queued release belongs to the exact call that acquired this key,
+        // not just to its pad reader generation. Do not erase a newer hold.
+        if !down && key.down && key.pad_call != Some(call) {
+            return false;
+        }
+        key.publish(down, Some(call))
     }
 
     fn reset(&mut self) {
@@ -351,6 +357,37 @@ mod tests {
         }
         assert!(!root_assignable("mouse4"));
     }
+    #[test]
+    fn m26o_late_pad_release_cannot_clear_another_channel_or_rejoined_call() {
+        let friend = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let room = PadCall { generation: 10, target: PadTarget::Room { group: 1, room: 2 }, ..friend };
+        let rejoined = PadCall { generation: 11, ..room };
+        let mut h = Held::new();
+        let root = h.replace_root_binding(h.root_generation, Some("Mouse4")).unwrap();
+        assert!(h.publish_root(root, "Mouse4", true));
+        let mouse = h.state("Mouse4");
+        let mut previous = friend;
+        let pad = h.pad_generation;
+        assert!(h.publish_pad(pad, friend, "PadR3", true));
+        for current in [room, rejoined] {
+            assert!(h.publish_pad(pad, previous, "PadR3", false));
+            assert!(h.publish_pad(pad, current, "PadR3", true));
+            let pressed = h.state("PadR3");
+            assert!(!h.publish_pad(pad, previous, "PadR3", false));
+            assert_eq!(h.state("PadR3"), pressed);
+            assert!(h.activity_is_current("PadR3", current, pressed.epoch));
+            assert!(!h.activity_is_current("PadR3", previous, pressed.epoch));
+            assert_eq!(h.state("Mouse4"), mouse);
+            previous = current;
+        }
+        assert!(h.publish_pad(pad, rejoined, "PadR3", false));
+        assert!(!h.state("PadR3").down);
+        h.reset(); // menu/focus/exit revokes both producer epochs
+        assert!(!h.publish_pad(pad, rejoined, "PadR3", true));
+        assert!(!h.publish_root(root, "Mouse4", true));
+        assert!(!h.state("Mouse4").down && !h.state("PadR3").down);
+    }
+
     #[test]
     fn w36_pad_revoke_discards_held_identity_and_old_edges() {
         let mut h = Held::new();

@@ -2483,6 +2483,22 @@ fn panel_input_fence(ctx: &egui::Context, frame: u64, old_picker: bool,
     })
 }
 
+// A local voice review is not a global launcher drawer. Cut the current
+// press immediately both when its surface takes input and when it returns it.
+// This is only an input fence; it never changes consent or starts a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PttReviewOwner(View, VoiceSessionScope, u64);
+
+fn update_ptt_review(ctx: &egui::Context, next: Option<PttReviewOwner>) -> bool {
+    let key = voice_id("ptt-review-owner");
+    ctx.data_mut(|d| {
+        if d.get_temp::<PttReviewOwner>(key) == next { return false; }
+        if let Some(owner) = next { d.insert_temp(key, owner); }
+        else { d.remove::<PttReviewOwner>(key); }
+        true
+    })
+}
+
 // One UI visit and one authenticated session. No consent survives page
 // departure, disabled content, loss of window focus or a new call generation.
 struct Controls {
@@ -2796,6 +2812,11 @@ impl Controls {
                 None => { d.remove::<DevicePicker>(key); }
             }
         });
+        let review = pending.map(|p| PttReviewOwner(p.view, p.session, p.visit))
+            .or_else(|| picker.map(|p| PttReviewOwner(p.view, p.session, p.visit)));
+        if update_ptt_review(ui.ctx(), review) {
+            crate::bigpicture::input::revoke_voice_input(ui.ctx());
+        }
         let place = self.feedback_place();
         if let (true, Some(session), Some(intent)) = (self.enabled, self.session, self.intent) {
             let dispatch_key = voice_id("last-dispatched-frame");
@@ -2842,7 +2863,7 @@ impl Controls {
                             | VoiceSettingsChange::Input(_), .. }) => true,
                         _ => false,
                     };
-                    if revoke_ptt { crate::bigpicture::input::reset_voice_ptt(); }
+                    if revoke_ptt { crate::bigpicture::input::revoke_voice_input(ui.ctx()); }
                     match cmd {
                         Command::VoiceScoped(scope, VoiceOp::Leave) => {
                             let receipt = f.app.client.try_leave_voice_call(scope);
@@ -4749,6 +4770,20 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m26o_ptt_review_edges_belong_to_the_same_voice_visit_not_paint_passes() {
+        let ctx = egui::Context::default();
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let friend = PttReviewOwner(View::Friend(Some(9)), session, 2);
+        let group = PttReviewOwner(View::Group(22), session, 3);
+        assert!(!update_ptt_review(&ctx, None));
+        assert!(update_ptt_review(&ctx, Some(friend)));
+        assert!(!update_ptt_review(&ctx, Some(friend))); // repeat layout
+        assert!(update_ptt_review(&ctx, Some(group)));
+        assert!(update_ptt_review(&ctx, None)); // return cannot replay the hold
+        assert!(!update_ptt_review(&ctx, None));
+    }
 
     #[test]
     fn m25f_old_ptt_lamp_cannot_cross_release_repress_or_setting_change() {
