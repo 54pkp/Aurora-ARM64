@@ -2350,10 +2350,13 @@ fn audio_device_row(
     } else {
         full_value.clone()
     };
-    let can_route = ready && current_target.as_ref().is_some_and(|target|
-        policy.as_ref().is_some_and(|p| p.includes(target))) && !choices.is_empty()
-        && (kind == SettingsAudioKind::Output || snapshot.and_then(|s| s.captures_idle) == Some(true));
-    let can_follow = can_route && policy.as_ref().zip(current_target.as_ref()).zip(snapshot)
+    let current_in_policy = current_target.as_ref().is_some_and(|target|
+        policy.as_ref().is_some_and(|p| p.includes(target)));
+    let can_route = ready && !choices.is_empty()
+        && (kind == SettingsAudioKind::Output
+            || current_in_policy && snapshot.and_then(|s| s.captures_idle) == Some(true));
+    let can_follow = can_route && current_in_policy
+        && policy.as_ref().zip(current_target.as_ref()).zip(snapshot)
         .is_some_and(|((policy, target), snapshot)| {
             let request = SettingsAudioRequest { target: target.clone(), edit: SettingsAudioEdit::FollowDefault {
                 policy: policy.clone(), ceiling, input_mute: current_mute,
@@ -2373,12 +2376,11 @@ fn audio_device_row(
                 audio_duplicate_ordinal(snapshot, id, label))))).collect::<Vec<_>>()).unwrap_or_default();
     let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
-        else if current.is_none() { t!("No verified audio device") }
+        else if !can_route && current.is_none() { t!("No verified audio device") }
         else if policy.is_none() { steam_system_text("Routing policy is unavailable.", "La politique de routage est indisponible.",
             "La política de enrutamiento no está disponible.", "Режим маршрутизации недоступен.", "无法核实音频路由策略。") }
         else if !can_route {
-            if !current_target.as_ref().is_some_and(|target| policy.as_ref().is_some_and(|p| p.includes(target)))
-                || choices.is_empty() {
+            if !current_in_policy || choices.is_empty() {
                 steam_system_text("Current device routing is unverified.", "Le routage du périphérique actuel n’est pas vérifié.",
                     "El enrutamiento del dispositivo actual no está verificado.", "Маршрутизация текущего устройства не подтверждена.",
                     "无法核实当前设备的路由。")
@@ -2403,7 +2405,7 @@ fn audio_device_row(
         keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
             // Left/right only navigates the dropdown. No direct device changes.
             let ChoiceChange::Pick(index) = change else { return; };
-            if !can_route || selected == Some(index) { return; }
+            if !can_route || (selected == Some(index) && !(index > 0 && pinned_mismatch)) { return; }
             if index == 0 {
                 if !can_follow {
                     f.actions.push(Action::Toast(reset_unavailable.into()));
@@ -2422,12 +2424,53 @@ fn audio_device_row(
                 f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
                 return;
             }
-            submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
-                target: target.clone(), edit: SettingsAudioEdit::Pin { previous: current_target,
-                    policy, ceiling, input_mute: *observed_mute },
-            });
+            submit_settings_audio(bp, f, ctx, ticket, audio_device_pick_request(
+                kind, current_target, &policy, target.clone(), ceiling, *observed_mute,
+            ));
         }),
     )
+}
+
+fn audio_device_pick_request(
+    kind: SettingsAudioKind,
+    current_target: Option<SettingsAudioTarget>,
+    policy: &SettingsRoutePolicy,
+    target: SettingsAudioTarget,
+    ceiling: u8,
+    observed_mute: Option<bool>,
+) -> SettingsAudioRequest {
+    let current_in_policy = current_target.as_ref().is_some_and(|t| policy.includes(t));
+    let edit = if kind == SettingsAudioKind::Output && !current_in_policy {
+        // Hotplug recovery when default output is absent or fell onto a virtual
+        // node outside policy: Route issues the exact same set-default-sink
+        // command and supports previous: None / non-policy previous.
+        SettingsAudioEdit::Route { previous: current_target }
+    } else {
+        SettingsAudioEdit::Pin {
+            previous: current_target,
+            policy: policy.clone(),
+            ceiling,
+            input_mute: observed_mute,
+        }
+    };
+    SettingsAudioRequest { target, edit }
+}
+
+fn audio_fallback_output_target(
+    snap: &SettingsAudioSnapshot,
+) -> Option<(Option<SettingsAudioTarget>, SettingsAudioTarget, Option<bool>)> {
+    let previous = snap.current(SettingsAudioKind::Output).map(|node| node.target.clone());
+    let candidate = |require_policy: bool| {
+        snap.nodes.iter().find(|node| {
+            node.target.kind == SettingsAudioKind::Output
+                && node.target.serial > 0
+                && !node.target.name.is_empty()
+                && previous.as_ref().is_none_or(|prev| node.target != *prev)
+                && (!require_policy || snap.policy.as_ref().is_some_and(|p| p.includes(&node.target)))
+        })
+    };
+    let fallback = candidate(true).or_else(|| candidate(false))?;
+    Some((previous, fallback.target.clone(), fallback.mute))
 }
 
 #[cfg(test)]
@@ -2693,6 +2736,139 @@ mod w50_audio_node_and_mixer_readback {
         assert_eq!(note, t!("No verified audio device"));
         assert!(!value.contains("Fixture input") && !menu);
     }
+
+    #[test]
+    fn m29u_output_selector_and_fallback_stay_reachable_when_default_missing_virtual_or_volume_missing() {
+        let good = SettingsMixerReadback::GRAPH_ONLY;
+
+        // Case 1: External output unplugged -> current(Output) == None,
+        // while a live policy output ("fixture-out") remains available.
+        let mut missing_default = graph();
+        missing_default.nodes[0].is_default = false;
+        assert!(missing_default.current(SettingsAudioKind::Output).is_none());
+        assert!(!settings_master_volume_available(
+            true,
+            missing_default.current(SettingsAudioKind::Output).and_then(|n| n.volume),
+            missing_default.current(SettingsAudioKind::Output),
+        ));
+        let row = audio_device_row(
+            "audio-output-device", "Output device", SettingsAudioKind::Output,
+            Some(&missing_default), true, "", "", None, 100,
+        );
+        let Row::Choice { step, .. } = row else { panic!("expected selector") };
+        let menu = step.menu.expect("selector must open when live policy output exists");
+        assert!(menu.entries.iter().any(|(k, _)| k == &missing_default.nodes[0].target.menu_key()));
+        let (prev, fallback, mute) = audio_fallback_output_target(&missing_default)
+            .expect("fallback output must stay reachable when current default is missing");
+        assert!(prev.is_none());
+        assert_eq!(fallback, missing_default.nodes[0].target);
+        let req = audio_device_pick_request(
+            SettingsAudioKind::Output, prev, missing_default.policy.as_ref().unwrap(),
+            fallback.clone(), 100, mute,
+        );
+        assert!(matches!(req.edit, SettingsAudioEdit::Route { previous: None }));
+        assert_eq!(
+            req.command_if_fresh(&missing_default),
+            Some(vec!["set-default-sink".to_owned(), "fixture-out".to_owned()])
+        );
+        let mut fence = audio_mixer::SettingsOutputReceiptFence::default();
+        assert!(fence.observe(&req, &missing_default, &missing_default));
+        let mut after = missing_default.clone();
+        after.nodes[0].is_default = true;
+        assert!(fence.observe(&req, &missing_default, &after));
+        assert!(req.confirmed(&after));
+
+        // Busy or empty choices must still gate the selector.
+        let (_, _, busy_menu) = selector(&missing_default, SettingsAudioKind::Output, false,
+            t!("Applying audio change…"), good);
+        assert!(!busy_menu);
+        let mut no_outputs = missing_default.clone();
+        no_outputs.nodes.retain(|n| n.target.kind != SettingsAudioKind::Output);
+        let (note, _, empty_menu) = selector(&no_outputs, SettingsAudioKind::Output, true, "", good);
+        assert!(!empty_menu);
+        assert_eq!(note, t!("No verified audio device"));
+
+        // Case 2: Default fell onto a virtual node outside policy, while a live
+        // policy output ("fixture-out") remains available.
+        let mut virtual_default = missing_default.clone();
+        let mut dummy = virtual_default.nodes[0].clone();
+        dummy.target.index = 99;
+        dummy.target.serial = 999;
+        dummy.target.name = "auto_null".into();
+        dummy.label = "Dummy Output".into();
+        dummy.is_default = true;
+        virtual_default.nodes.push(dummy.clone());
+        virtual_default.policy.as_mut().unwrap().configured[0] = Some("fixture-out".into());
+        let row = audio_device_row(
+            "audio-output-device", "Output device", SettingsAudioKind::Output,
+            Some(&virtual_default), true, "", "", None, 100,
+        );
+        let Row::Choice { step, .. } = row else { panic!("expected selector") };
+        let menu = step.menu.expect("selector must open when default is a virtual node outside policy");
+        assert!(menu.entries[0].1.contains(t!("Unavailable")), "FollowDefault must remain gated");
+        assert!(menu.entries.iter().any(|(k, _)| k == &virtual_default.nodes[0].target.menu_key()));
+        let (prev, fallback, mute) = audio_fallback_output_target(&virtual_default)
+            .expect("fallback output must pick live policy sink over virtual node");
+        assert_eq!(prev, Some(dummy.target.clone()));
+        assert_eq!(fallback, virtual_default.nodes[0].target);
+        let req = audio_device_pick_request(
+            SettingsAudioKind::Output, prev, virtual_default.policy.as_ref().unwrap(),
+            fallback, 100, mute,
+        );
+        assert_eq!(
+            req.command_if_fresh(&virtual_default),
+            Some(vec!["set-default-sink".to_owned(), "fixture-out".to_owned()])
+        );
+
+        // Case 3: Current output is in policy but volume == None (so master
+        // volume output_ready is false), while another live policy output exists.
+        let mut missing_volume = graph();
+        missing_volume.nodes[0].volume = None;
+        assert!(!settings_master_volume_available(
+            true,
+            missing_volume.current(SettingsAudioKind::Output).and_then(|n| n.volume),
+            missing_volume.current(SettingsAudioKind::Output),
+        ));
+        let mut speakers = missing_volume.nodes[0].clone();
+        speakers.target.index = 12;
+        speakers.target.serial = 13;
+        speakers.target.name = "built-in-speakers".into();
+        speakers.label = "Built-in Speakers".into();
+        speakers.volume = Some(40);
+        speakers.is_default = false;
+        missing_volume.nodes.push(speakers.clone());
+        let raw = serde_json::json!([
+            {"type":"PipeWire:Interface:Core","id":0,"info":{"cookie":501}},
+            {"type":"PipeWire:Interface:Client","id":8,"info":{"props":{"object.serial":30,"application.process.binary":"wireplumber"}}},
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":31,"client.id":"8"},
+                "metadata":[{"subject":0,"key":"default.audio.source","value":{"name":"fixture-in"}},
+                    {"subject":0,"key":"default.audio.sink","value":{"name":"fixture-out"}}]},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-in","object.serial":21,"media.class":"Audio/Source"}}},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-out","object.serial":11,"media.class":"Audio/Sink"}}},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"built-in-speakers","object.serial":13,"media.class":"Audio/Sink"}}}
+        ]).to_string();
+        missing_volume.policy = audio_mixer::settings_route_policy(
+            raw.as_bytes(), "Settings\n └─ Default Configured Devices:", (2, 3), &missing_volume,
+        );
+        let row = audio_device_row(
+            "audio-output-device", "Output device", SettingsAudioKind::Output,
+            Some(&missing_volume), true, "", t!("Audio level unavailable"), None, 100,
+        );
+        let Row::Choice { step, .. } = row else { panic!("expected selector") };
+        let menu = step.menu.expect("selector must open when volume is missing but live policy outputs exist");
+        assert!(menu.entries.iter().any(|(k, _)| k == &speakers.target.menu_key()));
+        let req = audio_device_pick_request(
+            SettingsAudioKind::Output,
+            missing_volume.current(SettingsAudioKind::Output).map(|n| n.target.clone()),
+            missing_volume.policy.as_ref().unwrap(),
+            speakers.target.clone(), 100, speakers.mute,
+        );
+        assert!(matches!(req.edit, SettingsAudioEdit::Pin { .. }));
+        assert_eq!(
+            req.command_if_fresh(&missing_volume),
+            Some(vec!["set-default-sink".to_owned(), "built-in-speakers".to_owned()])
+        );
+    }
 }
 
 fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool, ticket: Option<AudioTicket>) -> Row {
@@ -2915,7 +3091,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let mut out = vec![
         audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, gain_reason(output_reason), ctx, ticket),
         audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
-            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, output_ready, busy_or_unavailable, output_reason, ticket, ceiling),
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable, output_reason, ticket, ceiling),
         audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
             audio_mixer::MAX_VOLUME_PCT, input_ready, gain_reason(input_reason), ctx, ticket),
         audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
@@ -2987,18 +3163,28 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     }
                 }),
             });
+        } else if ready && let Some((previous, target, observed_mute)) = audio_fallback_output_target(snap) {
+            let policy = snap.policy.clone();
+            out.push(Row::Button { key: "audio-fallback-output".into(), icon: icons::REFRESH,
+                label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    if !ready { return; }
+                    let request = if let Some(policy) = policy.as_ref().filter(|p| p.includes(&target)) {
+                        audio_device_pick_request(SettingsAudioKind::Output, previous, policy, target, ceiling, observed_mute)
+                    } else {
+                        SettingsAudioRequest { target, edit: SettingsAudioEdit::Route { previous } }
+                    };
+                    submit_settings_audio(bp, f, ctx, ticket, request);
+                }),
+            });
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if let Some(previous) = snap.current(SettingsAudioKind::Output)
-            && let Some(fallback) = snap.nodes.iter().find(|node| node.target.kind == SettingsAudioKind::Output
-                && node.target.serial > 0 && !node.is_default && !node.target.name.is_empty()) {
-            let previous = previous.target.clone();
-            let target = fallback.target.clone();
+        if let Some((previous, target, _)) = audio_fallback_output_target(snap) {
             out.push(Row::Button { key: "audio-fallback-output".into(), icon: icons::REFRESH,
                 label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
                     if ready { submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest { target,
-                        edit: SettingsAudioEdit::Route { previous: Some(previous) } }); }
+                        edit: SettingsAudioEdit::Route { previous } }); }
                 }),
             });
         }
@@ -5509,14 +5695,24 @@ fn bt_forget_writer_available() -> bool {
     { false }
 }
 
-fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+fn bt_forget_scope_ready(
+    bp: &BigPicture, demo: bool, exiting: bool, focused: bool, viewport: egui::ViewportId,
+    writer_available: bool,
+) -> bool {
     matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
         && bp.settings.bluetooth_overview_parent.is_none() && !bp.osk_open()
-        && !f.app.demo && !f.app.exiting && crate::bigpicture::handoff::focused(ctx)
-        && ctx.viewport_id() == egui::ViewportId::ROOT
-        && bp.settings.bt_rx.is_none() && bp.settings.bt_scan.is_none()
+        && !demo && !exiting && focused
+        && viewport == egui::ViewportId::ROOT
+        && bp.settings.bt_scan.is_none()
         && !bp.settings.bt_pair_session.as_ref().is_some_and(|s| s.active())
-        && bt_forget_writer_available()
+        && writer_available
+}
+
+fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    bt_forget_scope_ready(
+        bp, f.app.demo, f.app.exiting, crate::bigpicture::handoff::focused(ctx),
+        ctx.viewport_id(), bt_forget_writer_available(),
+    )
 }
 
 fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, BT_REFRESH_KEY)) }
@@ -6210,6 +6406,51 @@ mod w25_bt_forget_tests {
         let cmd = ticket.take().map(|d| bluez_manager::build_remove_forget_cmd(&d.row.target.mac).unwrap());
         assert!(matches!(cmd, Some(c) if c.args == ["remove", "AA:BB:CC:DD:EE:FF"]));
         assert!(ticket.take().is_none());
+    }
+
+    #[test]
+    fn m29u_passive_bt_rx_probe_does_not_block_bt_forget_scope_while_write_locks_still_block() {
+        let at = Instant::now();
+        let snap = fixture(at);
+        let mac = "AA:BB:CC:DD:EE:FF";
+        let device = bt_forget_device(&snap, mac, at).unwrap();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        bp.settings.bt_cache = Some((at, snap.clone()));
+
+        // Simulate the 6-second passive read-only bt_rx probe in flight while
+        // BT_JOB, bt_scan, and bt_pair_session are all idle.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        bp.settings.bt_rx = Some(rx);
+        assert!(
+            bt_forget_scope_ready(&bp, false, false, true, egui::ViewportId::ROOT, true),
+            "passive read-only bt_rx poll must not block opening or keeping the Forget modal"
+        );
+
+        let scope = RadioSettingsVisit {
+            page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true,
+        };
+        let modal = BtForgetConfirm {
+            generation: at, origin: device.id(), device, scope, input: BtForgetInput::default(),
+        };
+        assert!(modal.same_generation(bp.settings.bt_cache.as_ref(), scope, at));
+        assert!(!modal.same_generation(bp.settings.bt_cache.as_ref(), scope, at + BT_FORGET_TTL));
+        assert!(!modal.same_generation(Some(&(at + Duration::from_millis(1), snap)), scope, at + Duration::from_millis(1)));
+
+        // Real write lock / scan / focus loss must still block.
+        assert!(!bt_forget_scope_ready(&bp, false, false, true, egui::ViewportId::ROOT, false));
+        assert!(!bt_forget_scope_ready(&bp, false, false, false, egui::ViewportId::ROOT, true));
+        assert!(!bt_forget_scope_ready(&bp, true, false, true, egui::ViewportId::ROOT, true));
+        bp.settings.bt_scan = Some(bluez_manager::BluetoothScanSession::new_default());
+        assert!(!bt_forget_scope_ready(&bp, false, false, true, egui::ViewportId::ROOT, true));
+        bp.settings.bt_scan = None;
+        #[cfg(target_os = "linux")]
+        {
+            assert!(bt_forget_writer_available());
+            let _held = BT_JOB.try_lock().unwrap();
+            assert!(!bt_forget_writer_available());
+        }
     }
 }
 
@@ -8256,15 +8497,34 @@ fn submit_settings_audio(
         let drawn_at=current.ticket.started_at;
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         let output_guard=if request.target.kind==SettingsAudioKind::Output {
-            let Some(default)=graph.verified.current(SettingsAudioKind::Output) else{return;};
-            let Some(epoch)=graph.output_epoch else{return;};
-            let Some(current_port)=graph.output_port(&default.target) else{return;};
-            let Some(requested_port)=graph.output_port(&request.target) else{return;};
-            if !bp.sys_status.can_set_volume || !bp.sys_status.controls.settings_output_matches(default,
-                Some(current_port),Some(epoch),current.ticket.output_generation,now){return;}
-            let Some(lease)=bp.sys_status.controls.settings_output_lease() else{return;};
-            Some(SettingsOutputWriteGuard {epoch,lease,current:default.target.clone(),current_port:current_port.clone(),
-                requested:request.target.clone(),requested_port:requested_port.clone()})
+            let strict_guard = graph.verified.current(SettingsAudioKind::Output)
+                .and_then(|default| {
+                    let epoch = graph.output_epoch?;
+                    let current_port = graph.output_port(&default.target)?;
+                    let requested_port = graph.output_port(&request.target)?;
+                    if !bp.sys_status.can_set_volume || !bp.sys_status.controls.settings_output_matches(default,
+                        Some(current_port), Some(epoch), current.ticket.output_generation, now) {
+                        return None;
+                    }
+                    let lease = bp.sys_status.controls.settings_output_lease()?;
+                    Some(SettingsOutputWriteGuard {
+                        epoch, lease, current: default.target.clone(),
+                        current_port: current_port.clone(),
+                        requested: request.target.clone(),
+                        requested_port: requested_port.clone(),
+                    })
+                });
+            if let Some(guard) = strict_guard {
+                Some(guard)
+            } else if matches!(&request.edit,
+                SettingsAudioEdit::Pin { policy, .. } if policy.includes(&request.target)
+            ) || matches!(&request.edit,
+                SettingsAudioEdit::Route { .. } if graph.verified.policy.as_ref().is_some_and(|p| p.includes(&request.target))
+            ) {
+                None
+            } else {
+                return;
+            }
         }else{None};
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         let output_guard:Option<SettingsOutputWriteGuard>=None;
