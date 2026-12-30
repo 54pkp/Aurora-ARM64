@@ -25,6 +25,8 @@ pub(crate) struct Readback {
     // Purpose-bound local digest of the OS device and this physical connector.
     // Never expose raw machine-id, connector path or serial in a receipt.
     pub(crate) identity: Option<[u8;32]>,
+    // Raw Wayland mode geometry, not rotated UI pixels. Every candidate
+    // has a unique advertised mode at current.mhz.
     pub(crate) resolutions: Vec<Resolution>,
     pub(crate) preferred: Option<Resolution>,
     // No native has_mode_override bit exists; only this guardian's own
@@ -47,15 +49,21 @@ impl Readback {
     pub(crate) fn ready(&self) -> bool {
         self.generation != 0 && self.connector == PANEL && !self.armed()
             && self.identity.is_some()
-            && matches!(self.rotation.as_str(),"normal"|"90"|"180"|"270"|"flipped"|"flipped-90"|"flipped-180"|"flipped-270")
+            && crate::bigpicture::system::panel_refresh::known_panel_rotation(&self.rotation).is_some()
             && self.phase != Phase::Unavailable
             && self.current.is_some_and(|m| m.valid() && self.resolutions.contains(&m.into()))
     }
+    pub(crate) fn target_for(&self, choice: Choice) -> Option<Mode> {
+        if !self.ready() { return None; }
+        let resolution = match choice {
+            Choice::Auto => self.preferred?,
+            Choice::Override(resolution) => resolution,
+        };
+        let target = Mode { width: resolution.width, height: resolution.height, mhz: self.current?.mhz };
+        (target.valid() && self.resolutions.contains(&resolution)).then_some(target)
+    }
     pub(crate) fn admits(&self, choice: Choice) -> bool {
-        self.ready() && match choice {
-            Choice::Auto => self.preferred.is_some(),
-            Choice::Override(r) => self.resolutions.contains(&r),
-        }
+        self.target_for(choice).is_some()
     }
 }
 
@@ -529,20 +537,14 @@ impl InternalGuard {
         self.last_ticket = ticket;
         if external_busy { self.reject(fd, ticket, "External output review busy"); return; }
         self.refresh(native);
-        if g == 0 || g != self.state.generation || !self.state.admits(choice) {
+        let Some(target) = self.state.target_for(choice).filter(|_| g != 0 && g == self.state.generation) else {
             self.reject(fd, ticket, "Internal mode generation changed"); return;
-        }
+        };
         let Some(original) = self.observation.clone() else { self.reject(fd, ticket, "Internal panel unavailable"); return; };
-        let Some(current) = original.head().current() else { self.reject(fd, ticket, "Current mode unavailable"); return; };
         let Some(scale) = original.head().scale256 else { self.reject(fd, ticket, "Current scale unavailable"); return; };
         let Some(identity)=self.state.identity.filter(|id|local_identity(&original)==Some(*id)) else {
             self.reject(fd,ticket,"Internal device identity changed");return;
         };
-        let resolution = match choice {
-            Choice::Auto => self.state.preferred.unwrap(),
-            Choice::Override(r) => r,
-        };
-        let target = Mode { width: resolution.width, height: resolution.height, mhz: current.mhz };
         let Some(requested) = original.head().select(Some(target)) else {
             self.reject(fd, ticket, "Exact native mode unavailable"); return;
         };
@@ -745,5 +747,8 @@ mod tests {
         s.connector=PANEL.into(); s.generation=0; assert!(!s.admits(Choice::Auto));
         s.generation=7; s.phase=Phase::Preview; assert!(!s.admits(Choice::Auto));
         s.phase=Phase::Idle; s.preferred=None; assert!(!s.admits(Choice::Auto)); assert!(s.admits(Choice::Override(r)));
+        s.preferred=Some(Resolution {width:1920,height:1080});
+        assert_eq!(s.target_for(Choice::Auto), None);
+        assert_eq!(s.target_for(Choice::Override(r)), Some(m));
     }
 }
