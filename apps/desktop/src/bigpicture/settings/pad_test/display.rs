@@ -530,21 +530,6 @@ impl Canvas<'_> {
         }
     }
 
-    fn side(&self, cx: f32, left: bool, live: &LiveInput, c: PadCalibration) {
-        // The ordinary tester already uses a rounded, finite display snapshot.
-        // Do not invent a missing-axis signal for that older call path.
-        let (raw, calibrated, trigger) = if left {
-            ([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt])
-        } else {
-            ([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt])
-        };
-        self.side_readings(cx, left, Side {
-            raw: raw.map(|v| Some(sanitize_axis(v))),
-            calibrated: calibrated.map(|v| Some(sanitize_axis(v))),
-            trigger: trigger.map(|v| Some(sanitize_trigger(v))),
-        }, c);
-    }
-
     fn side_readings(&self, cx: f32, left: bool, readings: Side, c: PadCalibration) {
         let t = self.t;
         let (label, trigger, deadzone) = if left {
@@ -963,8 +948,10 @@ fn draw(
             d.buttons(view);
             d.read_only_motion_summary(sample, capable, &view.motion_reason, c);
         } else {
-            d.side(222., true, live, c);
-            d.side(1058., false, live, c);
+            // The rounded button/motion snapshot cannot prove an analog zero.
+            let [left, right] = view.analog.unwrap_or_default();
+            d.side_readings(222., true, left, c);
+            d.side_readings(1058., false, right, c);
             d.buttons(view);
             d.motion(pad, live, &view.motion_reason, c);
         }
@@ -1512,6 +1499,8 @@ mod tests {
         pad.live.raw_ry = -0.42;
         pad.live.rx = 0.64;
         pad.live.ry = -0.28;
+        pad.live.raw_rt = 1.01; // Invalid range is not a full press.
+        pad.live.rt = 0.37;
         pad.live.paddles[0] = true;
         let observed_at = now + Duration::from_millis(16);
         view.ingest_pads(&selected, std::slice::from_ref(&pad), false, observed_at);
@@ -1529,15 +1518,18 @@ mod tests {
         let release_at = back_at + HOLD + Duration::from_millis(16);
         view.ingest_pads(&selected, std::slice::from_ref(&pad), false, release_at);
         assert!(view.held.is_none());
+        assert_eq!(view.analog.unwrap()[1].raw, [Some(0.0), Some(0.0)]);
+        assert_eq!(view.analog.unwrap()[1].trigger, [Some(0.0), Some(0.0)]);
 
         // Loss while still observing is independent of the B return above.
         view = active.clone();
         view.ingest_pads(&selected, &[], false, release_at + Duration::from_millis(16));
         assert!(view.disconnected && view.live.is_none() && view.seen.0 == 0 && !view.exit);
+        assert!(view.analog.is_none());
         assert!(wizard_disconnect_exit(true, view.host, view.disconnected));
         pad.id = "fixture-right-stick-reconnected".into(); // same name and model, new instance
         view.ingest_pads(&selected, std::slice::from_ref(&pad), false, release_at + Duration::from_millis(32));
-        assert!(view.disconnected && view.bound.is_none());
+        assert!(view.disconnected && view.bound.is_none() && view.analog.is_none());
         let reselected = Device::from(&pad);
         let mut fresh = observer();
         fresh.ingest_pads(&reselected, std::slice::from_ref(&pad), false, release_at + Duration::from_millis(32));
@@ -1584,6 +1576,8 @@ mod tests {
                 assert!(text(if leaving { t!("Returning…") } else { &back }));
                 assert_eq!(text(&active_axes), has_paddle);
                 assert_eq!(text(&active_calibrated), has_paddle);
+                assert_eq!(text("—  →  37%"), has_paddle);
+                assert!(!text("100%  →  37%"));
                 assert_eq!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(r) if r.rect == paddle_rect
                         && r.fill == steam_skin_settings::COLOR_ACCENT)), has_paddle);
