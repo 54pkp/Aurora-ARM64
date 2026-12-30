@@ -425,7 +425,7 @@ pub struct SettingsState {
     // Transient read-only explanation, never a storage setting or operation.
     storage_other_info: Option<storage_details::RootOtherInfoVisit>,
     storage_volume_tab_ids: Vec<Id>,
-    storage_copy_return: Option<(model::SteamId, storage_details::StorageCopyRow)>,
+    storage_copy_return: Option<downloads::StorageCopyReturn>,
     storage_detail_parent: Option<StorageDetailParent>,
     storage_transition_focus: Option<(Id, Option<usize>)>,
     storage_return_expected: Option<Id>,

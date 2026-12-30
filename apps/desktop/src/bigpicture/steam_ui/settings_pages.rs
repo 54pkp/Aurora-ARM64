@@ -9451,7 +9451,6 @@ mod columns {
             let storage_returning = bp.settings.storage_return_expected.is_some()
                 || bp.settings.storage_copy_return.is_some();
             check_storage_return_row(bp, &list_rows);
-            downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, f.app.state.launch_epoch, ctx, &list_rows);
             let mut storage_focus = None;
             let mut storage_block_input = false;
             let mut storage_retargeted = false;
@@ -9474,14 +9473,19 @@ mod columns {
                         login: f.app.state.launch_epoch,
                         connection: f.app.state.connection_attempt, viewport: ctx.viewport_id(),
                     };
-                    let key = Id::unique(("w50-storage-root-focus-visit", ctx.viewport_id()));
+                    let restored = downloads::restore_storage_copy_anchor(bp, f, ctx, &projected);
+                    let key = storage_details::StorageRootFocusVisit::key(ctx);
                     let prior = ctx.data(|d| d.get_temp::<storage_details::StorageRootFocusVisit>(key));
                     let frame = ctx.cumulative_frame_nr();
                     let (down, edge) = ui.input(|i| (i.pointer.primary_down(),
                         i.pointer.primary_pressed() || i.pointer.primary_released()));
                     let scroll_pos = bp.scroller("rows").pos;
+                    // A one-shot return is a new boundary even if the old
+                    // root geometry survived on a warm scan. Quarantine the
+                    // same contact through release before enabling new rows.
                     let (next, blocked, changed) = storage_details::StorageRootFocusVisit::advance_at_scroll(
-                        prior.as_ref(), frame, scope, projected.clone(), scroll_pos, down, edge);
+                        if restored { None } else { prior.as_ref() }, frame, scope, projected.clone(), scroll_pos, down, edge);
+                    storage_retargeted = restored;
                     storage_block_input = blocked;
                     if blocked {
                         // The previous geometry may already have taken a tentative direction
