@@ -838,6 +838,50 @@ pub(super) struct ScopedWorkshopPage {
     ticket: hub::WorkshopItemTicket,
     deadline: std::time::Instant,
     result: Option<Result<hub::Item, hub::WorkshopItemFailure>>,
+    show_all_notes: bool,
+    vote_prefill: ScopedVotePrefill,
+}
+
+enum ScopedVotePrefill {
+    Idle,
+    Pending(std::time::Instant, tokio::sync::oneshot::Receiver<client::workshop::VoteResult>),
+    Read(Option<bool>),
+}
+
+impl ScopedVotePrefill {
+    fn start(&mut self, ticket: &hub::WorkshopItemTicket, now: std::time::Instant) -> Option<Command> {
+        use client::workshop::{VoteOp, VoteRequest, VoteScope, WORKSHOP_VOTE_TIMEOUT};
+        if !matches!(self, Self::Idle) { return None; }
+        let (request, reply) = VoteRequest::new(VoteScope {
+            owner: ticket.owner,
+            launch_epoch: ticket.launch_epoch,
+            app: ticket.app_id,
+            item: ticket.file_id,
+            detail_attempt: ticket.attempt,
+        }, VoteOp::Read)?;
+        *self = Self::Pending(now + WORKSHOP_VOTE_TIMEOUT, reply);
+        Some(Command::WorkshopVote(request))
+    }
+
+    fn poll(&mut self, now: std::time::Instant) {
+        use client::workshop::{UserVote, VoteDirection};
+        use tokio::sync::oneshot::error::TryRecvError;
+        let observed = match self {
+            Self::Pending(deadline, _) if now >= *deadline => None,
+            Self::Pending(_, reply) => match reply.try_recv() {
+                Ok(Ok(UserVote::Voted(VoteDirection::Up))) => Some(true),
+                Ok(Ok(UserVote::Voted(VoteDirection::Down))) => Some(false),
+                Err(TryRecvError::Empty) => return,
+                _ => None,
+            },
+            _ => return,
+        };
+        *self = Self::Read(observed);
+    }
+
+    fn value(&self) -> Option<bool> {
+        match self { Self::Read(value) => *value, _ => None }
+    }
 }
 
 impl ScopedWorkshopPage {
@@ -885,6 +929,7 @@ fn m26l_workshop_detail_only_paints_the_first_exact_current_receipt() {
     };
     let page = || ScopedWorkshopPage {
         ticket: ticket.clone(), deadline: now + std::time::Duration::from_secs(2), result: None,
+        show_all_notes: false, vote_prefill: ScopedVotePrefill::Idle,
     };
     let item = |app_id, id| hub::Item {
         entry: hub::FileEntry { app_id, id, title: "Current title".into(), ..Default::default() },
@@ -923,6 +968,74 @@ fn m26l_workshop_detail_only_paints_the_first_exact_current_receipt() {
     }
 }
 
+#[test]
+fn m26o_workshop_prefill_never_crosses_item_or_reopen_attempt() {
+    let now = std::time::Instant::now();
+    let mut state = client::State::default();
+    state.steam_id = 41;
+    state.account = "test".to_owned();
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+    state.launch_epoch = 5;
+    let a = hub::WorkshopItemTicket {
+        owner: 41, launch_epoch: 5, app_id: 11, file_id: 7, attempt: 31,
+        language: i18n::language().steam_name().to_owned(),
+    };
+    let b = hub::WorkshopItemTicket { file_id: 8, attempt: 32, ..a.clone() };
+    let a_again = hub::WorkshopItemTicket { attempt: 33, ..a.clone() };
+    let page = |ticket| ScopedWorkshopPage {
+        ticket, deadline: now + std::time::Duration::from_secs(2), result: None,
+        show_all_notes: false, vote_prefill: ScopedVotePrefill::Idle,
+    };
+    let receipt = |id, vote, note: &str| Ok(hub::Item {
+        entry: hub::FileEntry { app_id: 11, id, ..Default::default() },
+        my_vote: vote,
+        change_notes: vec![hub::ChangeNote { time: 1, text: note.to_owned() }],
+        change_total: 1,
+        ..Default::default()
+    });
+    let unscoped_a = receipt(7, Some(true), "old A");
+    let mut first = page(a.clone());
+    first.accept(&state, &a, &unscoped_a, now);
+    assert!(first.result.is_some());
+    first.show_all_notes = true;
+    use client::workshop::{UserVote, VoteDirection};
+    let (old_tx, old_rx) = tokio::sync::oneshot::channel();
+    let deadline = now + std::time::Duration::from_secs(1);
+    first.vote_prefill = ScopedVotePrefill::Pending(deadline, old_rx);
+    drop(first);
+    assert!(old_tx.send(Ok(UserVote::Voted(VoteDirection::Up))).is_err());
+
+    let mut current = page(b.clone());
+    current.accept(&state, &a, &unscoped_a, now);
+    assert!(current.result.is_none());
+    assert!(!current.show_all_notes && current.vote_prefill.value().is_none());
+    current.accept(&state, &b, &receipt(8, None, "current B"), now);
+    current.accept(&state, &a, &unscoped_a, now);
+    assert!(matches!(current.vote_prefill.start(&b, now), Some(Command::WorkshopVote(_))));
+    assert!(current.vote_prefill.start(&b, now).is_none(), "one read per visit");
+    let (fresh_tx, fresh_rx) = tokio::sync::oneshot::channel();
+    current.vote_prefill = ScopedVotePrefill::Pending(deadline, fresh_rx);
+    assert!(fresh_tx.send(Ok(UserVote::Voted(VoteDirection::Down))).is_ok());
+    current.vote_prefill.poll(now);
+    assert_eq!(current.vote_prefill.value(), Some(false));
+    let Some(Ok(current)) = current.result else { panic!("exact receipt should survive"); };
+    assert_eq!(current.change_notes[0].text, "current B");
+
+    let mut reopened = page(a_again.clone());
+    reopened.accept(&state, &a, &unscoped_a, now);
+    assert!(reopened.result.is_none());
+    assert!(reopened.vote_prefill.value().is_none());
+    reopened.accept(&state, &a_again, &receipt(7, None, "reopened A"), now);
+    let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+    reopened.vote_prefill = ScopedVotePrefill::Pending(deadline, late_rx);
+    assert!(late_tx.send(Ok(UserVote::Voted(VoteDirection::Up))).is_ok());
+    reopened.vote_prefill.poll(deadline);
+    assert_eq!(reopened.vote_prefill.value(), None, "deadline is exclusive");
+    let Some(Ok(reopened)) = reopened.result else { panic!("fresh attempt should be accepted"); };
+    assert_eq!(reopened.change_notes[0].text, "reopened A");
+}
+
 pub(super) fn scoped_workshop_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, id: u64) {
     use hub::WorkshopItemFailure::{Hidden, Missing, Private, Rejected, TimedOut, Unavailable};
     let state = io.state;
@@ -949,7 +1062,7 @@ pub(super) fn scoped_workshop_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io:
         };
         hv.scoped_workshop_item = Some(ScopedWorkshopPage {
             ticket: ticket.clone(), deadline: now + hub::WORKSHOP_ITEM_READ_TIMEOUT + std::time::Duration::from_secs(3),
-            result: None,
+            result: None, show_all_notes: false, vote_prefill: ScopedVotePrefill::Idle,
         });
         io.send(Command::Hub(Request::WorkshopItem { ticket }));
     }
@@ -976,6 +1089,15 @@ pub(super) fn scoped_workshop_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io:
             }
         }
         Some(Ok(it)) => {
+            if ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+                && let Some(read) = page.vote_prefill.start(&page.ticket, now)
+            {
+                io.send(read);
+            }
+            page.vote_prefill.poll(now);
+            if matches!(&page.vote_prefill, ScopedVotePrefill::Pending(..)) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
             // Existing membership controls still require independent actor,
             // visit and mutation receipts; this read does not grant a write.
             ui.push_id(("desktop-workshop-item", app, id, attempt), |ui| {
@@ -1076,7 +1198,7 @@ fn paint_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             }
             if !it.change_notes.is_empty() {
                 ui.add_space(18.0);
-                change_notes(hv, ui, t, it);
+                change_notes(hv, ui, t, it, scoped_workshop);
             }
             ui.add_space(18.0);
             comments(hv, ui, t, io, e);
@@ -1165,28 +1287,39 @@ fn media(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) 
     let _ = io;
 }
 
-fn change_notes(hv: &mut HubView, ui: &mut Ui, t: &Theme, it: &hub::Item) {
+fn change_notes(hv: &mut HubView, ui: &mut Ui, t: &Theme, it: &hub::Item, scoped_workshop: bool) {
+    let show_all = if scoped_workshop {
+        let Some(page) = hv.scoped_workshop_item.as_mut() else { return };
+        &mut page.show_all_notes
+    } else {
+        &mut hv.show_all_notes
+    };
     ui.horizontal(|ui| {
         ui.label(w::caption_text(&t, t!("CHANGE NOTES")));
         ui.label(w::text(t!("{n} in total", n = it.change_total.max(it.change_notes.len() as u32)), 11.5, t.text_faint));
     });
     ui.add_space(4.0);
-    let shown = if hv.show_all_notes { it.change_notes.len() } else { 3 };
+    let shown = if *show_all { it.change_notes.len() } else { 3 };
     for n in it.change_notes.iter().take(shown) {
         egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Update: {date}", date = ui::date(n.time)), 13.0, t.text));
             if !n.text.trim().is_empty() {
-                let doc = rich::parse(&n.text);
-                rich::show(ui, t, &doc, 13.0);
+                if scoped_workshop {
+                    // Notes are display-only. Do not resolve links or embedded images.
+                    ui.add(egui::Label::new(w::text(&n.text, 13.0, t.text)).wrap());
+                } else {
+                    let doc = rich::parse(&n.text);
+                    rich::show(ui, t, &doc, 13.0);
+                }
             }
         });
         ui.add_space(6.0);
     }
     if it.change_notes.len() > 3 {
-        let label = if hv.show_all_notes { t!("Show less") } else { t!("Show all") };
+        let label = if *show_all { t!("Show less") } else { t!("Show all") };
         if w::button(ui, t, None, label, w::Kind::Ghost, w::Size::Sm).clicked() {
-            hv.show_all_notes = !hv.show_all_notes;
+            *show_all = !*show_all;
         }
     }
 }
@@ -1419,7 +1552,17 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         membership_controls(ui, t, io, it, FileKind::Items, workshop);
-        rating(ui, t, io, it);
+        let prefill = if scoped_workshop {
+            hv.scoped_workshop_item.as_ref().and_then(|p| p.vote_prefill.value())
+        } else {
+            it.my_vote
+        };
+        if rating(ui, t, io, it, prefill) && scoped_workshop
+            && let Some(page) = hv.scoped_workshop_item.as_mut()
+        {
+            // An explicit later action retires the initial read, not confirms a new vote.
+            page.vote_prefill = ScopedVotePrefill::Read(None);
+        }
     });
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
@@ -1523,22 +1666,25 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
 }
 
 /// Stars, rating count and your thumbs up / down.
-fn rating(ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
+fn rating(ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, prefill: Option<bool>) -> bool {
     let e = &it.entry;
     stars(ui, t, e.votes_up, e.votes_down, 15.0);
     ui.label(w::text(t!("{n} ratings", n = group((e.votes_up + e.votes_down) as u64)), 12.0, t.text_faint));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(w::text(t!("Rate:"), 12.5, t.text_dim));
-        let up = it.my_vote == Some(true);
-        let down = it.my_vote == Some(false);
-        if w::icon_button(ui, t, icons::THUMBS_UP, &t!("Rate up"), up, 0).clicked() && !up {
+        let up = prefill == Some(true);
+        let down = prefill == Some(false);
+        let sent_up = w::icon_button(ui, t, icons::THUMBS_UP, &t!("Rate up"), up, 0).clicked() && !up;
+        if sent_up {
             io.send(Command::Hub(Request::Vote { file_id: e.id, up: true }));
         }
-        if w::icon_button(ui, t, THUMBS_DOWN, &t!("Rate down"), down, 0).clicked() && !down {
+        let sent_down = w::icon_button(ui, t, THUMBS_DOWN, &t!("Rate down"), down, 0).clicked() && !down;
+        if sent_down {
             io.send(Command::Hub(Request::Vote { file_id: e.id, up: false }));
         }
-    });
+        sent_up || sent_down
+    }).inner
 }
 
 /// 12,345 style numbers.
@@ -1775,7 +1921,7 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if !io.native() {
-                    rating(ui, t, io, it);
+                    rating(ui, t, io, it, it.my_vote);
                     ui.add_space(8.0);
                 }
                 membership_controls(ui, t, io, it, FileKind::Guides, false);
