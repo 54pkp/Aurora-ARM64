@@ -9,6 +9,24 @@ const PREFIX: &str = "images/rootfs/";
 const DENY: &str = "Lepton rootfs identity or link plan changed; no automatic cleanup.";
 type Checked<T> = Result<T, String>;
 
+// Keep the reviewed content pin shared by the native link plan and any
+// install-evidence consumer. Neither an AppID alone nor a different GID is
+// authority to treat this version as the reviewed rootfs.
+fn reviewed_install(app_id: u32, manifests: impl Iterator<Item = (u32, u64)>) -> bool {
+    app_id == APP && manifests.into_iter().any(|(depot, gid)| depot == DEPOT && gid == GID)
+}
+
+// The pinned Lepton cache must be verified before the installed ACF can
+// proclaim success. A failed cache write/readback never invokes publication.
+pub(super) fn publish_after_evidence<T, E>(
+    evidence: impl FnOnce() -> Result<T, E>,
+    publish: impl FnOnce() -> Result<(), E>,
+) -> Result<T, E> {
+    let receipt = evidence()?;
+    publish()?;
+    Ok(receipt)
+}
+
 fn require(ok: bool) -> Checked<()> {
     if ok { Ok(()) } else { Err(DENY.into()) }
 }
@@ -138,7 +156,7 @@ mod native;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use native::repair_lepton_rootfs;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) use native::install_plan;
+pub(super) use native::{install_plan, prepare_install_evidence};
 
 
 #[cfg(test)]
@@ -172,6 +190,39 @@ mod tests {
         assert!(validate_graph(&one, ["images/rootfs/SOME/place"].into_iter()).is_err());
         assert!(validate_graph(&one, ["images/rootfs/some/place/file"].into_iter()).is_err());
         assert!(validate_graph(&one, ["outside/tool", "images/rootfs/some"].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn w53_m28w_reviewed_install_evidence_is_bound_to_app_depot_and_gid() {
+        assert!(reviewed_install(APP, [(99, 1), (DEPOT, GID)].into_iter()));
+        assert!(!reviewed_install(APP + 1, [(DEPOT, GID)].into_iter()));
+        assert!(!reviewed_install(APP, [(DEPOT + 1, GID)].into_iter()));
+        assert!(!reviewed_install(APP, [(DEPOT, GID + 1)].into_iter()));
+        assert!(!reviewed_install(APP, std::iter::empty()));
+    }
+
+    #[test]
+    fn w53_m28w_evidence_failure_never_publishes_installed_acf_and_retry_orders_receipt() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let failed = publish_after_evidence(|| {
+            calls.borrow_mut().push("cache-fail");
+            Err::<(u32, u64), _>("capacity")
+        }, || {
+            calls.borrow_mut().push("acf");
+            Ok(())
+        });
+        assert_eq!(failed, Err("capacity"));
+        assert_eq!(*calls.borrow(), ["cache-fail"]);
+        let retry = publish_after_evidence(|| {
+            calls.borrow_mut().push("cache-readback");
+            Ok((DEPOT, GID))
+        }, || {
+            calls.borrow_mut().push("acf");
+            Ok::<(), &str>(())
+        });
+        assert_eq!(retry, Ok((DEPOT, GID)));
+        assert_eq!(*calls.borrow(), ["cache-fail", "cache-readback", "acf"]);
     }
 
     #[test]
