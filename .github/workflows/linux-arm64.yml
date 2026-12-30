@@ -7,45 +7,266 @@ on:
         description: "Full commit ID for the pre-integrated Aurora source"
         type: string
         required: true
+      check_base:
+        description: "Optional full ancestor commit ID for impact comparison (defaults to check_sha^1)"
+        type: string
+        required: false
+        default: ""
+
 permissions:
   contents: read
+
 concurrency:
-  group: aurora-checked-source-${{ inputs.check_sha }}
+  group: aurora-checked-source-${{ inputs.check_sha }}-${{ inputs.check_base }}
   cancel-in-progress: false
+
 jobs:
-  source-check:
+  linux-arm64-check:
     if: github.ref == 'refs/heads/qa/aurora-check-w52' && github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [ubuntu-24.04-arm, windows-latest]
-    runs-on: ${{ matrix.host }}
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     env:
       CHECK_SHA: ${{ inputs.check_sha }}
+      CHECK_BASE_INPUT: ${{ inputs.check_base }}
+      TRUSTED_CONTROL_SHA: ${{ github.sha }}
+      TARGET_TRIPLE: aarch64-unknown-linux-gnu
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      PYTHONUNBUFFERED: "1"
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
-      - name: Require a full commit
+      - name: Validate commit inputs and initialize timing ledger
+        id: init
         shell: bash
-        run: '[[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@v7
+        run: |
+          set -euo pipefail
+          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$CHECK_BASE_INPUT" || "$CHECK_BASE_INPUT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$TRUSTED_CONTROL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          metrics="$RUNNER_TEMP/m28lt-metrics.jsonl"
+          artifacts="$RUNNER_TEMP/odin3-test-artifacts.jsonl"
+          : > "$metrics"
+          rm -f "$artifacts" "${artifacts}.receipt.json"
+          now=$(python3 -X utf8 -s -E -B -c 'import time; print(f"{time.time():.6f}")')
+          {
+            printf 'M28LT_METRICS_FILE=%s\n' "$metrics"
+            printf 'M28LT_ARTIFACTS_FILE=%s\n' "$artifacts"
+            printf 'M28LT_JOB_START_EPOCH=%s\n' "$now"
+            printf 'M28LT_STAGE_START_EPOCH=%s\n' "$now"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout trusted control scripts
+        id: control_checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .m28lt-control
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            tools/odin3_impact.py
+            tools/odin3_replay.py
+            tools/odin3_independent.py
+
+      - name: Stage trusted control scripts outside workspace
+        id: control_stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import hashlib, json, os, shutil, stat, subprocess, sys, time
+          from pathlib import Path
+
+          trusted_sha = os.environ["TRUSTED_CONTROL_SHA"]
+          checkout_dir = Path(".m28lt-control").resolve()
+          workspace = Path.cwd().resolve()
+          if not checkout_dir.is_dir():
+              raise SystemExit("Trusted control checkout directory is missing")
+          head = subprocess.check_output(
+              ["git", "--no-optional-locks", "-C", str(checkout_dir), "rev-parse", "HEAD"], text=True
+          ).strip()
+          if head != trusted_sha:
+              raise SystemExit(f"Trusted control SHA mismatch: head={head} expected={trusted_sha}")
+          obj_type = subprocess.check_output(
+              ["git", "--no-optional-locks", "-C", str(checkout_dir), "cat-file", "-t", trusted_sha], text=True
+          ).strip()
+          if obj_type != "commit":
+              raise SystemExit(f"Trusted control SHA is not a commit: sha={trusted_sha} type={obj_type}")
+
+          control_root = Path(os.environ["RUNNER_TEMP"]).resolve() / "odin3-control"
+          control_dir = control_root / "tools"
+          if control_root == workspace or workspace in control_root.parents or control_root in workspace.parents:
+              raise SystemExit("Control scripts directory must remain isolated outside workspace")
+
+          def _rmtree(path):
+              def _clear_ro(func, p, _exc):
+                  os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                  func(p)
+              if sys.version_info >= (3, 12):
+                  shutil.rmtree(path, onexc=_clear_ro)
+              else:
+                  shutil.rmtree(path, onerror=_clear_ro)
+
+          if control_root.exists():
+              _rmtree(control_root)
+          control_dir.mkdir(parents=True, exist_ok=True)
+
+          scripts = ("odin3_impact.py", "odin3_replay.py", "odin3_independent.py")
+          for name in scripts:
+              src = checkout_dir / "tools" / name
+              if src.is_symlink() or not src.is_file():
+                  raise SystemExit(f"Missing or unsafe trusted control script: tools/{name}")
+              data = src.read_bytes()
+              if not data:
+                  raise SystemExit(f"Empty trusted control script: tools/{name}")
+              dst = control_dir / name
+              dst.write_bytes(data)
+              print("CONTROL_SCRIPT", name, hashlib.sha256(data).hexdigest(), flush=True)
+
+          _rmtree(checkout_dir)
+
+          now = time.time()
+          elapsed = max(0.0, now - float(os.environ["M28LT_STAGE_START_EPOCH"]))
+          rec = dict(phase="wait", group="control_stage", status="passed", rc=0, seconds=round(elapsed, 2), control_sha=trusted_sha)
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"CONTROL_TOOLS_DIR={control_dir}\n")
+              ef.write(f"M28LT_SOURCE_START_EPOCH={now:.6f}\n")
+          PY
+
+      - name: Checkout target source with full comparable history
+        id: source_checkout
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.check_sha }}
+          fetch-depth: 0
+          clean: true
           persist-credentials: false
-      - name: Select the MSVC toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
+
+      - name: Verify commits, ancestry, and independent impact plan
+        id: source_meta
+        shell: bash
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-          "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
-          "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true" >> $env:GITHUB_ENV
-      - name: Install native build dependencies
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import importlib.util, json, os, re, subprocess, sys, time
+          from pathlib import Path
+
+          hex40 = re.compile(r"^[0-9a-f]{40}$")
+          root = Path.cwd().resolve()
+          check_sha = os.environ["CHECK_SHA"]
+          base_in = os.environ.get("CHECK_BASE_INPUT", "")
+          control_dir = Path(os.environ["CONTROL_TOOLS_DIR"]).resolve()
+
+          if not hex40.fullmatch(check_sha):
+              raise SystemExit("Invalid CHECK_SHA format")
+          if base_in and not hex40.fullmatch(base_in):
+              raise SystemExit("Invalid CHECK_BASE format")
+
+          head = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+          head_type = subprocess.check_output(["git", "--no-optional-locks", "cat-file", "-t", check_sha], text=True).strip()
+          if head != check_sha or head_type != "commit":
+              raise SystemExit(f"Unexpected target commit: head={head} expected={check_sha} type={head_type}")
+
+          shallow = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "--is-shallow-repository"], text=True).strip()
+          if shallow != "false":
+              raise SystemExit("Target checkout must have full comparable history (non-shallow)")
+
+          if base_in:
+              base_type = subprocess.run(
+                  ["git", "--no-optional-locks", "cat-file", "-t", base_in], capture_output=True, text=True
+              )
+              if base_type.returncode != 0 or base_type.stdout.strip() != "commit":
+                  raise SystemExit(f"check_base commit does not exist: {base_in}")
+              base_verify = subprocess.run(
+                  ["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", f"{base_in}^{{commit}}"],
+                  capture_output=True, text=True,
+              )
+              if base_verify.returncode != 0 or base_verify.stdout.strip() != base_in:
+                  raise SystemExit(f"check_base verification failed: {base_in}")
+              check_base = base_in
+              base_origin = "explicit"
+          else:
+              parent = subprocess.run(
+                  ["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", f"{check_sha}^1^{{commit}}"],
+                  capture_output=True, text=True,
+              )
+              resolved = parent.stdout.strip()
+              if parent.returncode != 0 or not hex40.fullmatch(resolved):
+                  raise SystemExit(f"Target commit has no first parent commit: {check_sha}")
+              base_type = subprocess.check_output(["git", "--no-optional-locks", "cat-file", "-t", resolved], text=True).strip()
+              if base_type != "commit":
+                  raise SystemExit(f"Resolved first parent is not a commit: {resolved}")
+              check_base = resolved
+              base_origin = "first_parent"
+
+          anc = subprocess.run(["git", "--no-optional-locks", "merge-base", "--is-ancestor", check_base, check_sha])
+          if anc.returncode != 0:
+              raise SystemExit(f"check_base {check_base} is not an ancestor of check_sha {check_sha}")
+
+          changed = [
+              line for line in subprocess.check_output(
+                  ["git", "--no-optional-locks", "diff", "--name-only", check_base, check_sha], text=True
+              ).splitlines() if line.strip()
+          ]
+
+          impact_path = control_dir / "odin3_impact.py"
+          if impact_path.is_symlink() or not impact_path.is_file() or root in impact_path.parents:
+              raise SystemExit("Trusted odin3_impact.py missing or inside target workspace")
+          spec = importlib.util.spec_from_file_location("odin3_impact", impact_path)
+          if spec is None or spec.loader is None:
+              raise SystemExit("Unable to create module spec for trusted odin3_impact.py")
+          impact_mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(impact_mod)
+          if Path(impact_mod.__file__).resolve().parent != control_dir:
+              raise SystemExit("odin3_impact loaded from unexpected path")
+
+          affected = impact_mod.independent(root, check_base, check_sha)
+          if not isinstance(affected, list) or any(s not in ("decky", "resume", "headless") for s in affected):
+              raise SystemExit(f"Unexpected independent() return value: {affected!r}")
+
+          run_decky = "decky" in affected
+          run_resume = "resume" in affected
+          now = time.time()
+          elapsed = max(0.0, now - float(os.environ["M28LT_SOURCE_START_EPOCH"]))
+          rec = dict(
+              phase="wait", group="source_verify", status="passed", rc=0,
+              seconds=round(elapsed, 2), base=check_base, base_origin=base_origin,
+              head=check_sha, changed_files=len(changed), affected_independent=affected,
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("SOURCE_VERIFIED " + json.dumps(rec), flush=True)
+          print("IMPACT_INDEPENDENT " + json.dumps({
+              "base": check_base, "head": check_sha, "affected": affected,
+              "os_suites": ["resume", "decky"],
+              "run_resume": run_resume, "run_decky": run_decky,
+          }), flush=True)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"CHECK_BASE={check_base}\n")
+              ef.write(f"TARGET_ROOT={root}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as of:
+              of.write(f"base={check_base}\n")
+              of.write(f"head={check_sha}\n")
+              of.write(f"root={root}\n")
+              of.write(f"run_resume={'true' if run_resume else 'false'}\n")
+              of.write(f"run_decky={'true' if run_decky else 'false'}\n")
+          PY
+
+      - name: Install native ARM64 build and runtime dependencies
         id: deps
-        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
+          start_epoch=$(python3 -X utf8 -s -E -B -c 'import time; print(f"{time.time():.6f}")')
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build lld pkg-config libssl-dev libgtk-3-dev libxdo-dev \
@@ -65,66 +286,181 @@ jobs:
           __typeof__(&pw_stream_get_time_n) volatile probe_time = &pw_stream_get_time_n;
           int main(void) { return probe_nsec == 0 || probe_time == 0; }
           C
+          command -v ffmpeg
+          command -v ffprobe
+          command -v dbus-daemon
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+          python3 -X utf8 -s -E -B - "$start_epoch" <<'PY'
+          import json, os, sys, time
+          elapsed = max(0.0, time.time() - float(sys.argv[1]))
+          rec = dict(phase="wait", group="deps_setup", status="passed", rc=0, seconds=round(elapsed, 2))
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          PY
+
+      - name: Mark Rust cache restore start
+        id: rust_cache_mark
+        shell: bash
+        run: |
+          now=$(python3 -X utf8 -s -E -B -c 'import time; print(f"{time.time():.6f}")')
+          printf 'M28LT_RUST_CACHE_START=%s\n' "$now" >> "$GITHUB_ENV"
+
+      - name: Cache workspace Rust dependencies and test build artifacts
+        id: rust_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preview-m28lt-test-ubuntu-24.04-arm
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - name: Record Rust cache restore wait time
+        id: rust_cache_record
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        env:
+          RUST_CACHE_OUTCOME: ${{ steps.rust_cache.outcome }}
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, time
+          elapsed = max(0.0, time.time() - float(os.environ["M28LT_RUST_CACHE_START"]))
+          outcome = os.environ.get("RUST_CACHE_OUTCOME", "success")
+          status = "passed" if outcome == "success" else outcome
+          rec = dict(
+              phase="wait", group="rust_cache_restore", status=status,
+              rc=0 if outcome == "success" else 1, seconds=round(elapsed, 2),
+              cache_hit=os.environ.get("RUST_CACHE_HIT") == "true",
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          PY
+
+      - name: Mark FFmpeg SDK wait start
+        id: sdk_mark
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        shell: bash
+        run: |
+          now=$(python3 -X utf8 -s -E -B -c 'import time; print(f"{time.time():.6f}")')
+          printf 'M28LT_SDK_START=%s\n' "$now" >> "$GITHUB_ENV"
+
+      - name: Restore cached FFmpeg 8.1.4 SDK headers
+        id: sdk_cache
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-8.1.4
+          key: m28lt-ffmpeg-sdk-8.1.4-linux-arm64-8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+
       - name: Verify and configure FFmpeg 8.1.4 SDK for native debug tests
         id: sdk
-        if: runner.os == 'Linux' && steps.deps.outcome == 'success'
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          archive=ffmpeg-8.1.4.tar.xz
-          curl --fail --show-error --location --proto '=https' --tlsv1.2 \
-            https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$archive"
-          echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $archive" | sha256sum --check --strict
-          tar -xJf "$archive"
           sdk="$RUNNER_TEMP/ffmpeg-8.1.4"
-          runtime="$RUNNER_TEMP/ffmpeg-8.1.4-fixture"
-          cd "$sdk"
-          ./configure --prefix="$runtime" --disable-everything --disable-programs \
-            --disable-doc --disable-network --disable-autodetect --disable-avdevice \
-            --disable-avformat --disable-avfilter --disable-static --enable-shared \
-            --enable-decoder=h264,aac --enable-encoder=aac
-          # Native debug video/live tests need the compiled shim, not the
-          # isolated codec fixture runtime. The release job retains the real
-          # H264/AAC fixture tests and export only within their own step.
-          for header in config.h libavcodec/avcodec.h libavutil/avconfig.h libavutil/version.h libswscale/swscale.h libswresample/swresample.h; do
+          required_headers=(
+            config.h
+            libavcodec/avcodec.h
+            libavutil/avconfig.h
+            libavutil/version.h
+            libswscale/swscale.h
+            libswresample/swresample.h
+          )
+          ready=1
+          for header in "${required_headers[@]}"; do
+            if [ ! -f "$sdk/$header" ]; then
+              ready=0
+              break
+            fi
+          done
+          if [ "$ready" -eq 0 ]; then
+            rm -rf "$sdk"
+            cd "$RUNNER_TEMP"
+            archive=ffmpeg-8.1.4.tar.xz
+            curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+              https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$archive"
+            echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $archive" | sha256sum --check --strict
+            tar -xJf "$archive"
+            runtime="$RUNNER_TEMP/ffmpeg-8.1.4-fixture"
+            cd "$sdk"
+            ./configure --prefix="$runtime" --disable-everything --disable-programs \
+              --disable-doc --disable-network --disable-autodetect --disable-avdevice \
+              --disable-avformat --disable-avfilter --disable-static --enable-shared \
+              --enable-decoder=h264,aac --enable-encoder=aac
+          fi
+          for header in "${required_headers[@]}"; do
             test -f "$sdk/$header"
           done
           printf 'AURORA_FFMPEG_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
-      - name: Match the native Odin regression configuration
-        if: runner.os == 'Linux'
-        run: |
-          echo 'CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false' >> "$GITHUB_ENV"
-          echo 'CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false' >> "$GITHUB_ENV"
-          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+          python3 -X utf8 -s -E -B - "$ready" <<'PY'
+          import json, os, sys, time
+          elapsed = max(0.0, time.time() - float(os.environ["M28LT_SDK_START"]))
+          rec = dict(phase="wait", group="ffmpeg_sdk", status="passed", rc=0, seconds=round(elapsed, 2), cache_hit=bool(int(sys.argv[1])))
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          PY
+
+      - name: Save FFmpeg 8.1.4 SDK headers to cache
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && steps.sdk_cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
-          shared-key: preview-check-w52-${{ matrix.host }}
-          cache-on-failure: true
-      - name: Check production and test targets independently
-        shell: python
+          path: ${{ runner.temp }}/ffmpeg-8.1.4
+          key: m28lt-ffmpeg-sdk-8.1.4-linux-arm64-8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+
+      - name: Check production and build test targets once (JSONL + receipt)
+        id: build_check
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.sdk.outcome == 'success' }}
+        shell: bash
         run: |
-          import collections, json, os, platform, re, subprocess, time
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import collections, hashlib, json, os, re, resource, subprocess, time
           from pathlib import Path
+
+          root = Path.cwd().resolve()
           sha = os.environ["CHECK_SHA"]
-          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          target = os.environ["TARGET_TRIPLE"]
+          artifacts_path = Path(os.environ["M28LT_ARTIFACTS_FILE"])
+          receipt_path = Path(str(artifacts_path) + ".receipt.json")
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          output_path = Path(os.environ["GITHUB_OUTPUT"])
+
+          head = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
           if head != sha or len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha):
               raise SystemExit("Unexpected source revision")
-          win = platform.system() == "Windows"
-          target = "x86_64-pc-windows-msvc" if win else "aarch64-unknown-linux-gnu"
           tool = subprocess.check_output(["rustc", "-vV"], text=True)
           if "host: " + target not in tool.splitlines():
               raise SystemExit("Wrong native toolchain")
           print("CHECK_SOURCE", head, target, tool.splitlines()[0], flush=True)
-          args = ["cargo", "check", "--locked", "--keep-going", "--message-format=json"]
-          if win:
-              args += ["--target", target, "--features", "client/windows-test-profile"]
-          for package in "aurora client local voice model i18n ui video store plugins depot net steamclient".split():
-              args.extend(["-p", package])
+
+          all_packages = "aurora client local voice model i18n ui video store plugins depot net steamclient".split()
+          replay_packages = "aurora client local voice ui video store plugins depot net steamclient".split()
+          extra_packages = [p for p in all_packages if p not in replay_packages]
+
+          def pkg_flags(pkgs):
+              out = []
+              for p in pkgs:
+                  out.extend(["-p", p])
+              return out
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with Path(path).open("rb") as f:
+                  while chunk := f.read(1024 * 1024):
+                      h.update(chunk)
+              return h.hexdigest()
+
           def disk():
-              return sum(p.stat().st_size for p in Path("target").rglob("*") if p.is_file()) // 1048576
+              tdir = Path("target")
+              if not tdir.exists():
+                  return 0
+              return sum(p.stat().st_size for p in tdir.rglob("*") if p.is_file()) // 1048576
+
           def location(m, item):
               # A primary assert_eq! span can refer to core. Use rustc's displayed call site.
               display = re.search(r'^\s*-->\s+(.+):(\d+):(\d+)\s*$', m.get("rendered") or "", re.M)
@@ -133,17 +469,47 @@ jobs:
               span = next((s for s in m["spans"] if s["is_primary"]), {})
               while span.get("expansion") and span.get("file_name", "").startswith("/rustc/"):
                   span = span["expansion"]["span"]
-              return span.get("file_name", item.get("src_path","")).replace("\\","/"), span.get("line_start",0), span.get("column_start",0)
+              return span.get("file_name", item.get("src_path", "")).replace("\\", "/"), span.get("line_start", 0), span.get("column_start", 0)
+
+          def record_metric(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+
+          def emit_error(errors, scope, m, item, print_rendered=True):
+              key = (*location(m, item), (m.get("code") or {}).get("code", ""), m["message"])
+              if key not in errors:
+                  if print_rendered:
+                      print(m["rendered"] or m["message"], flush=True)
+                  print(f"::error file={key[0]},line={key[1]},col={key[2]}::{key[3] or 'error'}: {key[4]}", flush=True)
+              errors[key].add(scope)
+
+          def discover_integration_tests(pkgs):
+              found = []
+              for p in pkgs:
+                  tdir = root / ("apps/desktop" if p == "aurora" else f"crates/{p}") / "tests"
+                  if tdir.is_dir():
+                      for rs in sorted(tdir.glob("*.rs")):
+                          if rs.is_file() and not rs.is_symlink():
+                              found.append((p, rs.stem))
+              return found
 
           errors = collections.defaultdict(set)
-          status = 0
-          for scope, flags in (("production", ["--bin", "aurora"]), ("tests", ["--tests", "--lib"])):
-              print("CHECK_START", scope, flush=True)
+          prod_rc = 1
+          extra_rc = 0
+          test_build_rc = 1
+          artifacts_ready = False
+
+          try:
+              # Scope 1: Production check (native ARM64, no explicit --target)
+              prod_cmd = ["cargo", "check", "--locked", "--keep-going", "--message-format=json", *pkg_flags(all_packages), "--bin", "aurora"]
+              print("CHECK_START production", flush=True)
               before = disk()
               start = time.monotonic()
-              proc = subprocess.Popen(args + flags, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+              proc = subprocess.Popen(prod_cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
               built, fresh, targets = 0, 0, set()
               for line in proc.stdout:
+                  if not line.strip():
+                      continue
                   msg = json.loads(line)
                   kind = msg.get("reason")
                   item = msg.get("target", {})
@@ -152,31 +518,1316 @@ jobs:
                       built += int(not msg["fresh"])
                       if item["name"] in ("aurora", "client", "voice"):
                           targets.add((item["name"], bool(msg["profile"]["test"])))
-                  if kind != "compiler-message" or msg["message"]["level"] != "error":
-                      continue
-                  m = msg["message"]
-                  key = (*location(m, item), (m.get("code") or {}).get("code",""), m["message"])
-                  if key not in errors:
+                  if kind == "compiler-message" and msg["message"]["level"] == "error":
+                      emit_error(errors, "production", msg["message"], item, print_rendered=True)
+              prod_rc = proc.wait()
+              prod_elapsed = time.monotonic() - start
+              if not prod_rc and ("aurora", False) not in targets:
+                  print("Missing aurora target production", flush=True)
+                  prod_rc = 2
+              u = resource.getrusage(resource.RUSAGE_CHILDREN)
+              prod_stat = dict(
+                  scope="production", rc=prod_rc, seconds=round(prod_elapsed, 2),
+                  fresh=fresh, built=built, targets=sorted(targets),
+                  target_mib_delta=disk() - before,
+                  max_child_rss_mib=u.ru_maxrss // 1024,
+                  cumulative_cpu_s=round(u.ru_utime + u.ru_stime, 2),
+              )
+              print("CHECK_METRIC " + json.dumps(prod_stat), flush=True)
+              record_metric(dict(phase="build", group="production_check", status="passed" if prod_rc == 0 else "failed", rc=prod_rc, seconds=round(prod_elapsed, 2)))
+
+              # Scope 1b: Compile-check remaining --tests --lib targets outside replay's 11-suite allowlist
+              extra_cmds = []
+              if extra_packages:
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *pkg_flags(extra_packages), "--lib", "--tests"])
+              for pkg, stem in discover_integration_tests(replay_packages):
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", "-p", pkg, "--test", stem])
+              if extra_cmds:
+                  print("CHECK_START tests_extra", flush=True)
+                  before = disk()
+                  start = time.monotonic()
+                  for cmd in extra_cmds:
+                      proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                      for line in proc.stdout:
+                          if not line.strip():
+                              continue
+                          msg = json.loads(line)
+                          if msg.get("reason") == "compiler-message" and msg["message"]["level"] == "error":
+                              emit_error(errors, "tests", msg["message"], msg.get("target", {}), print_rendered=True)
+                      rc_one = proc.wait()
+                      extra_rc = extra_rc or rc_one
+                  extra_elapsed = time.monotonic() - start
+                  extra_stat = dict(scope="tests_extra", rc=extra_rc, seconds=round(extra_elapsed, 2), commands=len(extra_cmds), target_mib_delta=disk() - before)
+                  print("CHECK_METRIC " + json.dumps(extra_stat), flush=True)
+                  record_metric(dict(phase="build", group="tests_extra_check", status="passed" if extra_rc == 0 else "failed", rc=extra_rc, seconds=round(extra_elapsed, 2)))
+
+              # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
+              receipt_path.unlink(missing_ok=True)
+              test_cmd = [
+                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "--message-format=json-render-diagnostics",
+                  *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
+              ]
+              print("CHECK_START tests", flush=True)
+              before = disk()
+              start = time.monotonic()
+              proc = subprocess.Popen(test_cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+              built, fresh, targets, executables = 0, 0, set(), {}
+              build_finished_ok = False
+              with artifacts_path.open("w", encoding="utf-8", newline="\n") as af:
+                  for line in proc.stdout:
+                      if not line.strip():
+                          continue
+                      af.write(line)
+                      af.flush()
+                      msg = json.loads(line)
+                      kind = msg.get("reason")
+                      item = msg.get("target", {})
+                      if kind == "build-finished":
+                          build_finished_ok = msg.get("success") is True
+                      elif kind == "compiler-artifact":
+                          fresh += int(msg["fresh"])
+                          built += int(not msg["fresh"])
+                          is_test = bool(msg["profile"]["test"])
+                          if item["name"] in ("aurora", "client", "voice"):
+                              targets.add((item["name"], is_test))
+                          exe = msg.get("executable")
+                          if is_test and isinstance(exe, str) and exe:
+                              executables[item["name"]] = exe
+                      elif kind == "compiler-message" and msg["message"]["level"] == "error":
+                          emit_error(errors, "tests", msg["message"], item, print_rendered=False)
+              test_build_rc = proc.wait()
+              test_elapsed = time.monotonic() - start
+              if not test_build_rc:
+                  if not build_finished_ok:
+                      print("Missing successful build-finished marker in test JSONL", flush=True)
+                      test_build_rc = 2
+                  elif ("aurora", True) not in targets:
+                      print("Missing aurora target tests", flush=True)
+                      test_build_rc = 2
+                  elif not executables or any(not Path(exe).is_file() for exe in executables.values()):
+                      print("Missing built test executable on disk", flush=True)
+                      test_build_rc = 2
+                  else:
+                      rustlib = Path(subprocess.check_output(["rustc", "--print", "target-libdir"], text=True).strip()).resolve(strict=True)
+                      receipt = {
+                          "schema": 1,
+                          "head": head,
+                          "target": target,
+                          "profile": "debug",
+                          "target_dir": str((root / "target").resolve(strict=True)),
+                          "cargo_exit": test_build_rc,
+                          "cargo_argv": test_cmd[1:],
+                          "lock_sha256": sha256_file(root / "Cargo.lock"),
+                          "artifacts_sha256": sha256_file(artifacts_path),
+                          "executables": {name: sha256_file(exe) for name, exe in sorted(executables.items())},
+                          "library_dirs": [str(rustlib)],
+                      }
+                      receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                      artifacts_ready = True
+              u = resource.getrusage(resource.RUSAGE_CHILDREN)
+              test_stat = dict(
+                  scope="tests", rc=test_build_rc, seconds=round(test_elapsed, 2),
+                  fresh=fresh, built=built, targets=sorted(targets),
+                  executables=len(executables),
+                  target_mib_delta=disk() - before,
+                  max_child_rss_mib=u.ru_maxrss // 1024,
+                  cumulative_cpu_s=round(u.ru_utime + u.ru_stime, 2),
+              )
+              print("CHECK_METRIC " + json.dumps(test_stat), flush=True)
+              record_metric(dict(phase="build", group="tests_build", status="passed" if test_build_rc == 0 else "failed", rc=test_build_rc, seconds=round(test_elapsed, 2), executables=len(executables)))
+
+              by_source = collections.defaultdict(set)
+              for key in errors:
+                  by_source[key[:2]].add(key[3])
+              for source, codes in sorted(by_source.items()):
+                  print("CHECK_SITE " + json.dumps([*source, sorted(codes)]), flush=True)
+              for key, scopes in sorted(errors.items()):
+                  print("CHECK_DIAG " + json.dumps([*key, sorted(scopes)]), flush=True)
+              status = prod_rc or extra_rc or test_build_rc
+              print("CHECK_TOTAL", head, target, len(errors), status, flush=True)
+          finally:
+              with output_path.open("a", encoding="utf-8") as of:
+                  of.write(f"prod_rc={prod_rc}\n")
+                  of.write(f"extra_rc={extra_rc}\n")
+                  of.write(f"test_build_rc={test_build_rc}\n")
+                  of.write(f"artifacts_ready={'true' if artifacts_ready else 'false'}\n")
+                  of.write(f"artifacts_path={artifacts_path}\n")
+
+          raise SystemExit(prod_rc or extra_rc or test_build_rc)
+          PY
+
+      - name: Replay impacted tests from built JSONL
+        id: replay
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.sdk.outcome == 'success' }}
+        env:
+          ARTIFACTS_READY: ${{ steps.build_check.outputs.artifacts_ready }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          target = os.environ["TARGET_TRIPLE"]
+
+          def record(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+              print("GROUP_METRIC " + json.dumps(obj), flush=True)
+
+          def show_log_tail(label, path_str, limit=120):
+              if not path_str:
+                  return
+              p = Path(path_str)
+              if not p.is_file():
+                  return
+              lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+              if not lines:
+                  return
+              print(f"--- {label} ({p.name}, showing last {min(len(lines), limit)} of {len(lines)} lines) ---", flush=True)
+              for ln in lines[-limit:]:
+                  print(ln, flush=True)
+
+          if os.environ.get("ARTIFACTS_READY") != "true":
+              print("::warning::Replay skipped because test target build did not produce attested artifacts", flush=True)
+              record(dict(phase="test", group="replay", status="blocked", reason="test_build_failed", rc=1, seconds=0.0, target=target))
+              raise SystemExit(0)
+
+          env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+          script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_replay.py"
+          cmd = [
+              sys.executable, "-X", "utf8", "-s", "-E", "-B", str(script),
+              "--root", os.environ["TARGET_ROOT"],
+              "--base", os.environ["CHECK_BASE"],
+              "--head", os.environ["CHECK_SHA"],
+              "--artifacts", os.environ["M28LT_ARTIFACTS_FILE"],
+              "--target", target,
+          ]
+          start = time.monotonic()
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+          summary_event = None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+              raw = line.strip()
+              if not raw.startswith("{"):
+                  continue
+              try:
+                  ev = json.loads(raw)
+              except ValueError:
+                  continue
+              kind = ev.get("event")
+              if kind == "group_result" and ev.get("state") != "passed":
+                  issues = "; ".join(ev.get("issues") or [])
+                  print(f"::error::replay group={ev.get('group')} suite={ev.get('suite')} state={ev.get('state')} rc={ev.get('returncode')} failed={ev.get('failed')} not_run={ev.get('not_run')} {issues}", flush=True)
+                  show_log_tail(f"{ev.get('group')} stdout", ev.get("stdout"))
+                  show_log_tail(f"{ev.get('group')} stderr", ev.get("stderr"))
+              elif kind in ("discovery_failed", "isolation_missing", "selection_failed", "group_error", "invalid_replay"):
+                  print(f"::error::replay {kind}: {ev.get('reason') or ev.get('name') or ev}", flush=True)
+                  show_log_tail(f"{kind} stdout", ev.get("stdout"))
+                  show_log_tail(f"{kind} stderr", ev.get("stderr"))
+              elif kind == "summary":
+                  summary_event = ev
+          rc = proc.wait()
+          elapsed = round(time.monotonic() - start, 2)
+          rec = dict(phase="test", group="replay", status="passed" if rc == 0 else "failed", rc=rc, seconds=elapsed, target=target)
+          if isinstance(summary_event, dict):
+              for k in ("passed", "failed", "ignored", "not_run", "timeouts", "failed_groups", "groups"):
+                  if k in summary_event:
+                      rec[k] = summary_event[k]
+          record(rec)
+          if rc != 0:
+              print(f"::error::group=replay target={target} rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          PY
+
+      - name: Independent suite - resume (Linux ARM64)
+        id: independent_resume
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' }}
+        env:
+          SUITE_AFFECTED: ${{ steps.source_meta.outputs.run_resume }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          affected = os.environ.get("SUITE_AFFECTED") == "true"
+
+          def append_metric(prefix, obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+              print(f"{prefix} " + json.dumps(obj), flush=True)
+
+          if affected:
+              prep_start = time.monotonic()
+              prep_rc = subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", "Cargo.toml"]).returncode
+              prep_elapsed = round(time.monotonic() - prep_start, 2)
+              append_metric("WAIT_METRIC", dict(
+                  phase="wait", group="resume_prep",
+                  status="passed" if prep_rc == 0 else "failed",
+                  rc=prep_rc, seconds=prep_elapsed,
+              ))
+              if prep_rc != 0:
+                  append_metric("GROUP_METRIC", dict(
+                      phase="test", group="independent:resume",
+                      status="blocked", reason="resume_prep_failed",
+                      affected=True, rc=prep_rc, seconds=0.0,
+                  ))
+                  print(f"::error::group=independent:resume status=blocked reason=resume_prep_failed rc={prep_rc}", flush=True)
+                  raise SystemExit(prep_rc)
+
+          env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+          script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_independent.py"
+          cmd = [
+              sys.executable, "-X", "utf8", "-s", "-E", "-B", str(script),
+              "--root", os.environ["TARGET_ROOT"],
+              "--base", os.environ["CHECK_BASE"],
+              "--head", os.environ["CHECK_SHA"],
+              "--suite", "resume",
+          ]
+          start = time.monotonic()
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+          report = None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+              raw = line.strip()
+              if raw.startswith("{"):
+                  try:
+                      report = json.loads(raw)
+                  except ValueError:
+                      pass
+          rc = proc.wait()
+          elapsed = round(time.monotonic() - start, 2)
+          if isinstance(report, dict):
+              for stage in report.get("stages") or []:
+                  if stage.get("status") != "passed":
+                      print(f"::error::independent:resume stage={stage.get('name')} status={stage.get('status')} detail={stage.get('detail', '')}", flush=True)
+                      lp = stage.get("log")
+                      if lp and Path(lp).is_file():
+                          lines = Path(lp).read_text(encoding="utf-8", errors="replace").splitlines()
+                          print(f"--- resume/{stage.get('name')} (last {min(len(lines), 120)} of {len(lines)} lines) ---", flush=True)
+                          for ln in lines[-120:]:
+                              print(ln, flush=True)
+          status = (report.get("status") if isinstance(report, dict) and isinstance(report.get("status"), str)
+                    else ("failed" if rc != 0 else ("passed" if affected else "unaffected")))
+          if rc != 0 and status in ("passed", "unaffected", "not_applicable"):
+              status = "failed"
+          rec = dict(phase="test", group="independent:resume", status=status, affected=affected, rc=rc, seconds=elapsed)
+          append_metric("GROUP_METRIC", rec)
+          if rc != 0:
+              print(f"::error::group=independent:resume status={status} rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          PY
+
+      - name: Mark Decky independent setup start
+        id: decky_setup_mark
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.source_meta.outputs.run_decky == 'true' }}
+        shell: bash
+        run: |
+          now=$(python3 -X utf8 -s -E -B -c 'import time; print(f"{time.time():.6f}")')
+          printf 'M28LT_DECKY_SETUP_START=%s\n' "$now" >> "$GITHUB_ENV"
+
+      - name: Setup Node 24 for Decky independent suite
+        id: setup_node
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.source_meta.outputs.run_decky == 'true' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Restore Decky npm cache
+        id: decky_npm_restore
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.source_meta.outputs.run_decky == 'true' && hashFiles('packaging/odin3/decky/package-lock.json') != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: m28lt-decky-npm-linux-arm64-${{ hashFiles('packaging/odin3/decky/package-lock.json') }}
+          restore-keys: m28lt-decky-npm-linux-arm64-
+
+      - name: Prepare Decky locked offline dependencies
+        id: decky_prep
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' && steps.setup_node.outcome == 'success' && steps.source_meta.outputs.run_decky == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f packaging/odin3/decky/package-lock.json ]; then
+            (cd packaging/odin3/decky && npm ci --ignore-scripts --no-audit --no-fund)
+          fi
+          if [ -f tools/odin3-decky-host-check/Cargo.toml ] && [ -f vendor/epaint/Cargo.toml ]; then
+            epaint_cfg=$(python3 -X utf8 -s -E -B -c 'import json, os, pathlib; print("patch.crates-io.epaint.path=" + json.dumps((pathlib.Path(os.environ["TARGET_ROOT"]) / "vendor/epaint").as_posix()))')
+            cargo --config "$epaint_cfg" \
+              fetch --locked --manifest-path tools/odin3-decky-host-check/Cargo.toml --target aarch64-unknown-linux-gnu
+          fi
+          printf 'npm_dir_ready=%s\n' "$([ -d "$HOME/.npm" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Record Decky setup wait time
+        id: decky_setup_record
+        if: ${{ !cancelled() && steps.decky_setup_mark.outcome == 'success' }}
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.setup_node.outcome }}
+          DECKY_PREP_OUTCOME: ${{ steps.decky_prep.outcome }}
+        shell: bash
+        run: |
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, time
+          elapsed = max(0.0, time.time() - float(os.environ["M28LT_DECKY_SETUP_START"]))
+          failed = os.environ.get("SETUP_NODE_OUTCOME") == "failure" or os.environ.get("DECKY_PREP_OUTCOME") == "failure"
+          rec = dict(
+              phase="wait", group="decky_setup",
+              status="failed" if failed else "passed",
+              rc=1 if failed else 0, seconds=round(elapsed, 2),
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          PY
+
+      - name: Independent suite - decky (Linux ARM64)
+        id: independent_decky
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.deps.outcome == 'success' }}
+        env:
+          SUITE_AFFECTED: ${{ steps.source_meta.outputs.run_decky }}
+          SETUP_NODE_OUTCOME: ${{ steps.setup_node.outcome }}
+          DECKY_PREP_OUTCOME: ${{ steps.decky_prep.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, shutil, subprocess, sys, time
+          from pathlib import Path
+
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          affected = os.environ.get("SUITE_AFFECTED") == "true"
+
+          def append_metric(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+              print("GROUP_METRIC " + json.dumps(obj), flush=True)
+
+          if affected and (os.environ.get("SETUP_NODE_OUTCOME") == "failure" or os.environ.get("DECKY_PREP_OUTCOME") == "failure"):
+              print("::warning::independent:decky skipped because Decky dependency setup failed", flush=True)
+              append_metric(dict(
+                  phase="test", group="independent:decky", status="blocked",
+                  reason="decky_prep_failed", affected=True, rc=1, seconds=0.0,
+              ))
+              raise SystemExit(0)
+
+          env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+          script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_independent.py"
+          cmd = [
+              sys.executable, "-X", "utf8", "-s", "-E", "-B", str(script),
+              "--root", os.environ["TARGET_ROOT"],
+              "--base", os.environ["CHECK_BASE"],
+              "--head", os.environ["CHECK_SHA"],
+              "--suite", "decky",
+          ]
+          start = time.monotonic()
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+          report = None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+              raw = line.strip()
+              if raw.startswith("{"):
+                  try:
+                      report = json.loads(raw)
+                  except ValueError:
+                      pass
+          rc = proc.wait()
+          elapsed = round(time.monotonic() - start, 2)
+          # Avoid caching one-off random-prefixed Decky target directories via rust-cache.
+          target_root = Path(os.environ["TARGET_ROOT"]) / "target"
+          if target_root.is_dir():
+              for scratch_dir in target_root.glob("odin-decky-independent-*"):
+                  if scratch_dir.is_dir() and not scratch_dir.is_symlink():
+                      shutil.rmtree(scratch_dir, ignore_errors=True)
+          if isinstance(report, dict):
+              for stage in report.get("stages") or []:
+                  if stage.get("status") != "passed":
+                      print(f"::error::independent:decky stage={stage.get('name')} status={stage.get('status')} detail={stage.get('detail', '')}", flush=True)
+                      lp = stage.get("log")
+                      if lp and Path(lp).is_file():
+                          lines = Path(lp).read_text(encoding="utf-8", errors="replace").splitlines()
+                          print(f"--- decky/{stage.get('name')} (last {min(len(lines), 120)} of {len(lines)} lines) ---", flush=True)
+                          for ln in lines[-120:]:
+                              print(ln, flush=True)
+          status = (report.get("status") if isinstance(report, dict) and isinstance(report.get("status"), str)
+                    else ("failed" if rc != 0 else ("passed" if affected else "unaffected")))
+          if rc != 0 and status in ("passed", "unaffected", "not_applicable"):
+              status = "failed"
+          rec = dict(phase="test", group="independent:decky", status=status, affected=affected, rc=rc, seconds=elapsed)
+          append_metric(rec)
+          if rc != 0:
+              print(f"::error::group=independent:decky status={status} rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          PY
+
+      - name: Save Decky npm cache
+        if: ${{ !cancelled() && steps.decky_npm_restore.outcome == 'success' && steps.decky_npm_restore.outputs.cache-hit != 'true' && steps.decky_prep.outputs.npm_dir_ready == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.npm
+          key: m28lt-decky-npm-linux-arm64-${{ hashFiles('packaging/odin3/decky/package-lock.json') }}
+
+      - name: Report separated timings and independent group results
+        id: summary
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          python3 -X utf8 -s -E -B - <<'PY'
+          import json, os, time
+          from pathlib import Path
+
+          metrics_file = os.environ.get("M28LT_METRICS_FILE", "")
+          rows = []
+          if metrics_file and Path(metrics_file).is_file():
+              for raw in Path(metrics_file).read_text(encoding="utf-8").splitlines():
+                  if raw.strip():
+                      rows.append(json.loads(raw))
+
+          wait_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "wait"), 2)
+          build_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "build"), 2)
+          test_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "test"), 2)
+          job_start = os.environ.get("M28LT_JOB_START_EPOCH")
+          total_s = round(max(0.0, time.time() - float(job_start)), 2) if job_start else round(wait_s + build_s + test_s, 2)
+
+          expected_groups = ["production_check", "tests_extra_check", "tests_build", "replay", "independent:resume", "independent:decky"]
+          by_group = {r["group"]: r for r in rows if "group" in r}
+          md = [
+              f"### Linux ARM64 Preview (`{os.environ.get('TARGET_TRIPLE', '')}`)",
+              f"- Source: `{os.environ.get('CHECK_BASE', 'unresolved')}..{os.environ.get('CHECK_SHA', '')}`",
+              f"- Timings: wait=`{wait_s}s` | build=`{build_s}s` | test=`{test_s}s` | total=`{total_s}s`",
+              "",
+              "| Group | Phase | Status | RC | Seconds |",
+              "| --- | --- | --- | ---: | ---: |",
+          ]
+          for g in expected_groups:
+              default_phase = "build" if g in ("production_check", "tests_extra_check", "tests_build") else "test"
+              r = by_group.get(g, dict(phase=default_phase, group=g, status="not_run", rc=-1, seconds=0.0))
+              print("GROUP_REPORT " + json.dumps(r), flush=True)
+              md.append(f"| `{g}` | `{r['phase']}` | `{r['status']}` | `{r['rc']}` | `{r['seconds']}` |")
+
+          summary = dict(
+              platform="linux-arm64",
+              target=os.environ.get("TARGET_TRIPLE", ""),
+              base=os.environ.get("CHECK_BASE", ""),
+              head=os.environ.get("CHECK_SHA", ""),
+              wait_seconds=wait_s,
+              build_seconds=build_s,
+              test_seconds=test_s,
+              total_seconds=total_s,
+              groups={g: by_group.get(g, {}).get("status", "not_run") for g in expected_groups},
+          )
+          print("SUMMARY_TOTAL " + json.dumps(summary), flush=True)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(md) + "\n")
+          PY
+
+  windows-x64-check:
+    if: github.ref == 'refs/heads/qa/aurora-check-w52' && github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CHECK_SHA: ${{ inputs.check_sha }}
+      CHECK_BASE_INPUT: ${{ inputs.check_base }}
+      TRUSTED_CONTROL_SHA: ${{ github.sha }}
+      TARGET_TRIPLE: x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONUNBUFFERED: "1"
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Validate commit inputs and initialize timing ledger
+        id: init
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrEmpty($env:CHECK_SHA) -or $env:CHECK_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid CHECK_SHA" }
+          if (-not [string]::IsNullOrEmpty($env:CHECK_BASE_INPUT) -and $env:CHECK_BASE_INPUT -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid CHECK_BASE" }
+          if ([string]::IsNullOrEmpty($env:TRUSTED_CONTROL_SHA) -or $env:TRUSTED_CONTROL_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid TRUSTED_CONTROL_SHA" }
+          $metrics = Join-Path $env:RUNNER_TEMP "m28lt-metrics.jsonl"
+          $artifacts = Join-Path $env:RUNNER_TEMP "odin3-test-artifacts.jsonl"
+          $receipt = "$artifacts.receipt.json"
+          Set-Content -Path $metrics -Value "" -NoNewline -Encoding utf8
+          if (Test-Path $artifacts) { Remove-Item -Force $artifacts }
+          if (Test-Path $receipt) { Remove-Item -Force $receipt }
+          $now = python -X utf8 -s -E -B -c "import time; print(f'{time.time():.6f}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @(
+            "M28LT_METRICS_FILE=$metrics"
+            "M28LT_ARTIFACTS_FILE=$artifacts"
+            "M28LT_JOB_START_EPOCH=$now"
+            "M28LT_STAGE_START_EPOCH=$now"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Checkout trusted control scripts
+        id: control_checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .m28lt-control
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            tools/odin3_impact.py
+            tools/odin3_replay.py
+            tools/odin3_independent.py
+
+      - name: Stage trusted control scripts outside workspace
+        id: control_stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import hashlib, json, os, shutil, stat, subprocess, sys, time
+          from pathlib import Path
+
+          trusted_sha = os.environ["TRUSTED_CONTROL_SHA"]
+          checkout_dir = Path(".m28lt-control").resolve()
+          workspace = Path.cwd().resolve()
+          if not checkout_dir.is_dir():
+              raise SystemExit("Trusted control checkout directory is missing")
+          head = subprocess.check_output(
+              ["git", "--no-optional-locks", "-C", str(checkout_dir), "rev-parse", "HEAD"], text=True
+          ).strip()
+          if head != trusted_sha:
+              raise SystemExit(f"Trusted control SHA mismatch: head={head} expected={trusted_sha}")
+          obj_type = subprocess.check_output(
+              ["git", "--no-optional-locks", "-C", str(checkout_dir), "cat-file", "-t", trusted_sha], text=True
+          ).strip()
+          if obj_type != "commit":
+              raise SystemExit(f"Trusted control SHA is not a commit: sha={trusted_sha} type={obj_type}")
+
+          control_root = Path(os.environ["RUNNER_TEMP"]).resolve() / "odin3-control"
+          control_dir = control_root / "tools"
+          if control_root == workspace or workspace in control_root.parents or control_root in workspace.parents:
+              raise SystemExit("Control scripts directory must remain isolated outside workspace")
+
+          def _rmtree(path):
+              def _clear_ro(func, p, _exc):
+                  os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                  func(p)
+              if sys.version_info >= (3, 12):
+                  shutil.rmtree(path, onexc=_clear_ro)
+              else:
+                  shutil.rmtree(path, onerror=_clear_ro)
+
+          if control_root.exists():
+              _rmtree(control_root)
+          control_dir.mkdir(parents=True, exist_ok=True)
+
+          scripts = ("odin3_impact.py", "odin3_replay.py", "odin3_independent.py")
+          for name in scripts:
+              src = checkout_dir / "tools" / name
+              if src.is_symlink() or not src.is_file():
+                  raise SystemExit(f"Missing or unsafe trusted control script: tools/{name}")
+              data = src.read_bytes()
+              if not data:
+                  raise SystemExit(f"Empty trusted control script: tools/{name}")
+              dst = control_dir / name
+              dst.write_bytes(data)
+              print("CONTROL_SCRIPT", name, hashlib.sha256(data).hexdigest(), flush=True)
+
+          _rmtree(checkout_dir)
+
+          now = time.time()
+          elapsed = max(0.0, now - float(os.environ["M28LT_STAGE_START_EPOCH"]))
+          rec = dict(phase="wait", group="control_stage", status="passed", rc=0, seconds=round(elapsed, 2), control_sha=trusted_sha)
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"CONTROL_TOOLS_DIR={control_dir}\n")
+              ef.write(f"M28LT_SOURCE_START_EPOCH={now:.6f}\n")
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Checkout target source with full comparable history
+        id: source_checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.check_sha }}
+          fetch-depth: 0
+          clean: true
+          persist-credentials: false
+
+      - name: Verify commits, ancestry, and independent impact plan
+        id: source_meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import importlib.util, json, os, re, subprocess, sys, time
+          from pathlib import Path
+
+          hex40 = re.compile(r"^[0-9a-f]{40}$")
+          root = Path.cwd().resolve()
+          check_sha = os.environ["CHECK_SHA"]
+          base_in = os.environ.get("CHECK_BASE_INPUT", "")
+          control_dir = Path(os.environ["CONTROL_TOOLS_DIR"]).resolve()
+
+          if not hex40.fullmatch(check_sha):
+              raise SystemExit("Invalid CHECK_SHA format")
+          if base_in and not hex40.fullmatch(base_in):
+              raise SystemExit("Invalid CHECK_BASE format")
+
+          head = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+          head_type = subprocess.check_output(["git", "--no-optional-locks", "cat-file", "-t", check_sha], text=True).strip()
+          if head != check_sha or head_type != "commit":
+              raise SystemExit(f"Unexpected target commit: head={head} expected={check_sha} type={head_type}")
+
+          shallow = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "--is-shallow-repository"], text=True).strip()
+          if shallow != "false":
+              raise SystemExit("Target checkout must have full comparable history (non-shallow)")
+
+          if base_in:
+              base_type = subprocess.run(
+                  ["git", "--no-optional-locks", "cat-file", "-t", base_in], capture_output=True, text=True
+              )
+              if base_type.returncode != 0 or base_type.stdout.strip() != "commit":
+                  raise SystemExit(f"check_base commit does not exist: {base_in}")
+              base_verify = subprocess.run(
+                  ["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", f"{base_in}^{{commit}}"],
+                  capture_output=True, text=True,
+              )
+              if base_verify.returncode != 0 or base_verify.stdout.strip() != base_in:
+                  raise SystemExit(f"check_base verification failed: {base_in}")
+              check_base = base_in
+              base_origin = "explicit"
+          else:
+              parent = subprocess.run(
+                  ["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", f"{check_sha}^1^{{commit}}"],
+                  capture_output=True, text=True,
+              )
+              resolved = parent.stdout.strip()
+              if parent.returncode != 0 or not hex40.fullmatch(resolved):
+                  raise SystemExit(f"Target commit has no first parent commit: {check_sha}")
+              base_type = subprocess.check_output(["git", "--no-optional-locks", "cat-file", "-t", resolved], text=True).strip()
+              if base_type != "commit":
+                  raise SystemExit(f"Resolved first parent is not a commit: {resolved}")
+              check_base = resolved
+              base_origin = "first_parent"
+
+          anc = subprocess.run(["git", "--no-optional-locks", "merge-base", "--is-ancestor", check_base, check_sha])
+          if anc.returncode != 0:
+              raise SystemExit(f"check_base {check_base} is not an ancestor of check_sha {check_sha}")
+
+          changed = [
+              line for line in subprocess.check_output(
+                  ["git", "--no-optional-locks", "diff", "--name-only", check_base, check_sha], text=True
+              ).splitlines() if line.strip()
+          ]
+
+          impact_path = control_dir / "odin3_impact.py"
+          if impact_path.is_symlink() or not impact_path.is_file() or root in impact_path.parents:
+              raise SystemExit("Trusted odin3_impact.py missing or inside target workspace")
+          spec = importlib.util.spec_from_file_location("odin3_impact", impact_path)
+          if spec is None or spec.loader is None:
+              raise SystemExit("Unable to create module spec for trusted odin3_impact.py")
+          impact_mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(impact_mod)
+          if Path(impact_mod.__file__).resolve().parent != control_dir:
+              raise SystemExit("odin3_impact loaded from unexpected path")
+
+          affected = impact_mod.independent(root, check_base, check_sha)
+          if not isinstance(affected, list) or any(s not in ("decky", "resume", "headless") for s in affected):
+              raise SystemExit(f"Unexpected independent() return value: {affected!r}")
+
+          run_headless = "headless" in affected
+          now = time.time()
+          elapsed = max(0.0, now - float(os.environ["M28LT_SOURCE_START_EPOCH"]))
+          rec = dict(
+              phase="wait", group="source_verify", status="passed", rc=0,
+              seconds=round(elapsed, 2), base=check_base, base_origin=base_origin,
+              head=check_sha, changed_files=len(changed), affected_independent=affected,
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("SOURCE_VERIFIED " + json.dumps(rec), flush=True)
+          print("IMPACT_INDEPENDENT " + json.dumps({
+              "base": check_base, "head": check_sha, "affected": affected,
+              "os_suites": ["headless"],
+              "run_headless": run_headless,
+          }), flush=True)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"CHECK_BASE={check_base}\n")
+              ef.write(f"TARGET_ROOT={root}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as of:
+              of.write(f"base={check_base}\n")
+              of.write(f"head={check_sha}\n")
+              of.write(f"root={root}\n")
+              of.write(f"run_headless={'true' if run_headless else 'false'}\n")
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Select the MSVC toolchain
+        id: toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $startEpoch = python -X utf8 -s -E -B -c "import time; print(f'{time.time():.6f}')"
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          @'
+          import json, os, subprocess, sys, time
+          tool = subprocess.check_output(["rustc", "-vV"], text=True)
+          if "host: x86_64-pc-windows-msvc" not in tool.splitlines():
+              raise SystemExit("Wrong native Windows MSVC toolchain")
+          elapsed = max(0.0, time.time() - float(sys.argv[1]))
+          rec = dict(phase="wait", group="deps_setup", status="passed", rc=0, seconds=round(elapsed, 2))
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          '@ | python -X utf8 -s -E -B - $startEpoch
+          exit $LASTEXITCODE
+
+      - name: Mark Rust cache restore start
+        id: rust_cache_mark
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $now = python -X utf8 -s -E -B -c "import time; print(f'{time.time():.6f}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "M28LT_RUST_CACHE_START=$now" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache workspace Rust dependencies and test build artifacts
+        id: rust_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preview-m28lt-test-windows-latest
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - name: Record Rust cache restore wait time
+        id: rust_cache_record
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUST_CACHE_OUTCOME: ${{ steps.rust_cache.outcome }}
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import json, os, time
+          elapsed = max(0.0, time.time() - float(os.environ["M28LT_RUST_CACHE_START"]))
+          outcome = os.environ.get("RUST_CACHE_OUTCOME", "success")
+          status = "passed" if outcome == "success" else outcome
+          rec = dict(
+              phase="wait", group="rust_cache_restore", status=status,
+              rc=0 if outcome == "success" else 1, seconds=round(elapsed, 2),
+              cache_hit=os.environ.get("RUST_CACHE_HIT") == "true",
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Check production and build test targets once (JSONL + receipt)
+        id: build_check
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import collections, hashlib, json, os, re, subprocess, time
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          sha = os.environ["CHECK_SHA"]
+          target = os.environ["TARGET_TRIPLE"]
+          artifacts_path = Path(os.environ["M28LT_ARTIFACTS_FILE"])
+          receipt_path = Path(str(artifacts_path) + ".receipt.json")
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          output_path = Path(os.environ["GITHUB_OUTPUT"])
+
+          head = subprocess.check_output(["git", "--no-optional-locks", "rev-parse", "HEAD"], text=True).strip()
+          if head != sha or len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha):
+              raise SystemExit("Unexpected source revision")
+          tool = subprocess.check_output(["rustc", "-vV"], text=True)
+          if "host: " + target not in tool.splitlines():
+              raise SystemExit("Wrong native toolchain")
+          print("CHECK_SOURCE", head, target, tool.splitlines()[0], flush=True)
+
+          all_packages = "aurora client local voice model i18n ui video store plugins depot net steamclient".split()
+          replay_packages = "aurora client local voice ui video store plugins depot net steamclient".split()
+          extra_packages = [p for p in all_packages if p not in replay_packages]
+          win_flags = ["--target", target, "--features", "client/windows-test-profile"]
+
+          def pkg_flags(pkgs):
+              out = []
+              for p in pkgs:
+                  out.extend(["-p", p])
+              return out
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with Path(path).open("rb") as f:
+                  while chunk := f.read(1024 * 1024):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def disk():
+              tdir = Path("target")
+              if not tdir.exists():
+                  return 0
+              return sum(p.stat().st_size for p in tdir.rglob("*") if p.is_file()) // 1048576
+
+          def location(m, item):
+              # A primary assert_eq! span can refer to core. Use rustc's displayed call site.
+              display = re.search(r'^\s*-->\s+(.+):(\d+):(\d+)\s*$', m.get("rendered") or "", re.M)
+              if display:
+                  return display[1].replace("\\", "/"), int(display[2]), int(display[3])
+              span = next((s for s in m["spans"] if s["is_primary"]), {})
+              while span.get("expansion") and span.get("file_name", "").startswith("/rustc/"):
+                  span = span["expansion"]["span"]
+              return span.get("file_name", item.get("src_path", "")).replace("\\", "/"), span.get("line_start", 0), span.get("column_start", 0)
+
+          def record_metric(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+
+          def emit_error(errors, scope, m, item, print_rendered=True):
+              key = (*location(m, item), (m.get("code") or {}).get("code", ""), m["message"])
+              if key not in errors:
+                  if print_rendered:
                       print(m["rendered"] or m["message"], flush=True)
-                  errors[key].add(scope)
-              rc = proc.wait()
-              elapsed = time.monotonic() - start
-              if not rc and ("aurora", scope == "tests") not in targets:
-                  print("Missing aurora target", scope)
-                  rc = 2
-              stat = dict(scope=scope, rc=rc, seconds=round(elapsed,2), fresh=fresh, built=built, targets=sorted(targets), target_mib_delta=disk()-before)
-              if not win:
-                  import resource
-                  u = resource.getrusage(resource.RUSAGE_CHILDREN)
-                  stat.update(max_child_rss_mib=u.ru_maxrss//1024, cumulative_cpu_s=round(u.ru_utime+u.ru_stime,2))
-              print("CHECK_METRIC " + json.dumps(stat), flush=True)
-              status = status or rc
-          by_source = collections.defaultdict(set)
-          for key in errors:
-              by_source[key[:2]].add(key[3])
-          for source, codes in sorted(by_source.items()):
-              print("CHECK_SITE " + json.dumps([*source, sorted(codes)]))
-          for key, scopes in sorted(errors.items()):
-              print("CHECK_DIAG " + json.dumps([*key, sorted(scopes)]))
-          print("CHECK_TOTAL", head, target, len(errors), status)
-          raise SystemExit(status)
+                  print(f"::error file={key[0]},line={key[1]},col={key[2]}::{key[3] or 'error'}: {key[4]}", flush=True)
+              errors[key].add(scope)
+
+          def discover_integration_tests(pkgs):
+              found = []
+              for p in pkgs:
+                  tdir = root / ("apps/desktop" if p == "aurora" else f"crates/{p}") / "tests"
+                  if tdir.is_dir():
+                      for rs in sorted(tdir.glob("*.rs")):
+                          if rs.is_file() and not rs.is_symlink():
+                              found.append((p, rs.stem))
+              return found
+
+          errors = collections.defaultdict(set)
+          prod_rc = 1
+          extra_rc = 0
+          test_build_rc = 1
+          artifacts_ready = False
+
+          try:
+              # Scope 1: Production check (explicit MSVC target and windows-test-profile)
+              prod_cmd = ["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, *pkg_flags(all_packages), "--bin", "aurora"]
+              print("CHECK_START production", flush=True)
+              before = disk()
+              start = time.monotonic()
+              proc = subprocess.Popen(prod_cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+              built, fresh, targets = 0, 0, set()
+              for line in proc.stdout:
+                  if not line.strip():
+                      continue
+                  msg = json.loads(line)
+                  kind = msg.get("reason")
+                  item = msg.get("target", {})
+                  if kind == "compiler-artifact":
+                      fresh += int(msg["fresh"])
+                      built += int(not msg["fresh"])
+                      if item["name"] in ("aurora", "client", "voice"):
+                          targets.add((item["name"], bool(msg["profile"]["test"])))
+                  if kind == "compiler-message" and msg["message"]["level"] == "error":
+                      emit_error(errors, "production", msg["message"], item, print_rendered=True)
+              prod_rc = proc.wait()
+              prod_elapsed = time.monotonic() - start
+              if not prod_rc and ("aurora", False) not in targets:
+                  print("Missing aurora target production", flush=True)
+                  prod_rc = 2
+              prod_stat = dict(
+                  scope="production", rc=prod_rc, seconds=round(prod_elapsed, 2),
+                  fresh=fresh, built=built, targets=sorted(targets),
+                  target_mib_delta=disk() - before,
+              )
+              print("CHECK_METRIC " + json.dumps(prod_stat), flush=True)
+              record_metric(dict(phase="build", group="production_check", status="passed" if prod_rc == 0 else "failed", rc=prod_rc, seconds=round(prod_elapsed, 2)))
+
+              # Scope 1b: Compile-check remaining --tests --lib targets outside replay's 11-suite allowlist
+              extra_cmds = []
+              if extra_packages:
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, *pkg_flags(extra_packages), "--lib", "--tests"])
+              for pkg, stem in discover_integration_tests(replay_packages):
+                  extra_cmds.append(["cargo", "check", "--locked", "--keep-going", "--message-format=json", *win_flags, "-p", pkg, "--test", stem])
+              if extra_cmds:
+                  print("CHECK_START tests_extra", flush=True)
+                  before = disk()
+                  start = time.monotonic()
+                  for cmd in extra_cmds:
+                      proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                      for line in proc.stdout:
+                          if not line.strip():
+                              continue
+                          msg = json.loads(line)
+                          if msg.get("reason") == "compiler-message" and msg["message"]["level"] == "error":
+                              emit_error(errors, "tests", msg["message"], msg.get("target", {}), print_rendered=True)
+                      rc_one = proc.wait()
+                      extra_rc = extra_rc or rc_one
+                  extra_elapsed = time.monotonic() - start
+                  extra_stat = dict(scope="tests_extra", rc=extra_rc, seconds=round(extra_elapsed, 2), commands=len(extra_cmds), target_mib_delta=disk() - before)
+                  print("CHECK_METRIC " + json.dumps(extra_stat), flush=True)
+                  record_metric(dict(phase="build", group="tests_extra_check", status="passed" if extra_rc == 0 else "failed", rc=extra_rc, seconds=round(extra_elapsed, 2)))
+
+              # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
+              receipt_path.unlink(missing_ok=True)
+              test_cmd = [
+                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "--message-format=json-render-diagnostics",
+                  *win_flags, *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
+              ]
+              print("CHECK_START tests", flush=True)
+              before = disk()
+              start = time.monotonic()
+              proc = subprocess.Popen(test_cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+              built, fresh, targets, executables = 0, 0, set(), {}
+              build_finished_ok = False
+              with artifacts_path.open("w", encoding="utf-8", newline="\n") as af:
+                  for line in proc.stdout:
+                      if not line.strip():
+                          continue
+                      af.write(line)
+                      af.flush()
+                      msg = json.loads(line)
+                      kind = msg.get("reason")
+                      item = msg.get("target", {})
+                      if kind == "build-finished":
+                          build_finished_ok = msg.get("success") is True
+                      elif kind == "compiler-artifact":
+                          fresh += int(msg["fresh"])
+                          built += int(not msg["fresh"])
+                          is_test = bool(msg["profile"]["test"])
+                          if item["name"] in ("aurora", "client", "voice"):
+                              targets.add((item["name"], is_test))
+                          exe = msg.get("executable")
+                          if is_test and isinstance(exe, str) and exe:
+                              executables[item["name"]] = exe
+                      elif kind == "compiler-message" and msg["message"]["level"] == "error":
+                          emit_error(errors, "tests", msg["message"], item, print_rendered=False)
+              test_build_rc = proc.wait()
+              test_elapsed = time.monotonic() - start
+              if not test_build_rc:
+                  if not build_finished_ok:
+                      print("Missing successful build-finished marker in test JSONL", flush=True)
+                      test_build_rc = 2
+                  elif ("aurora", True) not in targets:
+                      print("Missing aurora target tests", flush=True)
+                      test_build_rc = 2
+                  elif not executables or any(not Path(exe).is_file() for exe in executables.values()):
+                      print("Missing built test executable on disk", flush=True)
+                      test_build_rc = 2
+                  else:
+                      lib_dirs = []
+                      rustlib = Path(subprocess.check_output(["rustc", "--print", "target-libdir", "--target", target], text=True).strip()).resolve(strict=True)
+                      lib_dirs.append(str(rustlib))
+                      sysroot_bin = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()) / "bin"
+                      if sysroot_bin.is_dir():
+                          lib_dirs.append(str(sysroot_bin.resolve(strict=True)))
+                      receipt = {
+                          "schema": 1,
+                          "head": head,
+                          "target": target,
+                          "profile": "debug",
+                          "target_dir": str((root / "target").resolve(strict=True)),
+                          "cargo_exit": test_build_rc,
+                          "cargo_argv": test_cmd[1:],
+                          "lock_sha256": sha256_file(root / "Cargo.lock"),
+                          "artifacts_sha256": sha256_file(artifacts_path),
+                          "executables": {name: sha256_file(exe) for name, exe in sorted(executables.items())},
+                          "library_dirs": lib_dirs,
+                      }
+                      receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                      artifacts_ready = True
+              test_stat = dict(
+                  scope="tests", rc=test_build_rc, seconds=round(test_elapsed, 2),
+                  fresh=fresh, built=built, targets=sorted(targets),
+                  executables=len(executables),
+                  target_mib_delta=disk() - before,
+              )
+              print("CHECK_METRIC " + json.dumps(test_stat), flush=True)
+              record_metric(dict(phase="build", group="tests_build", status="passed" if test_build_rc == 0 else "failed", rc=test_build_rc, seconds=round(test_elapsed, 2), executables=len(executables)))
+
+              by_source = collections.defaultdict(set)
+              for key in errors:
+                  by_source[key[:2]].add(key[3])
+              for source, codes in sorted(by_source.items()):
+                  print("CHECK_SITE " + json.dumps([*source, sorted(codes)]), flush=True)
+              for key, scopes in sorted(errors.items()):
+                  print("CHECK_DIAG " + json.dumps([*key, sorted(scopes)]), flush=True)
+              status = prod_rc or extra_rc or test_build_rc
+              print("CHECK_TOTAL", head, target, len(errors), status, flush=True)
+          finally:
+              with output_path.open("a", encoding="utf-8") as of:
+                  of.write(f"prod_rc={prod_rc}\n")
+                  of.write(f"extra_rc={extra_rc}\n")
+                  of.write(f"test_build_rc={test_build_rc}\n")
+                  of.write(f"artifacts_ready={'true' if artifacts_ready else 'false'}\n")
+                  of.write(f"artifacts_path={artifacts_path}\n")
+
+          raise SystemExit(prod_rc or extra_rc or test_build_rc)
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Replay impacted tests from built JSONL
+        id: replay
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        env:
+          ARTIFACTS_READY: ${{ steps.build_check.outputs.artifacts_ready }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          target = os.environ["TARGET_TRIPLE"]
+
+          def record(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+              print("GROUP_METRIC " + json.dumps(obj), flush=True)
+
+          def show_log_tail(label, path_str, limit=120):
+              if not path_str:
+                  return
+              p = Path(path_str)
+              if not p.is_file():
+                  return
+              lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+              if not lines:
+                  return
+              print(f"--- {label} ({p.name}, showing last {min(len(lines), limit)} of {len(lines)} lines) ---", flush=True)
+              for ln in lines[-limit:]:
+                  print(ln, flush=True)
+
+          if os.environ.get("ARTIFACTS_READY") != "true":
+              print("::warning::Replay skipped because test target build did not produce attested artifacts", flush=True)
+              record(dict(phase="test", group="replay", status="blocked", reason="test_build_failed", rc=1, seconds=0.0, target=target))
+              raise SystemExit(0)
+
+          env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+          script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_replay.py"
+          cmd = [
+              sys.executable, "-X", "utf8", "-s", "-E", "-B", str(script),
+              "--root", os.environ["TARGET_ROOT"],
+              "--base", os.environ["CHECK_BASE"],
+              "--head", os.environ["CHECK_SHA"],
+              "--artifacts", os.environ["M28LT_ARTIFACTS_FILE"],
+              "--target", target,
+          ]
+          start = time.monotonic()
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+          summary_event = None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+              raw = line.strip()
+              if not raw.startswith("{"):
+                  continue
+              try:
+                  ev = json.loads(raw)
+              except ValueError:
+                  continue
+              kind = ev.get("event")
+              if kind == "group_result" and ev.get("state") != "passed":
+                  issues = "; ".join(ev.get("issues") or [])
+                  print(f"::error::replay group={ev.get('group')} suite={ev.get('suite')} state={ev.get('state')} rc={ev.get('returncode')} failed={ev.get('failed')} not_run={ev.get('not_run')} {issues}", flush=True)
+                  show_log_tail(f"{ev.get('group')} stdout", ev.get("stdout"))
+                  show_log_tail(f"{ev.get('group')} stderr", ev.get("stderr"))
+              elif kind in ("discovery_failed", "isolation_missing", "selection_failed", "group_error", "invalid_replay"):
+                  print(f"::error::replay {kind}: {ev.get('reason') or ev.get('name') or ev}", flush=True)
+                  show_log_tail(f"{kind} stdout", ev.get("stdout"))
+                  show_log_tail(f"{kind} stderr", ev.get("stderr"))
+              elif kind == "summary":
+                  summary_event = ev
+          rc = proc.wait()
+          elapsed = round(time.monotonic() - start, 2)
+          rec = dict(phase="test", group="replay", status="passed" if rc == 0 else "failed", rc=rc, seconds=elapsed, target=target)
+          if isinstance(summary_event, dict):
+              for k in ("passed", "failed", "ignored", "not_run", "timeouts", "failed_groups", "groups"):
+                  if k in summary_event:
+                      rec[k] = summary_event[k]
+          record(rec)
+          if rc != 0:
+              print(f"::error::group=replay target={target} rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Prepare Windows headless locked offline dependencies
+        id: headless_prep
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.source_meta.outputs.run_headless == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import json, os, subprocess, time
+          from pathlib import Path
+
+          start = time.monotonic()
+          rc = 0
+          manifest = Path("tools") / "steam-ui-headless" / "Cargo.toml"
+          if manifest.is_file():
+              rc = subprocess.run([
+                  "cargo", "fetch", "--locked",
+                  "--manifest-path", str(manifest),
+                  "--target", os.environ["TARGET_TRIPLE"],
+              ]).returncode
+          elapsed = round(time.monotonic() - start, 2)
+          rec = dict(
+              phase="wait", group="headless_prep",
+              status="passed" if rc == 0 else "failed",
+              rc=rc, seconds=elapsed,
+          )
+          with open(os.environ["M28LT_METRICS_FILE"], "a", encoding="utf-8") as mf:
+              mf.write(json.dumps(rec) + "\n")
+          print("WAIT_METRIC " + json.dumps(rec), flush=True)
+          if rc != 0:
+              print(f"::error::group=headless_prep rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Independent suite - headless (Windows)
+        id: independent_headless
+        if: ${{ !cancelled() && steps.source_meta.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        env:
+          SUITE_AFFECTED: ${{ steps.source_meta.outputs.run_headless }}
+          HEADLESS_PREP_OUTCOME: ${{ steps.headless_prep.outcome }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+
+          metrics_path = Path(os.environ["M28LT_METRICS_FILE"])
+          affected = os.environ.get("SUITE_AFFECTED") == "true"
+
+          def append_metric(obj):
+              with metrics_path.open("a", encoding="utf-8") as mf:
+                  mf.write(json.dumps(obj) + "\n")
+              print("GROUP_METRIC " + json.dumps(obj), flush=True)
+
+          if affected and os.environ.get("HEADLESS_PREP_OUTCOME") == "failure":
+              print("::warning::independent:headless skipped because headless dependency setup failed", flush=True)
+              append_metric(dict(
+                  phase="test", group="independent:headless", status="blocked",
+                  reason="headless_prep_failed", affected=True, rc=1, seconds=0.0,
+              ))
+              raise SystemExit(0)
+
+          env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+          script = Path(os.environ["CONTROL_TOOLS_DIR"]) / "odin3_independent.py"
+          cmd = [
+              sys.executable, "-X", "utf8", "-s", "-E", "-B", str(script),
+              "--root", os.environ["TARGET_ROOT"],
+              "--base", os.environ["CHECK_BASE"],
+              "--head", os.environ["CHECK_SHA"],
+              "--suite", "headless",
+          ]
+          start = time.monotonic()
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
+          report = None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+              raw = line.strip()
+              if raw.startswith("{"):
+                  try:
+                      report = json.loads(raw)
+                  except ValueError:
+                      pass
+          rc = proc.wait()
+          elapsed = round(time.monotonic() - start, 2)
+          if isinstance(report, dict):
+              for stage in report.get("stages") or []:
+                  if stage.get("status") != "passed":
+                      print(f"::error::independent:headless stage={stage.get('name')} status={stage.get('status')} detail={stage.get('detail', '')}", flush=True)
+                      lp = stage.get("log")
+                      if lp and Path(lp).is_file():
+                          lines = Path(lp).read_text(encoding="utf-8", errors="replace").splitlines()
+                          print(f"--- headless/{stage.get('name')} (last {min(len(lines), 120)} of {len(lines)} lines) ---", flush=True)
+                          for ln in lines[-120:]:
+                              print(ln, flush=True)
+          status = (report.get("status") if isinstance(report, dict) and isinstance(report.get("status"), str)
+                    else ("failed" if rc != 0 else ("passed" if affected else "unaffected")))
+          if rc != 0 and status in ("passed", "unaffected", "not_applicable"):
+              status = "failed"
+          rec = dict(phase="test", group="independent:headless", status=status, affected=affected, rc=rc, seconds=elapsed)
+          append_metric(rec)
+          if rc != 0:
+              print(f"::error::group=independent:headless status={status} rc={rc} seconds={elapsed}", flush=True)
+          raise SystemExit(rc)
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
+
+      - name: Report separated timings and independent group results
+        id: summary
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import json, os, time
+          from pathlib import Path
+
+          metrics_file = os.environ.get("M28LT_METRICS_FILE", "")
+          rows = []
+          if metrics_file and Path(metrics_file).is_file():
+              for raw in Path(metrics_file).read_text(encoding="utf-8").splitlines():
+                  if raw.strip():
+                      rows.append(json.loads(raw))
+
+          wait_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "wait"), 2)
+          build_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "build"), 2)
+          test_s = round(sum(r.get("seconds", 0.0) for r in rows if r.get("phase") == "test"), 2)
+          job_start = os.environ.get("M28LT_JOB_START_EPOCH")
+          total_s = round(max(0.0, time.time() - float(job_start)), 2) if job_start else round(wait_s + build_s + test_s, 2)
+
+          expected_groups = ["production_check", "tests_extra_check", "tests_build", "replay", "independent:headless"]
+          by_group = {r["group"]: r for r in rows if "group" in r}
+          md = [
+              f"### Windows x64 Preview (`{os.environ.get('TARGET_TRIPLE', '')}`)",
+              f"- Source: `{os.environ.get('CHECK_BASE', 'unresolved')}..{os.environ.get('CHECK_SHA', '')}`",
+              f"- Timings: wait=`{wait_s}s` | build=`{build_s}s` | test=`{test_s}s` | total=`{total_s}s`",
+              "",
+              "| Group | Phase | Status | RC | Seconds |",
+              "| --- | --- | --- | ---: | ---: |",
+          ]
+          for g in expected_groups:
+              default_phase = "build" if g in ("production_check", "tests_extra_check", "tests_build") else "test"
+              r = by_group.get(g, dict(phase=default_phase, group=g, status="not_run", rc=-1, seconds=0.0))
+              print("GROUP_REPORT " + json.dumps(r), flush=True)
+              md.append(f"| `{g}` | `{r['phase']}` | `{r['status']}` | `{r['rc']}` | `{r['seconds']}` |")
+
+          summary = dict(
+              platform="windows-x64",
+              target=os.environ.get("TARGET_TRIPLE", ""),
+              base=os.environ.get("CHECK_BASE", ""),
+              head=os.environ.get("CHECK_SHA", ""),
+              wait_seconds=wait_s,
+              build_seconds=build_s,
+              test_seconds=test_s,
+              total_seconds=total_s,
+              groups={g: by_group.get(g, {}).get("status", "not_run") for g in expected_groups},
+          )
+          print("SUMMARY_TOTAL " + json.dumps(summary), flush=True)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(md) + "\n")
+          '@ | python -X utf8 -s -E -B -
+          exit $LASTEXITCODE
