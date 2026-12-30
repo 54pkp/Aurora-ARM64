@@ -4090,7 +4090,6 @@ mod sdl_dyn {
         }
     }
 
-    #[cfg(target_os = "windows")]
     /// Existing SDL handle only; inability to prove capability never
     /// manufactures a physical side or changes the legacy read path.
     pub fn native_trigger_capabilities(sdl:&Sdl,gp:Gp)->[bool;2] {
@@ -4100,6 +4099,7 @@ mod sdl_dyn {
         })
     }
 
+    #[cfg(target_os = "windows")]
     pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
         read_raw_with_sensor_poll(sdl, gp, true)
     }
