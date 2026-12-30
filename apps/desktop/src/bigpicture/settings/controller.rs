@@ -130,6 +130,8 @@ pub(super) fn native_source_required() -> bool {
 struct DetailSourceStamp {
     generation: Option<u32>,
     native: Option<client::pads::NativeEndpoint>,
+    // Independent read-only Quick Test witness; not native edit authority.
+    fallback: Option<client::pads::FallbackQuickTestStamp>,
     wake: u64,
 }
 impl DetailSourceStamp {
@@ -137,20 +139,34 @@ impl DetailSourceStamp {
     // binding/edit operation. Its process epoch also detects restarted handles.
     fn capture(pad: &client::DetectedController) -> Self {
         if !native_source_required() {
-            return Self { generation: None, native: None, wake: 0 };
+            return Self { generation: None, native: None, fallback: None, wake: 0 };
         }
-        Self {
-            generation: client::ActionSetSummary::input_action_device_generation(&pad.id).filter(|g| *g != 0),
-            native: client::pads::native_edit_endpoint(pad),
-            wake: current_wake_epoch(),
-        }
+        let generation=client::ActionSetSummary::input_action_device_generation(&pad.id).filter(|g| *g != 0);
+        let fallback=if generation.is_none() && matches!(pad.backend,"evdev"|"js") {
+            client::pads::fallback_quicktest_source(pad)
+        } else { None };
+        Self { generation, native: client::pads::native_edit_endpoint(pad), fallback,
+            wake: current_wake_epoch() }
     }
     fn proven(&self) -> bool { self.generation.is_some() || self.native.is_some() }
     fn matches(&self, current: &Self, required: bool) -> bool {
-        !required || (self.proven() && self == current)
+        !required || (self.proven() && self.generation == current.generation
+            && self.native == current.native && self.wake == current.wake)
     }
     fn current(&self, pad: &client::DetectedController) -> bool {
         !native_source_required() || self.matches(&Self::capture(pad), true)
+    }
+
+    fn fallback_row(&self,pad:&client::DetectedController)->bool {
+        self.generation.is_none() && self.wake == current_wake_epoch()
+            && matches!(pad.backend,"evdev"|"js")
+            && self.fallback.is_some_and(|expected|pad.live.fallback_quicktest
+                .is_some_and(|stamp|stamp.at_or_after(expected)))
+    }
+
+    fn fallback_current(&self,pad:&client::DetectedController)->bool {
+        self.fallback_row(pad) && self.fallback.is_some_and(|expected|
+            client::pads::fallback_quicktest_source(pad).is_some_and(|stamp|stamp.at_or_after(expected)))
     }
 }
 
@@ -176,6 +192,16 @@ impl DeviceDetailVisit {
     fn resolve_current<'a>(&self, pads: &'a [client::DetectedController]) -> Option<&'a client::DetectedController> {
         let pad = self.endpoint.resolve(pads)?;
         (!self.lost && self.source.current(pad)).then_some(pad)
+    }
+
+    fn resolve_fallback_test<'a>(&self,pads:&'a [client::DetectedController])->Option<&'a client::DetectedController>{
+        let pad=self.endpoint.resolve(pads)?;
+        (!self.lost && self.source.fallback_current(pad)).then_some(pad)
+    }
+
+    fn resolve_quicktest<'a>(&self,pads:&'a [client::DetectedController])->Option<&'a client::DetectedController>{
+        if self.can_start_test(native_source_required()) { self.resolve_current(pads) }
+        else { self.resolve_fallback_test(pads) }
     }
 }
 
@@ -235,6 +261,11 @@ impl DeviceDetailTestVisit {
     }
 
     pub(super) fn matches_generation(&self, id: &str, generation: impl FnOnce(&str) -> Option<u32>) -> bool {
+        // For the passive reader only: the actual row and fresh producer
+        // snapshot are checked separately, outside the tester's own lock.
+        if native_source_required() && self.generation.is_none() && self.owner.source.fallback.is_some() {
+            return !self.owner.lost && self.owner.source.wake == current_wake_epoch();
+        }
         (!native_source_required() || (self.owner.source.wake == current_wake_epoch()
             && self.generation.is_some()))
             && self.generation.is_none_or(|expected| generation(id) == Some(expected))
@@ -242,7 +273,10 @@ impl DeviceDetailTestVisit {
 
     pub(super) fn resolve<'a>(&self, pads: &'a [client::DetectedController],
                               generation: impl FnOnce(&str) -> Option<u32>) -> Option<&'a client::DetectedController> {
-        let pad = self.owner.resolve_current(pads)?;
+        let pad = if native_source_required() && self.generation.is_none() && self.owner.source.fallback.is_some() {
+            let pad=self.owner.endpoint.resolve(pads)?;
+            (!self.owner.lost && self.owner.source.fallback_row(pad)).then_some(pad)?
+        } else { self.owner.resolve_current(pads)? };
         self.matches_generation(&pad.id, generation).then_some(pad)
     }
 
@@ -277,7 +311,7 @@ pub(super) fn focus_device_detail(bp: &mut BigPicture, key: &str, index: Option<
 }
 
 fn detail_return_key(visit: &DeviceDetailVisit, pads: &[client::DetectedController]) -> String {
-    if visit.resolve_current(pads).is_some() {
+    if visit.resolve_current(pads).is_some() || visit.resolve_fallback_test(pads).is_some() {
         visit.endpoint.card_key()
     } else {
         "ctrl-refresh".into()
@@ -369,7 +403,7 @@ fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_d
         return;
     }
     let snapshot = client::poll_controllers();
-    let Some(pad) = endpoint.resolve(&snapshot.controllers).filter(|pad| source.current(pad)) else {
+    let Some(pad) = endpoint.resolve(&snapshot.controllers).filter(|pad| source.current(pad) || source.fallback_current(pad)) else {
         bp.settings.controller_cache = None;
         focus_device_detail(bp, if native_source_required() { gap18_inventory::ADD } else { "ctrl-refresh" }, None);
         ctx.request_repaint();
@@ -875,7 +909,7 @@ fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedContro
     }
     let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
     let source = DetailSourceStamp::capture(pad);
-    if native_source_required() && !source.proven() {
+    if native_source_required() && !source.proven() && !source.fallback_current(pad) {
         return Row::Info { label, value: t!("Input unavailable").into() };
     }
     panel_button(&instance.row_key(), icons::CONTROLLER, &label, act(move |bp, f, ctx| {
@@ -1099,7 +1133,7 @@ pub(super) fn detail_test_fixture(
     let instance = pad_details::ControllerInstance::current(&snapshot.controllers, pad).unwrap();
     assert!(begin_device_details(bp, instance, snapshot));
     let owner = DeviceDetailVisit {
-        endpoint, source: DetailSourceStamp { generation, native: None, wake: current_wake_epoch() },
+        endpoint, source: DetailSourceStamp { generation, native: None, fallback: None, wake: current_wake_epoch() },
         name: pad_details::controller_label(pad), lost: false, scope: None, nonce: next_device_visit(),
     };
     ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), owner.clone()));
@@ -1180,7 +1214,9 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     let mut visit = device_detail_visit(ctx);
     let observed = visit.as_ref().map_or(!native_source_required(), |owner| owner.scope == scope
         && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)));
-    if !observe_device_return(ctx, &snapshot.controllers, observed) {
+    let fallback_only = !observed && visit.as_ref().is_some_and(|owner|owner.scope == scope
+        && owner.resolve_fallback_test(&snapshot.controllers).is_some_and(|resolved|std::ptr::eq(resolved,pad)));
+    if !observe_device_return(ctx, &snapshot.controllers, observed || fallback_only) {
         retire_device_pulse(ctx);
         if let Some(device) = bp.settings.controller_hub.as_mut().and_then(|hub| hub.device.as_mut()) {
             device.retire();
@@ -1196,6 +1232,22 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
             .unwrap_or_else(|| t!("Controller").into()), value: t!("Input unavailable").into() });
         focus_device_detail(bp, DEVICE_BACK, Some(0));
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return rows;
+    }
+    if let Some(owner)=visit.as_ref().filter(|_|fallback_only) {
+        // This connection proves a read-only input sample, not any editing,
+        // calibration, haptic or controller configuration authority.
+        retire_device_pulse(ctx);
+        rows.push(Row::Info{label:t!("Controller").into(),value:owner.name.clone().into()});
+        if controller_calibration_scope(bp) {
+            let request=pad_test::TestRequest::for_detail(pad,DeviceDetailTestVisit{owner:owner.clone(),generation:None});
+            let scope_owner=owner.clone();
+            rows.push(panel_button(&owner.endpoint.input_key(),icons::CONTROLLER,t!("Test Device Inputs"),act(move |bp,f,ctx| {
+                if scope_owner.scope==preference_scope(f) {
+                    pad_test::activate(bp,request,ctx,f.app.prefs.bigpicture_swap_ab,f.app._rt.handle());
+                }
+            })));
+        }
         return rows;
     }
     if let Some(owner) = visit.as_ref() {
@@ -1285,8 +1337,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
         rows.extend(device_calibration_preference_rows(owner, pad, &snapshot.controllers, &cfg));
         let input = owner.endpoint.input_key();
         if controller_calibration_scope(bp)
-            && owner.can_start_test(native_source_required())
-            && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
+            && owner.resolve_quicktest(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
             let owner = owner.clone();
             let request = pad_test::TestRequest::for_detail(pad, DeviceDetailTestVisit {
                 owner: owner.clone(),
@@ -2156,7 +2207,7 @@ mod ui_w06_settings_controller {
 
     #[test]
     fn w50_native_detail_source_requires_the_painted_generation_and_wake() {
-        let stamp = |generation, wake| DetailSourceStamp { generation, native: None, wake };
+        let stamp = |generation, wake| DetailSourceStamp { generation, native: None, fallback: None, wake };
         let first = stamp(Some(7), 11);
         assert!(first.matches(&stamp(Some(7), 11), true));
         assert!(!first.matches(&stamp(Some(8), 11), true)); // same ID/model, new connection
@@ -2181,6 +2232,10 @@ mod ui_w06_settings_controller {
         assert!(!details_calibration_entry_supported(None, true));
         assert!(!details_calibration_entry_supported(Some(&visit.owner), true));
         assert!(details_calibration_entry_supported(Some(&visit.owner), false));
+        // No native generation and no fallback proof cannot admit a passive
+        // reader. The formal calibration gate retains the old contract.
+        assert!(visit.owner.resolve_fallback_test(&snapshot.controllers).is_none());
+        assert!(visit.owner.source.fallback.is_none());
         visit.owner.source.generation = Some(0);
         assert!(!details_calibration_entry_supported(Some(&visit.owner), true));
         visit.owner.source.generation = Some(17);
@@ -2448,7 +2503,7 @@ mod ui_w06_settings_controller {
         };
         let mut visit = DeviceDetailVisit {
             endpoint: pad_details::DetailEndpoint::select(std::slice::from_ref(&pad), &pad).unwrap(),
-            source: DetailSourceStamp { generation: None, native: None, wake: current_wake_epoch() },
+            source: DetailSourceStamp { generation: None, native: None, fallback: None, wake: current_wake_epoch() },
             name: pad.name.clone(),
             lost: false,
             scope: None,
