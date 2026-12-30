@@ -1317,7 +1317,7 @@ async fn d0411_collect(page: &mut Management, frame: u64) -> &'static str {
 
 fn d0411_draw_stage_route(
     page: &mut Management,
-    ctx: &egui::Context,
+    ctx: &D0411UiContext,
     focus: &mut crate::bigpicture::focus::Focus,
     protected: bool,
     backend: StageBackend,
@@ -1327,7 +1327,7 @@ fn d0411_draw_stage_route(
 
 fn d0411_draw_stage_route_for_owner(
     page: &mut Management,
-    ctx: &egui::Context,
+    ctx: &D0411UiContext,
     focus: &mut crate::bigpicture::focus::Focus,
     protected: bool,
     backend: StageBackend,
@@ -1416,12 +1416,11 @@ fn d0411_draw_stage_route_for_owner(
             navigation = output;
         }
     });
-    // This headless test has no renderer to consume egui texture updates.
-    frame_output.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut frame_output);
     navigation
 }
 
-async fn d0411_select_upgrade_zip(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
+async fn d0411_select_upgrade_zip(page: &mut Management, ctx: &D0411UiContext, fixture: &Arc<D0411Fixture>) {
     let mut section = SectionState::default();
     page.open(&mut section);
     // The initial list is an independent loopback Loader reply. No fixture
@@ -1472,7 +1471,7 @@ async fn d0411_wait_preview_reply(page: &Management) {
     }).await.expect("isolated ZIP preparation did not finish");
 }
 
-async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
+async fn d0411_prepare_upgrade(page: &mut Management, ctx: &D0411UiContext, fixture: &Arc<D0411Fixture>) {
     d0411_select_upgrade_zip(page, ctx, fixture).await;
     d0411_wait_preview_reply(page).await;
     let mut focus = crate::bigpicture::focus::Focus::default();
@@ -1488,7 +1487,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert!(!preview.target.root && preview.will_create_backup);
 }
 
-fn d0411_begin_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
+fn d0411_begin_refresh_from_list(page: &mut Management, ctx: &D0411UiContext, backend: &StageBackend) {
     let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(qa_id("decky-manage-refresh"));
     if page.suppress {
@@ -1504,7 +1503,7 @@ fn d0411_begin_refresh_from_list(page: &mut Management, ctx: &egui::Context, bac
     assert!(page.pending.as_ref().is_some_and(|job| !job.writing));
 }
 
-async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
+async fn d0411_refresh_from_list(page: &mut Management, ctx: &D0411UiContext, backend: &StageBackend) {
     d0411_begin_refresh_from_list(page, ctx, backend);
     tokio::time::timeout(Duration::from_secs(12), async {
         while !page.collect() {
@@ -1513,7 +1512,21 @@ async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, bac
     }).await.expect("isolated management refresh did not return");
 }
 
-fn d0411_ui_context() -> egui::Context {
+// Keep the test renderer's texture cache alongside its Context across route helpers.
+struct D0411UiContext {
+    ctx: egui::Context,
+    textures: std::cell::RefCell<crate::test_textures::FrameTextures>,
+}
+
+impl std::ops::Deref for D0411UiContext {
+    type Target = egui::Context;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ctx
+    }
+}
+
+fn d0411_ui_context() -> D0411UiContext {
     let ctx = egui::Context::default();
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -1523,7 +1536,10 @@ fn d0411_ui_context() -> egui::Context {
         fonts.families.insert(font.family, fallback.clone());
     }
     ctx.set_fonts(fonts);
-    ctx
+    D0411UiContext {
+        ctx,
+        textures: std::cell::RefCell::new(crate::test_textures::FrameTextures::default()),
+    }
 }
 
 async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
@@ -2639,7 +2655,7 @@ async fn d0411_stage_review_transition_and_protected_frame_always_request_repain
         };
         protected_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), true);
     });
-    protected_out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut protected_out);
     assert!(protected_nav.is_none());
     assert!(page.stage_pending.is_some() && page.stage_review.is_none());
     assert!(
@@ -2659,7 +2675,7 @@ async fn d0411_stage_review_transition_and_protected_frame_always_request_repain
         };
         collect_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
     });
-    collect_out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut collect_out);
     assert!(matches!(collect_nav, Some(Navigation::Focus(target)) if target == CANCEL));
     assert!(page.stage_review.is_some() && page.stage_pending.is_none());
     assert!(
@@ -2711,8 +2727,7 @@ fn w52_stage_error_paint(page: &Management, expected: Option<&str>, scale: f32) 
         assert!(page.show_detail_content(&mut rows, catalog, selected, None).is_none());
         assert!(rows.focus.focused().is_some(), "real Refresh row retains its focus");
     });
-    // This synthetic frame has no texture renderer.
-    out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut out);
     let refresh = ctx.read_response(target).expect("real Refresh interaction").rect;
     assert!(refresh.is_positive() && viewport.contains_rect(refresh));
     let digest = controls::message(Notice::StageFailed(StageFailure::DigestMismatch)).unwrap();
@@ -2813,7 +2828,7 @@ async fn w52_detail_stage_error_uninstall_auto_return_once_and_scope_cancellatio
             nav = result;
         }
     });
-    out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut out);
     assert!(matches!(nav, Some(Navigation::Back)));
     assert!(page.detail_stage_restore_on_back);
     assert!(page.back(&mut section));
@@ -2914,7 +2929,7 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
         };
         assert!(page.show_unconfirmed_stage(&mut rows, ui.ctx(), false).is_none());
     });
-    active_out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut active_out);
     assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
     assert!(
         active_out.viewport_output.values().any(|v| v.repaint_delay <= STAGE_VERIFY_POLL_REPAINT),
@@ -2933,7 +2948,7 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
         };
         done_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
     });
-    done_out.textures_delta.clear();
+    ctx.textures.borrow_mut().finish(&mut done_out);
     assert!(matches!(done_nav, Some(Navigation::Focus(target)) if target == BACK));
     assert!(page.stage_pending.is_none());
     assert_eq!(page.notice, Notice::StageFailed(StageFailure::Other));
