@@ -2129,6 +2129,7 @@ impl GyroBehaviorMode{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerCurvePreset {
+    Inherit,
     #[default]
     Linear,
     Relaxed,
@@ -2877,6 +2878,8 @@ pub struct GameControllerRuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stick_deadzone_override_pct: Option<u8>,
     pub trigger_curve: TriggerCurvePreset,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub trigger_curve_override: Option<TriggerCurvePreset>,
     /// Per-title extended inputs; old documents retain their previous behavior.
     pub extended_buttons_enabled: bool,
     pub back_paddles: BackPaddleBindings,
@@ -2896,6 +2899,7 @@ impl Default for GameControllerRuntimeConfig {
             stick_deadzone_pct: 10,
             stick_deadzone_override_pct: None,
             trigger_curve: TriggerCurvePreset::Linear,
+            trigger_curve_override: None,
             extended_buttons_enabled: true,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
@@ -2942,6 +2946,11 @@ impl GameControllerRuntimeConfig {
     /// Clamped radial stick deadzone in `0.0..=0.50`.
     pub fn stick_deadzone_f32(&self) -> f32 {
         f32::from(self.stick_deadzone_pct.min(50)) / 100.0
+    }
+
+    pub(crate) fn effective_trigger_curve(&self, sparse:bool) -> Option<TriggerCurvePreset> {
+        self.trigger_curve_override.or_else(|| (!sparse).then_some(self.trigger_curve))
+            .filter(|v| *v != TriggerCurvePreset::Inherit)
     }
 
     fn effective_stick_deadzone(&self, action_only: bool) -> Option<f32> {
@@ -3244,21 +3253,22 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
 /// stick-only override must not materialize a trigger, gyro or rear mapping.
 /// The separate stick value is valid only for the current activation.
 pub(crate) fn game_controller_config_with_deadzone(app_id: AppId)
-    -> (Option<GameControllerRuntimeConfig>, Option<f32>)
+    -> (Option<GameControllerRuntimeConfig>, Option<f32>, Option<TriggerCurvePreset>)
 {
     if app_id == 0 {
-        return (None, None);
+        return (None, None, None);
     }
     let epoch = ACTIVE_ACTIVATION.load(Acquire);
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
-    if !guard.verified_current() { return (None, None); }
+    if !guard.verified_current() { return (None, None, None); }
     let action_only = guard.action_only_games.contains(&app_id);
-    let Some(saved) = guard.store.games.get(&app_id) else { return (None, None); };
+    let Some(saved) = guard.store.games.get(&app_id) else { return (None, None, None); };
     let current = active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch;
     let deadzone = current.then(|| saved.effective_stick_deadzone(action_only)).flatten();
-    if action_only { return (None, deadzone); }
+    let curve=current.then(||saved.effective_trigger_curve(action_only)).flatten();
+    if action_only { return (None, deadzone,curve); }
     let mut config = saved.with_rear_scope(app_id, None);
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
@@ -3266,7 +3276,7 @@ pub(crate) fn game_controller_config_with_deadzone(app_id: AppId)
     if current {
         guard.paddle_poll = Some((app_id, epoch, Instant::now()));
     }
-    (Some(config), deadzone)
+    (Some(config), deadzone,curve)
 }
 
 /// Current scoped SDL handoff, not a physical button or receiver receipt. Use
@@ -6249,4 +6259,17 @@ fn w52_stick_ring_wire_slots_preserve_old_sparse_bindings_and_scoped_commands(){
     assert!(NativeBindingGroup::set(42,&mut groups,&scope,S::LeftStickRing,None));
     assert!(NativeBindingGroup::set_commands(42,&mut groups,&scope,S::RightStickRing,NativeCommandEdit::Inherit));
     assert_eq!(groups,old);
+}
+
+#[cfg(test)]
+#[test]
+fn m29ye_trigger_only_curve_produces_no_unrelated_stick_override(){
+    use TriggerCurvePreset::*;
+    let cfg:GameControllerRuntimeConfig=serde_json::from_str(r#"{"active_action_set":2,"trigger_curve_override":"linear"}"#).unwrap();
+    assert_eq!(cfg.effective_trigger_curve(true),Some(Linear));assert_eq!(cfg.effective_stick_deadzone(true),None);
+    let legacy:GameControllerRuntimeConfig=serde_json::from_str(r#"{"stick_deadzone_pct":25,"trigger_curve":"relaxed"}"#).unwrap();
+    assert_eq!(legacy.effective_trigger_curve(false),Some(Relaxed));
+    let inherited=GameControllerRuntimeConfig{trigger_curve_override:Some(Inherit),..legacy};
+    assert_eq!(inherited.effective_trigger_curve(false),None);
+    assert_eq!(inherited.effective_stick_deadzone(false),Some(0.25));
 }

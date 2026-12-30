@@ -123,6 +123,7 @@ impl GyroBehaviorMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum TriggerCurvePreset {
+    Inherit,
     #[default]
     Linear,
     Relaxed,
@@ -131,8 +132,10 @@ enum TriggerCurvePreset {
 }
 
 impl TriggerCurvePreset {
+    const CHOICES:[Self;5]=[Self::Inherit,Self::Linear,Self::Relaxed,Self::Aggressive,Self::HairTrigger];
     const fn next(self) -> Self {
         match self {
+            Self::Inherit => Self::Linear,
             Self::Linear => Self::Relaxed,
             Self::Relaxed => Self::Aggressive,
             Self::Aggressive => Self::HairTrigger,
@@ -142,6 +145,7 @@ impl TriggerCurvePreset {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Inherit => t!("Inherit"),
             Self::Linear => t!("Linear"),
             Self::Relaxed => t!("Relaxed"),
             Self::Aggressive => t!("Aggressive"),
@@ -278,6 +282,8 @@ struct GameControllerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stick_deadzone_override_pct: Option<u8>,
     trigger_curve: TriggerCurvePreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_curve_override: Option<TriggerCurvePreset>,
     back_paddles: BackPaddleBindings,
     r5_program: Option<R5Program>,
     #[serde(default, skip_serializing_if="rear_programs_empty")]
@@ -304,6 +310,7 @@ impl Default for GameControllerConfig {
             stick_deadzone_pct: 10,
             stick_deadzone_override_pct: None,
             trigger_curve: TriggerCurvePreset::Linear,
+            trigger_curve_override: None,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
             rear_programs: RearPrograms::default(),
@@ -1731,8 +1738,34 @@ fn saved_trigger_curve_label(app: AppId) -> String {
         return t!("Unavailable").into();
     };
     if store.readback_failed { return t!("Unavailable").into(); }
-    store.games.get(&app).filter(|cfg| !cfg.action_set_only)
-        .map_or_else(|| t!("Inherit"), |cfg| cfg.trigger_curve.label()).into()
+    shown_curve(store.games.get(&app)).label().into()
+}
+
+fn shown_curve(cfg: Option<&GameControllerConfig>) -> TriggerCurvePreset {
+    cfg.and_then(|c| c.trigger_curve_override.or_else(|| (!c.action_set_only).then_some(c.trigger_curve)))
+        .unwrap_or(TriggerCurvePreset::Inherit)
+}
+
+fn curve_edit(store:&GameControllerConfigStore,app:AppId,expected:&GameControllerConfig,
+    shown:TriggerCurvePreset,pick:TriggerCurvePreset)->Option<GameControllerConfigStore> {
+    if app==0 || store.readback_failed || &store.get(app)!=expected || shown_curve(store.games.get(&app))!=shown {return None;}
+    let mut next=store.clone();
+    if shown==pick {return Some(next);}
+    let mut cfg=expected.clone();
+    if !store.games.contains_key(&app) {cfg.action_set_only=true;}
+    // An explicit Inherit shadows, but does not reinterpret or erase, an old full record.
+    cfg.trigger_curve_override=if cfg.action_set_only && pick==TriggerCurvePreset::Inherit {None}else{Some(pick)};
+    next.set(app,cfg).then_some(next)
+}
+
+fn save_curve(app:AppId,expected:&GameControllerConfig,shown:TriggerCurvePreset,pick:TriggerCurvePreset)->bool {
+    let Ok(mut store)=controller_config_store().try_lock() else{return false;};
+    let Some(next)=curve_edit(&store,app,expected,shown,pick) else{return false;};
+    let path=controller_config_path();
+    if next==*store{return read_controller_config_strict(&path).is_ok_and(|observed|observed==*store);}
+    if commit_controller_config_at(&path,&store,&next).is_err(){store.readback_failed=true;return false;}
+    *store=next;
+    shown_curve(store.games.get(&app))==pick
 }
 
 fn save_stick_deadzone(app: AppId, expected: &GameControllerConfig,
@@ -2082,7 +2115,7 @@ fn build_steam_controller_spec(
         ControllerBindingSection::Triggers,
         "LT/RT",
         t!("Trigger response curve"),
-        cfg.trigger_curve.label(),
+        shown_curve(Some(&cfg)).label(),
         Some(t!("Cycle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Triggers, SteamRowAction::CycleTriggerCurve));
@@ -2987,7 +3020,7 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TriggerAnalog(TriggerField,[bool;2]),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TriggerAnalog(TriggerField,client::pads::NativeTriggerProof),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
     fn menu(self)->Option<NativeMenuPage>{
@@ -3421,10 +3454,14 @@ fn native_saved_program<'a>(cfg:&'a GameControllerConfig,identity:Option<&serde_
     cfg.native_bindings.iter().find(|g|&g.scope==scope)?.commands.get(&source)
 }
 fn save_native_target(app:AppId,expected:&GameControllerConfig,identity:&serde_json::Value,source:NativeSource,
-    target:Option<NativeTarget>)->bool{
-    save_native_edit(app,expected,|groups|NativeBindingGroup::set(app,groups,identity,source,target))
+    target:Option<NativeTarget>,current:impl Fn()->bool)->bool{
+    save_native_edit_guarded(app,expected,|groups|NativeBindingGroup::set(app,groups,identity,source,target),current)
 }
 fn save_native_edit(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&mut Vec<NativeBindingGroup>)->bool)->bool{
+    save_native_edit_guarded(app,expected,edit,||true)
+}
+fn save_native_edit_guarded(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&mut Vec<NativeBindingGroup>)->bool,current:impl Fn()->bool)->bool{
+    if !current(){return false;}
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
     if store.get(app)!=*expected {return false;}
     let mut cfg=expected.clone();
@@ -3437,7 +3474,7 @@ fn save_native_edit(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&m
     let mut next=store.clone();
     if !next.set(app,cfg){return false;}
     let path=controller_config_path();
-    if commit_controller_config_at(&path,&store,&next).is_err(){return false;}
+    if commit_controller_config_guarded_at(&path,&store,&next,current).is_err(){return false;}
     if !NativeBindingGroup::readback(&path,app,&next.games[&app].native_bindings) {
         // Restore only our exact write; never clobber another editor's change.
         let _rollback=commit_controller_config_at(&path,&next,&store);
@@ -3570,7 +3607,20 @@ fn device_selection_rows(snap: &client::DetectionSnapshot, gyro: bool) -> Vec<(N
 fn axis_pad_capable(endpoint:&NativeEndpoint)->bool{
     client::pads::native_touch_capabilities(endpoint).is_some_and(|caps|caps.paired&&caps.contact[1])
 }
+fn digital_trigger_side(source: NativeSource) -> Option<usize> {
+    match source {
+        NativeSource::LtFull | NativeSource::LtSoft => Some(0),
+        NativeSource::RtFull | NativeSource::RtSoft => Some(1),
+        _ => None,
+    }
+}
+fn digital_source_current(source: NativeSource, caps: Option<[bool; 2]>) -> bool {
+    digital_trigger_side(source).is_none_or(|i| caps.is_some_and(|v| v[i]))
+}
 fn native_touch_source_current(endpoint:Option<&NativeEndpoint>,source:NativeSource)->bool{
+    if client::STANDALONE_ARM && digital_trigger_side(source).is_some() {
+        return digital_source_current(source, endpoint.and_then(client::pads::native_trigger_capabilities));
+    }
     if source.is_stick_ring(){return endpoint.is_some();}
     if (source as u8)<8{return true;}
     if !client::STANDALONE_ARM{return !source.is_single_pad();}
@@ -3633,7 +3683,7 @@ impl ConfigReview {
             }
             let shown = axis_controls::deadzone_readback(&store, scope.game);
             if shown == DeadzoneReadback::Unavailable { return None; }
-            let trigger_committed = store.games.get(&scope.game).is_some_and(|cfg| !cfg.action_set_only);
+            let trigger_committed = shown_curve(store.games.get(&scope.game)) != TriggerCurvePreset::Inherit;
             (store.get(scope.game), shown, trigger_committed)
         } else {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
@@ -3677,7 +3727,9 @@ impl ConfigReview {
             }
             ReviewKind::TriggerAnalog(field,caps)=>{
                 let Some(ticket)=self.axis_ticket.as_ref()else{return (field.title(),vec![],usize::MAX);};
-                let (labels,index)=field.options(ticket.tuning,caps);(field.title(),labels,index)
+                let rows=field.checked_choices(ticket.tuning,caps);
+                let index=rows.iter().position(|(_,t)|*t==ticket.tuning).unwrap_or(usize::MAX);
+                (field.title(),rows.into_iter().map(|(label,_)|label).collect(),index)
             }
             ReviewKind::TouchMode(side)=>{
                 let modes=touch_mode_choices(side);
@@ -3691,9 +3743,10 @@ impl ConfigReview {
                     picked.and_then(|mode|NATIVE_DPAD_CHOICES.iter().position(|&v|v==mode)).unwrap_or(usize::MAX))
             }
             ReviewKind::Trigger=>{
-                let vals=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger];
+                let vals=TriggerCurvePreset::CHOICES;
+                let current=if self.trigger_committed{shown_curve(Some(c))}else{TriggerCurvePreset::Inherit};
                 (t!("Trigger response curve"),vals.iter().map(|v|v.label().into()).collect(),
-                    if self.trigger_committed { vals.iter().position(|v|*v==c.trigger_curve).unwrap_or(usize::MAX) } else { usize::MAX })
+                    vals.iter().position(|v|*v==current).unwrap_or(usize::MAX))
             }
             ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),self.deadzone.selected()),
             ReviewKind::Gyro=>{
@@ -3813,7 +3866,8 @@ impl ConfigReview {
             || client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)!=self.document
             || native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity)
         {return false;}
-        save_native_edit(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit))
+        save_native_edit_guarded(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit),
+            ||native_touch_source_current(self.endpoint.as_ref(),source))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3843,7 +3897,7 @@ impl ConfigReview {
             if !native_touch_source_current(self.endpoint.as_ref(),source){return false;}
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
                 native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
-            return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
+            return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied(),||native_touch_source_current(self.endpoint.as_ref(),source));
         }
         if let ReviewKind::Axis(field)=self.kind{
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
@@ -3861,9 +3915,10 @@ impl ConfigReview {
         if let ReviewKind::TriggerAnalog(field,caps)=self.kind{
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
-            if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps){return false;}
-            let Some(next)=field.next(ticket.tuning,caps,index)else{return false;};
-            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
+            if client::pads::native_trigger_proof(&ticket.endpoint)!=Some(caps){return false;}
+            let Some((_,next))=field.checked_choices(ticket.tuning,caps).get(index).cloned()else{return false;};
+            return scoped_axis_tuning_guarded_write(bp,ui,f,scope.game,selected,ticket,next,||
+                client::pads::native_trigger_proof(&ticket.endpoint)==Some(caps));
         }
         if let ReviewKind::TouchMode(side)=self.kind{
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
@@ -3907,11 +3962,12 @@ impl ConfigReview {
             if self.native_epochs != (f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) { return false; }
             return save_stick_deadzone(scope.game,&self.expected,self.deadzone,STICK_DEADZONES[index]);
         }
-        if self.kind == ReviewKind::Trigger && self.expected.action_set_only && !self.trigger_committed
-            && [TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index] == self.expected.trigger_curve
-        { return false; } // No actual legacy curve override would be written.
+        if self.kind==ReviewKind::Trigger {
+            if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
+            let shown=if self.trigger_committed{shown_curve(Some(&self.expected))}else{TriggerCurvePreset::Inherit};
+            return TriggerCurvePreset::CHOICES.get(index).is_some_and(|&pick|save_curve(scope.game,&self.expected,shown,pick));
+        }
         update_controller_config(scope.game,&self.expected,|cfg|match self.kind {
-            ReviewKind::Trigger=>cfg.trigger_curve=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index],
             ReviewKind::Gyro=>cfg.gyro_behavior=GyroBehaviorMode::CHOICES[index],
             ReviewKind::Paddle(slot)=>{if let Some(v)=[&mut cfg.back_paddles.l4,&mut cfg.back_paddles.r4,&mut cfg.back_paddles.l5,&mut cfg.back_paddles.r5].get_mut(slot){**v=PADDLE_ACTIONS[index].into();}},
             _=>{},
@@ -4439,6 +4495,8 @@ pub(in crate::bigpicture) struct Picker {
     command_draft:Option<command_editor::Draft>,
     virtual_menu_confirm: Option<VirtualMenuConfirm>,
     overview_axis_proposal:Option<usize>,
+    trigger_draft:Option<usize>,
+    trigger_neutral:bool,
     stick_gear:Option<(Visit,NativeEndpoint,NativeStickSide)>,
     native_view_cache:Option<NativeViewCache>,
     native_endpoint:Option<NativeEndpoint>,
@@ -4836,11 +4894,11 @@ impl Picker {
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
     }
-    fn open_trigger_review(&mut self,field:TriggerField,caps:[bool;2],origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
+    fn open_trigger_review(&mut self,field:TriggerField,caps:client::pads::NativeTriggerProof,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
         if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
         let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
         if axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){self.record_controller_save(false);return;}
-        if !field.supported(caps) || client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps){self.record_controller_save(false);return;}
+        if !field.supported(caps.caps) || client::pads::native_trigger_proof(&ticket.endpoint)!=Some(caps){self.record_controller_save(false);return;}
         let Some(mut review)=ConfigReview::capture(ReviewKind::TriggerAnalog(field,caps),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
@@ -5205,7 +5263,7 @@ impl Picker {
             self.private_set_return = None;
             self.private_set_status = None;
         }
-        if view != View::ConfigChoice { self.overview_axis_proposal=None; self.command_draft=None; }
+        if view != View::ConfigChoice { self.trigger_draft=None;self.trigger_neutral=false;self.overview_axis_proposal=None; self.command_draft=None; }
         if matches!(view, View::Browse | View::Closed) {
             self.catalog_search = CatalogSearch::default();
         }
@@ -7377,13 +7435,15 @@ fn draw_steam_configurator_editor(
     let native_selected=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
     let endpoint_available=native_selected.is_some();
     let native_touch_caps=native_selected.as_ref().and_then(client::pads::native_touch_capabilities);
+    let digital_caps=(active_tab==Tab::Triggers).then(||native_selected.as_ref().and_then(client::pads::native_trigger_capabilities)).flatten();
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
         // Generic single-surface rows intentionally have no side glyph:
         // the painter exposes only left/right pad icons.
         let icon=(!source.is_single_pad() && !source.is_stick_ring()).then_some(ic);
-        let unsupported=client::STANDALONE_ARM && active_tab==Tab::Trackpads
-            && !native_touch_caps.is_some_and(|caps|caps.supports(source));
+        let unsupported=client::STANDALONE_ARM && ((active_tab==Tab::Trackpads
+            && !native_touch_caps.is_some_and(|caps|caps.supports(source)))
+            || (active_tab==Tab::Triggers && !digital_source_current(source,digital_caps)));
         let ring_unavailable=source.is_stick_ring() && (!endpoint_available
             || native_identity.as_ref().and_then(|s|s.get("scope_version")).and_then(|v|v.as_u64())!=Some(2));
         if unsupported || ring_unavailable || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
@@ -7394,7 +7454,13 @@ fn draw_steam_configurator_editor(
             for key in [row_key("igear",index),row_key("iprim",index)]{
                 if bp.focus.current==Some(key){bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;}
             }
-            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,reason,false,State::Disabled,State::Disabled);
+            let old=if unsupported && digital_trigger_side(source).is_some() && native_identity.is_some() {
+                let p=native_saved_program(cfg,native_identity.as_ref(),source);
+                let t=native_saved_target(cfg,native_identity.as_ref(),source);
+                (p.is_some() || t.is_some()).then(||format!("{} · {} ({})",
+                    axis_controls::command_label(source,t,p),t!("Read-only"),reason))
+            }else{None};
+            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,old.as_deref().unwrap_or(reason),false,State::Disabled,State::Disabled);
             *y+=card_h+card_gap;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
@@ -7667,12 +7733,14 @@ fn draw_steam_configurator_editor(
                 // These are the actual independent analog source and range
                 // for this exact scoped controller, not digital command edits.
                 let tuning=axis_state.tuning.filter(|_|native_identity.is_some() && endpoint_available);
-                let caps=native_selected.as_ref().and_then(client::pads::native_trigger_capabilities).unwrap_or([false;2]);
+                let trigger_proof=native_selected.as_ref().and_then(client::pads::native_trigger_proof);
+                let caps=trigger_proof.map_or([false;2],|p|p.caps);
                 for (n,field) in TriggerField::fields(group.right).into_iter().enumerate() {
                     let index=20+side*3+n;
                     let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
                     let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
-                    let enabled=tuning.is_some() && axis_state.proof.is_some() && field.supported(caps);
+                    let enabled=tuning.is_some() && axis_state.proof.is_some() && field.supported(caps)
+                        && (!field.range_field() || trigger_proof.is_some_and(|p|p.ranges[usize::from(field.right())].is_some()));
                     let row_id=row_key("drop",index);
                     if !enabled && bp.focus.current==Some(row_id){
                         bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
@@ -7681,7 +7749,7 @@ fn draw_steam_configurator_editor(
                     let focused=hit.as_ref().is_some_and(|h|h.focused);
                     if focused {bp.focus.hide_ring();}
                     let value=if !field.supported(caps){t!("Unavailable").into()}
-                        else{tuning.map_or_else(||axis_state.reason(AxisField::StickGain).into(),|t|field.current(t))};
+                        else{tuning.zip(trigger_proof).map_or_else(||axis_state.reason(AxisField::StickGain).into(),|(t,p)|field.saved_effective(t,p))};
                     if !enabled && matches!(field,TriggerField::Output(_)) {
                         axis_controls::paint_trigger_axis(&body_painter,card,cs,group.axis,false,f.t.text_dim);
                     }else{
@@ -7691,7 +7759,8 @@ fn draw_steam_configurator_editor(
                     y+=card_h+card_gap;
                     if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
                         && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
-                        picker.open_trigger_review(field,caps,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
+                        let Some(trigger_proof)=trigger_proof else{continue;};
+                        picker.open_trigger_review(field,trigger_proof,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
                         ui.ctx().request_repaint();return view.height();
                     }
                 }
@@ -10366,6 +10435,12 @@ fn scoped_axis_tuning_read_domain(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
 }
 pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
+    scoped_axis_tuning_guarded_write(bp,ui,f,id,selected,ticket,next,||true)
+}
+#[allow(clippy::too_many_arguments)]
+fn scoped_axis_tuning_guarded_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning,proof:impl Fn()->bool)->bool{
+    if !proof(){return false;}
     // Re-read the caller's CURRENT endpoint selection, not the old ticket's
     // selected device; a user selecting B while A's review is open revokes A.
     let Some(mut current)=scoped_axis_tuning_read_domain(bp,ui,f,id,selected,ticket.gyro)else{return false;};
@@ -10383,7 +10458,7 @@ pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id
     let mut candidate=store.clone();
     if !candidate.set(id,cfg){return false;}
     let path=controller_config_path();
-    if commit_controller_config_at(&path,&store,&candidate).is_err(){return false;}
+    if commit_controller_config_guarded_at(&path,&store,&candidate,proof).is_err(){return false;}
     if !NativeAxisGroup::readback(&path,id,&candidate.games[&id].native_axes){
         let _=commit_controller_config_at(&path,&candidate,&store);return false;
     }
@@ -11535,7 +11610,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             return Some(f.view.height());
         }
         if let Some(review)=picker.config_review.as_ref() {
-            if client::STANDALONE_ARM && matches!(review.kind,ReviewKind::Native(source,_) if (source as u8)>=8
+            if client::STANDALONE_ARM && matches!(review.kind,ReviewKind::Native(source,_) if ((source as u8)>=8 || digital_trigger_side(source).is_some())
                 && !native_touch_source_current(review.endpoint.as_ref(),source)){
                 picker.back();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
             }
@@ -11547,13 +11622,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let current=review.axis_ticket.as_ref().is_some_and(|ticket|
                     observed.as_ref()==Some(&ticket.endpoint) && (!pad_required||axis_pad_capable(&ticket.endpoint))
                     && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
-                    && (!matches!(review.kind,ReviewKind::TriggerAnalog(_,caps) if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps)))
+                    && (!matches!(review.kind,ReviewKind::TriggerAnalog(_,caps) if client::pads::native_trigger_proof(&ticket.endpoint)!=Some(caps)))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
                     && (!matches!(review.kind,ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..))
                         || controller_config(id)==ticket.expected)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
-                if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
+                if !current{picker.back();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
             }
             let is_native_gyro = client::STANDALONE_ARM && review.kind == ReviewKind::Gyro;
             if is_native_gyro {
@@ -11590,6 +11665,90 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 ui.ctx().request_repaint();
                 bp.settings.layout = picker;
                 return Some(f.view.height());
+            }
+            if let ReviewKind::TriggerAnalog(field,proof)=review.kind && field.range_field() {
+                let Some(ticket)=review.axis_ticket.as_ref() else {
+                    picker.back();bp.settings.layout=picker;return Some(f.view.height());
+                };
+                if !axis_review_surface_ready(bp,ui) || !command_editor::raw_input_live(ui) {
+                    picker.back();bp.focus.take_press();bp.focus.moved=true;
+                    bp.settings.layout=picker;ui.ctx().request_repaint();return Some(f.view.height());
+                }
+                let rows=field.checked_choices(ticket.tuning,proof);
+                let shown=rows.iter().position(|(_,tuning)|*tuning==ticket.tuning);
+                let idx=picker.trigger_draft.or(shown);
+                let proposed=idx.and_then(|i|rows.get(i)).map(|(_,t)|*t);
+                let owner=Id::unique(("trigger-range-draft",scope.owner,id,scope.opened,epoch));
+                use crate::bigpicture::focus::Dir;
+                let slider=owner.with("track");
+                let actual=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+                let armed=picker.trigger_neutral && actual && !first_view_frame;
+                if !armed {
+                    bp.focus.take_press();
+                    if actual && command_editor::raw_neutral(ui,pad_neutral).0 {picker.trigger_neutral=true;}
+                }
+                let scale=s.min(f.view.width()/600.0).min(f.view.height()/350.0);
+                if !scale.is_finite() || scale<=0.0 {picker.back();bp.settings.layout=picker;return Some(f.view.height());}
+                let card=Rect::from_center_size(f.view.center(),vec2(570.0,310.0)*scale);
+                let shell=primitives::sp_modal_shell(ui,f.view,card,1.0,Some(&field.choice_title()),scale);
+                let inner=shell.content_rect.shrink(12.0*scale);
+                let p=ui.painter().with_clip_rect(inner);
+                let caption=format!("{}: {}  →  {}",t!("Saved"),field.saved_effective(ticket.tuning,proof),
+                    proposed.map_or_else(||t!("Unavailable").into(),|v|field.saved_effective(v,proof)));
+                paint::wrapped(&p,inner.min,&caption,w::font(17.0*scale),f.t.text,inner.width(),3);
+                let track=Rect::from_min_size(pos2(inner.left(),inner.center().y-23.0*scale),vec2(inner.width(),46.0*scale));
+                let line=track.shrink2(vec2(12.0*scale,0.0));
+                let options:Vec<_>=rows.iter().filter_map(|(_,t)|field.pct(*t)).collect();
+                let domain=options.first().copied().zip(options.last().copied());
+                let inherited=rows.iter().position(|(_,v)|field.pct(*v).is_none());
+                let current=proposed.and_then(|v|field.pct(v)).or_else(||{
+                    let o=ticket.tuning.triggers()[usize::from(field.right())];
+                    let (a,b)=proof.ranges[usize::from(field.right())]?.effective(o)?;
+                    Some(((if matches!(field,TriggerField::Start(_)){a}else{b})*100.0).round() as u8)
+                });
+                if let Some((lo,hi))=domain {
+                    if bp.focus.current.is_none() || first_view_frame {bp.focus.current=Some(slider);}
+                    bp.focus.mark_steppable(slider);
+                    let hit=bp.focus.item(ui,slider,track,Rect::NOTHING,Place::Page);
+                    let value=current.unwrap_or(lo).clamp(lo,hi);
+                    let frac=f32::from(value-lo)/f32::from((hi-lo).max(1));
+                    p.line_segment([line.left_center(),line.right_center()],egui::Stroke::new(4.0*scale,f.t.text_dim));
+                    p.circle_filled(pos2(line.left()+frac*line.width(),line.center().y),
+                        (if hit.focused{8.0}else{6.0})*scale,f.t.text);
+                    if armed && bp.focus.direction_source_id()==Some(slider) {
+                        let step=match bp.focus.last_dir{Some(Dir::Left)=>-1,Some(Dir::Right)=>1,_=>0};
+                        if step!=0 {bp.focus.redirect_direction(slider);
+                            picker.trigger_draft=field.nearest(&rows,(i32::from(value)+step).clamp(i32::from(lo),i32::from(hi)) as u8);}
+                    }
+                    let drag=ui.interact(track,slider.with("drag"),egui::Sense::click_and_drag());
+                    if armed && ui.clip_rect().contains_rect(track) && (drag.dragged()||drag.clicked())
+                        && let Some(pos)=drag.interact_pointer_pos(){
+                        picker.trigger_draft=field.at_x(&rows,lo,hi,line.left(),line.right(),pos.x);
+                        bp.focus.current=Some(slider);
+                    }
+                }
+                let gap=8.0*scale;
+                let width=(inner.width()-2.0*gap)/3.0;
+                let bottom=Rect::from_min_size(pos2(inner.left(),inner.bottom()-46.0*scale),vec2(width,46.0*scale));
+                let mut button=|key:&str,n:f32,label:&str|{
+                    let rect=bottom.translate(vec2(n*(width+gap),0.0));
+                    let hit=primitives::sp_button(ui,&mut bp.focus,owner.with(key),rect,f.view,None,label,
+                        primitives::SpButtonKind::Neutral,None,scale);
+                    ready && armed && hit.activated && ui.clip_rect().contains_rect(rect)
+                };
+                if button("inherit",0.0,t!("Inherit")){picker.trigger_draft=inherited;}
+                let confirm=button("confirm",1.0,t!("Confirm"));
+                let cancel=button("cancel",2.0,t!("Cancel")) || shell.dismissed_outside
+                    || ui.input(|i|i.key_pressed(egui::Key::Escape));
+                if cancel {picker.back();bp.focus.take_press();}
+                else if confirm && let Some(index)=picker.trigger_draft.or(shown){
+                    let current=editor_input_roster(&client::poll_controllers());
+                    let apply=||picker.apply_roster_current(current.as_ref())
+                        && review.apply(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref(),index,None);
+                    let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
+                    picker.record_controller_save(ok);picker.back();
+                }
+                ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
             let side_title=match review.kind {
@@ -13367,7 +13526,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         rect(y),
                         icons::SLIDERS,
                         t!("Trigger response curve"),
-                        cfg.trigger_curve.label(),
+                        shown_curve(Some(&cfg)).label(),
                     );
                     y += step;
                     if ready && trigger_hit.activated {
@@ -17955,5 +18114,91 @@ mod m29e_command_recall_tests {
             assert!(picker.rear_menu_return == Some(child));
             assert_eq!(picker.gap9_menu_row, expected_slot);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29ye_trigger_digital_cards_and_open_draft_require_current_physical_side() {
+    for src in [NativeSource::RtFull,NativeSource::RtSoft] {
+        assert!(digital_source_current(src,Some([false,true])));
+        assert!(!digital_source_current(src,Some([true,false])));
+        assert!(!digital_source_current(src,None));
+    }
+    for src in [NativeSource::LtFull,NativeSource::LtSoft] {
+        assert!(digital_source_current(src,Some([true,false])));
+        assert!(!digital_source_current(src,Some([false,true])));
+    }
+    // Keep the same endpoint/document and lose only RT between activation and publish.
+    // This exercises the same staged write guard used by direct bindings and commands.
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("synthetic-trigger-command.json");
+    let identity=serde_json::json!({"game":42,"account":7,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64)});
+    let empty=GameControllerConfigStore::default();
+    let propose=|base:&GameControllerConfigStore,source,target|{
+        let mut cfg=base.get(42);cfg.action_set_only=true;
+        assert!(NativeBindingGroup::set(42,&mut cfg.native_bindings,&identity,source,target));
+        let mut next=base.clone();assert!(next.set(42,cfg));next
+    };
+    let before=propose(&empty,NativeSource::RtFull,Some(NativeTarget::B));
+    commit_controller_config_at(&path,&empty,&before).unwrap();
+    let bytes=std::fs::read(&path).unwrap();
+    let clear_rt=propose(&before,NativeSource::RtFull,None);
+    let before_stage=std::cell::Cell::new(true);
+    assert!(commit_controller_config_guarded_at(&path,&before,&clear_rt,||
+        digital_source_current(NativeSource::RtFull,Some([true,before_stage.replace(false)]))).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    let left=propose(&before,NativeSource::LtSoft,Some(NativeTarget::B));
+    commit_controller_config_guarded_at(&path,&before,&left,||
+        digital_source_current(NativeSource::LtSoft,Some([true,false]))).unwrap();
+    let cfg=read_controller_config_strict(&path).unwrap().get(42);
+    assert_eq!(native_saved_target(&cfg,Some(&identity),NativeSource::RtFull),Some(NativeTarget::B));
+    assert_eq!(native_saved_target(&cfg,Some(&identity),NativeSource::LtSoft),Some(NativeTarget::B));
+}
+
+#[cfg(test)]
+#[test]
+fn m29ye_trigger_curve_override_roundtrip_preserves_unrelated_inheritance(){
+    use TriggerCurvePreset::*;
+    for mode in 0..3{
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("synthetic-trigger-curve.json");
+        let app=42;
+        let mut original=GameControllerConfigStore::default();
+        if mode!=0 {
+            let mut c=GameControllerConfig::default();
+            c.action_set_only=mode==1;
+            c.active_action_set=2;
+            if mode==2{c.trigger_curve=Relaxed;c.stick_deadzone_pct=25;}
+            original.set(app,c);
+        }
+        save_controller_config_to_path(&path,&original).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let shown=shown_curve(original.games.get(&app));
+        assert_eq!(shown,if mode==2{Relaxed}else{Inherit});
+        let proposed=curve_edit(&original,app,&original.get(app),shown,Linear).unwrap();
+        // Creating or cancelling a proposal performs no persistence.
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        commit_controller_config_at(&path,&original,&proposed).unwrap();
+        let explicit=read_controller_config_strict(&path).unwrap();
+        assert_eq!(shown_curve(explicit.games.get(&app)),Linear);
+        assert!(curve_edit(&explicit,app,&original.get(app),shown,Aggressive).is_none());
+        let aggressive=curve_edit(&explicit,app,&explicit.get(app),Linear,Aggressive).unwrap();
+        commit_controller_config_at(&path,&explicit,&aggressive).unwrap();
+        let bytes:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let e=&bytes["games"]["42"];
+        assert_eq!(e["trigger_curve_override"],"aggressive");
+        if mode!=2 {
+            assert_eq!(e["action_set_only"],true);
+            assert!(e.get("stick_deadzone_pct").is_none()&&e.get("trigger_curve").is_none());
+        }else{
+            assert_eq!(e["stick_deadzone_pct"],25);assert_eq!(e["trigger_curve"],"relaxed");
+        }
+        let inherited=curve_edit(&aggressive,app,&aggressive.get(app),Aggressive,Inherit).unwrap();
+        commit_controller_config_at(&path,&aggressive,&inherited).unwrap();
+        let final_store=read_controller_config_strict(&path).unwrap();
+        assert_eq!(shown_curve(final_store.games.get(&app)),Inherit);
+        assert_eq!(final_store.get(app).active_action_set,original.get(app).active_action_set);
+        assert_eq!(final_store.get(app).stick_deadzone_pct,original.get(app).stick_deadzone_pct);
     }
 }
