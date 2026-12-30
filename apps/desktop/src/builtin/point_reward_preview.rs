@@ -1,9 +1,9 @@
 //! Read-only Points Shop reward detail. No purchase/redeem commands.
 use super::{fmt_points, kind_name, shop_url};
-use egui::{Align, CornerRadius, Rect, Ui, vec2};
+use egui::{Align, Align2, CornerRadius, Rect, Ui, vec2};
 use i18n::t;
 use model::PointRewardReadback;
-use store::points::{RewardItem,RewardKey,class};
+use store::points::{RewardItem,RewardKey,SaleWindow,class};
 use ui::{Theme,icons,widgets as w};
 
 pub(super) struct Preview {
@@ -37,6 +37,10 @@ enum RewardArt {
 
 pub(super) fn is_customization_reward(item: &RewardItem) -> bool {
     matches!(item.class, class::KEYBOARD | class::STARTUP_MOVIE | class::AVATAR)
+}
+
+fn full_art_reward(item: &RewardItem) -> bool {
+    matches!(item.class, class::BACKGROUND | class::MINI_BACKGROUND | class::AVATAR_FRAME)
 }
 
 // Ask the loader for this listing's current source only. Never retain a
@@ -77,7 +81,13 @@ pub(super) fn paint_art(
     let state = current_art(item, allow_animation, |url, animated| {
         // The existing bounded decoder handles supported image formats.
         // Video metadata is not passed to it; the listed poster is enough.
-        if animated && w::paint_cover_animated(ui, rect, url, radius, 15.0) {
+        if detail && full_art_reward(item) {
+            if animated && w::paint_contain_animated(ui, rect, url, Align2::CENTER_CENTER, 15.0) {
+                w::ImageState::Ready
+            } else {
+                w::paint_contain_state(ui, rect, url, Align2::CENTER_CENTER)
+            }
+        } else if animated && w::paint_cover_animated(ui, rect, url, radius, 15.0) {
             w::ImageState::Ready
         } else {
             w::paint_cover_state(ui, rect, url, radius)
@@ -86,7 +96,7 @@ pub(super) fn paint_art(
     match state {
         RewardArt::Ready => {}
         RewardArt::Loading => w::skeleton(ui, t, rect, radius),
-        RewardArt::Unavailable | RewardArt::Failed if !is_customization_reward(item) => {
+        RewardArt::Unavailable | RewardArt::Failed if !is_customization_reward(item) && !(detail && full_art_reward(item)) => {
             w::placeholder(ui, t, rect, if detail { t!("Preview unavailable") } else { &item.name }, radius);
         }
         RewardArt::Unavailable => paint_art_status(ui, t, rect, radius, t!("Preview unavailable")),
@@ -97,11 +107,19 @@ pub(super) fn paint_art(
 }
 
 pub(super) fn price(item:&RewardItem)->String {
-    item.cost.map(fmt_points).unwrap_or_else(||t!("Unknown").to_owned())
+    item.cost.map(fmt_points).unwrap_or_else(||if item.quote_invalid {t!("Invalid price")}else{t!("Unknown")}.to_owned())
+}
+
+pub(super) fn sale_window_label(item:&RewardItem, now:Option<u64>)->Option<&'static str>{
+    match item.sale_window_at(now) {
+        SaleWindow::Ended=>Some(t!("Sale ended")),
+        SaleWindow::NotStarted=>Some(t!("Not yet available")),
+        SaleWindow::Unknown=>None,
+    }
 }
 
 pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bool,
-    horizontal:Option<i8>,active:bool,neutral:bool,readback:PointRewardReadback)->Choice
+    horizontal:Option<i8>,active:bool,neutral:bool,readback:PointRewardReadback,now:Option<u64>)->Choice
 {
     if back&&active {return Choice::Back;}
     // Opening a reward may be the end of a press or touch. A neutral actual
@@ -150,9 +168,10 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
         ui.heading(w::text_bold(&item.name,24.0,t.text));
         ui.label(w::text(kind_name(item.class),15.0,t.text_dim));
         ui.label(w::text_semibold(format!("{}  {} {}",icons::SPARKLE,price(item),t!("points")),17.0,t.accent));
+        if let Some(status)=sale_window_label(item,now){ui.label(w::text(status,13.0,t.text_dim));}
         ui.add_space(8.0);
         let width=ui.available_width().max(1.0).min(520.0);
-        let ratio=if item.class==class::STARTUP_MOVIE {9.0/16.0} else {0.78};
+        let ratio=if item.class==class::STARTUP_MOVIE {9.0/16.0} else if full_art_reward(item) {1.0} else {0.78};
         let (rect,_)=ui.allocate_exact_size(vec2(width,(width*ratio).max(1.0)),egui::Sense::hover());
         paint_art(ui, t, rect, item, active, true);
         if item.animated || !item.movie_webm.is_empty() || !item.movie_mp4.is_empty(){
@@ -215,9 +234,9 @@ fn w52_reward_art_switch_queries_only_current_source_even_when_old_is_ready() {
 #[cfg(test)]
 #[test]
 fn w53_customization_art_no_source_loading_failure_and_reentry_are_distinct() {
-    for class in [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR] {
+    for class in [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR, class::BACKGROUND, class::MINI_BACKGROUND, class::AVATAR_FRAME] {
         let mut item = RewardItem { defid: 4, class, animated: true, ..Default::default() };
-        assert!(is_customization_reward(&item));
+        assert!(is_customization_reward(&item) || full_art_reward(&item));
         assert_eq!(
             current_art(&item, true, |_, _| panic!("no source must not hit the loader")),
             RewardArt::Unavailable,
@@ -258,5 +277,153 @@ fn w49_reward_preview_retires_on_missing_definition_or_changed_quote() {
     assert_eq!(price(&item),"0");
     item.cost=None;
     assert_eq!(price(&item),t!("Unknown"));
+    item.quote_invalid=true;
+    assert_eq!(price(&item),t!("Invalid price"));
+    item.available_start=Some(100);item.available_end=Some(200);
+    let current=Preview::new(&item,4).unwrap();
+    assert_eq!(sale_window_label(&item,Some(99)),Some(t!("Not yet available")));
+    assert_eq!(sale_window_label(&item,Some(100)),None);
+    assert_eq!(sale_window_label(&item,Some(200)),Some(t!("Sale ended")));
+    assert_eq!(sale_window_label(&item,None),None);
+    item.available_end=Some(300);
+    assert!(!current.current(4,&[&item]),"old window is not the current definition");
     assert!(Preview::new(&RewardItem::default(),1).is_none());
+}
+
+#[test]
+fn w53_points_full_art_contains_marked_pixels_and_grid_still_crops() {
+    use egui::{Color32,ColorImage,Pos2,TextureOptions,load::{SizedTexture,TexturePoll,LoadError}};
+    struct Fixture { background:SizedTexture, frame:SizedTexture }
+    impl egui::load::TextureLoader for Fixture {
+        fn id(&self)->&str{"w53-points-full-art"}
+        fn load(&self,_:&egui::Context,uri:&str,_:TextureOptions,_:egui::load::SizeHint)->egui::load::TextureLoadResult{
+            if uri.starts_with("fixture://w53-background") {Ok(TexturePoll::Ready{texture:self.background})}
+            else if uri.starts_with("fixture://w53-frame") {Ok(TexturePoll::Ready{texture:self.frame})}
+            else if uri.starts_with("fixture://w53-pending") {Ok(TexturePoll::Pending{size:None})}
+            else {Err(LoadError::NotSupported)}
+        }
+        fn forget(&self,_:&str){}
+        fn forget_all(&self){}
+        fn byte_size(&self)->usize{0}
+    }
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut wide=ColorImage::filled([16,9],Color32::GRAY);
+    for (index,color) in [(0,Color32::RED),(15,Color32::GREEN),(128,Color32::BLUE),(143,Color32::YELLOW)] {
+        wide.pixels[index]=color;
+    }
+    let mut border=ColorImage::filled([8,8],Color32::TRANSPARENT);
+    for (index,color) in [(0,Color32::RED),(7,Color32::GREEN),(56,Color32::BLUE),(63,Color32::YELLOW)] {
+        border.pixels[index]=color;
+    }
+    let wide_tex=ctx.load_texture("synthetic wide corners",wide.clone(),TextureOptions::NEAREST);
+    let frame_tex=ctx.load_texture("synthetic frame corners",border.clone(),TextureOptions::NEAREST);
+    ctx.add_texture_loader(std::sync::Arc::new(Fixture{
+        background:SizedTexture::from_handle(&wide_tex),frame:SizedTexture::from_handle(&frame_tex),
+    }));
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let theme=Theme::default();
+    let box_rect=Rect::from_min_size(egui::pos2(20.0,20.0),vec2(260.0,260.0));
+    let screen=Rect::from_min_size(Pos2::ZERO,vec2(400.0,400.0));
+    for (class,source,detail,animated,expected) in [
+        (class::BACKGROUND,"fixture://w53-background",true,false,Some(wide_tex.id())),
+        (class::BACKGROUND,"fixture://w53-background",false,false,Some(wide_tex.id())),
+        (class::MINI_BACKGROUND,"fixture://w53-background",true,true,Some(wide_tex.id())),
+        (class::AVATAR_FRAME,"fixture://w53-frame",true,false,Some(frame_tex.id())),
+        (class::BACKGROUND,"fixture://w53-pending",true,false,None),
+        (class::BACKGROUND,"fixture://w53-failed",true,false,None),
+        (class::BACKGROUND,"",true,false,None),
+        (class::BACKGROUND,"fixture://w53-background",true,false,Some(wide_tex.id())),
+    ]{
+        let item=RewardItem{defid:42,class,image:source.into(),animated,..Default::default()};
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|
+            paint_art(ui,&theme,box_rect,&item,true,detail));
+        textures.with_frame(&mut out,|resident,output|{
+            let meshes=ctx.tessellate(output.shapes.clone(),output.pixels_per_point);
+            let images=meshes.iter().filter_map(|p|match &p.primitive{
+                egui::epaint::Primitive::Mesh(m) if m.texture_id==wide_tex.id()||m.texture_id==frame_tex.id()=>Some(m),
+                _=>None,
+            }).collect::<Vec<_>>();
+            assert_eq!(!images.is_empty(),expected.is_some(),"pending/missing must not reuse old texture");
+            if let Some(id)=expected {
+                assert!(images.iter().all(|m|m.texture_id==id));
+                let vertices=images.iter().flat_map(|m|m.vertices.iter()).collect::<Vec<_>>();
+                let min_x=vertices.iter().map(|v|v.uv.x).fold(f32::INFINITY,f32::min);
+                let max_x=vertices.iter().map(|v|v.uv.x).fold(f32::NEG_INFINITY,f32::max);
+                let min_y=vertices.iter().map(|v|v.uv.y).fold(f32::INFINITY,f32::min);
+                let max_y=vertices.iter().map(|v|v.uv.y).fold(f32::NEG_INFINITY,f32::max);
+                let image=resident.image(id).expect("actual managed texture");
+                if detail {
+                    assert!((min_x.abs()+min_y.abs()+(max_x-1.0).abs()+(max_y-1.0).abs())<0.001);
+                    let bounds=vertices.iter().fold(Rect::NOTHING,|r,v|r.union(Rect::from_min_max(v.pos,v.pos)));
+                    let ratio=if id==wide_tex.id(){16.0/9.0}else{1.0};
+                    assert!((bounds.width()/bounds.height()-ratio).abs()<0.025);
+                    assert_eq!(image.pixels,if id==wide_tex.id(){wide.pixels.clone()}else{border.pixels.clone()});
+                }else {
+                    assert!(min_x>0.1&&max_x<0.9&&min_y.abs()<0.01&&(max_y-1.0).abs()<0.01);
+                }
+            }
+        });
+    }
+    // Fully clipped artwork never requests the fixture.
+    let item=RewardItem{class:class::BACKGROUND,image:"fixture://w53-background".into(),..Default::default()};
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|
+        paint_art(ui,&theme,box_rect.translate(vec2(1000.0,0.0)),&item,true,true));
+    textures.with_frame(&mut out,|_,output|assert!(!ctx.tessellate(output.shapes.clone(),output.pixels_per_point).iter().any(|p|
+        matches!(&p.primitive,egui::epaint::Primitive::Mesh(m) if m.texture_id==wide_tex.id()))));
+    // No source, loading, invalid source have separate actual UI statuses;
+    // pure source state assertions above are also retained.
+}
+
+#[test]
+fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
+    use egui::{Color32,Pos2};
+    let ctx=egui::Context::default();ui::install_fonts(&ctx);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let theme=Theme::default();
+    let mut gif=Vec::new();
+    {
+        let mut encoder=image::codecs::gif::GifEncoder::new(&mut gif);
+        encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for color in [[255,0,0,255],[0,0,255,255]]{
+            let mut image=image::RgbaImage::from_pixel(16,9,image::Rgba(color));
+            image.put_pixel(15,8,image::Rgba([0,255,0,255]));
+            encoder.encode_frame(image::Frame::from_parts(image,0,0,image::Delay::from_numer_denom_ms(150,1))).unwrap();
+        }
+    }
+    let url="bytes://w53-contained-fixture.gif";ctx.include_bytes(url,gif);
+    let item=RewardItem{class:class::BACKGROUND,image:url.into(),animated:true,..Default::default()};
+    let screen=Rect::from_min_size(Pos2::ZERO,vec2(400.0,400.0));
+    let rect=Rect::from_min_size(egui::pos2(20.0,20.0),vec2(260.0,260.0));
+    let mut time=0.0;
+    for stage in 0..2{
+        let mut seen=false;
+        for _ in 0..150{
+            time+=0.08;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|ui|
+                paint_art(ui,&theme,rect,&item,true,true));
+            textures.with_frame(&mut out,|resident,output|{
+                for p in ctx.tessellate(output.shapes.clone(),output.pixels_per_point){
+                    if let egui::epaint::Primitive::Mesh(m)=p.primitive
+                        && let Some(img)=resident.image(m.texture_id)
+                        && img.size==[16,9] {
+                        let c=img.pixels[0];
+                        assert!(c==Color32::RED||c==Color32::BLUE);
+                        assert_eq!(img.pixels[143],Color32::GREEN);
+                        assert!(m.vertices.iter().any(|v|v.uv==Pos2::ZERO)&&m.vertices.iter().any(|v|v.uv==egui::pos2(1.0,1.0)));
+                        seen=true;
+                    }
+                }
+            });
+            if seen {break;}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen,"actual synthetic GIF decoder and contain paint, stage {stage}");
+        // Leave the page and consume its empty frames too.
+        for _ in 0..3{
+            time+=0.2;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|_|{});
+            textures.finish(&mut out);
+        }
+    }
 }

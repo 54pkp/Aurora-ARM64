@@ -46,6 +46,12 @@ pub struct RewardItem {
     pub description: String,
     /// A present public quote; absence is never a zero-cost item.
     pub cost: Option<u64>,
+    /// A present malformed quote is not an absent or zero quote.
+    pub quote_invalid: bool,
+    /// Explicit, validated UTC epoch seconds from the catalog, never inferred.
+    pub available_start: Option<u32>,
+    pub available_end: Option<u32>,
+    pub window_invalid: bool,
     /// Its picture (empty if Steam has none).
     pub image: String,
     /// Verified relative media metadata, mapped only to the fixed Steam CDN.
@@ -54,7 +60,27 @@ pub struct RewardItem {
     pub animated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaleWindow { Unknown, NotStarted, Ended }
+
 impl RewardItem {
+    pub fn sale_window_at(&self, now: Option<u64>) -> SaleWindow {
+        let Some(now) = now else { return SaleWindow::Unknown; };
+        if self.window_invalid || self.available_start.zip(self.available_end)
+            .is_some_and(|(start, end)| start >= end) { return SaleWindow::Unknown; }
+        if self.available_end.is_some_and(|end| now >= u64::from(end)) {
+            SaleWindow::Ended
+        } else if self.available_start.is_some_and(|start| now < u64::from(start)) {
+            SaleWindow::NotStarted
+        } else { SaleWindow::Unknown }
+    }
+    /// Next explicit transition, for visible readout repaint only.
+    pub fn next_window_boundary(&self, now:u64)->Option<u64>{
+        if self.window_invalid || self.available_start.zip(self.available_end)
+            .is_some_and(|(start,end)|start>=end){return None;}
+        [self.available_start,self.available_end].into_iter().flatten()
+            .map(u64::from).filter(|&t|t>now).min()
+    }
     pub fn key(&self) -> Option<RewardKey> {
         (self.defid!=0).then_some(RewardKey{defid:self.defid,app_id:self.app_id,class:self.class})
     }
@@ -136,8 +162,9 @@ struct RawDef {
     community_item_class: u32,
     #[serde(deserialize_with = "u32_str_or_num")]
     community_item_type: u32,
-    #[serde(deserialize_with = "opt_u64_str_or_num")]
-    point_cost: Option<u64>,
+    point_cost: Option<serde_json::Value>,
+    timestamp_available: Option<serde_json::Value>,
+    timestamp_available_end: Option<serde_json::Value>,
     community_item_data: Option<RawData>,
 }
 
@@ -218,6 +245,23 @@ fn reward_media(appid: AppId, candidates: &[Option<&str>], extensions: &[&str]) 
     String::new()
 }
 
+fn wire_u64(value: Option<&serde_json::Value>) -> (Option<u64>, bool) {
+    let Some(value) = value else { return (None, false); };
+    let parsed = match value {
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        serde_json::Value::Number(n) => n.as_u64(),
+        _ => None,
+    };
+    let parsed = parsed.filter(|&n| n <= i64::MAX as u64);
+    (parsed, parsed.is_none())
+}
+
+fn wire_time(value: Option<&serde_json::Value>) -> (Option<u32>, bool) {
+    let (parsed, invalid) = wire_u64(value);
+    let time = parsed.and_then(|n| u32::try_from(n).ok());
+    (time.filter(|&n| n != 0), invalid || (parsed.is_some() && time.is_none()))
+}
+
 fn page(r: RawResponse) -> RewardPage {
     let items = r
         .definitions
@@ -227,7 +271,14 @@ fn page(r: RawResponse) -> RewardPage {
             if d.active == Some(false) {
                 return None;
             }
-            let cost = d.point_cost?;
+            let (cost, quote_invalid) = wire_u64(d.point_cost.as_ref());
+            // Legacy incomplete inactive/unknown rows still provide no usable
+            // catalog evidence. Explicit active listings remain readable.
+            if cost.is_none() && d.active != Some(true) { return None; }
+            let (available_start, start_invalid) = wire_time(d.timestamp_available.as_ref());
+            let (available_end, end_invalid) = wire_time(d.timestamp_available_end.as_ref());
+            let window_invalid = start_invalid || end_invalid
+                || available_start.zip(available_end).is_some_and(|(start,end)| start >= end);
             let data = d.community_item_data.unwrap_or_default();
             let image=reward_media(d.appid,&[data.item_image_large.as_deref(),data.item_image_small.as_deref()],
                 &["jpg","jpeg","png","webp","gif","apng"]);
@@ -240,7 +291,7 @@ fn page(r: RawResponse) -> RewardPage {
                 community_item_type: d.community_item_type,
                 name: first_non_empty(&[data.item_title.as_deref(), data.item_name.as_deref(), d.name.as_deref()]),
                 description: data.item_description.as_deref().unwrap_or_default().trim().to_owned(),
-                cost: Some(cost),
+                cost, quote_invalid, available_start, available_end, window_invalid,
                 image,
                 movie_webm,
                 movie_mp4,
@@ -258,6 +309,33 @@ fn page(r: RawResponse) -> RewardPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_catalog_preserves_unknown_quote_and_explicit_end() {
+        let raw:Raw=serde_json::from_str(r#"{"response":{"definitions":[
+            {"defid":1,"active":true,"timestamp_available":100,"timestamp_available_end":200},
+            {"defid":2,"active":true,"point_cost":{"bad":1},"timestamp_available_end":"200"},
+            {"defid":3,"active":true,"point_cost":0,"timestamp_available":300,"timestamp_available_end":200},
+            {"defid":4,"active":true,"point_cost":"500","timestamp_available":"bad","timestamp_available_end":200},
+            {"defid":5,"active":false,"point_cost":1,"timestamp_available_end":200},
+            {"defid":6,"active":true,"point_cost":"100","timestamp_available":0,"timestamp_available_end":0}
+        ]}}"#).unwrap();
+        let items=page(raw.response).items;
+        assert_eq!(items.len(),5);
+        assert_eq!(items.iter().map(|i|(i.cost,i.quote_invalid)).collect::<Vec<_>>(),
+            [(None,false),(None,true),(Some(0),false),(Some(500),false),(Some(100),false)]);
+        assert_eq!(items[0].next_window_boundary(99),Some(100));
+        assert_eq!(items[0].next_window_boundary(100),Some(200));
+        assert_eq!(items[0].next_window_boundary(200),None);
+        assert_eq!(items[2].next_window_boundary(99),None);
+        assert_eq!(items[0].sale_window_at(Some(99)),SaleWindow::NotStarted);
+        assert_eq!(items[0].sale_window_at(Some(100)),SaleWindow::Unknown);
+        assert_eq!(items[0].sale_window_at(Some(199)),SaleWindow::Unknown);
+        assert_eq!(items[0].sale_window_at(Some(200)),SaleWindow::Ended);
+        assert_eq!(items[1].sale_window_at(Some(201)),SaleWindow::Ended);
+        for item in &items[2..] { assert_eq!(item.sale_window_at(Some(201)),SaleWindow::Unknown); }
+        assert!(items.iter().all(|i|i.sale_window_at(None)==SaleWindow::Unknown));
+    }
 
     #[test]
     fn reads_a_page() {
@@ -278,15 +356,17 @@ mod tests {
             {"appid":440,"defid":1,"community_item_class":14,"point_cost":"0","active":true,"community_item_data":{"item_title":"  ","item_name":"Free Frame","item_description":"  Nice  ","item_image_large":" ","item_image_small":"s.png","animated":null}},
             {"appid":570,"defid":2,"name":"Bundle Name","community_item_class":8,"point_cost":"2000","community_item_data":null},
             {"appid":440,"defid":3,"community_item_class":3,"point_cost":"500","active":false,"community_item_data":{"item_title":"Retired"}},
-            {"appid":440,"defid":4,"community_item_class":3,"community_item_data":{"item_title":"Missing Cost"}},
-            {"appid":440,"defid":5,"community_item_class":3,"point_cost":"bad","community_item_data":{"item_title":"Bad Cost"}}
+            {"appid":440,"defid":4,"active":true,"community_item_class":3,"community_item_data":{"item_title":"Missing Cost"}},
+            {"appid":440,"defid":5,"active":true,"community_item_class":3,"point_cost":"bad","community_item_data":{"item_title":"Bad Cost"}}
         ],"total_count":5,"next_cursor":"c2"}}"#;
         let raw: Raw = serde_json::from_str(json).unwrap();
         let p = page(raw.response);
-        assert_eq!((p.total, p.next.as_deref(), p.items.len()), (5, Some("c2"), 2));
+        assert_eq!((p.total, p.next.as_deref(), p.items.len()), (5, Some("c2"), 4));
         assert_eq!((p.items[0].defid, p.items[0].cost, p.items[0].name.as_str(), p.items[0].description.as_str()), (1, Some(0), "Free Frame", "Nice"));
         assert!(p.items[0].image.ends_with("/440/s.png") && !p.items[0].animated);
         assert_eq!((p.items[1].defid, p.items[1].cost, p.items[1].name.as_str(), p.items[1].image.as_str()), (2, Some(2000), "Bundle Name", ""));
+        assert_eq!((p.items[2].defid,p.items[2].cost,p.items[2].quote_invalid),(4,None,false));
+        assert_eq!((p.items[3].defid,p.items[3].cost,p.items[3].quote_invalid),(5,None,true));
     }
 
     #[test]

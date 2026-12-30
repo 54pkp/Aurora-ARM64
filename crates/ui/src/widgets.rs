@@ -1189,11 +1189,16 @@ pub fn load_contained_texture(ui: &Ui, url: &str, size: Vec2) -> Option<egui::lo
 
 /// Draw a remote image as large as fits in `rect`, anchored by `align`.
 pub fn paint_contain(ui: &Ui, rect: Rect, url: &str, align: Align2) -> bool {
-    let Some(texture) = load_contained_texture(ui, url, rect.size()) else {
-        return false;
-    };
-    paint_contain_texture(ui, rect, texture, align);
-    true
+    paint_contain_state(ui, rect, url, align) == ImageState::Ready
+}
+
+/// Same decode request as contain drawing, retaining Loading vs Missing.
+pub fn paint_contain_state(ui: &Ui, rect: Rect, url: &str, align: Align2) -> ImageState {
+    let (state, texture) = load(ui, url, rect.size(), false);
+    if let Some(texture) = texture {
+        paint_contain_texture(ui, rect, texture, align);
+    }
+    state
 }
 
 fn portrait_header_art_rect(rect: Rect, texture: Vec2) -> Option<Rect> {

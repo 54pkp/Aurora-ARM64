@@ -7682,3 +7682,8 @@
 "Rename not confirmed. Review the current collection to try again." = "No se confirmó el cambio de nombre. Revisa la colección actual antes de volver a intentarlo."
 "Rename not confirmed. The original collection was removed." = "No se confirmó el cambio de nombre. Se eliminó la colección original."
 "Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "No se pueden trasladar de forma segura las asignaciones o selecciones del mando de este ámbito a una nueva versión de la disposición."
+"Owned" = "En propiedad"
+"Equipped" = "Equipado"
+"Invalid price" = "Precio no válido"
+"Sale ended" = "Venta finalizada"
+"Not yet available" = "Aún no disponible"
