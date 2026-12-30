@@ -378,6 +378,14 @@ enum LoadState {
 #[cfg(target_os="linux")]
 #[path="input_native_right.rs"]
 mod native_right;
+// Make the platform-neutral mailbox/codec checks directly runnable by Windows
+// CI without enabling Linux sockets or linking a production reader on Windows.
+#[cfg(all(test, windows))]
+#[path = "native_right_wire.rs"]
+mod wire;
+#[cfg(all(test, windows))]
+#[path = "native_right_mailbox.rs"]
+mod native_right_mailbox;
 #[derive(Default)]
 struct Input {
     #[cfg(target_os="linux")]
