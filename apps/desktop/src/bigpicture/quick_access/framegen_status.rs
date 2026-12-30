@@ -810,6 +810,13 @@ impl From<LayerReport> for LayerRates {
             sgsr: report.sgsr_active, render: report.render_size, display: report.output_size }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GeneratedReceipt {
+    Exact(Option<u64>),
+    #[default]
+    Disputed,
+}
+
 #[derive(Default)]
 pub(super) struct ReportLifetime {
     // Keep a tombstone for the last rejected/expired mtime. A repaint or an
@@ -818,6 +825,9 @@ pub(super) struct ReportLifetime {
     // producer, launch, scope-start and ownership checks in read_layer_report.
     last: Option<(Launch, std::time::SystemTime, Option<std::time::Instant>)>,
     rates: Option<(Launch,std::time::SystemTime,LayerRates)>,
+    // Bound to the same launch and producer stamp as rates. Counter content
+    // can be disputed without withdrawing independently sampled FPS.
+    generated: GeneratedReceipt,
 }
 
 impl ReportLifetime {
@@ -846,7 +856,7 @@ impl ReportLifetime {
         launch: Launch, now: std::time::Instant, wall: std::time::SystemTime,
         observed_until: Option<std::time::Instant>,
     ) -> Option<(LayerReport, std::time::Instant)> {
-        let Some((timestamp, report)) = layer.filter(|(_, report)| report.launch == launch) else {
+        let Some((timestamp, mut report)) = layer.filter(|(_, report)| report.launch == launch) else {
             self.retire();
             return None;
         };
@@ -858,6 +868,18 @@ impl ReportLifetime {
             owner == launch && (timestamp < previous || (timestamp == previous && old != rates))) {
             self.retire();
             return None;
+        }
+        let generated = GeneratedReceipt::Exact(report.generated_count);
+        self.generated = match self.rates {
+            Some((owner, previous, _)) if owner == launch && previous == timestamp => {
+                if self.generated == generated { generated } else { GeneratedReceipt::Disputed }
+            }
+            _ => generated,
+        };
+        if self.generated == GeneratedReceipt::Disputed {
+            // In particular, a counter rewritten to zero is not a genuine
+            // zero reading. Do not let another reread resurrect this stamp.
+            report.generated_count = None;
         }
         self.rates = Some((launch,timestamp,rates));
         let observed_expiry = observed_until.and_then(|until| {
@@ -1813,6 +1835,54 @@ mod tests {
         assert!(life.read_qam(Some((stamp,first)),launch,now,wall).is_none());
         let next=stamp+Duration::from_secs(1);
         assert_eq!(life.read_qam(Some((next,changed)),launch,now,wall).unwrap().1.output_mfps,Some(110100));
+    }
+
+    #[test]
+    fn w52_same_stamp_counter_dispute_withdraws_zero_in_both_readers() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let launch = (42, 5);
+        let origin = UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let base = LayerReport {
+            launch,
+            native_mfps: Some(41_300),
+            output_mfps: Some(81_700),
+            generated_count: Some(30),
+            ..Default::default()
+        };
+        let mut qam = ReportLifetime::default();
+        let mut qam_counter = QamCounterWindow::default();
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, origin, now);
+        let mut read = |tick, stamp, count, expected| {
+            let at = now + Duration::from_millis(tick);
+            let wall = origin + Duration::from_millis(tick);
+            let stamp = origin + Duration::from_millis(stamp);
+            let report = LayerReport { generated_count: count, ..base };
+            let (stamp, qam, _) = qam.read_qam(Some((stamp, report)), launch, at, wall).unwrap();
+            let advancing = qam_counter.observe(Some((stamp, qam)));
+            let count = qam.generated_count.filter(|&value| value == 0 || advancing);
+            assert_eq!(count, expected, "QAM at tick {tick}");
+            assert_eq!((qam.native_mfps, qam.output_mfps), (Some(41_300), Some(81_700)));
+
+            hud.observed = Some(Observed {
+                launch, output_generation: Some(4), at, layer: Some((stamp, report)), direct: None,
+            });
+            let (hud, staged, _) = hud.readout_at(launch, at, wall);
+            assert_eq!(hud.generated, expected, "HUD at tick {tick}");
+            let staged = staged.unwrap();
+            assert_eq!((staged.native_mfps, staged.output_mfps), (Some(41_300), Some(81_700)));
+        };
+        read(1, 1, Some(30), None);
+        read(2, 2, Some(31), Some(31));
+        read(3, 2, Some(0), None); // replaced mtime is not a measured zero
+        read(4, 2, Some(31), None); // not resurrected by replacing the original content
+        read(5, 5, Some(99), None); // first new receipt is a fresh baseline
+        read(6, 6, Some(100), Some(100));
+        read(7, 7, Some(0), Some(0)); // genuine zero on a distinct receipt
+        read(8, 7, None, None);
+        read(9, 7, Some(0), None); // missing count and zero are different receipts
+        read(10, 10, Some(0), Some(0));
     }
 
     #[test]
