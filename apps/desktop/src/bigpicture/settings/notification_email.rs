@@ -1,0 +1,574 @@
+//! Independent account-email settings. Only an explicit, actually painted
+//! native row opens the watch; an explicit, separately painted review submits.
+use super::super::super::*;
+use client::{
+    EmailOption, EmailOptionsAvailability as Availability, EmailOptionsError as Error,
+    EmailOptionsResult, EmailOptionsSnapshot as Snapshot, EmailOptionsState as State, EmailOptionsWatch,
+};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::oneshot;
+
+const PREFIX: &str = "notif-account-email-";
+const OPEN: &str = "notif-account-email-open";
+const CANCEL: &str = "notif-account-email-cancel";
+const CONFIRM: &str = "notif-account-email-confirm";
+
+#[derive(Clone, Copy)]
+struct OptionRow {
+    option: EmailOption,
+    key: &'static str,
+    label: fn() -> &'static str,
+}
+macro_rules! row {
+    ($option:ident, $key:literal, $label:literal) => {
+        OptionRow { option: EmailOption::$option, key: concat!("notif-account-email-", $key), label: || t!($label) }
+    };
+}
+const OPTIONS: [OptionRow; 14] = [
+    row!(AllMarketing, "marketing", "Marketing emails"),
+    row!(WishlistSales, "wishlist-sales", "Wishlist sales"),
+    row!(SeasonalPromo, "seasonal", "Seasonal promotions"),
+    row!(WishlistReleases, "wishlist-releases", "Wishlist releases"),
+    row!(CuratorConnect, "curator", "Steam Curator invitations"),
+    row!(CreatorHomeReleases, "creator-releases", "New releases from followed creators"),
+    row!(InLibraryEvents, "library-events", "Events for games in your library"),
+    row!(LoyaltyAwardsReceived, "awards", "Steam Points awards received"),
+    row!(PartnerMessages, "partner-messages", "Messages from Steam partners"),
+    row!(YearInReview, "year-review", "Steam Year in Review"),
+    row!(WishlistDemoReleases, "wishlist-demos", "Wishlist demo releases"),
+    row!(CreatorHomeDemoReleases, "creator-demos", "Demos from followed creators"),
+    row!(SeasonPassShip, "season-pass", "Season pass content releases"),
+    row!(RoadmapShip, "roadmap", "Game roadmap content releases"),
+];
+
+pub(in crate::bigpicture::settings) fn owns(key: &str) -> bool { key.starts_with(PREFIX) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope {
+    owner: u64,
+    login: u64,
+    connection: u64,
+    visit: u64,
+    viewport: egui::ViewportId,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp { scope: Scope, frame: u64, pass: u64 }
+impl Stamp {
+    fn continues(self, next: Self) -> bool {
+        self.scope == next.scope &&
+            (self.frame == next.frame || self.frame.checked_add(1) == Some(next.frame))
+    }
+}
+fn scope_for(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Stamp> {
+    let s = &f.app.state;
+    (bp.active && bp.page() == Page::Settings && bp.settings.section == NOTIFICATIONS
+        && bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx) && !bp.settings.steam_theme_nav.is_open()
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        && !bp.reader_private_owner(ctx, f.app) && !f.app.overlay.is_visible()
+        && bp.focus_arbitrator.active_layer() == crate::bigpicture::focus_arbitrator::ForegroundLayer::LauncherBase
+        && crate::bigpicture::handoff::focused(ctx)
+        && s.phase == client::state::Phase::LoggedIn && s.online()
+        && s.connection_attempt.is_none() && s.steam_id != 0 && s.launch_epoch != 0
+        && s.catalog_license_epoch == s.launch_epoch && !s.account.is_empty() && s.account != "demo"
+        && !client::offline::is_ephemeral(s.steam_id))
+        .then_some(Stamp { scope: Scope { owner: s.steam_id, login: s.launch_epoch,
+            connection: s.connection_attempt_floor, visit: bp.page_focus_epoch,
+            viewport: ctx.viewport_id() }, frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr() })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    Open, Close,
+    Toggle { value: Option<bool>, enabled: bool },
+    Cancel { option: EmailOption, target: bool, opened: u64 },
+    Confirm { option: EmailOption, target: bool, opened: u64 },
+}
+#[derive(Clone)]
+struct Plan { stamp: Stamp, rows: Vec<(&'static str, Face)> }
+#[derive(Clone, Copy, PartialEq)]
+struct HitProof { key: &'static str, face: Face, rect: egui::Rect }
+#[derive(Clone)]
+struct Painted { stamp: Stamp, visible: bool, visible_keys: Vec<&'static str>, hits: Vec<HitProof> }
+#[derive(Clone, Default)]
+struct PaintBook { prior: Option<Painted>, current: Option<Painted> }
+
+fn plan_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-plan", ctx.viewport_id())) }
+fn book_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-painted", ctx.viewport_id())) }
+fn handle_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-watch", ctx.viewport_id())) }
+fn current_handle(ctx: &egui::Context) -> Option<Handle> {
+    let key = handle_key(ctx);
+    ctx.data(|d| d.get_temp::<Handle>(key))
+}
+fn retire(ctx: &egui::Context) {
+    let key = handle_key(ctx);
+    let handle = current_handle(ctx);
+    ctx.data_mut(|d| d.remove::<Handle>(key));
+    // Explicitly drop the unique watch even if Back still has a weak handle.
+    if let Some(handle) = handle { if let Ok(mut slot) = handle.try_lock() { drop(slot.take()); } }
+}
+fn clear_proof(ctx: &egui::Context) {
+    let (plan, book) = (plan_key(ctx), book_key(ctx));
+    ctx.data_mut(|d| { d.remove::<Plan>(plan); d.remove::<PaintBook>(book); });
+}
+
+fn stable_hit(prior: Option<&Painted>, stamp: Stamp, proof: HitProof) -> bool {
+    prior.is_some_and(|p| p.stamp.scope == stamp.scope
+        && p.stamp.frame.checked_add(1) == Some(stamp.frame) && p.hits.contains(&proof))
+}
+fn geometry(rect: egui::Rect, clip: egui::Rect) -> (bool, bool) {
+    let visible = [rect.min.x,rect.min.y,rect.max.x,rect.max.y,clip.min.x,clip.min.y,clip.max.x,clip.max.y]
+        .into_iter().all(f32::is_finite) && rect.is_positive() && clip.is_positive() && rect.intersect(clip).is_positive();
+    (visible, visible && clip.contains_rect(rect))
+}
+fn face(ctx: &egui::Context, key: &str) -> Option<Face> {
+    let id = plan_key(ctx);
+    let (frame, pass) = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    ctx.data(|d| d.get_temp::<Plan>(id)).filter(|p| p.stamp.frame == frame && p.stamp.pass == pass)
+        .and_then(|p| p.rows.iter().find(|(k, _)| *k == key).map(|(_, f)| *f))
+}
+pub(in crate::bigpicture::settings) fn unknown(ctx: &egui::Context, key: &str) -> bool {
+    // Missing plan/receipt also fails closed. Do not paint an invented Off thumb.
+    !matches!(face(ctx, key), Some(Face::Toggle { value: Some(_), .. }))
+}
+
+/// Only called after this email row was actually drawn in the real settings body.
+/// Partial rows keep a visible visit, but a write/open cannot use a clipped row.
+/// A separate identical fully painted prior frame is required for each action.
+pub(in crate::bigpicture::settings) fn painted(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, key: &str,
+    rect: egui::Rect, clip: egui::Rect, visible_body: bool, gesture_body: bool,
+) -> bool {
+    let Some(stamp) = scope_for(bp, f, ctx).filter(|_| visible_body && !ctx.will_discard()) else { return false };
+    let plan_id = plan_key(ctx);
+    let Some(plan) = ctx.data(|d| d.get_temp::<Plan>(plan_id)).filter(|p| p.stamp == stamp) else { return false };
+    let Some((key, face)) = plan.rows.into_iter().find(|(k, _)| *k == key) else { return false };
+    let (visible, full) = geometry(rect, clip);
+    if !visible { return false; }
+    let proof = HitProof { key, face, rect };
+    let id = book_key(ctx);
+    let first_pass = ctx.current_pass_index() == 0;
+    let stable = ctx.data_mut(|d| {
+        let book = d.get_temp_mut_or_default::<PaintBook>(id);
+        let stable = stable_hit(book.prior.as_ref(), stamp, proof);
+        if book.current.as_ref().is_none_or(|current| current.stamp != stamp) {
+            book.current = Some(Painted { stamp, visible: false, visible_keys:Vec::new(), hits: Vec::new() });
+        }
+        let current = book.current.as_mut().unwrap();
+        current.visible = true;
+        if !current.visible_keys.contains(&key) {current.visible_keys.push(key);}
+        if full && !current.hits.contains(&proof) { current.hits.push(proof); }
+        full && stable
+    });
+    if let Some(handle) = current_handle(ctx) {
+        if let Ok(mut slot) = handle.try_lock() {
+            if let Some(view) = slot.as_mut().filter(|v| v.seen.continues(stamp)) { view.seen = stamp; }
+        }
+    }
+    stable && first_pass && gesture_body
+}
+
+fn action_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    stamp: Stamp, key: &str, expected: Face) -> bool {
+    if ctx.will_discard() || ctx.current_pass_index() != 0 || scope_for(bp,f,ctx) != Some(stamp) { return false; }
+    let id = book_key(ctx);
+    ctx.data(|d| d.get_temp::<PaintBook>(id)).is_some_and(|book| {
+        book.current.as_ref().filter(|p| p.stamp == stamp).is_some_and(|current|
+            current.hits.iter().any(|proof| proof.key == key && proof.face == expected
+                && stable_hit(book.prior.as_ref(), stamp, *proof)))
+    })
+}
+fn register_retirement(ctx: &egui::Context) {
+    let id = egui::Id::new("w52-email-end-pass-hook");
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(id), true));
+    if was { return; }
+    ctx.on_end_pass("w52-email-end-pass", Arc::new(|ui| {
+        let ctx = ui.ctx();
+        if ctx.will_discard() { return; }
+        let (frame, pass) = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+        let key = book_key(ctx);
+        let presented = ctx.data_mut(|d| {
+            let book = d.get_temp_mut_or_default::<PaintBook>(key);
+            let current = book.current.take().filter(|p| p.stamp.frame == frame && p.stamp.pass == pass && p.visible);
+            book.prior = current;
+            book.prior.clone()
+        });
+        let live = current_handle(ctx).and_then(|handle| {
+            let mut guard = handle.try_lock().ok()?;
+            let view = guard.as_mut()?;
+            let p = presented.as_ref().filter(|p| p.stamp == view.seen)?;
+            // A confirmation scrolled out of view or replaced by unrelated
+            // controls cannot carry its ticket into a later visible visit.
+            if view.review.as_ref().is_some_and(|review| review.opened != frame &&
+                !p.visible_keys.iter().any(|key| *key==review.row.key || *key==CANCEL || *key==CONFIRM)) {
+                view.review = None;
+            }
+            Some(())
+        }).is_some();
+        if !live { retire(ctx); }
+    }));
+}
+
+#[derive(Clone)]
+struct Review { row: OptionRow, target: bool, before: Snapshot, opened: u64 }
+struct Pending { row: OptionRow, target: bool, receiver: oneshot::Receiver<EmailOptionsResult> }
+struct View {
+    seen: Stamp,
+    watch: Option<EmailOptionsWatch>,
+    review: Option<Review>,
+    pending: Option<Pending>,
+    notice: Option<(EmailOption, &'static str)>,
+    failed: bool,
+    confirmed: Option<Snapshot>,
+}
+type Handle = Arc<Mutex<Option<View>>>;
+
+/// A context-free B can only cancel a real, locally armed review, never issue
+/// a change. The weak handle cannot extend the watch lifetime.
+pub(in crate::bigpicture::settings) struct Back { scope: Scope, handle: Weak<Mutex<Option<View>>> }
+fn focus_row(bp: &mut BigPicture, key: &str) {
+    let id = Id::unique(("bp-set-row", NOTIFICATIONS, key));
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.redirect_direction(id);
+    bp.preferred = Some(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+}
+fn cancel_review<T>(scope: Scope, seen: Scope, slot:&mut Option<T>) -> Option<T> {
+    if scope != seen {return None;} slot.take()
+}
+pub(in crate::bigpicture::settings) fn consume_back(bp: &mut BigPicture) -> bool {
+    if bp.page() != Page::Settings || bp.settings.section != NOTIFICATIONS || !listed_dropdown_root(bp)
+        || settings_dropdown_open(bp) || bp.settings.steam_theme_nav.is_open() { return false; }
+    let Some(back) = bp.settings.email_review_back.take() else { return false };
+    if back.scope.visit != bp.page_focus_epoch { return false; }
+    let Some(handle) = back.handle.upgrade() else { return false };
+    let row = handle.try_lock().ok().and_then(|mut slot| {
+        let view = slot.as_mut()?;
+        cancel_review(back.scope,view.seen.scope,&mut view.review).map(|r|r.row.key)
+    });
+    if let Some(key) = row { focus_row(bp, key); true } else { false }
+}
+
+fn shown_value(option: EmailOption, global: Option<bool>, row: Option<bool>, effective: Option<bool>) -> Option<bool> {
+    if option == EmailOption::AllMarketing { return global.map(|opted_out| !opted_out); }
+    // Even a globally muted account does not prove a missing row exists.
+    global?; row?; effective
+}
+fn display_value(snapshot: &Snapshot, state: &client::State, option: EmailOption) -> Option<bool> {
+    shown_value(option, snapshot.opted_out(state, EmailOption::AllMarketing),
+        snapshot.opted_out(state, option), snapshot.effective_enabled(state, option))
+}
+fn same_snapshot(before: &Snapshot, now: &Snapshot, state: &client::State) -> bool {
+    before.is_current(state) && now.is_current(state)
+        && before.availability(state) == Availability::Writable && now.availability(state) == Availability::Writable
+        && OPTIONS.iter().all(|r| before.opted_out(state,r.option) == now.opted_out(state,r.option))
+}
+fn reason(snapshot: &Snapshot, state: &client::State, option: EmailOption) -> &'static str {
+    if display_value(snapshot,state,option).is_none() { return t!("Steam did not return this email preference."); }
+    match snapshot.availability(state) {
+        Availability::Incomplete => return t!("Steam returned incomplete email preferences."),
+        Availability::AdditionalOptionsUnverified => return t!("Additional email preferences cannot safely be preserved."),
+        Availability::NotCurrent => return t!("Email preferences are no longer current."),
+        Availability::Writable => {}
+    }
+    if option != EmailOption::AllMarketing && snapshot.opted_out(state,EmailOption::AllMarketing) == Some(true) {
+        return t!("Marketing emails are turned off.");
+    }
+    ""
+}
+fn error_text(error: Error) -> &'static str {
+    match error {
+        Error::WriteUnconfirmed => t!("Steam has not confirmed this email preference change."),
+        Error::ReadbackMismatch => t!("Steam returned a different email preference."),
+        Error::Busy => t!("Steam is busy. Reopen email preferences to try again."),
+        Error::StaleSnapshot | Error::NotCurrent => t!("Email preferences are no longer current."),
+        Error::ReadUnavailable => t!("Could not read email preferences from Steam."),
+    }
+}
+impl View {
+    fn read(&self, state: &client::State) -> State {
+        if self.failed { return State::Unavailable(Error::ReadUnavailable); }
+        if self.pending.is_some() { return State::Applying; }
+        let received = self.watch.as_ref().map(|watch| watch.state(state))
+            .unwrap_or(State::Unavailable(Error::ReadUnavailable));
+        if let Some(snapshot) = self.confirmed.as_ref().filter(|s| s.is_current(state)) {
+            if matches!(&received, State::Applying | State::Loading) { return State::Ready(snapshot.clone()); }
+        }
+        received
+    }
+    fn poll(&mut self, state: &client::State) {
+        let Some(pending) = self.pending.as_mut() else { return };
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => Err(Error::WriteUnconfirmed),
+        };
+        let (row,target) = (pending.row,pending.target);
+        self.pending = None;
+        match result {
+            Ok(actual) if actual.is_current(state) && actual.opted_out(state,row.option) == Some(target) => {
+                self.confirmed = Some(actual);
+                self.notice = Some((row.option,t!("Email preference saved and verified.")));
+            }
+            Ok(_) => { self.failed = true; self.confirmed = None; self.notice = Some((row.option,error_text(Error::WriteUnconfirmed))); }
+            Err(error) => { self.failed = true; self.confirmed = None; self.notice = Some((row.option,error_text(error))); }
+        }
+    }
+}
+
+pub(in crate::bigpicture::settings) fn button_layout(painter:&egui::Painter,label:&str,font:egui::FontId,ink:egui::Color32,
+    width:f32,scale:f32) -> (f32,Arc<egui::Galley>) {
+    let inset=steam_skin_settings::settings_field_inset(width,scale);
+    (inset,layout_wrapped(painter,label,font,ink,(width-2.0*inset).max(1.0),usize::MAX))
+}
+fn push_button(rows: &mut Vec<Row>, plan: &mut Plan, key: &'static str, label: String, face: Face, action: Act) {
+    plan.rows.push((key,face));
+    rows.push(Row::Button { key:key.into(), icon:icons::BELL, label, danger:false, checked:false, act:action });
+}
+fn open_action(stamp: Stamp) -> Act {
+    act(move |bp,f,ctx| {
+        if !action_current(bp,f,ctx,stamp,OPEN,Face::Open) || current_handle(ctx).is_some() { return; }
+        let watch = f.app.client.try_watch_account_email_options(&f.app.state);
+        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,failed:false,confirmed:None })));
+        let key = handle_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key,handle));
+        focus_row(bp, OPEN);
+        ctx.request_repaint();
+    })
+}
+fn close_action(stamp: Stamp) -> Act {
+    act(move |bp,f,ctx| {
+        if !action_current(bp,f,ctx,stamp,OPEN,Face::Close) { return; }
+        retire(ctx);
+        bp.settings.email_review_back = None;
+        focus_row(bp,OPEN);
+        ctx.request_repaint();
+    })
+}
+fn review_action(stamp: Stamp, row: OptionRow, before: Snapshot, value: bool) -> Act {
+    act(move |bp,f,ctx| {
+        let expected=Face::Toggle { value:Some(value),enabled:true };
+        if !action_current(bp,f,ctx,stamp,row.key,expected) { return; }
+        let Some(handle)=current_handle(ctx) else { return };
+        let Ok(mut slot)=handle.try_lock() else { return };
+        let Some(view)=slot.as_mut().filter(|v| v.seen==stamp && v.review.is_none() && v.pending.is_none()) else { return };
+        let State::Ready(now)=view.read(&f.app.state) else { return };
+        let state=&f.app.state;
+        if !same_snapshot(&before,&now,state) || display_value(&now,state,row.option)!=Some(value)
+            || !reason(&now,state,row.option).is_empty() { return; }
+        // Desired enabled is !value, hence desired opted_out is value.
+        let target=value;
+        view.review=Some(Review { row,target,before,opened:stamp.frame });
+        view.notice=None;
+        drop(slot);
+        bp.settings.email_review_back=Some(Back{scope:stamp.scope,handle:Arc::downgrade(&handle)});
+        focus_row(bp,CANCEL); // default cancel, never default write
+        ctx.request_repaint();
+    })
+}
+fn review_face(review: &Review, confirm: bool) -> Face {
+    if confirm { Face::Confirm {option:review.row.option,target:review.target,opened:review.opened} }
+    else { Face::Cancel {option:review.row.option,target:review.target,opened:review.opened} }
+}
+fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
+    act(move |bp,f,ctx| {
+        let key=if confirm{CONFIRM}else{CANCEL};
+        if !action_current(bp,f,ctx,stamp,key,expected) { return; }
+        let Some(handle)=current_handle(ctx) else{return};
+        let Ok(mut slot)=handle.try_lock() else{return};
+        let Some(view)=slot.as_mut().filter(|v|v.seen==stamp && v.pending.is_none())else{return};
+        let Some(review)=view.review.as_ref().filter(|r|review_face(r,confirm)==expected && r.opened<stamp.frame).cloned()else{return};
+        // Consume the review first. There is no resend path if admission
+        // fails, the receipt closes or Steam cannot confirm the change.
+        view.review=None;
+        bp.settings.email_review_back=None;
+        if confirm {
+            let state=&f.app.state;
+            let current=matches!(view.read(state),State::Ready(now) if same_snapshot(&review.before,&now,state));
+            let reply=current.then(||review.before.confirm_change(state,review.row.option,review.target)).flatten()
+                .and_then(|confirmed|f.app.client.try_set_account_email_option_confirmed(state,confirmed));
+            if let Some(receiver)=reply {
+                view.pending=Some(Pending{row:review.row,target:review.target,receiver});
+                view.confirmed=None;
+                view.notice=None;
+            } else {
+                view.notice=Some((review.row.option,t!("Email preferences are no longer current.")));
+                view.failed=true;
+            }
+        }
+        drop(slot);
+        focus_row(bp,review.row.key);
+        ctx.request_repaint();
+    })
+}
+
+pub(super) fn append(rows:&mut Vec<Row>,bp:&BigPicture,f:&Frame,ctx:&egui::Context) {
+    let Some(stamp)=scope_for(bp,f,ctx) else {
+        retire(ctx); clear_proof(ctx);
+        let reason=if f.app.state.phase!=client::state::Phase::LoggedIn || !f.app.state.online() {
+            t!("Sign in online to view account email preferences.")
+        } else {t!("Email preferences are currently unavailable.")};
+        rows.push(Row::Info{label:t!("Email preferences").into(),value:reason.into()});
+        return;
+    };
+    register_retirement(ctx);
+    let mut plan=Plan{stamp,rows:Vec::new()};
+    let mut handle=current_handle(ctx);
+    if handle.as_ref().is_some_and(|h|h.try_lock().ok().and_then(|slot|slot.as_ref().map(|v|v.seen.continues(stamp)))!=Some(true)) {
+        retire(ctx);clear_proof(ctx);handle=None;
+    }
+    if let Some(handle)=handle {
+        if let Ok(mut slot)=handle.try_lock() {
+            if let Some(view)=slot.as_mut() {
+                push_button(rows,&mut plan,OPEN,t!("Close email preferences").into(),Face::Close,close_action(stamp));
+                view.poll(&f.app.state);
+                let state=&f.app.state;
+                let read=view.read(state);
+                if view.review.as_ref().is_some_and(|r| !r.before.is_current(state) ||
+                    !matches!(read,State::Ready(ref now) if same_snapshot(&r.before,now,state))
+                    || ![r.row.key,CANCEL,CONFIRM].into_iter().any(|key|
+                        bp.focus.current==Some(Id::unique(("bp-set-row",NOTIFICATIONS,key))))) {
+                    view.review=None;
+                }
+                for row in OPTIONS {
+                    let (value, mut note, snapshot)=match &read {
+                        State::Ready(snapshot) => (display_value(snapshot,state,row.option),
+                            reason(snapshot,state,row.option),Some(snapshot)),
+                        State::Loading => (None,t!("Loading email preferences from Steam."),None),
+                        State::Applying => (None,t!("Waiting for Steam to confirm this change."),None),
+                        State::Unavailable(error) => (None,error_text(*error),None),
+                    };
+                    let enabled=value.is_some() && note.is_empty() && view.review.is_none() && view.pending.is_none();
+                    if note.is_empty() && view.review.is_some() { note=t!("Finish the email preference review first."); }
+                    if let Some((_,message))=view.notice.filter(|(option,_)|*option==row.option) { note=message; }
+                    let action=match (enabled,value,snapshot) {
+                        (true,Some(value),Some(snapshot))=>review_action(stamp,row,snapshot.clone(),value),
+                        _=>act(|_,_,_|{})
+                    };
+                    plan.rows.push((row.key,Face::Toggle{value,enabled}));
+                    rows.push(toggle_enabled(row.key,(row.label)(),note,value.unwrap_or(false),enabled,action));
+                    if let Some(review)=view.review.as_ref().filter(|r|r.row.option==row.option) {
+                        let cancel=review_face(review,false);
+                        let confirm=review_face(review,true);
+                        push_button(rows,&mut plan,CANCEL,t!("Cancel").into(),cancel,review_effect(stamp,cancel,false));
+                        let label=format!("{}: {} — {}",t!("Confirm"),(row.label)(),if review.target{t!("Off")}else{t!("On")});
+                        push_button(rows,&mut plan,CONFIRM,label,confirm,review_effect(stamp,confirm,true));
+                    }
+                }
+                drop(slot);
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+    } else {
+        push_button(rows,&mut plan,OPEN,t!("Email preferences").into(),Face::Open,open_action(stamp));
+    }
+    let key=plan_key(ctx);
+    ctx.data_mut(|d|d.insert_temp(key,plan));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w52_email_ui_fourteen_unique_public_rows_and_inverted_effective_values() {
+        let mut keys=std::collections::HashSet::new();
+        assert_eq!(OPTIONS.len(),14);
+        for row in OPTIONS {assert!(keys.insert(row.key));assert!(owns(row.key));}
+        assert_eq!(shown_value(EmailOption::AllMarketing,Some(false),None,None),Some(true));
+        assert_eq!(shown_value(EmailOption::AllMarketing,Some(true),None,None),Some(false));
+        let row=EmailOption::WishlistSales;
+        assert_eq!(shown_value(row,Some(false),Some(true),Some(false)),Some(false));
+        assert_eq!(shown_value(row,Some(false),Some(false),Some(true)),Some(true));
+        assert_eq!(shown_value(row,Some(true),Some(false),Some(false)),Some(false));
+        assert_eq!(shown_value(row,Some(true),None,Some(false)),None);
+        assert_eq!(shown_value(row,None,Some(false),None),None);
+    }
+    fn stamp() -> Stamp { Stamp{scope:Scope{owner:7,login:3,connection:9,visit:11,viewport:egui::ViewportId::ROOT},frame:20,pass:21} }
+    #[test]
+    fn w52_email_ui_painted_confirmation_requires_second_frame_same_scope_and_geometry() {
+        let s=stamp();
+        let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,50.0));
+        let face=Face::Confirm{option:EmailOption::AllMarketing,target:true,opened:19};
+        let hit=HitProof{key:CONFIRM,face,rect};
+        let prior=Painted{stamp:s,visible:true,visible_keys:vec![CONFIRM],hits:vec![hit]};
+        assert!(!stable_hit(Some(&prior),s,hit));
+        let next=Stamp{frame:21,pass:22,..s};
+        assert!(stable_hit(Some(&prior),next,hit));
+        assert!(!stable_hit(Some(&prior),next,HitProof{rect:rect.translate(egui::vec2(0.0,1.0)),..hit}));
+        assert!(!stable_hit(Some(&prior),next,HitProof{face:Face::Confirm{option:EmailOption::AllMarketing,target:false,opened:19},..hit}));
+        for scope in [Scope{owner:8,..s.scope},Scope{connection:10,..s.scope},Scope{login:4,..s.scope},Scope{visit:12,..s.scope},
+            Scope{viewport:egui::ViewportId::from_hash_of("other"),..s.scope}] {
+            assert!(!stable_hit(Some(&prior),Stamp{scope,..next},hit));
+            assert!(!s.continues(Stamp{scope,..next}));
+        }
+        assert!(!stable_hit(Some(&prior),Stamp{frame:22,..next},hit));
+        assert_eq!(geometry(rect,rect),(true,true));
+        assert_eq!(geometry(rect,rect.translate(egui::vec2(0.0,1.0))),(true,false));
+        assert_eq!(geometry(rect,rect.translate(egui::vec2(0.0,60.0))),(false,false));
+    }
+    #[test]
+    fn w52_email_ui_back_revokes_only_exact_review_and_late_receipt_has_no_new_owner() {
+        let s=stamp();
+        let mut review=Some("offline-review");
+        assert_eq!(cancel_review(Scope{visit:12,..s.scope},s.scope,&mut review),None);
+        assert_eq!(review,Some("offline-review"));
+        assert_eq!(cancel_review(s.scope,s.scope,&mut review),Some("offline-review"));
+        assert_eq!(cancel_review(s.scope,s.scope,&mut review),None);
+        let (tx,rx)=oneshot::channel();
+        let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:false,confirmed:None})));
+        let ctx=egui::Context::default();
+        let key=handle_key(&ctx);ctx.data_mut(|d|d.insert_temp(key,handle.clone()));
+        retire(&ctx);
+        assert!(handle.lock().unwrap().is_none());
+        assert!(tx.send(Err(Error::WriteUnconfirmed)).is_err());
+        assert!(current_handle(&ctx).is_none());
+        let (tx,rx)=oneshot::channel();
+        let mut new=View{seen:Stamp{scope:Scope{connection:10,..s.scope},..s},watch:None,review:None,
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:false,confirmed:None};
+        drop(tx);
+        new.poll(&client::State::default());
+        assert!(new.pending.is_none()&&new.failed&&new.confirmed.is_none());
+        assert_eq!(new.notice,Some((EmailOption::AllMarketing,error_text(Error::WriteUnconfirmed))));
+    }
+
+    #[test]
+    fn w52_email_ui_full_confirm_label_wraps_within_narrow_scaled_native_button() {
+        let ctx=egui::Context::default();
+        let mut output=ctx.run_ui(Default::default(),|ui|{
+            let text="Confirmar: Mensajes y novedades de desarrolladores que sigues, contenido nuevo disponible — Desactivado";
+            for width in [360.0,660.0] {for scale in [1.0,1.25,1.5] {
+                let (inset,galley)=button_layout(ui.painter(),text,egui::FontId::proportional(16.0*scale),
+                    egui::Color32::WHITE,width,scale);
+                assert!(galley.rows.len()>1);
+                assert!(galley.size().x+inset<width);
+                assert_eq!(galley.job.text,text);
+                assert!(!galley.elided);
+            }}
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_email_ui_end_pass_retires_unpainted_unique_handle_even_if_retained() {
+        let ctx=egui::Context::default();
+        let mut hold=None;
+        let mut output=ctx.run_ui(Default::default(),|ui| {
+            let ctx=ui.ctx();register_retirement(ctx);
+            let mut s=stamp();s.scope.viewport=ctx.viewport_id();s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
+            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,failed:false,confirmed:None})));
+            let key=handle_key(ctx);let book=book_key(ctx);
+            ctx.data_mut(|d|{d.insert_temp(key,handle.clone());d.insert_temp(book,PaintBook{prior:None,current:Some(Painted{stamp:s,visible:true,visible_keys:vec![OPEN],hits:vec![]})});});
+            hold=Some(handle);
+        });
+        output.textures_delta.clear();
+        assert!(current_handle(&ctx).is_some());
+        let mut output=ctx.run_ui(Default::default(),|_|{});
+        output.textures_delta.clear();
+        assert!(current_handle(&ctx).is_none());assert!(hold.unwrap().lock().unwrap().is_none());
+    }
+}

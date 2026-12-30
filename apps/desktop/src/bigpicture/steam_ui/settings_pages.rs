@@ -5915,6 +5915,8 @@ mod row_renderer {
                         crate::bigpicture::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
                     }
                     Row::Toggle { key, label, note, on, enabled, act } => {
+                        let email_row=steam_skin && steam_launcher && section==NOTIFICATIONS
+                            && notification_provider::notification_email::owns(&key);
                         let account_fallback=steam_skin && section==NOTIFICATIONS
                             && notification_provider::matrix_position(&key).is_some();
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
@@ -5953,13 +5955,14 @@ mod row_renderer {
                         } else {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
-                        let label_rows = if nickname_preview || (steam_skin && section == FRIENDS_CHAT
+                        let label_rows = if email_row { usize::MAX } else if nickname_preview || (steam_skin && section == FRIENDS_CHAT
                             && (key == "friends-avatar-motion" || key.starts_with("friends-category-"))) {
                             4
                         } else { settings_text_rows(steam_skin, 2) };
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                        let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
+                        let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,
+                            if email_row {usize::MAX}else{settings_text_rows(steam_skin, 3)}));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
                             &&enabled&&super::reader_view_hint_allowed(bp,f,child.ctx()))
@@ -5999,6 +6002,9 @@ mod row_renderer {
                                 settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
                             } else if enabled {
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
+                            } else if email_row && notification_provider::notification_email::unknown(child.ctx(),&key) {
+                                // No optional email flag returned: keep the switch rail without an invented Off thumb.
+                                settings_paint::paint_switch_track(&q,geom.track,SpPalette::GREYNEUTRAL_10);
                             } else if section == ACCESSIBILITY
                                 && matches!(key.as_str(), "disp-acc-high-contrast" | "disp-acc-reduced-motion") {
                                 // The appearance file has no confirmed value. Keep the
@@ -6090,7 +6096,13 @@ mod row_renderer {
                             // whole wrapped row cannot fit in a short aperture.
                             reveal = Some((id, a, b));
                         }
-                        if account_fallback {
+                        if email_row {
+                            let stable=notification_provider::notification_email::painted(bp,f,child.ctx(),&key,
+                                r,row_clip.intersect(q.clip_rect()),body_input.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
+                                !body_input.scrolling&&body_input.visible(r,primary));
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,primary,stable&&enabled,None,act);
+                            if hit.focused&&!stable {child.ctx().request_repaint();}
+                        } else if account_fallback {
                             // Tiny panes retain all labeled controls and the
                             // same exact-state gate, without pretending they
                             // have three navigable visual columns.
@@ -6424,6 +6436,28 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin&&steam_launcher&&section==NOTIFICATIONS&&notification_provider::notification_email::owns(&key) {
+                            // Email-only rows: full translated label, one native focus/action and an exact painted witness.
+                            let u=control_scale;
+                            let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                            let (inset,mut galley)=notification_provider::notification_email::button_layout(
+                                &q,&label,field_label_font.clone(),ink,width,u);
+                            let h=field_height(galley.size().y,0.0,false);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let ink=if hit.focused {SpPalette::HIGH_EMPHASIS}else{ink};
+                            if hit.focused {galley=notification_provider::notification_email::button_layout(
+                                &q,&label,field_label_font.clone(),ink,width,u).1;}
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            p.galley(pos2(shown.left()+inset,shown.center().y-galley.size().y*0.5),galley,ink);
+                            let stable=notification_provider::notification_email::painted(bp,f,child.ctx(),&key,
+                                r,row_clip.intersect(q.clip_rect()),body_input.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
+                                !body_input.scrolling&&body_input.visible(r,None));
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,None,stable,None,act);
+                            if hit.focused&&!stable {child.ctx().request_repaint();}
+                            continue;
+                        }
                         if steam_skin && steam_launcher
                             && let Some((note, caption))=super::host::theme_points_card_copy(section,&key)
                         {
