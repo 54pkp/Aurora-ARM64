@@ -109,11 +109,23 @@ impl Visit {
     fn refresh_snapshot(&mut self, actual: Option<&OskPreferences>) {
         if let Some(actual) = actual {
             if &self.prefs == actual { return; }
+            // The private preview owns a detached copy of the actual renderer.
+            // A changed published layout/theme must reach that copy, not just
+            // the modal title. Retire its old caps and sample together.
+            if self.prefs.current_layout != actual.current_layout
+                || self.prefs.enabled_languages != actual.enabled_languages
+                || self.prefs.theme != actual.theme
+                || self.prefs.scale_pct != actual.scale_pct
+                || self.prefs.opacity_pct != actual.opacity_pct
+            {
+                self.keys = PreviewKeys::default();
+            }
             self.prefs = actual.clone();
         }
         self.painted = None;
         self.back = false;
         self.touch = None;
+        self.keys.retire_hits();
     }
 
     fn fresh(&self, frame: u64) -> bool {
@@ -280,6 +292,38 @@ fn finish(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit, restore: bool)
     }
 }
 
+/// Keep a fixed band for the real keyboard and a separate return button.
+fn preview_chrome(
+    painter: &Painter, card: Rect, scale: f32, title: &str, sample: &str,
+) -> (Rect, Rect) {
+    let pad = (18.0 * scale).min(card.width() * 0.06).min(card.height() * 0.055);
+    let footer_h = (44.0 * scale).min(card.height() * 0.15);
+    let close = Rect::from_min_size(
+        pos2(card.left() + pad, card.bottom() - pad - footer_h),
+        vec2((120.0 * scale).min(card.width() - 2.0 * pad), footer_h),
+    );
+    let left = card.left() + pad;
+    let right = card.right() - pad;
+    let top = card.top() + pad;
+    let width = right - left;
+    let board_bottom = close.top() - pad;
+    let chrome = board_bottom - top;
+    let title_room = chrome * 0.20;
+    let sample_room = chrome * 0.17;
+    let title = super::option_sheet::fitted_label(painter, title,
+        w::font_bold((24.0 * scale).min(card.height() * 0.055)), Color32::WHITE, width, title_room);
+    let label = super::option_sheet::fitted_label(painter, sample,
+        w::font((16.0 * scale).min(card.height() * 0.035)), Color32::LIGHT_GRAY, width, sample_room);
+    let desc_y = top + title.size().y.min(title_room) + pad * 0.5;
+    painter.with_clip_rect(Rect::from_min_max(pos2(left, top), pos2(right, top + title_room)))
+        .galley(pos2(left, top), title, Color32::WHITE);
+    let desc_h = label.size().y.min(sample_room);
+    painter.with_clip_rect(Rect::from_min_max(pos2(left, desc_y), pos2(right, desc_y + desc_h)))
+        .galley(pos2(left, desc_y), label, Color32::LIGHT_GRAY);
+    let board = Rect::from_min_max(pos2(left, desc_y + desc_h + pad * 0.5), pos2(right, board_bottom));
+    (board, close)
+}
+
 pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let valid = current_valid(bp,f,ui);
     let Some(mut visit) = bp.settings.keyboard_preview.visit.take() else { return; };
@@ -292,7 +336,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let fresh = visit.fresh(frame) && first_pass && current.is_some();
     let back = std::mem::take(&mut visit.back);
     let s = primitives::sanitize_scale(f.s);
-    let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect());
+    let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     let contact = picker_pointer_active(ui);
     let (reflow, retired) = visit.geometry.observe_surface(&ctx, screen, s, None, contact);
     let stable = fresh && !reflow && !retired;
@@ -303,37 +347,24 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
         bp.settings.keyboard_preview.visit = Some(visit);
         return;
     }
-    let pad = (18.0*s).min(screen.width()*0.06);
     let card = Rect::from_center_size(screen.center(), vec2(screen.width()*0.94, screen.height()*0.88));
     let _shell = primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
-    let mut title = format!("{} · {}",t!("Keyboard theme"),visit.prefs.theme.display_name(i18n::language()));
-    let font = w::font_bold((24.0*s).min(card.height()*0.055));
-    let g = p.layout(title.clone(),font,Color32::WHITE,(card.width()-pad*2.).max(1.));
-    let header = card.top()+pad;
-    p.galley(pos2(card.left()+pad, header),g.clone(),Color32::WHITE);
-    // The sample is owned by this visit, never an editable field or copied
-    // from the user's active text target. One line cannot crowd out the board.
+    let title = format!("{} · {}",t!("Keyboard theme"),visit.prefs.theme.display_name(i18n::language()));
+    // The sample is owned by this visit, never copied from an active field.
     let keyboard = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
-    title = t!("Preview").to_owned();
+    let mut sample = t!("Preview").to_owned();
     if !keyboard.sample().is_empty() {
-        title.push_str(": ");
-        title.push_str(keyboard.sample());
+        sample.push_str(": ");
+        sample.push_str(keyboard.sample());
     }
-    let desc = p.layout_no_wrap(title,w::font((16.0*s).min(card.height()*0.035)),Color32::LIGHT_GRAY);
-    let label_y=header+g.size().y+pad*0.5;
-    let desc_rect = Rect::from_min_size(pos2(card.left()+pad,label_y),
-        vec2((card.width()-pad*2.).max(1.),desc.size().y));
-    p.with_clip_rect(desc_rect.intersect(p.clip_rect())).galley(desc_rect.min,desc.clone(),Color32::LIGHT_GRAY);
-    let footer_h=(44.0*s).min(card.height()*0.15);
-    let close = Rect::from_min_size(pos2(card.left()+pad, card.bottom()-pad-footer_h),
-        vec2((120.0*s).min(card.width()-2.*pad),footer_h));
-    let board = Rect::from_min_max(pos2(card.left()+pad,label_y+desc.size().y+pad*0.5),
-        pos2(card.right()-pad,close.top()-pad));
+    let (board, close) = preview_chrome(&p, card, s, &title, &sample);
     let painted = keyboard.paint(ui, &f.t, board, s);
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
     p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
-    p.text(close.center(),Align2::CENTER_CENTER,t!("Back"),w::font((16.0*s).min(footer_h*0.5)),Color32::WHITE);
+    let back_label = super::option_sheet::fitted_label(&p, t!("Back"),
+        w::font((16.0*s).min(close.height()*0.5)), Color32::WHITE, close.width()*0.86, close.height()*0.90);
+    p.with_clip_rect(close).galley(close.center() - back_label.size()*0.5, back_label, Color32::WHITE);
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
         i.pointer.primary_down(),i.pointer.primary_released()));
     let hit = close.is_positive() && card.contains_rect(close) && ui.clip_rect().contains_rect(close);
@@ -627,6 +658,37 @@ mod tests {
     }
 
     #[test]
+    fn w52_m26a_preview_reserves_real_keys_and_back_for_long_labels() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for scale in [1.0, 1.5] {
+            let screen = Rect::from_min_size(pos2(31.0, 29.0), vec2(250.0, 160.0));
+            let mut raw = egui::RawInput { screen_rect:Some(screen), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let card = Rect::from_center_size(screen.center(), screen.size() * 0.88);
+                let painter = ui.painter().with_clip_rect(card);
+                for label in [
+                    "Sélectionner les claviers disponibles · Français (Canada, clavier multilingue)",
+                    "Русская клавиатура · Длинное название раскладки для предварительного просмотра",
+                    "当前键盘主题 · 中文拼音及多种已启用键盘布局",
+                ] {
+                    let (board, back) = preview_chrome(&painter, card, scale, label, label);
+                    assert!(card.contains_rect(board) && card.contains_rect(back));
+                    assert!(board.bottom() < back.top() && board.height() > card.height() * 0.40);
+                    let mut sample = osk::ThemePreviewState::new(&OskPreferences::default());
+                    let paint = sample.paint(ui, &ui::Theme::default(), board, scale).unwrap();
+                    assert!(paint.panel.is_positive() && board.contains_rect(paint.panel));
+                    assert!(!paint.hits.is_empty());
+                    assert!(paint.hits.iter().all(|hit| board.contains_rect(hit.rect) && !back.intersects(hit.rect)));
+                }
+                assert!(osk::painted_keyboard_rect(ui.ctx()).is_none());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_live_layout_preview_follows_published_snapshot_and_retires_old_back_contact() {
         use OskInputLanguage::*;
         let ctx=egui::Context::default();
@@ -640,6 +702,20 @@ mod tests {
             owner:42,epoch:1,wake:current_wake_epoch()};
         let mut visit=Visit {scope,prefs:bp.settings.osk_prefs.clone(),scroll:(37.,51.),
             opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default(),keys:Default::default()};
+        let screen = Rect::from_min_size(pos2(0.,0.),vec2(640.,360.));
+        let board = screen.shrink2(vec2(20.,75.));
+        let paint_layout = |visit: &mut Visit| {
+            let mut layout = None;
+            let mut raw = egui::RawInput {screen_rect:Some(screen), ..Default::default()};
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let keys = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
+                layout = Some(keys.paint(ui, &ui::Theme::default(), board, 1.5).unwrap().layout);
+            });
+            out.textures_delta.clear();
+            layout.unwrap()
+        };
+        assert_eq!(paint_layout(&mut visit), EnUsQwerty);
         let box_rect=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
         assert!(!visit.touch_close(2,box_rect,Some(box_rect.center()),true,true,false,true));
 
@@ -651,6 +727,7 @@ mod tests {
         notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
         visit.refresh_snapshot(super::super::keyboard_layout_picker::published_prefs(&bp,&ctx));
         assert_eq!(visit.prefs,bp.settings.osk_prefs);
+        assert_eq!(paint_layout(&mut visit), EnUsColemak);
         assert!(!visit.touch_close(3,box_rect,Some(box_rect.center()),false,false,true,false));
         assert_eq!(visit.scope,scope);
         visit.painted=Some(3);

@@ -244,8 +244,9 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             self.cancel(ctx);
             return PickerOutcome::Cancelled;
         }
-        let clip = ui.clip_rect().intersect(ui.painter().clip_rect());
-        let Some((screen, scale)) = super::dropdowns::settings_compat_picker_surface(screen, clip, scale)
+        let clip = ctx.content_rect().intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+        let requested_scale = primitives::sanitize_scale(scale);
+        let Some((screen, scale)) = super::dropdowns::settings_compat_picker_surface(screen, clip, requested_scale)
             .filter(|_| ui.is_enabled())
         else {
             self.cancel(ctx);
@@ -261,7 +262,10 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         // pointer ownership may resurrect a suppressed confirmation.
         let moved_in_batch = raw_move || dir.is_some();
         let pointer = super::dropdowns::picker_pointer_active(ui);
-        let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, scale, None, pointer);
+        // A clipped short viewport can cap different requested zooms to the
+        // same card size; a prior gesture still belongs to the old surface.
+        let (reflow, retired_pointer) =
+            self.geometry.observe_surface(ctx, screen, requested_scale, Some(scale), pointer);
         let frame = ctx.cumulative_frame_nr();
         if T::RETIRE_POINTER_ON_MOVE && pointer && (moved_in_batch || self.mixed_pointer_frame.is_some()) {
             self.mixed_pointer_frame = Some(frame);
@@ -820,6 +824,28 @@ pub(super) mod tests {
             assert!(shown.is_positive() && screen().contains_rect(shown));
             assert!(picker.cancel_from_host());
         }
+    }
+
+    #[test]
+    fn w52_m26a_short_dropdown_zoom_retires_confirm_on_same_fitted_geometry() {
+        let ctx = egui::Context::default();
+        let mut picker = PositionDropdown::default();
+        let live = OskPositionMode::DockTop;
+        let target = OskPositionMode::DockBottom;
+        let short = Rect::from_min_size(Pos2::new(30.0, 420.0), vec2(300.0, 125.0));
+        let drive = |picker: &mut PositionDropdown, scale, dir, confirm| {
+            run_picker(&ctx, vec![], |ui| picker.draw(ui, short, scale, live, i18n::language(), dir, confirm))
+        };
+        let fitted = |scale| super::super::dropdowns::settings_compat_picker_surface(short, short, scale).unwrap().1;
+        assert_eq!(fitted(1.0), fitted(1.5));
+        open_virtual_picker(&ctx, &mut picker, live);
+        assert_eq!(drive(&mut picker, 1.0, None, false), Outcome::Open);
+        assert_eq!(drive(&mut picker, 1.0, Some(Dir::Down), false), Outcome::Open);
+        let id = Id::unique(("sp-dropdown-opt", title(), index(target)));
+        assert_eq!(picker.focus.current, Some(id));
+        assert_eq!(drive(&mut picker, 1.5, None, true), Outcome::Open);
+        assert_eq!(picker.focus.current, Some(id));
+        assert_eq!(drive(&mut picker, 1.5, None, true), Outcome::Selected(Selection { from: live, to: target }));
     }
 
     #[test]
