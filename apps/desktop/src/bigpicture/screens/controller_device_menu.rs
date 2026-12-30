@@ -7,6 +7,7 @@ use i18n::t;
 use model::AppId;
 use ui::widgets as w;
 use super::{controller_view,ControllerCalibrationVisit};
+use crate::bigpicture::steam_ui::controller::OverviewDeviceGear;
 
 #[derive(Clone,PartialEq,Eq)]
 pub(super) struct Origin {
@@ -85,15 +86,17 @@ struct Active {
     scroll:Scroller,
 }
 
-struct Tracker<T> {current:Option<T>,serial:u64}
-impl<T> Default for Tracker<T>{fn default()->Self{Self{current:None,serial:0}}}
+struct Tracker<T> {current:Option<T>,serial:u64,changed_frame:u64}
+impl<T> Default for Tracker<T>{fn default()->Self{Self{current:None,serial:0,changed_frame:0}}}
 impl<T:Clone+Eq> Tracker<T>{
-    fn present(&mut self,origin:Option<&T>)->Option<u64>{
+    fn present(&mut self,origin:Option<&T>,frame:u64)->Option<u64>{
         if self.current.as_ref()!=origin {
             self.serial=self.serial.checked_add(1)?;
             self.current=origin.cloned();
+            self.changed_frame=frame;
         }
-        self.current.as_ref().map(|_|self.serial)
+        // A second pass in the replacement frame isn't a confirmed new target.
+        (self.current.is_some() && frame>self.changed_frame).then_some(self.serial)
     }
 }
 
@@ -108,10 +111,12 @@ pub(in crate::bigpicture) fn is_open(bp:&BigPicture)->bool{
     bp.settings.controller_device_menu.active.is_some()
 }
 
-pub(super) fn present(bp:&mut BigPicture,origin:Option<&Origin>)->Option<Id>{
-    let serial=bp.settings.controller_device_menu.observed.present(origin)?;
+pub(super) fn present(bp:&mut BigPicture,ctx:&Context,origin:Option<&Origin>)->Option<OverviewDeviceGear>{
+    let serial=bp.settings.controller_device_menu.observed.present(origin,ctx.cumulative_frame_nr());
     let origin=origin?;
-    Some(Id::unique(("controller-device-gear",origin.app(),origin.page_epoch,origin.viewport,serial)))
+    let Some(serial)=serial else { ctx.request_repaint(); return None; };
+    let proof=Id::unique(("controller-device-gear",origin.app(),origin.page_epoch,origin.viewport,serial));
+    Some(if origin.mutable {OverviewDeviceGear::Settings(proof)} else {OverviewDeviceGear::ReadOnly(proof)})
 }
 fn fenced(bp:&BigPicture,ctx:&Context)->bool{
     bp.settings.controller_device_menu.closed.as_ref().is_some_and(|(viewport,frame,app,epoch)|
@@ -189,7 +194,7 @@ pub(super) fn open(bp:&mut BigPicture,ui:&Ui,f:&Frame,origin:Origin,proof:Id)->b
     if !foreground(bp)||!origin.current(bp,ui.ctx(),f.app)
         || !super::controller_calibration_visible(bp,ui)
         || !crate::bigpicture::steam_ui::controller::axis_review_input_live(ui)||is_open(bp)||fenced(bp,ui.ctx())
-        || present(bp,Some(&origin))!=Some(proof)
+        || present(bp,ui.ctx(),Some(&origin)).map(OverviewDeviceGear::proof)!=Some(proof)
         || controller_view::live_origin(bp,ui,f,origin.app()).as_ref()!=Some(&origin.view){return false;}
     // Revalidate with the existing current live inventory and exact producer.
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -304,8 +309,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
         match action{
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             Choice::Mapping if origin.mutable=>{
-                super::controller_layout::open_from_overview(bp,ui,f,game,gear,
-                    Some(crate::bigpicture::steam_skin_controller::ControllerBindingSection::Buttons),false);
+                super::controller_layout::open_mapping_from_device_gear(bp,ui,f,game,&origin.endpoint);
             }
             Choice::Preferences if origin.mutable=>{
                 crate::bigpicture::steam_ui::game_menus::open_device_preferences_from_controller(
@@ -337,12 +341,16 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
 #[test]
 fn w52_device_gear_tracker_never_reuses_replaced_or_aba_generation(){
     let mut tracker=Tracker::<(u64,u32)>::default();
-    let first=tracker.present(Some(&(7,10))).unwrap();
-    assert_eq!(tracker.present(Some(&(7,10))),Some(first));
-    let second=tracker.present(Some(&(7,11))).unwrap();
+    assert_eq!(tracker.present(Some(&(7,10)),1),None);
+    let first=tracker.present(Some(&(7,10)),2).unwrap();
+    assert_eq!(tracker.present(Some(&(7,10)),2),Some(first));
+    assert_eq!(tracker.present(Some(&(7,11)),3),None);
+    assert_eq!(tracker.present(Some(&(7,11)),3),None); // Same-frame repaints cannot arm.
+    let second=tracker.present(Some(&(7,11)),4).unwrap();
     assert_ne!(first,second);
-    assert_eq!(tracker.present(None),None);
-    let returned=tracker.present(Some(&(7,10))).unwrap();
+    assert_eq!(tracker.present(None,5),None);
+    assert_eq!(tracker.present(Some(&(7,10)),6),None);
+    let returned=tracker.present(Some(&(7,10)),7).unwrap();
     assert_ne!(returned,first);
     assert_ne!(returned,second);
 }

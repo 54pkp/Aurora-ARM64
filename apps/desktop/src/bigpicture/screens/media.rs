@@ -3281,11 +3281,15 @@ struct TrimModalState {
     source_stamp: Option<recording::TrimSourceStamp>,
     label: String,
     size_bytes: u64,
+    // The physical header is rechecked on the pinned decoder input. The editor
+    // timeline may be shorter: never extend it past the owned publication.
+    header_duration_ms: u64,
     total_duration_ms: u64,
     range: ClipTrimRangeMs,
     return_focus: Id,
     reviewed: bool,
     cursor_ms: u64,
+    scrub_serial: Option<u64>,
     selected_recheck: Option<u64>,
     motion_request: Option<TrimMotionRequest>,
     rail_pointer: TimelinePointer<TrimRailView>,
@@ -3313,11 +3317,13 @@ impl TrimModalState {
             source_stamp: None,
             label,
             size_bytes,
+            header_duration_ms: total_duration_ms,
             total_duration_ms,
             range,
             return_focus,
             reviewed: false,
             cursor_ms: 0,
+            scrub_serial: None,
             selected_recheck: None,
             motion_request: None,
             rail_pointer: TimelinePointer::default(),
@@ -3343,10 +3349,33 @@ impl TrimModalState {
         Some(state)
     }
 
+    // Both controller entry points bind the same authority used by selection
+    // playback and owned export. Read the receipt on the opening edge, never
+    // on every paint. A shorter receipt narrows the rail, not the file witness.
+    fn open_owned(album: &Album, owner: u64, view_game: AppId, return_focus: Id) -> Option<Self> {
+        if owner == 0 || album.sources.get(album.at) != Some(&EntrySource::Recordings) { return None; }
+        let path = album.current_local_path()?;
+        let root = album.recordings_path.as_deref()?;
+        if path.parent() != Some(root) { return None; }
+        let app = album_entry_app_id(album, album.at, view_game)?;
+        let asset = recording::owned_recording_assets(root, owner).remove(&path)?;
+        if asset.scope.account != owner || asset.scope.app_id != app || asset.path != path {
+            return None;
+        }
+        let measured = trim_offer(Some(album))?;
+        let mut state = Self::open_bound(path, album.label.clone(), album.current_size_bytes()?,
+            measured, return_focus, album.inspected?)?;
+        if state.source_stamp != Some(asset.publication_stamp()) { return None; }
+        let limit = measured.min(asset.duration_ms);
+        state.range = checked_trim_range_ms(0, limit, measured)?;
+        state.total_duration_ms = limit;
+        Some(state)
+    }
+
     fn review_key(&self)->Option<TrimReviewKey> {
         if !self.can_export(){return None;}
         Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
-            range:self.range,total:self.total_duration_ms})
+            range:self.range,total:self.total_duration_ms,header_ms:self.header_duration_ms})
     }
 
     fn step_start(&mut self, delta_ms: i64) {
@@ -3377,7 +3406,18 @@ impl TrimModalState {
         if ms > self.total_duration_ms { return false; }
         if self.cursor_ms != ms { self.motion_request = None; }
         self.cursor_ms=ms;
+        // A fresh release at the same millisecond is still a new request.
+        // No held/hover position can create a seek ticket.
+        self.scrub_serial=Some(next_media_d01_instance());
         true
+    }
+
+    fn scrub_key(&self, visit: (u64,u64,u64)) -> Option<TrimScrubKey> {
+        let mut source = self.review_key()?;
+        let (range, last) = trim_scrub_window(self.cursor_ms, source.total)?;
+        source.range = range;
+        Some(TrimScrubKey { source, visit, draft: self.draft_instance,
+            serial: self.scrub_serial?, point_ms: self.cursor_ms, last })
     }
 
     fn set_cursor_endpoint(&mut self, start: bool) -> bool {
@@ -3700,6 +3740,13 @@ fn timeline_fraction(axis: Rect, x: f32) -> Option<f64> {
     Some(((f64::from(x) - left) / width).clamp(0.0, 1.0))
 }
 
+const TRIM_PREVIEW_CAPTION_H: f32 = 36.0;
+
+fn trim_preview_columns(left: f32, top: f32, width: f32, gap: f32, height: f32) -> [Rect;3] {
+    let w = ((width - 2.0 * gap) / 3.0).max(0.0);
+    std::array::from_fn(|i| Rect::from_min_size(pos2(left + i as f32 * (w + gap),top),vec2(w,height)))
+}
+
 /// Pixel positions use the visible full track, not the card, viewport or hit slop.
 fn trim_track_ms(track: Rect, x: f32, total: u64) -> Option<u64> {
     (total != 0 && i64::try_from(total).is_ok()).then_some(())?;
@@ -3734,16 +3781,71 @@ struct TrimReviewKey {
     source: PathBuf,
     stamp: recording::TrimSourceStamp,
     range: ClipTrimRangeMs,
-    total: u64,
+    total: u64,      // editable end: min(measured header, owned publication)
+    header_ms: u64,  // exact source header witness, not the selectable end
 }
 impl TrimReviewKey {
+    fn same_source_timeline(&self, other: &Self) -> bool {
+        self.source == other.source && self.stamp == other.stamp
+            && self.header_ms == other.header_ms && self.total == other.total
+    }
+
     fn current(&self) -> bool {
         recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
+            && self.total <= self.header_ms
             && checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total).is_some()
     }
     #[cfg(test)]
     fn bounds_ms(&self) -> (u64,u64) {
         (self.range.start_ms,self.range.end_ms)
+    }
+}
+
+// Cursor review is independently scoped from the export endpoints. The
+// terminal cursor is exclusive: request the last actually proven picture in
+// the preceding millisecond, never seek to a guessed frame at media duration.
+fn trim_scrub_window(point: u64, total: u64) -> Option<(ClipTrimRangeMs, bool)> {
+    if point > total || total == 0 { return None; }
+    let last = point == total;
+    let start = if last { total - 1 } else { point };
+    Some((checked_trim_range_ms(start, start.checked_add(1)?, total)?, last))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrimScrubKey {
+    source: TrimReviewKey,
+    visit: (u64,u64,u64),
+    draft: u64,
+    serial: u64,
+    point_ms: u64,
+    last: bool,
+}
+
+type TrimScrubFrame = (egui::ColorImage, i64);
+struct PendingTrimScrub {
+    key: TrimScrubKey,
+    cancel: Arc<AtomicBool>,
+    receiver: oneshot::Receiver<Result<TrimScrubFrame, &'static str>>,
+}
+impl Drop for PendingTrimScrub {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
+}
+enum TrimScrubReview {
+    Pending(PendingTrimScrub),
+    Ready { key: TrimScrubKey, image: egui::TextureHandle, pts_us: i64 },
+    Failed { key: TrimScrubKey },
+}
+impl TrimScrubReview {
+    fn key(&self) -> &TrimScrubKey {
+        match self {
+            Self::Pending(p) => &p.key,
+            Self::Ready { key,.. } | Self::Failed { key } => key,
+        }
+    }
+}
+fn retire_other_scrub(review: &mut Option<TrimScrubReview>, current: Option<&TrimScrubKey>) {
+    if review.as_ref().is_some_and(|old| Some(old.key()) != current) {
+        *review = None;
     }
 }
 
@@ -3784,7 +3886,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&Atomic
     use std::io::{Seek,SeekFrom};
     if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
     let mut source=pinned_trim_source(key)?;
-    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.total)
+    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.header_ms)
         || source.seek(SeekFrom::Start(0)).is_err()
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
@@ -3929,8 +4031,7 @@ impl UnconfirmedTrim {
         // It must nevertheless have the same owner, login and game authority.
         old.same_login(Some(visit.owner), visit.login_epoch, &visit.steam_root)
             && old.uid == visit.uid && old.view_game == visit.view_game
-            && self.job.root == root && self.job.key.source == visible.source
-            && self.job.key.stamp == visible.stamp && self.job.key.total == visible.total
+            && self.job.root == root && self.job.key.same_source_timeline(visible)
             && self.job.trace.scope.get().is_some_and(|scope|
                 scope.account == visit.owner && (visit.view_game == 0 || scope.app_id == visit.view_game))
     }
@@ -4231,8 +4332,7 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
 
 fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<TrimModalState> {
     let visible = draft.review_key()?;
-    if visible.source != job.key.source || visible.stamp != job.key.stamp
-        || visible.total != job.key.total || !job.key.current() { return None; }
+    if !visible.same_source_timeline(&job.key) || !job.key.current() { return None; }
     draft.range = job.key.range;
     draft.cursor_ms = job.key.range.start_ms;
     draft.record_presentation(0, false);
@@ -5043,6 +5143,7 @@ pub(in crate::bigpicture) struct Gallery {
     crop: Option<crop_review::Modal>,
     trim: Option<TrimModalState>,
     trim_review: Option<TrimReview>,
+    trim_scrub: Option<TrimScrubReview>,
     trim_body_offset: f32,
     trim_body_geometry: Option<(Rect, f32, f32)>,
     trim_body_nav: Vec<(Id, usize, usize)>,
@@ -5441,7 +5542,7 @@ impl TrimCardLayout {
     fn new(area: Rect, clip: Rect, scale: f32, has_jobs: bool, retry: bool) -> Option<Self> {
         let area = visible_gallery_area(area, clip)?;
         if !scale.is_finite() || scale <= 0.0 { return None; }
-        let nominal_h = (if has_jobs { 830.0 } else { 756.0 }) + if retry { 54.0 } else { 0.0 };
+        let nominal_h = (if has_jobs { 842.0 } else { 768.0 }) + if retry { 54.0 } else { 0.0 };
         let normal_scale = scale.min(area.height() / nominal_h).min(area.width() / 700.0).max(0.1);
         let normal_w = area.width().min(700.0 * normal_scale);
         let normal_h = area.height().min(nominal_h * normal_scale + (44.0 - 48.0 * normal_scale).max(0.0) * 8.0);
@@ -5473,14 +5574,15 @@ impl TrimCardLayout {
         let job_label_height = if has_jobs { 18.0 * scale } else { 0.0 };
         let header_h = 81.0 * scale;
         let body_height = (footer_y - inner.top()).max(0.0);
-        let fixed_h = header_h + 28.0 * scale + job_label_height + rows as f32 * stride;
+        let captions_h = (4.0 + TRIM_PREVIEW_CAPTION_H) * scale;
+        let fixed_h = header_h + captions_h + job_label_height + rows as f32 * stride;
         let preview_limit = (tile_width * 9.0 / 16.0).min(150.0 * scale);
         let tile_height = if scrollable {
             // Prefer to keep both verified endpoints and their captions
             // inside the initial viewport. On an even smaller viewport
             // footer focus reveals the exact review interval instead.
-            preview_limit.min((body_height - header_h - 28.0 * scale).max(20.0))
-                .min((body_height - 28.0 * scale).max(0.0))
+            preview_limit.min((body_height - header_h - captions_h).max(20.0))
+                .min((body_height - captions_h).max(0.0))
         } else {
             preview_limit.min((body_height - fixed_h).max(0.0))
         };
@@ -5496,7 +5598,7 @@ impl TrimCardLayout {
     }
 
     fn row_span(self, row: usize, has_jobs: bool) -> (f32, f32) {
-        let top = 109.0 * self.scale + self.tile_height + row as f32 * self.stride
+        let top = (85.0 + TRIM_PREVIEW_CAPTION_H) * self.scale + self.tile_height + row as f32 * self.stride
             + if has_jobs && row >= 5 { self.job_label_height } else { 0.0 };
         (top, top + self.button_height)
     }
@@ -5506,7 +5608,8 @@ impl TrimCardLayout {
     }
 
     fn review_offset(self) -> f32 {
-        self.reveal(0.0, (81.0 * self.scale, 109.0 * self.scale + self.tile_height))
+        self.reveal(0.0, (81.0 * self.scale,
+            (85.0 + TRIM_PREVIEW_CAPTION_H) * self.scale + self.tile_height))
     }
 }
 
@@ -5999,11 +6102,13 @@ impl Gallery {
             return true;
         }
         if self.trim.as_mut().is_some_and(|trim|trim.rail_pointer.cancel_held()) {
+            if matches!(self.trim_scrub, Some(TrimScrubReview::Pending(_))) { self.trim_scrub = None; }
             return true;
         }
         if let Some(trim) = self.trim.take() {
             self.trim_child_return_edge = true;
             self.trim_review=None;
+            self.trim_scrub=None;
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
@@ -6201,6 +6306,8 @@ impl Gallery {
         // Confirmed failed export may reopen an older cloned draft. Only its
         // exact range/source is retained, never input or endpoint presentation.
         state.draft_instance = next_media_d01_instance();
+        state.scrub_serial = None;
+        self.trim_scrub = None;
         state.prepare_motion_preview();
         self.trim = Some(state);
         self.trim_review=None;
@@ -6223,6 +6330,7 @@ impl Gallery {
         self.page_step = 0;
         self.select_index = None;
         self.trim_review = None;
+        self.trim_scrub = None;
         self.trim_body_offset = 0.0;
         self.trim_body_geometry = None;
         self.trim_body_nav.clear();
@@ -6252,6 +6360,76 @@ impl Gallery {
         }
     }
 
+
+    // At most one actual endpoint OR cursor worker owns the pre-existing
+    // process lease. There is no FIFO of drag positions: only the latest
+    // committed cursor can be admitted once cancellation has drained.
+    // Returns true while that cursor is waiting for a real receipt.
+    fn poll_trim_scrub(&mut self, app: &SteamApp, ctx: &egui::Context,
+        current: Option<TrimScrubKey>, hold: bool) -> bool
+    {
+        retire_other_scrub(&mut self.trim_scrub, current.as_ref());
+        let Some(key) = current else { return false; };
+        if hold {
+            if matches!(self.trim_scrub, Some(TrimScrubReview::Pending(_))) {
+                self.trim_scrub = None;
+            }
+            return true;
+        }
+        // The caller has just verified the visible source. Repeat the stamp
+        // proof at receipt conversion/worker open, not for every idle poll.
+        if let Some(TrimScrubReview::Pending(p)) = self.trim_scrub.as_mut() {
+            let result = match p.receiver.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return true,
+                Err(oneshot::error::TryRecvError::Closed) => None,
+                Ok(result) => result.ok(),
+            };
+            self.trim_scrub = Some(match result {
+                Some((image, pts_us)) if key.source.current() => TrimScrubReview::Ready {
+                    key, pts_us, image: ctx.load_texture("trim-cursor-frame", image, egui::TextureOptions::LINEAR),
+                },
+                _ => TrimScrubReview::Failed { key },
+            });
+            ctx.request_repaint();
+            return false;
+        }
+        if self.trim_scrub.is_some() { return false; }
+        // Retire a slow old endpoint decode before waiting for its lease.
+        // A ready endpoint pair remains available and cannot be credited by
+        // this different cursor seek.
+        if matches!(self.trim_review, Some(TrimReview::Pending(_))) {
+            self.trim_review = None;
+        }
+        let Some(lease) = PlayerLease::take(&TRIM_PREVIEW_BUSY) else {
+            ctx.request_repaint_after(Duration::from_millis(35));
+            return true;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_key = key.clone();
+        let wake = ctx.clone();
+        let (tx, receiver) = oneshot::channel();
+        self.trim_scrub = Some(TrimScrubReview::Pending(PendingTrimScrub { key, cancel, receiver }));
+        app._rt.spawn_blocking(move || {
+            let result = (|| {
+                let live = || !worker_cancel.load(Ordering::Acquire) && !tx.is_closed();
+                if !live() { return Err(t!("This video can't be played")); }
+                let ffmpeg = recording::ffmpeg_binary().ok_or(t!("Clip export requires ffmpeg"))?;
+                let input = pinned_trim_source(&worker_key.source)?;
+                let ends = recording::trim_preview_endpoints(&input, worker_key.source.range, &live)
+                    .ok_or(t!("This video can't be played"))?;
+                let (ordinal, pts_us) = ends[usize::from(worker_key.last)];
+                if !live() { return Err(t!("This video can't be played")); }
+                let image = seek_trim_frame(&worker_key.source, &ffmpeg, ordinal, &worker_cancel)?;
+                if !live() { return Err(t!("This video can't be played")); }
+                Ok((image, pts_us))
+            })();
+            drop(lease);
+            if !worker_cancel.load(Ordering::Acquire) { let _ = tx.send(result); }
+            wake.request_repaint();
+        });
+        true
+    }
 
     fn poll_trim_review(&mut self, app:&SteamApp, ctx:&egui::Context) {
         let Some(key)=self.trim.as_ref().and_then(TrimModalState::review_key) else {
@@ -6515,6 +6693,7 @@ impl Gallery {
         self.clip_export = None;
         self.trim = None;
         self.trim_review=None;
+        self.trim_scrub=None;
         self.trim_body_offset = 0.0;
         self.trim_body_geometry = None;
         self.trim_body_nav.clear();
@@ -6693,7 +6872,8 @@ impl Gallery {
             self.tab = next_tab;
             self.confirm = None;
             self.trim = None;
-        self.trim_review=None;
+            self.trim_review=None;
+            self.trim_scrub=None;
             self.fullscreen = false;
             self.cloud_fullscreen = None;
             self.steam_cloud_return = None;
@@ -6706,7 +6886,8 @@ impl Gallery {
             self.sort = self.sort.next();
             self.confirm = None;
             self.trim = None;
-        self.trim_review=None;
+            self.trim_review=None;
+            self.trim_scrub=None;
             sort_changed = true;
         }
         if tab_changed || sort_changed {
@@ -7758,6 +7939,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let Some(area) = visible_gallery_area(area, ui.clip_rect()).filter(|_| ui.is_visible()) else {
                 if let Some(trim) = bp.media.trim.as_mut() { trim.prepare_motion_preview(); }
                 bp.media.trim_review = None;
+                bp.media.trim_scrub = None;
                 return f.view.height();
             };
             let page = bp.page();
@@ -7787,22 +7969,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             };
             if unconfirmed || !source_current {
                 bp.media.trim_review = None;
+                bp.media.trim_scrub = None;
                 if let Some(t) = bp.media.trim.as_mut() { t.reviewed = false; }
-            } else if !bp.media.trim.as_ref().is_some_and(|t| t.motion_request.is_some()) {
-                bp.media.poll_trim_review(f.app, ui.ctx());
             }
+            // Poll only after presenting/processing this frame's rail and
+            // current controls. A late failure must not add a Retry row and
+            // shift the actual captured rail during the release gesture.
             let frame = ui.ctx().cumulative_frame_nr();
             let (label, size, total, range, reviewed, cursor, selected_job) = {
                 let t = bp.media.trim.as_ref().unwrap();
                 (t.label.clone(), t.size_bytes, t.total_duration_ms, t.range, t.previously_presented(frame),
                     t.cursor_ms, t.selected_recheck)
             };
-            let matching = draft_key.as_ref().is_some_and(|k|
-                exact_review_ready(bp.media.trim_review.as_ref(), k));
             let retry = source_current && matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Failed { .. }));
             let has_jobs = !jobs.is_empty();
             let Some(layout) = TrimCardLayout::new(area, ui.clip_rect(), f.s, has_jobs, retry) else {
                 if let Some(trim) = bp.media.trim.as_mut() { trim.prepare_motion_preview(); }
+                bp.media.trim_review = None;
+                bp.media.trim_scrub = None;
                 return f.view.height();
             };
             let area = layout.area;
@@ -7880,9 +8064,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             // separate verified time/size line.
             paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,&label,w::font(16.0*s),dim_col,inner.width());
             y+=22.0*s;
-            let caption = format!("{} / {} · {}", format_trim_ms(range.duration_ms()),
-                format_trim_ms(total), recording::format_size_bytes(size));
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &caption, w::font(16.0 * s), dim_col, inner.width());
+            let duration_y = y;
             y += 27.0 * s;
             let gap = layout.gap;
             let tile_w = layout.tile_width;
@@ -7893,57 +8075,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let foot_y = layout.footer_y;
             let job_label_h = layout.job_label_height;
             let tile_h = layout.tile_height;
-            let first = Rect::from_min_size(pos2(inner.left(), y), vec2(tile_w, tile_h));
-            let last = Rect::from_min_size(pos2(first.right() + gap, y), vec2(tile_w, tile_h));
+            // Keep one fixed row: start and end remain independently
+            // visible review witnesses, the central cell is cursor-only.
+            // Width changes cannot move the rail when an async result arrives.
+            let [first, scrub, last] = trim_preview_columns(inner.left(), y, inner.width(), gap, tile_h);
             let previews_visible = tile_h >= 20.0 && media_d01_visible(ui, first, body_clip) && media_d01_visible(ui, last, body_clip);
-            for r in [first, last] { p.rect_filled(r, egui::CornerRadius::ZERO, Color32::BLACK); }
-            if let Some(TrimReview::Ready { start, end, .. }) = bp.media.trim_review.as_ref()
-                && matching
-            {
-                // A clipped endpoint may still show its real image through
-                // the body clip; it simply cannot attest to export review.
-                for (r, tex) in [(first, start), (last, end)] {
-                    let [w, h] = fit(tex.size(), r.width(), r.height());
-                    p.image(tex.id(), Rect::from_center_size(r.center(), vec2(w, h)),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
-            } else {
-                let status = match bp.media.trim_review.as_ref() {
-                    Some(TrimReview::Failed { message, .. }) => *message,
-                    _ if unconfirmed => t!("Clip save not confirmed"),
-                    _ if !source_current => t!("Clip source changed before export"),
-                    _ => t!("Loading…"),
-                };
-                for r in [first, last] {
-                    paint::line(&p, r.center(), Align2::CENTER_CENTER, status, w::font(14.0 * s), dim_col, r.width());
-                }
-            }
             y += tile_h + 4.0 * s;
-            let times=match bp.media.trim_review.as_ref() {
-                Some(TrimReview::Ready{pts_us,..}) if matching=>Some(*pts_us),
-                _=>None,
-            };
-            let caption=|label:&str,n:usize| times.map_or_else(||label.to_owned(),|p|
-                format!("{} · {:.6}s",label,p[n] as f64 / 1_000_000.0));
-            let start_caption=caption(t!("Trim start"),0);
-            let end_caption=caption(t!("Trim end"),1);
-            let caption_cell=|tile:Rect|Rect::from_min_size(pos2(tile.left(),y),vec2(tile_w,24.0*s));
+            let caption_y = y;
+            let caption_cell=|tile:Rect|Rect::from_min_size(pos2(tile.left(),caption_y),
+                vec2(tile.width(),TRIM_PREVIEW_CAPTION_H*s));
             let captions_visible = media_d01_visible(ui, caption_cell(first), body_clip)
                 && media_d01_visible(ui, caption_cell(last), body_clip);
-            paint::line(&p.with_clip_rect(caption_cell(first).intersect(body_clip)),pos2(first.left(),y),
-                Align2::LEFT_TOP,&start_caption,w::font(14.0*s),dim_col,tile_w);
-            paint::line(&p.with_clip_rect(caption_cell(last).intersect(body_clip)),pos2(last.left(),y),
-                Align2::LEFT_TOP,&end_caption,w::font(14.0*s),dim_col,tile_w);
-            y += 24.0 * s;
+            y += TRIM_PREVIEW_CAPTION_H * s;
 
             let controls_clip = body_clip;
             let (pressed, pointer_down, released, pointer_live) = ui.input(|input| {
                 let cancelled = input.raw.events.iter().any(|event| matches!(event,
                     egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
                 (input.pointer.primary_pressed(), input.pointer.primary_down(), input.pointer.primary_released(),
-                    input.raw.focused && input.viewport().focused != Some(false) && !cancelled)
+                    input.raw.focused && input.viewport().focused != Some(false)
+                        && input.viewport().minimized != Some(true) && !cancelled)
             });
-            let pointer_live = pointer_live && !trim_child_return && !scroll_changed && !ui.ctx().will_discard();
+            let surface_live = pointer_live && !trim_child_return && !ui.ctx().will_discard()
+                && ui.is_enabled() && ui.is_visible();
+            let pointer_live = surface_live && !scroll_changed;
             let visit_identity = (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch);
             let draft_instance = bp.media.trim.as_ref().unwrap().input_instance;
             let logical_nav = std::cell::RefCell::new(Vec::new());
@@ -8050,22 +8205,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let point = drag.preview_x.and_then(|x| trim_track_ms(rail, x, total))
                 .or(committed).unwrap_or(cursor);
             let moving = drag.blocking || point_prev || point_next;
-            if let Some(committed) = committed.filter(|point| *point != cursor) {
+            if let Some(committed) = committed {
+                // Even A -> B -> A or a repeated release at A is a new
+                // generation. Never retain a texture from an older request.
                 bp.media.trim.as_mut().unwrap().place_cursor(committed);
+                bp.media.trim_scrub = None;
                 ui.ctx().request_repaint();
-            }
-            if rail_visible {
-                let mark = |ms: u64| {
-                    let left = f64::from(rail.left());
-                    (left + (f64::from(rail.right()) - left)*(ms as f64)/(total as f64)) as f32
-                };
-                let axis_y = rail.top() + btn_h * 0.64;
-                let axis = |secs| pos2(mark(secs), axis_y);
-                p.line_segment([axis(0), axis(total)], egui::Stroke::new(4.0, dim_col.gamma_multiply(0.6)));
-                p.line_segment([axis(range.start_ms), axis(range.end_ms)], egui::Stroke::new(4.0, accent));
-                p.circle_filled(axis(point), 5.0 * s.max(0.8), title_col);
-                paint::line(&p, pos2(rail.center().x, rail.top() + btn_h * 0.25), Align2::CENTER_CENTER,
-                    &format_trim_ms(point), w::font(14.0 * s), title_col, rail.width());
             }
             y += stride;
             let from = edge(inner.left(), y, tile_w);
@@ -8113,6 +8258,85 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 else { trim.step_start(start_delta); trim.step_end(end_delta); }
                 bp.media.trim_review = None;
                 ui.ctx().request_repaint();
+            }
+
+            let current_range = bp.media.trim.as_ref().unwrap().range;
+            let current_key = bp.media.trim.as_ref().and_then(TrimModalState::review_key);
+            let matching = source_current && current_key.as_ref().is_some_and(|k|
+                exact_review_ready(bp.media.trim_review.as_ref(), k));
+            let caption = format!("{} / {} · {}", format_trim_ms(current_range.duration_ms()),
+                format_trim_ms(total), recording::format_size_bytes(size));
+            paint::line(&p, pos2(inner.left(), duration_y), Align2::LEFT_TOP, &caption,
+                w::font(16.0 * s), dim_col, inner.width());
+            if rail_visible {
+                let mark = |ms: u64| {
+                    let left = f64::from(rail.left());
+                    (left + (f64::from(rail.right()) - left)*(ms as f64)/(total as f64)) as f32
+                };
+                let axis_y = rail.top() + btn_h * 0.64;
+                let axis = |secs| pos2(mark(secs), axis_y);
+                p.line_segment([axis(0), axis(total)], egui::Stroke::new(4.0, dim_col.gamma_multiply(0.6)));
+                p.line_segment([axis(current_range.start_ms), axis(current_range.end_ms)], egui::Stroke::new(4.0, accent));
+                p.circle_filled(axis(point), 5.0 * s.max(0.8), title_col);
+                paint::line(&p, pos2(rail.center().x, rail.top() + btn_h * 0.25), Align2::CENTER_CENTER,
+                    &format_trim_ms(point), w::font(14.0 * s), title_col, rail.width());
+            }
+
+            let scrub_key = bp.media.trim.as_ref().and_then(|draft| draft.scrub_key(visit_identity));
+            let scrub_current = surface_live && source_current && !unconfirmed && !dismissed
+                && !bp.media.trim.as_ref().is_some_and(|t| t.motion_request.is_some());
+            // During the actual hold, do not show or start a previous cursor
+            // seek. A release only starts the latest single request below.
+            let scrub_hold = drag.blocking && committed.is_none();
+            for r in [first, scrub, last] { p.rect_filled(r, egui::CornerRadius::ZERO, Color32::BLACK); }
+            let paint_frame = |r: Rect, tex: &egui::TextureHandle| {
+                let [w,h] = fit(tex.size(),r.width(),r.height());
+                p.image(tex.id(),Rect::from_center_size(r.center(),vec2(w,h)),
+                    Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::WHITE);
+            };
+            let times = match bp.media.trim_review.as_ref() {
+                Some(TrimReview::Ready { start,end,pts_us,.. }) if matching => {
+                    paint_frame(first,start); paint_frame(last,end); Some(*pts_us)
+                }
+                other => {
+                    let status = match other {
+                        Some(TrimReview::Failed { message,.. }) => *message,
+                        _ if unconfirmed => t!("Clip save not confirmed"),
+                        _ => t!("Loading…"),
+                    };
+                    for r in [first,last] {
+                        paint::line(&p,r.center(),Align2::CENTER_CENTER,status,w::font(14.0*s),dim_col,r.width());
+                    }
+                    None
+                }
+            };
+            let cursor_pts = match bp.media.trim_scrub.as_ref() {
+                Some(TrimScrubReview::Ready { key,image,pts_us })
+                    if scrub_current && !scrub_hold && Some(key)==scrub_key.as_ref() && key.source.current() => {
+                    paint_frame(scrub,image); Some(*pts_us)
+                }
+                current => {
+                    let status = if !scrub_current { t!("Preview unavailable") }
+                        else if scrub_hold || scrub_key.is_none() { t!("Preview") }
+                        else if matches!(current, Some(TrimScrubReview::Failed { key })
+                            if Some(key)==scrub_key.as_ref()) { t!("Preview unavailable") }
+                        else { t!("Loading…") };
+                    paint::line(&p,scrub.center(),Align2::CENTER_CENTER,status,w::font(14.0*s),dim_col,scrub.width());
+                    None
+                }
+            };
+            for (tile,label,pts) in [(first,t!("Trim start"),times.map(|p|p[0])),
+                (scrub,t!("Preview"),cursor_pts),(last,t!("Trim end"),times.map(|p|p[1]))] {
+                let caption_p = p.with_clip_rect(caption_cell(tile).intersect(body_clip));
+                paint::line(&caption_p,pos2(tile.left(),caption_y),Align2::LEFT_TOP,
+                    label,w::font(14.0*s),dim_col,tile.width());
+                if let Some(pts) = pts {
+                    // Keep microsecond source PTS distinct from the selected
+                    // cursor/endpoint millisecond, including a straddling VFR picture.
+                    let text = format!("{:.6}s",pts as f64 / 1_000_000.0);
+                    paint::line(&caption_p,pos2(tile.left(),caption_y+17.0*s),Align2::LEFT_TOP,
+                        &text,w::font(14.0*s),dim_col,tile.width());
+                }
             }
 
             // Motion playback uses the same immutable key, but never grants
@@ -8198,6 +8422,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         draft.request_motion_preview(current, visit_identity))
                 {
                     bp.media.trim_review = None; // retire its receiver and signal worker cancellation
+                    bp.media.trim_scrub = None;
                 }
                 let visible = preview_eligible && pointer_live && recheck.is_none()
                     && !bp.focus.moved && media_d01_visible(ui, preview_rect, controls_clip);
@@ -8252,6 +8477,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             } else if let Some(t) = bp.media.trim.as_mut() {
                 if t.record_presentation(frame, review_presented) {
                     ui.ctx().request_repaint();
+                }
+                // Never poll endpoint failure while a pointer owns the rail.
+                // This keeps the Retry row/layout stable through its last release.
+                if scrub_hold && matches!(bp.media.trim_review, Some(TrimReview::Pending(_))) {
+                    bp.media.trim_review = None;
+                }
+                let scrub_busy = bp.media.poll_trim_scrub(f.app,ui.ctx(),
+                    if scrub_current { scrub_key } else { None }, scrub_hold);
+                if !drag.blocking && !scrub_busy && !unconfirmed && pointer_live {
+                    bp.media.poll_trim_review(f.app,ui.ctx());
                 }
             }
             bp.media.update(f.app,ui.ctx(),id,false,false,None);
@@ -8502,13 +8737,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
         && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(source_path,album.label.clone(),size_bytes,duration,clip_trim_action_id(),album.inspected?)
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, clip_trim_action_id()));
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
             ui.ctx().request_repaint();
@@ -10949,20 +11181,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && next_tab.is_none()
         && bp.media.step == 0
         && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(
-                source_path,
-                album.label.clone(),
-                size_bytes,
-                duration,
-                active_tile,
-                album.inspected?,
-            )
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, active_tile));
         if let Some(trim_state) = pending_trim {
             bp.media.remember_asset_return(f.app.state.launch_epoch,bp.page_focus_epoch);
             bp.media.begin_trim(&mut bp.focus, trim_state);
@@ -11352,12 +11574,12 @@ mod tests {
                 assert!(layout.tile_height >= 20.0);
                 assert!(layout.button_height >= MIN_MEDIA_ACTION_PILL_HEIGHT);
                 let y = layout.inner.top() + 81.0 * layout.scale;
-                let first = Rect::from_min_size(pos2(layout.inner.left(), y),
-                    vec2(layout.tile_width, layout.tile_height));
-                let last = first.translate(vec2(layout.tile_width + layout.gap, 0.0));
-                assert!(clip.contains_rect(first) && clip.contains_rect(last));
+                let [first,scrub,last] = trim_preview_columns(layout.inner.left(),y,layout.inner.width(),
+                    layout.gap,layout.tile_height);
+                assert!(clip.contains_rect(first) && clip.contains_rect(scrub) && clip.contains_rect(last));
+                assert!(first.right() <= scrub.left() && scrub.right() <= last.left());
                 let rows = 5 + usize::from(jobs) + usize::from(retry);
-                let control_top = y + layout.tile_height + 28.0 * layout.scale;
+                let control_top = y + layout.tile_height + (4.0 + TRIM_PREVIEW_CAPTION_H) * layout.scale;
                 let controls_bottom = control_top + rows as f32 * layout.stride + layout.job_label_height;
                 // Rounding of CSS point sums is immaterial; all actual
                 // control rectangles end a row gap before the footer.
@@ -11401,7 +11623,8 @@ mod tests {
                     assert!(layout.card.contains_rect(footer));
                     let review = layout.review_offset();
                     assert!(81.0 * layout.scale >= review - 0.001);
-                    assert!(109.0 * layout.scale + layout.tile_height <= review + layout.body_height + 0.001);
+                    assert!((85.0 + TRIM_PREVIEW_CAPTION_H) * layout.scale + layout.tile_height
+                        <= review + layout.body_height + 0.001);
                     let rows = 5 + usize::from(jobs) + usize::from(retry);
                     for row in 0..rows {
                         let span = layout.row_span(row, jobs);
@@ -14626,7 +14849,7 @@ mod tests {
             .stderr(std::process::Stdio::null()).status().unwrap();
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
-            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000};
+            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000,header_ms:4_000};
         let cancel=AtomicBool::new(false);
         let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
             key.range,&||true).expect("decoded presentation bounds");
@@ -14636,6 +14859,15 @@ mod tests {
         let center=|im:&egui::ColorImage|im.pixels[(im.size[1]/2)*im.size[0]+im.size[0]/2];
         let r=center(&red);let b=center(&blue);
         assert!(r.r()>150&&r.b()<80);assert!(b.b()>150&&b.r()<80);
+        // Same pinned 4 s source but an owned publication ending at 1.957 s:
+        // its final millisecond must still decode red, not the physical blue tail.
+        let limited=TrimReviewKey { range:ClipTrimRangeMs{start_ms:1_956,end_ms:1_957},
+            total:1_957,..key.clone() };
+        let ends=recording::trim_preview_endpoints(&pinned_trim_source(&limited).unwrap(),
+            limited.range,&||true).unwrap();
+        assert_eq!(ends,[(19,1_900_000);2]);
+        let last=center(&seek_trim_frame(&limited,&ffmpeg,ends[1].0,&cancel).unwrap());
+        assert!(last.r()>150&&last.b()<80);
         cancel.store(true,Ordering::Release);
         assert!(seek_trim_frame(&key,&ffmpeg,a,&cancel).is_err());
     }
@@ -15129,6 +15361,129 @@ mod tests {
     }
 
     #[test]
+    fn w52_trim_scrub_latest_release_retires_async_receipt_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_10000.mp4");
+        std::fs::write(&source, synthetic_movie_ms(10_000)).unwrap();
+        let visible = entry_stamp(source.file_name().unwrap(), &std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let mut draft=TrimModalState::open_bound(source.clone(),"synthetic".into(),100,10_000,
+            clip_trim_action_id(),visible).unwrap();
+        let visit=(7,8,9);
+        let unchanged=draft.range;
+        assert!(draft.scrub_key(visit).is_none());
+        let track=Rect::from_min_max(pos2(20.0,30.0),pos2(420.0,74.0));
+        let geometry=TimelineGeometry::new(track,track,1.50,1.50).unwrap();
+        let idle=TimelinePointerSample{live:true,..Default::default()};
+        let mut pointer=TimelinePointer::default();
+        pointer.observe(1,Some(geometry),idle);
+        assert!(pointer.observe(2,Some(geometry),w40_c51_press(40.0)).started);
+        for (frame,x) in [(3,410.0),(4,25.0),(5,400.0)] {
+            let drag=pointer.observe(frame,Some(geometry),TimelinePointerSample{down:true,drag_x:Some(x),..idle});
+            assert_eq!(drag.preview_x,Some(x));
+            assert!(drag.committed_x.is_none());
+            assert!(draft.scrub_key(visit).is_none());
+        }
+        let release=pointer.observe(6,Some(geometry),w40_c51_release(420.0));
+        assert!(draft.place_cursor(trim_track_ms(track,release.committed_x.unwrap(),10_000).unwrap()));
+        let first=draft.scrub_key(visit).unwrap();
+        assert_eq!(first.point_ms,10_000);
+        assert_eq!(first.source.bounds_ms(),(9999,10_000));
+        assert!(first.last);
+        let busy=AtomicBool::new(false);
+        let lease=PlayerLease::take(&busy).unwrap();
+        let cancel=Arc::new(AtomicBool::new(false));
+        let (old_tx,rx)=oneshot::channel();
+        let mut review=Some(TrimScrubReview::Pending(PendingTrimScrub{
+            key:first.clone(),cancel:Arc::clone(&cancel),receiver:rx}));
+        // Cross the entire timeline twice and return to exactly the same
+        // endpoint. No intermediate request can sit in a queue.
+        assert!(draft.place_cursor(1));
+        let middle=draft.scrub_key(visit).unwrap();
+        assert_eq!(middle.source.bounds_ms(),(1,2));assert!(!middle.last);
+        retire_other_scrub(&mut review,Some(&middle));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(review.is_none());
+        assert!(PlayerLease::take(&busy).is_none());
+        assert!(old_tx.send(Err("synthetic old result")).is_err());
+        assert!(draft.place_cursor(10_000));
+        let latest=draft.scrub_key(visit).unwrap();
+        assert_ne!(first,latest);
+        assert_eq!(first.source,latest.source);
+        assert_eq!(draft.range,unchanged);
+        drop(lease);
+        let _new_lease=PlayerLease::take(&busy).unwrap();
+        let ctx=egui::Context::default();
+        let image=ctx.load_texture("synthetic-scrub",egui::ColorImage::filled([2,2],Color32::BLUE),
+            egui::TextureOptions::LINEAR);
+        review=Some(TrimScrubReview::Ready{key:latest.clone(),image,pts_us:9_987_000});
+        retire_other_scrub(&mut review,Some(&latest));
+        assert!(matches!(&review,Some(TrimScrubReview::Ready{pts_us:9_987_000,..})));
+        retire_other_scrub(&mut review,draft.scrub_key((7,8,10)).as_ref());
+        assert!(review.is_none(),"different visit cannot paint prior decoded frame");
+        let mut gallery=Gallery::default();
+        let mut focus=super::super::super::focus::Focus::default();
+        gallery.begin_trim(&mut focus,draft);
+        assert!(gallery.trim.as_ref().unwrap().scrub_key(visit).is_none());
+        assert!(gallery.trim.as_mut().unwrap().place_cursor(10_000));
+        let reopened=gallery.trim.as_ref().unwrap().scrub_key(visit).unwrap();
+        assert_ne!(latest,reopened);
+        let cancel=Arc::new(AtomicBool::new(false));
+        let (old_tx,rx)=oneshot::channel();
+        gallery.trim_scrub=Some(TrimScrubReview::Pending(PendingTrimScrub{
+            key:reopened.clone(),cancel:Arc::clone(&cancel),receiver:rx}));
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(),"real B consumes trim");
+        assert!(gallery.trim.is_none() && gallery.trim_scrub.is_none());
+        assert_eq!(gallery.pending_focus,Some(clip_trim_action_id()));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(old_tx.send(Err("late after B")).is_err());
+        let other=dir.path().join("aurora_clip_43_20000.mp4");
+        std::fs::write(&other,synthetic_movie_ms(20_000)).unwrap();
+        let visible=entry_stamp(other.file_name().unwrap(),&std::fs::symlink_metadata(&other).unwrap()).unwrap();
+        let second=TrimModalState::open_bound(other,"other".into(),100,20_000,steam_tile_id(2),visible).unwrap();
+        gallery.begin_trim(&mut focus,second);
+        assert_eq!(gallery.pending_focus,Some(trim_cancel_id()));
+        assert!(gallery.trim.as_ref().unwrap().scrub_key(visit).is_none());
+        assert!(gallery.trim.as_mut().unwrap().place_cursor(10_000));
+        let next=gallery.trim.as_ref().unwrap().scrub_key(visit).unwrap();
+        assert_ne!(reopened.source,next.source);
+        assert_ne!(reopened.draft,next.draft);
+        assert_eq!(gallery.trim.as_ref().unwrap().range.duration_ms(),20_000);
+    }
+
+    #[test]
+    fn w52_trim_scrub_columns_and_half_open_cursor_at_long_150_percent() {
+        for total in [1,431,83_000_911] {
+            assert_eq!(trim_scrub_window(0,total).unwrap().0.start_ms,0);
+            let (tail,last)=trim_scrub_window(total,total).unwrap();
+            assert!(last); assert_eq!((tail.start_ms,tail.end_ms),(total-1,total));
+            assert!(trim_scrub_window(total+1,total).is_none());
+        }
+        assert!(trim_scrub_window(0,0).is_none());
+        for scale in [1.0,1.25,1.42,1.50] {
+            for height in [260.0,480.0,640.0] {
+                let view=Rect::from_min_size(pos2(12.0,22.0),vec2(570.0,height));
+                let layout=TrimCardLayout::new(view,view,scale,false,false).unwrap();
+                let offset=layout.review_offset();
+                let body=Rect::from_min_max(layout.inner.min,pos2(layout.inner.right(),layout.footer_y));
+                let y=layout.inner.top()+81.0*layout.scale-offset;
+                let columns=trim_preview_columns(layout.inner.left(),y,layout.inner.width(),layout.gap,layout.tile_height);
+                for r in columns {
+                    let caption=Rect::from_min_size(pos2(r.left(),r.bottom()+4.0*layout.scale),
+                        vec2(r.width(),TRIM_PREVIEW_CAPTION_H*layout.scale));
+                    assert!(r.is_positive() && body.expand(0.01).contains_rect(r));
+                    assert!(body.expand(0.01).contains_rect(caption));
+                }
+                assert!(columns[0].right() <= columns[1].left() && columns[1].right() <= columns[2].left());
+                assert!((columns[2].right()-layout.inner.right()).abs()<0.01);
+                // The cursor tile and its pending/ready state have no effect
+                // on the actual rail row geometry or original range buttons.
+                assert_eq!(layout.row_span(0,false).0,
+                    (85.0+TRIM_PREVIEW_CAPTION_H)*layout.scale+layout.tile_height);
+            }
+        }
+    }
+
+    #[test]
     fn w40_c51_trim_long_duration_keeps_exact_endpoints_and_real_media_identity() {
         let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
         let total=u64::from(u32::MAX)*1000;
@@ -15152,6 +15507,53 @@ mod tests {
         assert_eq!(media_asset_return_index(&a, original, 1, [
             (1, a.clone(), replaced)
         ]), None);
+    }
+
+    #[test]
+    fn w52_owned_crop_controller_preview_export_share_the_shorter_timeline() {
+        for (header, published) in [(493u32,431u64), (431,493), (475,1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let rec = root.join("recordings");
+            std::fs::create_dir(&rec).unwrap();
+            let source = rec.join("aurora_clip_42_100.mp4");
+            let bytes = synthetic_movie_ms(header);
+            std::fs::write(&source, &bytes).unwrap();
+            let scope = recording::RecordingScope { account:7, app_id:42, session:3, output:"fixture".into() };
+            recording::persist_fixture_recording_asset(&rec,&scope,1,&source,published).unwrap();
+            let assets = recording::owned_recording_assets(&rec,7);
+            let mut album = scan_filtered_impl(&root.join("steam"),7,42,false,SortOrder::Name,
+                MediaTab::Clips,Some(&rec),Some(&assets)).unwrap().unwrap();
+            let arrival = RecordingArrival { scope,job_id:1,path:source.clone(),duration_ms:published };
+            assert!(arrival.load_into(&mut album,||true,|_,_|None).is_some());
+            let open = |owner,game| TrimModalState::open_owned(&album,owner,game,clip_trim_action_id());
+            assert!(open(8,42).is_none() && open(7,43).is_none());
+
+            let mut draft = open(7,0).unwrap();
+            let limit = published.min(u64::from(header));
+            let full = draft.review_key().unwrap();
+            assert_eq!((full.header_ms,full.total,full.bounds_ms()),(u64::from(header),limit,(0,limit)));
+            assert_eq!(open(7,42).unwrap().review_key().unwrap(),full);
+            draft.step_start(i64::MAX);  // controller "+" clamps at the last legal 1ms
+            draft.step_end(i64::MAX);
+            assert!(draft.place_cursor(limit));
+            let visit = (7,3,1);
+            let cursor = draft.scrub_key(visit).unwrap();
+            let key = draft.review_key().unwrap();
+            assert_eq!(key.bounds_ms(),(limit-1,limit));
+            assert!(cursor.last);
+            assert_eq!(cursor.source.range,key.range);
+            assert!(!draft.place_cursor(limit+1));
+            assert!(draft.request_motion_preview(key.clone(),visit));
+            let preview = draft.take_motion_preview(visit,true,false).unwrap();
+            assert_eq!(preview,key);
+            let job = TrimJob { root:rec.clone(),key:key.clone(),job_id:2,trace:Arc::default() };
+            let reopened = take_trim_recheck_draft(open(7,42).unwrap(),&job).unwrap();
+            assert_eq!(reopened.review_key(),Some(preview));
+            assert_eq!(reopened.cursor_ms,limit-1);
+            assert!(!reopened.reviewed);
+            assert_eq!(std::fs::read(&source).unwrap(),bytes);
+        }
     }
 
     #[test]

@@ -2863,7 +2863,7 @@ mod tests{
         let fixture = Fixture::new();
         let key = TrimReviewKey { source: fixture.a.clone(),
             stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
-            range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000 };
+            range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000, header_ms: 8_000 };
         let preview = SelectionPreview { key: key.clone(), launch_epoch: 5, draft_instance: 17 };
         assert!(preview.matches(Some((17, &key)), 5, || true));
         assert!(!preview.matches(Some((17, &key)), 5, || false));

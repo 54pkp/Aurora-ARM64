@@ -2734,12 +2734,6 @@ fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
     if let Some(history) = history {
         for g in history { (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(&mut h); }
     }
-    for (id, rel) in &state.friends {
-        if *rel != model::Relationship::Friend { continue; }
-        id.hash(&mut h);
-        state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
-            p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
-    }
     state.launching.hash(&mut h);
     for id in &state.cloud_syncing { id.hash(&mut h); }
     for (id, p) in &state.moving { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
@@ -2784,6 +2778,14 @@ fn home_model_fingerprint(
     // Raw recommendation ranks can stay unchanged while Store evidence
     // resolves, expires or is invalidated by a platform selection change.
     store_recommendations.hash(&mut h);
+    // Home paints names, avatars and rich presence; a Library grid does not.
+    let state = &app.state;
+    for (id, rel) in &state.friends {
+        if *rel != model::Relationship::Friend { continue; }
+        id.hash(&mut h);
+        state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
+            p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
+    }
     hash_home_news(news, &mut h);
     pinned.hash(&mut h);
     activity.hash(&mut h);
@@ -7573,6 +7575,22 @@ fn w35_shortcut_history_cache_distinguishes_unknown_unrecorded_and_epoch() {
     assert_ne!(stamp(Some(&LastLaunch(7))),stamp(Some(&LastLaunch(9))));
 }
 
+// Explicit search sort and mixed-collection order can each consume these
+// ranks. Other sorts never read them, so presence cannot invalidate the grid.
+fn library_uses_playing_counts(mode: library_search::LibrarySortMode, explicit: Option<library_search::LibrarySortMode>) -> bool {
+    use library_search::LibrarySortMode::FriendsPlaying;
+    super::steam_ui::library::effective_sort(explicit.unwrap_or(mode)) == FriendsPlaying
+}
+
+#[test]
+fn w52_library_grid_depends_only_on_the_selected_friends_rank() {
+    use library_search::LibrarySortMode::{Title, FriendsPlaying};
+    assert!(!library_uses_playing_counts(Title, None));
+    assert!(library_uses_playing_counts(FriendsPlaying, None));
+    assert!(library_uses_playing_counts(Title, Some(FriendsPlaying)));
+    assert!(!library_uses_playing_counts(FriendsPlaying, Some(Title)));
+}
+
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -7616,7 +7634,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
-    f.app.state.library_friend_playing_stamp().hash(&mut h);
+    if library_uses_playing_counts(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
+        f.app.state.library_friend_playing_stamp().hash(&mut h);
+    }
     super::identity::viewer(&f.app.state).hash(&mut h);
     // The projected FilterScope carries these two generations; never
     // reuse an Arc from a retired visit. Drawer repaint alone changes neither.
@@ -8034,7 +8054,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     // Aggregate the same current authenticated CM presence as the detail
     // cards once per view. No raw group-persona/phase-only or fabricated zero.
-    let friends_by_app = (!f.app.demo && !f.app.exiting)
+    let friends_by_app = (!f.app.demo && !f.app.exiting
+        && library_uses_playing_counts(steam_filter.sort_mode, explicit_search_sort))
         .then(|| f.app.state.library_friend_playing_counts()).flatten();
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
@@ -10553,6 +10574,8 @@ fn detail_catalog_license(state:&client::State,id:AppId)->bool {
 pub(super) struct DetailPrimaryScope {
     pub(super) key: Id,
     pub(super) actionable: bool,
+    // Only ordinary Play/Install/Update may be replaced by a family remedy.
+    family_start: bool,
     cancel_scope: Option<client::LaunchScope>,
 }
 
@@ -10651,7 +10674,17 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             cancel_scope.map(client::LaunchScope::turn_key),
             detail_operation_receipt(action,pending_worker,integrity)),
     ));
-    DetailPrimaryScope { key, actionable: allowed, cancel_scope }
+    let family_start = !soundtrack && target == GameButton::Normal
+        && matches!(action, MainAction::Play | MainAction::Install | MainAction::Update);
+    DetailPrimaryScope { key, actionable: allowed, family_start, cancel_scope }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_family_detail_scope(state: &client::State, app: AppId) -> DetailPrimaryScope {
+    // The renderer fixture supplies only synthetic installation/route data;
+    // the family generation is the same live reducer fingerprint as above.
+    DetailPrimaryScope { key: Id::unique(("detail-family-fixture", app, client::family::state_fingerprint(state))),
+        actionable: detail_catalog_license(state, app), family_start: true, cancel_scope: None }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -10830,6 +10863,17 @@ pub(crate) fn apply_game_detail_action(
         let current = detail_primary_scope(bp, f, id);
         if !detail_primary_release_matches(receipt,current.key,
             action != GameDetailAction::PrimaryCta || current.actionable) {
+            return;
+        }
+        // The raw reducer fingerprint cannot see a report's display deadline
+        // cross during this very frame. Re-evaluate the exact same detail
+        // family projection at the dispatch boundary, not a second licence
+        // rule or an optimistic CTA/retry conversion. Resume/Stop/download
+        // and the legacy skin are intentionally outside this admission.
+        if current.family_start && !super::steam_ui::detail::family_primary_release_current(
+            bp, ui, f, id, action == GameDetailAction::OpenStorePage)
+        {
+            ui.ctx().request_repaint();
             return;
         }
         current.cancel_scope
@@ -13122,9 +13166,9 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return height;
     }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    let gear_proof=controller_device_menu::present(bp,gear_origin.as_ref());
+    let device_gear=controller_device_menu::present(bp,ui.ctx(),gear_origin.as_ref());
     #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
-    let gear_proof=None;
+    let device_gear=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let quick=can_edit.then(||controller_layout::overview_summary_scoped(bp,ui,f,id,observed));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13146,7 +13190,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
     let (height, action, view_layout_rect) = controller::draw_controller_overview_mode_with_device_gear(
-        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,gear_proof);
+        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,device_gear);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13165,7 +13209,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             if let (Some(proof),Some(origin))=(proof,gear_origin) {
                 if controller_device_menu::open(bp,ui,f,origin,proof) {return height;}
             }
-            f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));
+            f.actions.push(extensions::Action::Toast(t!("Controller-specific settings are unavailable.").into()));
         }
         Some(Intent::OpenCalibrationReadback)
             if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>

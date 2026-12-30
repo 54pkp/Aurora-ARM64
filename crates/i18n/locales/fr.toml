@@ -6971,6 +6971,11 @@
 # W50 controller, System and scoped filter/gyro labels
 "For games without official controller support, browse Community Layouts." = "Pour les jeux sans prise en charge officielle des manettes, parcourez les configurations de la communauté."
 "Controller-specific changes are available through the gear icon menu above." = "Les réglages propres à la manette sont accessibles depuis le menu en forme d’engrenage ci-dessus."
+"Use the gear to view calibration. Device settings can't be changed here." = "La roue dentée permet de consulter l’étalonnage. Les paramètres de l’appareil ne sont pas modifiables ici."
+"Controller-specific settings are unavailable." = "Les paramètres propres à la manette ne sont pas disponibles."
+"Use View Layout to inspect the bindings or Edit Layout to open the editor." = "Choisissez « Voir la configuration » pour consulter les affectations ou « Modifier la configuration » pour ouvrir l’éditeur."
+"Use View Layout to inspect the current bindings." = "Choisissez « Voir la configuration » pour consulter les affectations actuelles."
+"Edit Layout opens this game's layout editor. Device options depend on the selected controller." = "« Modifier la configuration » ouvre l’éditeur de ce jeu. Les options disponibles dépendent de la manette sélectionnée."
 "Quick Settings by Action Set" = "Réglages rapides par ensemble d’actions"
 "Add command" = "Ajouter une commande"
 "Beta Participation" = "Programmes bêta"
