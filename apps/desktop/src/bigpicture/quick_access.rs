@@ -4970,6 +4970,14 @@ fn w50_reader_quick_settings_only_typed_public_values() {
     assert_eq!(reader_quick_settings_label(qa_id("brightness"), &model), Some(format!("{}, 54%", t!("Brightness"))));
     assert_eq!(reader_quick_settings_label(qa_id("system-wifi"), &model), Some(reader_switch(t!("Wi-Fi"), true)));
     assert_eq!(reader_quick_settings_label(qa_id("system-bluetooth"), &model), None);
+    for (readback, expected) in [(Some(true), true), (Some(false), false)] {
+        model.bluetooth_enabled = readback;
+        assert_eq!(reader_quick_settings_label(qa_id("system-bluetooth"), &model),
+            Some(reader_switch(t!("Bluetooth"), expected)));
+    }
+    model.bluetooth_enabled = None;
+    assert_eq!(reader_quick_settings_label(qa_id("system-bluetooth"), &model), None,
+        "an expired or pending readback must not announce Off");
     assert_eq!(reader_quick_settings_label(qa_id("system-output"), &model), None);
     assert_eq!(reader_quick_settings_label(qa_id("chat-private"), &model), None);
     assert_eq!(reader_quick_settings_label(qa_id("plugin-arbitrary-label"), &model), None);
@@ -12892,6 +12900,8 @@ fn steam_quick_settings_rows(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_disabled = (!can_set_mic).then(|| t!("Read-only"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bluetooth_readback = sys.bluetooth_readback();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (brightness_pct, volume_pct, volume_muted, bluetooth_enabled) = {
         let c = &sys.controls;
         let readable = !f.app.demo && !c.unavailable;
@@ -12900,15 +12910,10 @@ fn steam_quick_settings_rows(
             backlight.as_ref().map(|seen| seen.percent),
             output_levels.map(|(v, _)| v.min(100) as u8),
             output_levels.is_some_and(|(_, muted)| muted),
-            // Readback paints the pill; write authority is checked separately.
-            // Pending or denied does not synthesize a new checked value.
-            if readable && !c.loading {
-                match c.radios.bluetooth {
-                    super::system::RadioState::On => Some(true),
-                    super::system::RadioState::Off => Some(false),
-                    _ => None,
-                }
-            } else { None },
+            // Same effective, freshness-filtered snapshot as the header.
+            // Global audio loading must not erase valid Bluetooth display
+            // evidence, and a Bluetooth write must retire its old evidence.
+            if !f.app.demo { bluetooth_readback.checked() } else { None },
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -12948,11 +12953,14 @@ fn steam_quick_settings_rows(
             denied(false, wifi_wait, wifi_enabled == Some(true) && c.radios.ssh_active)
                 .or_else(|| wifi_radio.disabled_reason())
                 .or_else(|| denied(c.wifi_toggle_target().is_none() || wifi_radio.target().is_none(), None, false)),
-            if restricted || c.radios.bluetooth == RadioState::Unavailable { Some(t!("Unavailable")) }
-            else if radio_pending == Some(QamRadioKind::Bluetooth) { Some(t!("Operation pending")) }
-            else if c.pending_radio || c.loading || radio_pending.is_some() { Some(t!("Busy")) }
-            else if bluetooth_enabled.is_none() || !matches!(c.radios.bluetooth, RadioState::On | RadioState::Off) { Some(t!("Unknown")) }
-            else if !accepts_quick_writes { Some(t!("Read-only")) } else { None },
+            quick_settings::bluetooth_disabled_reason(
+                bluetooth_enabled,
+                restricted || bluetooth_readback.unavailable() || c.radios.bluetooth == RadioState::Unavailable,
+                radio_pending == Some(QamRadioKind::Bluetooth) || bluetooth_readback.pending(),
+                c.pending_radio || c.loading || radio_pending.is_some(),
+                matches!(c.radios.bluetooth, RadioState::On | RadioState::Off),
+                accepts_quick_writes,
+            ),
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13266,6 +13274,10 @@ fn steam_quick_settings_rows(
                 if accepts_quick_writes && input_clear && rows.active && !ctx.will_discard()
                     && !controls.unavailable && !controls.pending_radio && !controls.loading
                     && availability.bluetooth_disabled.is_none()
+                    // Display fallback is not write authority. Recheck the
+                    // current raw radio bit in addition to the former gate.
+                    && matches!((controls.radios.bluetooth, desired),
+                        (super::system::RadioState::On, false) | (super::system::RadioState::Off, true))
                     && bp.sys_status.bluetooth_toggle_target() == Some(desired)
                 {
                     let result = bp.system.set_qam_bluetooth(desired, &ctx);
