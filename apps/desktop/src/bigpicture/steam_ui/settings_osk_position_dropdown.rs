@@ -1047,6 +1047,40 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn w52_keyboard_position_last_option_survives_independent_text_zoom() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let live = OskPositionMode::AutoAvoidFocus;
+        let target = *OskPositionMode::ALL.last().expect("position options");
+        assert_ne!(live, target);
+        for scale in [1.0, 1.42, 1.5] {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 100);
+            let mut picker = PositionDropdown::default();
+            open_virtual_picker(&ctx, &mut picker, live);
+            let viewport = Rect::from_min_size(Pos2::new(30.0, 40.0), vec2(360.0, 300.0));
+            let drive = |picker: &mut PositionDropdown, dir, confirm| {
+                run_picker(&ctx, vec![], |ui| {
+                    picker.draw(ui, viewport, scale, live, i18n::language(), dir, confirm)
+                })
+            };
+            assert_eq!(drive(&mut picker, None, false), Outcome::Open);
+            for _ in index(live) + 1..OskPositionMode::ALL.len() {
+                assert_eq!(drive(&mut picker, Some(Dir::Down), false), Outcome::Open);
+                assert_eq!(drive(&mut picker, None, false), Outcome::Open);
+            }
+            let selected = Id::unique(("sp-dropdown-opt", title(), index(target)));
+            assert_eq!(picker.focus.current, Some(selected));
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+            assert_eq!(drive(&mut picker, None, true), Outcome::Open);
+            assert_eq!(picker.focus.current, Some(selected));
+            let hit = ctx.read_response(selected).expect("real final option").interact_rect;
+            assert!(hit.is_positive() && viewport.contains_rect(hit));
+            assert_eq!(drive(&mut picker, None, true),
+                Outcome::Selected(Selection { from: live, to: target }));
+        }
+    }
+
+    #[test]
     fn w37_osk_bottom_choice_reflow_reveals_same_option_and_retires_held_pointer() {
         let ctx = egui::Context::default();
         let mut picker = PositionDropdown::default();
