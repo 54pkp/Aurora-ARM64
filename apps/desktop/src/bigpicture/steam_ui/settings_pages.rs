@@ -7174,7 +7174,7 @@ mod row_renderer {
                                 && child.is_visible() && child.is_enabled() && !child.ctx().will_discard()
                                 && child.ctx().current_pass_index() == 0)
                                 .then(|| id.with((bp.page_focus_epoch, child.ctx().viewport_id())));
-                            let gesture = super::super::game_menus::begin_complete_property_row(
+                            let gesture = crate::bigpicture::steam_ui::game_menus::begin_complete_property_row(
                                 &child, &mut bp.focus, id, r, row_clip.intersect(body_input.clip), scope);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, r, &label);
