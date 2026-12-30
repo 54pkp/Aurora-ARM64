@@ -12,8 +12,32 @@ pub(super) fn scope_for_document(base:serde_json::Value, doc:&LayoutDocument, cf
     if selected.is_none() && client::pads::gyro_scope_needs_exact_set(&cfg.native_axes,&base){return None;}
     selected.or(Some(base))
 }
+/// Targets are captured only on opening/revalidating an edit, never from the
+/// current output stack. An imported name without a unique preset is absent.
+pub(super) fn edit_targets(parent:&serde_json::Value,doc:&LayoutDocument,cfg:&GameControllerConfig)->Vec<serde_json::Value>{
+    if !is_set(parent) || client::pads::gyro_source_review_pending(&cfg.native_axes,parent){return vec![];}
+    let layers=client::pads::gyro_edit_layer_scopes(parent,doc);
+    if layers.is_empty(){return vec![];}
+    std::iter::once(parent.clone()).chain(layers).collect()
+}
+pub(super) fn target_labels(ticket:&ScopedAxisEdit)->Vec<String>{
+    ticket.gyro_targets.iter().map(|s|{
+        let (kind,name)=s["gyro_layer"].as_str().map(|name|(t!("Action layer"),name))
+            .unwrap_or((t!("Action set"),s["set"].as_str().unwrap_or("")));
+        format!("{kind}: {name}{}",if *s==ticket.scope{format!(" · {}",t!("Current"))}else{String::new()})
+    }).collect()
+}
+pub(super) fn pick(ticket:&mut ScopedAxisEdit,target:&serde_json::Value)->bool{
+    if !ticket.gyro || !ticket.gyro_targets.contains(target){return false;}
+    let Some(tuning)=NativeAxisGroup::desired(ticket.visit.game,&ticket.expected.native_axes,target)else{return false;};
+    ticket.scope=target.clone();ticket.tuning=tuning;true
+}
 fn is_set(scope:&serde_json::Value)->bool{scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)}
 fn inherited_mode(cfg:&GameControllerConfig, id:AppId, scope:&serde_json::Value)->GyroBehaviorMode{
+    if scope.get("gyro_layer").is_some() && let Some(parent)=client::pads::gyro_parent_scope(scope) &&
+        let Some(t)=NativeAxisGroup::desired(id,&cfg.native_axes,&parent) && t.gyro_mode!=ScopedGyroMode::Inherit {
+        return GyroBehaviorMode::from_scoped(t.gyro_mode);
+    }
     let old=client::pads::gyro_device_scope(scope).and_then(|base|NativeAxisGroup::desired(id,&cfg.native_axes,&base))
         .map(|t|GyroBehaviorMode::from_scoped(t.gyro_mode)).unwrap_or_default();
     if old!=GyroBehaviorMode::Inherit{old}else{cfg.gyro_behavior}

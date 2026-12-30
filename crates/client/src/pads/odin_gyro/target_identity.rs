@@ -1,6 +1,291 @@
-//! Opaque, local evidence only. A same-target identity never grants a
-//! controller route, an analog output, permission to open, or a guest binding.
-use std::{collections::HashSet, time::Instant};
+//! Identity and single-report source data from the already-open verified
+//! managed HID reader. Neither grants a game-side output or analog arm.
+use crate::pads::deck_uhid_identity::{DeckBinding, DeckHidraw, DeckTarget};
+use super::evidence::StampedSameReport;
+use crate::pads::gyro::GyroConfig;
+use std::{collections::HashSet, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Instant};
+
+/// The exact *source* game lease under which the packet was drained. The
+/// internal source grant epoch is not a compositor serial or an analog arm.
+/// Keeping this alongside the packet cannot grant a downstream write.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct GameReportScope {
+    pub(super) launch: (u64, u64, u32, u64),
+    pub(super) reader_generation: u64,
+    pub(super) source_grant_epoch: u64,
+    pub(super) source_revision: u64,
+    pub(super) config: GyroConfig,
+}
+
+pub(super) struct ReaderSource {
+    pub(super) generation: u64,
+    raw: DeckHidraw,
+    target: DeckTarget,
+    live: AtomicBool,
+    // Single private packet-local slot, never a trace, device input reader,
+    // public UI sample, or queue. No downstream output caller yet.
+    game_report: Mutex<Option<(GameReportScope, StampedSameReport, Instant)>>,
+}
+
+impl ReaderSource {
+    // Only called after the managed Reader's existing exact native open and
+    // metadata/owner checks. No new filesystem query or input observation.
+    pub(super) fn new(generation: u64, raw: DeckHidraw, target: DeckTarget) -> Arc<Self> {
+        Arc::new(Self { generation, raw, target, live: AtomicBool::new(true),
+            game_report: Mutex::new(None) })
+    }
+
+    pub(super) fn same_target(&self, target: &DeckTarget) -> bool {
+        &self.target == target
+    }
+
+    pub(super) fn is_live(&self, generation: u64) -> bool {
+        generation != 0 && self.generation == generation && self.live.load(Ordering::Acquire)
+    }
+
+    pub(super) fn retire(&self) {
+        self.live.store(false, Ordering::Release);
+        self.clear_game_report();
+    }
+
+    pub(super) fn clear_game_report(&self) {
+        if let Ok(mut slot) = self.game_report.lock() { *slot = None; }
+    }
+
+    /// Called only by the existing authorized game Lane after the real
+    /// final foreground/reader check, and never by activity/passive reads.
+    pub(super) fn publish_game_report(&self, scope: GameReportScope, mut report: StampedSameReport,
+        owner_expires: Instant, now: Instant) {
+        if let Ok(mut slot) = self.game_report.lock() {
+            report.expires = report.expires.min(owner_expires);
+            let (owner, login, app, launch) = scope.launch;
+            *slot = (self.is_live(scope.reader_generation) && owner != 0 && login != 0
+                && app != 0 && launch != 0 && scope.source_grant_epoch != 0 && scope.source_revision != 0
+                && report.current(scope.reader_generation, now)).then_some((scope, report, now));
+        }
+    }
+
+    // Future code must derive the current *source* lease independently at
+    // the actual consumer boundary, not reuse a remembered epoch. The raw
+    // right axes are not yet that consumer's post-calibration physical axes.
+    fn take_game_report(&self, scope: GameReportScope, now: Instant) -> Option<StampedSameReport> {
+        let mut slot = self.game_report.lock().ok()?;
+        let (current, report, published_at) = slot.as_ref()?;
+        if *current != scope || now < *published_at { return None; } // old scope/time cannot steal new report
+        if !self.is_live(scope.reader_generation) || !report.current(scope.reader_generation, now) {
+            *slot = None;
+            return None;
+        }
+        Some(slot.take()?.1)
+    }
+
+    // Compare the independently proved consumer's actual open native pad
+    // identity, never a device type, product name, roster count or VID/PID.
+    // This by itself does NOT prove that the game accepts writes on that pad.
+    pub(super) fn match_consumer(
+        self: &Arc<Self>, generation: u64, binding: &DeckBinding, target: &DeckTarget,
+        pad_generation: u32, witness: Weak<()>, now: Instant, expires: Instant,
+    ) -> Option<ReaderMatch> {
+        (self.is_live(generation) && now < expires && pad_generation != 0 && witness.strong_count() != 0
+            && binding.instance != 0 && binding.connection != 0
+            && self.raw == binding.raw && self.same_target(target))
+            .then(|| ReaderMatch {
+                source: self.clone(), instance: binding.instance, connection: binding.connection,
+                pad_generation, witness, matched_at: now, expires,
+            })
+    }
+}
+
+// Opaque, process-local exact source match. No private path/owner exported or
+// logged, no input values, no write capability. Expiry cannot be renewed by a
+// consumer reusing these fields; get a new independent observation instead.
+#[derive(Clone)]
+pub(super) struct ReaderMatch {
+    source: Arc<ReaderSource>,
+    instance: u32,
+    connection: u32,
+    pub(super) pad_generation: u32,
+    witness: Weak<()>,
+    matched_at: Instant,
+    expires: Instant,
+}
+
+impl PartialEq for ReaderMatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source) && self.instance == other.instance
+            && self.connection == other.connection && self.pad_generation == other.pad_generation
+            && self.witness.ptr_eq(&other.witness)
+    }
+}
+impl Eq for ReaderMatch {}
+
+impl ReaderMatch {
+    /// Source-data handoff for the independently matched pad only. The
+    /// caller must still prove the actual current game/foreground/arm, and
+    /// apply that consumer's calibration/deadzone. Never build an output
+    /// receipt merely from these returned Deck bytes. No producer opens an
+    /// analog route; no existing relative lease is accepted as analog arm.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn take_same_game_report(
+        &self, current: &Arc<ReaderSource>, scope: GameReportScope, now: Instant,
+    ) -> Option<StampedSameReport> {
+        // The only production caller holds the independently resolved source
+        // arm and foreground guard for the take, reduction and final check.
+        if !self.current(current, scope.reader_generation, now) { return None; }
+        let packet = current.take_game_report(scope, now)?;
+        let after = Instant::now();
+        (self.current(current, scope.reader_generation, after) && packet.current(scope.reader_generation, after))
+            .then_some(packet)
+    }
+
+    pub(super) fn current(&self, current: &Arc<ReaderSource>, generation: u64, now: Instant) -> bool {
+        self.matched_at <= now && now < self.expires && self.witness.strong_count() != 0
+            && Arc::ptr_eq(&self.source, current) && current.is_live(generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pads::deck_uhid_identity::{DeckProof, deck_target_with};
+    use std::time::Duration;
+
+    fn binding() -> DeckBinding {
+        DeckBinding {
+            instance: 7, connection: 21,
+            raw: DeckHidraw {
+                device: "/dev/hidraw0".into(),
+                parent: "/sys/devices/virtual/misc/uhid/0003:28DE:12F0.0001".into(),
+                node_key: (1, 2, 3), parent_key: (4, 5),
+            },
+        }
+    }
+
+    // Actual production owner/path verifier invoked using independent
+    // synthetic replies, not a real bus or device.
+    fn target(owner: &str, deck: &str) -> DeckTarget {
+        let p = "/org/shadowblip/InputPlumber/";
+        deck_target_with(|args| {
+            let scalar = |value: &str| Some(format!("s \"{value}\""));
+            if args[0] == "call" { return scalar(owner); }
+            assert_eq!(args[1], owner);
+            match (args[2].strip_prefix(p)?, args[4]) {
+                ("CompositeDevice0", "Name") => scalar("AYN Odin 3"),
+                ("CompositeDevice0", "TargetDevices") =>
+                    Some(format!("ao 3 \"{p}{deck}\" \"{p}Keys\" \"{p}Mouse\"")),
+                (object, "DeviceType") if object == deck => scalar("deck-uhid"),
+                ("Keys", "DeviceType") => scalar("keyboard"),
+                ("Mouse", "DeviceType") => scalar("mouse"),
+                _ => None,
+            }
+        }).unwrap()
+    }
+
+    #[test]
+    fn w52_managed_reader_matches_actual_native_target_and_both_node_generations() {
+        let now = Instant::now();
+        let b = binding();
+        let source = ReaderSource::new(1, b.raw.clone(), target(":1.7", "Deck0"));
+        let deadline = now + Duration::from_millis(20);
+        let proof_tag = Arc::new(());
+        let witness = || Arc::downgrade(&proof_tag);
+        let matched = source.match_consumer(1, &b, &target(":1.7", "Deck0"), 31, witness(), now, deadline).unwrap();
+        assert!(matched.current(&source, 1, now));
+        assert!(!matched.current(&source, 1, now - Duration::from_millis(1)));
+        assert!(!matched.current(&source, 1, deadline));
+        assert!(source.match_consumer(2, &b, &target(":1.7", "Deck0"), 31, witness(), now, deadline).is_none());
+        assert!(source.match_consumer(1, &b, &target(":1.8", "Deck0"), 31, witness(), now, deadline).is_none());
+        assert!(source.match_consumer(1, &b, &target(":1.7", "Deck1"), 31, witness(), now, deadline).is_none());
+        assert!(source.match_consumer(1, &b, &target(":1.7", "Deck0"), 0, witness(), now, deadline).is_none());
+        for i in 0..4 {
+            let mut different = b.clone();
+            match i {
+                0 => different.raw.node_key.1 += 1, // same path, replacement inode
+                1 => different.raw.parent_key.1 += 1,
+                2 => different.instance = 0,
+                3 => different.connection = 0,
+                _ => unreachable!(),
+            }
+            assert!(source.match_consumer(1, &different, &target(":1.7", "Deck0"),31, witness(), now, deadline).is_none());
+        }
+        let mut reused = b.clone();
+        reused.connection += 1;
+        let fresh = source.match_consumer(1,&reused,&target(":1.7","Deck0"),32, witness(), now, deadline).unwrap();
+        assert!(fresh != matched);
+        // Even identical visible metadata plus a recycled numeric sequence
+        // cannot reuse the old actual Reader allocation.
+        let replacement = ReaderSource::new(1, b.raw.clone(), target(":1.7", "Deck0"));
+        assert!(!matched.current(&replacement, 1, now));
+        source.retire();
+        assert!(!matched.current(&source, 1, now));
+        assert!(source.match_consumer(1, &b, &target(":1.7", "Deck0"),31, witness(), now, deadline).is_none());
+    }
+
+    #[test]
+    fn w52_same_report_source_slot_one_shot_scope_owner_expiry_and_retirement() {
+        use super::super::evidence::SameReportFields;
+        use crate::pads::gyro::{GyroBehavior, GyroTriggerState};
+        let now = Instant::now();
+        let b = binding();
+        let source = ReaderSource::new(1,b.raw.clone(),target(":1.7","Deck0"));
+        let scope = GameReportScope { launch:(1,2,3,4),reader_generation:1,source_grant_epoch:5,
+            source_revision:1, config:GyroConfig{behavior:GyroBehavior::AsMouse,..Default::default()} };
+        // Synthetic stamped packet for this slot's independent lifecycle;
+        // the byte decoder itself is exercised separately in Reports tests.
+        let report = StampedSameReport { generation:1,received_at:now,host_event_ns:11,
+            delivery_sequence:1, expires:now+Duration::from_millis(20),
+            fields:SameReportFields{transport_sequence:7,right:[-4,9],
+                raw_degrees_per_second:[1.,2.,3.],trigger:GyroTriggerState::default(),motion_changed:true}};
+        let owner = now+Duration::from_millis(8);
+        let publish = now+Duration::from_millis(1);
+        source.publish_game_report(scope,report,owner,publish);
+        // A prior launch/grant/config/calibration revision may neither read
+        // nor consume the current packet, or make a pre-publication read.
+        assert!(source.take_game_report(GameReportScope{launch:(1,2,3,8),..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{source_grant_epoch:6,..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{source_revision:2,..scope},publish).is_none());
+        assert!(source.take_game_report(GameReportScope{reader_generation:2,..scope},publish).is_none());
+        assert!(source.take_game_report(scope,now).is_none());
+        let delivered=source.take_game_report(scope,publish).unwrap();
+        assert_eq!((delivered.fields.right,delivered.expires,delivered.host_event_ns),([-4,9],owner,11));
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        assert!(source.take_game_report(scope,owner).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        source.clear_game_report(); // next quiet/activity/invalid poll
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        source.retire(); // real Reader Drop/replace
+        assert!(source.take_game_report(scope,publish).is_none());
+        source.publish_game_report(scope,report,owner,publish);
+        assert!(source.take_game_report(scope,publish).is_none());
+    }
+
+    #[test]
+    fn w52_independent_consumer_proof_cannot_extend_owner_deadline_or_reuse_replacement() {
+        let now = Instant::now();
+        let b = binding();
+        let source = ReaderSource::new(1, b.raw.clone(), target(":1.7","Deck0"));
+        let mut proof = DeckProof::default();
+        assert!(proof.current_binding(now).is_none());
+        proof.select(Some(b.clone()));
+        proof.observe(Some((target(":1.7","Deck0"),now)),now,||31);
+        let (bound,consumer_target,pad_generation,expires,tag) = proof.current_binding(now).unwrap();
+        let observed = source.match_consumer(1,bound,consumer_target,pad_generation,tag,now,expires).unwrap();
+        let (_,_,_,again,_) = proof.current_binding(now + Duration::from_millis(17)).unwrap();
+        assert_eq!(again,expires);
+        assert!(observed.current(&source,1,now + Duration::from_millis(17)));
+        assert!(proof.current_binding(expires).is_none());
+        assert!(!observed.current(&source,1,expires));
+        proof.observe(None,now,||32);
+        assert!(proof.current_binding(now).is_none());
+        assert!(!observed.current(&source,1,now + Duration::from_millis(1)),
+            "independent consumer proof loss revokes even before original deadline");
+        proof.observe(Some((target(":1.8","Deck0"),now)),now,||32);
+        let (bound,target,pad_generation,expires,tag)=proof.current_binding(now).unwrap();
+        assert!(source.match_consumer(1,bound,target,pad_generation,tag,now,expires).is_none());
+    }
+}
 
 /// Both source events are distinguished from the actual managed Deck raw
 /// target. Keep kernel identity objects in memory only, never Debug/serialize.
@@ -40,7 +325,7 @@ pub(super) fn current(expected:u64,generation:Option<u64>,checked:Instant,expire
 }
 
 #[cfg(test)]
-mod tests {
+mod topology_tests {
     use super::*;
     use std::time::Duration;
     const CAPS:&str=r#"as 3 "Gyroscope:Center" "Gamepad:Axis:RightStick" "Accelerometer:Center""#;

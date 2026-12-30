@@ -3120,6 +3120,10 @@ fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:
 }
 /// Exact IMU endpoint preference, extended only by a proven unique selected base set.
 fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoint:&NativeEndpoint)->Option<serde_json::Value>{
+    gyro_ui_scopes(bp,f,visit,saved,endpoint).map(|(scope,_)|scope)
+}
+fn gyro_ui_scopes(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoint:&NativeEndpoint)
+    ->Option<(serde_json::Value,Vec<serde_json::Value>)>{
     use sha2::{Digest,Sha256};
     if !client::STANDALONE_ARM || visit.game==0 || !editable_key_source(saved)
         || f.app.state.steam_id!=visit.owner || f.app.state.phase!=client::state::Phase::LoggedIn
@@ -3134,7 +3138,10 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
         || (if f.app.state.online(){f.app.state.launch_epoch}else{0})!=actor_login
         || super::controller_view::selected_installation(bp,f,visit.game).as_ref()!=Some(&install)
         || client::app_binding(visit.game)!=*saved{return None;}
-    gyro_scope::scope_for_document(identity,&doc,&controller_config(visit.game))
+    let cfg=controller_config(visit.game);
+    let parent=gyro_scope::scope_for_document(identity,&doc,&cfg)?;
+    let targets=gyro_scope::edit_targets(&parent,&doc,&cfg);
+    Some((parent,targets))
 }
 /// Read-only config snapshot for the existing bounded View Layout reader.
 /// Cold read never initializes the mutable editor store.
@@ -3611,10 +3618,12 @@ impl ConfigReview {
             ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),self.deadzone.selected()),
             ReviewKind::Gyro=>{
                 if let Some(ticket)=self.axis_ticket.as_ref(){
-                    let labels=gyro_scope::choices(ticket).into_iter().map(|(label,_)|label).collect();
+                    let mut labels=gyro_scope::target_labels(ticket);
+                    let start=labels.len();
+                    labels.extend(gyro_scope::choices(ticket).into_iter().map(|(label,_)|label));
                     let selected=GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode);
                     return (t!("Per-controller gyro mode (saved)"),labels,
-                        GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).unwrap_or(usize::MAX));
+                        GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).map_or(usize::MAX,|i|start+i));
                 }
                 (t!("Gyro behavior"),GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect(),
                     GyroBehaviorMode::CHOICES.iter().position(|v|*v==c.gyro_behavior).unwrap_or(usize::MAX))
@@ -3789,6 +3798,7 @@ impl ConfigReview {
         if self.kind==ReviewKind::Gyro && client::STANDALONE_ARM{
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|t.gyro)else{return false;};
+            let Some(index)=index.checked_sub(ticket.gyro_targets.len())else{return false;};
             let Some(next)=gyro_scope::choices(ticket).get(index).and_then(|(_,next)|*next)else{return false;};
             return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
@@ -9565,6 +9575,7 @@ pub(super) struct ScopedAxisEdit {
     visit:Visit,scope:serde_json::Value,endpoint:NativeEndpoint,
     stamp:(u64,u64,u64,u64),gyro:bool,
     gyro_caps:Option<client::pads::GyroEditorCapabilities>,
+    gyro_targets:Vec<serde_json::Value>,
     expected:GameControllerConfig,pub tuning:ScopedAxisTuning,
 }
 pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
@@ -9585,19 +9596,21 @@ fn scoped_axis_tuning_read_domain(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let expected=controller_config(id);
     if read_controller_config_strict(&controller_config_path()).ok()?.get(id)!=expected{return None;}
     let roster=device_roster()?;
-    let scope=if gyro{gyro_ui_scope(bp,f,visit,&saved,&endpoint)?}
-        else{native_ui_scope(bp,f,visit,&saved,&expected,&roster,Some(&endpoint))?};
+    let (scope,gyro_targets)=if gyro{gyro_ui_scopes(bp,f,visit,&saved,&endpoint)?}
+        else{(native_ui_scope(bp,f,visit,&saved,&expected,&roster,Some(&endpoint))?,vec![])};
     let tuning=NativeAxisGroup::desired(id,&expected.native_axes,&scope)?;
     if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
         client::ActionSetSummary::selection_revision(id)){return None;}
     let gyro_caps=if gyro{Some(client::pads::gyro_editor_capabilities(&endpoint)?)}else{None};
-    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,gyro_caps,expected,tuning})
+    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,gyro_caps,gyro_targets,expected,tuning})
 }
 pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
     // Re-read the caller's CURRENT endpoint selection, not the old ticket's
     // selected device; a user selecting B while A's review is open revokes A.
-    let Some(current)=scoped_axis_tuning_read_domain(bp,ui,f,id,selected,ticket.gyro)else{return false;};
+    let Some(mut current)=scoped_axis_tuning_read_domain(bp,ui,f,id,selected,ticket.gyro)else{return false;};
+    // Reconstruct the target from the *fresh* base, document and endpoint.
+    if current.scope!=ticket.scope && !gyro_scope::pick(&mut current,&ticket.scope){return false;}
     if current.visit!=ticket.visit || current.scope!=ticket.scope || current.expected!=ticket.expected
         || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning
         || current.gyro_caps!=ticket.gyro_caps || !next.valid() || (ticket.gyro && !gyro_scope::can_write(&current,next)){return false;}
@@ -10788,6 +10801,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let mut owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
+            if let Some(t)=review.axis_ticket.as_ref().filter(|t|t.gyro && !t.gyro_targets.is_empty()) {
+                owner=owner.with(("gyro-edit-target",t.scope["gyro_layer"].as_str()));
+            }
             let cancel = if let Some(confirm) = confirmation {
                 let remove = match confirm.loss {
                     VirtualMenuLoss::RemoveMenu => format!("{}: {title}", t!("Remove")),
@@ -10816,7 +10832,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let index = confirmation.map_or_else(|| proposed.unwrap_or(i), |confirm| confirm.choice);
                     let loss = review.menu_loss(index);
                     let requested = i != cancel;
-                    if requested && confirmation.is_none() && let Some(loss) = loss {
+                    if requested && is_native_gyro && confirmation.is_none() &&
+                        let Some(target)=review.axis_ticket.as_ref().and_then(|ticket|ticket.gyro_targets.get(i)).cloned() {
+                        // Change only this open review. Selection is not a config
+                        // write, layer activation, or game-output authorization.
+                        if let Some(ticket)=picker.config_review.as_mut().and_then(|r|r.axis_ticket.as_mut()) {
+                            gyro_scope::pick(ticket,&target);
+                        }
+                        bp.focus.current=None; bp.focus.take_press(); bp.focus.moved=true;
+                    } else if requested && confirmation.is_none() && let Some(loss) = loss {
                         // The count picker makes a proposal only; do not touch the writer.
                         picker.virtual_menu_confirm = Some(VirtualMenuConfirm { choice: index, loss, opened_frame: frame });
                         bp.focus.current = None;
