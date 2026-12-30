@@ -2425,9 +2425,10 @@ mod tests {
             let mut actions = Vec::new();
             for _ in 0..3 {
                 actions.clear();
-                ctx.run_ui(raw.clone(), |ui| {
+                let mut out = ctx.run_ui(raw.clone(), |ui| {
                     group_view(ui, &t, state, &client, 42, view, &mut actions, false, 400.0);
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
             actions.into_iter().any(|a| matches!(a, Action::MarkGroupRead { group_id: 42, chat_id: 2 }))
         };
