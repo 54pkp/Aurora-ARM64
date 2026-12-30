@@ -22,6 +22,73 @@ pub(crate) enum Transport {
     Previous,
     Stop,
     Seek(u64),
+    Player(SettingChange),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum RepeatMode { #[default] Off, All, One }
+impl RepeatMode {
+    pub(crate) fn next(self, album: bool) -> Self {
+        match self { Self::Off if album => Self::All, Self::Off | Self::All => Self::One, Self::One => Self::Off }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct PlayerMix {
+    pub volume: Option<u8>,
+    pub muted: Option<bool>,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct PlayerSettings {
+    pub mix: PlayerMix,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub album: bool,
+    pub can_shuffle: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SettingChange {
+    Volume { from: u8, to: u8 }, Mute { from: bool }, Repeat { from: RepeatMode }, Shuffle { from: bool },
+}
+impl SettingChange {
+    fn admits(self, state: PlayerSettings) -> bool {
+        match self {
+            Self::Volume { from, to } => state.mix.volume == Some(from) && to <= 100 && from != to,
+            Self::Mute { from } => state.mix.muted == Some(from),
+            Self::Repeat { from } => state.repeat == from && (state.album || from != RepeatMode::All),
+            Self::Shuffle { from } => state.can_shuffle && state.album && state.shuffle == from,
+        }
+    }
+    fn reached(self, state: PlayerSettings) -> bool {
+        match self {
+            Self::Volume { to, .. } => state.mix.volume == Some(to),
+            Self::Mute { from } => state.mix.muted == Some(!from),
+            Self::Repeat { from } => state.repeat == from.next(state.album),
+            Self::Shuffle { from } => state.can_shuffle && state.shuffle != from,
+        }
+    }
+}
+
+// Immutable playlist indices; only an explicit album intent may auto-advance to a different entry.
+#[cfg(any(target_os = "linux", test))]
+struct PlaybackPlan { order: Vec<usize>, repeat: RepeatMode, shuffle: bool }
+#[cfg(any(target_os = "linux", test))]
+impl PlaybackPlan {
+    fn new(count: usize) -> Self { Self { order: (0..count).collect(), repeat: RepeatMode::Off, shuffle: false } }
+    fn rank(&self, index: usize) -> Option<usize> { self.order.iter().position(|&entry| entry == index) }
+    fn set_shuffle(&mut self, current: usize, enabled: bool, key: impl Fn(usize)->u64) {
+        if enabled == self.shuffle || self.rank(current).is_none() { return; }
+        if enabled { self.order.sort_by_cached_key(|&idx| (idx != current, key(idx), idx)); }
+        else { self.order.sort_unstable(); }
+        self.shuffle = enabled;
+    }
+    fn after(&self, intent: PlaybackIntent, index: usize) -> Option<usize> {
+        let rank = self.rank(index)?;
+        if self.repeat == RepeatMode::One { return Some(index); }
+        let next = intent.after_eof(rank, self.order.len()).or_else(||
+            (intent == PlaybackIntent::Album && self.repeat == RepeatMode::All).then_some(0))?;
+        self.order.get(next).copied()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,6 +252,8 @@ struct Active {
     token: u64,
     view: Option<(Snapshot, Instant)>,
     clock: Option<TrackClockView>,
+    settings: Option<(u64, PlayerSettings, ClockStamp)>,
+    output_unknown: Option<(u64, ClockStamp)>,
     latest_generation:Option<u64>,
     latest_seen:Option<Instant>,
     // Ending or positively replacing a player closes its readback generation
@@ -206,6 +275,7 @@ impl Active {
             grant_seen_at: Instant::now(),
             token,
             view: None,
+            settings:None,output_unknown:None,
             clock:None,latest_generation:None,latest_seen:None,
             #[cfg(any(target_os = "linux", test))]
             closed_generation: None,
@@ -248,6 +318,8 @@ impl Active {
             return false;
         }
         self.closed_generation = Some(generation);
+        self.settings = None;
+        self.output_unknown = None;
         self.view = None;
         self.clock = None;
         true
@@ -306,6 +378,7 @@ impl Active {
             if !pending.is_confirmed(view, *seen)
                 && !pending.has_post_deadline_toggle_readback(view, *seen)
                 && !self.clock.as_ref().is_some_and(|clock|pending.has_seek_readback(clock))
+                && !self.settings.is_some_and(|(g, settings, receipt)| pending.has_player_readback(g, settings, receipt, stamp))
             {
                 return None;
             }
@@ -341,6 +414,7 @@ impl Active {
 
     fn admits_seek(&self,generation:u64,action:Transport,now:ClockStamp)->bool{
         match action{
+            Transport::Player(change) => self.settings.is_some_and(|(g,settings,seen)| g == generation && now.fresh_since(seen) && change.admits(settings)),
             Transport::Seek(target)=>self.clock.as_ref().is_some_and(|clock|
                 clock.generation==generation&&now.fresh_since(clock.seen)&&clock.values().admits(target)),
             _=>true,
@@ -412,6 +486,8 @@ impl Active {
                 ||self.closed_generation.is_some_and(|old|v.generation<=old)) {
             return false;
         }
+        self.settings = None;
+        self.output_unknown = None;
         if let Some((ticket, rejected_at)) = self.rejected_skip {
             if self.pending != Some(ticket)
                 || !seen.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
@@ -479,10 +555,15 @@ impl PendingTransport {
                 Transport::Pause => view.generation == self.generation && view.paused,
                 Transport::Resume => view.generation == self.generation && !view.paused,
                 Transport::Next | Transport::Previous => view.generation > self.generation,
-                Transport::Stop|Transport::Seek(_) => false,
+                Transport::Stop|Transport::Seek(_)|Transport::Player(_) => false,
             }
     }
 
+    fn has_player_readback(self, generation: u64, settings: PlayerSettings, receipt: ClockStamp, now: ClockStamp) -> bool {
+        let Transport::Player(change) = self.action else {return false;};
+        self.generation == generation && now.fresh_since(receipt) && self.started_at.is_some_and(|at|
+            receipt.mono.checked_duration_since(at).is_some_and(|age| !age.is_zero() && (change.reached(settings) || age >= FRESH)))
+    }
     fn has_seek_readback(self,clock:&TrackClockView)->bool{
         let Transport::Seek(target)=self.action else{return false;};
         self.generation==clock.generation&&self.started_at.is_some_and(|started|
@@ -586,6 +667,26 @@ pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
     let mut v = s.state.lock().ok()?;
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     v.as_mut()?.published_view_at(ClockStamp::now()).cloned()
+}
+
+// No player/session is created by observing the drawer. Absence is not output failure.
+pub(crate) fn qam_controls(app: &SteamApp, generation: u64) -> Option<(TrackClockView, PlayerSettings)> {
+    let s = SERVICE.get()?.as_ref()?;
+    let mut slot = s.state.lock().ok()?;
+    retain_grant(&mut slot, |g| grant(app, g.app_id, &g.root));
+    let a = slot.as_mut()?;
+    let now = ClockStamp::now();
+    let clock = a.clock_view(now)?.clone();
+    let (g, settings, seen) = a.settings?;
+    (clock.generation == generation && g == generation && seen == clock.seen && now.fresh_since(seen))
+        .then_some((clock, settings))
+}
+pub(crate) fn qam_output_unconfirmed(app: &SteamApp) -> bool {
+    let Some(s) = SERVICE.get().and_then(Option::as_ref) else {return false;};
+    let Ok(mut slot) = s.state.lock() else {return false;};
+    retain_grant(&mut slot, |g| grant(app, g.app_id, &g.root));
+    slot.as_ref().is_some_and(|a| a.pending.is_none() && a.view.is_none() &&
+        a.output_unknown.is_some_and(|(g, at)| a.latest_generation == Some(g) && ClockStamp::now().fresh_since(at)))
 }
 
 pub(super) fn detail_readback(
@@ -700,6 +801,7 @@ fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
     g != 0
         && g == v.generation
         && match a {
+            Transport::Player(_) => true, // The independent worker-settings receipt is checked under this same lock.
             Transport::Pause => !v.paused,
             Transport::Resume => v.paused,
             Transport::Previous => v.can_previous,
@@ -770,6 +872,62 @@ fn request_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qam_worker_playlist_modes_never_expand_single_or_lose_frozen_entries() {
+        for count in 1..=16 {
+            for current in 0..count {
+                let mut plan = PlaybackPlan::new(count);
+                assert_eq!(plan.after(PlaybackIntent::Single,current),None);
+                assert_eq!(plan.after(PlaybackIntent::Album,current), (current+1<count).then_some(current+1));
+                for seed in 0..4usize {
+                    plan.set_shuffle(current,true,|i|((i ^ seed).wrapping_mul(37)%19) as u64);
+                    assert_eq!(plan.order[0],current);
+                    let mut sorted=plan.order.clone(); sorted.sort_unstable();
+                    assert_eq!(sorted,(0..count).collect::<Vec<_>>());
+                    for (rank,&idx) in plan.order.iter().enumerate() {
+                        assert_eq!(plan.rank(idx),Some(rank));
+                        plan.repeat=RepeatMode::Off;
+                        assert_eq!(plan.after(PlaybackIntent::Album,idx),plan.order.get(rank+1).copied());
+                        plan.repeat=RepeatMode::All;
+                        assert_eq!(plan.after(PlaybackIntent::Album,idx),Some(plan.order[(rank+1)%count]));
+                        assert_eq!(plan.after(PlaybackIntent::Single,idx),None);
+                        plan.repeat=RepeatMode::One;
+                        assert_eq!(plan.after(PlaybackIntent::Single,idx),Some(idx));
+                        assert_eq!(plan.after(PlaybackIntent::Album,idx),Some(idx));
+                    }
+                    plan.set_shuffle(current,false,|_|0);
+                    assert_eq!(plan.order,(0..count).collect::<Vec<_>>());
+                }
+            }
+        }
+        assert_eq!(PlaybackPlan::new(0).after(PlaybackIntent::Album,0),None);
+    }
+
+    #[test]
+    fn qam_player_settings_need_observed_value_and_fresh_same_generation() {
+        let observed=PlayerSettings{ mix:PlayerMix{volume:Some(0), muted:Some(false)},
+            repeat:RepeatMode::Off,shuffle:false,album:false,can_shuffle:false };
+        let mute=SettingChange::Mute{from:false};
+        assert!(mute.admits(observed)); assert!(!mute.reached(observed));
+        assert!(mute.reached(PlayerSettings {mix:PlayerMix{muted:Some(true),..observed.mix},..observed}));
+        assert!(!SettingChange::Volume{from:1,to:2}.admits(observed));
+        assert!(!SettingChange::Volume{from:0,to:101}.admits(observed));
+        assert!(!SettingChange::Shuffle{from:false}.admits(observed));
+        assert_eq!(RepeatMode::Off.next(observed.album), RepeatMode::One);
+        assert_eq!(RepeatMode::Off.next(true), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(true), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(true), RepeatMode::Off);
+        let now=Instant::now(); let at=|ms:u64,boot:u64|ClockStamp{mono:now+Duration::from_millis(ms),boot:Some(Duration::from_millis(boot))};
+        let pending=PendingTransport{generation:7,queued_at:now,started_at:Some(now),action:Transport::Player(mute)};
+        let muted=PlayerSettings{mix:PlayerMix{volume:Some(0),muted:Some(true)},..observed};
+        assert!(!pending.has_player_readback(7,muted,at(0,0),at(1,1)));
+        assert!(!pending.has_player_readback(8,muted,at(1,1),at(2,2)));
+        assert!(!pending.has_player_readback(7,observed,at(1,1),at(2,2)));
+        assert!(!pending.has_player_readback(7,muted,at(1,1),at(2,5_000)));
+        assert!(pending.has_player_readback(7,muted,at(1,1),at(2,2)));
+        assert!(pending.has_player_readback(7,observed,at(1_010,1_010),at(1_011,1_011)));
+    }
 
     #[test]
     fn w52_native_media_key_tickets_never_retarget_or_start_a_session() {

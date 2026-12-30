@@ -7116,7 +7116,7 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[]);
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[], 0.0);
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
@@ -7134,7 +7134,7 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     let media = selected.as_ref().filter(|_| requested.is_none() && valid_scope)
         .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
-        &f.app.local.libraries, now, can_manage, valid_scope, &media);
+        &f.app.local.libraries, now, can_manage, valid_scope, &media, f.stick_scroll);
     if let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
@@ -7159,10 +7159,76 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     }
 }
 
+fn storage_detail_drag_delta(ui: &Ui, body: Rect, id: Id) -> f32 {
+    if !ui.is_enabled() {
+        return 0.0;
+    }
+    // Register before the click-only detail rows, as with an egui ScrollArea.
+    // A tap still belongs to its row; a drag belongs to this viewport.
+    let response = ui.interact(body, id, egui::Sense::drag());
+    if !response.dragged_by(egui::PointerButton::Primary) {
+        return 0.0;
+    }
+    let delta = response.drag_delta().y;
+    if !delta.is_finite() || delta == 0.0 {
+        return 0.0;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|data| {
+        if data.get_temp::<u64>(id) == Some(frame) {
+            0.0
+        } else {
+            data.insert_temp(id, frame);
+            delta
+        }
+    })
+}
+
+#[test]
+fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
+    use egui::{Event, Modifiers, PointerButton, pos2};
+
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+    let body = Rect::from_min_max(pos2(80.0, 100.0), pos2(710.0, 550.0));
+    let row = Rect::from_min_max(pos2(80.0, 200.0), pos2(710.0, 340.0));
+    let id = Id::unique("storage-detail-touch-fixture");
+    let start = pos2(200.0, 300.0);
+    let end = pos2(200.0, 250.0);
+    let edge = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let draw = |events| {
+        let mut motion = 0.0;
+        let mut clicked = false;
+        let _ = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ui| {
+                motion += storage_detail_drag_delta(ui, body, id);
+                clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
+            },
+        );
+        (motion, clicked)
+    };
+
+    draw(vec![]);
+    assert_eq!(draw(vec![Event::PointerMoved(start), edge(start, true)]), (0.0, false));
+    let (motion, clicked) = draw(vec![Event::PointerMoved(end)]);
+    assert!(motion < 0.0, "a swipe moves the read-only viewport toward lower rows");
+    assert!(!clicked);
+    assert!(!draw(vec![edge(end, false)]).1, "a swipe release is not a row tap");
+    assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
+    assert_eq!(draw(vec![edge(end, false)]), (0.0, true));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool, media: &[StorageMediaRow],
+    stick_scroll: f32,
 ) -> (bool, Option<StorageMediaAction>) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
     let selection = parent.selected.clone();
@@ -7187,6 +7253,13 @@ fn draw_storage_details_body(
     ).intersect(clip);
     if !body.is_positive() { return (false, None); }
     bp.preferred = Some(storage_details::back_id());
+    let drag_id = selection.row_id().with((
+        "storage-detail-scroll",
+        selection.receipt(),
+        copy.as_ref().map(storage_details::StorageCopyRow::row_id),
+        bp.page_focus_epoch,
+    ));
+    let drag = storage_detail_drag_delta(ui, body, drag_id);
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
     let mut snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
@@ -7233,11 +7306,25 @@ fn draw_storage_details_body(
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroll = bp.scroller("storage-details");
-    if ui.rect_contains_pointer(body) {
-        scroll.target -= ui.input(|input| input.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
-        scroll.reveal(start, end, body.height(), 16.0 * s);
+    if drag != 0.0 {
+        // Direct manipulation starts from the painted position, not a
+        // wheel/focus target still waiting to animate.
+        scroll.pos -= drag;
+        scroll.target = scroll.pos;
+        ui.ctx().request_repaint();
+    } else {
+        let wheel = if ui.rect_contains_pointer(body) {
+            ui.input(|input| input.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        let manual = stick_scroll - wheel;
+        if manual.is_finite() {
+            scroll.target += manual;
+        }
+        if let Some((start, end)) = reveal {
+            scroll.reveal(start, end, body.height(), 16.0 * s);
+        }
     }
     scroll.clamp(result.next_y - origin, body.height());
     scroll.step(ui);

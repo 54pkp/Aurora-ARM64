@@ -295,6 +295,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Embedded(page, None) if page == super::steam_ui::detail::DETAIL_ENTRY_ROUTE =>
+            super::steam_ui::detail::entry_page(bp,ui,f,top),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -8293,6 +8296,28 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
     build_steam_library_projection(bp, ui, f, collect_languages, inputs)
 }
 
+/// Membership determines the collection query lane; both lanes use the same
+/// subsequent compatibility, category, title and history predicates. An
+/// explicitly included Steam collection member need not be a game-tab row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamCollectionQueryTarget {
+    RootCount,
+    DrillGrid,
+}
+
+fn steam_collection_query_target(
+    drilled: Option<&std::collections::BTreeSet<AppId>>,
+    filtered_root: Option<&std::collections::BTreeSet<AppId>>,
+    app: AppId,
+) -> Option<SteamCollectionQueryTarget> {
+    if let Some(members) = drilled {
+        return members.contains(&app).then_some(SteamCollectionQueryTarget::DrillGrid);
+    }
+    filtered_root?
+        .contains(&app)
+        .then_some(SteamCollectionQueryTarget::RootCount)
+}
+
 fn project_collection_cards(
     cards:&mut Vec<super::steam_ui::library::LibraryCollectionCard>,
     memberships:&std::collections::HashMap<super::steam_ui::library::CollectionKey,std::collections::BTreeSet<AppId>>,
@@ -8327,6 +8352,86 @@ fn w12_collection_root_filters_count_collage_and_membership() {
     assert_eq!(idx.cards[0].count,3);
     assert_eq!(idx.cards[0].collage_apps,vec![2,3,5]);
     assert_eq!(idx.members[&a].len(),5);
+}
+
+#[cfg(test)]
+#[test]
+fn m25n_filtered_dynamic_root_and_drill_share_candidate_membership() {
+    use super::steam_ui::library::{CollectionIndex, CollectionKey};
+    use library_search::{LibraryFilterState, SteamOsFilter};
+    use std::collections::BTreeSet;
+
+    let key = CollectionKey::AccountDynamic { owner: 41, id: "fixture".into() };
+    let members = BTreeSet::from([10, 10, 20, 30, 50, 99]);
+    let make = |app_id, kind: &str, deck, steamos_compat, categories| model::OwnedApp {
+        app_id,
+        name: "Synthetic twin".into(),
+        kind: kind.into(),
+        deck,
+        steamos_compat,
+        categories,
+        ..Default::default()
+    };
+    let rows = [
+        make(10, "tool", 3, 2, vec![2, 28, 29]),
+        make(20, "game", 2, 255, vec![2, 28, 29]),
+        make(30, "game", 3, 2, vec![2, 28]),
+        make(40, "game", 3, 2, vec![2, 28, 29]), // not a member
+        make(50, "game", 255, 2, vec![2, 28, 29]),
+    ];
+    assert!(!game_kind(Some(rows[0].kind.as_str())));
+    let known = BTreeSet::from([20, 30, 40, 50]);
+    let mut filter = LibraryFilterState {
+        controller_full: true,
+        deck_verified_only: true,
+        deck_playable_or_verified: true,
+        steamos: SteamOsFilter::Compatible,
+        ..Default::default()
+    };
+    filter.extra.categories = vec![2, 29, 2];
+
+    // Exercise both production membership lanes and the real matcher/card
+    // projection for the same snapshot across successive compatibility changes.
+    let check = |filter: &LibraryFilterState, expected: &[AppId]| {
+        let mut index = CollectionIndex::default();
+        index.insert(key.clone(), "Synthetic dynamic".into(), members.clone(), false);
+        let root_members = index.members.values().flatten().copied().collect();
+        let drill_members = index.members.get(&key);
+        let matches = |drilled, root, target| {
+            rows.iter()
+                .filter(|app| {
+                    steam_collection_query_target(drilled, root, app.app_id) == Some(target)
+                        && matches_steam_library_filter(filter, false, Some(app), false, false)
+                })
+                .map(|app| app.app_id)
+                .collect::<BTreeSet<_>>()
+        };
+        let root = matches(None, Some(&root_members), SteamCollectionQueryTarget::RootCount);
+        let drill = matches(drill_members, None, SteamCollectionQueryTarget::DrillGrid);
+        assert_eq!(drill, expected.iter().copied().collect());
+        assert_eq!(root, drill);
+        project_collection_cards(&mut index.cards, &index.members, &root, Some((41, &known)));
+        if expected.is_empty() {
+            assert!(index.cards.is_empty());
+        } else {
+            assert_eq!(index.cards.len(), 1);
+            assert_eq!(index.cards[0].count, drill.len());
+            assert_eq!(index.cards[0].collage_apps, expected);
+            // A matching non-game member is outside the known game population;
+            // show its real count without manufacturing a ratio.
+            if expected.contains(&10) {
+                assert_eq!(index.cards[0].eligible_total, None);
+            }
+        }
+        assert_eq!(index.members[&key], members);
+    };
+    check(&filter, &[10]);
+    filter.deck_verified_only = false;
+    filter.steamos = SteamOsFilter::CompatibleOrUntested;
+    check(&filter, &[10, 20]);
+    filter.extra.categories.push(999);
+    check(&filter, &[]);
+    assert_eq!(steam_collection_query_target(None, None, 10), None);
 }
 
 #[cfg(test)]
@@ -8747,6 +8852,20 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             }
         }
 
+        // A collection query selects one lane on the same membership
+        // snapshot. Do not apply the unrelated game-tab kind predicate to
+        // just one of the lanes.
+        let collection_target = if active_tab == LibraryTab::Collections {
+            steam_collection_query_target(
+                drilled_members,
+                root_facet_members.as_ref().filter(|_| filtered_collection_root),
+                e.app_id,
+            )
+        } else {
+            None
+        };
+        let count_collection_match = collection_target == Some(SteamCollectionQueryTarget::RootCount);
+
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
@@ -8756,11 +8875,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             LibraryTab::Installed => game && game_installed,
             LibraryTab::Favorites => game && favorites.contains(&e.app_id),
             LibraryTab::RemotePlay => game && remote_apps.contains(&e.app_id),
-            LibraryTab::Collections => drilled_members.is_some_and(|members| members.contains(&e.app_id)),
+            LibraryTab::Collections => collection_target == Some(SteamCollectionQueryTarget::DrillGrid),
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
-        if !in_tab && !filtered_collection_root { continue; }
+        if !in_tab && !count_collection_match { continue; }
         if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
         if !matches_steam_library_filter(
@@ -8790,7 +8909,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             account.copied(),
         );
         if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
-        if filtered_collection_root && game { eligible_collection_members.insert(e.app_id); }
+        if count_collection_match { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         let size_fact = library_search::LibrarySizeFact::from_observation(installed_local, valid.map(|g| g.size_on_disk));
@@ -11114,6 +11233,9 @@ pub(crate) fn build_game_detail_model(
     }
     let ach_failed = matches!(cached_ach, Some(Err(_)))
         || (cached_ach.is_some() && f.app.state.achievement_refresh_failed.contains(&id));
+    let ach_freshness = crate::builtin::achievement_summary::SyncFreshness::from_read_state(
+        online, ach_failed,
+    );
     let mut ach_entries: Vec<crate::builtin::achievement_summary::AchievementEntry> = Vec::new();
     let mut ach_list: Vec<DetailAchievementItem> = match cached_ach {
         Some(Ok(rows)) => {
@@ -11129,26 +11251,21 @@ pub(crate) fn build_game_detail_model(
                 .collect();
             // The full cache above still drives counts and read state. Only
             // disclosed rows can spend one of the twelve teaser slots.
-            crate::builtin::achievement_summary::achievement_teaser(rows)
+            crate::builtin::achievement_summary::achievement_teaser(rows, ach_freshness)
                 .map(|a| DetailAchievementItem::from_cached(id, a, online))
                 .collect()
         }
         _ => Vec::new(),
     };
-    let ach_freshness = if f.app.state.online() && !ach_failed {
-        crate::builtin::achievement_summary::SyncFreshness::LiveSynced
-    } else {
-        crate::builtin::achievement_summary::SyncFreshness::CachedOffline
-    };
     let ach_summary =
         crate::builtin::achievement_summary::summarize_achievements(&ach_entries, ach_freshness);
-    let (achievements_unlocked, achievements_total) = if ach_summary.total_count > 0 {
-        (ach_summary.unlocked_count, ach_summary.total_count)
-    } else {
-        personal.then(|| f.app.state.achievements.get(&id)).flatten()
-            .map(|&(g, tot)| (g as usize, tot as usize))
-            .unwrap_or((0, 0))
-    };
+    let (achievements_unlocked, achievements_total) =
+        crate::builtin::achievement_summary::resolved_achievement_progress(
+            matches!(cached_ach, Some(Ok(_))).then_some((
+                ach_summary.unlocked_count, ach_summary.total_count,
+            )),
+            personal.then(|| f.app.state.achievements.get(&id).copied()).flatten(),
+        ).unwrap_or((0, 0));
     let mut ach_activity_highlights: Vec<DetailActivityItem> = Vec::new();
     if !soundtrack && ach_summary.total_count > 0 {
         if let Some(badge) = ach_summary.perfect_game_badge() {
@@ -11651,8 +11768,46 @@ pub(crate) fn apply_game_detail_action(
         }
         current.cancel_scope
     } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if action == GameDetailAction::PrimaryCta && original_cancel.is_none()
+        && let Some((copy, _)) = native_detail_play_copy(bp,ui,f,id)
+        && let Some(Ok(rows)) = with_library(f.app,f.actions,|lib,cx| lib.launch_args_for(id).detail_entry_choices(cx.state,&copy))
+        && rows.len() > 1 {
+        super::steam_ui::detail::open_entry_page(bp,ui,f,id,rows);
+        return;
+    }
     dispatch_game_detail_action(bp, ui, f, id, action, original_cancel);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_detail_play_copy(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId)
+    -> Option<(model::InstalledGame, Option<local::odin_storage::LibraryId>)> {
+    if bp.page() != Page::Game(id) || !bp.is_steam_skin() || bp.in_game() || f.app.demo || f.app.exiting
+        || !detail_catalog_license(&f.app.state, id) || is_soundtrack_app(&f.app.state, &f.app.local, id)
+        || !super::steam_ui::detail::family_primary_release_current(bp,ui,f,id,false) { return None; }
+    let copy = bp.installation(f.app,id)?.clone();
+    let action = with_library(f.app,f.actions,|lib,cx| lib.detail_action_for_copy(cx,id,Some(&copy)))?;
+    let action = reconcile_detail_download_action(action,&f.app.state,id,Some(&copy));
+    if action != MainAction::Play || detail_game_button(bp.in_game(),f.app.state.playing,id,action) != GameButton::Normal {
+        return None;
+    }
+    let volume = bp.slot.volume_for_action(f.app,id,action).ok()?;
+    Some((copy,volume))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn submit_detail_entry(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId, entry: client::LaunchArgs,
+) {
+    let Some((copy,volume)) = native_detail_play_copy(bp,ui,f,id) else {
+        f.actions.push(extensions::Action::Toast(t!("Game is unavailable").into()));
+        return;
+    };
+    with_library(f.app,f.actions,|lib,cx| {
+        lib.run_copy_action_with_entry(cx,id,Some(copy),volume,Some(entry));
+    });
+}
+
 
 fn dispatch_game_detail_action(
     bp: &mut BigPicture,
