@@ -380,29 +380,36 @@ pub(super) fn draw(
     let mut y = top;
     let mut action = None;
     let has_controls = rows.is_some_and(|r| !r.is_empty());
-    let chosen = browse && can_act && !focus.moved && (filter_edge || sort_edge) && has_controls;
-    if chosen && filter_edge != sort_edge {
-        action = Some(if filter_edge { Node::Filter } else { Node::Sort });
-    }
     // No stale click or A can accompany an X/Y edge either.
     let other_edge = filter_edge || sort_edge;
 
     let back = browse_id(scope);
     if browse { *preferred = Some(back); }
     let projection = rows.map(|rs| rows_in_order(rs, state.filter, state.sort)).unwrap_or_default();
+    let mut recovered = false;
     if browse && first && !retired {
         if let Some(reveal) = state.reveal.take() {
             let target = scope.id(reveal.target(&projection, has_controls));
             focus.redirect_direction(target);
             *preferred = Some(target);
+            recovered = true;
         } else if lost_browse_focus(scope, focus.current, state.browse_card, &projection, has_controls) {
             // Do not let geometric fallback choose another hidden title (or
             // reuse a press from the removed card/control) after a refresh.
-            // Keep the new geometry eligible for the next independent tap.
+            focus.redirect_direction(back);
+            recovered = true;
+        }
+        if recovered {
+            // Retire the complete old input edge, including the global
+            // Filter/Sort shortcuts, before choosing any action below.
             let _ = focus.take_press();
             focus.retire_drawer_pointer_for_repaint();
-            focus.redirect_direction(back);
         }
+    }
+    let can_act = can_act && !recovered;
+    let chosen = browse && can_act && !focus.moved && other_edge && has_controls;
+    if chosen && filter_edge != sort_edge {
+        action = Some(if filter_edge { Node::Filter } else { Node::Sort });
     }
 
     let mut focused_card = None;
@@ -757,6 +764,31 @@ mod tests {
         assert!(!v.detail_open());
         frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows), false, vec![], true, false);
         assert_eq!(focus.current, Some(a.id(Node::Back)), "refill must not steal the fallback focus");
+    }
+
+    #[test]
+    fn m27y_hidden_refresh_does_not_apply_filter_edge_from_retired_card() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Same fixture", History::Never),
+            fixture(8, "Same fixture", History::Played(1_735_689_600))];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))));
+        // The remaining card has the same title, but this A+X edge belongs
+        // to the previous projection and must not change the filter or open it.
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows[1..]), true, vec![], true, true);
+        assert_eq!(outcome, Outcome::Stay);
+        assert_eq!(focus.current, Some(a.id(Node::Back)));
+        assert_eq!(v.filter, Filter::All);
+        assert!(!v.detail_open());
+        frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows[1..]), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 5, Some(&rows[1..]), false, vec![], true, true);
+        assert_eq!(v.filter, Filter::Played, "a new independent edge still works");
+        assert!(!v.detail_open());
     }
 
     #[test]

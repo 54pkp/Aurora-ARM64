@@ -3418,11 +3418,14 @@ struct AccountCreateEditor {
     keyboard_back_frame: Option<u64>,
     error: Option<&'static str>,
     attempted_frame: Option<u64>,
+    presented_controls: Vec<Id>,
+    focus_recovery_frame: Option<u64>,
 }
 impl AccountCreateEditor {
     fn new(owner: SteamId, page_epoch: u64) -> Self {
         Self { owner, page_epoch, shelf: None, candidates: None, selected: Default::default(),
-            name: String::new(), filter: String::new(), page: 0, keyboard: None, keyboard_return: None, keyboard_back_frame: None, error: None, attempted_frame: None }
+            name: String::new(), filter: String::new(), page: 0, keyboard: None, keyboard_return: None, keyboard_back_frame: None, error: None, attempted_frame: None,
+            presented_controls: Vec::new(), focus_recovery_frame: None }
     }
     fn bound(&self, owner: SteamId, page_epoch: u64) -> bool {
         owner != 0 && self.owner == owner && self.page_epoch == page_epoch
@@ -3458,6 +3461,24 @@ impl AccountCreateEditor {
         !self.selected.is_empty() && self.selected.len() <= local::MAX_CREATE_MEMBERS
             && self.selected.iter().all(|member| !matches!(member, Member::Legacy(_))
                 && resolve_collection_member(self.owner, member, rows).is_some())
+    }
+    fn member_id(&self, member: &Member) -> Id {
+        Id::unique(("bp-account-collection-member", self.owner, self.page_epoch, member))
+    }
+    // Only a control observed in this editor visit may be retired by a
+    // smaller projection. A same-title row at the old index is not its
+    // successor. Fence the entire recovery frame, including repaint/touch.
+    fn reconcile_controls(&mut self, focus: &mut super::focus::Focus, frame: u64,
+        controls: Vec<Id>, fallback: Id) -> bool {
+        if focus.current.is_some_and(|id| self.presented_controls.contains(&id) && !controls.contains(&id)) {
+            let _ = focus.take_press();
+            focus.retire_drawer_pointer_for_repaint();
+            if controls.contains(&fallback) { focus.redirect_direction(fallback); }
+            else { focus.current = None; focus.by_pointer = false; }
+            self.focus_recovery_frame = Some(frame);
+        }
+        self.presented_controls = controls;
+        self.focus_recovery_frame == Some(frame)
     }
     fn field_id(&self, field: CreateField) -> Id {
         let tag: u8 = if field == CreateField::Name { 1 } else { 2 };
@@ -3565,6 +3586,14 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
                 return false;
             }
         }
+        if active && editor.keyboard.is_none() {
+            let controls = create_preview_layout(screen, f.s).map(|_| vec![cancel_id]).unwrap_or_default();
+            if editor.reconcile_controls(&mut bp.focus, ui.ctx().cumulative_frame_nr(), controls, cancel_id) {
+                // The old geometry may have owned a held pointer. Rearm the
+                // existing neutral-frame gate before drawing compact Cancel.
+                bp.local_groups.preview_input = PreviewInput::default();
+            }
+        }
         if draw_create_preview(ui, &mut bp.focus, &mut bp.local_groups.preview_input, screen, f.s, cancel_id) == Some(true) {
             if let Some(field) = editor.keyboard {
                 finish_account_create_keyboard(bp, editor, field, false);
@@ -3588,7 +3617,48 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
         editor.rearm_target(cancel_id));
     if ready && editor.keyboard.is_none() { editor.keyboard_return = None; }
     let keyboard = editor.keyboard;
-    let allowed = active && ready && keyboard.is_none();
+    let top = card.top() + pad;
+    let owner = editor.owner;
+    let epoch = editor.page_epoch;
+    let id = |tag: u8, key: u64| Id::unique(("w09-local-collection", owner, epoch, tag, key));
+    let name_id = editor.field_id(CreateField::Name);
+    let filter_id = editor.field_id(CreateField::Filter);
+    let fy = top + h + gap;
+    let status_y = fy + h + gap;
+    let list_top = status_y + h + gap;
+    let actions_y = card.bottom() - pad - h;
+    let nav_y = actions_y - h - gap;
+    let per_page = (((nav_y - gap - list_top) / (h + gap)).floor() as usize).clamp(1, 16);
+    let filtered = editor.filtered_candidates();
+    let pages = filtered.len().div_ceil(per_page).max(1);
+    let page = editor.page.min(pages - 1);
+    let rows: Vec<_> = filtered.into_iter().skip(page * per_page).take(per_page).cloned().collect();
+    editor.page = page;
+    let can_submit = editor.shelf.is_some() && editor.candidates.is_some() && !editor.name.trim().is_empty() && !editor.selected.is_empty();
+    let can_retry = editor.error.is_some() || editor.shelf.is_none() || editor.candidates.is_none();
+    let mut controls = Vec::new();
+    let mut record = |key, rect: Rect, enabled| {
+        if enabled && rect.is_finite() && rect.is_positive() && clip.contains_rect(rect) {
+            controls.push(key);
+        }
+    };
+    record(name_id, split(fy, 2, 0), true);
+    record(filter_id, split(fy, 2, 1), true);
+    for (i, candidate) in rows.iter().enumerate() {
+        let r = row(list_top + i as f32 * (h + gap));
+        if r.bottom() > nav_y - gap { break; }
+        record(editor.member_id(&candidate.member), r, true);
+    }
+    record(id(4, 0), split(nav_y, 3, 0), page > 0);
+    record(id(5, 0), split(nav_y, 3, 1), page + 1 < pages);
+    record(id(6, 0), split(nav_y, 3, 2), !editor.selected.is_empty());
+    record(id(7, 0), split(actions_y, 3, 0), can_retry);
+    record(cancel_id, split(actions_y, 3, 1), true);
+    record(id(8, 0), split(actions_y, 3, 2), can_submit);
+    let fallback = if controls.contains(&filter_id) { filter_id } else { cancel_id };
+    let recovered = active && keyboard.is_none() && editor.reconcile_controls(
+        &mut bp.focus, ui.ctx().cumulative_frame_nr(), controls, fallback);
+    let allowed = active && ready && keyboard.is_none() && !recovered;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
     child.set_clip_rect(clip);
     if !allowed { child.disable(); }
@@ -3596,13 +3666,9 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     let focus = if active && keyboard.is_none() { &mut bp.focus } else { &mut passive_focus };
     let p = child.painter().with_clip_rect(clip);
     p.rect_filled(card, 8.0, SpPalette::GREYNEUTRAL_3);
-    let top = card.top() + pad;
     super::paint::line(&p, row(top).left_center(), Align2::LEFT_CENTER,
         &format!("{} · {}", t!("New collection"), t!("Local")), ui::widgets::font_semibold(24.0 * s),
         SpPalette::HIGH_EMPHASIS, width);
-    let id = |tag: u8, key: u64| Id::unique(("w09-local-collection", editor.owner, editor.page_epoch, tag, key));
-    let name_id = editor.field_id(CreateField::Name);
-    let filter_id = editor.field_id(CreateField::Filter);
     let name_label = if editor.name.is_empty() { t!("Collection name").to_owned() }
         else { format!("{}: {}", t!("Collection name"), editor.name) };
     let filter_label = if editor.filter.is_empty() { t!("Search").to_owned() }
@@ -3620,27 +3686,16 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             if primary { zoo::ZooButtonState::PrimaryBlue } else { zoo::ZooButtonState::Idle }, false, on, s);
         on && collection_d01_positive(&child, allowed, hit.activated && !focus.moved, card, r, clip)
     };
-    let fy = top + h + gap;
     if button(focus, name_id, split(fy, 2, 0), &name_label, true, false) { requested = Some(CreateField::Name); }
     if button(focus, filter_id, split(fy, 2, 1), &filter_label, true, false) { requested = Some(CreateField::Filter); }
-    let status_y = fy + h + gap;
     let status = editor.error.unwrap_or_else(|| if editor.candidates.is_none() { t!("Unavailable") } else { t!("Local") });
     sp_row_info(&p, row(status_y), &format!("{}: {}", t!("Selected"), editor.selected.len()), status, s);
-    let list_top = status_y + h + gap;
-    let actions_y = card.bottom() - pad - h;
-    let nav_y = actions_y - h - gap;
-    let per_page = (((nav_y - gap - list_top) / (h + gap)).floor() as usize).clamp(1, 16);
-    let filtered = editor.filtered_candidates();
-    let pages = filtered.len().div_ceil(per_page).max(1);
-    let page = editor.page.min(pages - 1);
-    let rows: Vec<_> = filtered.into_iter().skip(page * per_page).take(per_page).cloned().collect();
-    editor.page = page;
     let mut changed_row = None;
     for (i, candidate) in rows.iter().enumerate() {
         let r = row(list_top + i as f32 * (h + gap));
         if r.bottom() > nav_y - gap { break; }
         let selected = editor.selected.contains(&candidate.member);
-        let row_id = Id::unique(("bp-account-collection-member", editor.owner, editor.page_epoch, &candidate.member));
+        let row_id = editor.member_id(&candidate.member);
         let hit = zoo::zoo_action_row(&child, focus, row_id, r, clip,
             Some(if selected { icons::CHECK } else { icons::BOOKS }), &candidate.title,
             if selected { t!("Selected") } else if matches!(&candidate.member, Member::Shortcut { .. }) { t!("Local") } else { "" },
@@ -3655,8 +3710,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     let prev = button(focus, id(4, 0), split(nav_y, 3, 0), t!("Previous"), editor.page > 0, false);
     let next = button(focus, id(5, 0), split(nav_y, 3, 1), &format!("{} ({}/{})", t!("Next"),editor.page+1,pages), editor.page+1 < pages, false);
     let clear = button(focus, id(6, 0), split(nav_y, 3, 2), t!("Clear"), !editor.selected.is_empty(), false);
-    let can_submit = editor.shelf.is_some() && editor.candidates.is_some() && !editor.name.trim().is_empty() && !editor.selected.is_empty();
-    let retry = button(focus, id(7, 0), split(actions_y, 3, 0), t!("Retry"), editor.error.is_some() || editor.shelf.is_none() || editor.candidates.is_none(), false);
+    let retry = button(focus, id(7, 0), split(actions_y, 3, 0), t!("Retry"), can_retry, false);
     let cancel = button(focus, cancel_id, split(actions_y, 3, 1), t!("Cancel"), true, false);
     let create = button(focus, id(8, 0), split(actions_y, 3, 2), t!("Create"), can_submit, true);
     if cancel {
@@ -5142,6 +5196,65 @@ mod tests {
         frame(&mut state, &mut text, OskInput { rt: true, ..Default::default() });
         assert_eq!(text, "你好");
         assert_eq!((state.caret, state.selected_all), (2, false));
+    }
+
+    #[test]
+    fn m27y_account_create_retires_shrunk_projection_before_new_focus_can_act() {
+        let mut editor = AccountCreateEditor::new(41, 99);
+        let mut focus = super::super::focus::Focus::default();
+        let filter = editor.field_id(CreateField::Filter);
+        let old = editor.member_id(&Member::Steam(7));
+        let remaining = editor.member_id(&Member::Steam(8));
+        let next = Id::unique(("w09-local-collection", 41u64, 99u64, 5u8, 0u64));
+        editor.selected.insert(Member::Steam(7));
+        editor.name = "Keep draft".into();
+        focus.current = Some(old);
+        assert!(!editor.reconcile_controls(&mut focus, 1, vec![filter, old, remaining, next], filter));
+        assert!(editor.reconcile_controls(&mut focus, 2, vec![filter, remaining], filter));
+        assert_eq!(focus.current, Some(filter));
+        assert!(focus.moved);
+        assert!(editor.reconcile_controls(&mut focus, 2, vec![filter, remaining], filter),
+            "the same-frame repaint cannot rearm a previous contact");
+        assert!(!editor.reconcile_controls(&mut focus, 3, vec![filter], filter));
+        assert_eq!(focus.current, Some(filter));
+        assert!(!editor.reconcile_controls(&mut focus, 4, vec![filter, old, next], filter));
+        focus.current = Some(next);
+        assert!(editor.reconcile_controls(&mut focus, 5, vec![filter, old], filter));
+        assert_eq!(focus.current, Some(filter));
+        assert_eq!(editor.selected, BTreeSet::from([Member::Steam(7)]));
+        assert_eq!(editor.name, "Keep draft");
+        let foreign = Id::new("outside-this-editor");
+        focus.current = Some(foreign);
+        assert!(!editor.reconcile_controls(&mut focus, 6, vec![filter], filter));
+        assert_eq!(focus.current, Some(foreign));
+
+        // Exercise the actual one-shot controller latch as in the rendered
+        // editor. Recovery retires the coalesced press, not the next edge.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.current = Some(old);
+            assert!(!editor.reconcile_controls(&mut focus, 7, vec![filter, old], filter));
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            focus.begin(ui, None, true);
+            assert!(editor.reconcile_controls(&mut focus, 8, vec![filter, remaining], filter));
+            assert!(!focus.take_press());
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            assert!(!editor.reconcile_controls(&mut focus, 9, vec![filter, remaining], filter));
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            focus.begin(ui, None, true);
+            assert!(!editor.reconcile_controls(&mut focus, 10, vec![filter, remaining], filter));
+            assert!(focus.take_press());
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
