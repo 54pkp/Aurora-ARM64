@@ -310,6 +310,48 @@ fn document_rows(doc: &LayoutDocument) -> Vec<(Operation, String, bool)> {
 mod tests{
     use super::*;
     #[test]
+    fn m26a_cross_set_preview_and_return_never_replace_an_opaque_binding() {
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk" "group_source_bindings" {"7" "button_diamond active"}}
+            "preset" {"id" "1" "name" "Drive"}
+            "group" {"id" "7" "inputs" {"button_a" {"activators" {"Vendor_Future" {"bindings" {
+                "binding" "opaque first" "binding" "opaque second"
+            }}}}}}
+        }"#).unwrap();
+        let layer=|parent:&str| Operation::AddLayer{parent:parent.into()};
+        let walk_key=layer("Walk").edit(&mut doc,"Foot").unwrap();
+        let drive_key=layer("Drive").edit(&mut doc,"Wheel").unwrap();
+        let binding=|parent:&str,key:&str| Operation::Ordinary{
+            parent:parent.into(),layer:Some(key.into()),control:client::Control::A};
+        let walk=binding("Walk",&walk_key);
+        let drive=binding("Drive",&drive_key);
+        let a=client::Output::Pad(client::Control::X).encode();
+        let b=client::Output::Pad(client::Control::Y).encode();
+        drive.edit(&mut doc,&a).unwrap();
+        let before=doc.write();
+        let rows=document_rows(&doc);
+        assert!(rows.iter().any(|(op,_,ok)|op==&walk && !ok));
+        assert!(rows.iter().any(|(op,_,ok)|op==&drive && *ok));
+        assert_eq!(drive.return_target(&rows),Some(drive.clone()));
+        assert_eq!(walk.return_target(&rows),Some(Operation::RenameLayer{
+            parent:"Walk".into(),key:walk_key}));
+        assert!(walk.draft(&doc).is_none());
+        assert!(walk.edit(&mut doc,&b).is_err());
+        assert_eq!(doc.write(),before);
+        let mut preview=doc.clone();
+        drive.edit(&mut preview,&b).unwrap();
+        assert_eq!(drive.draft(&preview),Some(b.clone()));
+        drop(preview); // cancel: no persistence call
+        assert_eq!(doc.write(),before);
+        drive.edit(&mut doc,&b).unwrap();
+        assert!(walk.draft(&doc).is_none());
+        drive.edit(&mut doc,&a).unwrap();
+        // Reversing the one known edit leaves the entire canonical document,
+        // including the foreign group's ordered duplicate vendor keys, intact.
+        assert_eq!(doc.write(),before);
+    }
+
+    #[test]
     fn w52_action_layer_return_never_uses_disabled_or_foreign_same_name_row(){
         let mut doc=LayoutDocument::parse(r#""controller_mappings" {"preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}}"#).unwrap();
         let add=Operation::AddLayer{parent:"Walk".into()};
