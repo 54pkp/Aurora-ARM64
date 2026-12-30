@@ -2475,29 +2475,42 @@ struct QamOutputStamp {
     resource: u32,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+enum QamOutputEvidence {
+    Checking,
+    Unavailable,
+    Pending(QamOutputStamp),
+    Verified(QamOutputStamp),
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn qam_output_stamp(status: crate::odin_sway::game_scaling::Status) -> Option<QamOutputStamp> {
+fn qam_output_evidence(status: crate::odin_sway::game_scaling::Status) -> QamOutputEvidence {
     use crate::odin_sway::game_scaling::Status;
-    let ticket = match status {
-        Status::Ready(ticket) => ticket,
-        Status::Applied(receipt) => receipt.ticket,
-        Status::Failed { retry_ready: Some(ticket), .. } => ticket,
-        // Nothing in the pending edit or before-menu diagnostics can name
-        // the currently applied native resource.
-        _ => return None,
+    use QamOutputEvidence::*;
+    let (ticket, pending) = match status {
+        Status::Ready(ticket) | Status::Failed { retry_ready: Some(ticket), .. } => (ticket, false),
+        Status::Applied(receipt) => (receipt.ticket, false),
+        Status::Pending { ticket, .. } => (ticket, true),
+        Status::ProviderUnavailable | Status::NoManagedForeground
+            | Status::Failed { retry_ready: None, .. } => return Unavailable,
+        Status::Checking | Status::ResolutionPending => return Checking,
     };
-    (ticket.connection_generation != 0 && ticket.output_generation != 0
-        && ticket.resource_generation != 0).then_some(QamOutputStamp {
-        connection: ticket.connection_generation,
-        output: ticket.output_generation,
-        resource: ticket.resource_generation,
-    })
+    if ticket.connection_generation == 0 || ticket.output_generation == 0
+        || ticket.resource_generation == 0 { return Checking; }
+    let stamp = QamOutputStamp { connection: ticket.connection_generation,
+        output: ticket.output_generation, resource: ticket.resource_generation };
+    if pending { Pending(stamp) } else { Verified(stamp) }
 }
 
 struct QamFrameGenVisit {
     key: QamFrameGenKey,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     output_stamp: Option<QamOutputStamp>,
+    // Unbound never disables launch-scoped readback; only loss after proof does.
+    lost_output: bool,
+    wait_for_output_sample: bool,
+    retry_after_setback: Option<Instant>,
+    epoch: super::framegen_status::QamReportEpoch,
     frame: u64,
     since: std::time::SystemTime,
     counter: super::framegen_status::QamCounterWindow,
@@ -2519,6 +2532,7 @@ pub(super) struct Panel {
     wake_epoch: u64,
     snapshot: Option<TelemetrySnapshot>,
     pending: Option<(oneshot::Receiver<TelemetrySnapshot>, JoinHandle<()>)>,
+    last_refresh_start: Option<Instant>,
     last_updated: Option<Instant>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     last_planes_topology: Option<DisplayTopology>,
@@ -2602,6 +2616,7 @@ impl Panel {
         self.snapshot = None;
         self.profile_readout = None;
         self.last_updated = None;
+        self.last_refresh_start = None;
         self.framegen_visit = None;
         self.revoke_framegen_publication();
         self.revoke_timing_publication();
@@ -2635,7 +2650,8 @@ impl Panel {
         }
         self.leave();
         self.framegen_visit = key.map(|key| QamFrameGenVisit {
-            key, frame, since: now, counter: Default::default(),
+            key, frame, since: now, counter: Default::default(), lost_output: false,
+            wait_for_output_sample: false, retry_after_setback: None, epoch: Default::default(),
             report_lifetime: Default::default(),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             output_stamp: None,
@@ -2644,19 +2660,63 @@ impl Panel {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn observe_framegen_output(
-        &mut self, proof: Option<QamOutputStamp>, wall: std::time::SystemTime,
+        &mut self, evidence: QamOutputEvidence, wall: std::time::SystemTime, now: Instant,
     ) {
-        let Some((visit, proof)) = self.framegen_visit.as_mut().zip(proof) else { return };
-        if visit.output_stamp.replace(proof).is_none_or(|old| old == proof) { return; }
-
-        // A real, owner-bound generation changed while the drawer was
-        // still open. Drop pending old output work before polling its reply.
-        // The file itself carries only a launch, so require a later producer
-        // stamp and don't resurrect the old timestamp after a wall rollback.
-        let old_stamp = self.snapshot.as_ref().and_then(|s| s.framegen.report.map(|(stamp, _)| stamp));
-        visit.since = wall.max(visit.since).max(old_stamp.unwrap_or(wall));
+        use QamOutputEvidence::*;
+        let Some(visit) = self.framegen_visit.as_mut() else { return };
+        let replacing_bound = visit.output_stamp.is_some() && matches!(&evidence, Verified(_));
+        match evidence {
+            Checking => return,
+            Pending(stamp) if visit.output_stamp.is_none_or(|old| old == stamp) => return,
+            Pending(_) | Unavailable => {
+                if visit.output_stamp.take().is_none() { return; }
+                visit.lost_output = true;
+            }
+            Verified(stamp) => {
+                let previous = visit.output_stamp.replace(stamp);
+                if !visit.lost_output && previous.is_none_or(|old| old == stamp) { return; }
+                visit.lost_output = false;
+            }
+        }
+        // A pending edit cannot acquire an output. A confirmed reacquisition,
+        // even of the same tuple, begins *after* the unbound interval.
+        visit.since = wall.max(visit.since).max(visit.epoch.latest().unwrap_or(wall));
+        visit.epoch.output_boundary(now);
         visit.counter = Default::default();
         visit.report_lifetime = Default::default();
+        visit.wait_for_output_sample = true;
+        self.retire_output_projection();
+        // Preserve the age of the independent battery/profile snapshot on loss
+        // and reacquisition. A direct positive replacement keeps its old refresh policy.
+        if replacing_bound { self.last_updated = None; }
+        self.lifecycle = Lifecycle::Dormant;
+    }
+
+    // Both boundaries must fence the channel before a ready reply can update
+    // either the cached layer report or its associated planes.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn poll_with_native_output(&mut self, evidence: QamOutputEvidence, wall: std::time::SystemTime, now: Instant) {
+        self.observe_framegen_clock(now, wall);
+        self.observe_framegen_output(evidence, wall, now);
+        self.poll_pending(now);
+    }
+
+    fn observe_framegen_clock(&mut self, now: Instant, wall: std::time::SystemTime) {
+        let Some(visit) = self.framegen_visit.as_mut() else { return };
+        if !visit.epoch.observe_clock(now, wall) { return; }
+        // An unread old receiver is retired even if its sender already won.
+        // Rebase only the layer reader: unrelated telemetry keeps its own age.
+        visit.since = wall;
+        visit.counter = Default::default();
+        visit.report_lifetime = Default::default();
+        visit.wait_for_output_sample = true;
+        visit.retry_after_setback = self.last_refresh_start.max(self.last_updated)
+            .and_then(|at| at.checked_add(REFRESH_INTERVAL));
+        self.retire_output_projection();
+        self.lifecycle = Lifecycle::Dormant;
+    }
+
+    fn retire_output_projection(&mut self) {
         self.abort_pending();
         self.revoke_framegen_publication();
         self.revoke_timing_publication();
@@ -2669,19 +2729,28 @@ impl Panel {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.last_planes_topology = None; }
-        self.last_updated = None;
-        self.lifecycle = Lifecycle::Dormant;
     }
 
     fn qam_framegen_report_at(
         &mut self, wall: std::time::SystemTime, now: Instant,
     ) -> Option<(super::framegen_status::LayerReport, Instant)> {
+        // Recheck at consumption as well as before polling the worker.
+        self.observe_framegen_clock(now, wall);
         let visit = self.framegen_visit.as_mut()?;
+        if visit.lost_output { return None; }
         let launch = visit.key.launch;
-        let sample = self.snapshot.as_mut().and_then(|snap|
-            snap.framegen.take_qam_readout_at(launch, visit.since, wall, now));
+        let sample = self.snapshot.as_mut().and_then(|snap| {
+            let (stamp, report) = snap.framegen.take_qam_readout_at(launch, visit.since, wall, now)?;
+            if visit.epoch.allows(stamp, report) { Some((stamp, report)) } else {
+                snap.framegen.report = None;
+                None
+            }
+        });
         let current = visit.report_lifetime.read_qam(sample, launch, now, wall);
         let advancing = visit.counter.observe(current.map(|(stamp, report, _)| (stamp, report)));
+        let recovered = visit.epoch.confirm(current.map(|(stamp, _, until)| (stamp, until)), now);
+        if !recovered { return None; }
+        if current.is_some() { visit.wait_for_output_sample = false; }
         current.map(|(_, mut report, expires)| {
             // Proving an increment is separate from reporting producer FPS
             // or displaying configuration. Hide an unproved positive total.
@@ -2705,7 +2774,8 @@ impl Panel {
     }
 
     fn should_start_refresh(&self, now: Instant, demo: bool, isolated: bool) -> bool {
-        if demo || isolated || self.pending.is_some() {
+        if demo || isolated || self.pending.is_some() || self.framegen_visit.as_ref()
+            .and_then(|v| v.retry_after_setback).is_some_and(|at| now < at) {
             return false;
         }
         self.lifecycle == Lifecycle::Dormant
@@ -2719,11 +2789,13 @@ impl Panel {
         if demo || isolated || !active {
             return None;
         }
-        let refresh = (self.lifecycle == Lifecycle::Ready).then(|| {
+        let budget = self.framegen_visit.as_ref().and_then(|v| v.retry_after_setback)
+            .filter(|at| *at > now && self.pending.is_none()).map(|at| at.duration_since(now));
+        let refresh = budget.or_else(|| (self.lifecycle == Lifecycle::Ready).then(|| {
             let elapsed = self.last_updated
                 .map_or(REFRESH_INTERVAL, |t| now.saturating_duration_since(t));
             REFRESH_INTERVAL.saturating_sub(elapsed).max(MIN_REPAINT_DELAY)
-        });
+        }));
         // An in-flight worker wakes on completion, not at the old report's
         // expiry. Repaint once to retire that evidence even if the read stalls.
         let status_expiry = self.snapshot.as_ref().and(self.last_updated)
@@ -2829,7 +2901,10 @@ impl Panel {
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
         let playing = self.playing_scope.and_then(|(id, _)| id);
-        let scope = self.framegen_visit.as_ref().map(|visit| (visit.key.launch, visit.since));
+        let output_allowed = self.framegen_visit.as_ref().is_none_or(|visit| !visit.lost_output);
+        let scope = self.framegen_visit.as_ref().filter(|_| output_allowed)
+            .map(|visit| (visit.key.launch, visit.since));
+        self.last_refresh_start = Some(Instant::now());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
         let task = frame.app._rt.spawn(async move {
@@ -2843,7 +2918,7 @@ impl Panel {
                     return;
                 };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !isolated {
+            if !isolated && output_allowed {
                 // A new live FG sample can coincide with a presentation-path
                 // change without changing connectors. Do not pair it with
                 // old DRM evidence just because the topology stayed put.
@@ -2926,8 +3001,12 @@ impl Panel {
         if active {
             self.observe_framegen_visit(visit, ctx.cumulative_frame_nr(), wall);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            self.observe_framegen_output(scaling.and_then(qam_output_stamp), wall);
-            self.poll_pending(now);
+            self.poll_with_native_output(scaling.map_or(QamOutputEvidence::Checking, qam_output_evidence), wall, now);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                self.observe_framegen_clock(now, wall);
+                self.poll_pending(now);
+            }
         } else {
             self.leave();
         }
@@ -3021,6 +3100,9 @@ impl Panel {
         if matches!(view.display.topology, DisplayTopology::Virtual) && !view.scanout.is_virtual() {
             view.scanout = DirectScanoutStatus::VirtualOutput;
         }
+        let output_unproven = self.framegen_visit.as_ref()
+            .is_some_and(|v| v.lost_output || v.wait_for_output_sample);
+        if output_unproven { view.scanout = DirectScanoutStatus::Unconfirmed; }
         let _ = &live;
 
         let battery_text = if steam_battery {
@@ -3038,7 +3120,7 @@ impl Panel {
             _ => None,
         };
         let timing = self.framegen_visit.as_ref()
-            .filter(|_| snapshot_current && active && diagnostic_allowed)
+            .filter(|_| !output_unproven && snapshot_current && active && diagnostic_allowed)
             .map(|visit| TimingSample {
                 app: Some(visit.key.launch.0), revision: visit.key.launch.1,
                 direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
@@ -5877,7 +5959,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
         ] {
             let mut panel = Panel::default();
             panel.observe_framegen_visit(Some(key), 1, start);
-            panel.observe_framegen_output(Some(old), start);
+            panel.observe_framegen_output(QamOutputEvidence::Verified(old), start, now);
             panel.snapshot = Some(w38_fg_sample(key, start + sec, 100, false, false));
             assert_eq!(panel.qam_framegen_report_at(start + sec, now).unwrap().0.generated_count, None);
             let latest = start + 2 * sec;
@@ -5890,10 +5972,10 @@ POWER_SUPPLY_POWER_NOW=72433729";
             panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
             assert!(tx.send(w38_fg_sample(key, latest, 999, false, false)).is_ok());
 
-            panel.observe_framegen_output(None, latest);
-            panel.observe_framegen_output(Some(old), latest);
+            panel.observe_framegen_output(QamOutputEvidence::Checking, latest, now);
+            panel.observe_framegen_output(QamOutputEvidence::Verified(old), latest, now);
             assert!(panel.pending.is_some());
-            panel.observe_framegen_output(Some(replacement), start + sec); // wall moves backwards
+            panel.observe_framegen_output(QamOutputEvidence::Verified(replacement), start + sec, now); // wall moves backwards
             panel.poll_pending(now);
             assert!(panel.pending.is_none());
             assert!(panel.last_updated.is_none());
@@ -5912,6 +5994,196 @@ POWER_SUPPLY_POWER_NOW=72433729";
         }
     }
 
+
+    // A synthetic producer record takes the same parser and monotonic seal used
+    // by the Linux layer reader. No device, service or filesystem is sampled.
+    fn w53_qam_sample(
+        key: QamFrameGenKey, stamp: std::time::SystemTime, sampled: Instant,
+        count: Option<u64>, legacy: bool,
+    ) -> TelemetrySnapshot {
+        w53_qam_values(key, stamp, sampled, count, legacy, r#","native_fps":40,"output_fps":80"#)
+    }
+
+    fn w53_qam_values(
+        key: QamFrameGenKey, stamp: std::time::SystemTime, sampled: Instant,
+        count: Option<u64>, legacy: bool, rates: &str,
+    ) -> TelemetrySnapshot {
+        use super::super::framegen_status::{FrameGenState, parse_layer_report};
+        let revision = if legacy { String::new() } else { format!(r#","launch_revision":{}"#, key.launch.1) };
+        let total = count.map_or_else(String::new, |n| format!(r#","actual_gen_frames":{n}"#));
+        let raw = format!(r#"{{"app_id":"{}"{revision},"fg_active":true{rates}{total}}}"#, key.launch.0);
+        let report = parse_layer_report(raw.as_bytes(), key.launch).unwrap().seal_sample(stamp, stamp, sampled).unwrap();
+        let mut snap = TelemetrySnapshot::default();
+        snap.framegen.state = FrameGenState::Requested { multiplier: 2, present_mode: None };
+        snap.framegen.launch = Some(key.launch);
+        snap.framegen.report = Some((stamp, report));
+        snap
+    }
+
+    #[test]
+    fn w53_qam_framegen_output_loss_retires_old_sample_before_pending_poll() {
+        use QamOutputEvidence::{Checking, Pending, Unavailable, Verified};
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let key = w38_fg_key();
+        let w = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let t = Instant::now();
+        let s = Duration::from_secs(1);
+        let a = QamOutputStamp { connection: 2, output: 3, resource: 4 };
+        let b = QamOutputStamp { resource: 5, ..a };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use crate::odin_sway::game_scaling::{Mode, Status, Ticket};
+            let ticket = Ticket { connection_generation: a.connection, output_generation: a.output,
+                resource_generation: a.resource, seq: 7 };
+            assert!(matches!(qam_output_evidence(Status::Ready(ticket)), Verified(v) if v == a));
+            assert!(matches!(qam_output_evidence(Status::Pending { ticket, mode: Mode::Fit }), Pending(v) if v == a));
+            assert!(matches!(qam_output_evidence(Status::Checking), Checking));
+            assert!(matches!(qam_output_evidence(Status::ProviderUnavailable), Unavailable));
+        }
+        for next in [a, b] {
+            let mut panel = Panel::default();
+            panel.observe_framegen_visit(Some(key), 1, w);
+            panel.poll_with_native_output(Verified(a), w, t);
+            panel.snapshot = Some(w53_qam_sample(key, w + s, t + s, Some(7), false));
+            let baseline = panel.qam_framegen_report_at(w + s, t + s).unwrap().0;
+            assert_eq!((baseline.native_mfps, baseline.output_mfps, baseline.generated_count), (Some(40_000), Some(80_000), None));
+            // A busy lock or an ordinary edit retaining its proven owner is not a revocation.
+            panel.poll_with_native_output(Checking, w + s, t + s);
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            let mut current = w53_qam_sample(key, w + 2*s, t + 2*s, Some(8), false);
+            current.battery.percent = Some(58);
+            current.scanout = DirectScanoutStatus::HardwareDirect {
+                rotation_mask: 8, buffer: [1920, 1080], destination: [1080, 1920],
+            };
+            assert!(tx.send(current).is_ok());
+            panel.poll_with_native_output(Pending(a), w + 2*s, t + 2*s);
+            assert_eq!(panel.qam_framegen_report_at(w + 2*s, t + 2*s).unwrap().0.generated_count, Some(8));
+            assert!(panel.snapshot.as_ref().unwrap().scanout.is_hardware_direct());
+
+            // The old worker has already sent this completion before the loss.
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(w53_qam_sample(key, w + 3*s, t + 3*s, Some(999), false)).is_ok());
+            panel.poll_with_native_output(Unavailable, w + 3*s, t + 3*s);
+            assert!(panel.pending.is_none() && panel.qam_framegen_report_at(w + 3*s, t + 3*s).is_none());
+            let snap = panel.snapshot.as_ref().unwrap();
+            assert_eq!(snap.battery.percent, Some(58), "the old receiver was not polled");
+            assert_eq!(snap.scanout, DirectScanoutStatus::Unconfirmed);
+            assert!(snap.framegen.report.is_none() && panel.snapshot_is_current(t + 3*s));
+            assert!(matches!(snap.framegen.state, super::super::framegen_status::FrameGenState::Requested { multiplier: 2, .. }));
+
+            panel.poll_with_native_output(Pending(next), w + 4*s, t + 4*s);
+            panel.snapshot = Some(w53_qam_sample(key, w + 4*s, t + 4*s, Some(999), false));
+            assert!(panel.qam_framegen_report_at(w + 4*s, t + 4*s).is_none(), "pending cannot reacquire a lost output");
+            let (late, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            panel.poll_with_native_output(Verified(next), w + 5*s, t + 5*s);
+            assert!(late.send(w53_qam_sample(key, w + 4*s, t + 4*s, Some(999), false)).is_err());
+            panel.snapshot = Some(w53_qam_sample(key, w + 5*s, t + 5*s, Some(999), false));
+            assert!(panel.qam_framegen_report_at(w + 5*s, t + 5*s).is_none(), "equality at reacquisition is not a sample");
+            // A plausible file stamp cannot rescue a pre-boundary worker seal.
+            panel.snapshot = Some(w53_qam_sample(key, w + 6*s, t + 4*s, Some(999), false));
+            assert!(panel.qam_framegen_report_at(w + 6*s, t + 6*s).is_none());
+            assert!(panel.snapshot.as_ref().unwrap().framegen.report.is_none());
+            panel.snapshot = Some(w53_qam_sample(key, w + 6*s, t + 6*s, Some(999), false));
+            assert!(panel.qam_framegen_report_at(w + 6*s, t + 6*s).is_none(), "resealing a known old stamp cannot revive it");
+            panel.snapshot = Some(w53_qam_sample(key, w + 7*s, t + 7*s, Some(17), false));
+            let fresh = panel.qam_framegen_report_at(w + 7*s, t + 7*s).unwrap().0;
+            assert_eq!((fresh.native_mfps, fresh.output_mfps, fresh.generated_count), (Some(40_000), Some(80_000), None));
+            panel.snapshot = Some(w53_qam_sample(key, w + 8*s, t + 8*s, Some(18), false));
+            assert_eq!(panel.qam_framegen_report_at(w + 8*s, t + 8*s).unwrap().0.generated_count, Some(18));
+        }
+
+        // Without prior native proof, exact-launch LSFG reports remain independent.
+        let mut unbound = Panel::default();
+        unbound.observe_framegen_visit(Some(key), 1, w);
+        unbound.poll_with_native_output(Unavailable, w, t);
+        unbound.poll_with_native_output(Pending(a), w + s, t + s);
+        unbound.snapshot = Some(w53_qam_sample(key, w + s, t + s, Some(0), false));
+        let zero = unbound.qam_framegen_report_at(w + s, t + s).unwrap().0;
+        assert_eq!((zero.output_mfps, zero.generated_count), (Some(80_000), Some(0)));
+    }
+
+    #[test]
+    fn w53_qam_framegen_wall_setback_recovers_in_same_verified_visit() {
+        use QamOutputEvidence::Verified;
+        let key = w38_fg_key();
+        let output = QamOutputStamp { connection: 2, output: 3, resource: 4 };
+        let w = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let t = Instant::now();
+        let s = Duration::from_secs(1);
+        let mut panel = Panel::default();
+        panel.observe_framegen_visit(Some(key), 1, w(1000));
+        panel.poll_with_native_output(Verified(output), w(1000), t);
+        for (dt, count, expected) in [(1, 41, None), (2, 42, Some(42))] {
+            let mono = t + dt * s;
+            panel.snapshot = Some(w53_qam_sample(key, w(1000 + u64::from(dt)), mono, Some(count), false));
+            assert_eq!(panel.qam_framegen_report_at(w(1000 + u64::from(dt)), mono).unwrap().0.generated_count, expected);
+        }
+        panel.last_updated = Some(t + 2*s);
+        panel.last_refresh_start = Some(t + 2*s);
+        panel.snapshot.as_mut().unwrap().battery.percent = Some(61);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, rx) = oneshot::channel();
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        assert!(tx.send(w53_qam_sample(key, w(1002), t + 2*s, Some(999), false)).is_ok());
+
+        // No Configure/launch/output change. Clock detection must run before polling.
+        panel.observe_framegen_visit(Some(key), 2, w(700));
+        panel.poll_with_native_output(Verified(output), w(700), t + 3*s);
+        assert!(panel.pending.is_none() && panel.qam_framegen_report_at(w(700), t + 3*s).is_none());
+        assert_eq!(panel.snapshot.as_ref().unwrap().battery.percent, Some(61));
+        assert_eq!(panel.framegen_visit.as_ref().unwrap().since, w(700));
+        assert!(!panel.should_start_refresh(t + 3*s, false, false));
+        assert!(panel.should_start_refresh(t + 2*s + REFRESH_INTERVAL, false, false));
+
+        // Future old file, unversioned file and wrong game are never evidence.
+        let other = QamFrameGenKey { launch: (key.launch.0 + 1, key.launch.1), ..key };
+        for (k, stamp, legacy) in [(key, 1002, false), (key, 701, true), (other, 701, false)] {
+            panel.snapshot = Some(w53_qam_sample(k, w(stamp), t + 4*s, Some(999), legacy));
+            assert!(panel.qam_framegen_report_at(w(701), t + 4*s).is_none());
+        }
+        panel.snapshot = Some(w53_qam_sample(key, w(701), t + 4*s, Some(10), false));
+        assert!(panel.qam_framegen_report_at(w(701), t + 4*s).is_none(), "new epoch baseline only");
+        panel.snapshot = Some(w53_qam_sample(key, w(701), t + 5*s, Some(10), false));
+        assert!(panel.qam_framegen_report_at(w(701), t + 5*s).is_none(), "new seal on same stamp is not progression");
+        panel.snapshot = Some(w53_qam_sample(key, w(702), t + 5*s, Some(11), false));
+        let recovered = panel.qam_framegen_report_at(w(702), t + 5*s).unwrap().0;
+        assert_eq!((recovered.native_mfps, recovered.output_mfps, recovered.generated_count), (Some(40_000), Some(80_000), Some(11)));
+        // A small wall correction relative to monotonic time is not a new epoch.
+        panel.poll_with_native_output(Verified(output), w(703), t + 6*s);
+        let (_, deadline) = panel.qam_framegen_report_at(w(703), t + 6*s).unwrap();
+        panel.poll_with_native_output(Verified(output), w(702), t + 7*s);
+        assert_eq!(panel.framegen_visit.as_ref().unwrap().since, w(700));
+        let (jitter, still_until) = panel.qam_framegen_report_at(w(702), t + 7*s).unwrap();
+        assert_eq!((jitter.generated_count, still_until), (Some(11), deadline));
+        for (stamp, dt, count, fields, native, out) in [
+            (703, 8, Some(0), r#","native_fps":0"#, Some(0), None),
+            (704, 9, None, r#","output_fps":0"#, None, Some(0)),
+        ] {
+            panel.snapshot = Some(w53_qam_values(key, w(stamp), t + dt*s, count, false, fields));
+            let report = panel.qam_framegen_report_at(w(stamp), t + dt*s).unwrap().0;
+            assert_eq!((report.native_mfps, report.output_mfps, report.generated_count), (native, out, count));
+        }
+
+        // Even after wall time catches up, neither accepted old stamp can become
+        // the first member of a fresh recovery pair, even in a newly sealed read.
+        for stamp in [1001, 1002] {
+            let mono = t + (stamp - 700) as u32 * s;
+            panel.snapshot = Some(w53_qam_sample(key, w(stamp), mono, Some(999), false));
+            assert!(panel.qam_framegen_report_at(w(stamp), mono).is_none());
+        }
+        panel.snapshot = Some(w53_qam_sample(key, w(1003), t + 303*s, Some(18), false));
+        assert!(panel.qam_framegen_report_at(w(1003), t + 303*s).is_none(), "replayed stamp was not a baseline");
+        panel.snapshot = Some(w53_qam_sample(key, w(1004), t + 304*s, Some(19), false));
+        assert_eq!(panel.qam_framegen_report_at(w(1004), t + 304*s).unwrap().0.generated_count, Some(19));
+        panel.observe_framegen_visit(Some(other), 3, w(1004));
+        panel.snapshot = Some(w53_qam_sample(key, w(1005), t + 305*s, Some(999), false));
+        assert!(panel.qam_framegen_report_at(w(1005), t + 305*s).is_none());
+        panel.snapshot = Some(w53_qam_sample(other, w(1005), t + 305*s, Some(0), false));
+        assert_eq!(panel.qam_framegen_report_at(w(1005), t + 305*s).unwrap().0.generated_count, Some(0));
+    }
 
     #[test]
     fn w38_qam_revokes_ready_receivers_on_scope_loss_and_frame_gap() {
