@@ -801,7 +801,7 @@ impl SteamToastPose {
         if reduced { 0.0 } else if corner.x() == egui::Align::Min { -300.0 } else { 300.0 }
     }
 
-    fn sample(elapsed: u32, duration: u32, corner: Align2, reduced: bool) -> Option<Self> {
+    pub(super) fn sample(elapsed: u32, duration: u32, corner: Align2, reduced: bool) -> Option<Self> {
         let remaining = duration.checked_sub(elapsed).filter(|&ms| ms > 0)?;
         let phase = 300.min(duration / 2);
         let exit = duration - phase;

@@ -794,6 +794,22 @@ impl FeedbackCache {
         self.failures = 0;
     }
 
+
+    // A failed reconnect is not an OUTPUT event. With no prior authority to
+    // retire, keep the caller's pending no-watch read and its retry budget:
+    // read_scoped_display cannot read anything until it has a verified watch.
+    // Some(watch) is always a real event, even if the socket/floor is unchanged.
+    fn update_watch(&mut self, watch: Option<DisplayWatch>, now: std::time::Instant) -> bool {
+        if watch.is_none() && self.watch.is_none() && self.accepted.is_none()
+            && self.missing_nominal.is_none()
+            && !self.pending.as_ref().is_some_and(|ticket| ticket.watch.is_some())
+        {
+            return false;
+        }
+        self.retire_output(watch, now);
+        true
+    }
+
     fn request_nominal_after(&mut self, scope: &DisplayScope, after: std::time::Instant, now: std::time::Instant) {
         self.observe_scope(scope, now);
         if after > now || self.nominal_after.is_some_and(|previous| after <= previous) { return; }
@@ -1204,8 +1220,9 @@ pub(crate) fn publish_live_display_protection(wake: u64) {
 
 fn update_display_watch(watch: Option<DisplayWatch>, repaint: &egui::Context) {
     if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
-        cache.retire_output(watch, std::time::Instant::now());
+        let changed = cache.update_watch(watch, std::time::Instant::now());
         set_display_protection(LiveDisplayFeedback::default());
+        if !changed { return; }
     } else {
         set_display_protection(LiveDisplayFeedback::default());
     }
@@ -2166,6 +2183,46 @@ mod tests {
         let (mut client, mut writer) = tokio::io::duplex(64);
         writer.write_all(&frame).await.unwrap();
         assert!(next_watched_output(&mut client, &mut signal).await);
+    }
+
+
+    #[test]
+    fn m28w_reconnect_without_output_does_not_repaint_or_reset_backoff() {
+        let scope = fixture_scope(1, 77);
+        // Seed the scope so only the injected clock is consulted.
+        let mut cache = FeedbackCache { scope: Some(scope.clone()), ..Default::default() };
+        let start = std::time::Instant::now();
+        let mut now = start;
+        for _ in 0..6 {
+            let ticket = cache.begin(&scope, now).unwrap();
+            let revision = cache.context_revision;
+            // The failed subscribe must not cancel an unrelated in-flight
+            // request or turn a zero-authority retry into a UI wake.
+            assert!(!cache.update_watch(None, now));
+            assert_eq!(cache.pending.as_ref(), Some(&ticket));
+            cache.finish(&ticket, now, None);
+            let failures = cache.failures;
+            let due = cache.next_due.unwrap();
+            assert!(!cache.update_watch(None, now + Duration::from_millis(1)));
+            assert_eq!((cache.failures, cache.next_due, cache.context_revision),
+                (failures, Some(due), revision));
+            assert!(cache.begin(&scope, due - Duration::from_nanos(1)).is_none());
+            now = due;
+        }
+        assert_eq!(cache.failures, 6);
+
+        // A previously accepted output must still retire once and immediately.
+        // Use a fixture receipt, not a socket, notification, or display command.
+        let ticket = cache.begin(&scope, now).unwrap();
+        let output = fixture_output("DSI-1", Some(false), 1920, 60000);
+        cache.finish(&ticket, now, Some(fixture_receipt(&output, 19)));
+        assert!(cache.current_receipt(&scope, now).is_some());
+        assert!(cache.update_watch(None, now));
+        assert!(cache.current_receipt(&scope, now).is_none());
+        assert!(!cache.update_watch(None, now + DISPLAY_RETRY_MIN));
+        // A late completion cannot resurrect the retired receipt.
+        cache.finish(&ticket, now, Some(fixture_receipt(&output, 19)));
+        assert!(cache.current_receipt(&scope, now).is_none());
     }
 
     #[test]
