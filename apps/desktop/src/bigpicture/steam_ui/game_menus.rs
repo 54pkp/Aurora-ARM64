@@ -9228,6 +9228,9 @@ fn draw_properties_inner(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(scope) = &family_scope {
             bp.set_family_copy_panel(ui.ctx(), &f.app.state, (scope.owner, id), true);
+            if manage::family_block_sheet_open(bp) {
+                return f.view.height();
+            }
         }
     }
     let scoped_family_panel_open = family_scope.as_ref().is_some_and(|scope| {
@@ -9239,6 +9242,9 @@ fn draw_properties_inner(
     let scoped_family_panel_open = {
         if !scoped_family_panel_open && bp.family_copy_panel_key().is_some() {
             bp.manage.dismiss_family();
+        }
+        if bp.family_copy_panel_key().is_none() {
+            ui.ctx().data_mut(|d| d.remove::<FamilyPanelScope>(family_panel_key()));
         }
         scoped_family_panel_open && family_scope.as_ref()
             .is_some_and(|s| bp.family_copy_panel_key() == Some((s.owner, id)))
@@ -11337,7 +11343,14 @@ fn draw_properties_inner(
                         else { d.remove::<FamilyPanelScope>(family_panel_key()); }
                     });
                 }
-                if fam_open {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let block_sheet_open = manage::family_block_sheet_open(bp);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let block_sheet_open = false;
+                if fam_open && !block_sheet_open {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let note = manage::family_copy_summary(bp, &f.app.state, id);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let note = identity::family_note(&f.app.state, id);
                     let note_rect = paint::wrapped(
                         ui.painter(),
@@ -20587,5 +20600,292 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn w53_m29p_steam_properties_family_summary_and_block_sheet_handoff() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use std::collections::HashMap;
+        const CHILD: &str = "AURORA_W53_M29P_FAMILY_PROPS_CHILD";
+        const DONE: &str = "W53_M29P_FAMILY_PROPS_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_m29p_steam_properties_family_summary_and_block_sheet_handoff");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1")
+                .env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("run isolated M29S family properties fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "isolated M29S family properties fixture exited {}: {stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap()
+            .expect("must never construct a live client");
+        store::disable_for_preview().unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.demo = false;
+
+        let owner: model::SteamId = 7;
+        let lender: model::SteamId = 8;
+        let player: model::SteamId = 9;
+        let app_id: AppId = 91;
+        let family_id: u64 = 12;
+
+        let family = model::Family {
+            id: family_id,
+            name: "Fixture Family".into(),
+            members: [owner, lender, player]
+                .map(|steam_id| model::FamilyMember {
+                    steam_id,
+                    role: model::FamilyRole::Adult,
+                    ..Default::default()
+                })
+                .to_vec(),
+            shared: vec![model::SharedApp {
+                app_id,
+                name: "Shared Fixture Game".into(),
+                owners: vec![lender],
+                excluded: false,
+            }],
+            shared_available: true,
+            ..Default::default()
+        };
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+
+        let inv_key = std::sync::Arc::new(());
+        let init_events = [
+            client::Event::LoggedIn { steam_id: owner, account: "fixture".into() },
+            client::Event::InventoryAccess { owner, key: inv_key },
+            client::Event::Family {
+                steam_id: owner,
+                result: Ok(model::FamilyStatus {
+                    family: Some(family.clone()),
+                    role: model::FamilyRole::Adult,
+                    ..Default::default()
+                }),
+            },
+        ];
+        for ev in &init_events {
+            app.state.apply(ev);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            bp.manage.family_event(ev, owner);
+        }
+        app.state.link = client::Link::Online;
+        app.state.personas.insert(
+            lender,
+            model::Persona { steam_id: lender, name: "OldLenderAlice".into(), ..Default::default() },
+        );
+        app.state.personas.insert(
+            player,
+            model::Persona { steam_id: player, name: "PlayerBob".into(), ..Default::default() },
+        );
+
+        fn consume_textures(
+            live: &mut HashMap<egui::TextureId, egui::ImageDelta>,
+            delta: &mut egui::TexturesDelta,
+        ) {
+            for (id, image) in std::mem::take(&mut delta.set) {
+                live.insert(id, image);
+            }
+            for id in std::mem::take(&mut delta.free) {
+                live.remove(&id);
+            }
+        }
+        let mut live_textures: HashMap<egui::TextureId, egui::ImageDelta> = HashMap::new();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 280.0));
+        let view = screen.shrink2(vec2(0.0, 30.0));
+        let fam_key = (owner, app_id);
+        let fam_row = Id::unique(("family-source", fam_key));
+
+        let run_page = |app: &mut crate::app::SteamApp,
+                        bp: &mut BigPicture,
+                        live: &mut HashMap<egui::TextureId, egui::ImageDelta>| -> Vec<String> {
+            let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app: &mut *app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: 1.0,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lb: false,
+                        rb: false,
+                        lt: false,
+                        rt: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    let top = view.top() - bp.scroller("page").pos;
+                    manage::page(bp, ui, &mut f, top, app_id);
+                    let pref = bp.preferred.unwrap_or(GamePropertiesTab::General.id());
+                    bp.focus.end(&[pref], pref);
+                    assert!(actions.is_empty(), "isolated family properties fixture must not dispatch side effects");
+                },
+            );
+            consume_textures(live, &mut out.textures_delta);
+            collect_text_strings(&out.shapes)
+        };
+
+        // 1. Open Steam Properties General with Family panel expanded and no copy_occupancy yet.
+        bp.open(Page::GameManage(app_id), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::General;
+        let scope = family_panel_scope(&bp, &app.state, app_id).expect("valid family panel scope");
+        ctx.data_mut(|d| d.insert_temp(family_panel_key(), scope));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bp.set_family_copy_panel(&ctx, &app.state, fam_key, true);
+
+        let texts = run_page(&mut app, &mut bp, &mut live_textures);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let summary = manage::family_copy_summary(&bp, &app.state, app_id);
+            assert!(
+                summary.contains(t!("Copy use not verified")),
+                "online verified catalogue without copy_occupancy must report Copy use not verified: {summary}"
+            );
+            assert!(
+                texts.iter().any(|s| s.contains(t!("Copy use not verified"))),
+                "Steam Properties General must render manage::family_copy_summary: {texts:?}"
+            );
+
+            // Trigger FamilyAction reload -> !panel.fresh(fam_key); stale lender name must not leak.
+            let reload = client::Event::FamilyAction(Ok(model::FamilyActionDone::Renamed));
+            bp.manage.family_event(&reload, owner);
+            let stale_summary = manage::family_copy_summary(&bp, &app.state, app_id);
+            assert!(
+                !stale_summary.contains("OldLenderAlice"),
+                "stale lender must not leak while !panel.fresh: {stale_summary}"
+            );
+            let reload_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            assert!(
+                reload_texts.iter().all(|s| !s.contains("OldLenderAlice")),
+                "Steam Properties must not leak stale lender text above reload status: {reload_texts:?}"
+            );
+
+            // Restore fresh family catalogue before testing BlockSheet handoff.
+            bp.manage.family_event(&init_events[2], owner);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            assert!(
+                texts.iter().any(|s| s.contains(t!("Steam Family"))),
+                "Steam Properties General must render Steam Family row on non-aarch64: {texts:?}"
+            );
+        }
+
+        // 2. Detail View copies handoff on AllCopiesInUse game.
+        app.state.apply(&client::Event::FamilyRunningApps {
+            steam_id: owner,
+            family_id,
+            apps: vec![model::FamilyRunningApp {
+                app_id,
+                playing_members: vec![model::FamilyPlayingMember { member: player, owner: lender }],
+            }],
+        });
+
+        bp.open(Page::Game(app_id), 2.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.5), focused: true, ..Default::default() },
+            |ui| {
+                open_family_copy_review(&mut bp, ui, &app.state, app_id, 2.5);
+            },
+        );
+        consume_textures(&mut live_textures, &mut out.textures_delta);
+        assert_eq!(bp.page(), Page::GameManage(app_id));
+        assert_eq!(bp.scroller("page").pos, 0.0);
+
+        // Frame 1: on aarch64, set_family_copy_panel opens BlockSheet -> bail out immediately
+        // without painting General rows or calling redirect_direction(fam_row).
+        let frame1_texts = run_page(&mut app, &mut bp, &mut live_textures);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert!(
+                manage::family_block_sheet_open(&bp),
+                "Detail View handoff on AllCopiesInUse must open BlockSheet on Frame 1"
+            );
+            assert!(
+                !bp.focus.exists(fam_row),
+                "Frame 1 bailout must not register General/Steam Family rows behind pending BlockSheet"
+            );
+            assert!(
+                frame1_texts.iter().all(|s| !s.contains(t!("Steam Family"))),
+                "Frame 1 bailout must not paint Steam Family row behind pending BlockSheet: {frame1_texts:?}"
+            );
+
+            // Frame 2: BlockSheet renders cleanly without General rows behind it.
+            let frame2_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            assert!(
+                frame2_texts.iter().any(|s| s.contains(t!("Borrowed copy in use")) || s.contains(t!("All family copies in use"))),
+                "Frame 2 must paint BlockSheet modal: {frame2_texts:?}"
+            );
+            assert!(!bp.focus.exists(fam_row));
+
+            // Frame 3: dismiss BlockSheet via Back -> dismiss_family() + review_return.
+            assert!(bp.cancel_family_review());
+            let _frame3_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            assert!(!manage::family_block_sheet_open(&bp));
+            assert!(bp.family_copy_panel_key().is_none());
+
+            // Frame 4: return frame cleans family_panel_key() and sets focus.moved=true when fam_row is off-screen.
+            let _frame4_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            assert!(
+                ctx.data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key())).is_none(),
+                "family_panel_key() temp data must be cleaned when family_copy_panel_key() is None"
+            );
+            assert_eq!(bp.focus.current, Some(fam_row));
+            let (fam_rect, _) = bp.focus.focused().expect("fam_row must be registered on return frame");
+            assert!(
+                !view.contains_rect(fam_rect),
+                "fixture viewport must place fam_row off-screen at scroll=0 to verify reveal"
+            );
+            assert!(
+                bp.focus.moved,
+                "closing BlockSheet from origin_scroll=0 must set focus.moved=true so host reveals off-screen fam_row"
+            );
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            assert!(
+                frame1_texts.iter().any(|s| s.contains(t!("Steam Family"))),
+                "non-aarch64 Detail View handoff still renders Steam Family row: {frame1_texts:?}"
+            );
+            assert_eq!(bp.focus.current, Some(fam_row));
+        }
+
+        println!("{DONE}");
     }
 }

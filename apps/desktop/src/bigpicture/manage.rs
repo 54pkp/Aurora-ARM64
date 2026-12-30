@@ -1398,6 +1398,16 @@ pub(crate) fn family_copy_show(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn family_copy_summary(bp: &BigPicture, state: &client::State, id: AppId) -> String {
+    bp.manage.family_copy.summary(state, id)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn family_block_sheet_open(bp: &BigPicture) -> bool {
+    bp.manage.family_block_sheet.is_some()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn install_entry(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -2015,7 +2025,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if let Some((_, _, row, _)) = back && bp.focus.exists(row) {
         bp.focus.current = Some(row);
         bp.preferred = Some(row);
-        bp.focus.moved = false; // Host reveal must not scroll an already restored opener.
+        // Only reveal when the restored opener is off-screen (e.g. a Detail
+        // View BlockSheet handoff captured origin_scroll=0 before scrolling).
+        let offscreen = bp.focus.focused().is_some_and(|(rect, _)| {
+            !f.view.intersect(ui.clip_rect()).contains_rect(rect)
+        });
+        bp.focus.moved = offscreen;
     }
     height
 }
