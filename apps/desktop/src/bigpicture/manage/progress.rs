@@ -1,5 +1,5 @@
 //! Transfer summary. Only Downloads owns download recovery and queue actions.
-use client::download::{TransferActivity, TransferPause, TransferReadback, held::Reason};
+use client::download::{TransferActivity, TransferPause, TransferReadback, held::{PausedFailureCause, Reason}};
 use crate::builtin::downloads::{NativeQueueFrame, NativeTransferOutcome};
 use model::{DownloadPhase, DownloadStatus};
 
@@ -731,8 +731,49 @@ pub(super) fn worker_active(state: &client::State, id: model::AppId) -> bool {
         || crate::builtin::downloads::held_ui::worker_active(state, id)
 }
 
-fn needs_storage(reason: Option<&Reason>, paused_on_drive: bool) -> bool {
-    paused_on_drive || matches!(reason, Some(Reason::Storage(_) | Reason::PausedFailure(Some(_))))
+fn needs_storage(
+    reason: Option<&Reason>,
+    paused_failure_cause: Option<PausedFailureCause>,
+    paused_on_drive: bool,
+) -> bool {
+    paused_on_drive
+        || match reason {
+            Some(Reason::Storage(_)) => true,
+            Some(Reason::PausedFailure(_)) => paused_failure_cause == Some(PausedFailureCause::Storage),
+            _ => false,
+        }
+}
+
+fn storage_recovery_needed(
+    summary: Summary,
+    held: Option<(&Reason, Option<PausedFailureCause>)>,
+    download: Option<&DownloadStatus>,
+    paused: Option<(model::AppId, local::odin_storage::StorageError)>,
+    id: model::AppId,
+) -> bool {
+    let held_for_storage = held.filter(|_| matches!(summary, Summary::Review | Summary::PausedFailure));
+    let reason = held_for_storage.map(|(reason, _)| reason);
+    let paused_failure_cause = held_for_storage.and_then(|(_, cause)| cause);
+    let paused_on_drive = download.is_some_and(is_paused_download)
+        && paused.is_some_and(|(app, _)| app == id);
+    needs_storage(reason, paused_failure_cause, paused_on_drive)
+}
+
+fn manage_storage_recovery_id(owner: model::SteamId, id: model::AppId) -> egui::Id {
+    egui::Id::unique(("manage-recovery-storage", owner, id))
+}
+
+fn paused_failure_text(reason: Option<&Reason>) -> String {
+    use i18n::t;
+    let detail = reason.map(crate::builtin::downloads::held_ui::hold_reason);
+    match detail {
+        Some(msg) if !msg.trim().is_empty() => format!(
+            "{}  ·  {}",
+            t!("Download paused after an error. Resume or review in Downloads."),
+            msg
+        ),
+        _ => t!("Download paused after an error. Resume or review in Downloads.").to_owned(),
+    }
 }
 
 fn can_act(bp: &super::BigPicture, ui: &egui::Ui, f: &super::Frame, id: model::AppId) -> bool {
@@ -791,7 +832,7 @@ fn storage_row_from(
         (Page::Install(id), Id::unique(("install-recovery-storage", state.steam_id, id,
             state.launch_epoch, bp.page_focus_epoch)))
     } else {
-        (Page::GameManage(id), Id::unique(("manage-recovery-storage", state.steam_id, id)))
+        (Page::GameManage(id), manage_storage_recovery_id(state.steam_id, id))
     };
     let returning = install && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
         && ui.is_visible() && ui.is_enabled()
@@ -867,7 +908,7 @@ pub(super) fn move_inspection_target(bp: &super::BigPicture, f: &super::Frame, i
     }
     move_inspection_needed(snapshot.phase, state.moving.contains_key(&id),
         super::move_ui::move_mounts_observed(f, ticket))
-        .then(|| egui::Id::unique(("manage-recovery-storage", state.steam_id, id)))
+        .then(|| manage_storage_recovery_id(state.steam_id, id))
 }
 
 // The worker's busy bit is app-wide, but its presentation belongs only to
@@ -1315,17 +1356,7 @@ pub(super) fn show(
         },
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
         Summary::Paused => t!("Paused").to_owned(),
-        Summary::PausedFailure => {
-            let detail = held.map(|row| crate::builtin::downloads::held_ui::hold_reason(&row.reason));
-            match detail {
-                Some(msg) if !msg.trim().is_empty() => format!(
-                    "{}  ·  {}",
-                    t!("Download paused after an error. Resume or review in Downloads."),
-                    msg
-                ),
-                _ => t!("Download paused after an error. Resume or review in Downloads.").to_owned(),
-            }
-        }
+        Summary::PausedFailure => paused_failure_text(held.map(|row| &row.reason)),
         Summary::Review => held
             .map(|row| crate::builtin::downloads::held_ui::hold_reason(&row.reason))
             .unwrap_or_else(|| t!("Review the pending task in Downloads first.").to_owned()),
@@ -1432,7 +1463,7 @@ pub(super) fn show(
             && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
             && can_act(bp, ui, f, id)
         {
-            let key = egui::Id::unique(("manage-recovery-storage", state.steam_id, id));
+            let key = manage_storage_recovery_id(state.steam_id, id);
             bp.preferred = Some(key);
             bp.focus.redirect_direction(key);
             bp.focus.take_press();
@@ -1465,25 +1496,221 @@ pub(super) fn show(
     {
         return true;
     }
-    let reason = held.filter(|_| matches!(summary, Summary::Review | Summary::PausedFailure))
-        .map(|row| &row.reason);
-    let paused_on_drive = download.is_some_and(is_paused_download)
-        && state.held.paused.is_some_and(|(app, _)| app == id);
     // Storage is a navigation-only escape for a real drive issue, even if
     // the affected copy disappeared while paused.
-    needs_storage(reason, paused_on_drive) && storage_row(bp, ui, f, id, y, width)
+    storage_recovery_needed(
+        summary,
+        held.map(|row| (&row.reason, row.paused_failure_cause())),
+        download,
+        state.held.paused,
+        id,
+    ) && storage_row(bp, ui, f, id, y, width)
 }
 
 #[cfg(test)]
 #[test]
 fn storage_route_requires_a_real_storage_problem() {
-    assert!(needs_storage(Some(&Reason::Storage("offline".into())), false));
-    assert!(needs_storage(Some(&Reason::PausedFailure(Some("full".into()))), false));
-    assert!(needs_storage(None, true));
-    assert!(!needs_storage(Some(&Reason::PausedFailure(None)), false));
-    assert!(!needs_storage(Some(&Reason::NotReady), false));
-    assert!(!needs_storage(Some(&Reason::Paused), false));
-    assert!(!needs_storage(None, false));
+    let full = local::odin_storage::StorageError::Full.to_string();
+    let proxy_407 = "Proxy authentication required (HTTP 407). Check your proxy settings and retry.";
+
+    // Real storage causes and active drive pauses allow the storage settings shortcut.
+    assert!(needs_storage(Some(&Reason::Storage("offline".into())), None, false));
+    assert!(needs_storage(
+        Some(&Reason::PausedFailure(Some(full.clone()))),
+        Some(PausedFailureCause::Storage),
+        false,
+    ));
+    assert!(needs_storage(None, None, true));
+    assert!(needs_storage(
+        Some(&Reason::PausedFailure(Some("connection reset by peer".into()))),
+        Some(PausedFailureCause::Transfer),
+        true,
+    ));
+
+    // Network, proxy 407, unknown, and legacy untyped paused failures stay Downloads-only.
+    assert!(!needs_storage(
+        Some(&Reason::PausedFailure(Some("connection reset by peer".into()))),
+        Some(PausedFailureCause::Transfer),
+        false,
+    ));
+    assert!(!needs_storage(
+        Some(&Reason::PausedFailure(Some(proxy_407.into()))),
+        Some(PausedFailureCause::Transfer),
+        false,
+    ));
+    assert!(!needs_storage(
+        Some(&Reason::PausedFailure(Some(full.clone()))),
+        Some(PausedFailureCause::Unknown),
+        false,
+    ));
+    assert!(!needs_storage(
+        Some(&Reason::PausedFailure(Some(full))),
+        None,
+        false,
+    ));
+    assert!(!needs_storage(
+        Some(&Reason::PausedFailure(None)),
+        Some(PausedFailureCause::Unknown),
+        false,
+    ));
+    assert!(!needs_storage(Some(&Reason::Transfer(proxy_407.into())), None, false));
+    assert!(!needs_storage(Some(&Reason::NotReady), None, false));
+    assert!(!needs_storage(Some(&Reason::Paused), None, false));
+    assert!(!needs_storage(None, None, false));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m29s_pause_recovery_route_synthetic_network_407_full_unknown_and_reopen() {
+    use crate::bigpicture::{BigPicture, Page, Tab, focus::Place, tab_id};
+    use egui::{FontId, Rect, pos2, vec2};
+    use local::odin_storage::StorageError;
+    use std::collections::HashMap;
+
+    // Consume every egui frame's texture delta into an in-memory store rather than
+    // bare-dropping or clearing (ready to wire to M28LM FrameTextures upon merge).
+    let mut textures: HashMap<egui::TextureId, egui::ImageDelta> = HashMap::new();
+    let mut finish_frame = |out: &mut egui::FullOutput| {
+        for (id, delta) in std::mem::take(&mut out.textures_delta.set) {
+            textures.insert(id, delta);
+        }
+        for id in std::mem::take(&mut out.textures_delta.free) {
+            textures.remove(&id);
+        }
+    };
+
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let owner = 77u64;
+    let epoch = 3u64;
+    let id = 42u32;
+    let dl_key = downloads_recovery_id(owner, epoch, id);
+    let storage_key = manage_storage_recovery_id(owner, id);
+    let proxy_407 = "Proxy authentication required (HTTP 407). Check your proxy settings and retry.";
+    let full_msg = StorageError::Full.to_string();
+
+    let cases: [(&str, Reason, Option<PausedFailureCause>, bool); 5] = [
+        (
+            "network",
+            Reason::PausedFailure(Some("connection reset by peer".into())),
+            Some(PausedFailureCause::Transfer),
+            false,
+        ),
+        (
+            "proxy_407",
+            Reason::PausedFailure(Some(proxy_407.into())),
+            Some(PausedFailureCause::Transfer),
+            false,
+        ),
+        (
+            "full_disk",
+            Reason::PausedFailure(Some(full_msg.clone())),
+            Some(PausedFailureCause::Storage),
+            true,
+        ),
+        (
+            "legacy_unknown_with_text",
+            Reason::PausedFailure(Some(full_msg)),
+            Some(PausedFailureCause::Unknown),
+            false,
+        ),
+        (
+            "unknown_empty",
+            Reason::PausedFailure(None),
+            Some(PausedFailureCause::Unknown),
+            false,
+        ),
+    ];
+
+    crate::builtin::with_language(i18n::Lang::English, || {
+        for (case_name, reason, cause, expect_storage) in &cases {
+            let summary = Summary::read(None, None, Some((reason, true)), None, None)
+                .expect("paused failure summary");
+            assert_eq!(summary, Summary::PausedFailure, "{case_name}");
+            assert!(summary.opens_downloads(), "{case_name}");
+            assert_eq!(summary.progress_fraction(), None, "{case_name}");
+            assert_eq!(
+                storage_recovery_needed(summary, Some((reason, *cause)), None, None, id),
+                *expect_storage,
+                "{case_name}",
+            );
+
+            let text = paused_failure_text(Some(reason));
+            assert!(
+                text.contains("Download paused after an error. Resume or review in Downloads."),
+                "{case_name}: {text}"
+            );
+            if *case_name == "proxy_407" {
+                assert!(text.contains("407"), "{case_name}: {text}");
+            }
+
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.tab = Tab::Library;
+            bp.open(Page::Game(id), 1.0);
+            bp.open(Page::GameManage(id), 2.0);
+
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for scale in [1.0, 1.42, 1.5] {
+                    let width = 320.0;
+                    let galley = transfer_status_galley(ui.painter(), &text, FontId::proportional(21.0 * scale), width);
+                    assert!(!galley.elided, "{case_name}@{scale}");
+                    assert!(galley.size().x <= width + 0.1, "{case_name}@{scale}");
+                }
+                bp.focus.begin(ui, None, false);
+                let dl_rect = Rect::from_min_size(pos2(24.0, 120.0), vec2(320.0, 58.0));
+                let _ = bp.focus.item(ui, dl_key, dl_rect, ui.clip_rect(), Place::Page);
+                if *expect_storage {
+                    let storage_rect = dl_rect.translate(vec2(0.0, 72.0));
+                    let _ = bp.focus.item(ui, storage_key, storage_rect, ui.clip_rect(), Place::Page);
+                }
+                bp.focus.end(&[dl_key], dl_key);
+            });
+            finish_frame(&mut out);
+
+            assert!(bp.focus.exists(dl_key), "{case_name}: downloads row missing");
+            assert_eq!(bp.focus.exists(storage_key), *expect_storage, "{case_name}: storage row mismatch");
+            assert_eq!(bp.focus.current, Some(dl_key), "{case_name}: initial focus target");
+
+            // Open Downloads and reopen Manage page: exact focus target is restored, no auto-resume.
+            assert!(open_downloads_recovery(&mut bp, 3.0), "{case_name}");
+            assert_eq!(bp.page(), Page::Tab(Tab::Downloads), "{case_name}");
+            assert_eq!(bp.focus.current, Some(tab_id(Tab::Downloads)), "{case_name}");
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::GameManage(id), "{case_name}");
+            assert_eq!(bp.focus.current, Some(dl_key), "{case_name}: reopen focus target");
+
+            // Only explicit storage cases can navigate to Storage settings and return to storage_key.
+            if *expect_storage {
+                bp.focus.current = Some(storage_key);
+                let depth = bp.stack.len();
+                bp.open_settings_at(super::super::settings::STORAGE, 5.0);
+                assert_eq!(bp.stack.len(), depth + 1, "{case_name}");
+                assert_eq!(bp.page(), Page::Settings, "{case_name}");
+                assert!(bp.settings.is_section(super::super::settings::STORAGE), "{case_name}");
+                bp.back(6.0);
+                assert_eq!(bp.page(), Page::GameManage(id), "{case_name}");
+                assert_eq!(bp.focus.current, Some(storage_key), "{case_name}: reopen storage focus target");
+            }
+        }
+
+        // Active drive pause still exposes the storage settings entry even alongside a transfer pause reason.
+        let paused_dl = DownloadStatus {
+            app_id: id,
+            phase: DownloadPhase::Downloading,
+            paused: true,
+            ..Default::default()
+        };
+        assert!(storage_recovery_needed(
+            Summary::PausedFailure,
+            Some((
+                &Reason::PausedFailure(Some("connection reset by peer".into())),
+                Some(PausedFailureCause::Transfer),
+            )),
+            Some(&paused_dl),
+            Some((id, StorageError::Full)),
+            id,
+        ));
+    });
 }
 
 #[cfg(test)]
