@@ -2918,6 +2918,53 @@ mod tests{
     }
 
     #[test]
+    fn w52_seek_rail_switch_rejects_long_clip_draft_then_stays_inside_short_clip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0));
+        let rail = Rect::from_min_size(pos2(30.0, 120.0), vec2(220.0, 46.0));
+        let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).track;
+        let id = Id::new("seek-after-clip-switch");
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(id);
+        let mut draft = None;
+        let mut pointer = TimelinePointer::default();
+        let mut paint = |proof, position, duration, press, dir| {
+            let timeline = RailRange::from_readback(position, duration);
+            let window = SeekWindow::new(ButtonIntent::Play, duration, timeline);
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, press);
+                let (_, _, command) = edit_rail(&mut draft, &mut pointer, &mut focus,
+                    ui, id, rail, axis, screen, 1.0, Some(proof), timeline, Some(window));
+                action = command;
+                focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+            (action, draft.map(|draft| draft.target))
+        };
+        let long = FrameProof { ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
+        let short = FrameProof { ticket: 12, decode_epoch: 3, verified: Version(1, 2, 3, 4, 6) };
+        assert_eq!(paint(long, 9.9, 10.0, false, None), (None, None));
+        assert_eq!(paint(long, 9.9, 10.0, true, None), (None, Some(9.9)));
+        assert_eq!(paint(short, 0.0, 0.431, true, None), (None, None));
+        assert_eq!(paint(short, 0.0, 0.431, true, None), (None, Some(0.0)));
+        assert_eq!(paint(short, 0.0, 0.431, false, Some(Dir::Left)), (None, Some(0.0)));
+        for _ in 0..48 {
+            let (action, requested) = paint(short, 0.0, 0.431, false, Some(Dir::Right));
+            assert_eq!(action, None);
+            assert!((0.0..=0.431).contains(&requested.unwrap()));
+        }
+        assert_eq!(paint(short, 0.0, 0.431, true, None), (Some(0.431), None));
+        let current = RailRange::from_readback(0.0, 0.431).unwrap();
+        assert_eq!(current.seek_position(-5.0), 0.0);
+        assert_eq!(current.seek_position(current.pointer_target(axis, axis.right() + 30.0).unwrap()),
+            current.seek_position(current.duration));
+        assert_eq!((current.seek_position(current.duration) * 1e6).round() as u64, 430_999);
+    }
+
+    #[test]
     fn w52_seek_restore_back_requires_original_asset_anchor_and_visit() {
         let scope = (7, 11, PathBuf::from("synthetic"));
         let path = scope.2.join("clip-a");
