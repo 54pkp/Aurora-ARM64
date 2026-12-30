@@ -437,6 +437,48 @@ mod tests {
     }
 
     #[test]
+    fn compact_mixed_footer_badges_keep_their_marks_in_order_and_in_bounds() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(650.0, 200.0));
+        for family in [GlyphFamily::Xbox, GlyphFamily::PlayStation, GlyphFamily::Nintendo, GlyphFamily::SteamDeck] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for fit in [0.22, 0.4, 1.0] {
+                    for style in [GlyphStyle::FooterLight, GlyphStyle::PressedFlash] {
+                        let buttons = [SteamGlyph::Lb, SteamGlyph::Rt, SteamGlyph::L3, SteamGlyph::DpadHoriz];
+                        let mut badges = Vec::new();
+                        let shapes = run_shapes(screen, |p| {
+                            let h = SpMetrics::FOOTER_GLYPH_HEIGHT * scale;
+                            let mut x = 30.0;
+                            for glyph in buttons {
+                                let width = measure_glyph(p, glyph, family, h, scale);
+                                let rect = Rect::from_min_size(pos2(x, 30.0), vec2(width, h) * fit);
+                                badges.push(rect);
+                                paint_glyph(p, rect, glyph, family, style, scale);
+                                x = rect.right() + 2.0;
+                            }
+                        });
+                        assert!(!shapes.is_empty());
+                        for shape in &shapes {
+                            assert!(badges.iter().any(|r| r.expand(0.05).contains_rect(shape.visual_bounding_rect())),
+                                "{family:?} {scale} {fit} {style:?}: {:?} escaped all badges",
+                                shape.visual_bounding_rect());
+                        }
+                        if fit >= 0.4 {
+                            assert_eq!(
+                                emitted_texts(&shapes),
+                                [
+                                    shoulder_label(SteamGlyph::Lb, family),
+                                    trigger_label(SteamGlyph::Rt, family),
+                                    "L3",
+                                ].map(str::to_owned),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vector_glyphs_paint_all_variants_and_guard_nan() {
         let all_glyphs = [
             SteamGlyph::Steam,

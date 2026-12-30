@@ -90,20 +90,13 @@ fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
         .x
 }
 
-#[inline]
-fn draw_centered_text(p: &Painter, center: Pos2, text: &str, font: FontId, color: Color32) {
-    if text.is_empty() {
-        return;
-    }
-    let galley = p.layout_no_wrap(text.to_string(), font, color);
-    let rect = Align2::CENTER_CENTER.anchor_size(center, galley.size());
-    p.galley(rect.min, galley, color);
-}
-
 // Keep the mark inside its assigned badge even when the footer has already
 // compacted the cell. Font hinting (and the minimum design size used for
 // normal cells) can make the actual ink wider than the scaled rectangle.
 fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId, ink: Color32) {
+    if label.is_empty() || !rect.is_positive() {
+        return;
+    }
     let center = rect.center();
     let room = rect.shrink2(vec2(rect.width() * 0.04, rect.height() * 0.04));
     for _ in 0..4 {
@@ -235,7 +228,7 @@ pub(crate) fn measure_glyph(
 }
 
 fn paint_playstation_face(p: &Painter, c: Pos2, r: f32, glyph: SteamGlyph, ink: Color32) {
-    let sw = (r * 0.21).clamp(1.5, 3.5);
+    let sw = (r * 0.21).clamp(1.5, 3.5).min(r * 0.8);
     let stroke = Stroke::new(sw, ink);
     match glyph {
         SteamGlyph::FaceConfirm => {
@@ -297,13 +290,18 @@ fn paint_trigger(p: &Painter, rect: Rect, is_left: bool, label: &str, fill: Colo
 
     p.add(Shape::convex_polygon(points, fill, Stroke::NONE));
     let font = w::font_bold((h * 0.45).max(6.0));
-    draw_centered_text(p, pos2(rect.center().x, rect.center().y + h * 0.04), label, font, ink);
+    // Keep the established downward optical offset while fitting the mark
+    // between the sloped shoulders, even in a compressed legend slot.
+    let mark = rect
+        .shrink2(vec2(w * 0.10, h * 0.10))
+        .translate(vec2(0.0, h * 0.04));
+    draw_fitted_badge_text(p, mark, label, font, ink);
 }
 
 fn paint_dpad(p: &Painter, rect: Rect, horizontal: bool, fill: Color32, ink: Color32) {
     let c = rect.center();
     let size = rect.width().min(rect.height());
-    let arm_thick = (size * 0.34).max(2.0);
+    let arm_thick = (size * 0.34).max(2.0).min(size);
     let r_arm = corner_radius((size * 0.08).max(1.0));
     let horiz = Rect::from_center_size(c, vec2(size, arm_thick));
     let vert = Rect::from_center_size(c, vec2(arm_thick, size));
@@ -735,7 +733,7 @@ pub(crate) fn paint_glyph(
     style: GlyphStyle,
     scale: f32,
 ) {
-    if !rect_is_finite(rect) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
     let s = sanitize_scale(scale);
@@ -761,7 +759,7 @@ pub(crate) fn paint_glyph(
             p.circle_filled(c, r, fill);
             // An X across the circular guide badge, made from geometry instead of a font.
             let q = |x, y| c + vec2(r * x, r * y);
-            let stroke = Stroke::new((r * 0.16).clamp(1.0, 3.5), ink);
+            let stroke = Stroke::new((r * 0.16).clamp(1.0, 3.5).min(r * 0.28), ink);
             for sign in [-1.0, 1.0] {
                 p.add(Shape::line(vec![
                     q(-0.77 * sign, -0.61), q(-0.48 * sign, -0.44),
@@ -853,7 +851,7 @@ pub(crate) fn paint_glyph(
             let bumper = Rect::from_center_size(c, vec2(w, h * 0.86));
             p.rect_filled(bumper, cr, fill);
             let font = w::font_bold((h * 0.46).max(6.0));
-            draw_centered_text(p, c, shoulder_label(glyph, family), font, ink);
+            draw_fitted_badge_text(p, bumper, shoulder_label(glyph, family), font, ink);
         }
         SteamGlyph::Lt | SteamGlyph::Rt => {
             paint_trigger(
@@ -874,7 +872,7 @@ pub(crate) fn paint_glyph(
             } else {
                 (h * 0.065).clamp(1.0, 1.8)
             };
-            p.circle_stroke(c, r * 0.78, Stroke::new(groove_w, ink));
+            p.circle_stroke(c, r * 0.78, Stroke::new(groove_w.min(r * 0.4), ink));
             let (label, font_scale) = match glyph {
                 SteamGlyph::LStick => ("L", 0.48),
                 SteamGlyph::RStick => ("R", 0.48),
@@ -882,7 +880,8 @@ pub(crate) fn paint_glyph(
                 SteamGlyph::R3 => ("R3", 0.40),
                 _ => ("", 0.44),
             };
-            draw_centered_text(p, c, label, w::font_bold((h * font_scale).max(6.0)), ink);
+            let mark = Rect::from_center_size(c, vec2(r * 1.5, r * 1.5));
+            draw_fitted_badge_text(p, mark, label, w::font_bold((h * font_scale).max(6.0)), ink);
         }
         SteamGlyph::DpadHoriz => paint_dpad(p, rect, true, fill, ink),
         SteamGlyph::DpadVert => paint_dpad(p, rect, false, fill, ink),
