@@ -1228,12 +1228,20 @@ pub mod member_identity {
     }
 }
 
+/// Cross-platform pure catalog facet data and matching. No account, storage,
+/// member projection, or collection write authority is provided here.
+pub mod facets;
+
 /// Local-only collections. These never enter the Steam three-way merge.
 /// The private envelope deliberately cannot be passed to save() or diff().
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub mod local {
     use super::{AppId, Entry};
     pub use super::member_identity::{Member, ShortcutSource};
+    // Preserve the native API and persisted enum/field representation. The
+    // data and predicate implementation are the same on every platform.
+    pub use super::facets::{FacetInstall, FacetFacts, FacetDeck, FacetSteamOs,
+        FacetCompatibility, FULL_CONTROLLER_CATEGORY};
     use std::collections::{BTreeMap, BTreeSet};
     use serde::{Deserialize, Serialize};
     use std::io;
@@ -1274,55 +1282,6 @@ pub mod local {
     /// V3 additionally stores exact native controller/Deck/SteamOS facets.
     /// The old serialized fields retain V1/V2 semantics; never migrate them.
     /// Missing facts are not negative observations; unknown versions fail.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-    pub enum FacetInstall { Local, NotInstalled }
-
-    /// PICS category 28 is the provider's full-controller declaration.
-    pub const FULL_CONTROLLER_CATEGORY: u32 = 28;
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum FacetDeck {
-        Verified, PlayableOrVerified, #[default] All,
-    }
-    impl FacetDeck {
-        pub fn includes(self, category: Option<u8>) -> bool {
-            match self { Self::Verified => category==Some(3),
-                Self::PlayableOrVerified => matches!(category,Some(2|3)), Self::All=>true }
-        }
-    }
-
-    /// Independent SteamOS rating, not an inference from Steam Deck.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum FacetSteamOs {
-        Compatible, CompatibleOrUntested, #[default] All,
-    }
-    impl FacetSteamOs {
-        pub const MODES:[Self;3]=[Self::Compatible,Self::CompatibleOrUntested,Self::All];
-        pub fn includes(self, category: Option<u8>) -> bool {
-            match self {
-                Self::Compatible => category==Some(2),
-                Self::CompatibleOrUntested => matches!(category,None|Some(0|2)),
-                Self::All=>true,
-            }
-        }
-    }
-
-    /// A bounded V3 predicate: all active fields AND together. Unknown
-    /// ratings match only an explicit All/Untested selection, never a
-    /// positive compatibility rating.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct FacetCompatibility {
-        pub controller_full: bool,
-        pub deck: FacetDeck,
-        pub steamos: FacetSteamOs,
-    }
-    impl FacetCompatibility {
-        pub fn active(self) -> bool { self!=Self::default() }
-        pub fn matches(self, controller_full:bool, deck:Option<u8>, steamos:Option<u8>) -> bool {
-            (!self.controller_full||controller_full)&&self.deck.includes(deck)&&self.steamos.includes(steamos)
-        }
-    }
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct FacetRule {
@@ -1332,18 +1291,6 @@ pub mod local {
         languages: BTreeSet<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compatibility: Option<FacetCompatibility>,
-    }
-
-    /// Transient facts from this owner's current, typed catalog. A shortcut
-    /// does not inherit Steam metadata or installation proof from its number.
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-    pub struct FacetFacts {
-        pub categories: Vec<u32>,
-        pub languages: Vec<String>,
-        pub installed_local: Option<bool>,
-        pub installed_remote: Option<bool>,
-        pub deck_compat: Option<u8>,
-        pub steamos_compat: Option<u8>,
     }
 
     impl FacetRule {
@@ -1396,25 +1343,11 @@ pub mod local {
                 self.install_matches(Some(l.unwrap_or(lv)),Some(r.unwrap_or(rv)))))
         }
         fn metadata_matches(&self, facts: &FacetFacts) -> bool {
-            match self.version {
-                1 => (self.categories.is_empty() || facts.categories.iter().any(|c| self.categories.contains(c)))
-                    && (self.languages.is_empty() || facts.languages.iter().any(|l|
-                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l)))),
-                // Match Gap16's actual native predicate, including trimmed
-                // catalog language values. Never broaden a V2 category set.
-                2 | 3 => self.categories.iter().all(|c| facts.categories.contains(c))
-                    && (self.languages.is_empty() || facts.languages.iter().any(|l|
-                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l.trim()))))
-                    && self.compatibility.is_none_or(|c| c.matches(facts.categories.contains(&FULL_CONTROLLER_CATEGORY),
-                        facts.deck_compat,facts.steamos_compat)),
-                _ => false,
-            }
+            super::facets::metadata_matches(self.version, &self.categories, &self.languages,
+                self.compatibility, facts)
         }
         fn install_matches(&self, local: Option<bool>, remote: Option<bool>) -> bool {
-            self.install.is_empty() || self.install.iter().any(|i| match i {
-                FacetInstall::Local => local == Some(true),
-                FacetInstall::NotInstalled => local == Some(false) && remote == Some(false),
-            })
+            super::facets::install_matches(&self.install, local, remote)
         }
         fn matches(&self, facts: &FacetFacts) -> bool {
             self.metadata_matches(facts) && self.install_matches(facts.installed_local,facts.installed_remote)

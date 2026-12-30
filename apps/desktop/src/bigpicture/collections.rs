@@ -3182,9 +3182,7 @@ fn verified_collection_visibility(
 /// Exact PICS metadata shared by current catalog projection and its source
 /// comparison; no inferred ratings or shortcut metadata.
 pub(super) fn catalog_facet_facts(app:&model::OwnedApp)->local::FacetFacts {
-    local::FacetFacts{categories:app.categories.clone(),languages:app.supported_languages.clone(),
-        deck_compat:super::screens::library_deck_rating(app.deck),
-        steamos_compat:super::screens::library_steamos_rating(app.steamos_compat),..Default::default()}
+    client::collections::facets::catalog_facts(app)
 }
 pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<CollectionCatalogRow>> {
     let login = f.app.state.launch_epoch;
