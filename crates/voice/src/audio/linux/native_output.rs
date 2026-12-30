@@ -81,27 +81,62 @@ impl Timeline {
         &mut self, p: Progress, accepted: u64, staged: &mut StagedFrame,
         stable: &mut usize, history: &mut History, source: &PresentedQueue,
     ) {
-        use crate::engine::PresentedReference;
         if self.cut_drained(p.frontier, accepted) {
-            // Route and microphone authorization have not changed. However,
-            // neither staged PCM nor the DSP overlap can cross the dry gap.
-            // A scope may already have been armed for recovery. Cut any
-            // tickets attached to pre-gap PCM, not its unused replacement.
-            // Without provenance, keep the conservative stream-wide cutoff.
-            if staged.ticket.is_none() && history.ticket.is_none() {
-                source.discard();
-            }
-            if let Some(ticket) = staged.ticket {
-                source.discard_ticket(ticket);
-            }
-            staged.reset();
-            *stable = 0;
-            history.discard_ticket(source);
+            Self::cut_buffered(staged, stable, history, source);
         } else if history.publish(p, source).is_err() {
             // The frontier can arrive after capture armed a new scope. Lose
             // this history, never an unrelated replacement's first receipt.
             history.discard_ticket(source);
             *self = Self::default();
+        }
+    }
+
+    // This worker can drop unsubmitted samples, but cannot recall samples
+    // already accepted by PipeWire or change the call's gain/mute policy.
+    fn cut_buffered(
+        staged: &mut StagedFrame, stable: &mut usize, history: &mut History,
+        source: &PresentedQueue,
+    ) {
+        use crate::engine::PresentedReference;
+        if staged.ticket.is_none() && history.ticket.is_none() {
+            source.discard();
+        }
+        if let Some(ticket) = staged.ticket { source.discard_ticket(ticket); }
+        staged.reset();
+        *stable = 0;
+        history.discard_ticket(source);
+    }
+
+    fn lose_clock(
+        &mut self, accepted: u64, staged: &mut StagedFrame, stable: &mut usize,
+        history: &mut History, source: &PresentedQueue,
+    ) {
+        if self.queue_end == Some((accepted, false)) {
+            // Last validated frontier reached this exact nonzero submitted
+            // end. No new buffer was accepted before its clock disappeared.
+            // Break the pre-gap suffix/partial credit once, even under 120ms.
+            Self::cut_buffered(staged, stable, history, source);
+        } else {
+            // An optional clock read failure with buffered (or newer) PCM is
+            // not proof of a drain. Drop unproven reference history only.
+            history.discard_ticket(source);
+        }
+        *self = Self::default();
+    }
+
+    fn sync_pcm_epoch(
+        &mut self, current: u64, epoch: &mut u64, staged: &mut StagedFrame,
+        stable: &mut usize, history: &mut History,
+    ) {
+        if current != *epoch {
+            *epoch = current;
+            staged.reset();
+            history.clear();
+            *self = Self::default();
+            *stable = 0;
+            // OutputRetirement::discard_pcm invalidated the source before
+            // advancing this epoch. Delayed worker cleanup is local: don't
+            // invalidate the new scope already armed by capture on recovery.
         }
     }
 
@@ -695,14 +730,7 @@ mod sdk {
             // Policy cut leaves already admitted driver PCM alone but cancels
             // every old scope/ticket and all not-yet-submitted frame suffixes.
             let current_epoch = state.signal.playback_epoch.load(Ordering::Acquire);
-            if current_epoch != epoch {
-                epoch = current_epoch;
-                staged.reset();
-                history.clear();
-                clock = Timeline::default();
-                stable_samples = 0;
-                state.source.discard();
-            }
+            clock.sync_pcm_epoch(current_epoch, &mut epoch, &mut staged, &mut stable_samples, &mut history);
             state.signal.fail_overdue_pcm(Direction::Output, PcmTime::now());
             if state.signal.stopping() { break; }
             if state.signal.live() {
@@ -713,16 +741,10 @@ mod sdk {
                                 &mut history, &state.source);
                         }
                         Ok(None) => {}
-                        Err(()) => {
-                            history.clear();
-                            state.source.discard();
-                            clock = Timeline::default();
-                        }
+                        Err(()) => clock.lose_clock(accepted, &mut staged, &mut stable_samples, &mut history, &state.source),
                     }
                 } else {
-                    history.clear();
-                    state.source.discard();
-                    clock = Timeline::default();
+                    clock.lose_clock(accepted, &mut staged, &mut stable_samples, &mut history, &state.source);
                 }
             }
             let n = match h.begin() {
@@ -1572,6 +1594,141 @@ mod tests {
                 "kind {kind}"
             );
         }
+    }
+
+    #[test]
+    fn w52_m26o_short_clock_gap_drops_old_suffix_once_preserving_mixer_level() {
+        use super::super::{Pull, Signal};
+        for invalid_report in [false, true] {
+            for level in [0.0f32, 0.25] {
+                let signal = Signal::default();
+                assert!(signal.verify());
+                let q = PresentedQueue::new();
+                assert!(q.attach_once() && q.arm_scope(scope(14)));
+                let mut staged = StagedFrame::new();
+                let mut history = History::default();
+                let mut stable = 0;
+                let mut pcm = [0i16; 256 * 2];
+                let base = PcmTime::now();
+                let mut old: Pull = Box::new(|out| out.fill(0.75));
+                let part = staged.fill_checked(&mut old, &signal, &q, 0, true, &mut pcm, || base);
+                assert!(part.media_ok && pcm.iter().all(|&v| v == 24576));
+                history.append(0, part.ticket, &pcm);
+                note_completed_mix(&signal, &mut stable, 256, base);
+                let mut clock = Timeline::default();
+                for ms in [0, 20] {
+                    let mut c = report(ms);
+                    c.queued = 0; c.buffered = 0; c.delay = 0;
+                    let t = at(base, ms);
+                    if let Some(p) = clock.sample(c, 256, 999_000_000, t, t).unwrap() {
+                        clock.observe_frontier(p, 256, &mut staged, &mut stable, &mut history, &q);
+                    }
+                }
+                assert!(clock.presented.is_some());
+                assert_eq!((staged.cursor, stable, history.end), (256, 256, 256));
+                assert!(q.arm_scope(scope(15))); // capture may rearm before a late gap notification
+                let fresh = q.begin_window().unwrap();
+                if invalid_report {
+                    let mut bad = report(21);
+                    bad.rate_num = 0;
+                    let t = at(base, 21);
+                    assert!(clock.sample(bad, 256, 999_000_000, t, t).is_err());
+                } // otherwise the native handle has no clock report at all
+                clock.lose_clock(256, &mut staged, &mut stable, &mut history, &q);
+                assert_eq!((staged.cursor, stable, history.end), (FRAME, 0, 0));
+                assert!(q.begin_window().unwrap().same_scope(fresh));
+                let mut restored: Pull = Box::new(move |out| out.fill(level));
+                let t = at(base, 23);
+                let first = staged.fill_checked(&mut restored, &signal, &q, 0, true, &mut pcm, || t);
+                assert!(first.media_ok && first.ticket.unwrap().same_scope(fresh));
+                assert!(pcm.iter().all(|&v| v == (level * 32768.0) as i16));
+                note_completed_mix(&signal, &mut stable, 256, t);
+                // Continued clock unavailability must not repeatedly drop
+                // the new mixer suffix or prevent non-clocked playback.
+                clock.lose_clock(256, &mut staged, &mut stable, &mut history, &q);
+                assert_eq!((staged.cursor, stable), (256, 256));
+                let mut no_pull: Pull = Box::new(|_| panic!("unexpected second pull"));
+                assert!(staged.fill_checked(&mut no_pull, &signal, &q, 0, true, &mut pcm, || t).media_ok);
+                assert!(pcm.iter().all(|&v| v == (level * 32768.0) as i16));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m26o_clock_loss_without_still_empty_frontier_keeps_valid_pcm() {
+        use super::super::{Pull, Signal};
+        // Last report either had pending samples or was followed by another
+        // accepted submission. A transient clock query cannot invent a gap.
+        for (pending, accepted_now) in [(128u64, 256u64), (0, 384)] {
+            let signal = Signal::default();
+            assert!(signal.verify());
+            let q = PresentedQueue::new();
+            assert!(q.attach_once() && q.arm_scope(scope(14)));
+            let mut staged = StagedFrame::new();
+            let mut history = History::default();
+            let mut stable = 256;
+            let mut clock = Timeline::default();
+            let mut pcm = [0i16; 512];
+            let base = PcmTime::now();
+            let mut quiet: Pull = Box::new(|out| out.fill(0.25));
+            let mix = staged.fill_checked(&mut quiet, &signal, &q, 0, true, &mut pcm, || base);
+            history.append(0, mix.ticket, &pcm);
+            for ms in [0, 20] {
+                let mut c = report(ms);
+                c.queued = pending; c.buffered = 0; c.delay = 0;
+                let t = at(base, ms);
+                if let Some(p) = clock.sample(c, 256, 999_000_000, t, t).unwrap() {
+                    clock.observe_frontier(p, 256, &mut staged, &mut stable, &mut history, &q);
+                }
+            }
+            assert!(clock.presented.is_some());
+            clock.lose_clock(accepted_now, &mut staged, &mut stable, &mut history, &q);
+            assert_eq!((staged.cursor, stable, history.end), (256, 256, 0));
+            let mut no_pull: Pull = Box::new(|_| panic!("buffered samples lost"));
+            assert!(staged.fill_checked(&mut no_pull, &signal, &q, 0, true, &mut pcm,
+                                        || at(base, 21)).media_ok);
+            assert!(pcm.iter().all(|&v| v == 8192));
+        }
+    }
+
+    #[test]
+    fn w52_m26o_late_worker_epoch_cleanup_cannot_cut_the_recovery_scope() {
+        use super::super::{OutputRetirement, Pull, Signal};
+        use std::sync::{Arc, atomic::Ordering};
+        let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
+        let q = Arc::new(PresentedQueue::new());
+        let cut = signal.clone();
+        let control = OutputRetirement::with_clocked_frame_control(
+            || {}, || true, move || cut.discard_playback_pcm(), q.clone(),
+        );
+        assert!(q.arm_scope(scope(14)));
+        let mut staged = StagedFrame::new();
+        let mut clock = Timeline::default();
+        let mut history = History::default();
+        let mut pcm = [0i16; 512];
+        let mut old: Pull = Box::new(|out| out.fill(0.75));
+        let part = staged.fill(&mut old, &signal, &q, 0, true, &mut pcm);
+        let stale = part.ticket.unwrap();
+        history.append(0, part.ticket, &pcm);
+        let (mut epoch, mut stable) = (0, 256);
+
+        control.discard_pcm(); // actual synchronous source cut then PCM epoch advance
+        assert!(q.begin_window().is_none() && q.arm_scope(scope(15)));
+        let fresh = q.begin_window().unwrap();
+        assert!(!stale.same_scope(fresh));
+        clock.sync_pcm_epoch(signal.playback_epoch.load(Ordering::Acquire), &mut epoch,
+            &mut staged, &mut stable, &mut history);
+        assert_eq!((epoch, stable, staged.cursor, history.end), (1, 0, FRAME, 0));
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+        let mut muted: Pull = Box::new(|_| {});
+        let next = staged.fill(&mut muted, &signal, &q, epoch, true, &mut pcm);
+        assert!(next.media_ok && next.ticket.unwrap().same_scope(fresh));
+        assert!(pcm.iter().all(|&v| v == 0));
+        // A late callback from the old epoch cannot pull or replay old PCM.
+        let mut late: Pull = Box::new(|_| panic!("retired callback admitted"));
+        assert!(!staged.fill(&mut late, &signal, &q, 0, true, &mut pcm).media_ok);
+        assert!(pcm.iter().all(|&v| v == 0) && q.begin_window().unwrap().same_scope(fresh));
     }
 
     #[test]
