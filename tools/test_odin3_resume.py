@@ -25,7 +25,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
 serde = { version = "1", features = ["derive"] }
@@ -262,6 +262,8 @@ def _resume_client_stub() -> str:
 
 PROBE = r"""
 #![allow(dead_code)]
+#[cfg(test)]
+mod test_textures;
 mod builtin {
     pub(crate) fn with_language<R>(lang: i18n::Lang, f: impl FnOnce() -> R) -> R {
         let prev = i18n::language();
@@ -1011,6 +1013,22 @@ fn native_backlight_snapshot_contract_is_offline() {
     )
 
 
+def _resume_sway_reader(source: Path) -> str:
+    """Copy only the Linux GET_OUTPUTS reader, never a compositor writer."""
+    block = _policy_span(
+        source,
+        '#[cfg(target_os="linux")]\npub(crate) fn sway_outputs()',
+        '#[cfg(target_os="linux")]\nfn sway_cmd(',
+    )
+    # A new sibling between otherwise unique anchors must not silently enter
+    # the fixture. The production reader has an indented body and a single
+    # column-zero closing brace, after its cfg and declaration lines.
+    lines = block.rstrip().splitlines()
+    if lines[-1] != "}" or any(line and not line[0].isspace() for line in lines[2:-1]):
+        raise ValueError(f"resume fixture sway output reader boundary changed: {source}")
+    return block
+
+
 def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
     # Keep the existing isolated hardware/locale adapters. Import the real
     # data models and pure policies, rather than inventing weaker stand-ins.
@@ -1028,11 +1046,7 @@ def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
     )
     # Compile the real GET_OUTPUTS reader and its exact return type. The
     # fixture has no live session and must never execute a compositor tool.
-    dock += _policy_span(
-        system_src / "dock_profile.rs",
-        '#[cfg(target_os="linux")]\npub(super) fn sway_outputs()',
-        '#[cfg(target_os="linux")]\nfn sway_cmd(',
-    )
+    dock += _resume_sway_reader(system_src / "dock_profile.rs")
     dock_adapter = r"""
 use serde::{Deserialize, Serialize};
 pub(crate) fn is_external_connector_name(name: &str) -> bool {
@@ -1093,6 +1107,9 @@ def _write_resume_project(project: Path) -> None:
     (project / "Cargo.toml").write_text(_resume_manifest(), encoding="utf-8")
     # Seed dependency resolution, including locked versions yanked upstream.
     shutil.copyfile(ROOT / "Cargo.lock", project / "Cargo.lock")
+    # The real wake-input tests finish egui frames through this crate-root
+    # module. Copy the renderer-side cache and its tests, not a no-op adapter.
+    shutil.copyfile(DESKTOP / "test_textures.rs", src / "test_textures.rs")
     shutil.copyfile(DESKTOP / "odin_resume.rs", src / "odin_resume.rs")
     shutil.copytree(DESKTOP / "odin_resume", src / "odin_resume")
     system_dst = src / "bigpicture" / "system"
@@ -1119,10 +1136,55 @@ def _write_resume_project(project: Path) -> None:
     (src / "lib.rs").write_text(_resume_probe_source(DESKTOP), encoding="utf-8")
 
 
+class ResumeDockBoundaryTests(unittest.TestCase):
+    READER = '#[cfg(target_os="linux")]\npub(crate) fn sway_outputs()'
+    WRITER = '#[cfg(target_os="linux")]\nfn sway_cmd('
+
+    def test_real_project_retains_reader_and_wake_texture_consumer(self):
+        with tempfile.TemporaryDirectory(prefix="resume-dock-project-") as temp:
+            project = Path(temp)
+            _write_resume_project(project)
+            src = project / "src"
+            module = Path("bigpicture/system/dock_profile.rs")
+            production = (DESKTOP / module).read_text(encoding="utf-8")
+            begin = production.index(self.READER)
+            end = production.index("\n}\n", begin) + len("\n}\n")
+            generated = (src / module).read_text(encoding="utf-8")
+            self.assertIn(production[begin:end], generated)
+            self.assertNotIn("fn sway_cmd(", generated)
+            self.assertIn("fn live_dock_session() -> bool { false }", generated)
+            self.assertIn('panic!("resume probe must not run compositor commands")', generated)
+            self.assertIn("#[cfg(test)]\nmod test_textures;", (src / "lib.rs").read_text(encoding="utf-8"))
+            for path in ("test_textures.rs", "odin_resume/input.rs"):
+                self.assertEqual((src / path).read_bytes(), (DESKTOP / path).read_bytes())
+
+    def test_sway_reader_rejects_missing_duplicate_reversed_and_crossed_boundaries(self):
+        reader = self.READER + " -> usize {\n    7\n}\n"
+        writer = self.WRITER + ") {}\n"
+        with tempfile.TemporaryDirectory(prefix="resume-dock-boundary-") as temp:
+            path = Path(temp) / "dock_profile.rs"
+            for name, text, error in (
+                ("missing reader", writer, "boundaries changed"),
+                ("missing writer", reader, "boundaries changed"),
+                ("duplicate reader", reader * 2 + writer, "boundaries changed"),
+                ("duplicate writer", reader + writer * 2, "boundaries changed"),
+                ("reversed", writer + reader, "boundaries reversed"),
+                ("unclosed", reader.replace("\n}\n", "\n") + writer, "reader boundary changed"),
+                ("new sibling", reader + "fn another_writer() {}\n" + writer, "reader boundary changed"),
+            ):
+                with self.subTest(name=name):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, error):
+                        _resume_sway_reader(path)
+
+
 def main():
     # The standalone CI entry point also runs the pure extraction regressions
     # before generating or compiling the private-D-Bus probe.
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ResumeSnapshotBoundaryTests)
+    suite = unittest.TestSuite(
+        unittest.defaultTestLoader.loadTestsFromTestCase(case)
+        for case in (ResumeSnapshotBoundaryTests, ResumeDockBoundaryTests)
+    )
     if not unittest.TextTestRunner().run(suite).wasSuccessful():
         raise SystemExit(1)
     with tempfile.TemporaryDirectory(prefix="odin3-resume-") as temp:
