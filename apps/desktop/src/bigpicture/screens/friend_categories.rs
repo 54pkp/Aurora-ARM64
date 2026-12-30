@@ -1,67 +1,14 @@
 //! Read-only friend category projection. The wire snapshot is validated by the
 //! client State; this module cannot create a snapshot, issue RPCs or infer a
 //! group from names or favorites.
-use std::collections::{BTreeMap,BTreeSet,HashMap};
+use std::collections::{BTreeSet,HashMap};
 use egui::{Id,Rect,Ui};
-use crate::app::FriendCategoryPrefs;
 #[path = "friend_categories/return_focus.rs"]
 pub(super) mod return_focus;
 
-pub(super) type Revision = (u64,u64,u64,u64);
-
-// The authenticated actor's first transport uses generation 0. Unknown is
-// represented by no snapshot, not by the transport's first generation.
-pub(super) fn valid_revision((owner, login, _, revision): Revision) -> bool {
-    owner != 0 && login != 0 && revision != 0
-}
-
-#[derive(Clone,PartialEq,Eq)]
-pub(super) struct Group {
-    pub id:i32,
-    pub name:String,
-    pub members:Vec<u64>,
-}
-
-#[derive(Clone,Copy)]
-pub(super) struct Member {
-    pub sid:u64,
-    /// Only a real current persona can prove Offline/Invisible.
-    pub offline:Option<bool>,
-    /// Current actual named game group bypasses the ordinary-list exclusion.
-    pub game_block:bool,
-}
-
-#[derive(Clone,Default)]
-pub(super) struct Projection {
-    pub groups:Vec<Group>,
-    pub ordinary:BTreeSet<u64>,
-}
-
-pub(super) fn project(
-    revision:Option<Revision>, groups:&[Group], members:&[Member],
-    prefs:FriendCategoryPrefs, sort_status:bool, searching:bool,
-)->Projection {
-    let roster:BTreeMap<_,_>=members.iter().filter(|m|m.sid!=0).map(|m|(m.sid,*m)).collect();
-    let fallback=||Projection {groups:Vec::new(),ordinary:roster.keys().copied().collect()};
-    if searching || !revision.is_some_and(valid_revision) {return fallback();}
-    let mut group_ids=BTreeSet::new();
-    if groups.iter().any(|group|!group_ids.insert(group.id)) {return fallback();}
-    let mut classified=BTreeSet::new();
-    let mut visible=Vec::new();
-    for group in groups {
-        let found:BTreeSet<_>=group.members.iter().copied().filter(|id|roster.contains_key(id)).collect();
-        classified.extend(found.iter().copied());
-        let mut ids:Vec<_>=found.into_iter().filter(|id|
-            !(prefs.hide_offline_in_categories&&roster[id].offline==Some(true))).collect();
-        if !ids.is_empty(){visible.push(Group{id:group.id,name:group.name.clone(),members:std::mem::take(&mut ids)});}
-    }
-    let ordinary=roster.values().filter(|member|{
-        if !classified.contains(&member.sid)||member.offline.is_none()||!sort_status||member.game_block
-            ||!prefs.hide_categorized_in_main {return true;}
-        prefs.hide_offline_in_categories && member.offline==Some(true)
-    }).map(|m|m.sid).collect();
-    Projection{groups:visible,ordinary}
-}
+pub(super) use crate::shell::friend_category_projection::{Group, Member, Revision, project};
+#[cfg(test)]
+use crate::app::FriendCategoryPrefs;
 
 #[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
 pub(super) enum Partition { Ordinary(Option<u8>), Category(i32) }
@@ -209,6 +156,13 @@ mod tests{
             assert!(search.groups.is_empty());assert_eq!(search.ordinary.len(),5);
             let flat=project(Some((7,8,9,10)),&groups,&members,prefs,false,false);
             assert_eq!(flat.ordinary.len(),5);
+            // The shared projection deliberately drops a corrupt duplicate
+            // full category ID rather than hiding any ordinary friend.
+            let mut repeated = groups.clone();
+            repeated[1].id = repeated[0].id;
+            let fallback = project(Some((7,8,9,10)), &repeated, &members, prefs, true, false);
+            assert!(fallback.groups.is_empty());
+            assert_eq!(fallback.ordinary.into_iter().collect::<Vec<_>>(), [1,2,3,4,5]);
         }
     }
     #[test]
