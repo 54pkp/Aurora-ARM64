@@ -1439,30 +1439,40 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         ctx.include_bytes(format!("aurora-cached-art:{STICKER}{key}"), gif);
-        let mut frame = |time: f64| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(128.0, 96.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(16.0, 16.0), vec2(20.0, 20.0));
+        let mut frame = |time: f64, expected: Color32| {
             let mut painted = false;
-            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
-                let rect = egui::Rect::from_min_size(ui.clip_rect().min + vec2(2.0, 2.0), vec2(20.0, 20.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
                 painted = paint_received_sticker(ui, rect, key, 14.0, Color32::WHITE);
             });
             textures.with_frame(&mut out, |frame, output| {
-                let texture = painted.then(|| output.shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Mesh(m) => Some(m.texture_id), _ => None,
-                })).flatten();
-                if let Some(id) = texture {
-                    assert!(frame.image(id).is_some(), "painted sticker texture must be uploaded");
-                }
-                texture
+                if !painted { return None; }
+                // An unrotated egui Image emits a textured rect, not a raw Shape::Mesh.
+                // Inspect the renderer's mesh and its resident pixels, not the font atlas.
+                let id = ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                    .iter().find_map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) if !m.indices.is_empty()
+                            && m.texture_id != egui::TextureId::default() => Some(m.texture_id),
+                        _ => None,
+                    }).expect("painted sticker must submit a textured mesh");
+                let image = frame.image(id).expect("painted sticker texture must be uploaded");
+                assert_eq!(image.size, [2, 2]);
+                assert_eq!(image.pixels.as_slice(), &[expected; 4], "wrong decoded sticker frame at {time}s");
+                Some(id)
             })
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
         let first = loop {
-            if let Some(first) = frame(0.0) { break first; }
+            if let Some(first) = frame(0.0, Color32::RED) { break first; }
             assert!(std::time::Instant::now() < until, "synthetic decoder did not provide the first frame");
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
-        let second = frame(0.125).expect("ready second frame");
+        frame(0.05, Color32::RED).expect("first frame still visible before 100 ms");
+        let second = frame(0.125, Color32::from_rgb(0, 48, 255)).expect("ready second frame");
         assert_ne!(first, second, "animation advanced beyond its initial texture");
+        frame(0.225, Color32::RED).expect("loop to the initial frame");
     }
 
     #[test]
