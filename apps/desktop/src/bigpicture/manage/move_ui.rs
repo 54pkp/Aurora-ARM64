@@ -1596,11 +1596,12 @@ fn w52_cross_device_move_requires_both_original_scan_roots() {
 
 // A local scan can remove the InstalledGame row entirely, so the normal move
 // renderer may not run on the frame after the card disappears. Remember only
-// the last source shown in this account, app, viewport and visit. Never infer
+// the last source shown in this account, login, app, viewport and visit. Never infer
 // that an uninstalled game belongs on removable storage.
 #[derive(Clone, PartialEq)]
 struct MoveSourceVisit {
     owner: model::SteamId,
+    login_epoch: u64,
     game: AppId,
     page: u64,
     root: std::sync::Arc<Path>,
@@ -1612,28 +1613,34 @@ fn source_key(ctx: &egui::Context) -> Id {
     Id::unique(("manage-move-source", ctx.viewport_id()))
 }
 
-fn remember_source(ctx: &egui::Context, owner: model::SteamId, game: AppId, page: u64,
+fn remember_source(ctx: &egui::Context, owner: model::SteamId, login_epoch: u64, game: AppId, page: u64,
                    root: &Path, directory: &Path, missing: bool) -> bool {
     // Resolve viewport_id before grabbing egui's data lock, never inside it.
     let key = source_key(ctx);
     ctx.data_mut(|d| {
+        if owner == 0 || login_epoch == 0 || game == 0 {
+            d.remove::<MoveSourceVisit>(key);
+            return false;
+        }
         if d.get_temp::<MoveSourceVisit>(key).is_some_and(|s| {
-            (s.owner, s.game, s.page, s.missing) == (owner, game, page, missing)
+            (s.owner, s.login_epoch, s.game, s.page, s.missing) == (owner, login_epoch, game, page, missing)
                 && s.root.as_ref() == root && s.directory.as_ref() == directory
         }) { return false; }
         d.insert_temp(key, MoveSourceVisit {
-            owner, game, page, root: root.into(), directory: directory.into(), missing,
+            owner, login_epoch, game, page, root: root.into(), directory: directory.into(), missing,
         });
         true
     })
 }
 
 fn missing_origin<'a>(
-    previous: Option<&'a MoveSourceVisit>, owner: model::SteamId, game: AppId, page: u64,
+    previous: Option<&'a MoveSourceVisit>, owner: model::SteamId, login_epoch: u64, game: AppId, page: u64,
     current: Option<(&'a Path, &'a Path)>, present: impl Fn(&Path) -> bool,
     exact_scan: impl Fn(&Path, &Path) -> bool,
 ) -> Option<(&'a Path, &'a Path)> {
-    let previous = previous.filter(|p| (p.owner, p.game, p.page) == (owner, game, page));
+    if owner == 0 || login_epoch == 0 || game == 0 { return None; }
+    let previous = previous.filter(|p|
+        (p.owner, p.login_epoch, p.game, p.page) == (owner, login_epoch, game, page));
     previous.and_then(|previous| {
         let source = (previous.root.as_ref(), previous.directory.as_ref());
         // A mount label or root alone does not rediscover a copy. On reinsert
@@ -1657,12 +1664,23 @@ fn observe_move_source(
     bp: &BigPicture, ctx: &egui::Context, f: &Frame, id: AppId, live: Option<&model::InstalledGame>,
 ) -> Option<(PathBuf, PathBuf)> {
     let key = source_key(ctx);
-    let old = ctx.data(|d| d.get_temp::<MoveSourceVisit>(key));
+    if !authenticated_move(f) {
+        ctx.data_mut(|d| d.remove::<MoveSourceVisit>(key));
+        return None;
+    }
     let owner = f.app.state.steam_id;
+    let login_epoch = f.app.state.launch_epoch;
     let page = bp.page_focus_epoch;
+    let old = ctx.data_mut(|d| {
+        let old = d.get_temp::<MoveSourceVisit>(key);
+        let current = old.filter(|p|
+            (p.owner,p.login_epoch,p.game,p.page) == (owner,login_epoch,id,page));
+        if current.is_none() { d.remove::<MoveSourceVisit>(key); }
+        current
+    });
     let live = live.filter(|g| g.app_id == id && !g.library.as_os_str().is_empty() && !g.install_dir.as_os_str().is_empty());
     let seen = live.map(|g| (g.library.as_path(), g.install_dir.as_path()));
-    let missing = missing_origin(old.as_ref(), owner, id, page, seen,
+    let missing = missing_origin(old.as_ref(), owner, login_epoch, id, page, seen,
         |root| source_available(&f.app.local.libraries, root),
         |root, directory| {
             complete_source_copy(&f.app.local.installations, &f.app.local.incomplete_scans, id, root, directory)
@@ -1670,7 +1688,7 @@ fn observe_move_source(
         }).map(|(root, directory)| (root.to_owned(), directory.to_owned()));
     if missing.is_none() {
         if let Some((root, directory)) = seen {
-            remember_source(ctx, owner, id, page, root, directory, false);
+            remember_source(ctx, owner, login_epoch, id, page, root, directory, false);
         } else if old.is_some() {
             // A normal uninstall with the prior volume still attached is not
             // lost storage, and must not keep an install blocked.
@@ -1955,7 +1973,7 @@ fn authenticated_move(f: &Frame) -> bool {
 }
 
 fn move_rescan_id(scope: &TargetScope) -> Id {
-    Id::unique(("manage-move-rescan", scope.owner, scope.game))
+    Id::unique(("manage-move-rescan", scope.owner, scope.login_epoch, scope.game, scope.page))
 }
 
 fn draw_move_rescan(
@@ -2038,15 +2056,15 @@ fn missing_source_row(
     root: &Path, directory: &Path, busy: bool, y: &mut f32, left: f32, width: f32,
 ) {
     let ctx = ui.ctx();
-    let owner = f.app.state.steam_id;
-    let first = remember_source(ctx, owner, game, bp.page_focus_epoch, root, directory, true);
+    let scope = TargetScope::new(bp, f, game, root);
+    let first = remember_source(ctx, scope.owner, scope.login_epoch, game, scope.page, root, directory, true);
 
     // Dropping the probe and consent cannot dispatch a move. A press meant for
     // Confirm or Uninstall must never activate the recovery control this visit.
     bp.manage.review = None;
     bp.manage.confirm_uninstall = false;
     bp.manage.next_focus = None;
-    let safe = Id::unique(("manage-move-rescan", owner, game));
+    let safe = move_rescan_id(&scope);
     let visible = ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::super::handoff::focused(ctx);
     if first && visible {
@@ -2065,7 +2083,6 @@ fn missing_source_row(
     *y = paint::wrapped(ui.painter(), pos2(left, *y),
         explanation,
         w::font(18.0 * s), color, width, usize::MAX).bottom() + 10.0 * s;
-    let scope = TargetScope::new(bp, f, game, root);
     // Keep every previously seen or configured target row visible with a
     // truthful source-unavailable reason. No target row can open a review.
     let paths = move_targets(ctx, &scope, f, None);
@@ -2157,8 +2174,11 @@ pub(super) fn missing_source_before_actions(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, busy: bool,
     y: &mut f32, width: f32,
 ) -> bool {
-    if f.app.demo || f.app.exiting || f.app.state.steam_id == 0
-        || f.app.state.phase != client::state::Phase::LoggedIn { return false; }
+    if !authenticated_move(f) {
+        let key = source_key(ui.ctx());
+        ui.ctx().data_mut(|d| d.remove::<MoveSourceVisit>(key));
+        return false;
+    }
     observe_uninstall(bp, ui.ctx(), f, id);
     let live = bp.installation(f.app, id);
     if live.is_some_and(|g| is_soundtrack_target(&f.app.state, &f.app.local, g)) { return false; }
@@ -3267,7 +3287,7 @@ pub(super) fn show(
 #[test]
 fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm() {
     let old = MoveSourceVisit {
-        owner: 3, game: 17, page: 9, root: Path::new("card").into(),
+        owner: 3, login_epoch: 4, game: 17, page: 9, root: Path::new("card").into(),
         directory: Path::new("card/steamapps/common/title").into(), missing: false,
     };
     let card = (old.root.as_ref(), old.directory.as_ref());
@@ -3275,19 +3295,28 @@ fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm()
     let other_on_card = (card.0, Path::new("card/steamapps/common/other"));
     let mounted = |p: &Path| p == internal.0;
     let exact = |root: &Path, dir: &Path| (root, dir) == card;
-    assert_eq!(missing_origin(None, 3, 17, 9, Some(card), mounted, exact), Some(card));
-    assert_eq!(missing_origin(Some(&old), 3, 17, 9, None, mounted, exact), Some(card));
-    assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(internal), mounted, exact), Some(card));
-    assert_eq!(missing_origin(Some(&old), 3, 17, 9, Some(card), |_| true, exact), None);
+    assert_eq!(missing_origin(None, 3, 4, 17, 9, Some(card), mounted, exact), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 4, 17, 9, None, mounted, exact), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 4, 17, 9, Some(internal), mounted, exact), Some(card));
+    assert_eq!(missing_origin(Some(&old), 3, 4, 17, 9, Some(card), |_| true, exact), None);
     let missing = MoveSourceVisit { missing: true, ..old.clone() };
-    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, None, |_| true, exact), Some(card));
-    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(internal), |_| true, exact), Some(card));
-    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(other_on_card), |_| true, exact), Some(card));
-    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(card), |_| true, |_, _| false), Some(card));
-    assert_eq!(missing_origin(Some(&missing), 3, 17, 9, Some(card), |_| true, exact), None);
-    for (owner, game, page) in [(4, 17, 9), (3, 12, 9), (3, 17, 10)] {
-        assert_eq!(missing_origin(Some(&old), owner, game, page, None, mounted, exact), None);
+    assert_eq!(missing_origin(Some(&missing), 3, 4, 17, 9, None, |_| true, exact), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 4, 17, 9, Some(internal), |_| true, exact), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 4, 17, 9, Some(other_on_card), |_| true, exact), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 4, 17, 9, Some(card), |_| true, |_, _| false), Some(card));
+    assert_eq!(missing_origin(Some(&missing), 3, 4, 17, 9, Some(card), |_| true, exact), None);
+    for (owner, login_epoch, game, page) in [(4,4,17,9),(3,5,17,9),(3,0,17,9),
+        (3,4,12,9),(3,4,17,10)] {
+        assert_eq!(missing_origin(Some(&old), owner, login_epoch, game, page, None, mounted, exact), None);
     }
+    // A fresh same-account login with a different selected installation
+    // must not inherit the old removable-drive warning or Back anchor.
+    assert_eq!(missing_origin(Some(&missing), 3,5,17,9,Some(internal),mounted,exact),None);
+    let scope=TargetScope{owner:3,login_epoch:4,game:17,page:9,source:card.0.into()};
+    let relogin=TargetScope{login_epoch:5,..scope.clone()};
+    let reentry=TargetScope{page:10,..scope.clone()};
+    assert_ne!(move_rescan_id(&scope),move_rescan_id(&relogin));
+    assert_ne!(move_rescan_id(&scope),move_rescan_id(&reentry));
     assert!(rescan_requested(true, false, true).is_none());
     assert!(rescan_requested(true, true, false).is_none());
     assert!(rescan_requested(false, true, true).is_none());
