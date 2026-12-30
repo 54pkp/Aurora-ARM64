@@ -1146,6 +1146,46 @@ mod tests {
     }
 
     #[test]
+    fn m26u_personal_preference_alone_does_not_turn_missing_into_a_retired_copy() {
+        let mut s = current_personal_fixture(vec![7, 8]);
+        let mut memory = FamilyRecheck::default();
+        let preference = |lender| Event::PreferredCopyChanged {
+            request_id: 1, steam_id: 7, family_id: 1, app_id: 10, lender, result: Ok(()),
+        };
+        for lender in [8, 7, 8] {
+            s.apply(&preference(lender));
+            let detail = family_detail(&s, 10, &mut memory).unwrap();
+            assert_eq!(detail.remedy, None);
+            assert_eq!(detail.source, t!("Owned by {names}", names = t!("You")));
+            assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+            assert_eq!(family::inspect(&s, 10).copy_counts(), None);
+        }
+        // The source has not changed. Losing the independent licence is
+        // still enough to retire the original personal primary.
+        s.apply(&license_publication(7, 41, 2, None));
+        s.apply(&preference(7));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        s.apply(&license_publication(7, 41, 2, Some(&[10])));
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, None);
+
+        // Exact occupation of the required personal copy beats a spare or
+        // preferred relative's copy. A malformed follow-up cannot revive it.
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 7 }]);
+        s.apply(&preference(8));
+        assert!(family::inspect(&s, 10).is_busy());
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        report(&mut s, vec![FamilyPlayingMember { member: 99, owner: 7 }]);
+        s.apply(&preference(7));
+        assert!(!family::owned_app_missing_running_row(&s, 10));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        // Only an independent, valid current row makes availability known.
+        report(&mut s, vec![]);
+        let ready = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(family::inspect(&s, 10).copy_counts(), Some((2, 2)));
+        assert_eq!(ready.remedy, None);
+    }
+
+    #[test]
     fn w16_current_personal_receipt_does_not_bypass_ambiguous_occupied_or_denied_family() {
         let mut s = current_personal_fixture(vec![7, 8]);
         let mut memory = FamilyRecheck::default();
