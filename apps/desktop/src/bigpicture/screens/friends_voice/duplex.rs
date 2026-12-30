@@ -13,7 +13,8 @@ fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDup
         || rb.session != Some(call.session)
         || !microphone_permission_current(state, call)
         || rb.input_device.verified_route.as_ref().is_none_or(|(owner,id)| *owner != call || id.is_empty())
-        || call_device_change_pending(state, call, false)
+        // Output switching does not revoke the independently verified input.
+        || call_device_change_pending(state, call, true)
         || !read.fresh_at(now, wall)
     { return None; }
     if !activity_route_current(state, call, true) { return None; }
@@ -34,7 +35,8 @@ fn applied(read: VoiceDuplexReadback, echo: bool) -> bool {
 
 fn change_allowed_at(state: &State, echo: bool, enabled: bool, scope: VoiceDuplexScope,
     now: Instant, wall: SystemTime) -> bool {
-    observed_at(state, now, wall).is_some_and(|r| r.scope == scope && selected(r, echo) != enabled)
+    observed_at(state, now, wall).is_some_and(|r| r.scope == scope && selected(r, echo) != enabled
+        && (!echo || !call_device_change_pending(state, scope.call, false)))
 }
 
 pub(super) fn change_allowed(state: &State, echo: bool, enabled: bool, scope: VoiceDuplexScope) -> bool {
@@ -128,7 +130,7 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
         ui.ctx().request_repaint_after(Duration::from_millis(60));
     }
     let input_ready = enabled && !waiting && !controls.ptt_transition && controls.requests.device_ready(true)
-        && controls.requests.device_ready(false) && !controls.block_panel && !panel.input_blocked
+        && !controls.block_panel && !panel.input_blocked
         && ui.is_enabled();
     let direct = direct_endpoint_scope(state, controls.view);
     let live = endpoint_scope(state, controls.view);
@@ -159,7 +161,9 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
         let value = selected(read, echo);
         let press = base.filter(|b| b.call == Some(read.scope.call))
             .map(|b| b.press(SettingsEdit::Duplex { echo, original: value, scope: read.scope }));
-        let usable = input_ready && press.is_some();
+        let direction_ready = !echo || (controls.requests.device_ready(false)
+            && !call_device_change_pending(state, read.scope.call, false));
+        let usable = input_ready && direction_ready && press.is_some();
         let subtitle = detail(read, echo, reference_current);
         if usable {
             let hit = sp_row_toggle(ui, &mut bp.focus, id, rect, panel.clip, title, subtitle, value, panel.scale);
@@ -268,6 +272,75 @@ mod tests {
         state.voice_settings.input=Some("mic".into());
         state.voice.call.as_mut().unwrap().mic_problem=Some("synthetic input failure".into());
         assert!(seen(&state).is_none());
+    }
+
+    #[test]
+    fn w53_duplex_output_switch_pending_keeps_noise_active_and_demotes_echo_only() {
+        for target in [CallTarget::Friend(3), CallTarget::Room { group: 11, room: 12 }] {
+            let base = sample();
+            let call = VoiceCallScope { target, ..base.scope.call };
+            let read = VoiceDuplexReadback { scope: VoiceDuplexScope { call, ..base.scope }, echo_applied: true, ..base };
+            let mut state = State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.link = client::Link::Online;
+            state.steam_id = call.session.account;
+            state.account = "synthetic".into();
+            state.friends.insert(3, Relationship::Friend);
+            state.chat_groups.insert(11, model::ChatGroup { id: 11, rooms: vec![model::ChatRoomChannel {
+                id: 12, voice_allowed: true, ..Default::default() }], ..Default::default() });
+            state.voice_session_scope = Some(call.session);
+            state.voice_call_scope = Some(call);
+            state.voice.call = Some(Call { target, phase: CallPhase::InCall, muted: false, deaf: false,
+                people: vec![], mic_problem: None, speaker_problem: None });
+            state.voice_settings.input = Some("mic".into());
+            state.voice_settings.output = Some("old-speaker".into());
+            state.voice_settings.output_volume = 1.0;
+            let rb = &mut state.voice_settings.readback;
+            rb.session = Some(call.session);
+            rb.capture = Some((call, read.scope.capture));
+            rb.duplex_stream = read.scope.stream;
+            rb.duplex = Some(read);
+            rb.input_device.verified_route = Some((call, "mic".into()));
+            rb.output_device.verified_route = Some((call, "old-speaker".into()));
+            let seen = |s: &State| observed_at(s, read.sampled_at, read.sampled_wall);
+            assert!(reference_current(&state, seen(&state).unwrap()));
+            let ticket = VoiceSettingsTicket { session: call.session, call: Some(call), revision: 1, request: 1 };
+            state.voice_settings.readback.output_device.pending = Some((ticket, Some("new-speaker".into())));
+            assert_eq!(call_playback_readout(&state, call), Some(CallPlaybackReadout::Pending));
+            let current = seen(&state).expect("output pending retains active input readback");
+            assert!(current.noise_selected && current.echo_selected);
+            assert_eq!(detail(current, false, reference_current(&state, current)), Some(t!("Active")));
+            assert_eq!(detail(current, true, reference_current(&state, current)), Some(t!("Waiting for echo processing")));
+            assert!(change_allowed_at(&state, false, false, read.scope, read.sampled_at, read.sampled_wall));
+            assert!(!change_allowed_at(&state, true, false, read.scope, read.sampled_at, read.sampled_wall));
+
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let view = match target { CallTarget::Friend(id) => View::Friend(Some(id)),
+                CallTarget::Room { group, .. } => View::Group(group) };
+            let change = VoiceSettingsChange::NoiseSuppression { enabled: false, scope: read.scope };
+            let request = VoiceSettingsTicket { request: 2, ..ticket };
+            note_request(&ctx, view, 7, request, &change, 1.0);
+            let make_controls = |frame| Controls { view, session: Some(call.session), room_lease: None,
+                frame, visit: 7, key: Id::NULL, pending: None, device_picker: None,
+                requests: VoiceRequests::default(), ptt_transition: false, block_panel: false, intent: None, enabled: true };
+            let mut feedback = (None, false);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                feedback = pending_feedback(ui, &make_controls(ui.ctx().cumulative_frame_nr()), &state, seen(&state), 1.1);
+            });
+            textures.finish(&mut output);
+            assert_eq!(feedback, (Some(t!("Waiting for confirmation")), true));
+            // Input pending is still a hard seal; the original feedback retires on next frame.
+            state.voice_settings.readback.input_device.pending = Some((VoiceSettingsTicket { request: 3, ..ticket }, None));
+            assert!(seen(&state).is_none());
+            assert!(!change_allowed_at(&state, false, false, read.scope, read.sampled_at, read.sampled_wall));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let next = pending_feedback(ui, &make_controls(ui.ctx().cumulative_frame_nr()), &state, seen(&state), 1.2);
+                if next.0.is_some() { feedback = next; }
+            });
+            textures.finish(&mut output);
+            assert_eq!(feedback, (Some(t!("Voice settings changed. Review and try again.")), false));
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub(super) struct Tracker {
 
 impl Tracker {
     pub(super) fn due(&self) -> Option<tokio::time::Instant> { self.due }
+    fn should_observe(&self, now: tokio::time::Instant, force: bool) -> bool {
+        force || self.due().is_none_or(|due| now >= due)
+    }
     pub(super) fn retire(&mut self) {
         self.origin = None;
         self.scope = None;
@@ -41,6 +44,19 @@ impl Tracker {
             self.origin = Some(origin);
         }
         self.scope
+    }
+
+    fn observe_readback(&mut self, call: VoiceCallScope, origin: Origin, read: DuplexReadback,
+        now: tokio::time::Instant, sampled_at: std::time::Instant,
+        sampled_wall: std::time::SystemTime) -> Option<VoiceDuplexReadback> {
+        let output = origin.output;
+        let output_changed = self.origin.as_ref().is_some_and(|previous| previous.output != output);
+        let scope = self.observe(call, origin, now)?;
+        let mut observed = project(scope, read, output, sampled_at, sampled_wall);
+        // Do not carry the former output's applied bit across a stream edge.
+        // The next exact engine sample can confirm a newly presented reference.
+        if output_changed { observed.echo_applied = false; }
+        Some(observed)
     }
 }
 
@@ -132,7 +148,7 @@ impl Runner {
         let Some(proof) = self.capture_proof.clone() else { return self.retire_duplex(machine); };
         let Some(call) = machine.call_scope() else { return self.retire_duplex(machine); };
         let now = tokio::time::Instant::now();
-        if !force && self.duplex.due().is_some_and(|due| now < due) { return false; }
+        if !self.duplex.should_observe(now, force) { return false; }
         let sample = self.with_duplex_engine(machine, call, &proof, |engine| {
             let before = output_origin(engine);
             let read = engine.duplex_readback(&proof)?;
@@ -146,9 +162,10 @@ impl Runner {
             self.duplex.due = Some(now + POLL);
             return changed;
         };
-        let Some(scope) = self.duplex.observe(call, Origin { input: proof, output }, now)
+        let Some(observed) = self.duplex.observe_readback(call, Origin { input: proof, output }, read, now,
+            std::time::Instant::now(), std::time::SystemTime::now())
             else { return self.retire_duplex(machine); };
-        let observed = project(scope, read, output, std::time::Instant::now(), std::time::SystemTime::now());
+        let scope = observed.scope;
         let rb = &mut machine.settings.readback;
         let changed = rb.duplex != Some(observed) || rb.duplex_stream != scope.stream;
         rb.duplex_stream = scope.stream;
@@ -270,6 +287,42 @@ mod tests {
         assert_ne!(tracker.observe(call, start, now), Some(first));
         let login = VoiceCallScope { session: VoiceSessionScope { epoch: 99, ..call.session }, ..call };
         assert_ne!(tracker.observe(login, fixture_origin(login), now), Some(first));
+    }
+
+    #[test]
+    fn w53_duplex_output_change_forces_immediate_scope_rotation_before_poll_due() {
+        let call = fixture_call();
+        let origin = fixture_origin(call);
+        let now = tokio::time::Instant::now();
+        let sampled_at = std::time::Instant::now();
+        let sampled_wall = std::time::SystemTime::now();
+        let read = DuplexReadback { selected: DuplexConfig { noise_suppression: true, echo_cancellation: true },
+            noise_applied: true, echo_applied: true };
+        let mut tracker = Tracker::default();
+        let first = tracker.observe_readback(call, origin.clone(), read, now, sampled_at, sampled_wall).unwrap();
+        assert!(first.noise_applied && first.echo_applied);
+        let mut early = now + Duration::from_millis(1);
+        assert_eq!(tracker.due(), Some(now + POLL));
+        assert!(!tracker.should_observe(early, false) && tracker.should_observe(early, true));
+        let mut previous = first.scope;
+        // Explicit output request, same-name replacement, unplug, then a
+        // different generation returning. Each uses the actual Tracker path.
+        for output in [Some((Some(55), 12, 14)), Some((None, 12, 15)), None, Some((None, 12, 16))] {
+            assert!(tracker.should_observe(early, true));
+            let rotated = tracker.observe_readback(call, Origin { output, ..origin.clone() }, read, early,
+                sampled_at, sampled_wall).unwrap();
+            assert_ne!(rotated.scope, previous);
+            assert_eq!(rotated.scope.capture, first.scope.capture);
+            assert!(rotated.noise_selected && rotated.noise_applied && rotated.echo_selected);
+            assert!(!rotated.echo_applied, "never retain the old output's AEC on the first publication");
+            assert!(!tracker.should_observe(early, false));
+            let fresh = tracker.observe_readback(call, Origin { output, ..origin.clone() }, read,
+                early + POLL, sampled_at, sampled_wall).unwrap();
+            assert_eq!(fresh.scope, rotated.scope);
+            assert_eq!(fresh.echo_applied, output.is_some());
+            previous = fresh.scope;
+            early += POLL + Duration::from_millis(1);
+        }
     }
 
     #[test]

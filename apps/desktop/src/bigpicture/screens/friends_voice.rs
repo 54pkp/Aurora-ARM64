@@ -3157,20 +3157,20 @@ fn scoped_phase_label(state: &State, scope: VoiceCallScope, phase: CallPhase) ->
 // These two scoped safety actions remain available during connection loss,
 // roster removal, and while the ordinary group management editor is expanded.
 // They are still subject to the same full-visibility and UI input gates.
-fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
-    controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
-    let state = &f.app.state;
+fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
+    panel: &mut Panel, controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let friend_leaving = controls.requests.friend_leaving(scope);
     let live_target = call_target_live(state, scope, panel.gate.next.surface.room_lease);
     let name = if matches!(scope.target, CallTarget::Room { .. }) && !live_target {
         t!("Voice chat").to_owned()
     } else { target_name(state, call.target) };
     let current = !friend_leaving && call.phase == CallPhase::InCall && live_target;
-    let mic_problem = current && call.mic_problem.is_some();
+    let mic_problem = current && !call_device_change_pending(state, scope, true)
+        && call.mic_problem.is_some();
     let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
     let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
     let rejected = controls.requests.leave_rejected == Some(scope);
-    let leave_label = leaving.map(|(_, since)| controls.requests.leave_status_label(scope, f.now, since));
+    let leave_label = leaving.map(|(_, since)| controls.requests.leave_status_label(scope, now, since));
     // A late InCall snapshot can still carry this same generation before
     // the private Leave settles. Keep its identity, not a live claim.
     let phase = if friend_leaving {
@@ -3260,8 +3260,8 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
     panel.scale = normal_scale;
-    if matches!(scope.target, CallTarget::Room { .. }) && !current {
-        // Like QAM, show only the current scope's explicit local safety bits;
+    if !current && !friend_leaving {
+        // Like QAM, show both friend and room's explicit local safety bits;
         // an absent route does not prove unmuted, audible or speaking.
         if call.muted { panel.stage_text(ui, t!("Muted"), false); }
         if call.deaf { panel.stage_text(ui, t!("Sound off"), false); }
@@ -4764,7 +4764,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 ui.ctx().request_repaint();
             }
         }
-        render_call_safety(bp, ui, f, &mut panel, &mut controls, call, scope);
+        render_call_safety(bp, ui, state, f.now, &mut panel, &mut controls, call, scope);
         let origin = leave_row_id(scope, controls.visit);
         if bp.focus.current == Some(origin) && let Some(place) = focus_place {
             let ticket = match scope.target {
@@ -8683,6 +8683,84 @@ mod tests {
             assert!(route_visible(&state, view, session, Intent::Confirmed(action), |_| false).is_none());
         });
         textures.finish(&mut output);
+    }
+
+    #[test]
+    fn w53_friend_reconnecting_and_input_switch_match_safety_mute_and_pending_readout() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.42, 1.5] {
+                    let (mut state, session, scope, view) = w40_mic_state(CallTarget::Friend(9));
+                    state.phase = client::state::Phase::LoggedIn;
+                    state.account = "synthetic".into();
+                    state.voice_settings.output_volume = 1.0;
+                    state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+                    state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0));
+                    let mut render = |state: &State, leaving: bool| {
+                        let call = state.voice.call.as_ref().unwrap();
+                        let mut bounds = None;
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                            bp.focus.begin(ui, None, true);
+                            let frame = ui.ctx().cumulative_frame_nr();
+                            let surface = VoiceSurface { view, visit: 1, session: Some(session), call: Some(scope),
+                                call_presentation: Some((call.phase, call.deaf)), room_lease: None, review: None };
+                            let mut requests = VoiceRequests::default();
+                            if leaving { requests.leaving = Some((scope, 1.0)); }
+                            let mut controls = Controls { view, session: Some(session), room_lease: None,
+                                frame, visit: 1, key: Id::NULL, pending: None, device_picker: None, requests,
+                                ptt_transition: false, block_panel: false, intent: None, enabled: true };
+                            let mut panel = Panel { reader_offer: None, left: 10.0, width: 460.0, y: 20.0, scale,
+                                input_blocked: false, clip, gate: VoiceGate::new(None, surface, frame, true, false),
+                                touch_scroll: false, scroll_key: String::new(), member_manual_scroll: false,
+                                member_scroll_in_flight: false, group_member_focus: None };
+                            render_call_safety(&mut bp, ui, state, 1.1, &mut panel, &mut controls, call, scope);
+                            let rows = &panel.gate.next.rows;
+                            let leave = leave_row_id(scope, 1).with((t!("Leave voice chat"), None::<&str>));
+                            let revoke = voice_id((scope, "revoke")).with((t!("Mute and revoke microphone permission"), None::<&str>));
+                            bounds = rows.get(&leave).zip(rows.get(&revoke)).map(|(l, r)| (l.paint.rect, r.paint.rect));
+                            assert!(controls.intent.is_none()); // no real operation
+                        });
+                        textures.finish(&mut output);
+                        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos.y)), _ => None,
+                        }).collect::<Vec<_>>();
+                        (bounds, texts)
+                    };
+                    let contains = |texts: &[(String, f32)], label: &str| texts.iter().any(|(text, _)| text == label);
+                    state.voice.call.as_mut().unwrap().muted = false;
+                    let (original, labels) = render(&state, false);
+                    assert!(original.is_some() && !contains(&labels, t!("Muted")) && !contains(&labels, t!("Sound off")));
+                    let call = state.voice.call.as_mut().unwrap();
+                    call.muted = true;
+                    call.deaf = true;
+                    let (safety, labels) = render(&state, false);
+                    assert_eq!(safety, original, "fallback labels below both safety cards must not move activation bounds");
+                    let (_, revoke) = safety.unwrap();
+                    for label in [t!("Muted"), t!("Sound off")] {
+                        let y = labels.iter().find(|(text, _)| text == label).expect("actual painted local safety label").1;
+                        assert!(y >= revoke.bottom());
+                    }
+                    let (_, labels) = render(&state, true);
+                    assert!(!contains(&labels, t!("Muted")) && !contains(&labels, t!("Sound off")), "leaving hides stale local state");
+
+                    let call = state.voice.call.as_mut().unwrap();
+                    call.phase = CallPhase::InCall;
+                    call.deaf = false;
+                    call.mic_problem = Some("synthetic old input fault".into());
+                    let (_, labels) = render(&state, false);
+                    assert!(contains(&labels, t!("Microphone unavailable")));
+                    let ticket = VoiceSettingsTicket { session, call: Some(scope), request: 2, revision: 5 };
+                    state.voice_settings.readback.input_device.pending = Some((ticket, Some("b".into())));
+                    let (_, labels) = render(&state, false);
+                    assert!(!contains(&labels, t!("Microphone unavailable")));
+                    assert!(!microphone_permission_current(&state, scope));
+                }
+            });
+        }
     }
 
     #[test]
