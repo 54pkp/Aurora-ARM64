@@ -2148,6 +2148,20 @@ impl SectionState {
         true
     }
 
+    fn clear_manual_lock_if_clipped(&mut self, target: Id, body_clip: Rect) -> bool {
+        if self.focus.current != Some(target) {
+            return false;
+        }
+        let clipped = self.focus.focused().is_some_and(|(row, Place::Page)| {
+            !body_clip.is_finite() || !body_clip.is_positive() || !body_clip.contains_rect(row)
+        });
+        if clipped && self.steam_manual_row == Some(target) {
+            self.steam_manual_row = None;
+            return true;
+        }
+        false
+    }
+
     fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool, footer: Option<(Id, f32)>) {
         self.reveal_steam_row_with_sticky_header(viewport, content_height, scale, manual, footer, None);
     }
@@ -2216,6 +2230,8 @@ struct PendingInput {
     preset_back: bool,
     // Consume the whole input drain while a Help detail goes back.
     help_back: bool,
+    // Forced background/owner/modal retirement must not sound Cue::Back.
+    help_back_silent: bool,
     perf_help_back: bool,
     perf_gpu_back: bool,
     perf_battery_back: bool,
@@ -4056,6 +4072,7 @@ impl QamFooterScope {
 #[derive(Clone, Copy)]
 struct QamFooterWitness {
     frame: u64,
+    pass: u64,
     viewport: egui::ViewportId,
     scope: QamFooterScope,
 }
@@ -4271,6 +4288,7 @@ pub struct QuickAccess {
     report: help_report::Flow,
     group_visit: help_discussions::host::Host,
     discussion_recall: Option<help_discussions::host::Resume>,
+    help_discussion_return_reveal: Option<Id>,
     native_group_authority: Option<NativeGroupAuthority>,
     last_wake_epoch: u64,
 }
@@ -4413,6 +4431,7 @@ impl QuickAccess {
             report: help_report::Flow::default(),
             group_visit: help_discussions::host::Host::default(),
             discussion_recall: None,
+            help_discussion_return_reveal: None,
             native_group_authority: None,
             last_wake_epoch: current_wake_epoch(),
         }
@@ -4846,16 +4865,44 @@ impl QuickAccess {
         let Some((id, (row_rect, place))) = scope.row.zip(self.active_focus().focused()) else {
             return;
         };
+        if self.group_visit.is_open() && self.group_visit.is_read_only_focus(id) {
+            return;
+        }
         let clip = match place { Place::Page => body_clip, Place::Bar => panel_clip };
-        let Some(response) = ctx.read_response(id).filter(|r| r.enabled()) else { return; };
-        let rect = response.interact_rect.intersect(row_rect).intersect(clip).intersect(ui.clip_rect());
+        // read_response falls back to the previous pass: a partly clipped Help
+        // subpage or discussion button (or read-only report body / shortcut row)
+        // can still overlap its old hitbox after stopping activation.
+        let hit_rect = if self.help_subpage_or_discussion_open() {
+            ctx.viewport(|v| v.this_pass.widgets.get(id).filter(|w| w.enabled).map(|w| w.interact_rect))
+        } else {
+            ctx.read_response(id).filter(|r| r.enabled()).map(|r| r.interact_rect)
+        };
+        let Some(hit_rect) = hit_rect else { return; };
+        let rect = hit_rect.intersect(row_rect).intersect(clip).intersect(ui.clip_rect());
         if !rect.is_finite() || !rect.is_positive() {
             return;
         }
         scope.target = Some([rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits));
         self.footer_witness = Some(QamFooterWitness {
-            frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), scope,
+            frame: ctx.cumulative_frame_nr(),
+            pass: ctx.cumulative_pass_nr(),
+            viewport: ctx.viewport_id(),
+            scope,
         });
+    }
+
+    fn help_subpage_or_discussion_open(&self) -> bool {
+        self.group_visit.is_open()
+            || (self.help_active && !matches!(self.help_visit, HelpVisit::Root))
+    }
+
+    /// Both Help and discussion legends must paint the current action, not a
+    /// previous frame's input ticket or a read-only focus anchor.
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    pub(super) fn help_guide_allows_select_hint(&self, ctx: &egui::Context) -> bool {
+        !self.help_subpage_or_discussion_open()
+            || (self.footer_witness.is_some_and(|w| w.pass == ctx.cumulative_pass_nr())
+                && self.footer_scope(ctx).target_rect().is_some())
     }
 
     pub(super) fn footer_scope(&self, ctx: &egui::Context) -> QamFooterScope {
@@ -4937,6 +4984,8 @@ impl QuickAccess {
                 notification_discussion_return(None, None).apply(&mut self.sections[Section::Notifications.index()]);
             } else {
                 origin.apply(&mut self.help_state);
+                self.help_discussion_return_reveal = Some(origin.focus);
+                self.footer_help_visit = self.footer_help_visit.wrapping_add(1);
             }
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.tab_motion = QamTabMotion::default();
@@ -4948,7 +4997,7 @@ impl QuickAccess {
         app: &super::SteamApp, ctx: &egui::Context, front: bool) {
         self.native_group_authority = None;
         if !front || !root.active || root.pin_modal_open() || root.is_lock_screen_active()
-            || !super::handoff::focused(ctx) || ctx.will_discard()
+            || !super::handoff::focused(ctx)
             || ManagedHudSession::current(app, root.playback).is_none() {
             self.retire_group_visit();
             return;
@@ -4961,6 +5010,7 @@ impl QuickAccess {
 
     fn reset_help_visit(&mut self) {
         self.retire_group_visit();
+        self.help_discussion_return_reveal = None;
         if let Some(origin) = self.help_visit.origin() {
             enter_help_view(&mut self.help_state, origin.id());
             self.help_visit = HelpVisit::Root;
@@ -4973,11 +5023,22 @@ impl QuickAccess {
         self.stop.0 = None;
     }
 
+    fn queue_forced_help_back(&mut self) {
+        self.pending = PendingInput {
+            help_back: true,
+            help_back_silent: true,
+            block_activate: true,
+            ..Default::default()
+        };
+        self.stop.0 = None;
+    }
+
     fn leave_current_section(&mut self) {
         // This is a local route change, unlike the first owner observation
         // or a transient focus reset during a native reopening. Those retire
         // only the live reader, not the still-unadmitted ROOT navigation hint.
         self.discussion_recall = None;
+        self.help_discussion_return_reveal = None;
         if self.friend_cache.lobby.retire() {
             let friends=&mut self.sections[Section::Friends.index()];
             friends.focus.current=Some(qa_id("friends-page"));
@@ -7710,7 +7771,7 @@ fn show_with_geometry(
         drawer.retire_group_visit();
         if drawer.help_visit.origin().is_some() {
             // A text draft belongs to one visit and one current foreground owner.
-            drawer.queue_help_back();
+            drawer.queue_forced_help_back();
         }
     }
     drawer.help_owner = help_owner;
@@ -8398,6 +8459,7 @@ fn show_with_geometry(
     });
     let mut help_nav = None;
     let mut group_nav = None;
+    let mut group_foreground_open = false;
     let mut notification_discussion = None;
     if voice_active || help_active || active_section != Section::Friends {
         drawer.voice_gesture.revoke();
@@ -8439,20 +8501,26 @@ fn show_with_geometry(
     } else if drawer.group_visit.is_open() && (help_active || drawer.group_visit.is_notification()) {
             // B uses the existing fresh scoped drawer edge, even though the
             // generic body input gate intentionally suppresses that frame.
+            // Separate transient sizing/discard/multi-pass suppression from
+            // true foreground ownership so a second pass stays silent instead
+            // of retiring an open reader or aborting an in-flight read.
             let ctx = rows.ui.ctx();
-            let group_visible = steam_skin && focused && bp.active && modal_clear
+            let group_transient = ctx.current_pass_index() != 0 || ctx.will_discard()
+                || rows.ui.is_sizing_pass();
+            let group_foreground = steam_skin && focused && bp.active && modal_clear
                 && (if drawer.group_visit.is_notification() { notification_surface } else { help_active })
                 && native_qam_uncovered(bp, ctx) && !animating && !close
                 && !editing && !f.app.exiting && !f.app.demo
                 && drawer.closing.is_none() && steam_tab_clicked.is_none() && tab_clicked.is_none()
-                && ctx.current_pass_index() == 0 && !ctx.will_discard()
-                && rows.ui.is_visible() && ui.is_enabled() && !rows.ui.is_sizing_pass()
-                && rows.ui.opacity() >= 0.99 && body_clip.is_finite()
-                && body_clip.is_positive() && rows.ui.is_rect_visible(body_clip);
+                && ui.is_enabled() && rows.ui.opacity() >= 0.99
+                && (group_transient
+                    || (rows.ui.is_visible() && body_clip.is_finite()
+                        && body_clip.is_positive() && rows.ui.is_rect_visible(body_clip)));
+            group_foreground_open = group_foreground;
             let owner = report_scope.filter(|scope| scope.login != 0)
                 .map(|scope| (scope.account, scope.login));
             let (access, pin_revision) = group_local_access(bp, f, ctx,
-                group_visible, logged_in, drawer_surface, drawer.visit, drawer.native_group_authority.take());
+                group_foreground, logged_in, drawer_surface, drawer.visit, drawer.native_group_authority);
             let identity = help_discussions::host::Identity {
                 visit: help_discussions::Visit {
                     owner, transport: f.app.state.launch_epoch, drawer: drawer.instance,
@@ -8469,7 +8537,7 @@ fn show_with_geometry(
                 && input.dir.is_none() && ctx.input(|i| !i.key_down(egui::Key::Enter)
                     && !i.key_down(egui::Key::Space) && !i.key_down(egui::Key::Escape));
             group_nav = drawer.group_visit.frame(&mut rows, gap12, identity, access,
-                group_visible, neutral, input.help_back, section.scroll.pos,
+                group_foreground, neutral, input.help_back, section.scroll.pos,
                 &f.app.state, &f.app.client, &f.app._rt);
             false
     } else if help_active {
@@ -8481,6 +8549,11 @@ fn show_with_geometry(
                     && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape));
                 help_discussions::EntryPresentation::new(entry,gesture,neutral)
             });
+            let report_input_neutral = !input.press && !input.help_back && !input.block_activate
+                && input.dir.is_none() && !manual_scroll
+                && rows.ui.input(|i| !i.key_down(egui::Key::Enter) && !i.key_pressed(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space) && !i.key_pressed(egui::Key::Space)
+                    && !i.key_down(egui::Key::Escape) && !i.key_pressed(egui::Key::Escape));
             draw_scoped_help_report(
                 &mut rows,
                 gap12,
@@ -8488,6 +8561,7 @@ fn show_with_geometry(
                 logged_in,
                 modal_clear && !animating && !body_input_blocked && focused && !close && !f.app.exiting,
                 input.help_back,
+                report_input_neutral,
                 group_entry,
             )
         } else {
@@ -9141,6 +9215,14 @@ fn show_with_geometry(
         NativeQamBookmark::capture(id, binding, row, body_clip).map(|bookmark| (game, bookmark))
     }).flatten();
     if steam_skin && body_active && !close && !did_reveal && !native_recalling {
+        if !ui.ctx().will_discard() && !ui.is_sizing_pass()
+            && help_active && !drawer.group_visit.is_open()
+            && section.focus.focused().is_some()
+            && let Some(target) = drawer.help_discussion_return_reveal.take()
+            && section.clear_manual_lock_if_clipped(target, body_clip)
+        {
+            ui.ctx().request_repaint();
+        }
         section.reveal_steam_row_with_sticky_header(
             viewport,
             height,
@@ -9206,17 +9288,21 @@ fn show_with_geometry(
         ui.ctx().request_repaint();
     }
     if !close && steam_tab_clicked.is_none() && tab_clicked.is_none() && let Some(nav) = group_nav {
-        let (position, back) = match nav {
-            help_discussions::host::Navigation::Position(pos) => (pos, false),
-            help_discussions::host::Navigation::Exit(pos) => (pos, true),
+        let (position, back, reveal_return) = match nav {
+            help_discussions::host::Navigation::Position(pos) => (pos, false, false),
+            help_discussions::host::Navigation::Exit(pos) => (pos, true, true),
             help_discussions::host::Navigation::ExitNotification { notice, opener } => {
                 drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
-                (notification_discussion_return(notice.and_then(|key| key.current(&f.app.state)), Some(opener.scroll)), true)
+                (notification_discussion_return(notice.and_then(|key| key.current(&f.app.state)), Some(opener.scroll)), true, false)
             }
         };
         position.apply(section);
+        if reveal_return {
+            drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
+            drawer.help_discussion_return_reveal = Some(position.focus);
+        }
         section.focus.take_press();
-        if back { play_sound(ui.ctx(), bp, f, Cue::Back); }
+        if back && group_foreground_open { play_sound(ui.ctx(), bp, f, Cue::Back); }
         ui.ctx().request_repaint();
     }
     if !close && active && notification_surface && !body_input_blocked
@@ -9248,6 +9334,8 @@ fn show_with_geometry(
             };
             if let Some(entry)=group_entry_scope {
                 let recall = drawer.discussion_recall.take();
+                drawer.help_discussion_return_reveal = None;
+                drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
                 drawer.group_visit.open_with_history(origin, entry, recall);
                 drawer.tab_motion = QamTabMotion::default();
                 enter_help_view(section, drawer.group_visit.focus());
@@ -9273,8 +9361,9 @@ fn show_with_geometry(
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
-        let back = matches!(nav, HelpNav::Back | HelpNav::ReportFocus { back: true, .. });
-        play_sound(ui.ctx(), bp, f, if back { Cue::Back } else { Cue::Confirm });
+        if let Some(cue) = help_nav_sound(nav, input.help_back_silent) {
+            play_sound(ui.ctx(), bp, f, cue);
+        }
         ui.ctx().request_repaint();
         }
     }
@@ -19600,6 +19689,15 @@ fn scoped_help_report_focus(report: &help_report::Flow) -> Id {
     })
 }
 
+fn help_nav_sound(nav: HelpNav, forced_back: bool) -> Option<Cue> {
+    let back = matches!(nav, HelpNav::Back | HelpNav::ReportFocus { back: true, .. });
+    if back && forced_back {
+        None
+    } else {
+        Some(if back { Cue::Back } else { Cue::Confirm })
+    }
+}
+
 fn draw_scoped_help_report(
     rows: &mut DrawerRows<'_>,
     style: Option<Gap12>,
@@ -19607,6 +19705,7 @@ fn draw_scoped_help_report(
     logged_in: bool,
     foreground: bool,
     pending_back: bool,
+    host_neutral: bool,
     discussion_entry: Option<help_discussions::EntryPresentation>,
 ) -> Option<HelpNav> {
     use help_report::Stage;
@@ -19616,9 +19715,20 @@ fn draw_scoped_help_report(
         && !report.owns_input()
         && !rows.ui.ctx().will_discard();
     let frame = rows.ui.ctx().cumulative_frame_nr();
-    let neutral = rows.ui.input(|i| {
-        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
-    });
+    let neutral = host_neutral
+        && !pending_back
+        && rows.focus.last_dir.is_none()
+        && rows.ui.input(|i| {
+            !i.pointer.any_down()
+                && !i.pointer.any_pressed()
+                && !i.pointer.any_released()
+                && !i.key_down(egui::Key::Enter)
+                && !i.key_pressed(egui::Key::Enter)
+                && !i.key_down(egui::Key::Space)
+                && !i.key_pressed(egui::Key::Space)
+                && !i.key_down(egui::Key::Escape)
+                && !i.key_pressed(egui::Key::Escape)
+        });
     let action = |rows: &mut DrawerRows<'_>, key: &str, label: &str, enabled: bool| {
         let (activated, full) = help_action(rows, qa_id(key), label, enabled, style);
         (rows.active && enabled && activated, full)
@@ -19699,8 +19809,10 @@ fn draw_scoped_help_report(
             report_text(rows, report.draft());
             let (activated, full) = action(rows, "help-report-confirm", t!("Continue to discussion link"), true);
             let active = rows.active;
-            report.presented(frame, active && full, active && activated, neutral);
-            if active && activated { report.confirm(frame); }
+            if rows.ui.ctx().current_pass_index() == 0 {
+                report.presented(frame, active && full, active && activated, neutral);
+                if active && activated { report.confirm(frame); }
+            }
             if action(rows, "help-report-revise", t!("Edit report"), true).0 {
                 report.edit_from_review();
             }
@@ -19787,7 +19899,7 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
                     span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
                     active: true, place: Place::Page, open_style: true,
                 };
-                returned = draw_scoped_help_report(&mut rows, None, report, true, true, pending_back, None);
+                returned = draw_scoped_help_report(&mut rows, None, report, true, true, pending_back, !press && !pending_back, None);
                 if !pending_back {
                     let (action, place) = rows.focus.focused().expect("the live Review action");
                     assert_eq!(place, Place::Page);
@@ -19881,7 +19993,7 @@ fn m26a_qam_open_discussions_paints_exact_credential_and_preserves_local_draft()
                     span:Rangef::new(40.0,420.0),y:30.0,s:1.495*scale,
                     active:true,place:Place::Page,open_style:true,
                 };
-                nav=draw_scoped_help_report(&mut rows,None,report,true,true,false,entry);
+                nav=draw_scoped_help_report(&mut rows,None,report,true,true,false,!press,entry);
                 assert_eq!(rows.focus.exists(id),enabled);
                 assert!(rows.focus.exists(local) && rows.focus.exists(copy));
                 rows.focus.end(&[id,copy,local],copy);
@@ -19933,7 +20045,7 @@ fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
                 span:Rangef::new(40.0,420.0), y:30.0, s:1.495*1.5,
                 active:true, place:Place::Page, open_style:true,
             };
-            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back,None);
+            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back,!press && !back,None);
             if !back {
                 let (rect,place)=rows.focus.focused().expect("visible fixed link action");
                 assert_eq!(place,Place::Page);
@@ -19960,6 +20072,411 @@ fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
     let (nav,copy)=paint(&mut state,&mut report,true,true);
     assert_eq!(nav,Some(HelpNav::Back));
     assert!(copy.is_empty());
+}
+
+#[test]
+fn w53_qam_help_report_review_and_copy_require_real_pad_key_neutral_and_first_pass() {
+    use help_report::Stage;
+
+    crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1080.0));
+        let theme = Theme::daylight();
+        let scope = help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 };
+        let visit = help_discussions::Visit {
+            owner: Some((7, 2)), transport: 1, drawer: 3, visit: 4, page: 5,
+            viewport: egui::ViewportId::ROOT, online: true,
+        };
+        let key_ev = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let s = 1.495 * scale;
+            // 1. Held Enter / Space / D-pad Down / manual_scroll cannot arm Review confirm.
+            for mode in 0u8..4 {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut state = SectionState::default();
+                let mut report = help_report::Flow::default();
+                report.observe(Some(scope), true);
+                report.observe_discussions(Some(visit));
+                assert!(report.open());
+                report.restore_draft("合成复现草稿".into());
+                assert!(report.review());
+                let confirm_id = qa_id("help-report-confirm");
+                let run = |state: &mut SectionState, report: &mut help_report::Flow,
+                           id: Id, dir: Option<Dir>, press: bool, host_neutral: bool, events: Vec<egui::Event>| {
+                    state.focus.current = Some(id);
+                    let mut nav = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        let child = clipped_child(ui, screen, screen);
+                        state.focus.begin(&child, dir, press);
+                        let mut rows = DrawerRows {
+                            ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
+                            span: Rangef::new(40.0, 420.0), y: 30.0, s,
+                            active: true, place: Place::Page, open_style: true,
+                        };
+                        nav = draw_scoped_help_report(&mut rows, None, report, true, true, false, host_neutral, None);
+                        state.focus.end(&[id], id);
+                    });
+                    let copies: Vec<_> = out.platform_output.commands.drain(..).filter_map(|cmd| match cmd {
+                        egui::OutputCommand::CopyText(text) => Some(text),
+                        _ => None,
+                    }).collect();
+                    out.textures_delta.clear();
+                    (nav, copies)
+                };
+
+                let (dir, host_neutral, hold_events, release_events) = match mode {
+                    0 => (None, true, vec![key_ev(egui::Key::Enter, true)], vec![key_ev(egui::Key::Enter, false)]),
+                    1 => (None, true, vec![key_ev(egui::Key::Space, true)], vec![key_ev(egui::Key::Space, false)]),
+                    2 => (Some(Dir::Down), true, vec![], vec![]),
+                    _ => (None, false, vec![], vec![]),
+                };
+                // Non-neutral frame must not arm Review Presentation.
+                let (nav, copies) = run(&mut state, &mut report, confirm_id, dir, false, host_neutral, hold_events);
+                assert!(nav.is_none() && copies.is_empty());
+                assert_eq!(report.stage, Stage::Review);
+                // Releasing + pressing on next frame still fails because no real neutral frame occurred.
+                let (nav, copies) = run(&mut state, &mut report, confirm_id, None, true, false, release_events);
+                assert!(nav.is_none() && copies.is_empty());
+                assert_eq!(report.stage, Stage::Review, "mode={mode} scale={scale} must not arm confirm");
+                // One true neutral frame followed by fresh A advances to Confirm.
+                let (nav, _) = run(&mut state, &mut report, confirm_id, None, false, true, vec![]);
+                assert!(nav.is_none() && report.stage == Stage::Review);
+                let (nav, copies) = run(&mut state, &mut report, confirm_id, None, true, false, vec![]);
+                assert_eq!(nav, Some(HelpNav::ReportFocus { id: qa_id("help-report-copy-confirm"), back: false }));
+                assert!(copies.is_empty() && report.stage == Stage::Confirm);
+
+                // 2. Same non-neutral inputs cannot arm Stage::Confirm CopyText either.
+                let copy_id = qa_id("help-report-copy-confirm");
+                let (dir, host_neutral, hold_events, release_events) = match mode {
+                    0 => (None, true, vec![key_ev(egui::Key::Enter, true)], vec![key_ev(egui::Key::Enter, false)]),
+                    1 => (None, true, vec![key_ev(egui::Key::Space, true)], vec![key_ev(egui::Key::Space, false)]),
+                    2 => (Some(Dir::Down), true, vec![], vec![]),
+                    _ => (None, false, vec![], vec![]),
+                };
+                let (_, copies) = run(&mut state, &mut report, copy_id, dir, false, host_neutral, hold_events);
+                assert!(copies.is_empty() && !report.copy_requested());
+                let (_, copies) = run(&mut state, &mut report, copy_id, None, true, false, release_events);
+                assert!(copies.is_empty() && !report.copy_requested(), "mode={mode} scale={scale} must not arm CopyText");
+                let (_, copies) = run(&mut state, &mut report, copy_id, None, false, true, vec![]);
+                assert!(copies.is_empty() && !report.copy_requested());
+                let (_, copies) = run(&mut state, &mut report, copy_id, None, true, false, vec![]);
+                assert_eq!(copies, vec![help_discussions::URL.to_owned()]);
+                assert!(report.copy_requested());
+            }
+
+            // 3. Double-pass request_discard must not pollute Stage::Review Presentation.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut state = SectionState::default();
+            let mut report = help_report::Flow::default();
+            report.observe(Some(scope), true);
+            assert!(report.open());
+            report.restore_draft("双通道测试草稿".into());
+            assert!(report.review());
+            let confirm_id = qa_id("help-report-confirm");
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let pass = ui.ctx().current_pass_index();
+                passes.push(pass);
+                state.focus.current = Some(confirm_id);
+                let child = clipped_child(ui, screen, screen);
+                // Pass 0 is non-neutral (press=true, host_neutral=false);
+                // Pass 1 looks neutral (press=false, host_neutral=true) and must be ignored.
+                state.focus.begin(&child, None, pass == 0);
+                let mut rows = DrawerRows {
+                    ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
+                    span: Rangef::new(40.0, 420.0), y: 30.0, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                let nav = draw_scoped_help_report(&mut rows, None, &mut report, true, true, false, pass != 0, None);
+                assert!(nav.is_none());
+                state.focus.end(&[confirm_id], confirm_id);
+                if pass == 0 {
+                    ui.ctx().request_discard("synthetic multipass review");
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(passes, vec![0, 1]);
+            assert_eq!(report.stage, Stage::Review);
+
+            // Next frame press must NOT confirm because Pass 1 must not have armed Presentation.
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                state.focus.current = Some(confirm_id);
+                let child = clipped_child(ui, screen, screen);
+                state.focus.begin(&child, None, true);
+                let mut rows = DrawerRows {
+                    ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
+                    span: Rangef::new(40.0, 420.0), y: 30.0, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                let nav = draw_scoped_help_report(&mut rows, None, &mut report, true, true, false, false, None);
+                assert!(nav.is_none());
+                state.focus.end(&[confirm_id], confirm_id);
+            });
+            out.textures_delta.clear();
+            assert_eq!(report.stage, Stage::Review, "second pass must not pollute Review Presentation");
+        }
+    });
+}
+
+#[test]
+fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discussion_return() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+    let theme = Theme::daylight();
+    let scope = help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 };
+    let visit = help_discussions::Visit {
+        owner: Some((7, 2)), transport: 1, drawer: 3, visit: 4, page: 5,
+        viewport: egui::ViewportId::ROOT, online: true,
+    };
+    let entry_scope = help_discussions::EntryScope {
+        visit, connection: 1, wake: 0, game: None, playing_revision: 0, game_instance: 0,
+        language: client::hub::big_picture_topics::Language::from_steam("english").unwrap(),
+    };
+
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+        crate::builtin::with_language(lang, || {
+            for pct in [100u8, 150u8] {
+                let s = 1.495 * (f32::from(pct) / 100.0);
+                let clip = Rect::from_min_size(pos2(480.0, 60.0), vec2(320.0, 420.0));
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut drawer = QuickAccess::new(0.0, Section::System);
+                drawer.steam_mode = true;
+                drawer.help_active = true;
+                drawer.help_visit = HelpVisit::Report { draft: String::new(), preview: false };
+                drawer.report.observe(Some(scope), true);
+                drawer.report.observe_discussions(Some(visit));
+
+                let copy_id = qa_id("help-report-copy");
+                let paint_report_footer = |drawer: &mut QuickAccess, offset: f32, current: Id| {
+                    let mut out_row = None;
+                    let mut out_target = None;
+                    let mut out_allow = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let body = clipped_child(ui, clip, clip);
+                        let focus = &mut drawer.help_state.focus;
+                        focus.current = Some(current);
+                        focus.begin(&body, None, false);
+                        let mut rows = DrawerRows {
+                            ui: &body, theme: &theme, focus, clip, span: clip.x_range(),
+                            y: clip.top() - offset, s, active: true, place: Place::Page, open_style: true,
+                        };
+                        let _ = draw_scoped_help_report(&mut rows, None, &mut drawer.report, true, true, false, true, None);
+                        rows.focus.end(&[current], current);
+                        out_row = rows.focus.focused().map(|(r, _)| r);
+                        drawer.record_footer_focus(ui, clip, screen, true);
+                        out_target = drawer.footer_scope(ui.ctx()).target_rect();
+                        out_allow = drawer.help_guide_allows_select_hint(ui.ctx());
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            super::odin::paint_ingame_footer_hint_strip(
+                                ui, screen, 1.0, false, Some(out_allow), None, None,
+                            );
+                        }
+                    });
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        let has_select = out.shapes.iter().any(|sh| matches!(
+                            &sh.shape, egui::Shape::Text(text) if text.galley.text() == t!("Select")
+                        ));
+                        assert_eq!(has_select, out_allow, "native footer Select ink must match allow");
+                    }
+                    out.textures_delta.clear();
+                    (out_row.unwrap(), out_target, out_allow)
+                };
+
+                // Measure copy row, align at top of clip (fully visible), then shift up 8px (half-clipped).
+                let (measured, _, _) = paint_report_footer(&mut drawer, 0.0, copy_id);
+                let align_top = (measured.top() - clip.top()).max(0.0);
+                let (original, target_full, allow_full) = paint_report_footer(&mut drawer, align_top, copy_id);
+                assert!(clip.contains_rect(original));
+                assert_eq!(target_full, Some(original));
+                assert!(allow_full);
+
+                let (clipped, target_clipped, allow_clipped) = paint_report_footer(&mut drawer, align_top + 8.0, copy_id);
+                assert!(!clip.contains_rect(clipped) && original.intersect(clipped).intersect(clip).is_positive());
+                assert_eq!(target_clipped, None, "half-clipped help-report-copy must retire footer target");
+                assert!(!allow_clipped, "native footer must suppress Select when help-report-copy is half-clipped");
+
+                // Read-only help-report-body in Stage::Editing must have footer target=None and no Select.
+                assert!(drawer.report.open());
+                drawer.report.restore_draft("Line one\nLine two\nLine three".into());
+                let body_id = qa_id("help-report-body").with(0usize);
+                let (body_rect, target_body, allow_body) = paint_report_footer(&mut drawer, 0.0, body_id);
+                assert!(body_rect.is_positive());
+                assert_eq!(target_body, None, "read-only help-report-body must not publish footer Select target");
+                assert!(!allow_body, "native footer must suppress Select on read-only help-report-body");
+
+                // Support and Guide{shortcuts:false} also use this_pass and retire half-clipped Back.
+                let gap12 = Gap12::for_surface(screen, clip, 1.0, s, true);
+                for subpage in [
+                    HelpVisit::Support { needs_sign_in: false },
+                    HelpVisit::Guide { shortcuts: false },
+                ] {
+                    drawer.help_visit = subpage;
+                    drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
+                    let back_id = qa_id("help-detail-back");
+                    let paint_back = |drawer: &mut QuickAccess, offset: f32| {
+                        let mut rect_out = None;
+                        let mut target_out = None;
+                        let mut allow_out = false;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            focused: true, screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            let body = clipped_child(ui, clip, clip);
+                            let focus = &mut drawer.help_state.focus;
+                            focus.current = Some(back_id);
+                            focus.begin(&body, None, false);
+                            let mut rows = DrawerRows {
+                                ui: &body, theme: &theme, focus, clip, span: clip.x_range(),
+                                y: clip.top() - offset, s, active: true, place: Place::Page, open_style: true,
+                            };
+                            let _ = help_button(&mut rows, gap12, back_id, t!("Back"));
+                            rows.focus.end(&[back_id], back_id);
+                            rect_out = rows.focus.focused().map(|(r, _)| r);
+                            drawer.record_footer_focus(ui, clip, screen, true);
+                            target_out = drawer.footer_scope(ui.ctx()).target_rect();
+                            allow_out = drawer.help_guide_allows_select_hint(ui.ctx());
+                        });
+                        out.textures_delta.clear();
+                        (rect_out.unwrap(), target_out, allow_out)
+                    };
+                    let (orig, tgt, allow) = paint_back(&mut drawer, 0.0);
+                    assert!(clip.contains_rect(orig) && tgt == Some(orig) && allow);
+                    let (part, tgt, allow) = paint_back(&mut drawer, 8.0);
+                    assert!(!clip.contains_rect(part) && tgt.is_none() && !allow);
+                }
+            }
+
+            // 2. Enter discussions at 100%, resize viewport to 150%, exit back to Report:
+            // help-report-discussions must clear manual lock and auto-reveal inside body_clip.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut drawer = QuickAccess::new(0.0, Section::System);
+            drawer.steam_mode = true;
+            drawer.help_active = true;
+            drawer.help_visit = HelpVisit::Report { draft: String::new(), preview: false };
+            drawer.report.observe(Some(scope), true);
+            drawer.report.observe_discussions(Some(visit));
+            let disc_id = qa_id("help-report-discussions");
+            let clip_100 = Rect::from_min_size(pos2(480.0, 60.0), vec2(320.0, 520.0));
+            let s100 = 1.495;
+            let s150 = 1.495 * 1.5;
+
+            let paint_disc = |drawer: &mut QuickAccess, clip: Rect, s: f32, reconcile: bool| {
+                let mut row_rect = None;
+                let mut cleared = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let body = clipped_child(ui, clip, clip);
+                    let section = &mut drawer.help_state;
+                    section.focus.begin(&body, None, false);
+                    let start_y = clip.top() - section.scroll.pos;
+                    let mut rows = DrawerRows {
+                        ui: &body, theme: &theme, focus: &mut section.focus, clip,
+                        span: clip.x_range(), y: start_y, s, active: true,
+                        place: Place::Page, open_style: true,
+                    };
+                    let entry = help_discussions::EntryPresentation::new(entry_scope, true, true);
+                    let _ = draw_scoped_help_report(&mut rows, None, &mut drawer.report, true, true, false, true, entry);
+                    let content_h = (rows.y - start_y).max(0.0);
+                    rows.focus.end(&[disc_id], disc_id);
+                    row_rect = rows.focus.focused().map(|(r, _)| r);
+                    if reconcile && let Some(target) = drawer.help_discussion_return_reveal.take() {
+                        cleared = section.clear_manual_lock_if_clipped(target, clip);
+                    }
+                    section.reveal_steam_row_with_sticky_header(clip, content_h, s, false, None, None);
+                });
+                out.textures_delta.clear();
+                (row_rect.unwrap(), cleared)
+            };
+
+            // Open at 100% scale with help-report-discussions visible at scroll=0.
+            drawer.help_state.focus.current = Some(disc_id);
+            let (rect_100, _) = paint_disc(&mut drawer, clip_100, s100, false);
+            assert!(clip_100.contains_rect(rect_100));
+            let origin = help_discussions::reader::Position {
+                focus: disc_id, scroll: drawer.help_state.scroll.pos, manual: true,
+            };
+
+            // Measure where help-report-discussions lands at 150% scale and shrink clip so it overflows.
+            let probe_tall = Rect::from_min_size(clip_100.min, vec2(320.0, 900.0));
+            let (rect_150_probe, _) = paint_disc(&mut drawer, probe_tall, s150, false);
+            let short_h = (rect_150_probe.bottom() - clip_100.top() - 20.0).max(rect_150_probe.height() + 40.0);
+            let clip_150 = Rect::from_min_size(clip_100.min, vec2(320.0, short_h));
+            assert!(!clip_150.contains_rect(rect_150_probe));
+
+            // Simulate discussion exit back to Report (sets manual=true + return reveal).
+            origin.apply(&mut drawer.help_state);
+            drawer.help_discussion_return_reveal = Some(origin.focus);
+            assert_eq!(drawer.help_state.steam_manual_row, Some(disc_id));
+
+            let (before_reveal, cleared) = paint_disc(&mut drawer, clip_150, s150, true);
+            assert!(!clip_150.contains_rect(before_reveal));
+            assert!(cleared, "clipped discussion return must clear steam_manual_row lock");
+            assert_eq!(drawer.help_state.steam_manual_row, None);
+            assert!(drawer.help_state.scroll.target > 0.0, "reveal must advance scroll target");
+
+            drawer.help_state.scroll.pos = drawer.help_state.scroll.target;
+            let (after_reveal, _) = paint_disc(&mut drawer, clip_150, s150, false);
+            assert!(clip_150.contains_rect(after_reveal), "help-report-discussions must reveal inside resized body_clip");
+
+            // 3. Forced focus-loss/lock-screen/PIN help back must not emit Cue::Back,
+            // while user-initiated Back still emits Cue::Back.
+            let policy = nav_sound::PlaybackPolicy {
+                ui_nav_sounds: true,
+                do_not_disturb: false,
+                system_muted: false,
+                volume_percent: Some(80),
+            };
+            let (_, forced_cues) = nav_sound::record_test_cues(|| {
+                drawer.queue_forced_help_back();
+                assert!(drawer.pending.help_back && drawer.pending.help_back_silent);
+                let input = std::mem::take(&mut drawer.pending);
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let _frame = nav_sound::input_frame(ui.ctx());
+                    nav_sound::set_input_policy(ui.ctx(), policy);
+                    for nav in [
+                        HelpNav::Back,
+                        HelpNav::ReportFocus { id: qa_id("help-report-open"), back: true },
+                    ] {
+                        if let Some(cue) = help_nav_sound(nav, input.help_back_silent) {
+                            play_qam_input_cue(ui.ctx(), cue, policy);
+                        }
+                    }
+                });
+                out.textures_delta.clear();
+            });
+            assert!(forced_cues.is_empty(), "forced back must not play Cue::Back: {forced_cues:?}");
+
+            let (_, user_cues) = nav_sound::record_test_cues(|| {
+                drawer.queue_help_back();
+                assert!(drawer.pending.help_back && !drawer.pending.help_back_silent);
+                let input = std::mem::take(&mut drawer.pending);
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let _frame = nav_sound::input_frame(ui.ctx());
+                    nav_sound::set_input_policy(ui.ctx(), policy);
+                    if let Some(cue) = help_nav_sound(HelpNav::Back, input.help_back_silent) {
+                        play_qam_input_cue(ui.ctx(), cue, policy);
+                    }
+                });
+                out.textures_delta.clear();
+            });
+            assert_eq!(user_cues, vec![Cue::Back], "explicit user Back must still play Cue::Back");
+        });
+    }
 }
 
 pub(super) fn help_chord_model(
