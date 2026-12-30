@@ -531,6 +531,7 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use egui::{Event, Modifiers, PointerButton, RawInput, pos2, vec2};
     use model::voice::VoiceSessionScope;
 
@@ -616,6 +617,7 @@ mod tests {
         let next = with_call(&mut s, session, 11, CallPhase::Reconnecting);
         for scale in [1.0, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut fonts = egui::FontDefinitions::default();
             let roman = fonts.families[&egui::FontFamily::Proportional].clone();
             fonts.families.insert(ui::widgets::font_medium(15.).family, roman);
@@ -649,7 +651,7 @@ mod tests {
                         action, "Leave voice chat", "", actionable.get(), true, true);
                     if !actionable.get() { assert_eq!(rows.focus.current, Some(action.id())); }
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 chosen
             };
             assert_eq!(frame(1, old, true, true, vec![]), None, "carried A on entry");
@@ -843,6 +845,7 @@ mod tests {
     #[test]
     fn m24r_qam_voice_mute_caption_wraps_after_safety_actions() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         fonts.families.insert(ui::widgets::font_medium(16.).family, fallback);
@@ -856,7 +859,7 @@ mod tests {
                     assert!(galley.rows.len() <= 2);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -981,6 +984,7 @@ mod tests {
         s.voice.incoming_tickets.push(ticket);
         let old = View::current(&s).unwrap();
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let mut gestures = Gestures::default();
@@ -998,7 +1002,7 @@ mod tests {
                 assert_eq!(rows.y > 20., expected);
                 if !expected { assert!(gestures.shown.is_empty()); }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         };
         frame(&s, true);
         s.voice.incoming_tickets[0] = VoiceInviteTicket { voice_chat: 10, generation: 3, ..ticket };
@@ -1019,6 +1023,7 @@ mod tests {
             let (mut s, scope) = party_fixture();
             if native { s.playing = Some(19); s.playing_revision = 5; }
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = crate::bigpicture::focus::Focus::default();
             let mut gestures = Gestures::default();
@@ -1055,7 +1060,7 @@ mod tests {
                     let restored = bp.quick_access.as_ref().expect("original QAM");
                     assert!(restored.voice_active && restored.visit > visit);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let talk = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.job.text.starts_with(t!("Talking")) => Some(t),
                     _ => None,
@@ -1081,7 +1086,7 @@ mod tests {
                 assert!(paint(&mut rows, &mut gestures, Id::new("test-party-view"),
                     &View::Call(scope), &s, |_, _, _| false, 1., true, true, true).is_none());
             });
-            retired.textures_delta.clear();
+            textures.finish(&mut retired);
             let text = retired.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
                 _ => None,
@@ -1108,6 +1113,7 @@ mod tests {
         assert_ne!(local.label, leave_label(LeaveStatus::Unconfirmed, 1., 99.).label);
         assert_eq!(local, leave_label(LeaveStatus::ProcessedLocally, 1., 1.));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
             ui.ctx().data_mut(|d| d.insert_temp(leave_attempt_id(),
                 LeaveAttempt { scope: old, receipt: None, since: 0.0 }));
@@ -1115,7 +1121,7 @@ mod tests {
             assert_eq!(leave_feedback(ui, replacement, 5.), None);
             assert_eq!(leave_feedback(ui, old, 5.), None, "discarded receipt doesn't return");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1125,6 +1131,7 @@ mod tests {
         let peer = model::account_to_steam_id(3);
         let friend = VoiceCallScope { generation: room.generation + 1, target: CallTarget::Friend(peer), ..room };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
             // A leave submitted on the full voice page is visible in QAM for the exact call.
             ui.ctx().data_mut(|d| d.insert_temp(shared_leave_attempt_id(),
@@ -1135,7 +1142,7 @@ mod tests {
             assert_eq!(leave_feedback(ui, friend, 5.0), None);
             assert_eq!(leave_feedback(ui, room, 5.0), None, "retired shared leave never returns");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         // Leaving room while PTT is held and entering a friend call preserves default mute
         // and rejects the old room's held PTT sample even after capture is granted.
