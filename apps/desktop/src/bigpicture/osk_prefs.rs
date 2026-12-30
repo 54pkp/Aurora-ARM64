@@ -1309,17 +1309,29 @@ fn w52_alt_direct_stable_identity_and_confirmed_globe_readback() {
     assert_eq!(&next.enabled_languages[2..], &alt);
     assert!(next.select_layout(EnUsDvorak));
     OskPreferences::save_layout_set_confirmed_at(&path, &before, &next).unwrap();
+    // This path is a narrow JSON delta, not the full canonical serializer:
+    // omitted legacy defaults and the unknown future object must survive.
+    let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+    expected["enabled_languages"] = serde_json::json!(["ZhCnPinyin", "EnUsQwerty",
+        "EnUsDvorak", "EnUsColemak", "UkUa", "ElGr"]);
+    expected["current_layout"] = serde_json::to_value(EnUsDvorak).unwrap();
+    let selected = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&selected).unwrap(), expected);
+    assert_eq!(OskPreferences::try_from_json(&selected).unwrap(), next);
     for lang in [EnUsColemak, UkUa, ElGr, EnUsDvorak] {
         let prior = next;
         next = OskPreferences::save_globe_layout_confirmed_at(&path, &prior, lang).unwrap();
         let disk = std::fs::read_to_string(&path).unwrap();
-        assert!(next.confirms_exact_readback(&disk));
+        expected["current_layout"] = serde_json::to_value(lang).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap(), expected);
+        assert_eq!(OskPreferences::try_from_json(&disk).unwrap(), next);
         assert_eq!(next.current_layout, Some(lang));
         assert_eq!(next.selected_layout_for_field(false), Some(lang));
         assert_eq!(next.enabled_languages, prior.enabled_languages);
         assert_eq!(next.opacity_pct, 88);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap()["future"], serde_json::json!({"retain":true}));
         assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &prior, lang).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disk, "stale Globe receipt cannot write");
     }
     let future = OskPreferences::from_json(r#"{"enabled_languages":["Future","UkUa","EnUsDvorak"],"current_layout":"Future"}"#);
     assert_eq!(future.enabled_languages, [UkUa, EnUsDvorak]);
