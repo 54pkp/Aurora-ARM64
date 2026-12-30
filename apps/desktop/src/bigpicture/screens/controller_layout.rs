@@ -3447,6 +3447,38 @@ struct ConfigReview {
     deadzone:DeadzoneReadback,
     trigger_committed:bool,
 }
+// A native popup's write proof and its later focus proof are different.
+// Save may legitimately change the command program, but returning to a
+// same-number row in a different action set or endpoint must never borrow it.
+struct NativeCommandReturn {
+    origin:ReviewOrigin,
+    visit:Visit,
+    saved:BindingChoice,
+    source:NativeSource,
+    gear:bool,
+    identity:serde_json::Value,
+    endpoint:NativeEndpoint,
+    session:(u64,u64),
+}
+impl NativeCommandReturn {
+    fn capture(r:&ConfigReview)->Option<Self> {
+        let ReviewKind::Native(source,gear)=r.kind else{return None;};
+        if !matches!(r.origin,ReviewOrigin::Card(..)){return None;}
+        let identity=r.native_scope.as_ref()?;
+        if identity.get("scope_version").and_then(|v|v.as_u64())!=Some(2){return None;}
+        Some(Self{origin:r.origin,visit:r.scope,saved:r.saved.clone(),source,gear,identity:identity.clone(),
+            endpoint:r.endpoint.clone()?,session:(r.native_epochs.0,r.native_epochs.1)})
+    }
+    fn target(&self,visit:Visit,saved:&BindingChoice,session:(u64,u64),tab:cfg_paint::ConfiguratorNavTab,
+        identity:Option<&serde_json::Value>,endpoint:Option<&NativeEndpoint>,epoch:u64)->Option<Id>{
+        if self.visit!=visit || &self.saved!=saved || self.session!=session
+            || !command_editor::exact_return_scope((&self.identity,&self.endpoint),(identity,endpoint)) {return None;}
+        let ReviewOrigin::Card(_,_,index)=self.origin else{return None;};
+        let (source,origin)=native_card(tab,index,self.gear)?;
+        (source==self.source && origin.id(visit,epoch)==self.origin.id(visit,epoch))
+            .then(||origin.id(visit,epoch))
+    }
+}
 fn device_roster()->Option<Vec<CalDevice>> {
     let snap=client::poll_controllers();
     snap.controllers.iter().map(CalDevice::from_pad).collect()
@@ -4382,6 +4414,7 @@ pub(in crate::bigpicture) struct Picker {
     gyro_editor_paint:Option<GyroEditorPaint>,
     gyro_native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
+    native_command_return:Option<NativeCommandReturn>,
     // (overview origin, optional exact non-authorizing source anchor).
     // None anchor deliberately resolves to the safe rail/chooser.
     action_set_focus_return: Option<(bool, Option<Id>)>,
@@ -5042,6 +5075,7 @@ impl Picker {
         self.virtual_menu_paint = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
+        self.native_command_return = None;
         self.private_return_drain = false;
         if matches!(view, View::R5(_)) {
             if self.rear_scope().is_some() {
@@ -5184,6 +5218,7 @@ impl Picker {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.config_return = None;
+        self.native_command_return = None;
         self.action_set_focus_return = None;
         self.key_return = None;
     }
@@ -5225,7 +5260,8 @@ impl Picker {
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
-            || (self.private_set_return.is_some() && self.displayed != Some(self.epoch)) {
+            || (self.private_set_return.is_some() && self.displayed != Some(self.epoch))
+            || (self.native_command_return.is_some() && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
         }
@@ -5253,6 +5289,7 @@ impl Picker {
             self.command_draft=None;
             let review=self.config_review.take();
             let origin=review.as_ref().map(|r|r.origin);
+            let native_return=review.as_ref().and_then(NativeCommandReturn::capture);
             let action_return=review.as_ref().and_then(|r| {
                 let (overview, proof)=match r.origin {
                     ReviewOrigin::OverviewActionSet(proof)=>(true,proof),
@@ -5269,6 +5306,7 @@ impl Picker {
             }else{
                 self.config_return=origin;
                 self.switch(View::Browse);
+                self.native_command_return=native_return;
             }
             self.action_set_focus_return=action_return;
             return true;
@@ -7835,10 +7873,7 @@ fn draw_steam_configurator_editor(
             }
             let can_manage = private_rows.is_some() && private_set_surface(bp, ui, f, scope);
             let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|{
-                let label=summary_caption(title);
-                let label=if rows.iter().filter(|(_,name)|summary_caption(name)==label).count()>1{
-                    format!("{label} ({key})")
-                }else{label};
+                let label=action_set_editor::base_set_caption(rows,key,title);
                 (PrivateSetOperation::Rename(key.clone()),label,true)
             }).collect::<Vec<_>>()).unwrap_or_default();
             let author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default();
@@ -7871,7 +7906,7 @@ fn draw_steam_configurator_editor(
             for (i, (op, label, enabled)) in operations.enumerate() {
                 if i > 0 && !can_manage { break; }
                 let base_card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                let author_layout = matches!(&op, PrivateSetOperation::Author(_))
+                let author_layout = matches!(&op, PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_))
                     .then(|| action_set_editor::AuthorRow::measure(&body_painter, base_card, cs, &label));
                 let card = author_layout.as_ref().map_or(base_card, |row| row.card);
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
@@ -10713,7 +10748,39 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let action_tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section))
         == cfg_paint::ConfiguratorNavTab::ActionSets;
     let pending_action_return=matches!(picker.action_set_focus_return,Some((false,_)));
-    let config_return = if pending_action_return && action_tab { None }
+    let native_return=picker.native_command_return.take();
+    let config_return = if let Some(witness)=native_return {
+        picker.config_return=None;
+        // This is a focus return, not a new activation or selection. Wait for
+        // the same asynchronous checked display used by native card paint.
+        let tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section));
+        let endpoint=selected_endpoint(&sampled_snapshot,picker.native_endpoint.as_ref());
+        let session=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0);
+        let full=uses_full_steam_editor(bp,ui,f);
+        let same_domain=full && witness.visit==scope && witness.saved==saved && witness.session==session
+            && endpoint.as_ref()==Some(&witness.endpoint)
+            && native_touch_source_current(endpoint.as_ref(),witness.source);
+        let display=same_domain.then(||display_context(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref()));
+        picker.private_return_drain=true;
+        ready=false;
+        bp.focus.take_press();bp.focus.suppress_drawer_pointer();bp.focus.moved=true;
+        if matches!(display,Some(DisplayState::Checking)) {
+            picker.native_command_return=Some(witness);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+            None
+        }else{
+            let identity=display.as_ref().and_then(|d|d.ready()).and_then(|ctx|{
+                if !editable_key_source(&saved) || ctx.scope.get("device").is_none()
+                    || (client::STANDALONE_ARM && ctx.endpoint.is_none()){return None;}
+                ctx.selected(&controller_config(id)).and_then(|i|ctx.identity(i)).or_else(||Some(ctx.scope.clone()))
+            });
+            let target=witness.target(scope,&saved,session,tab,identity.as_ref(),endpoint.as_ref(),epoch);
+            let rail=full.then(||cfg_paint::ConfiguratorNavTab::ALL.iter().position(|&t|t==tab)
+                .map(|tab_idx|Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)))).flatten();
+            ui.ctx().request_repaint();
+            target.or(rail)
+        }
+    } else if pending_action_return && action_tab { None }
         else if pending_action_return {
             picker.action_set_focus_return=None;
             picker.config_return=None;
@@ -10991,10 +11058,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
                 let (title,rows,selected_row)=draft.options();
                 let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
-                let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
                 let actual_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
                 let (neutral,repeating)=command_editor::raw_neutral(ui,pad_neutral);
-                let action_allowed=draft.allow_pass(actual_pass,neutral,repeating);
+                let live_input=command_editor::raw_input_live(ui);
+                if actual_pass && !live_input{draft.retire_input();}
+                let action_allowed=live_input && draft.allow_pass(actual_pass,neutral,repeating);
+                let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
                 if !action_allowed { bp.focus.take_press(); }
                 match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,
                     selected_row,s,owner,review.origin.id(scope,epoch),false){

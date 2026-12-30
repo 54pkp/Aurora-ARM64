@@ -141,6 +141,11 @@ impl ScopeCaptions {
     }
 }
 
+pub(super) fn base_set_caption(rows:&[(String,String)], key:&str, title:&str)->String {
+    let title=inline_caption(title);
+    named_caption(key,&title,rows.iter().filter(|(_,name)|inline_caption(name)==title).count()>1)
+}
+
 fn named_caption(key: &str, name: &str, duplicate: bool) -> String {
     let key = inline_caption(key);
     if name.is_empty() { key }
@@ -304,6 +309,16 @@ mod tests{
         assert!(Operation::DeleteLayer{parent:"Drive".into(),key:key.clone()}.edit(&mut doc.clone(),"").is_err());
         assert!(op.edit(&mut doc.clone(),"key_press A").is_err());
         assert_ne!(op.stable_id(),Operation::Ordinary{parent:"Walk".into(),layer:Some(key),control:client::Control::B}.stable_id());
+    }
+    #[test]
+    fn m24s_base_set_rename_caption_retains_duplicate_keys_and_long_label() {
+        let title="\u{64cd}\u{4f5c}\u{96c6} Long mixed label ".repeat(8);
+        let rows=vec![("Walk".into(),title.clone()),("Drive".into(),format!(" {title}\n"))];
+        assert!(base_set_caption(&rows,"Walk",&title).starts_with("[Walk] "));
+        let drive=base_set_caption(&rows,"Drive",&title);
+        assert!(drive.starts_with("[Drive] ") && drive.contains("Long mixed label"));
+        assert!(!drive.contains('\n'));
+        assert_eq!(base_set_caption(&rows,"New",""),"New");
     }
     fn duplicate_title_document() -> LayoutDocument {
         let title = "\u{64cd}\u{4f5c}\u{96c6} Ansicht tr\u{e8}s longue \u{434}\u{43b}\u{438}\u{43d}\u{43d}\u{430}\u{44f} ".repeat(4);
