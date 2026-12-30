@@ -11046,10 +11046,16 @@ fn draw_cached_network_details_with_ipv6(
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroller = bp.scroller("network-details");
-    if ui.rect_contains_pointer(body) {
-        scroller.target -= ui.input(|i| i.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
+    let wheel = if ui.rect_contains_pointer(body) {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    scroller.target -= wheel;
+    if let Some(offset) = body_result.readout_scroll.filter(|_| wheel == 0.0) {
+        // Paging a tall readout never changes focus, routes, or the B action.
+        scroller.target = offset;
+    } else if let Some((start, end)) = reveal {
         scroller.reveal(start, end, body.height(), 16.0 * s);
     }
     scroller.clamp(body_result.next_y - origin, body.height());
