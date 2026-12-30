@@ -37,6 +37,7 @@ REASONS = {
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
+    "loop-cache-reset": "a loop recreates the cache for an outer Context's frames; keep the cache with its Context",
     "temporary-frame-cache": "temporary FrameTextures::default() loses resident textures; retain a cache for the Context",
     "direct-field": "only a field of a fresh FullOutput is taken; texture delta is lost",
     "unconsumed-output": "bound FullOutput reaches overwrite/scope end without an evident texture consumer or transfer",
@@ -522,6 +523,182 @@ class Syntax:
                     handled = True  # return, explicit assignment or whole-output handoff
         return handled, shapes, cleared, dropped
 
+    def siblings(self, start: int, end: int):
+        """Tokens at one delimiter depth, with calls/blocks/patterns kept whole."""
+        while start < end:
+            yield start
+            start = self.pair[start] + 1 if self.at(start) in OPEN else start + 1
+
+    def pattern_end(self, start: int) -> int:
+        return next((k for k in self.siblings(start + 1, self.scope_end(start))
+                     if self.at(k) in {"=", "in", ":", ";"}), self.scope_end(start))
+
+    def outer_context(self, name: str, use: int, loop: int) -> bool:
+        # Only a visible local Context::default() known to predate this loop.
+        # Do not guess aliases, parameters, closure arguments or match bindings.
+        # An explicit reassignment even at the end of the body can give the
+        # next iteration a fresh context. Do not infer retention in that case.
+        if any(self.seq(k, name, "=") and not self.declaration(k) and self.at(k - 1) != "."
+               for k in range(loop + 1, self.pair[loop])):
+            return False
+        scopes = set()
+        for op in self.ancestors(use):
+            scopes.add(op)
+            if self.function[op] != self.function[use]:
+                break
+            if self.at(op) == "{":
+                start = self.statement_start(op)
+                if self.at(start - 1) == "=>" or any(w in {"|", "||", "match"} for w in self.t[start:op]):
+                    return False
+        for k in range(use - 1, min(scopes), -1):
+            if self.parent[k] not in scopes:
+                continue
+            word = self.at(k)
+            if word == name and self.at(k + 1) == "=" and not self.declaration(k):
+                return False
+            if word not in {"let", "for"}:
+                continue
+            end = self.pattern_end(k)
+            lhs = self.t[k + 1:end]
+            if name not in lhs:
+                continue
+            if word != "let" or k >= loop or lhs not in ([name], ["mut", name]):
+                return False
+            if self.at(end) == ":":
+                end = next((p for p in self.siblings(end + 1, self.scope_end(k))
+                            if self.at(p) in {"=", ";"}), end)
+            if self.at(end) != "=":
+                return False
+            p = next((p for p in self.siblings(end + 1, self.scope_end(k))
+                      if self.at(p) in {"(", ";"}), end)
+            path = self.t[end + 1:p]
+            native = (path == ["Context", "::", "default"] or
+                      path[-5:] == ["egui", "::", "Context", "::", "default"])
+            return self.simple_path(path) and native and self.seq(p, "(", ")", ";")
+        return False
+
+    def rebound(self, name: str, start: int, end: int) -> bool:
+        if any(self.seq(p, "&", "mut", name) for p in range(start, end)):
+            return True  # e.g. swap(&mut cache, &mut persistent)
+        for i in self.siblings(start, end):
+            if self.at(i) == "let" and name in self.t[i + 1:self.pattern_end(i)]:
+                return True
+            if self.seq(i, name, "=") and self.at(i - 1) != ".":
+                return True
+        return False
+
+    def consumed_frames(self, start: int, end: int, cache: list[str], block: int | None = None):
+        """Exact receiver.finish/with_frame(&mut output,...), with its producer."""
+        for i in range(start, end):
+            if not self.seq(i, *cache, ".") or self.at(i - 1) in {".", "::"}:
+                continue
+            scope, method = self.parent[i], i + len(cache) + 1
+            if scope < 0 or (block is not None and scope != block):
+                continue
+            if self.at(method) not in {"finish", "with_frame"} or not self.seq(method + 1, "(", "&", "mut"):
+                continue
+            output = self.at(method + 4)
+            if not IDENT.fullmatch(output) or self.at(method + 5) not in {",", ")"}:
+                continue
+            # Require the *current* local output, initialized from an exact
+            # receiver in the same straight-line block. No name-only matching.
+            for j in range(i - 1, scope, -1):
+                if self.parent[j] != scope or self.at(j) not in {"let", output}:
+                    continue
+                if self.seq(j, output, "=") and not self.declaration(j):
+                    break
+                if self.at(j) != "let":
+                    continue
+                eq = self.pattern_end(j)
+                lhs = self.t[j + 1:eq]
+                if output not in lhs:
+                    continue
+                if self.at(eq) == "=" and lhs in ([output], ["mut", output]):
+                    receiver = eq + 1
+                    dot = receiver + (3 if self.seq(receiver, "self", ".") else 1)
+                    if (self.at(dot) == "." and self.at(dot + 1) in PRODUCERS and self.at(dot + 2) == "("
+                            and self.at(self.pair[dot + 2] + 1) == ";"
+                            and (self.at(dot + 1) != "end_pass" or self.seq(dot + 2, "(", ")"))):
+                        yield i, receiver, self.t[receiver:dot]
+                break
+
+    def helper_uses_cache(self, literal: int, field: str, ctx: str) -> bool:
+        # Tie the actual type and *both* named fields to a method which is
+        # called on this instance. Similar-looking payloads are not renderers.
+        typ = self.at(literal - 1)
+        binding = self.binding(literal)
+        if not binding or not IDENT.fullmatch(typ) or self.at(self.pair[literal] + 1) != ";":
+            return False
+        after, scope = self.pair[literal] + 2, self.parent[literal]
+        if scope < 0:
+            return False
+        calls = set()
+        for p in self.siblings(after, self.pair[scope]):
+            if self.at(p) == "let" and binding[0] in self.t[p + 1:self.pattern_end(p)]:
+                break
+            if self.seq(p, binding[0], "=") or (self.seq(p, binding[0], ".")
+                    and self.at(p + 2) in {ctx, field} and self.at(p + 3) == "="):
+                break
+            if self.seq(p, binding[0], ".") and self.at(p + 3) == "(":
+                calls.add(self.at(p + 2))
+        if not calls:
+            return False
+        # A same-named local type hides a module-level type and its methods.
+        type_scopes = {self.parent[j] for j, w in enumerate(self.t)
+                       if w in {"struct", "enum", "type"} and self.at(j + 1) == typ}
+        visible = next((s for s in [*self.ancestors(literal), -1] if s in type_scopes), None)
+        for j, w in enumerate(self.t):
+            if w != "impl" or self.parent[j] != visible or self.at(j + 1) != typ:
+                continue
+            body = next((p for p in self.siblings(j + 2, self.scope_end(j))
+                         if self.at(p) in {"{", ";", "for"}), j)
+            if self.at(body) == "{":
+                for consume, _, receiver in self.consumed_frames(body + 1, self.pair[body], ["self", ".", field]):
+                    method_body = next((p for p in self.ancestors(consume)
+                                        if self.function[p] != self.function[consume]), None)
+                    if (method_body is not None and self.parent[method_body] == body
+                            and self.function[consume] in calls and receiver == ["self", ".", ctx]):
+                        return True
+        return False
+
+    def loop_cache_reset(self, i: int) -> bool:
+        loop = None
+        for op in self.ancestors(i):
+            if self.function[op] != self.function[i]:
+                break
+            if self.at(op) == "{":
+                head = self.t[self.statement_start(op):op]
+                if head[:1] in (["loop"], ["while"]) or (head[:1] == ["for"] and "in" in head):
+                    loop = op
+                    break
+        if loop is None:
+            return False
+        start, block = self.statement_start(i), self.parent[i]
+        # Local initialized directly with the constructor, not a chain or
+        # argument. The frame can be bound before *or* after the fresh cache.
+        if self.at(start) == "let" and self.at(i + 5) == ";":
+            eq = next((p for p in self.siblings(start + 1, i) if self.at(p) == "="), i)
+            lhs = self.t[start + 1:eq]
+            if lhs[:1] == ["mut"]:
+                lhs = lhs[1:]
+            if len(lhs) != 1 or not self.simple_path(self.t[eq + 1:i + 1]):
+                return False
+            for consume, use, receiver in self.consumed_frames(i + 6, self.pair[block], lhs, block):
+                if (len(receiver) == 1 and not self.rebound(lhs[0], i + 6, consume)
+                        and self.outer_context(receiver[0], use, loop)):
+                    return True
+        # Named struct fields must pair this fresh cache with an outer
+        # reference; verify their relationship in the inherent implementation.
+        if (self.at(block) == "{" and self.at(start + 1) == ":" and self.at(i + 5) in {",", "}"}
+                and self.simple_path(self.t[start + 2:i + 1])):
+            for key in self.siblings(block + 1, self.pair[block]):
+                if (IDENT.fullmatch(self.at(key)) and self.seq(key + 1, ":", "&")
+                        and IDENT.fullmatch(self.at(key + 3)) and self.at(key + 4) in {",", "}"}
+                        and self.outer_context(self.at(key + 3), key + 3, loop)
+                        and self.helper_uses_cache(block, self.at(start), self.at(key))):
+                    return True
+        return False
+
     def scan(self, path: str) -> list[Finding]:
         findings = []
         reported_forgets = set()
@@ -532,6 +709,9 @@ class Syntax:
                 reported_forgets.add(call[1])
 
         for i, word in enumerate(self.t):
+            if (word == "FrameTextures" and self.seq(i + 1, "::", "default", "(", ")")
+                    and self.loop_cache_reset(i)):
+                findings.append(self.evidence(self.statement_start(i), i + 5, "loop-cache-reset", path, i))
             if (word == "FrameTextures" and self.seq(i + 1, "::", "default", "(", ")", ".")
                 and self.at(i + 6) in {"finish", "with_frame"} and self.at(i + 7) == "("):
                 # A freshly constructed cache cannot carry managed texture
