@@ -290,7 +290,9 @@ mod native {
             let(name,shown)=match r.source{
                 Source::Steam(i)=>{
                     let item=&model.games[i];
-                    let shown=paint_shelf_or_capsule(None,input.game_art,ui,cover,cover,item,&hit,
+                    // Typed local collections use the ordinary capsule route,
+                    // not the Soundtracks album shelf or its install index.
+                    let shown=paint_shelf_or_capsule(None,None,input.game_art,ui,cover,cover,item,&hit,
                         LibraryPosterPaint{spread:0.0,quiet_portrait_edge:false},style,s,false,None);
                     let unit=input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
                     let badges=live_card_badges(input.family_state,item);
