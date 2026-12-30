@@ -298,6 +298,12 @@ impl Browser {
         self.remote_receipt(state, &ticket, &files, now);
     }
 
+    #[cfg(test)]
+    pub(super) fn receive_test_remote(&mut self, state: &client::State, ticket: &client::cloud::BrowseTicket,
+        files: &[model::CloudFile], now: Instant) {
+        self.remote_receipt(state, ticket, &Some(std::sync::Arc::new(files.to_vec())), now);
+    }
+
     fn remote_receipt(&mut self, state: &client::State, ticket: &client::cloud::BrowseTicket,
         files: &Option<std::sync::Arc<Vec<model::CloudFile>>>, now: Instant) {
         if !self.focused || !crate::offline_ui::cloud_live(state) { return; }
