@@ -8,7 +8,7 @@ mod projection;
 mod qa_tools;
 pub(super) use projection::LibraryVisibility;
 use projection::{
-    AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
+    AppId, EditorResult, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
     library_projection, store_projection, store_source,
 };
 
@@ -381,6 +381,7 @@ struct SearchTabExt {
     ime: SearchIme,
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
+    keyboard_result: Option<(SearchTab, EditorResult)>,
     scroll_repaint: Option<(u32, u32)>,
     continuation_focus: Option<StoreContinuationFocus>,
     library_games_count: Option<usize>,
@@ -409,6 +410,20 @@ impl SearchTabExt {
         } else {
             false
         }
+    }
+
+    fn observe_keyboard_result(
+        &mut self, open: bool, foreground: bool, same_view: bool, selected: Option<EditorResult>,
+    ) -> Option<Option<EditorResult>> {
+        if !same_view {
+            self.keyboard_result = None;
+        } else if open && !self.keyboard_return_pending {
+            self.keyboard_result = selected.map(|anchor| (self.tab, anchor));
+        }
+        if !self.observe_keyboard(open, foreground, !same_view) {
+            return None;
+        }
+        Some(self.keyboard_result.take().filter(|(tab, _)| *tab == self.tab).map(|(_, anchor)| anchor))
     }
 
     /// The root captures the page's top before preparing this visit, and
@@ -942,17 +957,6 @@ fn restore_search_result_focus(bp: &mut BigPicture, visit: &Visit) {
     }
     if visit.focus_anchor().is_some_and(|anchor| bp.focus.current == Some(focus_id(anchor))) {
         bp.focus.moved = true;
-    }
-}
-
-fn restore_search_after_keyboard(bp: &mut BigPicture, visit: &Visit, tab: SearchTab) {
-    if bp.focus.current.is_none() || bp.focus.current == Some(top_search_id()) {
-        let fallback = tab_focus_id(tab);
-        let target = visit.focus_anchor().map(focus_id).unwrap_or(fallback);
-        // The current grid will retire a no-longer-visible source/entity.
-        // Do not change the scroller or substitute the old slot occupant.
-        bp.preferred = Some(fallback);
-        bp.focus.redirect_direction(target);
     }
 }
 
@@ -2810,6 +2814,7 @@ pub(in crate::bigpicture::screens) struct Entry {
     editor_fenced: bool,
     store_scope_changed: bool,
     return_from_result: bool,
+    keyboard_result: Option<EditorResult>,
     prepared_edit_epoch: u64,
 }
 
@@ -2896,12 +2901,17 @@ impl Entry {
                     && stamp.tab == ext.tab
                     && bp.focus.current == Some(focus_id(stamp.anchor))
             });
-        // An independently selected header belongs to the unchanged Search
-        // visit, not to the Store response whose authority just changed.
-        let retain_header = owns_editor && !editor_fenced && bp.focus.current == Some(top_search_id())
-            && visit.only_store_authority_changed(
-                &owner, bp.query.trim(), prepared_edit_epoch, bp.page_since.to_bits(),
-            );
+        let prior_focus = bp.focus.current;
+        let arrival = bp.page_since.to_bits();
+        let same_editor_visit = visit.same_editor_visit(&owner, arrival);
+        let keyboard_return = ext.observe_keyboard_result(bp.search_osk_open,
+            owns_editor && !editor_fenced, same_editor_visit, visit.editor_result());
+        // The persistent expanded field, not the selected category, owns
+        // continuing physical/IME edits even as the result keys are retired.
+        let retain_header = owns_editor && prior_focus == Some(top_search_id())
+            && (same_editor_visit || (!editor_fenced && visit.only_store_authority_changed(
+                &owner, bp.query.trim(), prepared_edit_epoch, arrival,
+            )));
         let (changed, return_from_result, retained_local) = visit.sync_with_local_focus(
             owner.clone(),
             bp.query.trim(),
@@ -2943,13 +2953,19 @@ impl Entry {
             visit.cancel_native_store_next();
             restore_search_result_focus(bp, &visit);
         }
-        let keyboard_closed = ext.observe_keyboard(bp.search_osk_open,
-            owns_editor && !editor_fenced, changed || return_from_result);
-        if keyboard_closed {
-            restore_search_after_keyboard(bp, &visit, ext.tab);
+        let mut keyboard_result = None;
+        if let Some(candidate) = keyboard_return {
+            if prior_focus.is_none() || prior_focus == Some(top_search_id()) {
+                let fallback = tab_focus_id(ext.tab);
+                bp.preferred = Some(fallback);
+                bp.focus.redirect_direction(fallback);
+                // One current paint may replace the provisional category
+                // focus. A later remote reply must never take it back.
+                keyboard_result = candidate;
+            }
             ctx.request_repaint();
         }
-        let transitioned = ext.transition_in_frame(frame, changed || return_from_result || keyboard_closed);
+        let transitioned = ext.transition_in_frame(frame, changed || return_from_result || keyboard_return.is_some());
         if transitioned || editor_fenced {
             // Keep page geometry registered for the restored entity/scroll,
             // but the old A/Enter/pointer edge must not move or activate focus.
@@ -2964,6 +2980,7 @@ impl Entry {
             editor_fenced,
             store_scope_changed: changed,
             return_from_result,
+            keyboard_result,
             prepared_edit_epoch,
         }
     }
@@ -3039,6 +3056,8 @@ impl Entry {
         if forced_switch {
             self.ext.tab = SearchTab::All;
             self.ext.grid_focus = None;
+            self.ext.keyboard_result = None;
+            self.keyboard_result = None;
             self.visit.scope = Scope::All;
             self.visit.clear_focus();
             self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
@@ -3466,6 +3485,17 @@ impl Entry {
                         ui.ctx().request_repaint();
                     }
                 }
+            }
+
+            if let Some(anchor) = self.keyboard_result.take().filter(|_| {
+                browse && bp.focus.current == Some(tab_focus_id(self.ext.tab))
+            }).and_then(|result| self.visit.resolve_editor_result(result, cards.iter().enumerate()
+                .filter_map(|(slot, card)| card.retained_grid_anchor(&self.visit, slot))))
+            {
+                // Register and reveal the current rect at the actual zoom;
+                // focus only. The close frame has no card activation.
+                bp.focus.redirect_direction(focus_id(anchor));
+                ui.ctx().request_repaint();
             }
 
             let unchanged_slot = self.ext.grid_focus.is_some_and(|old|
@@ -4621,36 +4651,33 @@ mod tests {
 
     #[test]
     fn w51_search_keyboard_returns_to_exact_result_or_tab_after_foreground_recovery() {
-        let mut ext = SearchTabExt::default();
-        let (mut visit, _) = w19_friend_visit(42);
-        let anchor = FocusAnchor::Row(visit.key(Source::Library, 99));
-        visit.remember_focus(anchor);
-        let mut bp = BigPicture::default();
-        bp.open(Page::Search, 1.0);
-        bp.focus.current = Some(top_search_id());
-        bp.scroller("page").pos = 230.0;
-        bp.scroller("page").target = 230.0;
-        assert!(!ext.observe_keyboard(true, false, false));
-        assert!(!ext.observe_keyboard(false, false, false));
-        assert!(ext.observe_keyboard(false, true, false));
-        restore_search_after_keyboard(&mut bp, &visit, SearchTab::All);
-        assert_eq!(bp.focus.current, Some(focus_id(anchor)));
-        assert_eq!(bp.scroller("page").pos, 230.0);
-        assert_eq!(bp.scroller("page").target, 230.0);
-        assert!(!ext.observe_keyboard(false, true, false));
-        // After a real edit there is no prior result authority, only the tab.
-        visit.clear_focus();
-        bp.focus.current = Some(top_search_id());
-        assert!(!ext.observe_keyboard(true, false, true));
-        assert!(ext.observe_keyboard(false, true, false));
-        restore_search_after_keyboard(&mut bp, &visit, SearchTab::Tools);
-        assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::Tools)));
-        let other = tab_focus_id(SearchTab::Friends);
-        bp.focus.current = Some(other);
-        restore_search_after_keyboard(&mut bp, &visit, SearchTab::Tools);
-        assert_eq!(bp.focus.current, Some(other), "no stealing an already moved focus");
-        assert!(!ext.observe_keyboard(true, true, false));
-        assert!(!ext.observe_keyboard(false, true, true), "no old keyboard return on new owner/visit");
+        let mut ext = SearchTabExt { tab: SearchTab::Tools, ..Default::default() };
+        let (mut visit, who) = w19_friend_visit(42);
+        visit.scope = Scope::Library;
+        let old_key = visit.key(Source::Library, 99);
+        visit.remember_focus(FocusAnchor::Row(old_key));
+        let hint = visit.editor_result();
+        assert_eq!(hint, Some(EditorResult::App(Source::Library, 99)));
+        assert_eq!(ext.observe_keyboard_result(true, false, true, hint), None);
+        visit.sync(who.clone(), "edited", 2, 1, false);
+        assert!(!visit.current(old_key, &who, "edited", 2));
+        assert_eq!(visit.focus_anchor(), None);
+        assert_eq!(ext.observe_keyboard_result(true, true, true, None), None);
+        assert_eq!(ext.observe_keyboard_result(false, false, true, None), None);
+        let hint = ext.observe_keyboard_result(false, true, true, None).unwrap().unwrap();
+        let other = FocusAnchor::Row(visit.key(Source::Library, 77));
+        let current = FocusAnchor::Row(visit.key(Source::Library, 99));
+        assert_eq!(visit.resolve_editor_result(hint, [other]), None);
+        assert_eq!(visit.resolve_editor_result(hint, [other, current]), Some(current));
+        assert_eq!(ext.observe_keyboard_result(false, true, true, None), None,
+            "a later response does not reopen the one-shot focus return");
+
+        assert_eq!(ext.observe_keyboard_result(true, true, true, Some(hint)), None);
+        ext.tab = SearchTab::Friends;
+        assert_eq!(ext.observe_keyboard_result(false, true, true, None), Some(None));
+        assert_eq!(ext.observe_keyboard_result(true, true, true, Some(hint)), None);
+        assert_eq!(ext.observe_keyboard_result(false, true, false, None), None,
+            "no old keyboard return on a new owner or visit");
     }
 
     #[test]

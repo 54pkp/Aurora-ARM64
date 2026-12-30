@@ -105,6 +105,27 @@ pub(super) enum FocusAnchor {
     StoreContinue(StoreRetryKey),
 }
 
+/// A keyboard-return hint is not an interaction key. It cannot activate a
+/// row or carry a Store response/attempt across an edit. Resolve it against
+/// the new, already filtered grid, or leave focus on the selected category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EditorResult {
+    App(Source, AppId),
+    Shortcut(egui::Id),
+    Friend(u64),
+}
+
+impl FocusAnchor {
+    fn editor_result(self) -> Option<EditorResult> {
+        match self {
+            Self::Row(key) => Some(EditorResult::App(key.source, key.app)),
+            Self::Shortcut(key) => Some(EditorResult::Shortcut(key.key)),
+            Self::Friend { key, .. } => Some(EditorResult::Friend(key.steam_id)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Owner {
     pub(super) account: u64,
@@ -504,6 +525,23 @@ impl Visit {
         self.focus_anchor
     }
 
+    pub(super) fn same_editor_visit(&self, owner: &Owner, arrival: u64) -> bool {
+        self.arrival == Some(arrival) && self.owner.as_ref() == Some(owner)
+    }
+
+    pub(super) fn editor_result(&self) -> Option<EditorResult> {
+        self.focus_anchor
+            .filter(|anchor| self.anchor_current(*anchor))
+            .and_then(FocusAnchor::editor_result)
+    }
+
+    pub(super) fn resolve_editor_result(
+        &self, result: EditorResult, grid: impl IntoIterator<Item = FocusAnchor>,
+    ) -> Option<FocusAnchor> {
+        grid.into_iter().find(|&anchor|
+            anchor.editor_result() == Some(result) && self.anchor_current(anchor))
+    }
+
     pub(super) fn clear_focus(&mut self) {
         self.focus_anchor = None;
     }
@@ -717,6 +755,37 @@ mod tests {
     fn owner(account: u64, language: &'static str) -> Owner {
         Owner { account, language, country: Some("us".into()), online: true,
             demo: false, store_allowed: true }
+    }
+
+    #[test]
+    fn w52_editor_result_is_one_identity_in_the_current_filtered_grid() {
+        let mut visit = Visit::default();
+        let who = owner(42, "english");
+        visit.sync_session((7, 8));
+        visit.sync(who.clone(), "first", 1, 10, false);
+        let old = FocusAnchor::Row(visit.key(Source::Store, 42));
+        visit.remember_focus(old);
+        let hint = visit.editor_result().unwrap();
+
+        assert!(visit.same_editor_visit(&who, 10));
+        visit.sync(who.clone(), "second", 2, 10, false);
+        assert!(visit.same_editor_visit(&who, 10));
+        assert!(visit.store_poll(&who, (7, 8), "second", 2, "first", false).is_none());
+        assert_eq!(visit.store_poll(&who, (7, 8), "second", 2, "second", false), Some(true));
+        assert_eq!(visit.resolve_editor_result(hint, []), None);
+        let library = FocusAnchor::Row(visit.key(Source::Library, 42));
+        let nearby = FocusAnchor::Row(visit.key(Source::Store, 43));
+        let current = FocusAnchor::Row(visit.key(Source::Store, 42));
+        // Same AppID in another source, old provider key, and prior slot
+        // occupant must not substitute for the current same-source card.
+        assert_eq!(visit.resolve_editor_result(hint, [library, old, nearby]), None);
+        assert_eq!(visit.resolve_editor_result(hint, [library, old, nearby, current]), Some(current));
+        visit.scope = Scope::Library;
+        assert_eq!(visit.resolve_editor_result(hint, [current]), None);
+        assert!(!visit.same_editor_visit(&who, 11));
+        assert!(!visit.same_editor_visit(&owner(43, "english"), 10));
+        assert!(visit.sync_session((7, 9)));
+        assert!(!visit.same_editor_visit(&who, 10));
     }
 
     #[test]
