@@ -3281,6 +3281,9 @@ struct TrimModalState {
     source_stamp: Option<recording::TrimSourceStamp>,
     label: String,
     size_bytes: u64,
+    // The physical header is rechecked on the pinned decoder input. The editor
+    // timeline may be shorter: never extend it past the owned publication.
+    header_duration_ms: u64,
     total_duration_ms: u64,
     range: ClipTrimRangeMs,
     return_focus: Id,
@@ -3314,6 +3317,7 @@ impl TrimModalState {
             source_stamp: None,
             label,
             size_bytes,
+            header_duration_ms: total_duration_ms,
             total_duration_ms,
             range,
             return_focus,
@@ -3345,10 +3349,33 @@ impl TrimModalState {
         Some(state)
     }
 
+    // Both controller entry points bind the same authority used by selection
+    // playback and owned export. Read the receipt on the opening edge, never
+    // on every paint. A shorter receipt narrows the rail, not the file witness.
+    fn open_owned(album: &Album, owner: u64, view_game: AppId, return_focus: Id) -> Option<Self> {
+        if owner == 0 || album.sources.get(album.at) != Some(&EntrySource::Recordings) { return None; }
+        let path = album.current_local_path()?;
+        let root = album.recordings_path.as_deref()?;
+        if path.parent() != Some(root) { return None; }
+        let app = album_entry_app_id(album, album.at, view_game)?;
+        let asset = recording::owned_recording_assets(root, owner).remove(&path)?;
+        if asset.scope.account != owner || asset.scope.app_id != app || asset.path != path {
+            return None;
+        }
+        let measured = trim_offer(Some(album))?;
+        let mut state = Self::open_bound(path, album.label.clone(), album.current_size_bytes()?,
+            measured, return_focus, album.inspected?)?;
+        if state.source_stamp != Some(asset.publication_stamp()) { return None; }
+        let limit = measured.min(asset.duration_ms);
+        state.range = checked_trim_range_ms(0, limit, measured)?;
+        state.total_duration_ms = limit;
+        Some(state)
+    }
+
     fn review_key(&self)->Option<TrimReviewKey> {
         if !self.can_export(){return None;}
         Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
-            range:self.range,total:self.total_duration_ms})
+            range:self.range,total:self.total_duration_ms,header_ms:self.header_duration_ms})
     }
 
     fn step_start(&mut self, delta_ms: i64) {
@@ -3754,11 +3781,18 @@ struct TrimReviewKey {
     source: PathBuf,
     stamp: recording::TrimSourceStamp,
     range: ClipTrimRangeMs,
-    total: u64,
+    total: u64,      // editable end: min(measured header, owned publication)
+    header_ms: u64,  // exact source header witness, not the selectable end
 }
 impl TrimReviewKey {
+    fn same_source_timeline(&self, other: &Self) -> bool {
+        self.source == other.source && self.stamp == other.stamp
+            && self.header_ms == other.header_ms && self.total == other.total
+    }
+
     fn current(&self) -> bool {
         recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
+            && self.total <= self.header_ms
             && checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total).is_some()
     }
     #[cfg(test)]
@@ -3852,7 +3886,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&Atomic
     use std::io::{Seek,SeekFrom};
     if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
     let mut source=pinned_trim_source(key)?;
-    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.total)
+    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.header_ms)
         || source.seek(SeekFrom::Start(0)).is_err()
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
@@ -3997,8 +4031,7 @@ impl UnconfirmedTrim {
         // It must nevertheless have the same owner, login and game authority.
         old.same_login(Some(visit.owner), visit.login_epoch, &visit.steam_root)
             && old.uid == visit.uid && old.view_game == visit.view_game
-            && self.job.root == root && self.job.key.source == visible.source
-            && self.job.key.stamp == visible.stamp && self.job.key.total == visible.total
+            && self.job.root == root && self.job.key.same_source_timeline(visible)
             && self.job.trace.scope.get().is_some_and(|scope|
                 scope.account == visit.owner && (visit.view_game == 0 || scope.app_id == visit.view_game))
     }
@@ -4299,8 +4332,7 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
 
 fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<TrimModalState> {
     let visible = draft.review_key()?;
-    if visible.source != job.key.source || visible.stamp != job.key.stamp
-        || visible.total != job.key.total || !job.key.current() { return None; }
+    if !visible.same_source_timeline(&job.key) || !job.key.current() { return None; }
     draft.range = job.key.range;
     draft.cursor_ms = job.key.range.start_ms;
     draft.record_presentation(0, false);
@@ -8705,13 +8737,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
         && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(source_path,album.label.clone(),size_bytes,duration,clip_trim_action_id(),album.inspected?)
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, clip_trim_action_id()));
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
             ui.ctx().request_repaint();
@@ -11152,20 +11181,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && next_tab.is_none()
         && bp.media.step == 0
         && bp.media.page_step == 0
-        && let Some(duration) = trim_limit
+        && trim_limit.is_some()
     {
-        let pending_trim = bp.media.album.as_ref().and_then(|album| {
-            let source_path = album.current_local_path()?;
-            let size_bytes = album.current_size_bytes().unwrap_or(0);
-            TrimModalState::open_bound(
-                source_path,
-                album.label.clone(),
-                size_bytes,
-                duration,
-                active_tile,
-                album.inspected?,
-            )
-        });
+        let pending_trim = bp.media.album.as_ref().and_then(|album|
+            TrimModalState::open_owned(album, f.app.state.steam_id, id, active_tile));
         if let Some(trim_state) = pending_trim {
             bp.media.remember_asset_return(f.app.state.launch_epoch,bp.page_focus_epoch);
             bp.media.begin_trim(&mut bp.focus, trim_state);
@@ -14830,7 +14849,7 @@ mod tests {
             .stderr(std::process::Stdio::null()).status().unwrap();
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
-            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000};
+            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000,header_ms:4_000};
         let cancel=AtomicBool::new(false);
         let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
             key.range,&||true).expect("decoded presentation bounds");
@@ -14840,6 +14859,15 @@ mod tests {
         let center=|im:&egui::ColorImage|im.pixels[(im.size[1]/2)*im.size[0]+im.size[0]/2];
         let r=center(&red);let b=center(&blue);
         assert!(r.r()>150&&r.b()<80);assert!(b.b()>150&&b.r()<80);
+        // Same pinned 4 s source but an owned publication ending at 1.957 s:
+        // its final millisecond must still decode red, not the physical blue tail.
+        let limited=TrimReviewKey { range:ClipTrimRangeMs{start_ms:1_956,end_ms:1_957},
+            total:1_957,..key.clone() };
+        let ends=recording::trim_preview_endpoints(&pinned_trim_source(&limited).unwrap(),
+            limited.range,&||true).unwrap();
+        assert_eq!(ends,[(19,1_900_000);2]);
+        let last=center(&seek_trim_frame(&limited,&ffmpeg,ends[1].0,&cancel).unwrap());
+        assert!(last.r()>150&&last.b()<80);
         cancel.store(true,Ordering::Release);
         assert!(seek_trim_frame(&key,&ffmpeg,a,&cancel).is_err());
     }
@@ -15479,6 +15507,53 @@ mod tests {
         assert_eq!(media_asset_return_index(&a, original, 1, [
             (1, a.clone(), replaced)
         ]), None);
+    }
+
+    #[test]
+    fn w52_owned_crop_controller_preview_export_share_the_shorter_timeline() {
+        for (header, published) in [(493u32,431u64), (431,493), (475,1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let rec = root.join("recordings");
+            std::fs::create_dir(&rec).unwrap();
+            let source = rec.join("aurora_clip_42_100.mp4");
+            let bytes = synthetic_movie_ms(header);
+            std::fs::write(&source, &bytes).unwrap();
+            let scope = recording::RecordingScope { account:7, app_id:42, session:3, output:"fixture".into() };
+            recording::persist_fixture_recording_asset(&rec,&scope,1,&source,published).unwrap();
+            let assets = recording::owned_recording_assets(&rec,7);
+            let mut album = scan_filtered_impl(&root.join("steam"),7,42,false,SortOrder::Name,
+                MediaTab::Clips,Some(&rec),Some(&assets)).unwrap().unwrap();
+            let arrival = RecordingArrival { scope,job_id:1,path:source.clone(),duration_ms:published };
+            assert!(arrival.load_into(&mut album,||true,|_,_|None).is_some());
+            let open = |owner,game| TrimModalState::open_owned(&album,owner,game,clip_trim_action_id());
+            assert!(open(8,42).is_none() && open(7,43).is_none());
+
+            let mut draft = open(7,0).unwrap();
+            let limit = published.min(u64::from(header));
+            let full = draft.review_key().unwrap();
+            assert_eq!((full.header_ms,full.total,full.bounds_ms()),(u64::from(header),limit,(0,limit)));
+            assert_eq!(open(7,42).unwrap().review_key().unwrap(),full);
+            draft.step_start(i64::MAX);  // controller "+" clamps at the last legal 1ms
+            draft.step_end(i64::MAX);
+            assert!(draft.place_cursor(limit));
+            let visit = (7,3,1);
+            let cursor = draft.scrub_key(visit).unwrap();
+            let key = draft.review_key().unwrap();
+            assert_eq!(key.bounds_ms(),(limit-1,limit));
+            assert!(cursor.last);
+            assert_eq!(cursor.source.range,key.range);
+            assert!(!draft.place_cursor(limit+1));
+            assert!(draft.request_motion_preview(key.clone(),visit));
+            let preview = draft.take_motion_preview(visit,true,false).unwrap();
+            assert_eq!(preview,key);
+            let job = TrimJob { root:rec.clone(),key:key.clone(),job_id:2,trace:Arc::default() };
+            let reopened = take_trim_recheck_draft(open(7,42).unwrap(),&job).unwrap();
+            assert_eq!(reopened.review_key(),Some(preview));
+            assert_eq!(reopened.cursor_ms,limit-1);
+            assert!(!reopened.reviewed);
+            assert_eq!(std::fs::read(&source).unwrap(),bytes);
+        }
     }
 
     #[test]
