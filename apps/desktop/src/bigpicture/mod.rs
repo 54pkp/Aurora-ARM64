@@ -6813,6 +6813,7 @@ fn screenshot_route_precheck(
         && ctx.viewport_id() == egui::ViewportId::ROOT
         && !settings::quick_chat_host::private_surface(bp, ctx)
         && !input::menu_chords::modal_fenced(ctx)
+        && app.state.game_exit_status(app_id) != client::GameExitStatus::Closing
         && game_scene_clear_except_guide_sheet(app, bp, app_id, now)
         && !app.recording_ui.has_review()
         && !app.recording_ui.awaiting_return())
@@ -6843,7 +6844,7 @@ pub(crate) fn screenshot_route_identity(app: &SteamApp, ctx: &egui::Context) -> 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let bp = &app.bigpicture;
-        if bp.guide_chord_sheet { return None; }
+        if input::menu_chords::guide_owns_frame(ctx, bp.guide_chord_sheet) { return None; }
         let launch @ (owner, app_id, revision) = screenshot_route_precheck(app, bp, ctx)?;
         let manager = RecordingManager::global().try_lock().ok()?;
         if !screenshot_recording_idle(&manager, launch) { return None; }
@@ -8529,6 +8530,7 @@ pub(super) fn show_save30_shortcut(app: &SteamApp, bp: &BigPicture, now: f64) ->
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let Some(launch @ (owner, app_id, _)) = recording_identity(app) else { return false };
+        if app.state.game_exit_status(app_id) == client::GameExitStatus::Closing { return false; }
         let Some(proof) = bp.save30_witness.as_ref().filter(|proof|
             proof.frame_time == now && proof.login_generation == app.state.launch_epoch)
         else { return false };
