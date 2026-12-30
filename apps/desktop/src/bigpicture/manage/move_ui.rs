@@ -478,45 +478,75 @@ impl Drop for ProbePermit {
     }
 }
 
-fn probe_space(
-    selection: &Selection,
-    dest: &Path,
-    g: &model::InstalledGame,
-    same_mount: bool,
-    ctx: &egui::Context,
+// The report has one consumer: the exact review that launched this second
+// check. Losing that review drops the mailbox; a new visit or click never
+// shares it, even when paths, amount and app are identical.
+type FinalResult = Result<u64, MovePreflightError>;
+type FinalSlot = std::sync::Arc<std::sync::OnceLock<FinalResult>>;
+type FinalReturn = std::sync::Weak<std::sync::OnceLock<FinalResult>>;
+
+fn checked_move_space(
+    check: impl Fn() -> SpaceResult,
+    final_check: Option<(ReviewedSpace, FinalReturn)>,
+    alive: impl Fn() -> bool,
+    final_read: impl FnOnce() -> FinalResult,
+) -> SpaceResult {
+    let free = check()?;
+    if let Some((expected, mailbox)) = final_check
+        && free == expected.bytes && expected.current(std::time::Instant::now())
+        && alive() && mailbox.strong_count() != 0
+    {
+        // Both the existing live filesystem preflight and the mount-bound
+        // read after it run on this worker. Neither is a move or a command.
+        let report = final_read();
+        if alive() && mailbox.strong_count() != 0 {
+            if report.is_ok() {
+                let after = check()?;
+                if after != free { return Ok(after); }
+            }
+            if let Some(slot) = mailbox.upgrade() { let _ = slot.set(report); }
+        }
+    }
+    Ok(free)
+}
+
+fn spawn_move_space_check(ctx: &egui::Context,
+    read: impl FnOnce(&dyn Fn() -> bool) -> SpaceResult + Send + 'static,
 ) -> SpaceProbe {
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unavailable = SpaceProbe::Ready(Err(StorageError::SpaceUnknown));
     let Some(permit) = ProbePermit::acquire(&ACTIVE) else { return unavailable };
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     let slot = SpaceSlot::default();
-    let (pending, copy, path, game, ctx) = (
-        std::sync::Arc::downgrade(&slot),
-        selection.clone(),
-        dest.to_path_buf(),
-        g.clone(),
-        ctx.clone(),
-    );
-    if std::thread::Builder::new()
-        .spawn(move || {
-            if pending.strong_count() == 0 {
-                return;
-            }
-            let result = copy
-                .available(&game, &path)
-                .and_then(|free| validate_move_space(free, game.size_on_disk, same_mount));
-            let checked_at = std::time::Instant::now();
-            drop(permit);
-            if let Some(slot) = pending.upgrade() {
-                let _ = slot.set(SpaceSample { result, checked_at });
-                ctx.request_repaint();
-            }
-        })
-        .is_err()
-    {
-        return unavailable;
-    }
+    let pending = std::sync::Arc::downgrade(&slot);
+    let ctx = ctx.clone();
+    if std::thread::Builder::new().spawn(move || {
+        let alive = || pending.strong_count() != 0 && std::time::Instant::now() < deadline;
+        if !alive() { return; }
+        let result = read(&alive);
+        let checked_at = std::time::Instant::now();
+        drop(permit);
+        if let Some(slot) = pending.upgrade() {
+            let _ = slot.set(SpaceSample { result, checked_at });
+            ctx.request_repaint();
+        }
+    }).is_err() { return unavailable; }
     SpaceProbe::Checking { slot, deadline }
+}
+
+fn probe_space(
+    selection: &Selection, dest: &Path, g: &model::InstalledGame, same_mount: bool,
+    ctx: &egui::Context, final_check: Option<(ReviewedSpace, FinalReturn)>,
+    running: [Option<AppId>; 2],
+) -> SpaceProbe {
+    let (copy, path, game) = (selection.clone(), dest.to_path_buf(), g.clone());
+    spawn_move_space_check(ctx, move |alive| checked_move_space(
+        || copy.available(&game, &path).and_then(|free|
+            validate_move_space(free, game.size_on_disk, same_mount)),
+        final_check, alive,
+        || run_move_preflight(&game, &path, &running.into_iter().flatten().collect::<Vec<_>>(), same_mount)
+            .map(|report| report.available_bytes),
+    ))
 }
 
 // The cache result is informational. Drop our strong reference on timeout
@@ -808,6 +838,7 @@ pub(super) struct StartMoveReview {
     space: SpaceProbe,
     shader_cache: ShaderProbe,
     confirming: Option<ReviewedSpace>,
+    final_receipt: Option<FinalSlot>,
     presented_space_action: Option<PresentedSpaceAction>,
     presented_layout: Option<MoveReviewLayout>,
 }
@@ -832,8 +863,21 @@ impl StartMoveReview {
             next = Some(next.map_or(delay, |old| old.min(delay)));
         });
         if self.space.expired() { self.confirming = None; }
+        if self.confirming.is_none() { self.final_receipt = None; }
         if let Some(delay) = next { wake(delay); }
         result
+    }
+
+    fn recheck_with(&mut self, start: impl FnOnce(&Self, Option<(ReviewedSpace, FinalReturn)>) -> SpaceProbe) {
+        self.confirming = self.space.ready_capacity();
+        self.final_receipt = self.confirming.map(|_| FinalSlot::default());
+        let proof = self.confirming.zip(self.final_receipt.as_ref().map(std::sync::Arc::downgrade));
+        self.space = start(self, proof);
+    }
+
+    fn recheck(&mut self, game: &model::InstalledGame, ctx: &egui::Context, running: [Option<AppId>; 2]) {
+        self.recheck_with(|r, proof| probe_space(&r.selection, &r.destination, game, r.same_mount, ctx, proof, running));
+        ctx.request_repaint();
     }
 
     fn observe_shader_cache(&mut self, game: &model::InstalledGame, ctx: &egui::Context,
@@ -991,22 +1035,24 @@ fn final_capacity_matches(expected: Option<u64>, available: u64) -> bool {
     available != 0 && expected == Some(available)
 }
 
-fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
-    g: &model::InstalledGame, r: StartMoveReview, visit: Visit, input: Option<&Input>,
-) {
-    let changed = || t!("Storage or session changed. Review the move again.").to_string();
-    if !r.follows_inventory(visit, g, f.app.local_rev) {
-        show_move_failure(bp, ctx, f, &r, visit, t!("Storage changed"), changed());
-        return;
-    }
-    if !r.consent_current(std::time::Instant::now()) {
-        show_move_failure(bp, ctx, f, &r, visit, t!("Recheck storage"), expired_space_label().into());
-        return;
-    }
-    let running_apps: Vec<AppId> = f.app.state.playing.into_iter().chain(f.app.state.launching).collect();
-    match run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
-        Err(reason) => {
-            let short = match &reason {
+#[allow(clippy::too_many_arguments)]
+fn consume_reviewed_move(r: &mut StartMoveReview, g: &model::InstalledGame, visit: Visit,
+    revision: u64, authenticated: bool, input: Option<&Input>,
+    capture: impl FnOnce(&Path, &Path) -> Result<Selection, StorageError>,
+    enqueue: impl FnOnce(&StartMoveReview) -> bool,
+) -> Result<(), (&'static str, String)> {
+    let changed = || (t!("Storage changed"), t!("Storage or session changed. Review the move again.").to_string());
+    let expired = || (t!("Recheck storage"), expired_space_label().to_string());
+    // Taking the mailbox is one-shot, including on refusal. No result from
+    // this click can stand in for a later click on the same pair of paths.
+    let mailbox = r.final_receipt.take().ok_or_else(changed)?;
+    if !authenticated || !r.follows_inventory(visit, g, revision)
+        || capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) { return Err(changed()); }
+    if !r.consent_current(std::time::Instant::now()) { return Err(expired()); }
+    match mailbox.get() {
+        None => return Err(changed()),
+        Some(Err(reason)) => {
+            let short = match reason {
                 MovePreflightError::GameRunning { .. } => t!("Busy"),
                 MovePreflightError::TargetUnmounted(_) | MovePreflightError::SourceUnavailable(_) =>
                     t!("Drive unavailable"),
@@ -1015,36 +1061,36 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
                     t!("Recheck storage"),
                 _ => t!("Unavailable"),
             };
-            show_move_failure(bp, ctx, f, &r, visit, short, move_preflight_message(reason, &g.library, &r.destination));
-            return;
+            return Err((short, move_preflight_message(reason.clone(), &g.library, &r.destination)));
         }
-        Ok(report) if !final_capacity_matches(r.confirming.map(|capacity| capacity.bytes), report.available_bytes)
-            || !authenticated_move(f)
-            || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) =>
-        {
-            show_move_failure(bp, ctx, f, &r, visit, t!("Storage changed"), changed());
-            return;
-        }
-        Ok(_) => {}
+        Some(Ok(available)) if !final_capacity_matches(r.confirming.map(|c| c.bytes), *available)
+            || !final_capacity_matches(r.space.ready_capacity().map(|c| c.bytes), *available) =>
+            return Err(changed()),
+        Some(Ok(_)) => {}
     }
-    // Preserve the reviewed paths, mount snapshot and wake stamp all the way
-    // to the existing scoped actor. Queue admission isn't a product receipt.
-    let expired = std::cell::Cell::new(false);
+    let lost_consent = std::cell::Cell::new(false);
     match enqueue_confirmed_move(input, visit.wake, || {
-        if !r.consent_current(std::time::Instant::now()) {
-            expired.set(true);
-            return false;
-        }
-        f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination.clone(), r.selection.clone())
+        if !r.consent_current(std::time::Instant::now()) { lost_consent.set(true); return false; }
+        enqueue(r)
     }) {
+        Ok(()) => Ok(()),
+        Err(_) if lost_consent.get() => Err(expired()),
+        Err(MoveEnqueueError::InputChanged) => Err(changed()),
+        Err(MoveEnqueueError::TransportUnavailable) => Err((t!("Unavailable"),
+            t!("The request could not be sent. Review the changes and try again.").into())),
+    }
+}
+
+fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
+    g: &model::InstalledGame, mut r: StartMoveReview, visit: Visit, input: Option<&Input>,
+) {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    match consume_reviewed_move(&mut r, g, visit, f.app.local_rev, authenticated_move(f),
+        input, Selection::capture, |review| f.app.client.try_enqueue_reviewed_move(
+            g.clone(), review.destination.clone(), review.selection.clone()),
+    ) {
         Ok(()) => bp.focus.current = Some(Id::unique(("bp-manage-fav", g.app_id))),
-        Err(_) if expired.get() => show_move_failure(bp, ctx, f, &r, visit,
-            t!("Recheck storage"), expired_space_label().into()),
-        Err(MoveEnqueueError::InputChanged) => show_move_failure(bp, ctx, f, &r, visit,
-            t!("Storage changed"), changed()),
-        Err(MoveEnqueueError::TransportUnavailable) => show_move_failure(bp, ctx, f, &r, visit,
-            t!("Unavailable"),
-            t!("The request could not be sent. Review the changes and try again.").into()),
+        Err((short, reason)) => show_move_failure(bp, ctx, f, &r, visit, short, reason),
     }
 }
 
@@ -2706,20 +2752,46 @@ fn render_d01_move_modal(
     visit: Visit,
     input: Option<Input>,
 ) {
+    let action = paint_d01_move_review(bp, ui, g, &mut r, next, visit,
+        f.view, f.s, f.stick_scroll, &f.app.local.libraries);
+    match action {
+        D01ReviewAction::Close => {}
+        D01ReviewAction::Cancel => {
+            bp.manage.review = Some(Review::Start(r));
+            bp.cancel_move_review();
+            ui.ctx().request_repaint();
+        }
+        D01ReviewAction::Reject(short, reason) => show_move_failure(bp, ui.ctx(), f, &r, visit, short, reason),
+        D01ReviewAction::Dispatch => dispatch_reviewed_move(bp, ui.ctx(), f, g, r, visit, input.as_ref()),
+        action => {
+            if matches!(action, D01ReviewAction::Recheck) {
+                r.recheck(g, ui.ctx(), [f.app.state.playing, f.app.state.launching]);
+            }
+            if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() { r.visit = visit; }
+            bp.manage.review = Some(Review::Start(r));
+        }
+    }
+}
+
+enum D01ReviewAction { Keep, Close, Cancel, Reject(&'static str, String), Dispatch, Recheck }
+
+#[allow(clippy::too_many_arguments)]
+fn paint_d01_move_review(bp: &mut BigPicture, ui: &mut Ui, g: &model::InstalledGame,
+    r: &mut StartMoveReview, next: Option<Id>, visit: Visit, available: Rect, s: f32,
+    stick_scroll: f32, libraries: &[PathBuf],
+) -> D01ReviewAction {
     use super::super::steam_skin::SpPalette;
     use super::super::steam_ui::modals::zoo;
 
-    let s = f.s;
     let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
-    let view = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let view = available.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     if !view.is_finite() || !view.is_positive() {
         if current {
             r.presented_layout = None;
             r.presented_space_action = None;
             r.confirming = None;
         }
-        bp.manage.review = Some(Review::Start(r));
-        return;
+        return D01ReviewAction::Keep;
     }
     let layout = MoveReviewLayout::new(view, s);
     if current && r.presented_layout != Some(layout) {
@@ -2728,17 +2800,19 @@ fn render_d01_move_modal(
         r.confirming = None;
     }
     let Some(folder) = g.install_dir.file_name() else {
-        return;
+        return D01ReviewAction::Close;
     };
     let target = r.destination.join("steamapps/common").join(folder);
-    let drive_labels = inventory_move_drive_labels(&f.app.local.libraries,&g.library,
+    let drive_labels = inventory_move_drive_labels(libraries,&g.library,
         &[g.library.clone(),r.destination.clone()]);
     let source_display = format!("{} · {}",drive_labels[0],g.install_dir.display());
     let target_display = format!("{} · {}",drive_labels[1],target.display());
     let now = std::time::Instant::now();
     let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
     let shader = r.observe_shader_cache(g, ui.ctx(), now);
-    let probe = probe.as_ref();
+    let live_probe = probe.as_ref();
+    let displayed = probe.or_else(|| r.confirming.map(|c| Ok(c.bytes)));
+    let probe = displayed.as_ref();
     let expired = r.space.expired();
     let cancel_id = r.button("cancel");
     let confirm_action = r.space.confirmation_action(r.confirming);
@@ -2768,7 +2842,7 @@ fn render_d01_move_modal(
         Some(Err(_)) => SpPalette::AMBER,
     };
     let row = |text, font, ink| move_review_row(ui, measure.width(), text, font, ink);
-    let heading = row(t!("Review move").to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS);
+    let heading = row(if r.confirming.is_some() && live_probe.is_none() { t!("Checking storage…") } else { t!("Review move") }.to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS);
     let mut rows = vec![
         row(t!("Move from {path}", path = source_display), w::font(17.5 * s), SpPalette::FIELD_LABEL),
         row(t!("Move to {path}", path = target_display), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
@@ -2838,7 +2912,7 @@ fn render_d01_move_modal(
     }
     let readable = move_space_action_readable(probe, pair_painted);
     let scrolling = paint_move_review_body(
-        ui, details, cancel_id.with("body"), rows, details_h, gap, f.stick_scroll,
+        ui, details, cancel_id.with("body"), rows, details_h, gap, stick_scroll,
         !fresh && current, fresh, &mut bp.manage.review_text_offset,
     );
 
@@ -2880,8 +2954,7 @@ fn render_d01_move_modal(
         s,
     ));
     if !current || ui.ctx().will_discard() {
-        bp.manage.review = Some(Review::Start(r));
-        return;
+        return D01ReviewAction::Keep;
     }
     let actionable_footer = !fresh && !scrolling && readable
         && confirm_hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|resp| resp.enabled());
@@ -2890,50 +2963,27 @@ fn render_d01_move_modal(
     let action_presented = observe_presented_space_action(
         &mut r.presented_space_action, confirm_action, visit.frame, confirm_rect, actionable_footer,
     );
-    if scrolling || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
+    if scrolling || (r.confirming.is_some() && !pair_painted)
+        || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
         r.confirming = None;
     }
     let cancel = !fresh && ((!scrolling && chrome.dismissed_outside)
         || cancel_hit.is_some_and(|hit| hit.activated));
-    let mut step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
-    if step == ReviewStep::Dispatch && !pair_painted {
+    let mut step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), live_probe);
+    if step == ReviewStep::Dispatch && (!pair_painted || !actionable_footer || !action_presented || !ui.is_visible()) {
         r.confirming = None;
         step = ReviewStep::Wait;
     }
     let rejected = review_step_refusal(step);
-    if step == ReviewStep::Cancel {
-        bp.manage.review = Some(Review::Start(r));
-        bp.cancel_move_review();
-        ui.ctx().request_repaint();
-    } else if let Some((short, message)) = rejected {
-        show_move_failure(bp, ui.ctx(), f, &r, visit, short, message);
-    } else if step == ReviewStep::Dispatch {
-        dispatch_reviewed_move(bp, ui.ctx(), f, g, r, visit, input.as_ref());
-    } else {
-        if matches!(probe, Some(Err(_))) {
-            r.confirming = None;
-        }
-        if !fresh
-            && !escaped
-            && !scrolling
-            && action_presented
-            && confirm_hit.is_some_and(|hit| hit.response.is_some()
-                && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
-            && probe.is_some()
-        {
-            r.confirming = r.space.ready_capacity();
-            r.space = probe_space(
-                &r.selection,
-                &r.destination,
-                g,
-                r.same_mount,
-                ui.ctx(),
-            );
-            ui.ctx().request_repaint();
-        }
-        r.visit = visit;
-        bp.manage.review = Some(Review::Start(r));
-    }
+    if step == ReviewStep::Cancel { return D01ReviewAction::Cancel; }
+    if let Some((short, message)) = rejected { return D01ReviewAction::Reject(short, message); }
+    if step == ReviewStep::Dispatch { return D01ReviewAction::Dispatch; }
+    if matches!(probe, Some(Err(_))) { r.confirming = None; }
+    if !fresh && !escaped && !scrolling && action_presented
+        && confirm_hit.is_some_and(|hit| hit.response.is_some()
+            && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
+        && live_probe.is_some()
+    { D01ReviewAction::Recheck } else { D01ReviewAction::Keep }
 }
 
 /// Top-level centered `D01` Move Folder confirmation modal for SteamGameMode.
@@ -3193,7 +3243,9 @@ pub(super) fn show(
         let row_h = (58.0 * s).max(44.0);
         let row_step = row_h + (8.0 * s).max(6.0);
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let probe = probe.as_ref();
+        let live_probe = probe.as_ref();
+        let displayed = probe.or_else(|| r.confirming.map(|c| Ok(c.bytes)));
+        let probe = displayed.as_ref();
         let expired = r.space.expired();
         let cancel_id = r.button("cancel");
         let confirm_action = r.space.confirmation_action(r.confirming);
@@ -3249,13 +3301,15 @@ pub(super) fn show(
                 && ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()).contains_rect(confirm_rect)
                 && confirm_hit.response.as_ref().is_some_and(|resp| resp.enabled()),
         );
-        if !confirm_hit.focused || confirm_hit.response.is_none() {
+        if !confirm_hit.focused || !confirm_hit.response.as_ref().is_some_and(|resp| resp.enabled())
+            || !ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()).contains_rect(confirm_rect) {
             r.confirming = None;
         }
         *y += row_step;
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
-        let step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
+        if r.confirming.is_some() && (!action_presented || !ui.is_visible()) { r.confirming = None; }
+        let step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), live_probe);
         let rejected = review_step_refusal(step);
         if step == ReviewStep::Cancel {
             bp.manage.review = Some(Review::Start(r));
@@ -3274,19 +3328,11 @@ pub(super) fn show(
             // Only a later, still-current UI visit can dispatch the command.
             if action_presented && confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
                 && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
-                && probe.is_some()
+                && live_probe.is_some()
             {
                 // A failed initial probe only offers a new check. Even if that
                 // succeeds, the newly visible capacity still needs confirmation.
-                r.confirming = r.space.ready_capacity();
-                r.space = probe_space(
-                    &r.selection,
-                    &r.destination,
-                    g,
-                    r.same_mount,
-                    ui.ctx(),
-                );
-                ui.ctx().request_repaint();
+                r.recheck(g, ui.ctx(), [f.app.state.playing, f.app.state.launching]);
             }
             r.visit = visit;
             bp.manage.review = Some(Review::Start(r));
@@ -3477,12 +3523,13 @@ pub(super) fn show(
             // Use the full copy budget unless both reviewed steamapps directories
             // share a kernel mount and device (not merely equal mountpoint strings).
             let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
-            let space = probe_space(&selection, &dest, g, same_mount, ui.ctx());
+            let space = probe_space(&selection, &dest, g, same_mount, ui.ctx(), None, [None; 2]);
             // Defer the independent optional scan until the first successful
             // capacity receipt is visible. Recheck never restarts that scan.
             let shader_cache = ShaderProbe::Deferred;
             let review = StartMoveReview {
                 space,
+                final_receipt: None,
                 shader_cache,
                 confirming: None,
                 presented_space_action: None,
@@ -3687,7 +3734,7 @@ fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
     let review = StartMoveReview { visit, inventory: 27, opened_frame: visit.frame,
         copy: ReviewedCopy::new(&game), destination: path.to_owned(), selection: select(20),
         same_mount: false, space: SpaceProbe::Ready(Ok(capacity)),
-        shader_cache: ShaderProbe::default(), confirming: Some(capacity), presented_space_action: None, presented_layout: None };
+        shader_cache: ShaderProbe::default(), final_receipt: None, confirming: Some(capacity), presented_space_action: None, presented_layout: None };
     let painted = Visit { frame: visit.frame + 1, ..visit };
     assert!(review.consent_current(now));
     assert!(review.follows_inventory(painted, &game, 27));
@@ -4608,7 +4655,7 @@ fn move_review_names_same_visit_destination_changes_before_admission() {
         visit, inventory: 12, opened_frame: visit.frame, copy: ReviewedCopy::new(&game),
         destination: requested.into(), selection: select(20), same_mount: false,
         space: SpaceProbe::Ready(Ok(cap)), shader_cache: ShaderProbe::default(),
-        confirming: Some(cap), presented_space_action: None, presented_layout: None,
+        final_receipt: None, confirming: Some(cap), presented_space_action: None, presented_layout: None,
     };
     let good = local::LocalState { libraries: vec![game.library.clone(), requested.into()], ..Default::default() };
     let sibling = model::InstalledGame {
@@ -5314,7 +5361,7 @@ fn w53_m28w_move_same_mount_insufficient_removal_and_cancel_report_change() {
         same_mount: true,
         space: SpaceProbe::Ready(Ok(cap)),
         shader_cache: ShaderProbe::default(),
-        confirming: Some(cap),
+        final_receipt: None, confirming: Some(cap),
         presented_space_action: None,
         presented_layout: None,
     };
@@ -5328,4 +5375,142 @@ fn w53_m28w_move_same_mount_insufficient_removal_and_cancel_report_change() {
     // Phase advanced during stop confirmation:
     assert!(!stop_confirmed(true, false, 11, 10, MovePhase::Copying, MovePhase::CopiedSourceRetained));
     assert!(!stop_confirmed(true, false, 11, 10, MovePhase::CopiedSourceRetained, MovePhase::CancelledSourceRetained));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_move_final_preflight_blocked_frame_keeps_cancel_live() {
+    use std::sync::{Arc, mpsc};
+
+    fn volume(path: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": path,
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+    fn selected(target_mount: u64) -> Selection {
+        Selection::selected(volume("/fixture/source", 1), volume("/fixture/target", target_mount)).unwrap()
+    }
+    let game = model::InstalledGame {
+        app_id: 91, name: "Fixture".into(), library: "/fixture/source".into(),
+        install_dir: "/fixture/source/steamapps/common/Fixture".into(), size_on_disk: 4_096,
+        last_updated: Some(10), last_update_bytes: None, last_played: None, playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let make = |visit: Visit| {
+        let cap = ReviewedSpace { bytes: 5_000_000_000, valid_until: std::time::Instant::now() + SPACE_REVIEW_TTL };
+        StartMoveReview { visit, inventory: 12, opened_frame: visit.frame, copy: ReviewedCopy::new(&game),
+            destination: "/fixture/target".into(), selection: selected(2), same_mount: false,
+            space: SpaceProbe::Ready(Ok(cap)), shader_cache: ShaderProbe::Unavailable,
+            confirming: None, final_receipt: None, presented_space_action: None, presented_layout: None }
+    };
+
+    // Use the production modal, focus items, and checkout action. Only the
+    // filesystem read and the irreversible transport are synthetic.
+    fn paint(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        bp: &mut BigPicture, r: &mut StartMoveReview, game: &model::InstalledGame,
+        screen: Rect, press: bool, focus_confirm: bool,
+    ) -> D01ReviewAction {
+        let mut action = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let visit = Visit { frame: ctx.cumulative_frame_nr(), ..r.visit };
+            let view = screen.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+            if focus_confirm {
+                let id = r.confirm_button(r.space.confirmation_action(r.confirming)).with(MoveReviewLayout::new(view, 1.0));
+                bp.focus.current = Some(id);
+            }
+            bp.focus.begin(ui, None, press);
+            let result = paint_d01_move_review(bp, ui, game, r, None, visit, screen, 1.0, 0.0,
+                &[game.library.clone(), PathBuf::from("/fixture/target")]);
+            if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+                assert!(bp.focus.exists(r.button("cancel")), "real Cancel row must still be registered");
+                r.visit = visit;
+                action = Some(result);
+            }
+        });
+        textures.finish(&mut out);
+        action.expect("live non-discarded modal paint")
+    }
+
+    for dpr in [1.0, 1.5] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(dpr);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0/dpr, 1080.0/dpr));
+        let visit = Visit { frame: 0, ..w39_example_visit() };
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(game.app_id));
+        bp.manage.app_id = Some(game.app_id);
+        bp.page_since = visit.page;
+        bp.page_focus_epoch = visit.epoch;
+        let mut r = make(visit);
+        for _ in 0..3 { assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut r, &game, screen, false, true), D01ReviewAction::Keep)); }
+        assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut r, &game, screen, true, true), D01ReviewAction::Recheck));
+
+        let (entered, wait_for_entry) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (completed, wait_for_result) = mpsc::channel();
+        let foreground = std::thread::current().id();
+        r.recheck_with(|_, proof| spawn_move_space_check(&ctx, move |alive| {
+            let free = proof.as_ref().unwrap().0.bytes;
+            let result = checked_move_space(|| Ok(free), proof, alive, || {
+                assert_ne!(std::thread::current().id(), foreground);
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(free)
+            });
+            completed.send(()).unwrap();
+            result
+        }));
+        wait_for_entry.recv().expect("bounded worker entered injected final probe");
+        let stale = Arc::downgrade(r.final_receipt.as_ref().unwrap());
+        for _ in 0..3 {
+            assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut r, &game, screen, false, true), D01ReviewAction::Keep));
+            assert!(r.confirming.is_some() && r.final_receipt.as_ref().unwrap().get().is_none());
+        }
+        let origin = r.origin();
+        bp.manage.review = Some(Review::Start(r));
+        assert!(bp.cancel_move_review(), "the real controller Back handler wins while the disk is blocked");
+        assert_eq!(bp.manage.next_focus, Some(origin));
+        let new_visit = Visit { frame: ctx.cumulative_frame_nr(), epoch: visit.epoch + 1, ..visit };
+        let mut fresh = make(new_visit);
+        bp.page_focus_epoch = new_visit.epoch;
+        release.send(()).unwrap();
+        wait_for_result.recv().unwrap();
+        assert!(stale.upgrade().is_none());
+        assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut fresh, &game, screen, false, false), D01ReviewAction::Keep));
+        assert!(fresh.confirming.is_none() && fresh.final_receipt.is_none());
+
+        // A new visit requires a fresh displayed and activated choice. A
+        // same-ticket full reply commits once; repeat has no mailbox.
+        for _ in 0..2 { let _ = paint(&ctx, &mut textures, &mut bp, &mut fresh, &game, screen, false, true); }
+        assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut fresh, &game, screen, true, true), D01ReviewAction::Recheck));
+        let ready = |r: &mut StartMoveReview, capacity_drop: u64| {
+            r.recheck_with(|_, proof| {
+                let expected = proof.as_ref().unwrap().0;
+                let free = checked_move_space(|| Ok(expected.bytes), proof, || true, || Ok(expected.bytes - capacity_drop)).unwrap();
+                SpaceProbe::Ready(Ok(ReviewedSpace { bytes: free, ..expected }))
+            });
+        };
+        ready(&mut fresh, 0);
+        assert!(matches!(paint(&ctx, &mut textures, &mut bp, &mut fresh, &game, screen, false, true), D01ReviewAction::Dispatch));
+        let current = fresh.visit;
+        let count = std::cell::Cell::new(0);
+        let send = |_: &StartMoveReview| { count.set(count.get()+1); true };
+        assert!(consume_reviewed_move(&mut fresh, &game, current, 12, true, None, |_,_| Ok(selected(2)), send).is_ok());
+        assert!(consume_reviewed_move(&mut fresh, &game, current, 12, true, None, |_,_| Ok(selected(2)), send).is_err());
+        for (cap_drop, mount, expire, rev, login) in [
+            (1, 2, false, 12, current.login_epoch), (0, 3, false, 12, current.login_epoch),
+            (0, 2, true, 12, current.login_epoch), (0, 2, false, 13, current.login_epoch),
+            (0, 2, false, 12, current.login_epoch + 1),
+        ] {
+            let mut changed = make(current);
+            ready(&mut changed, cap_drop);
+            if expire { changed.confirming.as_mut().unwrap().valid_until = std::time::Instant::now(); }
+            assert!(consume_reviewed_move(&mut changed, &game, Visit { login_epoch: login, ..current },
+                rev, true, None, |_,_| Ok(selected(mount)), send).is_err());
+        }
+        assert_eq!(count.get(), 1);
+    }
 }
