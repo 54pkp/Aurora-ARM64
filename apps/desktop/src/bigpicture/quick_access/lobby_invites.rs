@@ -118,18 +118,36 @@ impl Stage {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Navigation { pub focus: Id, pub scroll: f32 }
+#[derive(Clone, Copy)]
+struct ChoiceFocus { candidate: SteamId, scroll: f32, visible: bool }
+
+fn retain_choice_scroll(rect: Rect, clip: Rect, scroll: f32) -> Option<f32> {
+    if !rect.is_finite() || !clip.is_finite() || !rect.is_positive()
+        || !clip.is_positive() || rect.height() > clip.height()
+        || rect.left() < clip.left() || rect.right() > clip.right() {
+        return None;
+    }
+    let delta = if rect.top() < clip.top() { rect.top() - clip.top() }
+        else if rect.bottom() > clip.bottom() { rect.bottom() - clip.bottom() }
+        else { return None; };
+    let next = safe_scroll(scroll + delta);
+    (next != scroll).then_some(next)
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     scope: Option<Scope>, stage: Stage, filter: Filter, presented: Presented,
     serial: u64, root_scroll: f32, list_scroll: f32,
     pending_nav: Option<Navigation>,
     lost_room: Option<Scope>, // display-only, never a review or authority
+    choice_focus: Option<ChoiceFocus>,
 }
 impl Picker {
     pub(super) fn is_open(&self) -> bool { !matches!(self.stage, Stage::Closed) }
     fn change(&mut self) {
         self.presented = Presented::default();
         self.pending_nav = None;
+        self.choice_focus = None;
         self.serial = self.serial.wrapping_add(1).max(1);
     }
     pub(super) fn retire(&mut self) -> bool {
@@ -344,6 +362,21 @@ impl Picker {
         if real&&let Some(changed)=self.update(state,ctx,candidates){
             activity::retire_lobby_contact(rows.ui);nav=Some(changed);
         }
+        // The default focus reconciler may choose an adjacent row. An exact
+        // invite candidate that disappeared must instead return to its filter.
+        // Do this before painting, so an old A/touch cannot act on the fallback.
+        let old_choice = self.choice_focus.filter(|prior| rows.focus.current
+            == Some(activity::lobby_action_id(Action::Choose(prior.candidate))));
+        if real && rows.active && nav.is_none() && matches!(self.stage, Stage::Choose)
+            && let Some(old) = old_choice
+            && self.recipient(state, candidates, old.candidate).is_none()
+        {
+            self.change();
+            activity::retire_lobby_contact(rows.ui);
+            nav = Some(Navigation { focus: activity::lobby_action_id(
+                if self.filter == Filter::Online { Action::Online } else { Action::Favorites }),
+                scroll: 0.0 });
+        }
         let before=self.is_open();
         let model=self.model(state,candidates,game);
         let painted=activity::draw_lobby_rows(rows.ui,rows.focus,rows.clip,rows.span,rows.y,rows.s,
@@ -360,6 +393,29 @@ impl Picker {
                 }else{Action::Back};
                 target.focus=activity::lobby_action_id(fallback);target.scroll=0.0;
             }
+        }
+        if real && rows.active && matches!(self.stage, Stage::Choose) {
+            let remembered = old_choice.filter(|prior| rows.focus.exists(
+                activity::lobby_action_id(Action::Choose(prior.candidate))));
+            if nav.is_none() && admit
+                && let Some(prior) = remembered.filter(|p| p.visible && p.scroll == scroll)
+                && let Some((rect, _)) = rows.focus.focused()
+                && let Some(scroll) = retain_choice_scroll(rect, rows.clip.intersect(rows.ui.clip_rect()), scroll)
+            {
+                self.presented = Presented::default();
+                activity::retire_lobby_contact(rows.ui);
+                nav = Some(Navigation { focus: activity::lobby_action_id(
+                    Action::Choose(prior.candidate)), scroll });
+            }
+            self.choice_focus = if nav.is_none() {
+                painted.visible.iter().find_map(|(action, _)| {
+                    let Action::Choose(candidate) = *action else { return None; };
+                    (rows.focus.current == Some(activity::lobby_action_id(*action)))
+                        .then_some(ChoiceFocus { candidate, scroll, visible: true })
+                }).or_else(|| remembered.map(|p| ChoiceFocus {
+                    visible: false, scroll, ..p
+                }))
+            } else { None };
         }
         if real&&nav.is_none(){
             let focus=painted.visible.iter().find(|(action,_)|
@@ -441,6 +497,17 @@ mod tests{
         assert_eq!(next(Some(b),Some(b),true,false,true),Some(b));
         assert_eq!(next(Some(a),Some(a),true,false,true),None);
     }
+    #[test]
+    fn m24k_visible_invite_anchor_reveals_only_same_row_and_never_chases_oversize() {
+        let clip = Rect::from_min_size(pos2(5.0, 10.0), vec2(300.0, 200.0));
+        let row = Rect::from_min_size(pos2(5.0, 65.0), vec2(300.0, 50.0));
+        assert_eq!(retain_choice_scroll(row, clip, 350.0), None);
+        assert_eq!(retain_choice_scroll(row.translate(vec2(0.0, 120.0)), clip, 350.0), Some(375.0));
+        assert_eq!(retain_choice_scroll(row.translate(vec2(0.0, -80.0)), clip, 350.0), Some(325.0));
+        let reflow = Rect::from_min_size(row.min, vec2(300.0, 220.0));
+        assert_eq!(retain_choice_scroll(reflow, clip, 350.0), None);
+    }
+
     #[test]
     fn w52_native_lobby_retired_room_reason_is_current_display_only() {
         let visit=Visit{drawer:1,visit:2,page:3,login:4,game_instance:5,wake:6,viewport:ViewportId::ROOT};

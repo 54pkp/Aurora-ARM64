@@ -794,6 +794,60 @@ fn move_selected_source(ticket: &client::odin_storage::MoveTicket,
         && at_source.next().is_none()
 }
 
+// A terminal receipt is historical; completion belongs to its exact
+// installed destination, failure/cancellation to its exact original source.
+// A missing/replaced mount can offer inspection, not current success.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveTerminalScope { Hidden, Current, CheckOriginal }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn terminal_move_scope(phase: local::manage::MovePhase, source: bool, destination: bool,
+    mounts: bool) -> MoveTerminalScope {
+    use local::manage::MovePhase::*;
+    match phase {
+        Completed if destination && mounts => MoveTerminalScope::Current,
+        Failed | Cancelled | CancelledSourceRetained if source && mounts => MoveTerminalScope::Current,
+        Failed | CancelledSourceRetained if source => MoveTerminalScope::CheckOriginal,
+        _ => MoveTerminalScope::Hidden,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_selected_destination(ticket: &client::odin_storage::MoveTicket,
+    selected: Option<&model::InstalledGame>, installations: &[model::InstalledGame]) -> bool {
+    let Some(folder) = ticket.source_path().file_name() else { return false };
+    let library = ticket.selection().destination_requested();
+    let target = library.join("steamapps/common").join(folder);
+    let matches = |game: &model::InstalledGame| {
+        if game.app_id != ticket.app() || game.library.as_path() != library
+            || game.install_dir != target { return false; }
+        // Moving does not create a different installation identity. Compare the
+        // remaining original fingerprint without relaxing the selected path.
+        let mut original = game.clone();
+        original.library = ticket.source_library().to_path_buf();
+        original.install_dir = ticket.source_path().to_path_buf();
+        ticket.matches_source(&original)
+    };
+    let mut at_target = installations.iter().filter(|game| game.install_dir == target);
+    selected.is_some_and(matches) && at_target.next().is_some_and(matches) && at_target.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_terminal_only_current_target_can_show_success_or_prior_failure() {
+    use local::manage::MovePhase::*;
+    use MoveTerminalScope::*;
+    assert_eq!(terminal_move_scope(Completed, false, true, true), Current);
+    assert_eq!(terminal_move_scope(Completed, true, false, true), Hidden);
+    assert_eq!(terminal_move_scope(Completed, false, true, false), Hidden);
+    assert_eq!(terminal_move_scope(Failed, true, false, true), Current);
+    assert_eq!(terminal_move_scope(Failed, true, false, false), CheckOriginal);
+    assert_eq!(terminal_move_scope(Failed, false, true, true), Hidden);
+    assert_eq!(terminal_move_scope(CancelledSourceRetained, true, false, false), CheckOriginal);
+    assert_eq!(terminal_move_scope(Copying, true, true, true), Hidden);
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn move_phase_label(phase: local::manage::MovePhase) -> &'static str {
     use i18n::t;
@@ -898,7 +952,7 @@ fn w47_move_status_keeps_a_long_original_copy_distinct() {
     );
 }
 
-fn transfer_status_galley(p: &egui::Painter, text: &str, font: egui::FontId, width: f32)
+pub(super) fn transfer_status_galley(p: &egui::Painter, text: &str, font: egui::FontId, width: f32)
     -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
         egui::Color32::PLACEHOLDER, width.max(1.0));
@@ -976,6 +1030,17 @@ pub(super) fn show(
         && !f.app.demo && !state.download_held(id) && queue_index.is_none())
         .then(|| scoped_worker_transfer(state.steam_id, state.launch_epoch, id,
             state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
+    let selected_copy = bp.installation(f.app, id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let terminal_scope = scoped_move.filter(|snapshot|
+        move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal)
+        .map_or(MoveTerminalScope::Hidden, |snapshot| {
+            let ticket = &snapshot.ticket;
+            terminal_move_scope(snapshot.phase,
+                move_selected_source(ticket, selected_copy, &f.app.local.installations),
+                move_selected_destination(ticket, selected_copy, &f.app.local.installations),
+                super::move_ui::move_mounts_observed(f, ticket))
+        });
     let summary = Summary::read(
         storage,
         download,
@@ -986,7 +1051,7 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.or_else(|| {
         let snapshot = scoped_move?;
-        (move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal)
+        (terminal_scope != MoveTerminalScope::Hidden)
             .then(|| Summary::MoveTerminal(snapshot.phase, snapshot.storage_failure()))
     });
     let Some(summary) = summary else {
@@ -1003,7 +1068,6 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.with_move_storage(move_mounts_verified);
 
-    let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let missing_choice = bp.slot.active(id) && selected_copy.is_none();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1118,19 +1182,16 @@ pub(super) fn show(
         let destination = ticket.selection().destination_requested();
         if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt) {
             text = move_status_for_copy(text, ticket.source_path(), destination);
-        } else if move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal {
+        } else if matches!(summary, Summary::MoveTerminal(..)) {
             let phase = move_phase_label(snapshot.phase);
             let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
-            let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
-            let result = move_status_for_copy(label, ticket.source_path(), destination);
-            if matches!(summary, Summary::MoveTerminal(..)) {
-                text = result;
-            } else if matches!(summary, Summary::Incomplete) && same_copy {
-                // A retained failure belongs to Downloads, not the newer or
-                // separately scoped Move receipt. Keep both reasons visible.
-                text = format!("{result}\n{}\n{text}", t!("The last download did not finish."));
-            }
+            let label = if terminal_scope == MoveTerminalScope::CheckOriginal {
+                format!("{}\n{detail}", t!("Move status pending. Check both libraries."))
+            } else if detail == phase { detail } else { format!("{phase}\n{detail}") };
+            text = move_status_for_copy(label, ticket.source_path(), destination);
         }
+        // A new download/verify failure owns its own summary. Never append
+        // an earlier move's success, reason, or source/destination paths.
     }
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -1188,6 +1249,26 @@ pub(super) fn show(
         {
             return true;
         }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(summary, Summary::MoveTerminal(local::manage::MovePhase::Failed
+        | local::manage::MovePhase::CancelledSourceRetained, _)) {
+        // Navigation only, never a new move or automatic retry. Transfer
+        // focus from the exact vanished Stop row, consuming its old press.
+        if let Some(snapshot) = scoped_move
+            && bp.focus.current == Some(super::move_ui::stop_row_id(&snapshot.ticket))
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && can_act(bp, ui, f, id)
+        {
+            let key = egui::Id::unique(("manage-recovery-storage", state.steam_id, id));
+            bp.preferred = Some(key);
+            bp.focus.redirect_direction(key);
+            bp.focus.take_press();
+            bp.focus.pause_frame();
+            ui.scroll_to_rect(Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0))), None);
+            ui.ctx().request_repaint();
+        }
+        return storage_row(bp, ui, f, id, y, width);
     }
     if !summary.opens_downloads() {
         return false;
@@ -1814,6 +1895,21 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
             let revealed = row.translate(vec2(0.0, -row.height()));
             assert!(transfer_row_activated(true, clip, revealed));
             assert!(!transfer_row_activated(false, clip, revealed));
+            // The same production galley also lays out long failed move
+            // source/target descriptions and Retry's unbroken selected path.
+            let error = format!("{}\n{path}\n{}", move_terminal_label(
+                local::manage::MovePhase::Failed, Some(local::odin_storage::StorageError::Insufficient {
+                    required: u64::MAX, available: 1,
+                })), path.repeat(2));
+            let failure = transfer_status_galley(ui.painter(), &error, FontId::proportional(21.0 * scale), width);
+            let retry = transfer_status_galley(ui.painter(), &path, FontId::proportional(18.0 * scale), width);
+            assert!(!failure.elided && failure.rows.len() > text.rows.len());
+            assert!(!retry.elided && retry.rows.len() > 1);
+            let failure_row = Rect::from_min_size(pos2(origin.x,
+                origin.y + failure.size().y + 12.0 * scale), row.size());
+            assert!(failure_row.top() >= origin.y + failure.size().y);
+            let partial = Rect::from_min_max(failure_row.min, pos2(failure_row.right(), failure_row.center().y));
+            assert!(!transfer_row_activated(true, partial, failure_row));
         }
     });
     frame.textures_delta.clear();
@@ -1896,6 +1992,19 @@ mod w52_receipt_tests {
         let same_path_new_device=Selection::selected(volume("/fixture/source",10),volume("/fixture/target",21)).unwrap();
         let replaced=MoveTicket::new(10,3,42,9,same_path_new_device,&source);
         let rows=[source.clone(),other.clone()];
+        let destination = model::InstalledGame {
+            library: "/fixture/target".into(),
+            install_dir: "/fixture/target/steamapps/common/Title".into(),
+            ..source.clone()
+        };
+        let changed_destination = model::InstalledGame {last_updated:Some(2), ..destination.clone()};
+        let published = [destination.clone(), other.clone()];
+        assert!(move_selected_destination(&ticket, Some(&destination), &published));
+        assert!(!move_selected_destination(&ticket, Some(&other), &published));
+        assert!(!move_selected_destination(&ticket, Some(&source), &published));
+        assert!(!move_selected_destination(&ticket, Some(&destination), &[destination.clone(), destination.clone()]));
+        assert!(!move_selected_destination(&ticket, Some(&changed_destination), &[changed_destination.clone()]));
+        assert!(!move_selected_destination(&ticket, Some(&destination), &[changed_destination]));
         assert!(move_selected_source(&ticket,Some(&source),&rows));
         assert!(!move_selected_source(&ticket,Some(&other),&rows));
         assert!(!move_selected_source(&ticket,None,&rows));

@@ -12,7 +12,8 @@ pub(super) fn controller_picker_reflow(view: [f32; 2], scale: f32, row_height: f
     widest_label: f32, rows_including_cancel: usize, text_percent: u8) -> bool {
     let [width, height] = view;
     if text_percent > 100 || ![width, height, scale, row_height].into_iter()
-        .all(|n| n.is_finite() && n > 0.0) || !widest_label.is_finite() {
+        .all(|n| n.is_finite() && n > 0.0) || !widest_label.is_finite()
+        || widest_label < 0.0 || rows_including_cancel < 2 {
         return true;
     }
     // Same 14 CSS px side pads, 22 px checked-value space, and separator
@@ -278,6 +279,17 @@ mod tests {
         assert!(reflow([800.0, 235.0], 1.5, 72.0, 180.0, 4, 100));
         assert!(reflow([240.0, 720.0], 1.5, 72.0, 150.0, 4, 100));
         assert!(reflow([f32::NAN, 720.0], 1.0, 48.0, 90.0, 4, 100));
+        for scale in [0.85, 1.0, 1.25, 1.5] {
+            let row = 44.0_f32.max(48.0 * scale);
+            let width = 420.0 * scale + 32.0 * scale;
+            let height = 4.0 * row + (2.0 * scale).max(1.0) + 30.0 * scale;
+            // Include floating-point tolerance around the exact measured fit.
+            assert!(!reflow([width, height + 0.01], scale, row, 369.0 * scale, 4, 100));
+            assert!(reflow([width, height - 0.01], scale, row, 369.0 * scale, 4, 100));
+            assert!(reflow([width, height + 0.01], scale, row, 371.0 * scale, 4, 100));
+        }
+        assert!(reflow([1280.0, 720.0], 1.0, 48.0, -1.0, 4, 100));
+        assert!(reflow([1280.0, 720.0], 1.0, 48.0, 90.0, 1, 100));
     }
 
     #[test]

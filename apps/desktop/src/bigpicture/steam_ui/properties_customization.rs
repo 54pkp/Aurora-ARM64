@@ -397,7 +397,10 @@ fn sort_name_ime_cursor(painter: &egui::Painter, field: Rect, value: &str,
     let local_x = galley.pos_from_cursor(egui::text::CCursor::new(caret)).min.x.max(0.0);
     let overflow = (galley.size().x - field.width() + 6.0).max(0.0);
     let scroll = (local_x - field.width() * 0.7).clamp(0.0, overflow);
-    let x = (field.left() + local_x - scroll).clamp(field.left(), field.right());
+    let logical_x = (field.left() + local_x - scroll).clamp(field.left(), field.right());
+    // Candidate UI must follow the *painted* insertion stroke, including
+    // its one-point inset and the stroke-radius clamp at the field edges.
+    let x = (logical_x + 1.0).clamp(field.left() + 1.25, field.right() - 1.25);
     let height = galley.size().y.max(1.0).min(field.height());
     Rect::from_center_size(pos2(x, field.center().y), vec2(0.0, height))
 }
@@ -413,6 +416,7 @@ struct Editor {
     viewport: egui::ViewportId,
     invalid: bool,
     keyboard_shown: Option<PropertiesInputShown>,
+    first_clipped_frame: Option<u64>,
     native_ime: SortNameNativeIme,
 }
 
@@ -434,6 +438,7 @@ impl Editor {
             viewport,
             invalid: false,
             keyboard_shown: None,
+            first_clipped_frame: None,
             native_ime: SortNameNativeIme::default(),
         }
     }
@@ -448,6 +453,23 @@ impl Editor {
 
     fn caret_id(&self)->Id {
         field_id(self.scope).with(("sort-name-caret",self.opened))
+    }
+
+    // A single clipped layout frame can occur while the same owner reflows.
+    // It may retain the local draft, but never the keyboard or its old gesture.
+    // Two distinct clipped frames close the editor; layout passes
+    // in one frame are not separate observations.
+    fn observe_clip(&mut self, frame: u64, stable_pass: bool, fully_visible: bool) -> bool {
+        if !stable_pass {
+            return true;
+        }
+        if fully_visible {
+            self.first_clipped_frame = None;
+            return true;
+        }
+        self.keyboard_shown = None;
+        self.keyboard.discard_presses();
+        *self.first_clipped_frame.get_or_insert(frame) == frame
     }
 
     fn keyboard_ready(&mut self, geometry: Id, frame: u64, pointer: bool) -> bool {
@@ -778,14 +800,16 @@ pub(super) fn draw(
     let h = handle(&ctx);
     let mut slot = h.lock().unwrap_or_else(|e| e.into_inner());
     let old = slot.as_ref().map(|ed| (ed.scope, ed.opened));
-    let fully_visible =
-        complete_row_clip(l.field, clip) && complete_row_clip(l.field, ui.clip_rect());
+    let fully_visible = complete_row_clip(
+        l.field,
+        clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect()),
+    );
     let stable_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
-    let valid_editor = slot.as_ref().is_some_and(|ed| {
+    let valid_editor = slot.as_mut().is_some_and(|ed| {
         Some(ed.scope) == scope
             && ed.current(ed.scope, viewport, frame)
             && base.as_ref() == Some(&ed.base)
-            && (fully_visible || !stable_pass)
+            && ed.observe_clip(frame, stable_pass, fully_visible)
     });
     if old.is_some() && !valid_editor {
         *slot = None;
@@ -900,9 +924,9 @@ pub(super) fn draw(
         ));
         let touching = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()
             || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
-        let armed = ed.keyboard_ready(geometry, frame, touching)
-            && stable_pass
+        let armed = stable_pass
             && fully_visible
+            && ed.keyboard_ready(geometry, frame, touching)
             && bounds.is_positive()
             && !opened
             && frame > ed.opened
@@ -914,7 +938,7 @@ pub(super) fn draw(
         let native = if stable_pass {
             let event = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
             let (text, captured) = ed.native_ime.take(&ctx, armed);
-            if captured && event {
+            if armed && captured && event {
                 ed.keyboard.retire_for_physical_text();
                 ed.keyboard.reserve_physical_draft_frame(&ctx);
                 ed.native_commit_draft(&text);
@@ -1025,8 +1049,10 @@ pub(super) fn draw(
                     }
                 }
             }
-        } else if stable_pass && !opened && !fully_visible {
-            close = true;
+        } else if !fully_visible {
+            // A clipped frame owns no keyboard, caret gesture or platform
+            // IME location. Back still belongs to the same local draft visit.
+            ctx.request_repaint();
         } else {
             // Draw the opening keyboard on the first frame but accept no
             // opening edge. Its own settle/release guard remains intact.
@@ -1093,7 +1119,8 @@ pub(super) fn draw(
                 });
                 ed.native_ime.offered = Some(frame);
             }
-        } else if !close && !apply && !keyboard.is_some_and(|dock| dock.intersect(inner).is_positive()) {
+        } else if !close && !apply && fully_visible
+            && !keyboard.is_some_and(|dock| dock.intersect(inner).is_positive()) {
             // Opening animation or a transient clip may paint, but cannot
             // publish an IME location or a new caret gesture.
             osk::paint_single_line_field(
@@ -1312,6 +1339,33 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m24k_one_clipped_pass_keeps_local_draft_but_rearms_exact_input() {
+        let original = Id::new("original");
+        let resized = Id::new("resized");
+        let mut ed = ime_editor((7, 3, 42, 1, 0), "Before");
+        ed.native_commit_draft(" \u{4e2d}");
+        let draft = ed.draft.clone();
+        assert!(!ed.keyboard_ready(original, 1, false));
+        assert!(ed.keyboard_ready(original, 2, false));
+
+        assert!(ed.observe_clip(3, false, false));
+        assert!(ed.observe_clip(3, true, false));
+        assert!(ed.observe_clip(3, true, false));
+        assert!(ed.keyboard_shown.is_none());
+        assert_eq!(ed.draft, draft);
+        assert!(ed.observe_clip(4, true, true));
+        assert!(!ed.keyboard_ready(resized, 4, true));
+        assert!(!ed.keyboard_ready(resized, 5, true));
+        assert!(ed.keyboard_ready(resized, 6, false));
+        assert_eq!(ed.draft, draft);
+        assert_eq!(ed.base.name.as_deref(), Some("Before"));
+
+        assert!(ed.observe_clip(7, true, false));
+        assert!(ed.observe_clip(8, false, false));
+        assert!(!ed.observe_clip(8, true, false));
     }
 
     #[test]
@@ -1730,6 +1784,14 @@ mod tests {
                     let cursor = sort_name_ime_cursor(ui.painter(), inner, &text,
                         w::font(16.0 * scale), Color32::WHITE, at);
                     assert!(inner.contains_rect(cursor));
+                    let galley = ui.painter().layout_no_wrap(text.clone(),
+                        w::font(16.0 * scale), Color32::WHITE);
+                    let local = galley.pos_from_cursor(egui::text::CCursor::new(at)).min.x.max(0.0);
+                    let scroll = (local - inner.width() * 0.7)
+                        .clamp(0.0, (galley.size().x - inner.width() + 6.0).max(0.0));
+                    let logical = (inner.left() + local - scroll).clamp(inner.left(), inner.right());
+                    assert_eq!(cursor.center().x,
+                        (logical + 1.0).clamp(inner.left() + 1.25, inner.right() - 1.25));
                 }
                 assert!(editor_caret_area(inner, inner, Some(dock)));
                 assert!(!editor_caret_area(inner, inner.shrink(1.0), Some(dock)));
