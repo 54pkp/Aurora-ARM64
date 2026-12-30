@@ -3048,12 +3048,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 )
             })
             .map_or(s, |m| m.rail_scale);
-        let (rail, pane) = super::settings_paint::columns(
-            paint_layout.bar_rect,
+        let (rail, pane) = super::settings_paint::settings_chrome_columns(
+            ui.ctx(), paint_layout.bar_rect,
             super::settings_paint::rail_width(paint_layout.bar_rect.width(), rail_scale),
         );
         super::settings_paint::paint_columns(
-            &p.with_clip_rect(paint_layout.bar_rect),
+            &p.with_clip_rect(p.clip_rect().intersect(paint_layout.bar_rect)),
             rail,
             pane,
         );
