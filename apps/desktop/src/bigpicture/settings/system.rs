@@ -7438,6 +7438,7 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
         ),
         recording_storage_row(&cfg),
     ]);
+    super::SettingsPageLayout::append_recording_bindings(&mut out, f.app, viewer, cfg.mode != recording::RecordingMode::Off);
     #[cfg(target_os = "linux")]
     out.extend(recording_recovery_rows(bp, f, ctx));
     out

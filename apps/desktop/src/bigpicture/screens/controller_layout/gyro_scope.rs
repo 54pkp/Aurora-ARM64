@@ -145,6 +145,15 @@ fn can_write_choice(saved: ScopedAxisTuning, next: ScopedAxisTuning, caps: GyroE
         || (next.gyro_mode!=ScopedGyroMode::AsRightStick && next.gyro_stick_response!=saved.gyro_stick_response)){
         return false;
     }
+    // Off is an explicit neutral override: allow it even when the exact
+    // saved activation is no longer advertised by the current endpoint.
+    // Keep that user's dormant gate and the rest of the row unchanged;
+    // re-enabling output or changing a gate still requires live capability.
+    if selected_set && next.gyro_mode == ScopedGyroMode::Off
+        && next == (ScopedAxisTuning { gyro_mode: ScopedGyroMode::Off, ..saved })
+    {
+        return caps.output.allows(next.gyro_mode);
+    }
     caps.output.allows(next.gyro_mode) && next.gyro_gate.is_none_or(|gate|{
         selected_set && gate.valid() && caps.activation.for_mode(gate.activation)==GyroActivationCapability::Supported
     })
@@ -294,6 +303,81 @@ mod tests {
         assert_eq!(candidate(&rows, &gain(11)).unwrap().gyro_mouse_response.sensitivity_pct, Some(11));
         assert!(!rows.iter().any(|(label, _)| *label == gain(9)));
         assert_eq!(reopened.gyro_mouse_response.sensitivity_pct, Some(125)); // discarding proposals is Cancel
+    }
+
+    #[test]
+    fn m26j_scoped_settings_roundtrip_keeps_off_inheritance_and_neighbor_values_distinct() {
+        let app = 42;
+        let base = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"fixture","generation":1,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"fixture-source"},
+            "gyro_set_version": 1, "set": "Foot", "index": 0,
+        });
+        let mut drive = base.clone();
+        drive["set"] = "Drive".into();
+        drive["index"] = 1.into();
+        let mut scout = base.clone();
+        scout["set"] = "Scout".into();
+        scout["index"] = 2.into();
+
+        let inherit = ScopedAxisTuning::default();
+        let foot = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::Off,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::ButtonHold, button_mask: 0x100 }),
+            ..inherit
+        };
+        let vehicle = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::ButtonHold, button_mask: 0x200 }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(175), deadzone_deg_s: Some(0) },
+            ..inherit
+        };
+        let mut groups = Vec::new();
+        assert!(NativeAxisGroup::set(app, &mut groups, &base, inherit, foot));
+        assert!(NativeAxisGroup::set(app, &mut groups, &drive, inherit, vehicle));
+        assert!(NativeAxisGroup::set(app, &mut groups, &scout, inherit, inherit));
+        let wire = serde_json::to_vec(&groups).unwrap();
+        let loaded: Vec<NativeAxisGroup> = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(NativeAxisGroup::desired(app, &loaded, &base), Some(foot));
+        assert_eq!(NativeAxisGroup::desired(app, &loaded, &drive), Some(vehicle));
+        assert_eq!(NativeAxisGroup::desired(app, &loaded, &scout), Some(inherit));
+        let mut different_layout = base.clone();
+        different_layout["layout_sha256"] = "c".repeat(64).into();
+        assert_eq!(NativeAxisGroup::desired(app, &loaded, &different_layout), Some(inherit));
+    }
+
+    #[test]
+    fn m26j_missing_activation_cannot_block_explicit_off_or_enable_another_mode() {
+        let saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::StickTouch, button_mask: 0 }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(175), deadzone_deg_s: Some(0) },
+            ..Default::default()
+        };
+        let off = ScopedAxisTuning { gyro_mode: ScopedGyroMode::Off, ..saved };
+        for trackpad_touch in [GyroActivationCapability::Unknown, GyroActivationCapability::Missing] {
+            let caps = GyroEditorCapabilities {
+                output: GyroOutputCapability::NativePad,
+                activation: GyroActivationCapabilities { trackpad_touch, ..Default::default() },
+            };
+            let rows = choices_for(saved, caps, true, GyroBehaviorMode::AsRightStick);
+            assert!(rows.iter().any(|(label, next)| label == GyroBehaviorMode::Off.label() && *next == Some(off)));
+            assert!(can_write_choice(saved, off, caps, true, false));
+            assert!(!can_write_choice(saved, off, caps, false, false));
+            assert!(!can_write_choice(saved, ScopedAxisTuning {
+                gyro_mode: ScopedGyroMode::Inherit, ..saved
+            }, caps, true, false));
+            assert!(!can_write_choice(off, saved, caps, true, false));
+            assert!(!can_write_choice(saved, ScopedAxisTuning {
+                gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::BackPaddle, button_mask: 0 }),
+                ..off
+            }, caps, true, false));
+            assert_eq!(serde_json::from_value::<ScopedAxisTuning>(serde_json::to_value(off).unwrap()).unwrap(), off);
+        }
     }
 
     #[test]

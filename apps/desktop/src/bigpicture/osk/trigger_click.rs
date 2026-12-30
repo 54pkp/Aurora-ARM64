@@ -6,7 +6,8 @@ use egui::{Id, ViewportId};
 pub(super) struct TriggerClick {
     seen: [Option<(ViewportId, u64)>; 2],
     retired: [bool; 2],
-    retired_lift: [bool; 2],
+    contact_active: [bool; 2],
+    contact_lift: [bool; 2],
     accepted: [bool; 2],
     cancelled_batch: bool,
 }
@@ -25,15 +26,17 @@ impl TriggerClick {
         for (idx, finger) in pads.into_iter().enumerate() {
             if !finger.down && !finger.click {
                 // The poller queues unlabelled trigger edges before this
-                // touch sample. A lift clears the hold, not the ownership
-                // of any same-side trigger already queued for this frame.
-                self.retired_lift[idx] |= self.retired[idx];
+                // touch sample. Even an accepted lift may carry an edge
+                // from the old contact. Do not let it become bare Submit
+                // or borrow a replacement contact in the same batch.
+                self.contact_lift[idx] |= self.contact_active[idx] || self.retired[idx];
                 self.retired[idx] = false;
             } else if !accept || !valid_contact(finger) {
                 // Even when clicks are accepted, a malformed active sample owns
                 // that side's queued trigger until the neutral batch drains.
                 self.retired[idx] = true;
             }
+            self.contact_active[idx] = finger.down || finger.click;
             self.accepted[idx] = accept;
         }
     }
@@ -56,13 +59,13 @@ impl TriggerClick {
         // Drain the cancellation even on an idle frame. It does not
         // disable a genuinely new standalone trigger on the next frame.
         let cancelled = std::mem::take(&mut self.cancelled_batch);
-        let retired_lift = std::mem::take(&mut self.retired_lift);
+        let contact_lift = std::mem::take(&mut self.contact_lift);
         for idx in 0..2 {
             if !edges[idx] { continue; }
             let first = first_pass && self.seen[idx] != Some(frame);
             self.seen[idx] = Some(frame);
             let claimed = pads[idx].down || pads[idx].click;
-            if !first || cancelled || retired_lift[idx] {
+            if !first || cancelled || contact_lift[idx] {
                 consume[idx] = true;
             } else if claimed {
                 // A malformed or retired placement is not a cap or a
@@ -130,15 +133,17 @@ mod tests {
         gate.observe(left, true); // A later sample in the same batch cannot revive it.
         assert_eq!(gate.plan(frame(2), true, [true; 2], left), ([false; 2], [true; 2]));
         assert_eq!(gate.plan(frame(2), false, [true; 2], left), ([false; 2], [true; 2]));
-        gate.observe(neutral, true); // An ordinary lift still admits standalone triggers.
-        assert_eq!(gate.plan(frame(3), true, [true; 2], neutral), ([false; 2], [false; 2]));
+        gate.observe(neutral, true);
+        let _ = gate.plan(frame(3), true, [false; 2], neutral);
+        // A later standalone trigger is still allowed after the lift drained.
+        assert_eq!(gate.plan(frame(4), true, [true; 2], neutral), ([false; 2], [false; 2]));
 
         // Cancel can also arrive before any touch from a competing controller.
         gate.observe(neutral, false);
-        assert_eq!(gate.plan(frame(4), true, [false, true], neutral), ([false; 2], [false, true]));
+        assert_eq!(gate.plan(frame(5), true, [false, true], neutral), ([false; 2], [false, true]));
         gate.observe(neutral, false);
-        let _ = gate.plan(frame(5), true, [false; 2], neutral);
-        assert_eq!(gate.plan(frame(6), true, [false, true], neutral), ([false; 2], [false; 2]));
+        let _ = gate.plan(frame(6), true, [false; 2], neutral);
+        assert_eq!(gate.plan(frame(7), true, [false, true], neutral), ([false; 2], [false; 2]));
     }
 
     #[test]
@@ -232,6 +237,32 @@ mod tests {
         let _ = gate.plan(frame(4), true, [false; 2], [neutral; 2]);
         assert_eq!(gate.plan(frame(5), true, [false, true], [neutral; 2]),
             ([false; 2], [false; 2]));
+    }
+
+    #[test]
+    fn valid_contact_lift_cannot_submit_or_borrow_a_replacement_cap_in_the_same_batch() {
+        let frame = |n| (ViewportId::ROOT, n);
+        let finger = client::TouchpadFinger { down: true, x: 0.25, y: 0.75, click: false };
+        let neutral = client::TouchpadFinger::default();
+        let mut gate = TriggerClick::default();
+        gate.observe([neutral, finger], true);
+        assert_eq!(gate.plan(frame(1), true, [false, true], [neutral, finger]),
+            ([false, true], [false, true]));
+        gate.observe([neutral; 2], true);
+        assert_eq!(gate.plan(frame(2), true, [true; 2], [neutral; 2]),
+            ([false; 2], [false, true]));
+        assert_eq!(gate.plan(frame(3), true, [false, true], [neutral; 2]),
+            ([false; 2], [false; 2]));
+
+        gate.observe([finger; 2], true);
+        gate.observe([finger, neutral], true);
+        gate.observe([finger; 2], true);
+        assert_eq!(gate.plan(frame(4), true, [true; 2], [finger; 2]),
+            ([true, false], [true; 2]));
+        assert_eq!(gate.plan(frame(4), false, [true; 2], [finger; 2]),
+            ([false; 2], [true; 2]));
+        assert_eq!(gate.plan(frame(5), true, [false, true], [finger; 2]),
+            ([false, true], [false, true]));
     }
 
     #[test]

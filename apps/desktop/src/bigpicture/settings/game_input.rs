@@ -1093,6 +1093,23 @@ pub(in crate::bigpicture) fn personal_template_document(
     (!kind.is_empty() && doc.mappings().str("controller_type") == Some(kind)).then_some(doc)
 }
 
+/// Rehydrate the exact managed origin of an unchanged personal snapshot.
+/// A new Custom id would orphan its independently scoped native programs.
+fn reusable_personal_origin<'a>(
+    scope: &client::pads::templates::PersonalScope,
+    record: &'a client::pads::templates::PersonalTemplate,
+    document: &client::LayoutDocument,
+    read_managed: impl FnOnce(&BindingChoice) -> Option<client::LayoutDocument>,
+) -> Option<&'a BindingChoice> {
+    let origin = &record.origin;
+    if &record.scope != scope || !matches!(&origin.choice, BindingChoice::Custom(_))
+        || origin.document != document.write()
+    {
+        return None;
+    }
+    (read_managed(&origin.choice).as_ref() == Some(document)).then_some(&origin.choice)
+}
+
 pub(in crate::bigpicture) fn materialize_personal_choice(
     scope: &client::pads::templates::PersonalScope,
     record: &client::pads::templates::PersonalTemplate,
@@ -1107,7 +1124,11 @@ pub(in crate::bigpicture) fn materialize_personal_choice(
         || !personal_templates(scope).ok()?.contains(record) { return None; }
     let doc = personal_template_document(scope, record, current)?;
     let account = model::account_id(scope.owner);
-    let choice = client::save_custom_layout(account, scope.app, &doc).ok()?;
+    let choice = match reusable_personal_origin(scope, record, &doc, |choice|
+        client::binding_document(choice, root, account, scope.app)) {
+        Some(choice) => choice.clone(),
+        None => client::save_custom_layout(account, scope.app, &doc).ok()?,
+    };
     if !matches!(&choice, BindingChoice::Custom(_))
         || client::binding_document(&choice, root, account, scope.app).as_ref() != Some(&doc)
         || client::app_binding(scope.app) != *expected
@@ -1356,6 +1377,40 @@ mod tests {
         assert!(personal_template_document(&scope, &record, &doc).is_none());
     }
 
+
+    #[test]
+    fn m26j_personal_origin_reuses_only_exact_managed_document() {
+        use client::pads::templates::{PersonalContent, PersonalDevice, PersonalOrigin, PersonalScope, PersonalTemplate};
+
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2,
+        }};
+        let doc = client::LayoutDocument::automatic();
+        let raw = doc.write();
+        let choice = BindingChoice::Custom(client::LayoutId::try_from("1".repeat(32)).unwrap());
+        let record = PersonalTemplate {
+            id: 1, revision: 1, scope: scope.clone(),
+            origin: PersonalOrigin { choice: choice.clone(), revision: 3, document: raw.clone() },
+            content: PersonalContent::Document(raw),
+        };
+
+        assert_eq!(reusable_personal_origin(&scope, &record, &doc, |id| {
+            assert_eq!(id, &choice);
+            Some(doc.clone())
+        }), Some(&choice));
+        assert!(reusable_personal_origin(&scope, &record, &doc, |_| None).is_none());
+
+        let mut edited = doc.clone();
+        edited.set_title("Changed snapshot");
+        assert!(reusable_personal_origin(&scope, &record, &doc, |_| Some(edited.clone())).is_none());
+        assert!(reusable_personal_origin(&scope, &record, &edited, |_| panic!("different bytes")).is_none());
+        let mut foreign = scope.clone();
+        foreign.device.id = "fixture-b".into();
+        assert!(reusable_personal_origin(&foreign, &record, &doc, |_| panic!("foreign scope")).is_none());
+        let mut readonly = record.clone();
+        readonly.origin.choice = BindingChoice::Auto;
+        assert!(reusable_personal_origin(&scope, &readonly, &doc, |_| panic!("readonly origin")).is_none());
+    }
 
     #[test]
     fn shared_target_summary_distinguishes_native_controls_from_conditional_rumble() {

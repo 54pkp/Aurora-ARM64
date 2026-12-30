@@ -1286,7 +1286,7 @@ fn rear_grid_visible(quick:&ControllerQuickSummary)->bool {
 /// and for returning from the editor. That ID is not a receipt for a press
 /// against a different controller/action-set projection of the same cell.
 fn overview_rear_grid_proof(
-    ui: &Ui, model: &ControllerOverviewModel<'_>, quick: &ControllerQuickSummary,
+    ui: &Ui, app: AppId, observed: Option<&DetectionSnapshot>, quick: &ControllerQuickSummary,
 ) -> Id {
     let selected_set = quick.active_action_set
         .and_then(|index| quick.action_sets.get(index))
@@ -1299,13 +1299,13 @@ fn overview_rear_grid_proof(
     // Compare actual observed identities, not count, display name, battery,
     // transient axis samples or the provider's enumeration order. A missing
     // observation and a verified empty roster are different projections.
-    let roster = model.observed.map(|snapshot| {
+    let roster = observed.map(|snapshot| {
         let mut devices: Vec<_> = snapshot.controllers.iter().map(|pad|
             (pad.id.as_str(), pad.backend, pad.vendor_id, pad.product_id, pad.slot)).collect();
         devices.sort_unstable();
         (snapshot.backend, devices)
     });
-    let proof = Id::unique(("w52-rear-grid", model.app_id, selected_set, origin,
+    let proof = Id::unique(("w52-rear-grid", app, selected_set, origin,
         quick.r5_sub_proof, quick.rear_origin, quick.rear_scope_proof, &quick.rear_bindings, roster));
     // The native wake generation is additional retirement evidence only.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1320,7 +1320,53 @@ fn overview_rear_grid_proof(
 /// Keep focus IDs stable, while retiring a held press from an earlier projection.
 fn overview_quick_proof(ui: &Ui, model: &ControllerOverviewModel<'_>, quick: &ControllerQuickSummary) -> Id {
     let sets: Vec<_> = quick.action_sets.iter().map(|pill| (pill.proof, pill.label.as_str())).collect();
-    overview_rear_grid_proof(ui,model,quick).with(("overview-quick",quick.extended_buttons_enabled,sets,quick.action_set_reason))
+    overview_rear_grid_proof(ui, model.app_id, model.observed, quick)
+        .with(("overview-quick", quick.extended_buttons_enabled, sets, quick.action_set_reason))
+}
+
+// Stable focus IDs support Back/navigation; only this same-frame receipt
+// authorizes opening the editor from the painted action set.
+#[derive(Clone, Copy, PartialEq)]
+struct OverviewPaddleWitness {
+    frame: u64,
+    opener: Id,
+    rect: Rect,
+    projection: Id,
+}
+
+fn overview_paddle_witness_id(ui: &Ui, app: AppId) -> Id {
+    quick_id(app, "rear-editor-opener").with(ui.ctx().viewport_id())
+}
+
+fn offer_overview_paddle(
+    ui: &Ui, intent: &mut Option<ControllerOverviewAction>, app: AppId,
+    slot: usize, source: PaddleSource, rect: Rect, projection: Id,
+) {
+    if intent.is_some() { return; }
+    let Some(opener) = source.opener(app, slot) else { return; };
+    let receipt = OverviewPaddleWitness {
+        frame: ui.ctx().cumulative_frame_nr(), opener, rect, projection,
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(overview_paddle_witness_id(ui, app), receipt));
+    *intent = Some(ControllerOverviewAction::OpenPaddle(slot, source));
+}
+
+pub(crate) fn take_overview_paddle_witness(
+    ui: &Ui, app: AppId, opener: Id, rect: Rect, observed: &DetectionSnapshot,
+    quick: &ControllerQuickSummary,
+) -> bool {
+    let key = overview_paddle_witness_id(ui, app);
+    let seen = ui.ctx().data_mut(|d| {
+        let seen = d.get_temp::<OverviewPaddleWitness>(key);
+        d.remove::<OverviewPaddleWitness>(key);
+        seen
+    });
+    axis_review_input_live(ui) && ui.clip_rect().contains_rect(rect)
+        && rear_binding_available(quick, true) && quick.rear_scope_proof.is_some()
+        && seen == Some(OverviewPaddleWitness {
+            frame: ui.ctx().cumulative_frame_nr(), opener, rect,
+            projection: overview_rear_grid_proof(ui, app, Some(observed), quick),
+        })
 }
 
 fn action_set_browse_needed(quick:&ControllerQuickSummary)->bool{
@@ -1938,6 +1984,7 @@ fn draw_overview_quick(
 
     if rear_grid_visible(quick) {
         let rear_proof = projection;
+        let opener_projection = overview_rear_grid_proof(ui, model.app_id, model.observed, quick);
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
         let binding_labels = rear_binding_labels(quick, model.can_edit && ui.is_enabled());
         let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&binding_labels);
@@ -1968,14 +2015,19 @@ fn draw_overview_quick(
             let tooltip=format!("{label} · {}",binding_labels[slot]);
             let binding_label=if show_tag{binding_labels[slot]}else{tooltip.as_str()};
             if quick_control_guarded(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
-                binding_label, Some(label), if rear_editable { field } else { bg }, false,
+                binding_label, Some(&tooltip), if rear_editable { field } else { bg }, false,
                 rear_editable && key.width() >= paint::MIN_HIT_TARGET_PX, s, Some(rear_proof))
-            { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
+            {
+                offer_overview_paddle(ui, intent, model.app_id, slot, PaddleSource::Binding, key, opener_projection);
+            }
+            let gear_tip = format!("{label} \u{00b7} {}", t!("Edit binding"));
             if rear_editable && gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control_visual(ui, focus, clip,
                 overview_paddle_id(model.app_id, slot, true), gear,
-                t!("Edit binding"),Some(t!("Edit binding")), field, false, true,s,Some(rear_proof),
+                t!("Edit binding"),Some(&gear_tip), field, false, true,s,Some(rear_proof),
                 Some(overview_paint::OverviewIcon::Gear))
-            { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
+            {
+                offer_overview_paddle(ui, intent, model.app_id, slot, PaddleSource::Gear, gear, opener_projection);
+            }
         }
         y += (4 / cols) as f32 * (rear_h + gap);
         let label=r5_sub_label(quick);
@@ -1998,13 +2050,13 @@ fn draw_overview_quick(
         if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
             prefixed.as_deref().unwrap_or(label),Some(label),if sub_editable { field } else { bg },false,
             sub_editable&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
-            intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Subcommand));
+            offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Subcommand, sub.sub, opener_projection);
         }
         if sub_editable && sub.gear.width()>=paint::MIN_HIT_TARGET_PX
             && quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
             t!("Edit binding"),Some(t!("Edit binding")),field,false,true,s,Some(proof),
             Some(overview_paint::OverviewIcon::Gear)) {
-            intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Commands));
+            offer_overview_paddle(ui, intent, model.app_id, 3, PaddleSource::Commands, sub.gear, opener_projection);
         }
         y += sub.height + gap;
     }
@@ -3162,13 +3214,17 @@ mod tests {
                  action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
         };
-        for (id,want) in [
-            (overview_action_set_id(42,Some(proofs[1])),Action::SelectActionSet(Some(proofs[1]))),
-            (overview_paddle_id(42,3,false),Action::OpenPaddle(3,PaddleSource::Binding)),
-            (overview_paddle_id(42,3,true),Action::OpenPaddle(3,PaddleSource::Gear)),
-            (overview_r5_subcommand_id(42),Action::OpenPaddle(3,PaddleSource::Subcommand)),
-            (overview_r5_commands_id(42),Action::OpenPaddle(3,PaddleSource::Commands)),
-        ] {
+        let targets = std::iter::once((
+            overview_action_set_id(42, Some(proofs[1])), Action::SelectActionSet(Some(proofs[1])),
+        )).chain((0..4).flat_map(|slot| {
+            [PaddleSource::Binding, PaddleSource::Gear].map(move |source| {
+                (source.opener(42, slot).unwrap(), Action::OpenPaddle(slot, source))
+            })
+        })).chain([
+            (overview_r5_subcommand_id(42), Action::OpenPaddle(3, PaddleSource::Subcommand)),
+            (overview_r5_commands_id(42), Action::OpenPaddle(3, PaddleSource::Commands)),
+        ]);
+        for (id,want) in targets {
             let ctx=egui::Context::default();
             let mut focus=Focus::default();
             let mut target=None;
@@ -3354,7 +3410,7 @@ mod tests {
                 device_preset_label: None, observed: Some(&before), layout_name: "Fixture layout",
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
-                    extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:None, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                    extended_buttons_enabled: true, rear_origin:RearBindingOrigin::EndpointProven,rear_scope_proof:Some(Id::new("owner-visit")), rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
                     gyro_mode: "Off", gyro_proof: None, odin_test: None, odin_overview: None, action_sets: test_action_sets(),
                     active_action_set: Some(0), saved_layout: None, axes: None,
@@ -3407,6 +3463,24 @@ mod tests {
                     assert_eq!(action, if pad_confirm || frame == 5 {
                         Some(Action::OpenPaddle(1, source))
                     } else { None });
+                    if action.is_some() {
+                        let rect = ui.ctx().read_response(id).unwrap().rect;
+                        let observed = model.observed.unwrap();
+                        let quick = model.quick.as_mut().unwrap();
+                        // Exercise the gap after the real painter admitted the
+                        // press. An A-B-A bank switch or same-name replacement
+                        // consumes the old receipt without opening an editor.
+                        let changed_at_dispatch = !change_visit && !lose_scope && pad_confirm;
+                        let sampled = if changed_at_dispatch && gear { &before } else { observed };
+                        let painted_bank = quick.active_action_set;
+                        if changed_at_dispatch && !gear { quick.active_action_set = Some(0); }
+                        assert_eq!(
+                            take_overview_paddle_witness(ui, 42, id, rect, sampled, quick),
+                            !changed_at_dispatch,
+                        );
+                        quick.active_action_set = painted_bank;
+                        assert!(!take_overview_paddle_witness(ui, 42, id, rect, observed, quick));
+                    }
                     if lose_scope && frame == 2 {
                         assert_eq!(focus.current, Some(overview_extended_buttons_id(42)));
                         assert!(focus.moved);

@@ -161,6 +161,55 @@ mod tests {
     }
 
     #[test]
+    fn m26h_wider_replacement_or_cleared_route_cannot_reuse_a_held_axis() {
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        for side in [NativeStickSide::Left, NativeStickSide::Right] {
+            let i = side.index();
+            for clear in [false, true] {
+                for sign in [-1i16, 1] {
+                    let mut old = ScopedAxisTuning::default();
+                    old.stick_mut(side).deadzone_pct = Some(0);
+                    let old = Some(((1, 2, 3, 4), old));
+                    let mut next = ScopedAxisTuning::default();
+                    next.stick_mut(side).deadzone_pct = Some(30);
+                    next.stick_mut(side).invert_x = true;
+                    next.set_stick_invert_y(side, true);
+                    let next = (!clear).then_some(((1, 2, 3, 5), next));
+                    let mut gate = StickGate::default();
+                    let mut sample = |route, x: i16, y: i16, menu| {
+                        let mut raw = [0; 4];
+                        raw[2*i] = x;
+                        raw[2*i+1] = y;
+                        let q = |v: f32| (v*32767.0).round() as i16;
+                        let (bx, by) = apply_stick_ergonomics(f32::from(x)/32767.0,
+                            f32::from(y)/32767.0, if i==0 {cal.left_deadzone} else {cal.right_deadzone},
+                            if i==0 {ergo.left_stick} else {ergo.right_stick}, None);
+                        let mut base = VirtualPadState::default();
+                        if i==0 { (base.lx,base.ly)=(q(bx),q(by)); } else { (base.rx,base.ry)=(q(bx),q(by)); }
+                        let mut out = base;
+                        gate.project(route, raw, &cal, &ergo, None, menu, &base, &mut out);
+                        if i==0 {[out.lx,out.ly]} else {[out.rx,out.ry]}
+                    };
+                    assert_eq!(sample(old, 0, 0, 0), [0,0]);
+                    let low = sample(old, sign*1000, -sign*1000, 0);
+                    assert_eq!([low[0].signum(), low[1].signum()], [sign,-sign]);
+                    // Without returning to the old neutral zone, the same physical
+                    // stroke first appears centered under the replacement and then grows.
+                    assert_eq!(sample(next, sign*1000, -sign*1000, 0), [0,0]);
+                    assert_eq!(sample(next, sign*15000, -sign*15000, 0), [0,0]);
+                    assert_eq!(sample(next, 0, 0, 1<<i), [0,0]);
+                    assert_eq!(sample(next, sign*15000, -sign*15000, 0), [0,0]);
+                    assert_eq!(sample(next, 0, 0, 0), [0,0]);
+                    let actual = sample(next, sign*15000, -sign*15000, 0);
+                    let polarity = if clear { sign } else { -sign };
+                    assert_eq!([actual[0].signum(), actual[1].signum()], [polarity, -polarity]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_analog_radial_curve_and_deadzone_from_raw_not_double_gain() {
         use haptics::StickResponseCurve;
         let mut t=ScopedAxisTuning::default();

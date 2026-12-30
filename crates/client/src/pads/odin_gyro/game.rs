@@ -1205,6 +1205,9 @@ pub(super) mod motion {
         changed: Option<Instant>,
     }
 
+    // This managed HID lane has a tighter motion budget than the generic pad.
+    const MOTION_AGE: Duration = Duration::from_millis(20);
+
     impl Lane {
         fn consume(
             &mut self,
@@ -1225,10 +1228,7 @@ pub(super) mod motion {
             }
             let Some(t) = trigger.filter(|_| sample.is_none_or(|v| v.generation == s.generation))
             else {
-                out.cancel_pending_relative();
-                self.aim.retire_live();
-                self.scope = None;
-                self.changed = None;
+                self.pause_motion(out);
                 return;
             };
             let clock = MotionClock::OdinHost(s.generation);
@@ -1237,18 +1237,13 @@ pub(super) mod motion {
                     && v.host_event_ns != 0
                     && now
                         .checked_duration_since(v.received_at)
-                        .is_some_and(|age| age < Duration::from_millis(20))
+                        .is_some_and(|age| age < MOTION_AGE)
             });
-            // Identical forwarded states never produce motion. Also do not
-            // integrate over a quiet interval when a new change does arrive.
-            if self.changed.is_some_and(|last| {
-                now.saturating_duration_since(last) >= Duration::from_millis(20)
-            }) {
-                self.aim.reset_motion();
-                self.changed = None;
-            }
-            if raw.is_some() {
-                self.changed = Some(now);
+            // A held/repeated rate is not a fresh observation. Retire the
+            // old request before prepare_aim_scope can accept its late ACK.
+            self.expire_motion(out, now);
+            if let Some(observation) = raw {
+                self.changed = Some(observation.received_at);
             }
             let Some(id) = out
                 .endpoint
@@ -1283,6 +1278,23 @@ pub(super) mod motion {
             if !out.drive_relative(&mut self.aim, target.as_ref(), admitted, t, samples) {
                 self.scope = None;
             }
+        }
+
+        fn expire_motion(&mut self, out: &mut pads::GyroOutputState, now: Instant) {
+            if self.changed.is_some_and(|observed| {
+                now.checked_duration_since(observed)
+                    .is_none_or(|age| age >= MOTION_AGE)
+            }) {
+                // No current sample owns a deferred move. Keep the foreground
+                // lease and previously recorded history, not the old request,
+                // fractional motion or activation for the returning input.
+                self.pause_motion(out);
+            }
+        }
+
+        fn settle_quiet(&mut self, out: &mut pads::GyroOutputState, now: Instant) {
+            self.expire_motion(out, now);
+            out.settle_relative(now, false);
         }
 
         // Bias changes are a control boundary, not another timed sample.
@@ -1363,7 +1375,7 @@ pub(super) mod motion {
                 arm.bias.reconcile(Some(epoch), start, false);
                 self.apply_bias(s, &mut out, arm.bias.bias());
                 if arm.bias.sampling() { self.pause_motion(&mut out); }
-                out.settle_relative(start, false);
+                self.settle_quiet(&mut out, start);
                 return Some(Some(self.reports.status(start)));
             }
             if n != 1 || fd.revents != libc::POLLIN { return None; }
@@ -1520,6 +1532,56 @@ pub(super) mod motion {
             lane.changed = Some(Instant::now());
             assert!(lane.apply_bias(s, &mut out, Default::default()));
             assert!(lane.scope.is_none() && lane.changed.is_none(), "clear retires old motion anchor");
+        }
+
+        #[test]
+        fn quiet_expiry_cancels_old_relative_request_before_ack_and_rearms_from_new_reports() {
+            let base = Instant::now();
+            let at = |ms| base + Duration::from_millis(ms);
+            let s = Selection { config: config(), generation: 7, key: (1, 2, 3, 4) };
+            let mut lane = Lane::default();
+            lane.aim.configure(3, Some(s.config), Default::default());
+            let mut out = pads::GyroOutputState::default();
+            let (sent, received) = mpsc::channel();
+            out.observe(3, 7, "held-gyro", true);
+            out.target = Some(pads::GyroOutputTarget {
+                epoch: 1, session: 4, app: 3, device: 7, id: "held-gyro".into(),
+                expires: base + Duration::from_secs(5),
+                relative: Some(Arc::new(move |x, y| {
+                    let gate = Arc::new(AtomicBool::new(true));
+                    let (ack, proof) = mpsc::sync_channel(1);
+                    sent.send(((x, y), gate.clone(), ack)).unwrap();
+                    Some(pads::GyroRelativePending::new(base + Duration::from_secs(5), proof, gate))
+                })),
+            });
+            let tick = |lane: &mut Lane, out: &mut pads::GyroOutputState, read_ms, poll_ms| {
+                lane.consume(s, out, at(poll_ms),
+                    Some(GyroTriggerState { button_hold: true, ..Default::default() }),
+                    Some(OdinGyroSample { generation: 7, received_at: at(read_ms),
+                        host_event_ns: read_ms * 1_000_000, degrees_per_second: [0., -105., 0.] }));
+            };
+            // Anchor, first timed event, then 10ms of active input. It took
+            // another 5ms for the real packet to reach consume().
+            tick(&mut lane, &mut out, 1, 1);
+            tick(&mut lane, &mut out, 2, 2);
+            tick(&mut lane, &mut out, 12, 17);
+            let (motion, old_gate, old_ack) = received.try_recv().unwrap();
+            assert_eq!(motion, (6, 0));
+            lane.settle_quiet(&mut out, at(31));
+            assert!(old_gate.load(Ordering::Acquire));
+            // The queued proof must not become even a new historical write
+            // once its observation has expired, although the grant still lives.
+            old_ack.send(Some(at(32))).unwrap();
+            lane.settle_quiet(&mut out, at(32));
+            assert!(!old_gate.load(Ordering::Acquire));
+            assert!(out.pending_relative.is_none() && out.last_write.is_none());
+            assert_eq!(out.receipt, pads::GyroOutputReceipt::Idle);
+            assert!(out.target.is_some() && lane.scope.is_none() && lane.changed.is_none());
+            tick(&mut lane, &mut out, 33, 33);
+            tick(&mut lane, &mut out, 35, 35);
+            assert!(received.try_recv().is_err(), "reacquisition cannot use pre-gap dt");
+            tick(&mut lane, &mut out, 45, 45);
+            assert_eq!(received.try_recv().unwrap().0, (6, 0));
         }
 
         #[test]

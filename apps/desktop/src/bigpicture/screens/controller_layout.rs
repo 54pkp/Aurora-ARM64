@@ -10227,21 +10227,31 @@ pub(super) fn overview_control(
             let Some(opener) = source.opener(id, slot) else { return; };
             // A real visible opener's registered focus rectangle must match
             // the reported source. Mouse/touch and A use the same owner.
-            if bp.focus.current != Some(opener)
-                || bp.focus.focused().is_none_or(|(rect, _)| !rect.intersect(f.view).intersect(ui.clip_rect()).is_positive())
-            { return; }
-            if RearKey::at(slot).is_none() { return; }
+            let Some((rect, Place::Page)) = bp.focus.focused() else { return; };
+            if bp.focus.current != Some(opener) || !f.view.contains_rect(rect)
+                || RearKey::at(slot).is_none() { return; }
             let snapshot = client::poll_controllers();
-            let endpoint = bp.settings.layout.native_endpoint.as_ref();
-            let cfg = controller_config(id);
+            let Ok(record) = overview_config_readback(id) else { return; };
+            let selection_revision = client::ActionSetSummary::selection_revision(id);
+            let preferences_revision = client::preferences_revision();
             let saved = client::app_binding(id);
+            let fresh = overview_summary_scoped(bp, ui, f, id, Some(&snapshot));
+            if !controller::take_overview_paddle_witness(ui, id, opener, rect, &snapshot, &fresh)
+                || (matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
+                    && fresh.r5_sub_proof.is_none()) { return; }
+            let endpoint = bp.settings.layout.native_endpoint.as_ref();
+            let cfg = record.clone().unwrap_or_default();
             let bank = displayed_rear_identity(bp, ui, f, scope, &saved, endpoint, &cfg);
             let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake, &snapshot, endpoint)
                 .map(|editor| editor.with_bank(bank.as_ref()))
                 .filter(|editor| editor.same_config_scope(&saved, &cfg)) else { return; };
             let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
-            if matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
-                && overview_summary_scoped(bp,ui,f,id,None).r5_sub_proof.is_none() { return; }
+            // The independent read/selection must have survived the editor
+            // capture too. Later editor writes still revalidate their own gate.
+            if overview_config_readback(id).ok().as_ref() != Some(&record)
+                || client::ActionSetSummary::selection_revision(id) != selection_revision
+                || client::preferences_revision() != preferences_revision
+                || client::app_binding(id) != saved { return; }
             let view = View::R5(overview_root_for(source));
             (view, opener, true, Some(RearOverviewAnchor { editor, visit: scope, wake, devices, slot, source }))
         },
@@ -13514,24 +13524,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         let document = game_input::personal_template_document(&proof.scope, &record, &proof.document)?;
                                         if !picker.personal_review.as_ref().is_some_and(|review| review.matches(&proof,&record,&document)
                                             && review.deliberate(ui.ctx().cumulative_frame_nr())) { return None; }
-                                        // Only this explicit second action materializes the raw
-                                        // document. Revalidate the source, current record AND actual
-                                        // managed selection document after the write.
+                                        // Only this explicit second action may choose the managed
+                                        // document. Recheck the source, current record and exact
+                                        // managed document, whether reused or freshly materialized.
                                         let item = game_input::materialize_personal_choice(&proof.scope, &record, &proof.document,
                                             &proof.choice, proof.revision, &proof.root)?;
                                         if !proof.current(bp, f, picker.native_endpoint.as_ref())
                                             || !game_input::personal_choice_still_verified(&proof.scope, &record,
                                                 &proof.document, &proof.root, &item.choice) { return None; }
+                                        // A saved snapshot can be the already selected exact Custom
+                                        // layout. This verified no-op neither writes a selection
+                                        // nor throws away its scoped overrides under a new id.
+                                        if item.choice == saved {
+                                            if !client::ActionSetSummary::personal_copy_selection_current(
+                                                proof.visit.owner, proof.actor_login, proof.visit.game,
+                                                proof.revision, &saved,
+                                            ) { return None; }
+                                            picker.selection.preview = None;
+                                            return Some(true);
+                                        }
                                         if !picker.selection.items.contains(&item) { picker.selection.items.push(item.clone()); }
                                         picker.selection.preview = Some(item);
                                         picker.selection.commit(scope, &saved, |choice| {
                                             with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
                                                 .unwrap_or(false) && client::app_binding(id) == *choice
-                                        }).then_some(())
+                                        }).then_some(false)
                                     });
-                                    if result.is_some() {
+                                    if let Some(kept) = result {
                                         // Real selected preference read back; not live device apply.
-                                        picker.notice = Some(Notice::SelectionPendingPersistence);
+                                        picker.notice = Some(if kept { Notice::Kept } else { Notice::SelectionPendingPersistence });
                                         picker.return_choice = Some(client::app_binding(id));
                                         picker.switch(View::Browse);
                                     } else {
