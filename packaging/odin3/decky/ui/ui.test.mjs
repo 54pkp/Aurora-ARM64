@@ -1317,6 +1317,35 @@ test("an unavailable text field never leaves a gamepad stop on its clear button"
   assert.equal(saves, 4);
 });
 
+test("clear_rechecks_focus_owner", t => {
+  const {api, h, mount, router, document} = setup(t);
+  let action, inputs = 0;
+  mount(h(api.PanelSection, null,
+    h(api.TextField, {defaultValue: "5", label: "Field", bShowClearAction: true,
+      onFocus: () => action?.(), onChange: () => inputs++}),
+    h(api.DialogButton, null, "Other")));
+  const field = document.querySelector("input");
+  const clear = document.querySelector(".dfl-compact");
+  const other = document.querySelectorAll("button").at(-1);
+  for (const revoke of ["readonly", "route", "focus"]) {
+    other.focus();
+    action = () => {
+      if (revoke === "readonly") field.readOnly = true;
+      if (revoke === "route") router.Navigate("/replacement");
+      if (revoke === "focus") other.focus();
+    };
+    clear.click();
+    assert.equal(field.value, "5", revoke);
+    assert.equal(inputs, 0, revoke);
+    field.readOnly = false;
+  }
+  action = null;
+  other.focus();
+  clear.click();
+  assert.equal(field.value, "");
+  assert.equal(inputs, 1);
+});
+
 test("long lists skip native disabled rows in both directions and activate each end once", t => {
   const {api, h, mount, document, buttons, active, key} = setup(t);
   const actions = [];

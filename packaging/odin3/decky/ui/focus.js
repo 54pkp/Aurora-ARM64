@@ -436,10 +436,21 @@ function writeValue(node, value, gesture) {
   node.dispatchEvent(new Event("input", {bubbles: true}));
   dirty();
 }
+function fieldWriteOwner(root, node) {
+  const router = globalThis.Router;
+  const route = router?.currentPath;
+  const writable = () => Boolean(visible && !readOnly && root === scope() &&
+    router === globalThis.Router && route === router?.currentPath && root?.contains(node) &&
+    usable(node) && !node.readOnly && !node.closest("[aria-readonly=true]"));
+  return {writable, focused: () => writable() && currentFocus(root) === node};
+}
+
 export function clearInput(node) {
-  if (!node || readOnly || node.readOnly || !visible || !usable(node) || !scope()?.contains(node)) return;
+  if (!node) return;
+  const owner = fieldWriteOwner(scope(), node);
+  if (!owner.writable()) return;
   editing = null;
-  focus(node);
+  if (!focus(node) || !owner.focused() || editing != null) return;
   writeValue(node, "");
 }
 export function change(text, pendingNode = null, opts = {}) {
@@ -458,21 +469,20 @@ export function change(text, pendingNode = null, opts = {}) {
     candidate => Boolean(root?.contains(candidate) && usable(candidate) && !candidate.readOnly),
   );
   if (!node) return reject;
-  if (!compound) return commitControlledValue(node, text, {
+  if (!compound && typeof opts.stillOwned !== "function") return commitControlledValue(node, text, {
     caret: opts?.caret ?? null,
     secret: Boolean(opts?.secret),
     flushSync,
     onDirty: dirty,
   });
 
-  // The pending keyboard owns the observer, original value and exact node.
-  // Keep the editing reference on rejection; never clear a reentrant editor.
-  const owned = () => visible && !readOnly && root === scope() && root?.contains(node) &&
-    currentFocus(root) === node && usable(node) && !node.readOnly &&
-    (editing == null || editing === editingNode || editing === node) &&
+  // Keyboard owns the request; focus owns the current page and field.
+  const owner = fieldWriteOwner(root, node);
+  const owned = () => owner.focused() &&
+    (compound ? (editing == null || editing === editingNode || editing === node) : editing == null) &&
     typeof opts.stillOwned === "function" && opts.stillOwned();
-  if (!owned() || opts.secret) return reject;
-  if (opts.verifyOnly === true) return {committed: true, domMatched: node.value === text,
+  if (!owned() || (compound && opts.secret)) return reject;
+  if (compound && opts.verifyOnly === true) return {committed: true, domMatched: node.value === text,
     ownerMatched: owned()};
   const verify = () => { if (!owned()) throw new Error("keyboard owner changed"); };
   const guardedFlush = operation => {
@@ -486,17 +496,25 @@ export function change(text, pendingNode = null, opts = {}) {
     // Commit the input first. If that callback revoked the field or changed
     // scope/security, do not deliver a second change event or read its value.
     result = commitControlledValue(node, text, {
-      caret: opts.caret, secret: false, dispatchChange: false,
-      flushSync: guardedFlush, onDirty: () => { verify(); dirty(); verify(); },
+      caret: opts.caret, secret: Boolean(opts.secret), dispatchChange: false,
+      flushSync: guardedFlush,
+      onDirty: () => {
+        verify();
+        // A scalar reply needs the final DOM result, including any response
+        // to change. Recheck before that event and before the existing readback.
+        if (!compound) guardedFlush(() => node.dispatchEvent(new Event("change", {bubbles: true})));
+        dirty();
+        verify();
+      },
     });
     if (!owned()) return reject;
-    if (result.committed && result.domMatched) {
+    if (compound && result.committed && result.domMatched) {
       guardedFlush(() => node.dispatchEvent(new Event("change", {bubbles: true})));
     }
   } catch {
     return {...reject, ownerMatched: Boolean(owned())};
   }
-  return {...result, ownerMatched: Boolean(owned())};
+  return {...result, ownerMatched: Boolean(owned()), ...(!compound && {stillOwned: owned})};
 }
 
 function dispatch(node, key) {
