@@ -10,6 +10,7 @@ pub(super) struct TriggerClick {
     contact_lift: [bool; 2],
     accepted: [bool; 2],
     cancelled_batch: bool,
+    shortcut_badges: Option<((ViewportId, u64), [bool; 2])>,
 }
 
 pub(super) fn valid_contact(finger: client::TouchpadFinger) -> bool {
@@ -49,6 +50,14 @@ impl TriggerClick {
         }
     }
 
+    /// Read the native shortcut labels from the very batch plan routed.
+    /// A claimed side does not promise either a shortcut or a cap activation.
+    pub(super) fn shortcut_badges(&self, frame: (ViewportId, u64)) -> [bool; 2] {
+        self.shortcut_badges
+            .filter(|(stamp, _)| *stamp == frame)
+            .map_or([false; 2], |(_, visible)| visible)
+    }
+
     /// (Defer to live cap map, remove old shortcut). The existing physical
     /// input poller provides hysteretic rising edges; this additionally
     /// prevents an egui re-pass replay or a retired contact from sending.
@@ -60,6 +69,14 @@ impl TriggerClick {
         // disable a genuinely new standalone trigger on the next frame.
         let cancelled = std::mem::take(&mut self.cancelled_batch);
         let contact_lift = std::mem::take(&mut self.contact_lift);
+        // Observe the same cancel/lift fences even on an idle frame.
+        // Repasses cannot turn the already-drained batch into a new hint.
+        let prior = self.shortcut_badges
+            .filter(|(stamp, _)| *stamp == frame)
+            .map_or([true; 2], |(_, visible)| visible);
+        self.shortcut_badges = Some((frame, std::array::from_fn(|idx| {
+            prior[idx] && !cancelled && !contact_lift[idx] && !pads[idx].down && !pads[idx].click
+        })));
         for idx in 0..2 {
             if !edges[idx] { continue; }
             let first = first_pass && self.seen[idx] != Some(frame);
@@ -143,7 +160,11 @@ mod tests {
         assert_eq!(gate.plan(frame(5), true, [false, true], neutral), ([false; 2], [false, true]));
         gate.observe(neutral, false);
         let _ = gate.plan(frame(6), true, [false; 2], neutral);
+        assert_eq!(gate.shortcut_badges(frame(6)), [false; 2]);
+        let _ = gate.plan(frame(6), false, [false; 2], neutral);
+        assert_eq!(gate.shortcut_badges(frame(6)), [false; 2]);
         assert_eq!(gate.plan(frame(7), true, [false, true], neutral), ([false; 2], [false; 2]));
+        assert_eq!(gate.shortcut_badges(frame(7)), [true; 2]);
     }
 
     #[test]
