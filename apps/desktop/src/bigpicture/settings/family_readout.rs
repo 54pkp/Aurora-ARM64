@@ -643,6 +643,14 @@ impl Catalog {
                 value.push('\n');
                 value.push_str(&t!("Copies not in use by other family members: {available} of {total}",
                     available = n.saturating_sub(pool.in_use_by_others()), total = n));
+                // Free capacity in a different owner's copy does not free
+                // the viewer's required copy or authorize a substitution.
+                if n > pool.in_use_by_others()
+                    && viewer(state).is_some_and(|me| pool.reported_holder(me).is_some())
+                {
+                    value.push('\n');
+                    value.push_str(t!("Your copy is in use"));
+                }
                 // The total still describes occupied capacity. An anonymous
                 // playing record cannot say which remaining copy is unused.
                 let unknown = title.owners.iter()
@@ -818,6 +826,38 @@ mod tests {
         assert!(!read(&mut page, &state).iter().any(|(label,_)|label=="Shared fixture"));
         apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
         assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
+    }
+
+    #[test]
+    fn family_settings_distinguishes_busy_personal_copy_from_spare_capacity() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, now);
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(fixture("Shared fixture", 7)) }, Some(now), now);
+        let report = |app_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp { app_id, playing_members }],
+        };
+        let personal = model::FamilyPlayingMember { member: 9, owner: 7 };
+        apply(&mut page, &mut state, report(71, vec![personal]), None, now);
+        let read = |page: &mut FamilyReadout, state: &State| {
+            english(|| page.rows(&ctx, state, now)).into_iter()
+                .find_map(|(label, value)| (label == "Shared fixture").then_some(value)).unwrap()
+        };
+        let busy = read(&mut page, &state);
+        assert!(busy.contains("1 of 2") && busy.contains("Your copy is in use"));
+        apply(&mut page, &mut state, report(72, vec![]), None, now);
+        assert_eq!(read(&mut page, &state), busy);
+        apply(&mut page, &mut state, report(71, vec![personal, personal]), None, now);
+        let unknown = read(&mut page, &state);
+        assert!(unknown.contains("Copy use not verified") && !unknown.contains("Your copy is in use"));
+        apply(&mut page, &mut state, report(71, vec![model::FamilyPlayingMember { owner: 9, ..personal }]), None, now);
+        assert!(!read(&mut page, &state).contains("Your copy is in use"));
+        apply(&mut page, &mut state, report(71, vec![]), None, now);
+        assert!(read(&mut page, &state).contains("2 of 2"));
     }
 
     #[test]

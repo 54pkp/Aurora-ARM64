@@ -272,6 +272,29 @@ pub struct CompatToolRegistration {
     arguments: Vec<String>,
 }
 
+impl CompatToolRegistration {
+    /// Exact registered tool and Steam Linux Runtime IDs, never display-name guesses.
+    pub fn dependency_app_ids(&self) -> [Option<AppId>; 2] {
+        [self.app_id, self.runtime_app]
+    }
+}
+
+/// Only the Properties picker requests this additional read-only dependency
+/// check. Registry identity alone says nothing about the runtime entry point.
+#[cfg(target_os = "linux")]
+pub fn missing_properties_compat_runtime_entries(
+    ids: impl IntoIterator<Item = AppId>,
+) -> std::collections::HashSet<AppId> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = local::find_steam_root();
+    ids.into_iter().filter(|&id| id != 0).collect::<std::collections::HashSet<_>>()
+        .into_iter().filter(|&id| {
+            !root.as_deref().and_then(|root| local::compat::app_dir(root, id))
+                .and_then(|dir| dir.join("_v2-entry-point").metadata().ok())
+                .is_some_and(|entry| entry.is_file() && entry.permissions().mode() & 0o111 != 0)
+        }).collect()
+}
+
 impl std::fmt::Debug for CompatToolRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Snapshot diagnostics must not expose local paths or command arguments.
@@ -2833,6 +2856,29 @@ fn pick_auto_tool<'a>(
     })
 }
 
+#[test]
+fn w52_arm_default_identity_survives_duplicate_label_then_retires_on_removal() {
+    let arm = DiscoveredTool {
+        name: "fixture-arm".into(), display: "Shared display".into(),
+        origin: CompatToolOrigin::ValveProton, arm64: true,
+    };
+    let x86 = DiscoveredTool {
+        name: "fixture-x86".into(), arm64: false, ..arm.clone()
+    };
+    for tools in [[x86.clone(), arm.clone()], [arm.clone(), x86.clone()]] {
+        for (global, mapped) in [(None, None), (None, Some("fixture-x86")),
+            (Some("fixture-arm"), None)]
+        {
+            assert_eq!(pick_auto_tool(&tools, global, mapped, true).unwrap().name, arm.name);
+        }
+        assert!(pick_auto_tool(&tools, Some("fixture-x86"), None, true).is_err());
+    }
+    assert!(pick_auto_tool(std::slice::from_ref(&x86), None, None, true).is_err());
+    assert!(pick_auto_tool(std::slice::from_ref(&x86), Some("fixture-arm"), None, true).is_err());
+    let ambiguous = DiscoveredTool { name: arm.name.clone(), ..x86 };
+    assert!(pick_auto_tool(&[ambiguous, arm], None, None, true).is_err());
+}
+
 fn native_runtime(binary: BinaryKind) -> EffectiveRuntime {
     match binary {
         BinaryKind::NativeArm64 => EffectiveRuntime::NativeArm64,
@@ -3363,7 +3409,12 @@ pub struct GameRuntimeSnapshot {
     pub config: AppRuntimeConfig,
     pub tools: Vec<DiscoveredTool>,
     pub tool_registrations: Vec<CompatToolRegistration>,
+    /// Presentation only, from the architecture-eligible resolver result
+    /// captured with this registry. Never resolve an identity from this label.
     pub default_tool_display: Option<String>,
+    pub default_tool_key: Option<String>,
+    /// A missing Steam root is not a successful empty compatibility catalog.
+    pub compat_catalog_observed: bool,
     pub has_native_build: bool,
     pub has_windows_build: bool,
     pub resolution: RuntimeResolution,
@@ -3403,19 +3454,20 @@ pub(super) fn default_compat_tool_at(
     pick_auto_tool(&tools, global, mapped.as_deref(), arm64).cloned()
 }
 
-/// Registry, registration identities and default label for a metadata-only
-/// Properties picker, obtained from the same discovery pass.
+/// Registry, registration identities and the already resolved, architecture-
+/// eligible default label for a metadata-only Properties picker. The label
+/// is presentation only; all three use the same discovery pass.
 pub fn inspect_metadata_compat_tools(
     app_id: AppId,
-) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>, Option<String>) {
+) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>, Option<DiscoveredTool>, bool) {
     let Some(root) = local::find_steam_root() else { return Default::default() };
     let (tools, registrations) = discover_tool_registry_at(&root);
     let mapped = discovered_steam_mapping(&root, app_id, &tools);
     let global = super::proton_override();
-    let default_display = pick_auto_tool(
+    let default = pick_auto_tool(
         &tools, global.as_deref(), mapped.as_deref(), cfg!(target_arch = "aarch64"),
-    ).ok().map(|tool| tool.display.clone());
-    (tools, registrations, default_display)
+    ).ok().cloned();
+    (tools, registrations, default, true)
 }
 
 /// Perform a single bounded, read-only inspection of a game's runtime properties.
@@ -3437,14 +3489,15 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
     let verified_guest_pair_present = verified_guest_pair().is_some();
 
     let prefer_arm64 = cfg!(target_arch = "aarch64");
-    let default_tool_display = pick_auto_tool(
+    let default_tool = pick_auto_tool(
         &tools,
         global_proton.as_deref(),
         steam_default.as_deref(),
         prefer_arm64,
     )
-    .ok()
-    .map(|t| t.display.clone());
+    .ok();
+    let default_tool_display = default_tool.map(|tool| tool.display.clone());
+    let default_tool_key = default_tool.map(|tool| tool.name.clone());
 
     let mut resolution = resolve_runtime(
         &ResolveInput {
@@ -3471,6 +3524,8 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
         tools,
         tool_registrations,
         default_tool_display,
+        default_tool_key,
+        compat_catalog_observed: root.is_some(),
         has_native_build,
         has_windows_build,
         resolution,
