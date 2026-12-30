@@ -984,7 +984,7 @@ impl PolicyEditWitnesses {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PolicyWriteError { ScopeChanged, Conflict, Invalid, Failed }
+pub(crate) enum PolicyWriteError { ScopeChanged, Conflict, Invalid, TooLarge, Failed }
 
 fn read_optional_revision(path: &Path) -> Result<Option<Vec<u8>>, PolicyWriteError> {
     match read_policy_revision(path) {
@@ -1181,6 +1181,73 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
     Ok(next)
 }
 
+fn serialize_policy_bounded(raw: &serde_json::Value) -> Result<String, PolicyWriteError> {
+    let pretty = serde_json::to_string_pretty(raw).map_err(|_| PolicyWriteError::Invalid)?;
+    if pretty.len() as u64 <= MAX_POLICY_BYTES {
+        return Ok(pretty);
+    }
+    // Large valid policies stay editable under the 64 KiB reader cap by
+    // dropping formatting whitespace before reporting genuine capacity exhaustion.
+    let compact = serde_json::to_string(raw).map_err(|_| PolicyWriteError::Invalid)?;
+    if compact.len() as u64 <= MAX_POLICY_BYTES {
+        return Ok(compact);
+    }
+    Err(PolicyWriteError::TooLarge)
+}
+
+fn save_policy_json_durable_with(
+    path: &Path,
+    json: &str,
+    sync_staged: impl FnOnce(&std::fs::File) -> io::Result<()>,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::io::Write;
+    if json.len() as u64 > MAX_POLICY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Notification policy exceeds limit",
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (!meta.is_file() || meta.file_type().is_symlink())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Notification policy path is not a regular file",
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(json.as_bytes())?;
+    sync_staged(tmp.as_file())?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    sync_parent(parent)?;
+    Ok(())
+}
+
+fn sync_policy_parent_dir(parent: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+/// Stage into a unique temporary file in the destination directory, sync its
+/// contents before atomic replacement, and sync the parent directory on Unix
+/// so a verified readback is never acknowledged on a merely cached rename.
+pub(crate) fn save_policy_json_durable(path: &Path, json: &str) -> io::Result<()> {
+    save_policy_json_durable_with(path, json, std::fs::File::sync_all, sync_policy_parent_dir)
+}
+
 /// Serialize disk edits and publication to the live dispatcher. Re-read
 /// exact bytes before replacing the file and verify the actual destination.
 /// External changes to other individual fields may still merge.
@@ -1225,8 +1292,7 @@ fn transact_policy_with_cache(
     if project_known_policy(&raw)? != next {
         return Err(PolicyWriteError::Invalid);
     }
-    let json = serde_json::to_string_pretty(&raw).map_err(|_|PolicyWriteError::Invalid)?;
-    if json.len() as u64 > MAX_POLICY_BYTES { return Err(PolicyWriteError::Invalid); }
+    let json = serialize_policy_bounded(&raw)?;
     if read_optional_revision(current_path)? != latest_rev { return Err(PolicyWriteError::Conflict); }
     write(current_path, &json).map_err(|_|PolicyWriteError::Failed)?;
     let readback = read_policy_revision(current_path).map_err(|_|PolicyWriteError::Failed)?;
@@ -2887,6 +2953,344 @@ mod tests {
         assert!(loaded.auto_dnd_in_game);
         assert_eq!(loaded.corner, ToastCorner::TopRight);
         assert_eq!(std::fs::read(&path).unwrap(), partial);
+    }
+
+    #[test]
+    fn w53_large_compact_notification_policy_stays_editable() {
+        use NotificationCategory::{
+            AchievementUnlocked, FriendInGame, RecordingSaved, ScreenshotSaved,
+        };
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(NOTIF_RULES_FILENAME);
+        let owner: u64 = 76561198000000001;
+        let mut raw = serde_json::to_value(NotificationPolicy::default()).unwrap();
+        let mut app_rules = serde_json::Map::new();
+        for index in 1u32..=123 {
+            let key = AppNotificationKey::new(owner, 100_000 + index).unwrap();
+            let mut per_app = serde_json::Map::new();
+            for category in [AchievementUnlocked, FriendInGame, RecordingSaved, ScreenshotSaved] {
+                let name = serde_json::to_value(category).unwrap();
+                per_app.insert(
+                    name.as_str().unwrap().to_owned(),
+                    serde_json::json!({
+                        "show_toast": true,
+                        "play_sound": false,
+                        "show_in_game": true,
+                    }),
+                );
+            }
+            if index == 1 {
+                per_app.insert("FutureAppEvent".into(), serde_json::json!({"keep": "newer-client"}));
+            }
+            app_rules.insert(key.storage_key(), serde_json::Value::Object(per_app));
+        }
+        raw["app_rules"] = serde_json::Value::Object(app_rules);
+        raw["future_policy_sibling"] = serde_json::json!({"keep": true, "version": 9});
+
+        let compact_initial = serde_json::to_vec(&raw).unwrap();
+        let pretty_initial = serde_json::to_vec_pretty(&raw).unwrap();
+        assert!(compact_initial.len() as u64 <= MAX_POLICY_BYTES);
+        assert!(
+            pretty_initial.len() as u64 > MAX_POLICY_BYTES,
+            "synthetic 123-title fixture must overflow 64 KiB when pretty-printed"
+        );
+        std::fs::write(&path, &compact_initial).unwrap();
+
+        let mut cache = LivePolicyCache::default();
+        cache.refresh(&path);
+        let (initial_policy, state, receipt) = cache.observation();
+        assert!(state == PolicyReadState::Saved);
+        let initial_receipt = receipt.expect("valid large compact policy yields a receipt");
+        assert_eq!(initial_policy.popup_schedule(), PopupSchedule::Always);
+
+        // Schedule edit succeeds via compact fallback even though pretty JSON exceeds 64 KiB.
+        let outside = transact_policy_with_cache(
+            &path,
+            &initial_receipt,
+            PolicyEdit::Schedule(PopupSchedule::OutsideGames),
+            save_policy_json_durable,
+            Some(&mut cache),
+        )
+        .expect("OutsideGames edit must stay editable for large valid compact policies");
+        assert_eq!(outside.popup_schedule(), PopupSchedule::OutsideGames);
+        let disk_after_schedule = read_policy_revision(&path).unwrap();
+        assert!(disk_after_schedule.len() as u64 <= MAX_POLICY_BYTES);
+        let after_schedule: serde_json::Value =
+            serde_json::from_slice(&disk_after_schedule).unwrap();
+        assert!(serde_json::to_vec_pretty(&after_schedule).unwrap().len() as u64 > MAX_POLICY_BYTES);
+        assert_eq!(after_schedule["future_policy_sibling"], raw["future_policy_sibling"]);
+        let first_app = AppNotificationKey::new(owner, 100_001).unwrap();
+        assert_eq!(
+            after_schedule["app_rules"][first_app.storage_key().as_str()]["FutureAppEvent"],
+            serde_json::json!({"keep": "newer-client"})
+        );
+        assert_eq!(
+            transact_policy_with_cache(
+                &path,
+                &initial_receipt,
+                PolicyEdit::Schedule(PopupSchedule::Always),
+                |_, _| panic!("stale CAS receipt must not write"),
+                Some(&mut cache),
+            ),
+            Err(PolicyWriteError::Conflict)
+        );
+
+        // Per-game AppCell edit on one title preserves all other titles, schedule, and unknown siblings.
+        let second_app = AppNotificationKey::new(owner, 100_002).unwrap();
+        let fresh = cache.observation().2.unwrap();
+        let after_cell = transact_policy_with_cache(
+            &path,
+            &fresh,
+            PolicyEdit::AppCell(second_app, ScreenshotSaved, Popup, Some(false)),
+            save_policy_json_durable,
+            Some(&mut cache),
+        )
+        .expect("per-game edit on large compact policy must succeed");
+        assert_eq!(after_cell.popup_schedule(), PopupSchedule::OutsideGames);
+        assert_eq!(after_cell.app_cell_value(second_app, ScreenshotSaved, Popup), Some(false));
+        assert_eq!(after_cell.app_cell_value(second_app, ScreenshotSaved, Sound), Some(false));
+        assert_eq!(after_cell.app_cell_value(second_app, ScreenshotSaved, WhilePlaying), Some(true));
+        assert_eq!(after_cell.app_cell_value(first_app, ScreenshotSaved, Popup), Some(true));
+        let after_app_edit: serde_json::Value =
+            serde_json::from_slice(&read_policy_revision(&path).unwrap()).unwrap();
+        assert_eq!(after_app_edit["future_policy_sibling"], raw["future_policy_sibling"]);
+
+        // Genuine capacity exhaustion returns TooLarge without writing, while shrinking/reset edits stay available.
+        let mut padded = after_app_edit;
+        padded["capacity_pad"] = serde_json::Value::String(String::new());
+        let overhead = serde_json::to_vec(&padded).unwrap().len() as u64;
+        assert!(overhead + 32 < MAX_POLICY_BYTES);
+        let fill = (MAX_POLICY_BYTES - overhead).saturating_sub(16) as usize;
+        padded["capacity_pad"] = serde_json::Value::String("x".repeat(fill));
+        let near_cap_bytes = serde_json::to_vec(&padded).unwrap();
+        assert!(near_cap_bytes.len() as u64 <= MAX_POLICY_BYTES);
+        assert!(MAX_POLICY_BYTES - near_cap_bytes.len() as u64 <= 32);
+        std::fs::write(&path, &near_cap_bytes).unwrap();
+        cache.refresh(&path);
+        let (near_policy, near_state, near_receipt) = cache.observation();
+        assert!(near_state == PolicyReadState::Saved);
+        let near_receipt = near_receipt.expect("near-cap compact policy stays observable");
+
+        let extra_app = AppNotificationKey::new(owner, 100_999).unwrap();
+        assert_eq!(
+            transact_policy_with_cache(
+                &path,
+                &near_receipt,
+                PolicyEdit::AppCell(extra_app, AchievementUnlocked, Popup, Some(false)),
+                |_, _| panic!("genuine capacity exhaustion must fail before writing"),
+                Some(&mut cache),
+            ),
+            Err(PolicyWriteError::TooLarge)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), near_cap_bytes);
+        assert_eq!(cache.presentation_policy(), near_policy);
+
+        // Resetting an existing override shrinks the policy and succeeds under the 64 KiB cap.
+        let reset_receipt = cache.observation().2.unwrap();
+        let shrunk = transact_policy_with_cache(
+            &path,
+            &reset_receipt,
+            PolicyEdit::AppCell(first_app, AchievementUnlocked, Popup, None),
+            save_policy_json_durable,
+            Some(&mut cache),
+        )
+        .expect("reset/shrinking edit must remain available at capacity");
+        assert_eq!(shrunk.app_cell_value(first_app, AchievementUnlocked, Popup), None);
+        assert_eq!(shrunk.app_cell_value(first_app, AchievementUnlocked, Sound), Some(false));
+        assert_eq!(shrunk.app_cell_value(second_app, ScreenshotSaved, Popup), Some(false));
+        let shrunk_bytes = read_policy_revision(&path).unwrap();
+        assert!(shrunk_bytes.len() < near_cap_bytes.len());
+        let shrunk_raw: serde_json::Value = serde_json::from_slice(&shrunk_bytes).unwrap();
+        assert_eq!(shrunk_raw["future_policy_sibling"], raw["future_policy_sibling"]);
+        assert_eq!(shrunk_raw["capacity_pad"], padded["capacity_pad"]);
+
+        // Hard 64 KiB read cap still fails closed on genuinely oversized files.
+        let mut oversized = shrunk_bytes;
+        oversized.resize(MAX_POLICY_BYTES as usize + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(read_policy_revision(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut fresh_cache = LivePolicyCache::default();
+        fresh_cache.refresh(&path);
+        let (protected, read_state, read_receipt) = fresh_cache.observation();
+        assert!(read_state == PolicyReadState::Invalid && read_receipt.is_none());
+        assert!(protected.do_not_disturb && protected.hide_chat_previews);
+    }
+
+    #[test]
+    fn w53_native_notification_save_durability_faults() {
+        use NotificationCategory::{AchievementUnlocked, DownloadComplete};
+        use PresentationChannel::Popup;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(NOTIF_RULES_FILENAME);
+        let dir_entries = |root: &Path| -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let mut initial = NotificationPolicy {
+            corner: ToastCorner::BottomLeft,
+            ..Default::default()
+        };
+        assert!(initial.toggle_cell(DownloadComplete, Popup));
+        let app = AppNotificationKey::new(7, 42).unwrap();
+        let mut raw = serde_json::to_value(&initial).unwrap();
+        raw["future_durable"] = serde_json::json!({"tag": 42, "keep": true});
+        initial = edit_latest(
+            &mut raw,
+            &initial,
+            &initial,
+            PolicyEdit::AppCell(app, AchievementUnlocked, Popup, Some(false)),
+        )
+        .unwrap();
+        let initial_json = serde_json::to_string_pretty(&raw).unwrap();
+        save_policy_json_durable(&path, &initial_json).unwrap();
+        let initial_bytes = read_policy_revision(&path).unwrap();
+        assert_eq!(dir_entries(dir.path()), vec![NOTIF_RULES_FILENAME.to_owned()]);
+
+        let mut cache = LivePolicyCache::default();
+        cache.refresh(&path);
+        let (visible, read, receipt) = cache.observation();
+        assert!(read == PolicyReadState::Saved && visible == initial);
+        let observed = receipt.expect("initial saved observation");
+
+        // 1. Staged-file sync failure: single attempt, no destination overwrite, no leftover temp, no cache publish.
+        let mut staged_calls = 0usize;
+        let staged_err = transact_policy_with_cache(
+            &path,
+            &observed,
+            PolicyEdit::Schedule(PopupSchedule::OutsideGames),
+            |p, json| {
+                save_policy_json_durable_with(
+                    p,
+                    json,
+                    |_| {
+                        staged_calls += 1;
+                        Err(io::Error::other("synthetic staged file sync fault"))
+                    },
+                    |_| panic!("parent dir sync must not run after staged file sync fails"),
+                )
+            },
+            Some(&mut cache),
+        );
+        assert_eq!(staged_err, Err(PolicyWriteError::Failed));
+        assert_eq!(staged_calls, 1, "staged sync failure must not trigger blind retry");
+        assert_eq!(std::fs::read(&path).unwrap(), initial_bytes);
+        assert_eq!(dir_entries(dir.path()), vec![NOTIF_RULES_FILENAME.to_owned()]);
+        assert_eq!(cache.presentation_policy(), initial);
+        assert_eq!(cache.last_good.as_deref(), Some(initial_bytes.as_slice()));
+
+        // 2. Parent-directory sync failure: single attempt, no false cache publication, uncertain reload recovers reality.
+        let mut staged_ok_calls = 0usize;
+        let mut parent_calls = 0usize;
+        let parent_err = transact_policy_with_cache(
+            &path,
+            &observed,
+            PolicyEdit::Schedule(PopupSchedule::OutsideGames),
+            |p, json| {
+                save_policy_json_durable_with(
+                    p,
+                    json,
+                    |file| {
+                        staged_ok_calls += 1;
+                        file.sync_all()
+                    },
+                    |_| {
+                        parent_calls += 1;
+                        Err(io::Error::other("synthetic parent dir sync fault"))
+                    },
+                )
+            },
+            Some(&mut cache),
+        );
+        assert_eq!(parent_err, Err(PolicyWriteError::Failed));
+        assert_eq!((staged_ok_calls, parent_calls), (1, 1), "parent sync failure must not blind-retry");
+        assert_eq!(dir_entries(dir.path()), vec![NOTIF_RULES_FILENAME.to_owned()]);
+        assert_eq!(
+            cache.presentation_policy(),
+            initial,
+            "cache must not publish unconfirmed write before durability/readback receipt"
+        );
+        assert_eq!(cache.last_good.as_deref(), Some(initial_bytes.as_slice()));
+
+        // Invalidate-and-reload path surfaces actual disk state without clobbering unrelated fields.
+        cache.loaded_once = false;
+        let reloaded_after_fault =
+            cache.read_at(&path, Instant::now(), LivePolicyCache::presentation_policy);
+        assert_eq!(reloaded_after_fault.popup_schedule(), PopupSchedule::OutsideGames);
+        assert_eq!(reloaded_after_fault.corner, ToastCorner::BottomLeft);
+        assert_eq!(reloaded_after_fault.cell_value(DownloadComplete, Popup), Some(false));
+        assert_eq!(reloaded_after_fault.app_cell_value(app, AchievementUnlocked, Popup), Some(false));
+        let disk_after_fault: serde_json::Value =
+            serde_json::from_slice(&read_policy_revision(&path).unwrap()).unwrap();
+        assert_eq!(disk_after_fault["future_durable"], raw["future_durable"]);
+        assert_eq!(
+            transact_policy_with_cache(
+                &path,
+                &observed,
+                PolicyEdit::Schedule(PopupSchedule::Never),
+                |_, _| panic!("pre-fault receipt must not write after reload"),
+                Some(&mut cache),
+            ),
+            Err(PolicyWriteError::Conflict)
+        );
+
+        // 3. Durable success publishes to warm cache and is readable from a fresh cache.
+        let fresh_receipt = cache.observation().2.expect("reloaded receipt");
+        let saved = transact_policy_with_cache(
+            &path,
+            &fresh_receipt,
+            PolicyEdit::ChatPreviewPrivacy(true),
+            save_policy_json_durable,
+            Some(&mut cache),
+        )
+        .expect("durable notification policy save must succeed");
+        assert!(saved.hide_chat_previews);
+        assert_eq!(saved.popup_schedule(), PopupSchedule::OutsideGames);
+        assert_eq!(saved.corner, ToastCorner::BottomLeft);
+        assert_eq!(saved.cell_value(DownloadComplete, Popup), Some(false));
+        assert_eq!(saved.app_cell_value(app, AchievementUnlocked, Popup), Some(false));
+        assert_eq!(dir_entries(dir.path()), vec![NOTIF_RULES_FILENAME.to_owned()]);
+        let saved_raw: serde_json::Value =
+            serde_json::from_slice(&read_policy_revision(&path).unwrap()).unwrap();
+        assert_eq!(saved_raw["future_durable"], raw["future_durable"]);
+
+        let mut cold_cache = LivePolicyCache::default();
+        cold_cache.refresh(&path);
+        let (cold_policy, cold_state, cold_receipt) = cold_cache.observation();
+        assert!(cold_state == PolicyReadState::Saved && cold_receipt.is_some());
+        assert_eq!(cold_policy, saved);
+
+        // 4. Bounded fail-closed handling for corrupt input and non-regular destinations stays intact.
+        let dir_target = dir.path().join("not-a-regular-file");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert_eq!(
+            save_policy_json_durable(&dir_target, "{}").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::write(&path, b"{truncated").unwrap();
+        assert_eq!(
+            transact_policy_with_cache(
+                &path,
+                cold_receipt.as_ref().unwrap(),
+                PolicyEdit::ChatPreviewPrivacy(false),
+                |_, _| panic!("corrupt disk state must fail closed before writing"),
+                Some(&mut cold_cache),
+            ),
+            Err(PolicyWriteError::Invalid)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{truncated");
+        let mut corrupt_cache = LivePolicyCache::default();
+        corrupt_cache.refresh(&path);
+        let (protected, corrupt_state, corrupt_receipt) = corrupt_cache.observation();
+        assert!(corrupt_state == PolicyReadState::Invalid && corrupt_receipt.is_none());
+        assert!(protected.do_not_disturb && protected.hide_chat_previews);
     }
 }
 
