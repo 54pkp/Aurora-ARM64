@@ -171,6 +171,37 @@ mod tests{
         assert!(key.phase(&s,third,false,Some(41)).is_none());
     }
     #[test]
+    fn w53_manual_clip_key_game_switch_retires_old_start_and_stop() {
+        let game_a = scope();
+        let game_b = RecordingScope { app_id: game_a.app_id + 1, ..game_a.clone() };
+        let relaunched_a = RecordingScope { session: game_a.session + 1, ..game_a.clone() };
+        let now = Instant::now();
+        let later = now + Duration::from_millis(300);
+        let expiry = now + Duration::from_secs(20);
+        let mut key = ManualClipKey::default();
+
+        assert!(key.arm(game_a.clone(), now, expiry));
+        let old_start = key.phase(&game_a, now, true, None).unwrap();
+        let Phase::Start { segment } = old_start else { panic!() };
+        assert!(key.spend(&game_a, old_start, now, now, true, None));
+        key.start_result(&game_a, segment, Some(41));
+        let old_stop = key.phase(&game_a, later, false, Some(41)).unwrap();
+
+        key.retire_wrong_scope(&game_b);
+        assert!(key.phase(&game_b, later, true, Some(41)).is_none());
+        key.retire_wrong_scope(&relaunched_a);
+        assert!(key.phase(&relaunched_a, later, true, Some(41)).is_none());
+        assert!(key.arm(relaunched_a.clone(), later, expiry));
+        let fresh_start = key.phase(&relaunched_a, later, true, None).unwrap();
+        assert_ne!(old_start, fresh_start);
+        assert!(!key.spend(&relaunched_a, old_start, now, later, true, None));
+        assert!(!key.spend(&relaunched_a, old_stop, later, later, false, Some(41)));
+        key.start_result(&game_a, segment, Some(41));
+        key.retire_phase(&game_a, old_stop);
+        assert!(key.spend(&relaunched_a, fresh_start, later, later, true, None));
+    }
+
+    #[test]
     fn w52_manual_clip_key_expiry_refusal_scope_and_replacement_do_not_rearm(){
         let s=scope();let now=Instant::now();let expires=now+Duration::from_secs(20);
         let mut key=ManualClipKey::default();
