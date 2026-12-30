@@ -466,7 +466,8 @@ fn settings_final_scroll_paint_scope(display_pane: bool, root: bool, steam_launc
     section: usize) -> bool
 {
     display_pane || (root && steam_launcher
-        && matches!(section,host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT | host::KEYBOARD))
+        && matches!(section, host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT
+            | host::KEYBOARD | host::INTERNET | host::BLUETOOTH | host::STORAGE))
 }
 
 // Reader controls are range/reveal-only, never an A/Select action.
@@ -2128,6 +2129,34 @@ mod tests {
         }
         assert!(super::settings_final_scroll_paint_scope(true,false,false,host::DISPLAY));
         assert!(!super::settings_final_scroll_paint_scope(false,true,true,host::LIBRARY));
+    }
+
+
+    #[test]
+    fn m26s_network_bluetooth_and_storage_paint_final_scroll_without_idle_loop() {
+        use crate::bigpicture::focus::Scroller;
+        let repaint = SettingsPageLayout::display_needs_final_scroll_paint;
+        for section in [host::INTERNET, host::BLUETOOTH, host::STORAGE] {
+            let scope = |root, launcher| super::settings_final_scroll_paint_scope(false, root, launcher, section);
+            assert!(scope(true, true));
+            assert!(!scope(false, true) && !scope(true, false));
+            for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+                let mut scroll = Scroller::default();
+                let visible = 190.0 * scale;
+                let last = (380.0 * scale, 440.0 * scale);
+                scroll.reveal(last.0, last.1, visible, 20.0 * scale);
+                scroll.clamp(465.0 * scale, visible);
+                let painted = scroll.pos;
+                scroll.pos = scroll.target; // same assignment as reduced-motion Settings
+                assert!(repaint(painted, scroll.pos, false));
+                assert!(!repaint(painted, scroll.pos, true));
+                assert!(!repaint(scroll.pos, scroll.pos, false));
+                assert!(last.0 >= scroll.pos && last.1 <= scroll.pos + visible + 0.01);
+                scroll.reveal(0.0, 50.0 * scale, visible, 20.0 * scale);
+                assert_eq!(scroll.target, 0.0);
+                assert!(repaint(scroll.pos, scroll.target, false));
+            }
+        }
     }
 
     #[test]
@@ -5776,7 +5805,8 @@ mod row_renderer {
                         {
                             // A presentation-only group header is not registered
                             // as a body row and cannot gain focus or dispatch.
-                            paint_calibrated_subheader(&mut y, &label, false);
+                            let band = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+                            y = paint_accessible_body_heading(&q, band, control_scale, text, &label).bottom();
                             continue;
                         }
                         if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
@@ -9137,6 +9167,69 @@ mod columns {
         }
     }
 
+
+    #[test]
+    fn m26s_deep_settings_back_restores_exact_parent_then_original_rail() {
+        let ctx = egui::Context::default();
+        let root = std::path::PathBuf::from("/fixture/removable");
+        for section in [INTERNET, BLUETOOTH, STORAGE] {
+            for pct in [100, 110, 120, 130, 140, 150] {
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(section, 1.0);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                super::settings_paint::publish_native_text_scale(&ctx, pct);
+                // The leaf retains the settled root offset independent of
+                // text reflow; the root painter reconciles the actual row.
+                let pos = f32::from(pct) * 0.31;
+                let target = pos + 10.0;
+                bp.settings.last_row_index = Some(3);
+                let scroll = bp.scroller("rows");
+                scroll.pos = pos;
+                scroll.target = target;
+                let now = std::time::Instant::now();
+                let (opener, leaf, apply): (Id, Id, fn(&mut BigPicture)) = match section {
+                    INTERNET => {
+                        assert!(enter_network_details(&mut bp));
+                        (network_details::entry_id(), network_details::back_id(), apply_network_transition_focus)
+                    }
+                    BLUETOOTH => {
+                        assert!(enter_bluetooth_overview(&mut bp));
+                        (bluetooth_overview::entry_id(), bluetooth_overview::back_id(), apply_bluetooth_transition_focus)
+                    }
+                    STORAGE => {
+                        bp.settings.storage_cache = Some((now, vec![StorageEntry {
+                            path: root.clone(), free_bytes: None, summary: Default::default(),
+                            breakdown: Default::default(), per_game: Default::default(),
+                            cached_copies: vec![], orphaned: Default::default(),
+                            mount_summary: Default::default(), verified_removable_mount: None,
+                        }], 0));
+                        let selection = storage_details::ReadOnlyLibrarySelection::from_visible_row(now, &root);
+                        let opener = selection.row_id();
+                        assert!(enter_storage_details(&mut bp, std::slice::from_ref(&root), now, selection));
+                        (opener, storage_details::back_id(), apply_storage_transition_focus)
+                    }
+                    _ => unreachable!(),
+                };
+                apply(&mut bp);
+                assert_eq!(bp.focus.current, Some(leaf));
+                assert!(consume_active_settings_back(&mut bp));
+                apply(&mut bp);
+                assert_eq!(bp.focus.current, Some(opener));
+                assert_eq!(bp.settings.last_row_index, Some(3));
+                assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (pos, target));
+                // Model the actual parent registration before the next B.
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![opener];
+                assert!(consume_active_settings_back(&mut bp));
+                assert_eq!(bp.focus.current, Some(nav_id(section)));
+                assert_eq!(bp.settings.section, section);
+                assert_eq!(bp.page(), Page::Settings);
+                assert!(!consume_active_settings_back(&mut bp));
+            }
+        }
+    }
+
     #[test]
     fn w19_settings_cold_manual_and_auto_preview_recompute_in_the_same_frame() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
@@ -9811,7 +9904,17 @@ mod columns {
             }
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
-            let wheel = if !storage_block_input && ui.rect_contains_pointer(area) {
+            // The rail may have changed the section after this frame's body
+            // geometry and directional source were chosen. Keep the
+            // destination title/content current, but discard motion and
+            // cached row witnesses from the departing section.
+            let body_scroll_blocked = mixed_section || storage_block_input;
+            let body_direction = if body_scroll_blocked || queue_focus_retargeted || movie_return_block {
+                None
+            } else {
+                dir
+            };
+            let wheel = if !body_scroll_blocked && ui.rect_contains_pointer(area) {
                 ui.input(|i| i.smooth_scroll_delta.y)
             } else { 0.0 };
             let scroll = bp.scroller("rows");
@@ -9824,7 +9927,7 @@ mod columns {
                     && !movie_return_block
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
-                direction: if storage_block_input || queue_focus_retargeted || movie_return_block { None } else { dir },
+                direction: body_direction,
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
@@ -9835,7 +9938,7 @@ mod columns {
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
-                    dir: if storage_block_input || queue_focus_retargeted || movie_return_block { None } else { dir },
+                    dir: body_direction,
                 }.render(bp, ui, f, list_rows, &body_input);
             if steam_skin {
                 bp.settings.pending_step = None;
@@ -9869,11 +9972,13 @@ mod columns {
                 return f.view.height();
             }
             bp.settings.root_row_ids.clear();
-            if root_owns_input {
+            if mixed_section && !enter_rows {
+                bp.settings.root_rendered = false;
+            } else if root_owns_input {
                 bp.settings.root_rendered = true;
                 bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
             }
-            if let Some((source, direction, index, _)) = system_vertical {
+            if !mixed_section && let Some((source, direction, index, _)) = system_vertical {
                 let target = system::system_vertical_row(
                     &bp.settings.root_row_ids, source, direction, Some(index),
                 );
@@ -9899,7 +10004,7 @@ mod columns {
             }
             let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
             // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
-            if column_move == SettingsColumnMove::Stay && from_row
+            if !mixed_section && column_move == SettingsColumnMove::Stay && from_row
                 && !is_nav(bp.focus.current)
                 && !is_tab(bp.focus.current)
                 && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
@@ -9942,7 +10047,9 @@ mod columns {
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
-            let mut entry = first_row.filter(|_| (enter_rows || into_rows)
+            // A deliberate activation on the new rail item still enters its
+            // body. An inferred Right step from the old column does not.
+            let mut entry = first_row.filter(|_| (enter_rows || (!mixed_section && into_rows))
                 && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
@@ -9987,14 +10094,14 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = !storage_block_input && !queue_focus_retargeted && !movie_return_block
+            let manual = !body_scroll_blocked && !queue_focus_retargeted && !movie_return_block
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
                 entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
-                    || (dir.is_some() && !controller_block_input && !storage_block_input)
+                    || (body_direction.is_some() && !controller_block_input)
                     || activated_row || reveal_only.is_some(),
             );
             let reveal = if reveal_only.is_some() { reveal }
@@ -10002,7 +10109,7 @@ mod columns {
             let final_section = bp.settings.section;
             let sc = bp.scroller("rows");
             let painted_scroll_pos = sc.pos;
-            if !storage_block_input {
+            if !body_scroll_blocked {
                 sc.target -= wheel;
                 if f.stick_scroll != 0.0 {
                     sc.target += f.stick_scroll;

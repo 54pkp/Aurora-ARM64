@@ -1012,7 +1012,12 @@ pub(super) enum VolumeSnapshot<'a> {
     },
 }
 
-use local::storage_breakdown::VolumeStorageUsage;
+use local::storage_breakdown::{VolumeCapacity, VolumeStorageUsage};
+
+fn measured_volume_capacity(usage: VolumeStorageUsage) -> Option<VolumeCapacity> {
+    let capacity = usage.capacity?;
+    VolumeCapacity::measured(capacity.total, capacity.available)
+}
 
 impl VolumeSnapshot<'_> {
     fn volume_usage(self) -> Option<VolumeStorageUsage> {
@@ -1020,7 +1025,15 @@ impl VolumeSnapshot<'_> {
     }
 
     fn copy_inventory(self) -> Option<bool> {
-        match self { Self::Accounted { app_usage_complete, .. } => Some(app_usage_complete), _ => None }
+        // The complete inventory is evidence only with a valid capacity and
+        // current categories from the same accounting receipt.
+        match self {
+            Self::Accounted { usage, app_usage_complete, .. } => Some(
+                app_usage_complete && measured_volume_capacity(usage).is_some()
+                    && usage.categories.is_some(),
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -1065,9 +1078,11 @@ impl VolumeUsage {
     }
 
     fn from_accounting(usage: VolumeStorageUsage, omitted_copies: usize) -> Self {
-        let capacity = usage.capacity.and_then(|c| local::storage_breakdown::VolumeCapacity::measured(c.total, c.available));
+        let capacity = measured_volume_capacity(usage);
         let free = capacity.map(|c| c.available);
-        let Some(c) = usage.categories else {
+        // Production accounting can only attest categories against a valid
+        // physical capacity. A malformed receipt must not display stale usage.
+        let Some(c) = usage.categories.filter(|_| capacity.is_some()) else {
             return Self { observed: [None, None, None, None, None, free], volume_sample: true,
                 omitted_copies, ..Self::default() };
         };
@@ -1289,8 +1304,7 @@ pub(super) fn volume_capacity_caption(entry: &StorageEntry) -> Option<String> {
 }
 
 pub(super) fn accounted_capacity_caption(usage: VolumeStorageUsage) -> Option<String> {
-    let sample = usage.capacity?;
-    let sample = local::storage_breakdown::VolumeCapacity::measured(sample.total, sample.available)?;
+    let sample = measured_volume_capacity(usage)?;
     Some(capacity_caption(sample.available, Some(sample.total)))
 }
 
@@ -1870,7 +1884,10 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
         // The Steam root painter anchors measured free at the far end via
         // RootCapacity; legacy fallback must not place an unknown gap as free.
         segments: Vec::new() });
-    let mut games = storage_top_apps::first_volume_games(entry);
+    // The fast pass has no current per-copy observation. An entirely free
+    // measured volume contradicts old recorded usage; keep only its capacity.
+    let mut games = if total == Some(free) { Vec::new() }
+        else { storage_top_apps::first_volume_games(entry) };
     let order = if steam && !games.is_empty() {
         append_root_order(out, ctx, &ReadOnlyLibrarySelection::from_volume(selected),
             games.len(), 0, false, true, !played.is_empty())
@@ -1998,8 +2015,7 @@ fn append_observed_rows_phase(
     let (view, usage) = volume_detail(entry, snapshot, |_| String::new());
     let values = usage.categories(media, true);
     let total = match account {
-        Some(volume) => volume.capacity.and_then(|c| local::storage_breakdown::VolumeCapacity::measured(c.total, c.available))
-            .map(|c| c.total),
+        Some(volume) => measured_volume_capacity(volume).map(|c| c.total),
         None => observed_capacity(entry).and_then(|(_, total)| total),
     };
     if let Some(volume) = selected.volume() {
@@ -2134,6 +2150,15 @@ fn copy_matches_volume(copy: &StorageCopyRow, selected: &ReadOnlyLibrarySelectio
     }
 }
 
+fn admitted_detail_copy(
+    selected: &ReadOnlyLibrarySelection, entry: &StorageEntry, snapshot: VolumeSnapshot<'_>,
+    copy: &StorageCopyRow,
+) -> bool {
+    entry_is_observed(entry)
+        && snapshot.copy_inventory().is_none_or(|complete| complete && entry.breakdown.games_bytes > 0)
+        && observed_detail_copy(selected, entry, copy)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
@@ -2141,7 +2166,7 @@ pub(super) fn draw_observed(
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
     match observed_volume(selected, snapshot).and_then(|entry| {
-        if copy.is_none_or(|copy| entry_is_observed(entry) && observed_detail_copy(selected, entry, copy)) {
+        if copy.is_none_or(|copy| admitted_detail_copy(selected, entry, snapshot, copy)) {
             Ok(entry)
         } else {
             Err(VolumeIssue::Unavailable)
@@ -3964,6 +3989,7 @@ mod tests {
         secondary.cached_copies[0].name = "Current tab".to_owned();
         secondary.free_bytes = None;
         secondary.breakdown.free_space_bytes = None;
+        secondary.breakdown.games_bytes = 50;
         let entries = [other, secondary];
         let key = root_focus_volume("/fixture/b/Games", 2, receipt);
         let selection = ReadOnlyLibrarySelection::from_volume(&key);
@@ -4560,6 +4586,110 @@ mod tests {
         });
         out.textures_delta.clear();
     }
+
+
+    #[test]
+    fn m26s_storage_tab_switch_with_empty_remount_retires_old_cards_and_focus() {
+        use super::super::{Act, Row};
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let root = format!("/fixture/{}/Games", "Same long label ".repeat(16));
+        let previous = root_focus_volume(&root, 1, at);
+        let next = at + Duration::from_millis(1);
+        let replacement = root_focus_volume(&root, 2, next);
+        let sibling = root_focus_volume("/fixture/sibling/Games", 3, next);
+        let mut occupied = w37_observed_entry(&root, 0, 42);
+        occupied.breakdown.games_bytes = 13;
+        occupied.mount_summary.total_bytes = 100;
+        let mut empty = w37_observed_entry(&root, 80, 42);
+        // Same path and stale manifest AppID, but no game payload on this root.
+        empty.mount_summary.total_bytes = 100;
+        let former = ReadOnlyLibrarySelection::from_volume(&previous);
+        let current = ReadOnlyLibrarySelection::from_volume(&replacement);
+        let pick = |copy: &StorageCopyRow| Act::InspectStorageCopy(copy.clone());
+        let usage = |free| VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(100, free),
+            categories: Some(local::storage_breakdown::VolumeCategoryTotals {
+                games: 13, dlc: Some(0), ..Default::default()
+            }),
+        };
+        let source = VolumeSnapshot::Accounted {
+            receipt: at, entries: std::slice::from_ref(&occupied),
+            usage: usage(0), app_usage_complete: true,
+        };
+        let measure = |usage| VolumeSnapshot::Accounted {
+            receipt: next, entries: std::slice::from_ref(&empty), usage, app_usage_complete: true,
+        };
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let tabs = |key: &VolumeKey, keys: &[VolumeKey], caption: String| vec![Row::StorageTabs {
+                tabs: keys.iter().map(|tab| VolumeTab {
+                    key: tab.clone(), title: "Games".into(), capacity: caption.clone(),
+                    preferred: false, kind: StorageKind::ExternalUsb,
+                }).collect(),
+                selected: key.clone(),
+            }];
+            let mut rows = tabs(&previous, std::slice::from_ref(&previous),
+                accounted_capacity_caption(usage(0)).unwrap());
+            assert!(append_observed_rows(&mut rows, ctx, &former, source, pick));
+            let old = root_focus_copy(&previous, 42, "steamapps/common/42");
+            let saved = StorageRootFocusRows::from_rows(&rows);
+            assert!(saved.contains(old.row_id()), "valid full disk retains its card");
+            assert_eq!(root_capacity(ctx, &previous).unwrap().values[5], Some(0));
+
+            // Switching/remounting the same display label keeps the selected
+            // header and measured free space, but cannot mint a stale game.
+            let snapshot = measure(usage(80));
+            let mut rows = tabs(&replacement, &[replacement.clone(), sibling.clone()],
+                accounted_capacity_caption(usage(80)).unwrap());
+            assert!(append_observed_rows(&mut rows, ctx, &current, snapshot, pick));
+            assert!(matches!(&rows[0], Row::StorageTabs { selected, tabs }
+                if selected == &replacement && tabs[0].capacity == accounted_capacity_caption(usage(80)).unwrap()));
+            assert!(matches!(&rows[1], Row::StorageBar { label, .. }
+                if label == &empty.path.display().to_string()));
+            assert_eq!(root_capacity(ctx, &replacement).unwrap().values[5], Some(80));
+            assert!(root_capacity(ctx, &previous).is_none());
+            assert!(rows.iter().all(|row| !matches!(row, Row::Button { .. })));
+            assert!(rows.iter().any(|row| matches!(row, Row::Info { value, .. } if value == t!("None found"))));
+            let stale = root_focus_copy(&replacement, 42, "steamapps/common/42");
+            assert!(!admitted_detail_copy(&current, &empty, snapshot, &stale));
+            let projected = StorageRootFocusRows::from_rows(&rows);
+            assert_eq!(projected.focus_after_change(Some(&saved), Some(old.row_id())), Some(replacement.tab_id()));
+
+            // Same current view enters/exits refresh and then loses the root.
+            rows.truncate(1);
+            assert!(append_retained_rows(&mut rows, ctx, &current, snapshot, pick,
+                Default::default(), &Default::default()));
+            assert!(!StorageRootFocusRows::from_rows(&rows).contains(stale.row_id()));
+            rows = tabs(&sibling, std::slice::from_ref(&sibling), t!("Unknown").into());
+            assert!(!append_observed_rows(&mut rows, ctx,
+                &ReadOnlyLibrarySelection::from_volume(&sibling), VolumeSnapshot::RootMissing, pick));
+            assert!(root_capacity(ctx, &replacement).is_none());
+            assert_eq!(StorageRootFocusRows::from_rows(&rows)
+                .focus_after_change(Some(&projected), Some(replacement.tab_id())), Some(sibling.tab_id()));
+
+            // An explicitly invalid zero-capacity receipt cannot reattach
+            // either the last game rows or numerical occupation.
+            let mut invalid = usage(0);
+            invalid.capacity = Some(VolumeCapacity { total: 0, available: 0 });
+            rows.clear();
+            assert!(append_observed_rows(&mut rows, ctx, &current, measure(invalid), pick));
+            let cap = root_capacity(ctx, &replacement).unwrap();
+            assert_eq!((cap.total, cap.values), (None, [None; 6]));
+            assert!(rows.iter().any(|row| matches!(row, Row::Info { label, value }
+                if label == t!("Installed games") && value == t!("Unknown"))));
+
+            let mut first = empty.clone();
+            first.free_bytes = Some(100);
+            first.breakdown.free_space_bytes = Some(100);
+            rows.clear();
+            assert!(append_first_observed_rows(&mut rows, ctx, &replacement, &first, true,
+                Default::default(), &Default::default()).is_empty());
+            assert_eq!(root_capacity(ctx, &replacement).unwrap().values[5], Some(100));
+        });
+        frame.textures_delta.clear();
+    }
+
 
     #[test]
     fn w37_h54_empty_result_is_not_a_failed_scan() {

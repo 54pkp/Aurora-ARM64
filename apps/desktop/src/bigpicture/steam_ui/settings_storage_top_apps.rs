@@ -153,6 +153,13 @@ pub(super) fn accounted_detail_games(
     {
         return None;
     }
+    // Recorded manifest rows are keyed by path and may outlive an eject or
+    // same-path remount. A complete scan with no game bytes on THIS root
+    // cannot certify those rows, even if a sibling library on the same
+    // volume still has games. First-pass and legacy projections are separate.
+    if entry.breakdown.games_bytes == 0 {
+        return Some((Vec::new(), 0));
+    }
     Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies)))
 }
 
@@ -476,6 +483,7 @@ mod tests {
         ], [(41, aux(41, 2, 3, 5)), (44, aux(44, 999, 0, 0))]);
         volume.free_bytes = None;
         volume.breakdown.free_space_bytes = None;
+        volume.breakdown.games_bytes = 1050;
         assert!(accounted_detail_games(&volume, false).is_none());
         let (mut games, omitted) = accounted_detail_games(&volume, true).unwrap();
         assert_eq!(omitted, 3);
