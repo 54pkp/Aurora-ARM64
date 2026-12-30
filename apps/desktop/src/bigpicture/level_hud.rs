@@ -680,6 +680,7 @@ mod tests {
     #[test]
     fn w47_narrow_hardware_card_keeps_the_full_value_at_scaled_size() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (_, value, percent) = volume(100).display();
         assert_eq!(value, "100%");
         assert_eq!(percent, Some(100));
@@ -690,6 +691,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_level_text(ui.painter(), area, area.center().y,
                     "Brightness long label", &value, FontId::proportional(14.0 * scale), color, true));
+            textures.finish(&mut out);
             let mut ink = Vec::new();
             let mut found = false;
             for clipped in &out.shapes {
@@ -710,7 +712,6 @@ mod tests {
                 }
             }
             assert!(found, "readout must remain whole rather than clipped");
-            out.textures_delta.clear();
         }
     }
 
@@ -876,16 +877,17 @@ mod tests {
     #[test]
     fn w120_steam_volume_root_and_passive_frames_move_ink_not_the_surface() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = ui::Theme::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 600.0));
         let mut h = LevelHud::default();
         h.show(volume(35), 0.0);
-        let frame = |time, reduced, passive| {
+        let mut frame = |time, reduced, passive| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if passive { h.paint_frame(ui.ctx(), &theme, time, reduced, false, true); }
                 else { h.paint(ui.ctx(), &theme, time, reduced, false, true); }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_2 && r.rect.height() == 44.0 =>
                     Some((r.rect, s.clip_rect)),
@@ -961,6 +963,7 @@ mod tests {
     #[test]
     fn w52_first_scaled_hardware_pass_paints_its_exact_current_safe_slot() {
         let ctx=Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme=ui::Theme::default();
         let mut h=LevelHud::default();
         h.show(volume(100),0.0);
@@ -980,6 +983,7 @@ mod tests {
                 assert!((slot.height()-(44.0+18.0*(scale-1.0))).abs()<0.01);
                 h.paint_frame(ui.ctx(),&theme,0.25,true,false,true);
             });
+            textures.finish(&mut out);
             let slot=reserved.unwrap();
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(r)
                 if r.fill==SpPalette::GREYNEUTRAL_2 && r.rect==slot && shape.clip_rect==slot)),
@@ -987,13 +991,13 @@ mod tests {
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t)
                 if t.galley.text()=="100%" && !t.galley.elided
                 && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
-            out.textures_delta.clear();
         }
     }
 
     #[test]
     fn w52_native_passive_level_hud_uses_this_pass_exclusion_and_ink() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = ui::Theme::default();
         let mut h = LevelHud::default();
         h.show(volume(100), 0.0);
@@ -1014,13 +1018,13 @@ mod tests {
                     reserved = Some(slot);
                     h.paint_frame(ui.ctx(), &theme, 0.25, true, false, true);
                 });
+                textures.finish(&mut out);
                 let slot = reserved.unwrap();
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
                     if r.fill == SpPalette::GREYNEUTRAL_2 && r.rect == slot && shape.clip_rect == slot)));
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text() == "100%" && !t.galley.elided
                     && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
-                out.textures_delta.clear();
             }
         }
     }
@@ -1261,6 +1265,7 @@ mod tests {
     #[test]
     fn both_skins_are_paint_only_and_leave_launcher_and_egui_focus_unchanged() {
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = ui::Theme::default();
         let row = Id::unique("focused-game");
         let mut focus = Focus::default();
@@ -1278,7 +1283,7 @@ mod tests {
                 h.paint(ui.ctx(), &theme, 0.5, false, false, steam);
                 assert_eq!(before, ui.ctx().memory(|m| m.focused()));
             });
-            out.textures_delta.clear(); // No GPU: this test only inspects focus.
+            textures.finish(&mut out);
             assert_eq!(focus.current, Some(row));
         }
     }
