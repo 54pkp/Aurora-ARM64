@@ -1,0 +1,345 @@
+"""Select real, exact libtest names for an Odin source revision pair.
+
+This file lives on a CI control tree, not necessarily the source being tested.
+Only local Git and the caller's actual --list inventory are used.
+"""
+from __future__ import annotations
+import pathlib
+import re
+import subprocess
+import sys
+from collections import defaultdict
+
+PADDLE = "bigpicture::steam_ui::controller::tests::ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro"
+PADDLE_TEST = PADDLE
+HISTORICAL = (
+    "bigpicture::steam_ui::controller::tests::ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro",
+    "bigpicture::cloud_conflict::tests::w44_conflict_rows_keep_wrapped_path_and_known_version_sides",
+    "bigpicture::input::menu_chords::tests::m27a_recording_capture_reports_system_conflicts_and_distinguishes_modifiers",
+    "bigpicture::manage::runtime_ui::tests::tool_choices_filter_reserved_duplicates_and_platformless_installs",
+    "bigpicture::menu::power_tests::w26_menu_right_column_refuses_full_row_while_scrolling_or_changing_session",
+    "bigpicture::perf_hud_layout::tests::m27r_managed_hud_drawer_turnover_restores_the_panel_and_never_owns_touch",
+    "bigpicture::quick_access::m27u_notice_host_scope_requires_visible_original_id_and_complete_read_cohort",
+    "bigpicture::quick_access::steam_offline_switch::tests::w20_offline_switch_deadline_wins_even_when_target_first_appears_on_reopen",
+    "bigpicture::screens::controller_layout::tests::ui_w27_catalog_search_only_filters_local_display_fields_and_cancels_draft",
+    "bigpicture::screens::download_queue::tests::w43_review_metrics_never_reuse_wire_time_or_announce_completion_after_pause",
+    "bigpicture::screens::media::tests::m27y_media_grid_list_mixed_rescan_pending_thumb_and_empty_selection_stay_consistent",
+    "bigpicture::screens::workshop::tests::observed_subscription_and_transfer_are_independent",
+    "bigpicture::settings::network_details::tests::w52_wifi_hot_refresh_keeps_scaled_ssid_focus_without_old_signal_or_routes",
+    "bigpicture::settings::osk_position_dropdown::tests::w52_m26a_short_dropdown_zoom_retires_confirm_on_same_fitted_geometry",
+    "bigpicture::settings::osk_position_dropdown::tests::w52_position_cjk_batch_retires_selection_without_losing_parent_at_narrow_scales",
+    "bigpicture::steam_ui::chrome::tests::m27z_properties_footer_touch_follows_live_tab_and_never_enters_a_cover",
+    "bigpicture::steam_ui::chrome::tests::w52_m27e_launcher_chrome_scale_switch_and_focus_hits_stay_aligned_across_ppp",
+    "bigpicture::steam_ui::controller::tests::m27i_rear_overview_initial_saved_and_preview_use_values_with_only_qualified_actions",
+)
+RESUME_HISTORY = (
+    "odin_resume::input::tests::w52_m27r_consecutive_second_suspend_blocks_prepare_and_admits_first_real_wake2_sample",
+)
+SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+RUST_FN = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|<)")
+CODE = {".rs", ".c", ".cc", ".cpp", ".h", ".toml", ".lock", ".wgsl", ".glsl", ".vert", ".frag"}
+GLOBAL = ("Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/",
+          ".github/workflows/ci.yml", ".github/workflows/build.yml")
+# Real paths imported by the independent projects, including their shared inputs.
+DECKY = ("tools/odin3-decky-host-check/", "tools/odin3-decky-", "apps/desktop/src/bigpicture/quick_access/decky",
+         "apps/desktop/src/bigpicture/quick_access/framegen_status", "apps/desktop/src/bigpicture/system/process_guard",
+         "crates/model/", "crates/i18n/", "crates/plugins/", ".github/workflows/odin3-decky-webkit.yml")
+RESUME = ("tools/test_odin3_resume.py", "tools/odin3-resume", "apps/desktop/src/odin_resume",
+          "apps/desktop/src/main.rs", "apps/desktop/src/odin_sway/output_mode/internal",
+          "apps/desktop/src/bigpicture/system", "crates/client/src/perf_profile", "crates/model/",
+          "crates/i18n/", "vendor/epaint")
+HEADLESS = ("tools/steam-ui-headless/", "apps/desktop/src/bigpicture", "apps/desktop/src/app",
+            "apps/desktop/src/shell.rs", "apps/desktop/src/builtin/", "apps/desktop/src/overlay",
+            "apps/desktop/Cargo.toml", "crates/client/", "crates/model/", "crates/i18n/",
+            "crates/store/", "crates/ui/", "vendor/egui", "vendor/epaint")
+# Cross-boundary routes are triggered by source path, but each emitted case
+# must match a real module scope (or exact changed function leaf) in --list.
+RISK = (
+    (r"^crates/(?:model|client)/src/lib\.rs$",
+     {"aurora": ("bigpicture::identity", "bigpicture::screens::library_ready_projection",
+                 "bigpicture::manage", "bigpicture::steam_ui::detail", "bigpicture::quick_access"),
+      "client": ("state", "session", "launch", "download", "cloud", "family", "input_config"),
+      "store": ("points",), "model": ("",)}),
+    (r"controller|menu_chords|input_config|action_set|pads[/.]|/input[/.]|gyro|haptic|stick|trigger",
+     {"aurora": ("bigpicture::steam_ui::controller", "bigpicture::screens::controller_layout",
+                 "bigpicture::settings::controller", "bigpicture::settings::pad_test",
+                 "bigpicture::input", "bigpicture::steam_ui::chrome"),
+      "client": ("input_config", "pads")}),
+    (r"display|color_pass|magnifier|hud|chrome|screen_saver|/osk|keyboard|pinyin|/menu\.rs|dropdown|modal|content_transition",
+     {"aurora": ("bigpicture::steam_ui::chrome", "bigpicture::perf_hud_layout", "bigpicture::menu",
+                 "bigpicture::settings::display", "bigpicture::settings::osk_position_dropdown",
+                 "bigpicture::osk", "bigpicture::magnifier", "bigpicture::steam_ui::content_transition"),
+      "client": ("perf_profile",)}),
+    (r"cloud|download|/manage/|storage|/launch|lepton|runtime_config|runtime_ui|workshop",
+     {"aurora": ("bigpicture::cloud_conflict", "bigpicture::screens::download_queue",
+                 "bigpicture::manage", "bigpicture::screens::workshop", "bigpicture::settings::cloud_readout"),
+      "client": ("cloud", "download", "launch", "workshop", "session::cloud_policy"),
+      "local": ("storage_breakdown",)}),
+    (r"decky|framegen|perf_profile|frame_pac|odin_sway|odin_boot|offline|net_diag|network|refresh|wake|sleep|suspend|/odin_resume|/odin[/.]",
+     {"aurora": ("bigpicture::quick_access::decky", "bigpicture::quick_access::framegen_status",
+                 "bigpicture::quick_access::steam_offline_switch", "bigpicture::settings::network_details",
+                 "bigpicture::odin", "odin_sway", "bigpicture::system::panel_refresh", "bigpicture::settings::power"),
+      "client": ("perf_profile", "launch::odin_binding", "offline", "session"),
+      "vk_overlay": ("frame_pacing", "half_rate")}),
+    (r"voice|audio|recording|replay|/media|clip_export|soundtrack|local_playback",
+     {"aurora": ("bigpicture::screens::media", "bigpicture::screens::friends_voice",
+                 "bigpicture::screens::group_voice", "bigpicture::quick_access::voice",
+                 "bigpicture::system::recording", "bigpicture::system::audio_mixer",
+                 "bigpicture::steam_ui::properties_recording"),
+      "client": ("voice",), "voice": ("audio", "engine", "input_processing", "mix", "local_monitor", "ptt"),
+      "video": ("local_playback",)}),
+    (r"chat|friend|invite|family|notification|notify|/profile|identity|account_privacy|login|/session/",
+     {"aurora": ("bigpicture::screens::chat_history", "bigpicture::screens::chat_invites",
+                 "bigpicture::screens::friend_categories", "bigpicture::screens::account_privacy",
+                 "bigpicture::manage::family_copy", "bigpicture::settings::family_readout",
+                 "bigpicture::quick_access::lobby_invites", "bigpicture::settings::notifications"),
+      "client": ("chat_delivery", "chat_policy", "friend_groups", "invite_receipt", "family",
+                 "notify", "session", "profile_edit")}),
+    (r"library|search|collections|store|community_news|/hub/|/steam_ui/home|/i18n/",
+     {"aurora": ("bigpicture::screens::library_search_entry", "bigpicture::screens::library_search_projection",
+                 "bigpicture::search_rank", "bigpicture::steam_ui::library", "bigpicture::steam_ui::home",
+                 "bigpicture::collections", "bigpicture::screens::store_shelf"),
+      "client": ("discovery", "hub", "workshop"), "store": ("points",), "i18n": ("",)}),
+)
+
+
+class ImpactError(ValueError):
+    """Selection failure; verified partial cases may still be replayed."""
+    def __init__(self, message, selected=None):
+        super().__init__(message)
+        self.selected = selected or {}
+
+
+def _git(root, *args):
+    try:
+        p = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ImpactError("local Git unavailable: " + str(exc)) from exc
+    if p.returncode:
+        raise ImpactError("Git failed: " + p.stderr.decode("utf-8", "replace").strip()[:500])
+    return p.stdout
+
+
+def _pair(root, base, head):
+    try:
+        root = pathlib.Path(root).resolve(strict=True)
+    except (TypeError, OSError) as exc:
+        raise ImpactError("source root unavailable") from exc
+    if not root.is_dir() or not all(isinstance(s, str) and SHA.fullmatch(s) for s in (base, head)):
+        raise ImpactError("source root and exact 40-digit Git commit IDs required")
+    actual = pathlib.Path(_git(root, "rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
+    if actual != root:
+        raise ImpactError("source root must be the Git worktree root")
+    base, head = base.lower(), head.lower()
+    for commit in (base, head):
+        if _git(root, "rev-parse", "--verify", commit + "^{commit}").decode().strip() != commit:
+            raise ImpactError("revision is not the exact commit")
+    return root, base, head
+
+
+def _changes(root, base, head):
+    # No rename inference: a move affects both old and new namespaces.
+    raw = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, head, "--")
+    if raw and not raw.endswith(b"\0"):
+        raise ImpactError("invalid Git path framing")
+    try:
+        return sorted(set(raw.decode("utf-8").split("\0")[:-1]))
+    except UnicodeDecodeError as exc:
+        raise ImpactError("non-UTF-8 Git path cannot be classified") from exc
+
+
+def _functions(root, base, head):
+    # One bounded diff instead of one process per path. Hunk headings and
+    # changed declarations are candidates only; they are never a test list.
+    raw = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+               "--unified=0", base, head, "--", "*.rs").decode("utf-8", "replace")
+    result = defaultdict(set)
+    path = ""
+    for line in raw.splitlines():
+        if line.startswith("diff --git "):
+            path = ""
+        elif line.startswith("+++ b/"):
+            path = line[6:]
+        elif path.endswith(".rs") and (line.startswith("@@") or line.startswith("+")):
+            result[path].update(RUST_FN.findall(line))
+    return result
+
+
+def _under(path, stem):
+    return (path == stem or (stem.endswith(("/", "-")) and path.startswith(stem)) or
+            path.startswith(stem + "/") or path.startswith(stem + "."))
+
+
+def _any(path, stems):
+    return any(_under(path, s) for s in stems)
+
+
+def _independent(paths):
+    global_change = any(_any(p, GLOBAL) for p in paths)
+    return [suite for suite, prefixes in (("decky", DECKY), ("resume", RESUME), ("headless", HEADLESS))
+            if global_change or any(_any(p, prefixes) for p in paths)]
+
+
+def independent(root: pathlib.Path, base: str, head: str) -> list[str]:
+    """Affected independent projects in stable order; platform gate is caller's."""
+    root, base, head = _pair(root, base, head)
+    return _independent(_changes(root, base, head))
+
+
+def _inventory(available):
+    if not isinstance(available, dict):
+        raise ImpactError("available must be exact suite-to-case lists")
+    out = {}
+    for suite, names in available.items():
+        if not isinstance(suite, str) or not suite or not isinstance(names, list):
+            raise ImpactError("malformed suite inventory")
+        if any(not isinstance(n, str) or not n or n != n.strip() or
+               "\n" in n or "\r" in n or "\0" in n or n.endswith(": test") for n in names):
+            raise ImpactError("provide exact case names, not raw --list lines")
+        out[suite] = list(dict.fromkeys(names))
+    return out
+
+
+def _module(path, available):
+    parts = pathlib.PurePosixPath(path).parts
+    if parts[:3] == ("apps", "desktop", "src") and len(parts) > 3:
+        suite, rest = "aurora", parts[3:]
+    elif len(parts) > 3 and parts[0] == "crates" and parts[2] == "src":
+        suite, rest = parts[1], parts[3:]
+    elif len(parts) > 2 and parts[0] == "crates" and parts[2] in ("Cargo.toml", "Cargo.lock"):
+        suite, rest = parts[1], ()
+    elif parts[:2] == ("apps", "desktop") and parts[-1] in ("Cargo.toml", "Cargo.lock"):
+        suite, rest = "aurora", ()
+    elif len(parts) > 3 and parts[0] == "crates" and parts[2] in ("tests", "examples"):
+        leaf = pathlib.PurePosixPath(path).stem
+        return (leaf, "") if leaf in available else (parts[1], leaf)
+    elif parts[:3] == ("crates", "i18n", "locales"):
+        return "i18n", ""
+    else:
+        return None
+    if suite not in available and suite.replace("-", "_") in available:
+        suite = suite.replace("-", "_")
+    if suite == "vk_overlay" and suite not in available and "VkLayer_aurora_overlay" in available:
+        suite = "VkLayer_aurora_overlay"
+    if not rest:
+        return suite, ""
+    leaf = pathlib.PurePosixPath(rest[-1]).stem
+    names = (*rest[:-1], leaf) if leaf not in ("mod", "main", "lib") else rest[:-1]
+    return suite, "::".join(names)
+
+
+def _prefix(name, scope):
+    return not scope or name == scope or name.startswith(scope + "::")
+
+
+def _direct_test(name, scope):
+    """Container/parent fixtures, not every descendant test in a root module."""
+    if not _prefix(name, scope):
+        return False
+    tail = name[len(scope) + 2:] if scope and name != scope else ("" if scope else name)
+    parts = tail.split("::")
+    return bool(tail) and (len(parts) == 1 or
+                           (len(parts) == 2 and (parts[0] == "tests" or parts[0].endswith("_tests"))))
+
+
+def _resume(name):
+    return name.startswith("odin_resume::") or name in RESUME_HISTORY
+
+
+def _note(text):
+    print("Odin impact: " + text, file=sys.stderr)
+
+
+def select(root: pathlib.Path, base: str, head: str, available: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Return exact deduped selections; historical timeout is first in aurora.
+
+    The replay runner must isolate PADDLE in its own process and preserve its
+    failure. Absence is reported, not replaced by fuzzy names or counted as pass.
+    """
+    available = _inventory(available)
+    root, base, head = _pair(root, base, head)
+    paths, functions = _changes(root, base, head), _functions(root, base, head)
+    selected = {}
+    exact = {suite: set(names) for suite, names in available.items()}
+    independent_suites = {"decky", "resume", "headless", "odin3-host-check", "odin3-resume-probe"}
+    uncertain = []
+    production = matched = 0
+
+    def add(suite, name):
+        if suite not in independent_suites and name in exact.get(suite, ()) and not _resume(name):
+            selected.setdefault(suite, {})[name] = None
+
+    missing = []
+    for name in HISTORICAL:
+        if name in available.get("aurora", ()):
+            add("aurora", name)
+        else:
+            missing.append(name)
+    if missing:
+        _note("historical desktop cases unavailable (not run): " + ", ".join(missing))
+
+    for path in paths:
+        if _any(path, ("apps/desktop/src/odin_resume", "tools/test_odin3_resume.py",
+                       "tools/odin3-resume", "tools/odin3-decky-host-check/", "tools/steam-ui-headless/")):
+            continue
+        scope = _module(path, available)
+        global_change = _any(path, GLOBAL)
+        if not global_change and (scope is None or pathlib.PurePosixPath(path).suffix not in CODE):
+            if pathlib.PurePosixPath(path).suffix in CODE and not _independent([path]):
+                uncertain.append(path)
+            continue
+        production += 1
+        candidates = defaultdict(set)
+        direct = defaultdict(set)
+        if global_change:
+            for suite in available:
+                candidates[suite].add("")
+        if scope is not None:
+            suite, module = scope
+            # A root mod/lib/main edit is not automatically every descendant
+            # test. Direct fixture tests and specific consumers still qualify.
+            is_container = pathlib.PurePosixPath(path).name in ("mod.rs", "lib.rs", "main.rs")
+            if is_container and module:
+                direct[suite].add(module)
+            elif is_container and suite in ("client", "aurora"):
+                direct[suite].add(module)
+            else:
+                candidates[suite].add(module)
+            if "::" in module and not any(_prefix(n, module) for n in available.get(suite, ())):
+                direct[suite].add(module.rsplit("::", 1)[0])
+            candidates.setdefault(suite, set())
+        for pattern, related in RISK:
+            if re.search(pattern, path):
+                for suite, prefixes in related.items():
+                    if suite == "vk_overlay" and suite not in available and "VkLayer_aurora_overlay" in available:
+                        suite = "VkLayer_aurora_overlay"
+                    candidates[suite].update(prefixes)
+        hit = False
+        for suite, prefixes in candidates.items():
+            if suite in independent_suites:
+                continue
+            relevant = [name for name in available.get(suite, ()) if not _resume(name) and
+                        (any(_prefix(name, pre) for pre in prefixes) or
+                         any(_direct_test(name, pre) for pre in direct.get(suite, ())))]
+            if scope is not None and suite == scope[0]:
+                # Prioritize changed function names only *within* matched
+                # module/consumer scopes. Identical leaves under unrelated
+                # modules never become matches merely by spelling.
+                changed = functions.get(path, ())
+                relevant.sort(key=lambda name: name.rsplit("::", 1)[-1] not in changed)
+            for name in relevant:
+                add(suite, name)
+                hit = True
+        if hit:
+            matched += 1
+        else:
+            uncertain.append(path)
+    result = {suite: list(names) for suite, names in selected.items() if names}
+    if uncertain:
+        _note("no matching primary test for changed paths (unverified): " + ", ".join(sorted(set(uncertain))))
+    if production and not matched:
+        raise ImpactError("changed source has no primary test match in exact inventory", result)
+    if not result:
+        raise ImpactError("zero exact selections; replay cannot be reported green")
+    return result
