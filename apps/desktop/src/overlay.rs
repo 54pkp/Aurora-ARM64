@@ -1509,7 +1509,7 @@ pub(crate) fn publish_managed_render_feedback(
         let _ = publish_native_half_rate_at(target, context, None);
         // The authenticated foreground still exists. No Vulkan report is not
         // a pacing success, nor is it permission to invent a process identity.
-        let _ = publish_native_frame_limit_scope(target, selected.scope, login, visit, None);
+        let _ = publish_native_frame_limit_scope(target, selected, login, visit, None);
         return;
     };
     let actual = report.source.1;
@@ -1543,7 +1543,7 @@ pub(crate) fn publish_managed_render_feedback(
                 .map(|f| (f, lane.observed_at))
         })
     } else { None };
-    let _ = publish_native_frame_limit_scope(target, selected.scope, login, visit, pacing);
+    let _ = publish_native_frame_limit_scope(target, selected, login, visit, pacing);
 }
 
 fn write_render_status(

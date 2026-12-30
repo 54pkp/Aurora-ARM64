@@ -163,7 +163,7 @@ struct Target { epoch:u32, output:u32, source:(u32,u32), destination:(u32,u32) }
 
 // Opaque exact native root proof. Process identity is solely for the
 // authenticated render transport, not UI, logging or an estimated FPS.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct NativeForegroundProof {
     scope: Scope,
     pub(crate) connection_generation: u64,
@@ -211,6 +211,12 @@ impl NativeForegroundProof {
             peer_pid: pid,
             peer_start_ticks: birth,
         })
+    }
+
+    pub(crate) fn owns_ticket(self, ticket: Ticket) -> bool {
+        self.connection_generation == ticket.connection_generation
+            && self.output_generation == ticket.output_generation
+            && self.resource_generation == ticket.resource_generation
     }
 
     fn matches_target(self, target: Target) -> bool {
@@ -666,19 +672,26 @@ pub(crate) fn render_owner_is_live(
     intent: crate::overlay::ManagedRenderIntent,
     now: Instant,
 ) -> bool {
-    let i = intent.scope;
-    let Some(scope) = Scope::new(i.owner, login, i.app_id, i.playing_revision) else { return false };
+    render_scope_is_live(login, intent.scope, intent.foreground_lease, now)
+}
+
+pub(crate) fn render_scope_is_live(login: u64, i: crate::overlay::ManagedRenderScope,
+    lease: (u64, u32), now: Instant) -> bool {
+    Scope::new(i.owner, login, i.app_id, i.playing_revision)
+        .and_then(|scope| foreground_readback(scope, now))
+        .is_some_and(|root| root.render_scope() == i && root.render_lease() == lease)
+}
+
+pub(crate) fn foreground_readback(scope: Scope, now: Instant) -> Option<NativeForegroundProof> {
     SCALE_READBACK.with(|slot| {
         let source = slot.borrow();
-        let Some(view) = source.as_ref().filter(|v| v.scope == scope) else { return false };
-        let Some(_owner) = view.owner.upgrade() else { return false };
-        let ScaleReadbackSource::Active { generation, shared } = &view.source else { return false };
-        if *generation != intent.foreground_lease.0 { return false; }
-        let Some(shared) = shared.upgrade().filter(|s| s.available_at(now)) else { return false };
-        let Ok(gate) = shared.gate.lock() else { return false };
-        gate.native_root(scope, *generation, now).is_some_and(|root| {
-            root.render_scope() == i && root.render_lease() == intent.foreground_lease
-        }) && shared.available()
+        let view = source.as_ref().filter(|v| v.scope == scope)?;
+        let _owner = view.owner.upgrade()?;
+        let ScaleReadbackSource::Active { generation, shared } = &view.source else { return None };
+        let shared = shared.upgrade().filter(|s| s.available_at(now))?;
+        let gate = shared.gate.lock().ok()?;
+        let root = gate.native_root(scope, *generation, now)?;
+        shared.available().then_some(root)
     })
 }
 
@@ -841,22 +854,28 @@ impl Controller {
         texture_support(&w.shared, scope, self.generation)
     }
 
-    pub(crate) fn request_filtered(&mut self, scope:Scope, mode:Mode, filter: Option<Filter>, fresh: bool) -> Result<Submission, Blocked> {
-        self.request_selection(scope, mode, filter, fresh, Instant::now())
+    pub(crate) fn request_filtered(&mut self, scope:Scope, mode:Mode, filter: Option<Filter>,
+        fresh: bool, expected: Option<NativeForegroundProof>) -> Result<Submission, Blocked> {
+        let expected = expected.ok_or(Blocked::NoCurrentProof)?;
+        self.request_selection(scope, mode, filter, fresh, Instant::now(), Some(expected))
     }
 
     #[cfg(test)]
     fn request_at(&mut self, scope: Scope, mode: Mode, now: Instant) -> Result<Submission, Blocked> {
-        self.request_selection(scope, mode, None, false, now)
+        self.request_selection(scope, mode, None, false, now, None)
     }
 
-    fn request_selection(&mut self, scope: Scope, mode: Mode, filter: Option<Filter>, fresh: bool, now: Instant) -> Result<Submission, Blocked> {
+    fn request_selection(&mut self, scope: Scope, mode: Mode, filter: Option<Filter>, fresh: bool,
+        now: Instant, expected: Option<NativeForegroundProof>) -> Result<Submission, Blocked> {
         if self.scope != Some(scope) { return Err(Blocked::NotCurrent); }
         let w = self.worker.as_ref().filter(|w| w.shared.available_at(now)).ok_or(Blocked::NoCurrentProof)?;
         let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
         if gate.pending.is_some() || gate.limit_pending.is_some() { return Err(Blocked::Busy); }
         let ready = gate.ready_ticket(self.generation).ok_or(Blocked::NoCurrentProof)?;
-        if !w.shared.available_at(now) { return Err(Blocked::NoCurrentProof); }
+        if expected.is_some_and(|proof| gate.native_root(scope, self.generation, now) != Some(proof))
+            || !w.shared.available_at(now) {
+            return Err(Blocked::NoCurrentProof);
+        }
         let filter = filter.filter(|_| gate.version >= 3);
         if !fresh && gate.failure.is_none()
             && let Some(a) = gate.applied_for(ready).filter(|a| a.mode == mode && a.filter.map(|f| f.requested) == filter)
@@ -1615,6 +1634,50 @@ mod tests {
         drop(gate);
         assert_eq!(readback_at(scope, now), Status::Applied(fresh));
         assert_eq!(readback_at(scope, now + ROOT_TTL), Status::ProviderUnavailable);
+    }
+
+    #[test]
+    fn w52_scale_edit_and_frame_limit_readback_do_not_follow_the_same_output_replacement() {
+        let now = Instant::now();
+        let a = Scope::new(1, 2, 3, 4).unwrap();
+        let b = Scope::new(1, 2, 5, 6).unwrap();
+        let reopened = Scope::new(1, 2, 3, 7).unwrap();
+        let (worker, old_q) = synthetic_worker(a, 10, target(), now);
+        let mut c = Controller { scope: Some(a), worker: Some(worker), generation: 10, ..Default::default() };
+        c.worker.as_ref().unwrap().shared.gate.lock().unwrap().version = 3;
+        c.expose_readback();
+        let old = foreground_readback(a, now).unwrap();
+        assert!(render_scope_is_live(2, old.render_scope(), old.render_lease(), now));
+        let sent = c.request_selection(a, Mode::Fit, Some(Filter::Nearest), true, now, Some(old)).unwrap();
+        let old_command = old_q.try_recv().unwrap();
+        assert_eq!(sent, Submission::Sent(old_command.ticket));
+        let old_applied = Receipt { filter: FilterReceipt::decode(2, 2, 2), ..receipt(old_command, 9) };
+        assert!(c.worker.as_ref().unwrap().shared.gate.lock().unwrap().confirm(old_applied, now));
+        assert_eq!(readback_at(a, now), Status::Applied(old_applied));
+
+        for (i, next) in [a, b, reopened].into_iter().enumerate() {
+            let generation = 11 + i as u64;
+            let (worker, new_q) = synthetic_worker(next, generation, target(), now);
+            c.worker = Some(worker);
+            c.scope = Some(next);
+            c.generation = generation;
+            c.worker.as_ref().unwrap().shared.gate.lock().unwrap().version = 3;
+            c.expose_readback();
+            let current = foreground_readback(next, now).unwrap();
+            assert!(!render_scope_is_live(2, old.render_scope(), old.render_lease(), now));
+            assert!(matches!(readback_at(next, now), Status::Ready(t) if current.owns_ticket(t)));
+            let late = c.request_selection(next, Mode::Fill, Some(Filter::Linear), true, now, Some(old));
+            assert_eq!(late, Err(Blocked::NoCurrentProof));
+            assert!(new_q.try_recv().is_err());
+            let sent = c.request_selection(next, Mode::Fill, Some(Filter::Linear), true, now, Some(current)).unwrap();
+            let request = new_q.try_recv().unwrap();
+            assert_eq!(sent, Submission::Sent(request.ticket));
+            let mut gate = c.worker.as_ref().unwrap().shared.gate.lock().unwrap();
+            assert!(!gate.confirm(old_applied, now));
+            assert!(gate.confirm(Receipt { filter: FilterReceipt::decode(1, 1, 1), ..receipt(request, 1) }, now));
+        }
+        c.revoke();
+        assert_eq!(readback_at(reopened, now), Status::NoManagedForeground);
     }
 
     fn assert_failed_lease_reattach(kind: FailureKind) {

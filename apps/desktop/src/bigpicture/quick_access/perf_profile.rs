@@ -1744,6 +1744,7 @@ pub(crate) struct NativeScalingView {
     pub(crate) retry: Option<NativeScaleRetry>,
     pub(crate) previous_success: Option<ScalingMode>,
     pub(crate) unconfirmed: bool,
+    pub(crate) awaiting_application: bool,
     pub(crate) sampled_filter: Option<NativeFilterCommit>,
 }
 
@@ -1911,6 +1912,7 @@ fn w52_native_qam_accepts_only_the_current_positive_filter_commit() {
 #[derive(Clone, Copy, Debug)]
 struct NativeFrameLimitSample {
     scope: crate::overlay::ManagedRenderScope,
+    lease: Option<(u64, u32)>,
     source: Option<LaunchFrameLimitSource>,
     checked_at: Instant,
     published_at: Instant,
@@ -1944,6 +1946,8 @@ struct NativePerfUi {
     half_rate_wake_floor: Option<Instant>,
     half_rate_wake_ticket_floor: Option<NativePerfTicket>,
     scaling: NativePerfLane<ScalingMode>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    scaling_edit_owner: Option<crate::odin_sway::game_scaling::NativeForegroundProof>,
     scaling_view: NativeScalingView,
     filter_revision: u64,
     scaling_retry_requested: Option<NativeScaleRetry>,
@@ -2104,7 +2108,18 @@ fn select_native_perf_scoped(
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
         let mut state = d.get_temp::<NativePerfUi>(id).unwrap_or_default();
         state.observe_half_rate_wake(wake, now);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scale_changed = state.context == context && state.login == login
+            && state.selected.zip(selected).is_some_and(|(old, new)|
+                (old.scaling_mode, old.scaling_filter) != (new.scaling_mode, new.scaling_filter));
         state.select(context, login, selected);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if scale_changed {
+            use crate::odin_sway::game_scaling::{Scope, foreground_readback};
+            state.scaling_edit_owner = context.zip(login)
+                .and_then(|(c, l)| Scope::new(c.owner, l, c.app, c.playing_revision))
+                .and_then(|scope| foreground_readback(scope, now));
+        }
         d.insert_temp(id, state);
     });
 }
@@ -2156,6 +2171,14 @@ pub(crate) fn native_perf_selection_for_login(
     (state.context == Some(context) && state.login == login && state.drawer_visit == visit)
         .then_some(state.selected)
         .flatten()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn native_scale_edit_owner(ctx: &egui::Context, context: NativePerfContext,
+    login: u64, visit: Option<u64>) -> Option<crate::odin_sway::game_scaling::NativeForegroundProof> {
+    let state = native_perf_state(ctx);
+    (state.context == Some(context) && state.login == Some(login) && state.drawer_visit == visit)
+        .then_some(state.scaling_edit_owner).flatten()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2383,12 +2406,13 @@ pub(crate) fn retire_native_frame_limit_scope(ctx: &egui::Context, context: Nati
 /// absent. The lookup and pacing reply are not interchangeable evidence.
 pub(crate) fn publish_native_frame_limit_scope(
     ctx: &egui::Context,
-    scope: crate::overlay::ManagedRenderScope,
+    source: crate::overlay::ManagedRenderIntent,
     login: u64,
     visit: Option<u64>,
     pacing: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
 ) {
-    publish_native_frame_limit_with(ctx, scope, login, visit, pacing, Instant::now(), || {
+    let scope = source.scope;
+    publish_native_frame_limit_from(ctx, scope, Some(source.foreground_lease), login, visit, pacing, Instant::now(), || {
         client::perf_profile::managed_launch_frame_limit_source(
             scope.owner, login, scope.app_id, scope.playing_revision,
             scope.peer_pid, scope.peer_start_ticks,
@@ -2396,9 +2420,23 @@ pub(crate) fn publish_native_frame_limit_scope(
     });
 }
 
+#[cfg(test)]
 fn publish_native_frame_limit_with(
     ctx: &egui::Context,
     scope: crate::overlay::ManagedRenderScope,
+    login: u64,
+    visit: Option<u64>,
+    pacing: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
+    now: Instant,
+    lookup: impl FnOnce() -> Option<LaunchFrameLimitSource>,
+) {
+    publish_native_frame_limit_from(ctx, scope, None, login, visit, pacing, now, lookup);
+}
+
+fn publish_native_frame_limit_from(
+    ctx: &egui::Context,
+    scope: crate::overlay::ManagedRenderScope,
+    lease: Option<(u64, u32)>,
     login: u64,
     visit: Option<u64>,
     pacing: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
@@ -2421,7 +2459,7 @@ fn publish_native_frame_limit_with(
     // Use the same bound as the native report; an immutable spawn snapshot
     // need not repeat an authenticated process-tree lookup on every ROOT tick.
     // Never reuse it when the owner/visit/peer/output changes.
-    let cached = view.frame_limit_launch.filter(|s| s.scope == scope
+    let cached = view.frame_limit_launch.filter(|s| s.scope == scope && s.lease == lease
         && now.saturating_duration_since(s.checked_at) < NATIVE_RENDER_FRESH);
     let (source, checked_at) = cached.map_or_else(|| (lookup(), now), |s| (s.source, s.checked_at));
     let changed = ctx.data_mut(|d| {
@@ -2431,7 +2469,7 @@ fn publish_native_frame_limit_with(
         let Some(selection) = state.selected else { return false };
         let old = state.frame_limit_launch;
         if old.is_some_and(|s| s.published_at > now) { return false; }
-        let same_authority = old.is_some_and(|s| s.scope == scope && s.source == source);
+        let same_authority = old.is_some_and(|s| s.scope == scope && s.lease == lease && s.source == source);
         let source_was_stale = old.is_some_and(|s|
             now.saturating_duration_since(s.published_at) >= NATIVE_RENDER_FRESH);
         if !same_authority {
@@ -2465,7 +2503,7 @@ fn publish_native_frame_limit_with(
             }
         };
         state.frame_limit_launch = Some(NativeFrameLimitSample {
-            scope, source, checked_at, published_at: now, receipt_at,
+            scope, lease, source, checked_at, published_at: now, receipt_at,
         });
         d.insert_temp(id, state);
         !same_authority || source_was_stale || pacing_changed
@@ -2474,6 +2512,39 @@ fn publish_native_frame_limit_with(
 }
 
 impl NativePerfUi {
+    fn scaling_for_paint(self, desired: ScalingMode) -> (bool, NativePerfPhase, NativeScalingView) {
+        let view = self.scaling_view;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let current = self.context.zip(self.login).and_then(|(c, l)| {
+                let scope = crate::odin_sway::game_scaling::Scope::new(c.owner, l, c.app, c.playing_revision)?;
+                Some((c, crate::odin_sway::game_scaling::current_readback(scope)))
+            });
+            if let Some((context, current)) = current {
+                return scale_readback_for_paint(desired, context, current, self.scaling.feedback, view);
+            }
+            return (false, NativePerfPhase::Unavailable, NativeScalingView::default());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let (can_edit, phase) = self.scaling.view(desired);
+            (can_edit, phase, view)
+        }
+    }
+
+    fn frame_limit_for_paint(self, target: FpsLimit, now: Instant) -> (
+        Option<LaunchFrameLimitSource>, NativePerfPhase, Option<Duration>,
+    ) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.frame_limit_launch.zip(self.login).is_some_and(|(sample, login)|
+            sample.lease.is_some_and(|lease| crate::odin_sway::game_scaling::render_scope_is_live(
+                login, sample.scope, lease, now)))
+        {
+            return (None, NativePerfPhase::Unavailable, None);
+        }
+        self.frame_limit_at(target, now)
+    }
+
     fn frame_limit_at(self, target: FpsLimit, now: Instant) -> (
         Option<LaunchFrameLimitSource>, NativePerfPhase, Option<Duration>,
     ) {
@@ -2485,6 +2556,90 @@ impl NativePerfUi {
         else { return (sample.source, NativePerfPhase::Unavailable, Some(until)) };
         (sample.source, self.frame_pacing.view_at(target, now).1, Some(until.min(expiry(at))))
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn scale_readback_for_paint(desired: ScalingMode, context: NativePerfContext,
+    current: crate::odin_sway::game_scaling::Status, cached: Option<NativePerfFeedback<ScalingMode>>,
+    mut view: NativeScalingView) -> (bool, NativePerfPhase, NativeScalingView) {
+    use crate::odin_sway::game_scaling::{FailureKind, Mode, Status};
+    use NativePerfPhase as P;
+    let mode = match desired {
+        ScalingMode::Auto => Mode::Auto, ScalingMode::Integer => Mode::Integer, ScalingMode::Fit => Mode::Fit,
+        ScalingMode::Stretch => Mode::Stretch, ScalingMode::Fill => Mode::Fill,
+    };
+    let matches = |ticket, phase| cached.is_some_and(|received|
+        received.ticket == filter_ticket(context, ticket) && received.desired == desired && received.phase == phase);
+    let retry_ready = match current {
+        Status::Ready(t) => Some(t),
+        Status::Failed { failure, retry_ready } if failure.mode == mode => retry_ready,
+        _ => None,
+    };
+    view.retry = view.retry.filter(|offer| offer.desired == desired
+        && retry_ready.is_some_and(|ticket| offer.ready == filter_ticket(context, ticket)));
+    let (editable, phase) = match current {
+        Status::Ready(_) => (true, if view.awaiting_application { P::Selected } else { P::Ready }),
+        Status::Applied(receipt) => {
+            let applied = P::Applied { sequence: u64::from(receipt.commit) };
+            (true, if receipt.mode == mode && receipt.commit != 0 && matches(receipt.ticket, applied) {
+                applied
+            } else { P::Selected })
+        }
+        Status::Pending { ticket, mode: active } if active == mode && matches(ticket, P::Pending) =>
+            (false, P::Pending),
+        Status::Failed { failure, .. } if failure.mode == mode => {
+            let phase = match failure.kind {
+                FailureKind::Rejected => P::Rejected, FailureKind::TimedOut => P::TimedOut,
+                FailureKind::Unconfirmed => P::Unavailable,
+            };
+            (view.retry.is_some(), if matches(failure.ticket, phase) { phase } else { P::Unavailable })
+        }
+        _ => (false, P::Unavailable),
+    };
+    (editable, phase, view)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w52_qam_scaling_paint_requires_the_current_receipt_and_keeps_saved_intent_separate() {
+    use crate::odin_sway::game_scaling::{Failure, FailureKind, Mode, Receipt, Rect, Status, Ticket};
+    use NativePerfPhase as P;
+    let c = NativePerfContext { owner: 7, app: 11, playing_revision: 13 };
+    let t = Ticket { connection_generation: 17, output_generation: 19, resource_generation: 23, seq: 29 };
+    let rect = Rect { x: 0, y: 0, width: 640, height: 480 };
+    let r = Receipt { ticket: t, mode: Mode::Fit, filter: None, source: rect, destination: rect, commit: 31 };
+    let applied = P::Applied { sequence: 31 };
+    let cached = Some(NativePerfFeedback { ticket: filter_ticket(c, t), desired: ScalingMode::Fit, phase: applied });
+    let restored = NativeScalingView { awaiting_application: true, ..Default::default() };
+    assert_eq!(scale_readback_for_paint(ScalingMode::Fit, c, Status::Applied(r), cached, restored).1, applied);
+    assert_eq!(scale_readback_for_paint(ScalingMode::Fill, c, Status::Applied(r), cached, restored).1, P::Selected);
+    for retired in [
+        Status::NoManagedForeground,
+        Status::ProviderUnavailable,
+        Status::Checking,
+        Status::ResolutionPending,
+    ] {
+        let (editable, phase, view) = scale_readback_for_paint(ScalingMode::Fit, c, retired, cached, restored);
+        assert!(!editable);
+        assert_eq!(phase, P::Unavailable);
+        assert!(view.awaiting_application, "closing/reopening must not turn saved into applied");
+    }
+    let replacement = Ticket { resource_generation: 37, seq: 0, ..t };
+    let status = Status::Ready(replacement);
+    assert_eq!(scale_readback_for_paint(ScalingMode::Fit, c, status, cached, restored).1, P::Selected);
+    let replaced = Receipt { ticket: Ticket { seq: 1, ..replacement }, ..r };
+    for receipt in [replaced, Receipt { commit: 32, ..r }, Receipt { commit: 0, ..r }] {
+        let status = Status::Applied(receipt);
+        assert_eq!(scale_readback_for_paint(ScalingMode::Fit, c, status, cached, restored).1, P::Selected);
+    }
+    let old_offer = NativeScaleRetry { ready: filter_ticket(c, Ticket { seq: 0, ..t }),
+        attempt: filter_ticket(c, t), desired: ScalingMode::Fit };
+    let status = Status::Failed { failure: Failure { ticket: t, mode: Mode::Fit, kind: FailureKind::TimedOut },
+        retry_ready: Some(replacement) };
+    let (_, phase, view) = scale_readback_for_paint(ScalingMode::Fit, c, status, cached,
+        NativeScalingView { retry: Some(old_offer), ..restored });
+    assert!(view.retry.is_none());
+    assert_ne!(phase, applied);
 }
 
 #[cfg(test)]
@@ -5205,6 +5360,13 @@ impl Panel {
                 view
             });
             self.armada.bind_view(view, rows.ui.ctx().cumulative_frame_nr(), false);
+            rows.ui.ctx().data_mut(|d| {
+                let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+                if let Some(mut ui) = d.get_temp::<NativePerfUi>(id) {
+                    ui.scaling_retry_requested = None;
+                    d.insert_temp(id, ui);
+                }
+            });
             self.gpu_target_picker.clear();
             self.preset_preview.dismiss();
             self.armada_unconfirmed = None;
@@ -5339,7 +5501,7 @@ impl Panel {
                 }
                 if live_scope && native_context.is_some_and(|context| Some(context.app) == active_app) {
                     let target = self.store.active_profile(active_app).fps_limit;
-                    let (source, phase, refresh) = native.frame_limit_at(target, Instant::now());
+                    let (source, phase, refresh) = native.frame_limit_for_paint(target, Instant::now());
                     if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
                     fps_receipt = Some(super::perf_status::frame_limit_caption(target, source, phase));
                 }
@@ -5734,16 +5896,15 @@ impl Panel {
                 display_scaling
             } else { None };
             let scale_desired = game_display_override.unwrap_or(extra.scaling_mode);
-            let (scaling_edit, scaling_phase) = if owns_native {
-                native.scaling.view(scale_desired)
-            } else { (false, NativePerfPhase::Unavailable) };
-            let scaling_view = if owns_native { native.scaling_view } else { NativeScalingView::default() };
+            let (scaling_edit, scaling_phase, scaling_view) = if owns_native {
+                native.scaling_for_paint(scale_desired)
+            } else { (false, NativePerfPhase::Unavailable, NativeScalingView::default()) };
             let scale_failed = scaling_view.unconfirmed
                 || matches!(scaling_phase, NativePerfPhase::Rejected | NativePerfPhase::TimedOut);
             let retry_offer = scaling_view.retry.filter(|offer| offer.desired == scale_desired);
             let scaling_edit = (scaling_edit || retry_offer.is_some()) && (!scale_failed || retry_offer.is_some());
             let mut scaling_edited = false;
-            let scaling_mode_capable = if steam_skin { scaling_edit }
+            let scaling_mode_capable = if steam_skin { scaling_edit && !scope_transition }
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if scaling_mode_capable {
                 let next = if steam_skin {
@@ -5772,7 +5933,8 @@ impl Panel {
             }
 
             if steam_skin && owns_native && !scaling_edited {
-                if scaling_view.unconfirmed {
+                if scaling_view.unconfirmed || scaling_view.awaiting_application
+                    && !matches!(scaling_phase, NativePerfPhase::Pending | NativePerfPhase::Applied { .. }) {
                     rows.note(t!("Hardware did not confirm the requested performance settings."));
                 }
                 if !matches!(scaling_phase, NativePerfPhase::Applied { .. })
@@ -5786,7 +5948,7 @@ impl Panel {
                 }
                 if let Some(offer) = retry_offer
                     && let Some(context) = native_context
-                    && rows.active
+                    && rows.active && !scope_transition
                     && qa_button(rows, qa_id("perf-profile-scaling-retry"), icons::REFRESH, t!("Retry"), "", false)
                     && !rows.ui.ctx().will_discard()
                     && queue_native_scaling_retry(rows.ui.ctx(), context, f.app.state.launch_epoch, native.drawer_visit, offer)
