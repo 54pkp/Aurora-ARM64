@@ -17,6 +17,7 @@ struct Gate {
     root_lifetime: Arc<()>,
     grants: HashMap<AppId, Arc<()>>,
     runtime: Weak<Mutex<crate::cloud::CloudRuntimeSummary>>,
+    failed_launch: Option<(crate::CloudFailureTicket, u64)>,
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +50,7 @@ impl Inbox {
 
     pub(super) fn login(&self, account: model::SteamId) -> Policy {
         let mut g = self.lock();
+        if let Some((ticket, _)) = g.failed_launch.take() { ticket.retire(); }
         g.account = Some(account);
         g.revision += 1;
         g.login_floor = g.revision;
@@ -67,6 +69,13 @@ impl Inbox {
         self.lock().revision
     }
 
+    pub(crate) fn failed_launch_offer(&self, scope: crate::LaunchScope) -> Option<crate::CloudFailureTicket> {
+        let g = self.lock();
+        let (ticket, revision) = g.failed_launch.as_ref()?;
+        (g.account == Some(scope.owner) && *revision == g.revision && ticket.scope == scope)
+            .then(|| ticket.clone())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn issue(&self, owner: Option<model::SteamId>, enabled: bool, disabled: &[AppId]) -> u64 {
         self.issue_at(owner, enabled, disabled, None)
@@ -79,6 +88,7 @@ impl Inbox {
         if g.account.is_none_or(|account| account == 0) || owner.map_or(g.modern, |a| g.account != Some(a)) {
             return 0;
         }
+        if let Some((ticket, _)) = g.failed_launch.take() { ticket.retire(); }
         g.modern |= owner.is_some();
         g.revision += 1;
         // An empty fallback root can become a real library after a drive
@@ -148,6 +158,7 @@ impl Policy {
     pub(super) fn disconnect(&mut self) {
         // Keep offline choices and eligible running games, but retire every
         // transfer immediately, even if no successful reconnect ever follows.
+        self.retire_failed_launch();
         self.disconnected = true;
         self.transport_replaced = true;
         self.connection = Arc::default();
@@ -168,6 +179,40 @@ impl Policy {
         self.disconnected = false;
         g.revision += 1;
         g.login_floor = g.revision;
+    }
+
+    pub(super) fn offer_failed_launch(&self, scope: crate::LaunchScope) -> Option<crate::CloudFailureTicket> {
+        let mut g = self.inbox.lock();
+        if self.disconnected || !self.owns_login(&g) || g.account != Some(scope.owner)
+            || scope.owner == 0 || scope.login_epoch == 0 || scope.app_id == 0
+            || scope.turn == 0 || scope.turn == u64::MAX || scope.phase != crate::LaunchPhase::Cloud
+            || !self.enabled || self.disabled.contains(&scope.app_id) || self.accepted != g.revision
+        { return None; }
+        if let Some((previous, _)) = g.failed_launch.take() { previous.retire(); }
+        let ticket = crate::CloudFailureTicket::new(scope);
+        let revision = g.revision;
+        g.failed_launch = Some((ticket.clone(), revision));
+        Some(ticket)
+    }
+
+    pub(super) fn failed_launch_current(&self, ticket: &crate::CloudFailureTicket, revision: u64) -> bool {
+        let g = self.inbox.lock();
+        !self.disconnected && self.owns_login(&g) && self.accepted == revision && g.revision == revision
+            && g.failed_launch.as_ref().is_some_and(|(current, issued)| *issued == revision && current.same(ticket))
+    }
+
+    pub(super) fn admit_failed_launch(&self, ticket: &crate::CloudFailureTicket, revision: u64) -> bool {
+        let mut g = self.inbox.lock();
+        if self.disconnected || !self.owns_login(&g) || self.accepted != revision || g.revision != revision
+            || !g.failed_launch.as_ref().is_some_and(|(current, issued)| *issued == revision && current.same(ticket))
+            || !ticket.advance(1, 2) { return false; }
+        g.failed_launch = None;
+        true
+    }
+
+    pub(super) fn retire_failed_launch(&self) {
+        let mut g = self.inbox.lock();
+        if self.owns_login(&g) && let Some((ticket, _)) = g.failed_launch.take() { ticket.retire(); }
     }
 
     fn owns_login(&self, gate: &Gate) -> bool {
@@ -372,6 +417,56 @@ mod queued_regressions {
         assert!(accept(&mut p, global_off));
         assert!(accept(&mut p, prefs(&inbox, 17, true, vec![7])));
         assert!(!old.valid() && !other.valid() && !p.enabled(7) && p.enabled(8));
+    }
+
+    #[test]
+    fn failed_launch_choice_is_single_use_and_retires_across_owner_app_and_link() {
+        use crate::{LaunchPhase, LaunchScope};
+        let start = LaunchScope { owner: 17, login_epoch: 2, app_id: 7, turn: 3, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 4, phase: LaunchPhase::Prepare, ..start };
+        for edge in 0..5 {
+            let inbox = Inbox::default();
+            let mut policy = inbox.login(start.owner);
+            let rev = inbox.issue(Some(start.owner), true, &[]);
+            assert!(policy.apply(rev, true, vec![]));
+            let ticket = policy.offer_failed_launch(start).unwrap();
+            for wrong in [
+                LaunchScope { owner: 18, ..start },
+                LaunchScope { login_epoch: 5, ..start },
+                LaunchScope { app_id: 8, ..start },
+                LaunchScope { turn: 9, ..start },
+                LaunchScope { phase: LaunchPhase::Prepare, ..start },
+            ] {
+                assert!(inbox.failed_launch_offer(wrong).is_none());
+            }
+            assert!(inbox.failed_launch_offer(start).unwrap().same(&ticket));
+            assert!(!ticket.queued());
+            assert!(ticket.advance(0, 1) && ticket.queued());
+            assert!(!ticket.advance(0, 1) && !ticket.admitted_for(&next));
+            match edge {
+                0 => {
+                    assert!(policy.admit_failed_launch(&ticket, rev));
+                    assert!(ticket.admitted_for(&next));
+                    assert!(!ticket.admitted_for(&LaunchScope { app_id: 8, ..next }));
+                    assert!(!ticket.admitted_for(&LaunchScope { turn: 6, ..next }));
+                    assert!(!ticket.admitted_for(&LaunchScope { phase: LaunchPhase::Cloud, ..next }));
+                }
+                1 => {
+                    policy.disconnect();
+                    assert!(policy.offer_failed_launch(start).is_none());
+                    policy.reconnect();
+                    let fresh = inbox.issue(Some(start.owner), true, &[]);
+                    assert!(policy.apply(fresh, true, vec![]));
+                    assert!(!policy.admit_failed_launch(&ticket, fresh));
+                }
+                2 => { let _new_login = inbox.login(start.owner); }
+                3 => { let _other_login = inbox.login(18); }
+                _ => { let _changed = inbox.issue(Some(start.owner), true, &[start.app_id]); }
+            }
+            assert!(inbox.failed_launch_offer(start).is_none());
+            assert!(!policy.admit_failed_launch(&ticket, rev));
+            if edge != 0 { assert!(!ticket.admitted_for(&next)); }
+        }
     }
 
     #[test]
