@@ -245,6 +245,48 @@ pub(crate) enum EditField {
     Filter,
 }
 
+/// An edit command sends intent; it never replaces the last observed choices.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ProfilePrivacyWrite {
+    #[default]
+    Ready,
+    AwaitingSave { desired: ProfilePrivacy, since: std::time::Instant },
+    AwaitingRead { desired: Option<ProfilePrivacy>, since: std::time::Instant },
+    NeedsRead,
+}
+
+impl ProfilePrivacyWrite {
+    fn is_pending(self) -> bool {
+        matches!(self, Self::AwaitingSave { .. } | Self::AwaitingRead { .. })
+    }
+
+    fn received_save(&mut self, now: std::time::Instant) -> bool {
+        let Self::AwaitingSave { desired, .. } = *self else { return false; };
+        *self = Self::AwaitingRead { desired: Some(desired), since: now };
+        true
+    }
+
+    fn received_read(&mut self, observed: Option<ProfilePrivacy>) -> Option<bool> {
+        let desired = match *self {
+            Self::AwaitingRead { desired, .. } => desired,
+            Self::NeedsRead => None,
+            _ => return None,
+        };
+        *self = if observed.is_some() { Self::Ready } else { Self::NeedsRead };
+        Some(observed.is_some_and(|value| desired.is_none_or(|intent| value == intent)))
+    }
+
+    fn expire(&mut self, now: std::time::Instant) -> bool {
+        let since = match *self {
+            Self::AwaitingSave { since, .. } | Self::AwaitingRead { since, .. } => since,
+            _ => return false,
+        };
+        if now.saturating_duration_since(since) < std::time::Duration::from_secs(30) { return false; }
+        *self = Self::NeedsRead;
+        true
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EditState {
     pub section: EditSection,
@@ -254,6 +296,7 @@ pub(crate) struct EditState {
     reloading: bool,
     // A state snapshot from a previous login is not a new editor response.
     awaiting_current_read: bool,
+    privacy_write: ProfilePrivacyWrite,
     batch: SaveBatch,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
@@ -266,7 +309,7 @@ pub(crate) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        self.batch.active() || self.reloading
+        self.batch.active() || self.reloading || self.privacy_write.is_pending()
     }
 
     fn cached<'a>(&self, state: &'a client::State) -> Option<&'a Result<ProfileEdit, String>> {
@@ -627,6 +670,10 @@ impl ProfileState {
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
                 self.edit.asked = false;
                 self.edit.reloading = false;
+                if self.edit.draft.is_some() {
+                    self.edit.privacy_write = ProfilePrivacyWrite::NeedsRead;
+                    self.edit.awaiting_current_read = true;
+                }
                 if self.edit.batch.interrupt() {
                     actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
                 }
@@ -635,16 +682,27 @@ impl ProfileState {
                 if self.edit.asked {
                     self.edit.reloading = false;
                     self.edit.awaiting_current_read = false;
+                    let prior_privacy = self.edit.draft.as_ref().map(|draft| draft.privacy);
+                    let awaiting_ack = matches!(self.edit.privacy_write, ProfilePrivacyWrite::AwaitingSave { .. });
                     if let Ok(e) = res {
                         refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                        // A profile response before this save's receipt does
+                        // not confirm the submitted options.
+                        if awaiting_ack && let Some(prior) = prior_privacy {
+                            if let Some(draft) = &mut self.edit.draft { draft.privacy = prior; }
+                            if let Some(base) = &mut self.edit.base { base.privacy = prior; }
+                        }
+                    }
+                    if self.edit.privacy_write.received_read(res.as_ref().ok().map(|edit| edit.privacy)) == Some(false) {
+                        actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
                     }
                 }
             }
             Event::ProfileSaved { what, result } => {
                 if *what == ProfileSave::Privacy {
-                    // Privacy toast is handled by desktop Profile broadcast; reload draft on error.
-                    if result.is_err() && self.edit.asked && self.edit.draft.is_some() {
-                        self.edit.reloading = true;
+                    // Both success and failure need a readback. The server
+                    // may have applied a write whose response was lost.
+                    if self.edit.asked && self.edit.privacy_write.received_save(std::time::Instant::now()) {
                         client.send(Command::LoadProfileEdit { language: lang() });
                     }
                     return;
@@ -3327,6 +3385,12 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         return f.view.height();
     }
     let online = can_fetch(&f.app.state);
+    if bp.profile.edit.privacy_write.expire(std::time::Instant::now()) {
+        f.actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
+    }
+    if bp.profile.edit.privacy_write.is_pending() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
     bp.preferred = Some(Id::unique(("bp-pedit-sec", bp.profile.edit.section as usize)));
     if online && !bp.profile.edit.asked {
         bp.profile.edit.asked = true;
@@ -4359,15 +4423,27 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         Some(d) => d,
         None => return y,
     };
-    edit_section_header(
-        ui,
-        f,
-        left,
-        &mut y,
-        width,
-        t!("Privacy settings"),
-        t!("Choose who can see your profile and its parts. Changes are saved right away."),
-    );
+    let write = bp.profile.edit.privacy_write;
+    let online = can_fetch(&f.app.state);
+    let note = match write {
+        ProfilePrivacyWrite::Ready => t!("Choose who can see your profile and its parts. Changes are saved right away."),
+        ProfilePrivacyWrite::NeedsRead if !online => t!("Offline"),
+        ProfilePrivacyWrite::NeedsRead => t!("Could not confirm the write. Check the saved value before trying again."),
+        _ => t!("Pending"),
+    };
+    edit_section_header(ui, f, left, &mut y, width, t!("Privacy settings"), note);
+    if write == ProfilePrivacyWrite::NeedsRead && online && !bp.profile.edit.saving() {
+        let (row, hit) = profile_button(bp, ui, f, Id::unique("bp-priv-refresh"), pos2(left, y),
+            0.0, None, t!("Refresh"), Kind::Secondary);
+        y = row.bottom() + 8.0 * f.s;
+        if hit.activated && row.intersects(clip) {
+            bp.profile.edit.asked = true;
+            bp.profile.edit.privacy_write = ProfilePrivacyWrite::AwaitingRead {
+                desired: None, since: std::time::Instant::now(),
+            };
+            f.app.client.send(Command::LoadProfileEdit { language: lang() });
+        }
+    }
     let before = d.privacy;
     let p: &mut ProfilePrivacy = &mut d.privacy;
 
@@ -4430,14 +4506,19 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     }
 
     restrict_children(before, &mut d.privacy);
-    if d.privacy != before {
+    if d.privacy != before && bp.profile.edit.privacy_write == ProfilePrivacyWrite::Ready
+        && !bp.profile.edit.saving() {
         if can_fetch(&f.app.state) {
+            bp.profile.edit.privacy_write = ProfilePrivacyWrite::AwaitingSave {
+                desired: d.privacy, since: std::time::Instant::now(),
+            };
             f.app.client.send(Command::SaveProfilePrivacy(d.privacy));
         } else {
-            d.privacy = before;
             f.actions.push(Action::Toast(t!("Reconnect before saving your profile.").into()));
         }
     }
+    // Keep the last verified options and switches until the read returns.
+    d.privacy = before;
     bp.profile.edit.draft = Some(d);
     y
 }
@@ -4677,6 +4758,66 @@ mod tests {
         assert_eq!(shown(&state), Some((8,Some("second".into()))));
         assert_eq!(profile_display_name(&state,8),"Second owner");
         assert!(profile_avatar_motion(&state,7).is_none());
+    }
+
+    #[test]
+    fn m24l_profile_game_visibility_requires_readback_and_retains_old_settings() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let before = ProfilePrivacy { games: 3, playtime: 1, ..Default::default() };
+        let desired = ProfilePrivacy { games: 2, ..before };
+        let mut write = ProfilePrivacyWrite::AwaitingSave { desired, since: now };
+        assert_eq!(write.received_read(Some(desired)), None);
+        assert!(write.received_save(now));
+        assert!(!write.received_save(now));
+        assert_eq!(write.received_read(Some(before)), Some(false));
+        assert!(write == ProfilePrivacyWrite::Ready);
+        write = ProfilePrivacyWrite::AwaitingSave { desired, since: now };
+        assert!(write.received_save(now));
+        assert_eq!(write.received_read(None), Some(false));
+        assert!(write == ProfilePrivacyWrite::NeedsRead);
+        assert_eq!(write.received_read(Some(before)), Some(true));
+        write = ProfilePrivacyWrite::AwaitingSave { desired, since: now };
+        assert!(!write.expire(now));
+        assert!(write.expire(now + Duration::from_secs(30)));
+        assert!(!write.received_save(now));
+        assert_eq!(write.received_read(Some(desired)), Some(true));
+    }
+
+    #[test]
+    fn m24l_profile_privacy_ack_and_rejected_read_do_not_replace_observed_switches() {
+        let mut profile = ProfileState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        let before = ProfilePrivacy { games: 3, playtime: 1, ..Default::default() };
+        let desired = ProfilePrivacy { games: 2, ..before };
+        let edit = |privacy| ProfileEdit { privacy, ..Default::default() };
+        profile.edit.asked = true;
+        profile.edit.draft = Some(edit(before));
+        profile.edit.base = Some(edit(before));
+        profile.edit.privacy_write = ProfilePrivacyWrite::AwaitingSave {
+            desired, since: std::time::Instant::now(),
+        };
+        // A response queued before the write receipt cannot change the controls.
+        profile.on_event(&Event::ProfileEdit(Ok(edit(desired))), &client, 42, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before);
+        profile.on_event(&Event::ProfileSaved { what: ProfileSave::Privacy,
+            result: Err("synthetic timeout".into()) }, &client, 42, &mut actions);
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadProfileEdit { .. })));
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before);
+        profile.on_event(&Event::ProfileEdit(Err("synthetic unavailable".into())), &client, 42, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before);
+        assert!(profile.edit.privacy_write == ProfilePrivacyWrite::NeedsRead);
+
+        profile.on_event(&Event::Link(client::Link::Offline), &client, 42, &mut actions);
+        profile.on_event(&Event::ProfileEdit(Ok(edit(desired))), &client, 42, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before);
+        profile.edit.asked = true; // the existing reconnect read was requested
+        profile.on_event(&Event::ProfileEdit(Ok(edit(desired))), &client, 42, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, desired);
+        assert!(profile.edit.privacy_write == ProfilePrivacyWrite::Ready);
+        assert!(rx.try_recv().is_err()); // no auto-retry of the write
     }
 
     #[test]

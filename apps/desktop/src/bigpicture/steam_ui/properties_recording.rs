@@ -4,7 +4,8 @@
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_policy_hold, recording_property_policy_offered, recording_property_feedback,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
-                recording_replay_instruction, recording_property_input_pass,
+                recording_replay_instruction, recording_property_input_pass, recording_live_label, recording_save_status,
+                recording_storage_issue,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
                 recording_property_replay_retention, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
@@ -40,8 +41,8 @@
             // The existing nonblocking config read never starts the manager.
             let master_mode = snapshot.as_ref().map(|(mode, _, _, _)| *mode)
                 .or_else(|| try_recording_property_config().map(|(mode, _)| mode));
-            let (global_mode, buffer_minutes, ctl, backend_unavailable) = snapshot
-                .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), None));
+            let (global_mode, buffer_minutes, ctl, readback) = snapshot
+                .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), Default::default()));
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
             let observed_policy = manager_available.then(|| try_recording_property_policy(owner,id)).flatten();
             let policy_known=observed_policy.is_some();
@@ -274,14 +275,17 @@
                 || reentry.as_ref().is_some_and(|save| save.busy);
             // Same nonblocking manager observation supplied cached readiness.
             // Unknown backend state is not an active grant.
-            let backend_unavailable = backend_unavailable.filter(|_| runtime_current && idle);
+            let backend_unavailable = readback.backend_unavailable.filter(|_| runtime_current && idle);
+            let source = readback.source.filter(|_| runtime_current && !f.app.recording_private_surface());
             let review_eligible = idle && !saving && ctl.can_review && backend_unavailable.is_none();
             let runtime_scope = identity.zip(launch).filter(|_| runtime_current).map(|(scope, launch)| {
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
             let mut clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
-            if saving {
+            if saving || active || ctl.awaiting_return {
+                // A new frame or completed closed interval can change the
+                // honest status without input while the properties are visible.
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
             let fallback = if policy_ready { policy_id } else { settings_id };
@@ -453,19 +457,19 @@
             let settings_scope = (view_clear && clean_input).then(|| Id::new((
                 id, owner, f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
                 bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id(),
-                identity, (master_mode.map(mode_code), property_available), runtime_scope,
+                identity, (master_mode.map(mode_code), property_available),
                 ui_locale, snap.language.as_str(),
             )));
-            let reason = if master_off { t!("Enable recording in Settings first") }
+            let reason = if master_off { t!("Game recording is disabled for all games.") }
                 else if !property_available { t!("Capture settings unavailable") }
                 else if policy.is_err() { t!("Capture settings unavailable") }
                 else if mode == RecordingMode::Off { t!("Recording off") }
                 else if ctl.app_id == Some(id) && ctl.mode != mode { t!("Recording state changed") }
                 else if !runtime_current { t!("No authorized game recording session") }
-                else if saving { t!("Saving") }
                 else if ctl.awaiting_return { t!("Return to the game to start recording") }
                 else if ctl.manual_ticket.is_some() { t!("Manual recording stopped. Save or discard this recording.") }
-                else if active { t!("Recording") }
+                else if let Some(label) = recording_live_label(source) { label }
+                else if active { t!("Unknown") }
                 else if let Some(reason) = unavailable.and_then(|_| state.and_then(|state| recording_status_for_app(state, id))) {
                     // Match the global display: keep known storage reasons, but never
                     // echo backend diagnostics or a destination path into this page.
@@ -488,51 +492,28 @@
             // only the same game's observed feedback; never arm a new action.
             let off_feedback = recording_property_off_feedback(master_off,
                 launch.is_some() && ctl.app_id == Some(id) && reentry.is_none(), ctl.state.as_ref(), ctl.recent);
-            let status_text = if master_off {
-                let off = t!("Game recording is disabled for all games.");
-                match off_feedback {
-                    Some(RecentRecordingState::Saving) => format!("{off}\n{}", t!("Saving")),
-                    Some(RecentRecordingState::Saved { duration_ms }) =>
-                        format!("{off}\n{}: {duration_ms} ms", t!("Clip saved")),
-                    Some(RecentRecordingState::Failed { reason }) =>
-                        format!("{off}\n{}: {}", t!("Recording save not confirmed"), reason.message()),
-                    _ => off.to_owned(),
-                }
-            } else { reason.to_owned() };
-            // The existing Manage route provides local usage, retained clips
-            // and gallery entry without another standalone source card.
+            let receipt = reentry.as_ref().map(|save| save.state).or(off_feedback).or(recent);
+            let save_label = reentry.as_ref().map(|save| save.label.clone())
+                .or_else(|| receipt.map(|state| recording_save_status(state, None)));
+            // The user sees the exact in-flight or terminal result on the main
+            // card without scrolling to a repeated diagnostic/status row.
+            let status_text = save_label.as_ref().map_or_else(|| reason.to_owned(), |label| {
+                if master_off { format!("{reason}\n{label}") } else { label.clone() }
+            });
             let local_hint = t!("Existing recordings remain on this device.");
-            let rec_act = if odin_body || master_off {
+            let hint = if recording_storage_issue(receipt, Some(reason)) { t!("Manage recordings") }
+                else if master_off { t!("Enable recording in Settings first") }
+                else if save_label.is_some() && reason != status_text { reason }
+                else { local_hint };
+            let rec_act = if odin_body || master_off || save_label.is_some() {
                 let heading = t!("Game Recording");
                 let manage_label = t!("Manage Game Recording");
-                let hint = Some(local_hint);
-                let pad = (12.0 * s).min(width * 0.08);
-                let inner_w = (width - 2.0 * pad).max(1.0);
-                let gap = 12.0 * s;
-                let stacked = inner_w < 350.0 * s;
-                let title_font = w::font(SpTypography::FIELD_LABEL * s);
-                let desc_font = w::font(SpTypography::FIELD_DESC * s);
-                let painter = ui.painter();
-                let btn_w = (paint::text_width(painter, manage_label, title_font.clone()) + 32.0 * s)
-                    .clamp(160.0 * s, 300.0 * s)
-                    .min(if stacked { inner_w } else { inner_w * 0.45 });
-                let text_w = if stacked { inner_w } else { inner_w - btn_w - gap };
-                let title_galley = recording_wrapped_galley(painter, heading, title_font.clone(), text_w);
-                let status_galley = recording_wrapped_galley(painter, &status_text, desc_font.clone(), text_w);
-                let hint_galley = hint.map(|hint| recording_wrapped_galley(painter, hint, desc_font, text_w));
-                let manage_galley = recording_wrapped_galley(painter, manage_label, title_font, btn_w - 16.0 * s);
-                let status_top = title_galley.size().y + 4.0 * s;
-                let hint_top = status_top + status_galley.size().y + 12.0 * s;
-                let text_h = hint_galley.as_ref().map_or(status_top + status_galley.size().y,
-                    |galley| hint_top + galley.size().y);
-                let btn_h = (40.0 * s).max(manage_galley.size().y + 12.0 * s);
-                let content_h = if stacked { text_h + gap + btn_h } else { text_h.max(btn_h) };
-                let min_h = if master_off { 96.0 * s } else { card_detail_h };
-                let row = Rect::from_min_size(pos2(left, y), vec2(width, min_h.max(content_h + 24.0 * s)));
-                let text_at = pos2(row.left() + pad, row.top() + 12.0 * s);
-                let button_top = text_at.y + if stacked { text_h + gap } else { 0.0 };
-                let button = Rect::from_min_size(pos2(row.right() - pad - btn_w, button_top),
-                    vec2(btn_w, btn_h));
+                let layout = super::recording_summary::ManageCard::measure(
+                    ui.painter(), pos2(left, y), width, s, if master_off { 96.0 * s } else { card_detail_h },
+                    heading, &status_text, hint, manage_label,
+                    w::font(SpTypography::FIELD_LABEL * s), w::font(SpTypography::FIELD_DESC * s),
+                );
+                let (row, button) = (layout.card, layout.button);
                 y = row.bottom() + card_gap;
                 guarded_complete_property_row(ui, &mut bp.focus, settings_id, button, clip, settings_scope, |ui, focus| {
                     let hit = focus.item(ui, settings_id, button, clip, Place::Page);
@@ -550,15 +531,13 @@
                             else { (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL) };
                         p.rect_filled(row, radius, card);
                         p.rect_filled(button, radius, btn_fill);
-                        paint::line_galley(&p, text_at, Align2::LEFT_TOP, heading, title_galley, title_ink);
-                        paint::line_galley(&p, text_at + vec2(0.0, status_top), Align2::LEFT_TOP,
-                            &status_text, status_galley, desc_ink);
-                        if let (Some(hint), Some(galley)) = (hint, hint_galley) {
-                            paint::line_galley(&p, text_at + vec2(0.0, hint_top), Align2::LEFT_TOP,
-                                hint, galley, desc_ink);
-                        }
+                        paint::line_galley(&p, layout.heading_at, Align2::LEFT_TOP,
+                            heading, layout.heading, title_ink);
+                        paint::line_galley(&p, layout.status_at, Align2::LEFT_TOP,
+                            &status_text, layout.status, desc_ink);
+                        paint::line_galley(&p, layout.hint_at, Align2::LEFT_TOP, hint, layout.hint, desc_ink);
                         paint::line_galley(&p, button.center(), Align2::CENTER_CENTER,
-                            manage_label, manage_galley, btn_ink);
+                            manage_label, layout.action, btn_ink);
                     }
                     hit.activated
                 })
@@ -1026,7 +1005,6 @@
             // a complete, current gesture on the exact live job can cancel it.
             let cancel_id = Id::unique(("bp-game-recording-cancel-save", id));
             if let Some(save) = reentry.as_ref() {
-                y = paint_recording_info(ui, y, t!("Recording status"), &save.label);
                 if let Some(cancel) = save.cancel.as_ref() {
                     let label = t!("Cancel save");
                     let layout = action_layout(ui, label, None);
@@ -1052,20 +1030,8 @@
                 }
             }
             if runtime_current {
-                // A queued save is not a published clip. Use only the scoped
-                // terminal readback and exact recorded duration.
-                let receipt=match recent.filter(|_| reentry.is_none()) {
-                    // The main status already announces Saving. Do not duplicate it.
-                    Some(RecentRecordingState::Saving)=>None,
-                    Some(RecentRecordingState::Saved{duration_ms})=>Some((t!("Clip saved"),format!("{duration_ms} ms"))),
-                    Some(RecentRecordingState::Failed { reason }) =>
-                        Some((t!("Recording save not confirmed"), reason.message().to_owned())),
-                    _=>None,
-                };
-                let instruction = recording_replay_instruction(ctl.app_id, mode, state, recent.as_ref())
-                    .map(|(label, value)| (label, value.to_owned()));
-                for (label,value) in receipt.into_iter().chain(instruction) {
-                    y = paint_recording_info(ui, y, label, &value);
+                if let Some((label, value)) = recording_replay_instruction(ctl.app_id, mode, state, source, receipt) {
+                    y = paint_recording_info(ui, y, label, value);
                 }
             }
 

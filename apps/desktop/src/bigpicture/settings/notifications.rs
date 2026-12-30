@@ -1909,19 +1909,25 @@ fn public_notification_reader_description(key: &str, launcher: bool) -> Option<S
     }.to_owned())
 }
 
+fn selected_notification_reader_description(rows: &[Row], id: Id) -> Option<(Id, String)> {
+    let mut matches = rows.iter().filter_map(|row| {
+        // This is a settings category, not an inbox action, notification
+        // payload, provider/error text, or dynamic per-user switch.
+        let Row::Toggle { key, enabled: true, .. } = row else { return None; };
+        (Id::unique(("bp-set-row", NOTIFICATIONS, key.as_str())) == id).then_some(key)
+    });
+    let key = matches.next()?;
+    if matches.next().is_some() || key == "notif-open-inbox" { return None; }
+    public_notification_reader_description(key, true).map(|label| (id, label))
+}
+
 // Publish a single selected static label under the existing per-pass bounded
 // map. Focus's real hit/clip/enabled check is still the only offer authority.
 fn register_notification_reader_description(ctx: &egui::Context, rows: &[Row], focus: Option<Id>, launcher: bool) {
     if ctx.viewport_id()!=egui::ViewportId::ROOT {return;}
-    let labels: Vec<_>=focus.into_iter().flat_map(|id|rows.iter().filter_map(move |row|{
-        let key=match row {
-            Row::Toggle{key,enabled:true,..}|Row::Button{key,..}=>key,
-            _=>return None,
-        };
-        (Id::unique(("bp-set-row",NOTIFICATIONS,key.as_str()))==id)
-            .then(||public_notification_reader_description(key,launcher)).flatten().map(|label|(id,label))
-    })).collect();
-    let labels=if labels.len()==1 {labels}else{Vec::new()};
+    let labels: Vec<_> = focus.filter(|_| launcher)
+        .and_then(|id| selected_notification_reader_description(rows, id))
+        .into_iter().collect();
     let key=Id::new(("w50-reader-accessibility-labels",ctx.viewport_id()));
     let frame=ctx.cumulative_frame_nr();
     let pass=ctx.cumulative_pass_nr();
@@ -1936,6 +1942,27 @@ fn w52_m24g_notification_reader_description_is_static_and_rejects_private_keys()
     for key in ["notif-account-6-4","notif-app-private-fixture","notif-preview","chat-message-body","password"] {
         assert!(public_notification_reader_description(key,true).is_none());
     }
+}
+
+#[test]
+fn w52_m24l_notification_reader_only_projects_enabled_static_settings() {
+    let make = |key: &'static str| toggle(key, "Synthetic hidden text", "Synthetic private preview",
+        true, act(|_, _, _| {}));
+    let id = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-achievements-sound"));
+    let public = public_notification_reader_description("notif-achievements-sound", true).unwrap();
+    assert_eq!(selected_notification_reader_description(
+        &[make("notif-achievements-sound")], id), Some((id, public)));
+    assert!(selected_notification_reader_description(
+        &[make("notif-achievements-sound"), make("notif-achievements-sound")], id).is_none());
+    let unknown = "notif-provider-private-key";
+    assert!(selected_notification_reader_description(
+        &[make(unknown)], Id::unique(("bp-set-row", NOTIFICATIONS, unknown))).is_none());
+    let disabled = toggle_enabled("notif-achievements-sound", "Fixture", "", true, false, act(|_, _, _| {}));
+    assert!(selected_notification_reader_description(&[disabled], id).is_none());
+    let inbox = action_row("notif-open-inbox", icons::REFRESH, "Private action", act(|_, _, _| {}));
+    let inbox_id = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-open-inbox"));
+    assert!(selected_notification_reader_description(&[inbox], inbox_id).is_none());
+    assert!(selected_notification_reader_description(&[make("notif-open-inbox")], inbox_id).is_none());
 }
 
 pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
