@@ -13,12 +13,16 @@ enum Stage {
     Waiting,
     Dispatching,
     Started { attempt:u64 },
+    Stopping { attempt:u64 },
 }
 struct Segment {
     scope:RecordingScope,
     serial:u64,
     armed_at:Instant,
     expires:Instant,
+    // A transient pre-stop refusal consumes its producer edge. A later
+    // independently stamped press must be strictly newer than that refusal.
+    stop_retry_after:Option<Instant>,
     stage:Stage,
 }
 #[derive(Default)]
@@ -31,7 +35,7 @@ impl ManualClipKey {
         if self.current.is_some() || now>=expires || !scope.valid(){return false;}
         let Some(serial)=self.serial.checked_add(1)else{return false;};
         self.serial=serial;
-        self.current=Some(Segment{scope,serial,armed_at:now,expires,stage:Stage::Waiting});
+        self.current=Some(Segment{scope,serial,armed_at:now,expires,stop_retry_after:None,stage:Stage::Waiting});
         true
     }
     pub(crate) fn waiting(&self)->bool {
@@ -72,7 +76,10 @@ impl ManualClipKey {
                 if queued_at>=s.expires{return false;}
                 s.stage=Stage::Dispatching;
             }
-            Phase::Stop{..} => self.retire(),
+            Phase::Stop{attempt,..} => {
+                if s.stop_retry_after.is_some_and(|after|queued_at<=after){return false;}
+                s.stage=Stage::Stopping{attempt};
+            },
         }
         true
     }
@@ -81,11 +88,26 @@ impl ManualClipKey {
         if let Some(attempt)=attempt.filter(|a|*a!=0){s.stage=Stage::Started{attempt};}
         else{self.retire();}
     }
+    /// Only a typed still-current, pre-stop WouldBlock can preserve this
+    /// exact segment. The next queue publication still requires a healthy
+    /// readback and fresh edge; never queue, extend the lease or retry here.
+    pub(crate) fn stop_busy(&mut self,scope:&RecordingScope,phase:Phase,queued_at:Instant,now:Instant)->bool {
+        let Phase::Stop{segment,attempt}=phase else{return false;};
+        let Some(s)=self.current.as_mut().filter(|s| &s.scope==scope && s.serial==segment
+            && matches!(s.stage,Stage::Started{attempt:a}|Stage::Stopping{attempt:a} if a==attempt)) else{return false;};
+        if queued_at<s.armed_at || queued_at>now || s.stop_retry_after.is_some_and(|after|queued_at<=after){
+            return false;
+        }
+        s.stop_retry_after=Some(now);
+        s.stage=Stage::Started{attempt};
+        true
+    }
     pub(crate) fn retire_phase(&mut self,scope:&RecordingScope,phase:Phase){
         // A delayed rejected packet cannot erase a replacement segment.
         if self.current.as_ref().is_some_and(|s| &s.scope==scope && match phase{
             Phase::Start{segment}=>s.serial==segment && s.stage==Stage::Waiting,
-            Phase::Stop{segment,attempt}=>s.serial==segment && s.stage==(Stage::Started{attempt}),
+            Phase::Stop{segment,attempt}=>s.serial==segment && matches!(s.stage,
+                Stage::Started{attempt:a}|Stage::Stopping{attempt:a} if a==attempt),
         }){self.retire();}
     }
 }
@@ -117,6 +139,36 @@ mod tests{
         assert!(key.spend(&s,stop,deadline,deadline,false,Some(41)));
         assert!(!key.spend(&s,stop,deadline,deadline,false,Some(41)));
         assert!(key.phase(&s,deadline,true,None).is_none());
+        key.retire_phase(&s,stop); // actual terminal stop result, never Busy
+        assert!(key.attempt(&s).is_none());
+    }
+    #[test]
+    fn w52_manual_stop_busy_rejects_old_edge_before_and_after_spend(){
+        let s=scope();let now=Instant::now();let mut key=ManualClipKey::default();
+        assert!(key.arm(s.clone(),now,now+Duration::from_secs(20)));
+        let start=key.phase(&s,now,true,None).unwrap();
+        assert!(key.spend(&s,start,now,now,true,None));
+        let Phase::Start{segment}=start else{panic!()};
+        key.start_result(&s,segment,Some(41));
+        let first=now+Duration::from_millis(100);
+        let stop=key.phase(&s,first,false,Some(41)).unwrap();
+        assert!(key.stop_busy(&s,stop,first,first)); // first readback, no spend
+        assert!(key.phase(&s,first,false,None).is_none()); // no healthy readback yet
+        assert!(!key.spend(&s,stop,first,first,false,Some(41)));
+        let second=first+Duration::from_millis(100);
+        assert!(key.spend(&s,stop,second,second,false,Some(41)));
+        assert!(key.phase(&s,second,false,Some(41)).is_none()); // spent: pending final gate
+        assert!(key.stop_busy(&s,stop,second,second)); // second readback, before actual stop
+        assert!(!key.stop_busy(&s,stop,second,second)); // same edge never rearmed
+        assert!(!key.spend(&s,stop,second,second,false,Some(41)));
+        let third=second+Duration::from_millis(100);
+        assert!(key.phase(&s,third,false,Some(42)).is_none());
+        let other=RecordingScope{output:"other".into(),..s.clone()};
+        assert!(!key.stop_busy(&other,stop,third,third));
+        assert!(key.spend(&s,stop,third,third,false,Some(41)));
+        key.retire_phase(&s,stop);
+        assert!(!key.stop_busy(&s,stop,third,third));
+        assert!(key.phase(&s,third,false,Some(41)).is_none());
     }
     #[test]
     fn w52_manual_clip_key_expiry_refusal_scope_and_replacement_do_not_rearm(){

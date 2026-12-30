@@ -6299,7 +6299,7 @@ fn publish_manual_or_background_key(app:&SteamApp,manager:&RecordingManager,mode
         publish_replay_queue_target(Some(target));return;
     }
     if mode==RecordingMode::Manual {
-        let (start_ready,ready_attempt)=manual_key_readback(app,manager,&target.scope,now);
+        let (start_ready,ready_attempt,_)=manual_key_readback(app,manager,&target.scope,now);
         if let Some(phase)=app.recording_ui.manual_key.phase(&target.scope,now,start_ready,ready_attempt){
             replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner())
                 .publish_intent(Some(target),ReplayQueueIntent::Manual(phase));
@@ -6310,57 +6310,102 @@ fn publish_manual_or_background_key(app:&SteamApp,manager:&RecordingManager,mode
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn manual_key_readback(app:&SteamApp,manager:&RecordingManager,scope:&RecordingScope,now:Instant)->(bool,Option<u64>){
+fn manual_key_readback(app:&SteamApp,manager:&RecordingManager,scope:&RecordingScope,now:Instant)
+    ->(bool,Option<u64>,Option<u64>){
+    use system::recording::ManualKeyReadiness;
     let launch=Some(recording_scope_identity(scope));
     if app.recording_ui.target(launch)!=Some(scope) || app.recording_ui.sealed(launch,now).is_some()
         || app.recording_ui.recent_busy(launch) || property_recording_review().try_lock().map_or(true,|p|p.is_some())
         || effective_recording_mode(launch,manager.config().mode)!=RecordingMode::Manual{
-        return (false,None);
+        return (false,None,None);
     }
     let start_ready=app.recording_ui.manual_key.waiting() && manager.manual_key_start_ready(scope);
-    let ready_attempt=app.recording_ui.manual_key.attempt(scope)
-        .filter(|&attempt| !app.recording_ui.has_review()&&manager.manual_key_first_frame(scope,attempt));
-    (start_ready,ready_attempt)
+    let status=app.recording_ui.manual_key.attempt(scope)
+        .filter(|_|!app.recording_ui.has_review())
+        .map(|attempt|(attempt,manager.manual_key_first_frame(scope,attempt)));
+    match status {
+        Some((attempt,ManualKeyReadiness::Ready))=>(start_ready,Some(attempt),None),
+        Some((attempt,ManualKeyReadiness::Busy))=>(start_ready,None,Some(attempt)),
+        _=>(start_ready,None,None),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn preserve_manual_stop_busy(app:&mut SteamApp,manager:&RecordingManager,
+    queued:&ReplayQueueStamp,phase:manual_clip_key::Phase)->bool{
+    let manual_clip_key::Phase::Stop{attempt,..}=phase else{return false;};
+    let scope=&queued.target.scope;
+    let now=Instant::now();
+    // Called only for the typed pre-stop Busy while this exact manager
+    // remains held. Do not let even a refusal transfer to a new owner,
+    // attempt, expired edge or already revoked grant.
+    queued.target.launch_epoch!=0 && replay_queue_target(app).as_ref()==Some(&queued.target)
+        && now.checked_duration_since(queued.queued_at)
+            .is_some_and(|age|age<=quick_access::chord_bridge::CAPTURE_ACK_LIMIT)
+        && manager.manual_key_attempt_current(scope,attempt)!=system::recording::ManualKeyReadiness::Invalid
+        && app.recording_ui.manual_key.stop_busy(scope,phase,queued.queued_at,now)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn trigger_manual_key(app:&mut SteamApp,queued:&ReplayQueueStamp,phase:manual_clip_key::Phase)->Result<(),&'static str>{
+    use system::recording::ManualKeyStopError;
     let scope=&queued.target.scope;
     let now=Instant::now();
+    let expired=ManualKeyStopError::Failed("Recording scope changed or expired");
     let result=(||{
         // Nonblocking manager admission for this precise producer edge.
+        // A contended whole manager cannot prove the current segment, so
+        // only a typed grant readback below may report retryable Busy.
         let mut manager=RecordingManager::try_global().and_then(|m|m.try_lock().ok())
-            .ok_or("Recording state changed")?;
-        let (start_ready,ready_attempt)=manual_key_readback(app,&manager,scope,now);
+            .ok_or(ManualKeyStopError::Failed("Recording state changed"))?;
+        let (start_ready,ready_attempt,busy_attempt)=manual_key_readback(app,&manager,scope,now);
         let commit_now=Instant::now();
-        if replay_queue_target(app).as_ref()!=Some(&queued.target)
-            || commit_now.checked_duration_since(queued.queued_at).is_none_or(|age|age>quick_access::chord_bridge::CAPTURE_ACK_LIMIT)
-            || !app.recording_ui.manual_key.spend(scope,phase,queued.queued_at,commit_now,start_ready,ready_attempt){
-            return Err("Recording scope changed or expired");
+        if queued.target.launch_epoch==0 || replay_queue_target(app).as_ref()!=Some(&queued.target)
+            || commit_now.checked_duration_since(queued.queued_at).is_none_or(|age|age>quick_access::chord_bridge::CAPTURE_ACK_LIMIT){
+            return Err(expired);
+        }
+        if matches!(phase,manual_clip_key::Phase::Stop{attempt,..} if busy_attempt==Some(attempt)){
+            return Err(if preserve_manual_stop_busy(app,&manager,queued,phase){
+                ManualKeyStopError::Busy
+            }else{expired});
+        }
+        if !app.recording_ui.manual_key.spend(scope,phase,queued.queued_at,commit_now,start_ready,ready_attempt){
+            return Err(expired);
         }
         match phase{
             manual_clip_key::Phase::Start{segment}=>{
                 let started_unix_secs=system::recording::now_unix_secs();
                 let started=manager.start_manual_key(scope,started_unix_secs);
                 app.recording_ui.manual_key.start_result(scope,segment,started.as_ref().ok().copied());
-                let _attempt=started?;
+                let _attempt=started.map_err(ManualKeyStopError::Failed)?;
                 manager.watch_manual_start(scope.clone(),app.state.launch_epoch,started_unix_secs);
                 Ok(())
             }
             manual_clip_key::Phase::Stop{attempt,..}=>{
-                let admission=manager.stop_manual_key(scope,attempt,app.state.launch_epoch)?
-                    .ok_or("No recording was admitted for saving")?;
+                let stop=manager.stop_manual_key(scope,attempt,app.state.launch_epoch);
+                if matches!(&stop,Err(ManualKeyStopError::Busy)){
+                    return Err(if preserve_manual_stop_busy(app,&manager,queued,phase){
+                        ManualKeyStopError::Busy
+                    }else{expired});
+                }
+                let admission=stop?.ok_or(ManualKeyStopError::Failed("No recording was admitted for saving"))?;
                 app.recording_ui.record_recent_admission(admission.scope,admission.job_id,false);
                 Ok(())
             }
         }
     })();
-    if result.is_err(){
-        // No generic Revoke, seal clearing or fallback start. Retire only
-        // this still-current phase; a different save/segment is untouched.
+    // The guard queue already consumed this exact stamp and retired its
+    // publication. Only a pre-stop Busy with the still-current segment may
+    // leave that segment Started; no replay, call or renewal happens here.
+    if result==Err(ManualKeyStopError::Busy) {
+        return Err(ManualKeyStopError::Busy.reason());
+    }
+    if result.is_err() || matches!(phase,manual_clip_key::Phase::Stop{..}) {
+        // A Stop result (including any error after entering the actual save
+        // path) is terminal, never a new Start/Stop gesture.
         app.recording_ui.manual_key.retire_phase(scope,phase);
     }
-    result
+    result.map_err(ManualKeyStopError::reason)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6414,6 +6459,48 @@ fn w52_manual_clip_key_guard_source_stage_sequence_and_same_batch_cover(){
     assert_eq!(q.stamp(now).unwrap().intent,ReplayQueueIntent::Background);
 }
 
+#[test]
+fn w52_manual_stop_busy_new_healthy_queue_generation_only_fresh_edge() {
+    use std::time::Duration;
+    let now=Instant::now();
+    let target=ReplayQueueTarget{scope:RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()},
+        launch_epoch:4,login_generation:5,game_instance:6};
+    let mut key=manual_clip_key::ManualClipKey::default();
+    assert!(key.arm(target.scope.clone(),now,now+Duration::from_secs(20)));
+    let start=key.phase(&target.scope,now,true,None).unwrap();
+    assert!(key.spend(&target.scope,start,now,now,true,None));
+    let manual_clip_key::Phase::Start{segment}=start else{panic!()};
+    key.start_result(&target.scope,segment,Some(9));
+    let stop=manual_clip_key::Phase::Stop{segment,attempt:9};
+    let intent=ReplayQueueIntent::Manual(stop);
+    let mut q=ReplayQueueOwner::default();
+    q.publish_intent(Some(target.clone()),intent);
+    let first=q.stamp_guard(now,true).unwrap();
+    let duplicate=q.stamp_guard(now,true).unwrap();
+    assert!(q.admit(&first,Some(&target),now));
+    assert!(key.stop_busy(&target.scope,stop,first.queued_at,now));
+    assert!(!q.admit(&duplicate,Some(&target),now));
+    assert!(q.stamp_guard(now,true).is_none()); // still no healthy publication
+    let second_at=now+Duration::from_millis(250);
+    assert_eq!(key.phase(&target.scope,second_at,false,Some(9)),Some(stop));
+    q.publish_intent(Some(target.clone()),intent);
+    assert!(!q.admit(&first,Some(&target),second_at));
+    let second=q.stamp_guard(second_at,true).unwrap();
+    assert!(q.admit(&second,Some(&target),second_at));
+    assert!(key.spend(&target.scope,stop,second.queued_at,second_at,false,Some(9)));
+    assert!(key.stop_busy(&target.scope,stop,second.queued_at,second_at));
+    assert!(q.stamp_guard(second_at,true).is_none());
+    let third_at=second_at+Duration::from_millis(250);
+    q.publish_intent(Some(target.clone()),intent);
+    let third=q.stamp_guard(third_at,true).unwrap();
+    let mut other=target.clone();other.launch_epoch+=1;
+    assert!(!q.admit(&third,Some(&other),third_at));
+    assert!(q.admit(&third,Some(&target),third_at));
+    assert!(key.spend(&target.scope,stop,third.queued_at,third_at,false,Some(9)));
+    key.retire_phase(&target.scope,stop); // actual terminal Stop result
+    assert!(!key.stop_busy(&target.scope,stop,third.queued_at,third_at));
+    assert!(key.phase(&target.scope,third_at,false,Some(9)).is_none());
+}
 #[test]
 fn w37_replay_queue_rejects_owner_cover_output_and_repeated_edge() {
     use std::time::Duration;
@@ -7186,7 +7273,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(scope)=app.recording_ui.target(launch).cloned()
             && let Some(attempt)=app.recording_ui.manual_key.attempt(&scope)
-            && !manager.manual_key_attempt_current(&scope,attempt){
+            && manager.manual_key_attempt_current(&scope,attempt)==system::recording::ManualKeyReadiness::Invalid{
             app.recording_ui.manual_key.retire();
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

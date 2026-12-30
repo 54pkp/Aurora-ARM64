@@ -309,6 +309,23 @@ impl<F, R: FnOnce()> Drop for HeldSurfaceFrame<F, R> {
     }
 }
 
+/// Transient contention is not a readback grant. Only the manual key
+/// controller may retain the current segment after Busy; it must reobserve
+/// Healthy and consume a new physical edge before attempting Stop again.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ManualKeyReadiness { Ready, Busy, Invalid }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ManualKeyStopError { Busy, Failed(&'static str) }
+impl ManualKeyStopError {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Busy => "Recording was not stopped. Press again or use Quick Access to confirm.",
+            Self::Failed(reason) => reason,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CaptureGrant {
     scope: RecordingScope,
@@ -342,6 +359,23 @@ impl CaptureGrant {
         audio_intent:None,
     } }
     fn valid(&self) -> bool { self.seen.lock().is_ok_and(|s| s.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128)) }
+    // A busy lock may only preserve an unspent same-segment UI attempt
+    // while its original atomic lease is still fresh. This is never Ready
+    // and cannot open, renew, stop or save a capture.
+    fn manual_seen_status(&self) -> ManualKeyReadiness {
+        match self.seen.try_lock() {
+            Ok(seen) if seen.is_some_and(|t| t.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS)) =>
+                ManualKeyReadiness::Ready,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let deadline=self.clock.1.load(Ordering::Acquire);
+                if deadline!=0 && self.clock.0.elapsed().as_millis()<=u128::from(deadline)
+                    && !self.ordinary_cover.load(Ordering::Acquire) {
+                    ManualKeyReadiness::Busy
+                } else { ManualKeyReadiness::Invalid }
+            }
+            _ => ManualKeyReadiness::Invalid,
+        }
+    }
     #[cfg(any(target_os = "linux", test))]
     fn submit_if_current<T>(&self, submit: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let last = self.seen.lock().map_err(|_|io::Error::other("recording lease unavailable"))?;
@@ -3852,6 +3886,16 @@ impl RecordingManager {
         expected: &RecordingScope,
         exited_reason: fn() -> &'static str,
     ) -> Option<RecordingCapabilityReadback> {
+        self.scope_capability_readback_observed(expected, exited_reason, &mut false)
+    }
+
+    fn scope_capability_readback_observed(
+        &self,
+        expected: &RecordingScope,
+        exited_reason: fn() -> &'static str,
+        manual_grant_busy: &mut bool,
+    ) -> Option<RecordingCapabilityReadback> {
+        *manual_grant_busy=false;
         #[cfg(not(target_os = "linux"))]
         let _ = exited_reason;
         if !expected.valid() { return None; }
@@ -3887,8 +3931,11 @@ impl RecordingManager {
                     RecordingReadbackPhase::Stopping
                 } else if !live || self.capture_scope.as_ref() != Some(expected) {
                     RecordingReadbackPhase::Idle
-                } else if !self.consent.as_ref().filter(|g| &g.scope == expected)?.seen
-                    .try_lock().ok()?.is_some_and(|seen| seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS)) {
+                } else if match self.consent.as_ref().filter(|g| &g.scope == expected)?.manual_seen_status() {
+                    ManualKeyReadiness::Ready => false,
+                    ManualKeyReadiness::Busy => { *manual_grant_busy=true; true }
+                    ManualKeyReadiness::Invalid => true,
+                } {
                     return None;
                 } else if let Some(ring) = &self.ring {
                     let (phase, ms) = ring.capture_readback(exited_reason)?;
@@ -4996,7 +5043,7 @@ impl RecordingManager {
 
     /// Passive same-segment proof for the explicitly armed native key. The
     /// existing readiness + scoped grant still own actual capture authority.
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    #[cfg(any(all(target_os="linux",target_arch="aarch64"),all(test,target_os="linux")))]
     fn manual_key_no_pending(&self)->bool{
         self.sealed_manual.is_none() && self.cover_offer.is_none()
             && self.pending_manual_close.is_none()
@@ -5016,26 +5063,70 @@ impl RecordingManager {
         self.start_manual_scoped_in_mode(scope,started_unix_secs,RecordingMode::Manual)?;
         Ok(self.manual_attempt_serial)
     }
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    pub(crate) fn manual_key_attempt_current(&self,scope:&RecordingScope,attempt:u64)->bool{
-        manual_key_attempt_identity(scope,attempt,self.manual_attempt_serial,self.capture_scope.as_ref(),
-            self.running_scope().as_ref(),self.consent.as_ref().is_some_and(|g|
-                &g.scope==scope && g.mode==Some(RecordingMode::Manual)
-                && g.audio.is_none() && g.audio_intent.is_none() && g.valid()))
+    #[cfg(any(all(target_os="linux",target_arch="aarch64"),all(test,target_os="linux")))]
+    pub(crate) fn manual_key_attempt_current(&self,scope:&RecordingScope,attempt:u64)->ManualKeyReadiness{
+        let Some(grant)=self.consent.as_ref().filter(|g|
+            &g.scope==scope && g.mode==Some(RecordingMode::Manual) && g.audio.is_none()) else {
+            return ManualKeyReadiness::Invalid;
+        };
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let video_only=grant.audio_intent.is_none();
+        #[cfg(all(test,not(target_arch="aarch64")))]
+        let video_only=true;
+        if !manual_key_attempt_identity(scope,attempt,self.manual_attempt_serial,self.capture_scope.as_ref(),
+            self.running_scope().as_ref(),video_only) {
+            return ManualKeyReadiness::Invalid;
+        }
+        grant.manual_seen_status()
     }
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    pub(crate) fn manual_key_first_frame(&self,scope:&RecordingScope,attempt:u64)->bool{
-        self.manual_key_attempt_current(scope,attempt) && self.manual_key_no_pending()
-            && self.active_scope().as_ref()==Some(scope)
-            && self.scope_capability_readback(scope).is_some_and(|r|
-                r.sealed_replay_ms.is_none() && matches!(r.phase,RecordingReadbackPhase::Healthy{..}))
+    #[cfg(any(all(target_os="linux",target_arch="aarch64"),all(test,target_os="linux")))]
+    pub(crate) fn manual_key_first_frame(&self,scope:&RecordingScope,attempt:u64)->ManualKeyReadiness{
+        self.manual_key_first_frame_observed(scope,attempt,||{})
+    }
+    #[cfg(any(all(target_os="linux",target_arch="aarch64"),all(test,target_os="linux")))]
+    fn manual_key_first_frame_observed(&self,scope:&RecordingScope,attempt:u64,
+        before_readback:impl FnOnce())->ManualKeyReadiness{
+        // All separately known pre-stop facts must still hold, even if seen
+        // is contended. Unknown async-save/child results are not Busy grants.
+        if !self.manual_key_no_pending() || !matches!(self.state,RecordingState::Recording{..})
+            || self.ring.is_some() || self.pending_ring.is_some() || self.covered.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire))
+            || self.start_failure.as_ref().is_some_and(|(s,_)|s==scope)
+            || self.ring_issue.as_ref().is_some_and(|issue|&issue.scope==scope) {
+            return ManualKeyReadiness::Invalid;
+        }
+        let grant=self.manual_key_attempt_current(scope,attempt);
+        if grant!=ManualKeyReadiness::Ready {return grant;}
+        // Same exact scope/live grant above plus the real Healthy child
+        // readback below subsume active_scope's blocking duplicate checks.
+        // The unchanged actual stop/save path still revalidates active_scope.
+        before_readback();
+        let mut busy=false;
+        let readback=self.scope_capability_readback_observed(scope,capture_exited_reason,&mut busy);
+        if busy {return ManualKeyReadiness::Busy;}
+        if readback.is_some_and(|r|r.sealed_replay_ms.is_none()
+            && matches!(r.phase,RecordingReadbackPhase::Healthy{..})) {
+            ManualKeyReadiness::Ready
+        } else {ManualKeyReadiness::Invalid}
+    }
+    #[cfg(any(all(target_os="linux",target_arch="aarch64"),all(test,target_os="linux")))]
+    fn manual_key_stop_check(&self,scope:&RecordingScope,attempt:u64,epoch:u64,
+        before_readback:impl FnOnce())->Result<(),ManualKeyStopError>{
+        if epoch==0 {return Err(ManualKeyStopError::Failed("Recording scope changed or expired"));}
+        match self.manual_key_first_frame_observed(scope,attempt,before_readback) {
+            ManualKeyReadiness::Ready=>Ok(()),
+            ManualKeyReadiness::Busy=>Err(ManualKeyStopError::Busy),
+            ManualKeyReadiness::Invalid=>Err(ManualKeyStopError::Failed("Recording scope changed or expired")),
+        }
     }
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     pub(crate) fn stop_manual_key(&mut self,scope:&RecordingScope,attempt:u64,epoch:u64)
-        ->Result<Option<RecordingSaveAdmission>,&'static str>{
-        // No generic Revoke/clear_sealed_replay fallback on a stale ticket.
-        if epoch==0 || !self.manual_key_first_frame(scope,attempt){return Err("Recording scope changed or expired");}
-        self.stop_and_save_scoped_with_close_notice(scope,epoch)
+        ->Result<Option<RecordingSaveAdmission>,ManualKeyStopError>{
+        // Only this check can produce Busy; the unchanged actual stop/save
+        // attempt below may have stopped or even admitted publication. Any
+        // error there is terminal for this key, never rearmed or retried.
+        self.manual_key_stop_check(scope,attempt,epoch,||{})?;
+        self.stop_and_save_scoped_with_close_notice(scope,epoch).map_err(ManualKeyStopError::Failed)
     }
 
     /// ROOT attaches this only after consuming an explicit same-game Manual
@@ -11578,6 +11669,70 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[test]
+    fn w52_manual_stop_busy_grant_would_block_only_with_live_deadline() {
+        let (_,scope)=fixture();
+        let grant=CaptureGrant::new(scope,Instant::now());
+        assert_eq!(grant.manual_seen_status(),ManualKeyReadiness::Ready);
+        {
+            let _held=grant.seen.lock().unwrap();
+            assert_eq!(grant.manual_seen_status(),ManualKeyReadiness::Busy);
+            grant.clock.1.store(0,Ordering::Release);
+            assert_eq!(grant.manual_seen_status(),ManualKeyReadiness::Invalid);
+        }
+        grant.revoke();
+        assert_eq!(grant.manual_seen_status(),ManualKeyReadiness::Invalid);
+        let expired=CaptureGrant::new(grant.scope.clone(),
+            Instant::now()-Duration::from_millis(CAPTURE_LEASE_MS+1));
+        let _held=expired.seen.lock().unwrap();
+        assert_eq!(expired.manual_seen_status(),ManualKeyReadiness::Invalid);
+        let poisoned=CaptureGrant::new(grant.scope.clone(),Instant::now());
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let _lock=poisoned.seen.lock().unwrap();
+            panic!("synthetic poisoned lease");
+        }));
+        assert!(result.is_err());
+        assert_eq!(poisoned.manual_seen_status(),ManualKeyReadiness::Invalid);
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w52_manual_stop_busy_both_actual_readback_gates_never_admit_stop() {
+        let (mut manager,scope)=fixture();
+        manager.capture_scope=Some(scope.clone());
+        let mut grant=CaptureGrant::new(scope.clone(),Instant::now());
+        grant.mode=Some(RecordingMode::Manual);
+        let seen=grant.seen.clone();
+        manager.consent=Some(grant);
+        manager.manual_attempt_serial=41;
+        manager.state=RecordingState::Recording{started_unix_secs:12,app_id:Some(scope.app_id)};
+        *manager.child.lock().unwrap()=Some(Capture::FrozenFixture);
+        assert_eq!(manager.manual_key_first_frame(&scope,41),ManualKeyReadiness::Ready);
+        let held=seen.lock().unwrap();
+        assert_eq!(manager.manual_key_first_frame(&scope,41),ManualKeyReadiness::Busy);
+        assert_eq!(manager.manual_key_first_frame(&scope,42),ManualKeyReadiness::Invalid);
+        assert_eq!(manager.manual_key_stop_check(&scope,41,0,||{}),
+            Err(ManualKeyStopError::Failed("Recording scope changed or expired")));
+        drop(held);
+        assert_eq!(manager.manual_key_first_frame(&scope,41),ManualKeyReadiness::Ready);
+        // First validation already passed. Deterministically take the same
+        // real seen mutex between the final identity and capability checks.
+        let mut second=None;
+        assert_eq!(manager.manual_key_stop_check(&scope,41,3,||{second=Some(seen.lock().unwrap());}),
+            Err(ManualKeyStopError::Busy));
+        drop(second.take());
+        assert_eq!(manager.manual_key_first_frame(&scope,41),ManualKeyReadiness::Ready);
+        assert!(manager.pending_manual_close.is_none() && manager.capture_scope.as_ref()==Some(&scope));
+        assert_eq!(manager.async_save.lock().unwrap().in_flight,0);
+        manager.state=RecordingState::Saving;
+        let held=seen.lock().unwrap();
+        assert_eq!(manager.manual_key_first_frame(&scope,41),ManualKeyReadiness::Invalid);
+        drop(held);
+        manager.state=RecordingState::Idle;
+        manager.capture_scope=None;
+        manager.consent.take().unwrap().revoke();
     }
 
     #[test]
