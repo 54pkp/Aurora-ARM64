@@ -706,15 +706,11 @@ impl LaunchProgress {
                     i18n::language() == i18n::Lang::SimplifiedChinese,
                 )?;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let text = if client::session::prefix_cleanup_unverified(scope) {
+                if client::session::prefix_cleanup_unverified(scope) {
+                    // Cleanup uncertainty is an independent retry block, not
+                    // a replacement for the actually received terminal cause.
                     p.prefix_cleanup_scope = Some(*scope);
-                    // Keep the actual device denial headline. The existing
-                    // failure-card prefix guard adds its own guidance and
-                    // remains independently blocking Retry.
-                    if matches!(outcome, client::LaunchOutcome::Failed(reason)
-                        if reason.as_str() == SCOPED_OTHER_DEVICE_PLAYING_REASON) { text }
-                    else { i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned() }
-                } else { text };
+                }
                 p.cancel_request = CancelRequest::Idle;
                 let message = if matches!(outcome, client::LaunchOutcome::CloudFailed(_)) {
                     p.retry_allowed = false;
@@ -736,6 +732,9 @@ impl LaunchProgress {
                 });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { p.verify_offer = None; p.recheck_offer = None; p.family_recheck = None; }
+                // The exact scoped terminal is the only source of this safe
+                // copy. A subsequent legacy notification cannot replace it.
+                p.scoped_failure_message = Some((*scope, message.clone()));
                 p.stage = Stage::Failed { message, preformatted: true };
                 p.failure_focus = FailureFocus::default();
                 self.scoped_popup = None;
@@ -960,11 +959,19 @@ enum FailureDestination { GameDetails, Compatibility }
 fn ordinary_failure_destination(outcome: Option<&client::LaunchOutcome>) -> Option<FailureDestination> {
     let Some(client::LaunchOutcome::Failed(reason)) = outcome else { return None };
     match reason.as_str() {
-        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
+        _ if client::missing_compat_tool_name(reason).is_some() =>
+            Some(FailureDestination::Compatibility),
+        "No compatible Proton installation was found. Check the library drive and installed tools."
+        | "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."
+        | "The installed game files do not match the saved platform. Open Compatibility and choose an installed version."
+        | "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool."
+        | "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
         | "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
         | "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool."
         => Some(FailureDestination::Compatibility),
         NATIVE_GAME_FILE
+        | "Storage changed. Select the library again."
+        | "The game folder or library manifest is unavailable."
         | "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry."
         | "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility."
         | "Offline" | "Game launch could not be verified."
@@ -1057,6 +1064,22 @@ fn scoped_popup_failure_copy(
     scope: &client::LaunchScope, outcome: &client::LaunchOutcome, native: bool, zh_cn: bool,
 ) -> Option<String> {
     use client::NativeLauncherReason::{Code, Signal};
+    // Exact current terminal only. A tool key can be sensitive even when
+    // syntactically valid; offer the nameless recovery, never echo that key.
+    if native && let client::LaunchOutcome::Failed(reason) = outcome {
+        if client::missing_compat_tool_name(reason).is_some() {
+            return Some(t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.").to_owned());
+        }
+        match reason.as_str() {
+            "The game folder or library manifest is unavailable." =>
+                return Some(t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.").to_owned()),
+            "Storage changed. Select the library again." => return Some(t!("Storage changed. Select the library again.").to_owned()),
+            "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
+                return Some(format!("{} {}", t!("The selected game copy or compatibility tool is unavailable."),
+                    t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."))),
+            _ => {}
+        }
+    }
     if native && scope.phase == client::LaunchPhase::Spawn {
         if matches!(outcome, client::LaunchOutcome::Failed(reason) if reason == "The shader worker has not exited.") {
             return Some(t!("Could not stop the shader worker.").to_owned());
@@ -1241,6 +1264,80 @@ fn w33_scoped_launch_dependency_copy_uses_only_exact_backend_faults() {
 }
 
 #[test]
+fn w52_app_failure_detail_preserves_scoped_terminal_and_filters_unbound_payload() {
+    use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope, State};
+    let mut state = State::default();
+    state.steam_id = 7;
+    state.launch_epoch = 4;
+    state.phase = client::state::Phase::LoggedIn;
+    let scope = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Prepare };
+    let mut progress = LaunchProgress::default();
+    let mut popup = Some(LaunchPopup::new(9, "Synthetic".into(), 0.0));
+    state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+    progress.observe_scoped(&mut popup, &state, &scope, &O::Begun, 0.0);
+    let outcome = O::Failed("The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry.".into());
+    state.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+    assert_eq!(progress.observe_scoped(&mut popup, &state, &scope, &outcome, 1.0), Some(false));
+    let p = popup.as_mut().unwrap();
+    let primary = t!("Not enough space to prepare the game. Free space on the selected library and retry.");
+    assert_eq!(current_scoped_failure_copy(p, &state), Some(primary));
+    // Legacy notification arriving after the exact scoped terminal does not
+    // own its displayed copy, even when it overwrites the legacy stage field.
+    p.stage = Stage::Failed { message: "generic /private/user token=fixture".into(), preformatted: false };
+    assert_eq!(current_scoped_failure_copy(p, &state), Some(primary));
+    let wrong = LaunchScope { turn: 6, ..scope };
+    state.launch_scope = Some(wrong);
+    assert!(current_scoped_failure_copy(p, &state).is_none());
+    assert!(current_scoped_failure_copy(&LaunchPopup::new(9,"Synthetic".into(),2.0), &state).is_none());
+    for raw in ["Executable missing C:\\private\\fixture.exe\npassword=fixture-secret",
+                "Offline: network /private/user Authorization: Bearer fixture-secret",
+                "https://example.com/?token=fixture-secret\n/private/user",
+                "The selected Proton version 'fixture-secret' is not installed"] {
+        for preformatted in [true, false] {
+            let (head, guide) = format_visible_launch_failure(raw, preformatted, false, false);
+            let text = format!("{head}\n{}", guide.unwrap_or_default());
+            for private in ["fixture-secret", "/private/user", "C:\\private", "Bearer"] {
+                assert!(!text.contains(private), "{private} unexpectedly displayed");
+            }
+        }
+    }
+    let named = O::Failed(client::format_missing_compat_tool("fixture-secret"));
+    let copy = scoped_popup_failure_copy(&scope, &named, true, false).unwrap();
+    assert_eq!(copy, t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."));
+    assert_eq!(ordinary_failure_destination(Some(&named)), Some(FailureDestination::Compatibility));
+    assert_eq!(failure_close_destination(Some(FailureDestination::Compatibility), true, true), None);
+    let cloud = O::CloudFailed("fixture-secret".into());
+    assert!(scoped_technical_detail(&scope, &cloud).is_none());
+    assert!(ordinary_failure_destination(Some(&cloud)).is_none());
+}
+
+#[test]
+fn w52_app_failure_technical_toggle_is_read_only_and_retires_on_new_visit() {
+    use client::{LaunchOutcome as O, LaunchPhase, LaunchScope};
+    let scope = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Spawn };
+    let code = O::Failed("Launcher exit code 137 before the game window was ready.".into());
+    assert!(scoped_technical_detail(&scope, &code).unwrap().contains("137"));
+    let forged = O::Failed("Launcher exit code 137 before the game window was ready. token=secret".into());
+    let detail = scoped_technical_detail(&scope, &forged).unwrap();
+    assert!(!detail.contains("137") && !detail.contains("secret"));
+    let mut focus = FailureFocus::default();
+    let detail = egui::Id::new("fixture-failure");
+    let first = focus.steam_read_visit(detail, 1);
+    assert_eq!(focus.technical_action(), FailureAction::ShowTechnical);
+    assert_eq!(focus.step_secondary(1, true, Some(FailureAction::ShowTechnical), -1, true, false), None);
+    assert_eq!(focus.step_secondary(2, true, Some(FailureAction::ShowTechnical), 0, true, false), Some(FailureAction::ShowTechnical));
+    assert!(focus.toggle_technical(FailureAction::ShowTechnical));
+    assert_eq!(focus.selected, FailureAction::HideTechnical);
+    assert!(!focus.toggle_technical(FailureAction::ShowTechnical));
+    assert_eq!(focus.steam_read_visit(detail, 3), first);
+    assert!(focus.details_open);
+    assert_eq!(focus.step_secondary(3, true, Some(FailureAction::HideTechnical), 0, true, true), Some(FailureAction::Close));
+    assert_ne!(focus.steam_read_visit(detail.with("new receipt"), 4), first);
+    assert!(!focus.details_open);
+    assert_eq!(focus.selected, FailureAction::Close);
+}
+
+#[test]
 fn w33_scoped_launch_dependency_copy_does_not_relax_turn_or_retry_input() {
     use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope, State};
     let mut state = State::default();
@@ -1366,6 +1463,7 @@ pub struct LaunchPopup {
     focus: PopupFocus,
     failure_focus: FailureFocus,
     native_failure: Option<NativeFailureOrigin>,
+    scoped_failure_message: Option<(client::LaunchScope, String)>,
     review_failure: Option<ReviewFailureOrigin>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     verify_offer: Option<VerifyOffer>,
@@ -1642,6 +1740,7 @@ impl LaunchPopup {
         // A new exact admission receipt replaces the old cause, never text.
         self.device_busy_denial = None;
         self.native_failure = None;
+        self.scoped_failure_message = None;
         self.review_failure = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.verify_offer = None; self.recheck_offer = None; self.family_recheck = None; }
@@ -1704,6 +1803,7 @@ impl LaunchPopup {
             focus: PopupFocus::default(),
             failure_focus: FailureFocus::default(),
             native_failure: None,
+            scoped_failure_message: None,
             review_failure: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             verify_offer: None,
@@ -1961,6 +2061,14 @@ fn is_preformatted_offline_prompt(error: &str) -> bool {
 fn exact_launch_dependency_copy(error: &str, zh_cn: bool, native_scoped: bool) -> Option<&'static str> {
     if native_scoped {
         const NATIVE_EXACT: &[&str] = &[
+            "The game folder is unavailable. Check the library drive or SD card.",
+            "The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.",
+            "The game library manifest is missing or the library drive is unmounted. Reconnect the SD card or verify the game files.",
+            "The game working folder is unavailable. Verify the game files.",
+            "No installed game executable matches the available launch options. Check the library drive and verify the game files.",
+            "The Steam library used for Proton is unavailable. Check the library folder.",
+            "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.",
+            "Network services are unavailable while offline. Ordinary local launches do not switch to official Steam.",
             "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.",
             "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.",
             "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.",
@@ -2022,10 +2130,28 @@ fn exact_launch_fault_copy(error: &str, zh_cn: bool) -> Option<(String, Option<S
 fn format_launch_failure_copy(error: &str, zh_cn: bool) -> (String, Option<String>) {
     if let Some(copy) = exact_launch_fault_copy(error, zh_cn) { return copy; }
     if is_preformatted_offline_prompt(error) {
-        return (error.trim().to_owned(), None);
+        return (client::offline_launch_prompt("").full_message(), None);
     }
-    let raw = i18n::tr_dyn(error).trim().to_owned();
     let diag = client::diagnose_ordinary_launch_error(error);
+    let raw = if let Some(code) = error.strip_prefix("Unexpected exit code ")
+        .and_then(|value| value.parse::<i32>().ok()).filter(|code| format!("Unexpected exit code {code}") == error)
+    {
+        format!("Unexpected exit code {code}")
+    } else if let Some(copy) = exact_launch_dependency_copy(error, zh_cn, true) {
+        copy.to_owned()
+    } else if client::missing_compat_tool_name(error).is_some() {
+        t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.").to_owned()
+    } else {
+        // Use the public exact contract only, never unknown raw error text,
+        // path components, process arguments, HTTP bodies or identifiers.
+        let exact = client::LaunchOutcome::Failed(error.to_owned());
+        let copy = scoped_failure_copy_for_target(&exact, true, zh_cn)
+            .unwrap_or(t!("Launch failed. The game was not started."));
+        if copy == t!("Launch failed. The game was not started.") {
+            // An unbound notice has no receipt proving whether a game started.
+            t!("Launch failed").to_owned()
+        } else { copy.to_owned() }
+    };
     if diag.fault == client::OrdinaryLaunchFault::ExternalUrlOrNonDrmError
         && !has_external_url_or_non_drm_marker(error)
     {
@@ -2040,7 +2166,8 @@ fn format_launch_failure_copy(error: &str, zh_cn: bool) -> (String, Option<Strin
     let guidance = if candidate.is_empty()
         || raw == candidate
         || raw.contains(&candidate)
-        || error.trim().contains(&candidate)
+        // The raw diagnostic is never the rendered text, so its containing
+        // a recovery sentence cannot suppress the actual visible guidance.
     {
         None
     } else {
@@ -2054,6 +2181,59 @@ fn format_launch_failure_for_stage(error: &str, preformatted: bool, zh_cn: bool)
         return (error.trim().to_owned(), None);
     }
     format_launch_failure_copy(error, zh_cn)
+}
+
+/// Legacy offline "preformatted" strings can be raw diagnostic.full_message
+/// or contain the game name. Only exact current scoped producers may bypass
+/// the safe-copy classifier; no arbitrary legacy detail is ever displayed.
+fn format_visible_launch_failure(error: &str, preformatted: bool, trusted_scope: bool, zh_cn: bool) -> (String, Option<String>) {
+    if preformatted && !trusted_scope {
+        if is_preformatted_offline_prompt(error) {
+            return (client::offline_launch_prompt("").full_message(), None);
+        }
+        // Fixed admission messages (no payload) are constructed locally.
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        for failure in [CopyAdmissionFailure::Unavailable, CopyAdmissionFailure::Unconfirmed, CopyAdmissionFailure::OtherDeviceBusy] {
+            if error == failure.message() { return (error.to_owned(), None); }
+        }
+        if error.starts_with("Offline:") || client::diagnose_ordinary_launch_error(error).fault == client::OrdinaryLaunchFault::OfflineUnavailable {
+            return (t!("The game could not start offline.").to_owned(), None);
+        }
+        return format_launch_failure_for_stage(error, false, zh_cn);
+    }
+    format_launch_failure_for_stage(error, preformatted, zh_cn)
+}
+
+fn current_scoped_failure_copy<'a>(popup: &'a LaunchPopup, state: &client::State) -> Option<&'a str> {
+    let (scope, copy) = popup.scoped_failure_message.as_ref()?;
+    (scope.owner != 0 && scope.owner == state.steam_id && scope.login_epoch != 0
+        && scope.login_epoch == state.launch_epoch && scope.app_id != 0 && scope.app_id == popup.app_id
+        && scope.turn != 0 && state.phase == client::state::Phase::LoggedIn
+        && state.launch_scope.as_ref() == Some(scope)
+        && matches!(state.launch_outcome, Some(client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_)))
+        && popup.native_failure.is_none_or(|origin| origin.current(popup, state))
+        && popup.review_failure.is_none_or(|origin| origin.current(popup, state)))
+        .then_some(copy.as_str())
+}
+
+// Only the current authenticated actor turn may expose safe phase metadata.
+// No raw worker text, path, account/turn IDs or diagnostic arguments appear.
+fn scoped_technical_detail(scope: &client::LaunchScope, outcome: &client::LaunchOutcome) -> Option<String> {
+    use client::{LaunchPhase, LaunchOutcome, NativeLauncherReason};
+    if !matches!(outcome, LaunchOutcome::Failed(_)) { return None; }
+    let phase = match scope.phase {
+        LaunchPhase::Prepare => t!("Preparing to launch…"),
+        LaunchPhase::Cloud => return None, // keep the independent Cloud review UI
+        LaunchPhase::Spawn => t!("Launching…"),
+    };
+    let detail = match (scope.phase, outcome.native_preparation_exit_detail()) {
+        (LaunchPhase::Spawn, Some(NativeLauncherReason::Code(code))) =>
+            t!("Launcher exit code {code} before the game window was ready.", code = code).to_string(),
+        (LaunchPhase::Spawn, Some(NativeLauncherReason::Signal(signal))) =>
+            t!("A system signal ({signal}) terminated the launcher before the game window was ready.", signal = signal).to_string(),
+        _ => t!("Launch failed").to_owned(),
+    };
+    Some(format!("{phase}\n{detail}"))
 }
 
 #[cfg(test)]
@@ -2120,13 +2300,16 @@ enum FailureAction {
     Retry,
     Verify,
     RecheckFamily,
+    ShowTechnical,
+    HideTechnical,
     #[default]
     Close,
 }
 
 impl FailureAction {
     fn label(self) -> &'static str {
-        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::RecheckFamily => t!("Check family copy availability"), Self::Close => t!("Close") }
+        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::RecheckFamily => t!("Check family copy availability"),
+            Self::ShowTechnical => t!("Show details"), Self::HideTechnical => t!("Hide details"), Self::Close => t!("Close") }
     }
 }
 
@@ -2169,6 +2352,7 @@ struct FailureFocus {
     geometry: Option<FailureGeometry>,
     reading: Option<(egui::Id, egui::Id)>,
     reading_owner_frame: Option<u64>,
+    details_open: bool,
     device_gate_seen: Option<(DeviceRetryGate, Option<std::time::Instant>)>,
 }
 
@@ -2193,8 +2377,21 @@ impl FailureFocus {
             self.selected = FailureAction::Close;
             self.geometry = None;
             self.reading_owner_frame = None;
+            self.details_open = false;
         }
         self.reading.expect("failure reading visit assigned").1
+    }
+
+    fn technical_action(&self) -> FailureAction {
+        if self.details_open { FailureAction::HideTechnical } else { FailureAction::ShowTechnical }
+    }
+
+    fn toggle_technical(&mut self, action: FailureAction) -> bool {
+        if action != self.technical_action() { return false; }
+        self.details_open = !self.details_open;
+        self.selected = self.technical_action();
+        self.geometry = None;
+        true
     }
 
     fn steam_read_input_continuous(&mut self, frame: u64, owned: bool) -> bool {
@@ -2225,7 +2422,7 @@ impl FailureFocus {
         let armed = frame > *self.opened_frame.get_or_insert(frame);
         let rows = [FailureAction::Retry, secondary.unwrap_or(FailureAction::Verify), FailureAction::Close];
         let enabled = |a| match a { FailureAction::Retry=>retryable,
-            FailureAction::Verify | FailureAction::RecheckFamily=>secondary == Some(a), FailureAction::Close=>true };
+            FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical=>secondary == Some(a), FailureAction::Close=>true };
         let mut current = rows.iter().position(|&a| a==self.selected && enabled(a)).unwrap_or(2);
         let old_valid = enabled(self.selected);
         if dir < 0 {
@@ -2582,6 +2779,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.stage = Stage::Launching;
         popup.device_busy_denial = None;
         popup.native_failure = None;
+        popup.scoped_failure_message = None;
         popup.review_failure = None;
         popup.verify_offer = None;
         popup.recheck_offer = None;
@@ -2945,7 +3143,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let (mut headline, mut guidance) = if waiting {
         (t!("Waiting for confirmation").to_owned(),
             Some(t!("Return to game details without cancelling the launch.").to_owned()))
-    } else { format_launch_failure_for_stage(error, preformatted, zh_cn) };
+    } else {
+        let trusted = app.launch_popup.as_ref().and_then(|p| current_scoped_failure_copy(p, &app.state));
+        format_visible_launch_failure(trusted.unwrap_or(error), trusted.is_some() || preformatted, trusted.is_some(), zh_cn)
+    };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let prefix_blocked = !waiting && prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2953,11 +3154,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if prefix_blocked {
         let reason = i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned();
-        if device_denied {
-            // The confirmed rejection is still this card's primary reason.
+        // Never erase a fixed dependency/space/process denial. The
+        // mandatory cleanup warning stays visible even with details folded.
+        if headline != reason && !guidance.as_ref().is_some_and(|prior| prior.contains(&reason)) {
             guidance = Some(guidance.map_or_else(|| reason.clone(), |prior| format!("{prior}\n{reason}")));
-        } else {
-            headline = reason;
         }
     }
     let not_queued = app.launch_popup.as_ref().is_some_and(|p| p.retry_not_queued);
@@ -3083,14 +3283,16 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let device_gate_changed = failure.observe_device_gate(device_witness);
     let frame = ctx.cumulative_frame_nr();
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
+    let technical = (!waiting && ordinary_steam && secondary.is_none()).then(|| {
+        let p = app.launch_popup.as_ref()?;
+        current_scoped_failure_copy(p, &app.state)?;
+        let (scope, _) = p.scoped_failure_message.as_ref()?;
+        scoped_technical_detail(scope, app.state.launch_outcome.as_ref()?)
+    }).flatten();
     let (action, passive_dismiss) = if steam_skin {
         if screen.is_finite() && screen.is_positive() && s.is_finite() && s > 0.0 {
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
-            let layout = steam_failure_layout_secondary(
-                ctx, screen, card_w, css_s, s, retryable || prefix_blocked || device_blocked, secondary, close_label,
-                &name, &headline, guidance.as_deref(), &pal, retryable,
-            );
             let p = app.launch_popup.as_ref().expect("checked failure popup");
             let turn = app.state.launch_scope.filter(|scope|
                 scope.app_id == app_id && scope.owner == app.state.steam_id
@@ -3099,6 +3301,16 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 waiting, not_queued, &name, &headline, guidance.as_deref(), i18n::language().code()))
                 .with(review_origin.map(|origin| (origin.scope, origin.instance, origin.kind == ReviewFailureKind::Cloud)));
             let visit = failure.steam_read_visit(detail, frame);
+            let secondary = secondary.or_else(|| technical.as_ref().map(|_| failure.technical_action()));
+            // Core cause and mandatory recovery always remain visible. Only
+            // authenticated, safe phase/exit detail is optionally expanded.
+            let visible_guidance = if failure.details_open && let Some(technical) = technical.as_ref() {
+                Some(guidance.as_ref().map_or_else(|| technical.clone(), |prior| format!("{prior}\n\n{technical}")))
+            } else { guidance.clone() };
+            let layout = steam_failure_layout_secondary(
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked || device_blocked, secondary, close_label,
+                &name, &headline, visible_guidance.as_deref(), &pal, retryable,
+            );
             // A translated/reflowing or remapped footer must earn its own
             // presentation, independent of the position of the reading pane.
             let rect_key = |r: egui::Rect| [
@@ -3168,7 +3380,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                                 } else {
                                     ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
                                 }
-                                if let Some(guide) = &guidance {
+                                if let Some(guide) = &visible_guidance {
                                     ui.add_space(10.0 * s);
                                     egui::Frame::new().fill(pal.warning_surface)
                                         .stroke(Stroke::new(1.0, pal.card_border))
@@ -3202,7 +3414,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         if button.enabled && ui.is_enabled() {
                             match button.action {
                                 FailureAction::Retry => buttons.rects.retry = Some(rect),
-                                FailureAction::Verify | FailureAction::RecheckFamily => buttons.rects.verify = Some(rect),
+                                FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical => buttons.rects.verify = Some(rect),
                                 FailureAction::Close => buttons.rects.close = Some(rect),
                             }
                             if focused_button {
@@ -3275,6 +3487,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         if selected != previous { nav_sound::play_with_policy(Cue::FocusMove, policy); }
         let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
             ui.set_width(card_w);
+            egui::ScrollArea::vertical().id_salt(modal_id.with("legacy-failure-body"))
+                .max_height((screen.height() - 120.0 * s).max(24.0 * s))
+                .auto_shrink([false, true]).show(ui, |ui| {
             ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
             ui.add_space(6.0 * s);
             if waiting {
@@ -3289,6 +3504,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 ui.add_space(8.0 * s);
                 ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
             }
+            });
             ui.add_space(14.0 * s);
             let mut clicked = None;
             ui.horizontal_wrapped(|ui| {
@@ -3322,6 +3538,16 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // The awaiting card owns only Back/Close, never another Retry.
     if waiting && action != FailureAction::Close { return; }
     match action {
+        FailureAction::ShowTechnical | FailureAction::HideTechnical => {
+            // Same exact popup/current actor still owns this non-launch action.
+            // Verify/recheck keep priority; no action reaches the client.
+            if technical.is_some() && !verifyable && !recheckable {
+                if let Some(p) = app.launch_popup.as_mut().filter(|p| p.instance == instance
+                    && current_scoped_failure_copy(p, &app.state).is_some()) {
+                    p.failure_focus.toggle_technical(action);
+                }
+            }
+        }
         FailureAction::RecheckFamily => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if recheckable && let Some(offer) = exact_family_recheck_offer(app, app_id)
@@ -4736,12 +4962,14 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                                 ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Running")), 13.5, t.play));
                             }
                             Some(Stage::Failed { message, preformatted }) => {
-                                let label = if *preformatted {
-                                    format!("{}  {}", icons::WARNING, message.trim())
-                                } else {
-                                    format!("{}  {}", icons::WARNING, i18n::tr_dyn(message.as_str()))
-                                };
+                                let trusted = app.launch_popup.as_ref().and_then(|p| current_scoped_failure_copy(p, &app.state));
+                                let (headline, guide) = format_visible_launch_failure(trusted.unwrap_or(message), trusted.is_some() || *preformatted, trusted.is_some(),
+                                    i18n::language() == i18n::Lang::SimplifiedChinese);
+                                let label = format!("{}  {}", icons::WARNING, headline);
                                 ui.add(egui::Label::new(w::text(label, 13.0, t.danger)).wrap());
+                                if let Some(guide) = guide {
+                                    ui.add(egui::Label::new(w::text(guide, 12.0, t.text_dim)).wrap());
+                                }
                             }
                             None => {}
                         }
@@ -7091,7 +7319,10 @@ mod tests {
             "Cannot launch while offline: network unavailable",
         )
         .full_message();
-        assert_eq!(format_launch_failure_copy(&offline_en, false).1, None);
+        let (safe_head, safe_guide) = format_launch_failure_copy(&offline_en, false);
+        let safe_guide = safe_guide.expect("discarded raw text cannot suppress visible recovery");
+        assert!(!safe_head.contains(&safe_guide));
+        assert!(safe_guide.to_ascii_lowercase().contains("reconnect"));
     }
 
     #[test]
@@ -7112,7 +7343,7 @@ mod tests {
 
             for zh_cn in [true, false] {
                 let (head, guidance) = format_launch_failure_copy(&formatted, zh_cn);
-                assert_eq!(head, formatted.trim());
+                assert_eq!(head, client::offline_launch_prompt("").full_message());
                 assert_eq!(
                     guidance, None,
                     "unexpected secondary guidance for offline title '{title}' (zh_cn={zh_cn})"
