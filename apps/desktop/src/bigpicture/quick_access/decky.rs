@@ -564,6 +564,20 @@ impl Panel {
         self.loader_condition().map(condition_error_text)
     }
 
+    pub(super) fn update_dot(&self,f:&Frame<'_>,ctx:&egui::Context)->bool{
+        if self.fixture||self.lock_screen_active||isolated_probe()||!dedicated_session()
+            ||self.pending.is_some()||f.app.exiting{return false;}
+        let principal=PickerPrincipal{owner:f.app.state.steam_id,
+            logged_in:f.app.state.phase==client::state::Phase::LoggedIn,
+            login_epoch:(f.app.state.launch_epoch,f.app.qam_identity_epochs().0),
+            isolated:f.app.demo};
+        if !principal.can_retain()||self.picker_principal!=Some(principal){return false;}
+        let Some(remaining)=self.management.update_dot_remaining(f,Instant::now()) else{return false;};
+        // Only one bounded expiry wake, never a periodic poll or request.
+        ctx.request_repaint_after(remaining);
+        true
+    }
+
     pub(super) fn plugin_counts(&self) -> super::perf_status::DeckyPluginsStatus {
         let Some(snapshot) = &self.snapshot else {
             return super::perf_status::DeckyPluginsStatus::Unavailable;
