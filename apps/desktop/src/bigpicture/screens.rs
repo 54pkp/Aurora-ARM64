@@ -24645,6 +24645,123 @@ fn voice_entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
     false
 }
 
+fn remembered_chat_label(state: &client::State, target: crate::app::chat_tab_restore::Target) -> Option<String> {
+    use crate::app::chat_tab_restore::Target;
+    match target {
+        Target::Friend(peer) => {
+            let persona = state.personas.get(&peer).filter(|p| p.steam_id == peer)?;
+            let name = persona.display_name();
+            (!name.trim().is_empty()).then_some(name)
+        }
+        Target::Group(group, room) => {
+            let g = state.chat_groups.get(&group).filter(|g| g.id == group)?;
+            let name = state.group_display_name(g);
+            let channel = g.channel(room).filter(|c| !c.voice_allowed)?;
+            (!name.trim().is_empty() && !channel.name.trim().is_empty()).then(||
+                format!("{name} · {}", channel.name))
+        }
+    }
+}
+
+fn remembered_chat_row_ready(bp: &BigPicture, ui: &Ui, f: &Frame,
+    scope: crate::app::chat_tab_restore::Scope, visit: u64, rect: Rect, clip: Rect) -> bool {
+    bp.active && bp.page() == Page::Tab(Tab::Friends) && bp.page_focus_epoch == visit
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+        && super::handoff::focused(ui.ctx()) && !bp.pin_modal_open()
+        && rect.is_positive() && rect.width() >= paint::MIN_HIT_TARGET_PX
+        && clip.contains(rect.min) && clip.contains(rect.max)
+        && f.app.chat_tab_restore_scope() == Some(scope)
+}
+
+fn remembered_chats(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    left: f32, mut y: f32, width: f32, s: f32) -> (f32, bool) {
+    use crate::app::chat_tab_restore::View;
+    use super::steam_ui::primitives::sp_row_action;
+    let Some(scope) = f.app.chat_tab_restore_scope().filter(|scope|
+        f.app.prefs.chat_tab_restore.enabled(scope.owner)) else {
+        bp.chat_tab_restore_view = None;
+        return (y, false);
+    };
+    if !bp.active || bp.page() != Page::Tab(Tab::Friends) || !ui.is_enabled()
+        || !ui.is_visible() || !super::handoff::focused(ui.ctx()) || bp.pin_modal_open() {
+        bp.chat_tab_restore_view = None;
+        return (y, false);
+    }
+    let visit = bp.page_focus_epoch;
+    let revision = f.app.prefs.chat_tab_restore.revision();
+    let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    if bp.chat_tab_restore_view.as_ref().is_some_and(|view| !view.current(
+        &f.app.chat_tab_restore_session, &f.app.state, &f.app.prefs.chat_tab_restore, scope, visit)) {
+        bp.chat_tab_restore_view = None;
+    }
+    let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let action_h = (68.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let gap = 4.0 * s;
+    let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let key = private_ui_id(("remember-chats-request", scope, visit, revision));
+    let hit = sp_row_action(ui, &mut bp.focus, key, row, clip,
+        t!("Restore remembered chats"), None, None, false, s);
+    y = row.bottom() + gap;
+    let requested = hit.activated && remembered_chat_row_ready(bp, ui, f, scope, visit, row, clip);
+    if requested {
+        // Explicit request ONLY snapshots currently permitted inactive IDs.
+        // This same edge cannot open or close a newly shown candidate.
+        bp.chat_tab_restore_view = bp.chat_tab_restore_request.checked_add(1).and_then(|request| {
+            bp.chat_tab_restore_request = request;
+            View::request(&f.app.chat_tab_restore_session, &f.app.state,
+                &f.app.prefs.chat_tab_restore, scope, visit, request)
+        });
+        ui.ctx().request_repaint();
+    }
+    let Some(view) = bp.chat_tab_restore_view.as_ref() else { return (y, false); };
+    let request = view.request_id();
+    let items = view.items(&f.app.chat_tab_restore_session, &f.app.state,
+        &f.app.prefs.chat_tab_restore, scope, visit);
+    let rows: Vec<_> = items.into_iter().filter_map(|item|
+        remembered_chat_label(&f.app.state, item.target).map(|label| (item,label))).collect();
+    if rows.is_empty() {
+        paint::line(ui.painter(), pos2(left+14.0*s,y+12.0*s), Align2::LEFT_TOP,
+            t!("No remembered chats are currently available."),
+            w::font_medium(16.0*s), super::steam_skin::SpPalette::GREYNEUTRAL_11,
+            (width-28.0*s).max(1.0));
+        return (y+row_h+gap,false);
+    }
+    let mut action_taken = requested;
+    for (item, label) in rows {
+        let open_row = Rect::from_min_size(pos2(left,y), vec2(width,action_h));
+        let open_key = private_ui_id(("remember-chats-open",scope,visit,request,item.target));
+        let hit = sp_row_action(ui, &mut bp.focus, open_key, open_row, clip, &label,
+            Some(t!("Open chat")), None, false, s);
+        y = open_row.bottom()+gap;
+        if !action_taken && hit.activated && remembered_chat_row_ready(bp,ui,f,scope,visit,open_row,clip)
+            && bp.chat_tab_restore_view.as_ref().is_some_and(|view| view.permits(
+                &f.app.chat_tab_restore_session,&f.app.state,&f.app.prefs.chat_tab_restore,scope,visit,item))
+        {
+            // The existing reviewed navigation owns draft admission; the
+            // normal transcript only starts if its actual page opens.
+            open_chat_reviewed(bp,f,item.target.into());
+            if bp.page() != Page::Tab(Tab::Friends) { return (y,true); }
+            action_taken = true; // draft blocked: keep normal scroll/focus ownership
+        }
+        let close_row=Rect::from_min_size(pos2(left,y),vec2(width,action_h));
+        let close_key=private_ui_id(("remember-chats-close",scope,visit,request,item.target));
+        let hit=sp_row_action(ui,&mut bp.focus,close_key,close_row,clip,
+            t!("Close remembered chat"),Some(&label),None,false,s);
+        y=close_row.bottom()+gap;
+        if !action_taken && hit.activated && remembered_chat_row_ready(bp,ui,f,scope,visit,close_row,clip)
+            && bp.chat_tab_restore_view.as_mut().is_some_and(|view| view.close(
+                &f.app.chat_tab_restore_session,&f.app.state,&mut f.app.prefs.chat_tab_restore,scope,visit,item))
+        {
+            // Keep the rest of the layout registered for this pass;
+            // the removed item is inert, and the next pass prunes it.
+            action_taken = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    (y,false)
+}
+
 fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -24728,6 +24845,11 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         ui.ctx().data_mut(|d| d.insert_temp(tab_key, active_tab));
         sy = tab_rect.bottom() + 14.0 * vs;
+        // Both Friends and Group chats can explicitly reveal the same owner's
+        // inactive bookmarks; switching the native tab never requests them.
+        let (next, acted) = remembered_chats(bp,ui,f,f_left,sy,f_width,vs);
+        sy = next;
+        if acted { return (sy - top + 20.0 * vs).max(f.view.height()); }
 
         if active_tab == 1 {
             let (next, expanded) = chat_invites::group_management(bp, ui, f,
