@@ -911,7 +911,7 @@ mod tests {
         let now = vec![newcomer, c, a, b]; // same height, different ordering, no old SKU
         bp.focus.current = Some(delisted);
         for first in [true, false] {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, true);
                 let old = if first { previous.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
@@ -925,7 +925,7 @@ mod tests {
                 }
                 assert!(!bp.focus.item(ui, buy, row(4), clip, Place::Page).activated);
             });
-            out.drop_without_applying_deltas();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert_eq!(previous_browse_row(delisted, &[delisted, c], &[newcomer, c]), Some(c));
         assert_eq!(previous_browse_row(delisted, &[a, delisted], &[newcomer]), None);
@@ -947,7 +947,7 @@ mod tests {
             id: egui::TouchId(id), phase, pos: point, force: None };
         bp.focus.current = Some(sku);
         let mut frame = |known, events, a, activate| {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, a);
                 let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
@@ -957,7 +957,7 @@ mod tests {
                 assert!(!bp.focus.item(ui, buy, row.translate(egui::vec2(0.0, 80.0)),
                     clip, Place::Page).activated);
             });
-            out.drop_without_applying_deltas();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
         frame(false, vec![], false, false);
         frame(false, vec![], false, false);
@@ -1035,7 +1035,7 @@ mod tests {
         let sku_unknown = package(1, Some("Availability not confirmed"), Some((1500, "EUR")));
         let mut series = [EditionGroup { key: None, title: None,
             packages: vec![sku_free.clone(), sku_unknown.clone()] }];
-        let first = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             save_edition_return(ui, Some(parked));
             let waiting = recover_edition(&mut bp, ui, Some(&scope),
@@ -1043,12 +1043,12 @@ mod tests {
             assert_eq!(waiting, Some(parked));
             assert_eq!(bp.focus.current, Some(fallback));
         });
-        first.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut first);
         // Reconnect plus SKU reorder. No amount is inferred from the main
         // package, an unknown quote, the zero quote or the former position.
         series[0].packages = vec![sku_unknown, sku_paid, sku_free];
         let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _| Some(&series[..])).unwrap();
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             let p = ui.painter().with_clip_rect(clip);
             let mut y = 22.0;
@@ -1071,7 +1071,7 @@ mod tests {
         assert!(lines.iter().any(|text| text.contains("24.99 USD")));
         assert!(lines.iter().any(|text| text.contains("0.00 USD")));
         assert!(!lines.iter().any(|text| text.contains("15.00 EUR") || text.contains("99.99 USD")));
-        output.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut output);
 
         // No row restoration on B/new visit or against a changed currency
         // even if the package number still exists.
@@ -1100,7 +1100,7 @@ mod tests {
         let touch = |id, phase| Event::Touch { device_id: egui::TouchDeviceId(97),
             id: egui::TouchId(id), phase, pos: point, force: None };
         let mut frame = |offline, events, press, expect| {
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
                 if offline {
@@ -1113,7 +1113,7 @@ mod tests {
                 }
                 assert_eq!(bp.focus.item(ui, fallback, action, clip, Place::Page).activated, expect);
             });
-            output.drop_without_applying_deltas();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         };
         frame(false, vec![], false, false);
         frame(false, vec![], false, false);

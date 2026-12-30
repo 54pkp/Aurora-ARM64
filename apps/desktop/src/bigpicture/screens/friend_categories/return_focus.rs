@@ -460,7 +460,7 @@ fn m28z_friend_projection_keeps_the_live_neighbor_after_a_covered_delete() {
                 ran = true;
             });
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(ran);
     }
 }

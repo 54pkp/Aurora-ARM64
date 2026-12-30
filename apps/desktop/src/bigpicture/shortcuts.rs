@@ -2244,7 +2244,7 @@ mod m29c_program_catalog_tests {
         //    Incomplete status banner, and rows fit inside the right pane without overlap.
         let mut row_rect = Rect::NOTHING;
         let mut pane_clip = view;
-        ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
             let pane = zoo::paint_paged_subpage_chrome(
                 ui.painter(),
                 view,
@@ -2301,7 +2301,8 @@ mod m29c_program_catalog_tests {
             row_rect = Rect::from_min_size(pos2(pane.left(), y), vec2(pane.width(), row_h));
             assert!(row_rect.top() >= banner.bottom());
             assert!(pane_clip.contains_rect(row_rect));
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         // 2. Multi-frame held-A & late-scan/revision-change guard using production program_browser_row_press.
         let mut bp = BigPicture::default();
@@ -2323,7 +2324,7 @@ mod m29c_program_catalog_tests {
         ] {
             let id = program_entry_id(instance, rev, &entry.row);
             bp.focus.current = Some(id);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 bp.recording_fresh_a = fresh_a;
                 bp.focus.begin(ui, None, press);
                 let before = bp.focus.controller_press_on(id);
@@ -2336,7 +2337,8 @@ mod m29c_program_catalog_tests {
                     &hit, before, Some(scope), true, !scanning,
                 );
                 assert_eq!(picked.is_some(), expect_open);
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
 
         // 3. Pointer down on rev2, then scan changes revision to rev3 before pointer release -> rejected!
@@ -2351,7 +2353,7 @@ mod m29c_program_catalog_tests {
             (rev3, vec![up_ev], false),   // revision changed before release -> must NOT open!
         ].into_iter().enumerate() {
             let id = program_entry_id(instance, rev, &entry.row);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
                 bp.recording_fresh_a = false;
                 bp.focus.begin(ui, None, false);
                 let before = bp.focus.controller_press_on(id);
@@ -2367,7 +2369,8 @@ mod m29c_program_catalog_tests {
                 if step == 1 {
                     assert!(entry.gesture.as_ref().and_then(|g| g.down).is_some());
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
