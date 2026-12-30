@@ -20705,6 +20705,14 @@ impl Re5Width {
     }
 }
 
+// Retire a visual interpolation as soon as its own fresh rate drops to
+// zero/unknown. A real disk-only window must not animate the old wire lane.
+fn re5_download_axis_motion(visible: bool, waiting_or_offline: bool,
+    network: Option<u64>, disk: Option<u64>) -> (bool, bool) {
+    (visible && !waiting_or_offline && network.is_some_and(|n| n > 0),
+     visible && disk.is_some_and(|n| n > 0))
+}
+
 fn re5_shown_width(ctx: &egui::Context, id: Id, target: f32, now: f64, frame: u64, motion: bool) -> f32 {
     if !motion {
         ctx.data_mut(|data| data.remove::<Re5Width>(id));
@@ -21029,6 +21037,39 @@ impl Re5DownloadRow {
     fn option(&mut self, action: Re5DownloadAction, label: &str) {
         self.options.push((action, label.to_owned()));
     }
+}
+
+// Receipt identity follows the exact displayed history rows, including native
+// terminal job IDs embedded in their keys. Never use account ID alone.
+fn re5_clear_completed_key(identity: Id, history: &[Re5DownloadRow]) -> Id {
+    let rows: Vec<_> = history.iter().map(|row| (row.app, row.key)).collect();
+    identity.with(("bp-re5-dl-remove-all", rows))
+}
+
+fn re5_clear_completed_available(state: &client::State) -> bool {
+    state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+        && state.account != "demo" && !matches!(state.link, client::Link::Reconnecting { .. })
+}
+
+fn re5_download_authority_revision(state: &client::State) -> (u64, std::mem::Discriminant<client::Link>) {
+    (state.download_consent_revision(), std::mem::discriminant(&state.link))
+}
+
+fn re5_clear_completed_history(state: &mut client::State, admitted: &[AppId]) {
+    // The local history dismissal never alters the pending queue, the active
+    // job, a held download, a failed/cancelled result or the installation.
+    if !re5_clear_completed_available(state) { return; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker = state.held.worker().map(|(app, _)| app);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker: Option<AppId> = None;
+    let ids: Vec<_> = admitted.iter().copied().filter(|&id| {
+        id != 0 && state.downloads.get(&id).is_some_and(|d| d.app_id == id
+            && d.phase == model::DownloadPhase::Done && d.error.is_none())
+            && !state.download_queue.contains(&id) && !state.download_held(id)
+            && worker != Some(id)
+    }).collect();
+    for id in ids { state.downloads.remove(&id); }
 }
 
 #[derive(Clone, Copy)]
@@ -21503,10 +21544,14 @@ fn re5_download_observed_bars(
     let disk = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
         .filter(|&(_, percent)| percent < 100)
         .map(|(fraction, percent)| {
-            // If the network lane already shows the wait reason, the disk can
-            // independently display actual local work. Never claim a pause.
-            let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
-            ActiveDiskBarData { label: label.to_owned(), percent, fraction, indeterminate: false }
+            // The real fresh disk lane is independent of the wire lane. If the
+            // wire counter has completed, preserve both the disconnected/wait
+            // reason and the fact that local writes continue on this same job.
+            let label = if d.disk_speed > 0 {
+                if net.is_some() { t!("Writing to disk").to_owned() }
+                else { format!("{status} · {}", t!("Writing to disk")) }
+            } else { status.to_owned() };
+            ActiveDiskBarData { label, percent, fraction, indeterminate: false }
         });
     let fallback = (net.is_none() && disk.is_none()).then(|| status.to_owned());
     (net, disk, fallback)
@@ -22906,7 +22951,7 @@ fn steam_downloads(
     let lower_menu_key = menu_key.with("lower-row-lease");
     let action_scope = Id::new(((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
         &f.app.state.account, bp.page_focus_epoch, bp.in_game(), f.app.local_rev, f.app.apps_rev),
-        (queue, worker_scope, active_keys, finished_keys)));
+        (queue, worker_scope, active_keys, finished_keys, re5_download_authority_revision(&f.app.state))));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (reorder_slot, reorder_owner, reorder_busy, seen, original, mut drag_rows) = {
         let slot=Id::unique(("bp-checked-download-reorder",ui.ctx().viewport_id(),bp.in_game()));
@@ -22933,7 +22978,6 @@ fn steam_downloads(
     let page_options = if bp.in_game() { f.x } else { f.start };
     let request_options = page_options || ui.input(|i| i.key_pressed(egui::Key::F9));
     let top_rect = Rect::from_min_size(bounds.min, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
-    let remove_all_key = Id::unique(("bp-re5-dl-remove-all", owner));
     let mut hero_row: Option<Re5DownloadRow> = None;
     let mut hero_key_opt: Option<Id> = None;
     let mut hero_primary_label: Option<String> = None;
@@ -23146,14 +23190,14 @@ fn steam_downloads(
         // Width only: percent/byte labels and the underlying worker remain exact.
         let motion = visible_transfer && re5_download_is_active(d)
             && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx());
+        let (wire_motion, disk_motion) = re5_download_axis_motion(motion, waiting_or_offline, net, disk);
         if let Some(bar) = &mut data.net_bar {
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("net-fill", d.download_total)),
-                bar.fraction, f.now, frame, motion && !waiting_or_offline);
+                bar.fraction, f.now, frame, wire_motion);
         }
         if let Some(bar) = &mut data.disk_bar && !bar.indeterminate {
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
-                bar.fraction, f.now, frame, motion && disk.is_some()
-                    && (!waiting_or_offline || disk.is_some_and(|rate| rate > 0)));
+                bar.fraction, f.now, frame, disk_motion);
         }
         ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -23509,6 +23553,32 @@ fn steam_downloads(
             .is_some_and(|app| app.steamos_compat == 2);
     }
     let has_remove_all = !groups[3].is_empty();
+    let clear_available = has_remove_all && re5_clear_completed_available(&f.app.state);
+    let remove_all_key = re5_clear_completed_key(lower_menu_identity, &groups[3]);
+    let clear_history_ids: Vec<_> = groups[3].iter().filter_map(|row| row.app).collect();
+    // A vanished/replaced clear control must not donate its focus or current
+    // press to another queued or active download. History/worker rows still
+    // use their original independent selection receipts.
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        let slot = Id::unique(("bp-re5-dl-clear-control", ui.ctx().viewport_id(), bp.in_game()));
+        let prior = ui.data_mut(|d| {
+            let prior = d.get_temp::<Id>(slot);
+            if clear_available { d.insert_temp(slot, remove_all_key); }
+            else { d.remove::<Id>(slot); }
+            prior
+        });
+        if let Some(old) = prior.filter(|old| !clear_available || *old != remove_all_key) {
+            let contact = re5_download_contact_key(ui, old);
+            ui.data_mut(|d| d.remove::<Re5DownloadActionContact>(contact));
+            if bp.focus.current == Some(old) {
+                bp.focus.current = None;
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                bp.focus.by_pointer = false;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     if browse && menu.is_none() && ui.ctx().current_pass_index() == 0 {
         let return_key = menu_key.with("lower-row-return");
         let pending = ui.data_mut(|d| {
@@ -23538,7 +23608,7 @@ fn steam_downloads(
             if !ssv::download_section_visible(idx, rows.len()) {
                 continue;
             }
-            if idx == 3 && !rows.is_empty() {
+            if idx == 3 && clear_available {
                 order.push(remove_all_key);
             }
             order.extend(rows.iter().map(|row| row.key));
@@ -23594,14 +23664,32 @@ fn steam_downloads(
                 vec2(btn_w, btn_h),
             );
             ssv::paint_download_section_header_reserved(&p, hdr, &label, count, None, btn_w, s);
-            let btn_browse = browse && chosen.is_none() && menu.is_none();
+            let btn_browse = browse && clear_available && chosen.is_none() && menu.is_none();
+            let controller_before = btn_browse && bp.focus.controller_press_on(remove_all_key);
             let hit = btn_browse.then(|| downloads_focus_item(&mut bp.focus, ui, remove_all_key, btn_rect, ui.clip_rect(), &clear_lbl));
             let btn_focused = hit.as_ref().is_some_and(|h| h.focused);
             if btn_focused { bp.focus.hide_ring(); }
-            let (fill, ink) = if btn_focused { (Color32::WHITE, ssv::STEAM_BG_DEEP) } else { (ssv::DOWNLOADS_FOCUS_ROW_BG, Color32::WHITE) };
+            let (fill, ink) = if btn_focused { (Color32::WHITE, ssv::STEAM_BG_DEEP) }
+                else if clear_available { (ssv::DOWNLOADS_FOCUS_ROW_BG, Color32::WHITE) }
+                else { (ssv::DOWNLOADS_FOCUS_ROW_BG, Color32::GRAY) };
             p.rect_filled(btn_rect, paint::radius(2.0 * s), fill);
             paint::line(&p, btn_rect.center(), Align2::CENTER_CENTER, &clear_lbl, btn_font, ink, (btn_rect.width() - 10.0 * s).max(1.0));
-            if hit.is_some_and(|h| h.activated) && !bp.focus.moved {
+            // Use the same settled, exact-contact and fresh-A rule as all
+            // other download actions. Clear history is local, not Cancel.
+            let mut clear_row = Re5DownloadRow::new(remove_all_key, None, clear_lbl.clone(), String::new());
+            clear_row.primary = Some((Re5DownloadAction::ClearCompleted, clear_lbl));
+            let enabled = btn_browse && !bp.focus.moved;
+            let stable = re5_download_hero_action_continuous(ui, &clear_row, btn_rect, enabled);
+            let clicked = hit.as_ref().and_then(|h| h.response.as_ref())
+                .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            let pointer_busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+                || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+            let pointer = re5_download_pointer_action(ui, &clear_row, btn_rect, enabled,
+                clicked, controller_before || bp.recording_fresh_a);
+            if enabled && download_queue::transfer_activation(stable, controller_before,
+                download_queue::fresh_transfer_press(bp, ui), pointer_busy,
+                hit.as_ref().is_some_and(|h| h.activated), pointer)
+            {
                 chosen = Some(Re5DownloadAction::ClearCompleted);
             }
         } else {
@@ -23754,8 +23842,8 @@ fn steam_downloads(
                     footer.primary = Some(label.clone());
                 }
 
-            } else if has_remove_all && id == remove_all_key {
-                footer.primary = Some(i18n::steam_loc_or("#Downloads_RemoveAll", "Clear All"));
+            } else if clear_available && id == remove_all_key {
+                if ready { footer.primary = Some(i18n::steam_loc_or("#Downloads_RemoveAll", "Clear All")); }
             } else if hero_key_opt == Some(id) {
                 footer.options = true;
                 if ready {
@@ -23853,7 +23941,28 @@ fn steam_downloads(
                 }
             }
             Re5DownloadAction::ClearCompleted => {
-                f.app.state.downloads.retain(|_, d| !(d.phase == model::DownloadPhase::Done && d.error.is_none()));
+                // Do not clear a cached completion that was not admitted as a
+                // current painted history row, or a replacement worker/job.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let clear_ids: Vec<_> = with_downloads(f.app, f.actions, |dl, cx| {
+                    clear_history_ids.iter().copied().filter(|id| {
+                        let Some(old) = terminal_receipts.get(id).copied() else { return false; };
+                        let Some(status) = cx.state.downloads.get(id) else { return false; };
+                        old.outcome == crate::builtin::downloads::NativeTransferOutcome::Completed
+                            && download_queue::current_terminal_receipt(cx.state, status,
+                                dl.native_queue_terminal_result(cx.state, *id)) == Some(old)
+                    }).collect()
+                }).unwrap_or_default();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let clear_ids = clear_history_ids;
+                re5_clear_completed_history(&mut f.app.state, &clear_ids);
+                bp.focus.take_press();
+                if bp.focus.current == Some(remove_all_key) {
+                    bp.focus.current = None;
+                    bp.focus.moved = true;
+                    bp.focus.by_pointer = false;
+                }
+                ui.ctx().request_repaint();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Re5DownloadAction::Held(ticket, action) => {
@@ -24197,6 +24306,122 @@ mod re5_download_tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m27y_disk_only_offline_hero_preserves_independent_fresh_motion_and_progress() {
+        use client::download::{transfer_readback, TransferActivity, TransferPause};
+        use model::{DownloadPhase as Phase, DownloadStatus};
+        let mut raw = DownloadStatus { app_id: 41, phase: Phase::Downloading,
+            downloaded: 5, download_total: 100, disk_done: 10, disk_total: 100,
+            speed: 20, disk_speed: 10, ..Default::default() };
+        let observe = |raw: &DownloadStatus, online: bool, pause, fresh| {
+            let (metrics, drawn) = qualify_top_rates(transfer_readback(raw, online, pause), fresh);
+            let shown = project_queue_worker(raw.app_id, metrics, Some(raw)).unwrap();
+            let wait = re5_download_wait_status(Some(metrics.phase)).is_some();
+            let motion = re5_download_axis_motion(!shown.paused, wait,
+                drawn.map(|r| r.0), drawn.map(|r| r.1));
+            (metrics, shown, motion)
+        };
+        let (wire, shown, motion) = observe(&raw, true, None, Some((20, 10)));
+        assert_eq!(wire.phase, TransferActivity::Downloading);
+        assert_eq!(motion, (true, true));
+        assert_eq!(re5_worker_toggle(&shown, true).unwrap().0, Re5DownloadAction::Pause(41));
+        raw.downloaded = 100;
+        raw.disk_done = 30;
+        let (disk_only, _, motion) = observe(&raw, true, None, Some((0, 10)));
+        assert_eq!(disk_only.phase, TransferActivity::DiskWrite);
+        assert_eq!((disk_only.network_bps, disk_only.disk_bps, disk_only.eta_seconds), (0, 10, None));
+        assert_eq!(motion, (false, true));
+        let (offline, shown, motion) = observe(&raw, false, None, Some((0, 10)));
+        assert_eq!(offline.phase, TransferActivity::Offline);
+        let (wire_bar, disk_bar, fallback) = re5_download_observed_bars(&shown, Some(offline.phase));
+        assert!(wire_bar.is_none() && fallback.is_none());
+        let disk = disk_bar.unwrap();
+        assert_eq!(disk.percent, 30);
+        assert!(disk.label.contains(t!("Offline")) && disk.label.contains(t!("Writing to disk")));
+        assert_eq!(motion, (false, true));
+
+        let (stale, shown, motion) = observe(&raw, false, None, None);
+        assert_eq!((stale.network_bps, stale.disk_bps, stale.eta_seconds), (0, 0, None));
+        assert_eq!(motion, (false, false));
+        assert_eq!(re5_download_observed_bars(&shown, Some(stale.phase)).1.unwrap().label, t!("Offline"));
+        raw.paused = true;
+        let (paused, shown, motion) = observe(&raw, false, Some(TransferPause::Unspecified), Some((0, 0)));
+        assert!(matches!(paused.phase, TransferActivity::Paused(_)));
+        assert_eq!(motion, (false, false));
+        assert_eq!(re5_worker_toggle(&shown, true).unwrap().0, Re5DownloadAction::Resume(41));
+        raw.paused = false;
+        raw.app_id = 42;
+        raw.downloaded = 15;
+        let (next, shown, motion) = observe(&raw, true, None, None);
+        assert_eq!(next.network_bps, 0);
+        assert_eq!(motion, (false, false));
+        assert_eq!(shown.app_id, 42);
+        assert_ne!(detail_download_hero_key(7, 41, 12, 1), detail_download_hero_key(7, 42, 12, 2));
+    }
+
+    #[test]
+    fn m27y_clear_completed_fresh_contact_is_history_scope_not_active_or_queue() {
+        use model::{DownloadPhase as Phase, DownloadStatus};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 48.0));
+        let scope = Id::new("owner7/login12/downloads");
+        let make = |id, job| Re5DownloadRow::new(Id::new((id, job)), Some(id), String::new(), String::new());
+        let first = [make(1_u32, 11_u64)];
+        let next = [make(1_u32, 12_u64)];
+        let old_key = re5_clear_completed_key(scope, &first);
+        let new_key = re5_clear_completed_key(scope, &next);
+        assert_ne!(old_key, new_key); // same AppID/new terminal job
+        assert_ne!(old_key, re5_clear_completed_key(Id::new("other-login"), &first));
+        let draw = |row_key, action_scope, continuous| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let frame = ui.ctx().cumulative_frame_nr();
+                let key = re5_action_frame_key(ui);
+                ui.data_mut(|d| d.insert_temp(key, Re5DownloadActionFrame {frame, scope: action_scope, settled: true}));
+                let mut row = Re5DownloadRow::new(row_key, None, "Clear All".into(), String::new());
+                row.primary = Some((Re5DownloadAction::ClearCompleted, "Clear All".into()));
+                assert_eq!(re5_download_hero_action_continuous(ui, &row, rect, true), continuous);
+                assert!(!re5_download_pointer_action(ui, &row, rect, true, false, false));
+            });
+            output.textures_delta.clear();
+        };
+        draw(old_key, scope, false);
+        draw(old_key, scope, true);
+        draw(new_key, scope, false); // prior key cannot transfer contact
+        draw(new_key, scope, true);
+        draw(new_key, Id::new("worker-changed"), false);
+
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 12;
+        state.account = "fixture".into();
+        state.apply(&client::Event::Link(client::Link::Offline));
+        let offline = re5_download_authority_revision(&state);
+        assert!(re5_clear_completed_available(&state));
+        state.apply(&client::Event::Link(client::Link::Reconnecting {attempt:1,retry_in:0}));
+        assert!(!re5_clear_completed_available(&state));
+        assert_ne!(re5_download_authority_revision(&state), offline);
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_ne!(re5_download_authority_revision(&state), offline);
+        assert!(re5_clear_completed_available(&state));
+        for (app_id, phase) in [(1, Phase::Done), (2, Phase::Done), (3, Phase::Downloading),
+            (4, Phase::Failed), (5, Phase::Queued), (6, Phase::Done)] {
+            state.downloads.insert(app_id, DownloadStatus {app_id, phase, ..Default::default()});
+        }
+        state.download_queue = vec![5, 6];
+        // Clear only history actually admitted, even on offline state.
+        re5_clear_completed_history(&mut state, &[1, 3, 4, 5, 6]);
+        assert!(!state.downloads.contains_key(&1));
+        for id in [2, 3, 4, 5, 6] { assert!(state.downloads.contains_key(&id)); }
+        assert_eq!(state.download_queue, vec![5, 6]);
+        state.steam_id = 0;
+        re5_clear_completed_history(&mut state, &[2]);
+        assert!(state.downloads.contains_key(&2));
     }
 
     #[test]
