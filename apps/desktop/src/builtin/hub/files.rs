@@ -1269,24 +1269,56 @@ fn paint_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
     );
 }
 
+// The detail has separate primary and additional media. A preview without
+// an image URL can still have a valid video, including when the primary
+// thumbnail is absent.
+fn detail_previews(it: &hub::Item) -> Vec<hub::Preview> {
+    let image = |url: &str| crate::links::validate_http_url(url).is_some();
+    let primary = it.entry.image.as_deref().filter(|url| image(url))
+        .or_else(|| it.entry.preview.as_deref().filter(|url| image(url)));
+    let full_first = matches!(it.file_type, 3 | 5)
+        && it.entry.image.as_deref().is_some_and(image);
+    let replaced_thumbnail = it.entry.preview.as_deref().filter(|_| full_first);
+
+    let mut previews = Vec::new();
+    let mut images = HashSet::new();
+    let mut videos = HashSet::new();
+    let mut push = |url: Option<&str>, youtube: Option<&str>| {
+        if let Some(id) = youtube.and_then(crate::links::valid_youtube_id) {
+            if videos.insert(id.to_owned()) {
+                previews.push(hub::Preview { url: None, youtube: Some(id.to_owned()) });
+            }
+        } else if let Some(url) = url.filter(|url| image(url)).map(str::trim) {
+            if images.insert(url.to_owned()) {
+                previews.push(hub::Preview { url: Some(url.to_owned()), youtube: None });
+            }
+        }
+    };
+    if full_first {
+        push(primary, None);
+    }
+    for preview in &it.previews {
+        // Only omit the actual replaced thumbnail, never a video sharing
+        // that thumbnail (or having no image URL of its own).
+        let url = preview.url.as_deref();
+        let youtube = preview.youtube.as_deref().and_then(crate::links::valid_youtube_id);
+        if youtube.is_none() && url.is_some()
+            && url.map(str::trim) == replaced_thumbnail.map(str::trim)
+        {
+            continue;
+        }
+        push(url, youtube);
+    }
+    if !full_first {
+        push(primary, None);
+    }
+    push(None, it.entry.youtube.as_deref());
+    previews
+}
+
 /// Big picture or video with a strip of thumbnails, like Steam's item page.
 fn media(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
-    let mut previews = it.previews.clone();
-    if previews.is_empty() {
-        if let Some(img) = it.entry.image.clone().or(it.entry.preview.clone()) {
-            previews.push(hub::Preview { url: Some(img), youtube: None });
-        }
-        if let Some(y) = &it.entry.youtube {
-            previews.push(hub::Preview { url: None, youtube: Some(y.clone()) });
-        }
-    }
-    // Screenshots and artwork: the full-size picture first.
-    if matches!(it.file_type, 3 | 5) {
-        if let Some(full) = &it.entry.image {
-            previews.retain(|p| p.url.as_ref() != it.entry.preview.as_ref());
-            previews.insert(0, hub::Preview { url: Some(full.clone()), youtube: None });
-        }
-    }
+    let previews = detail_previews(it);
     if previews.is_empty() {
         return;
     }
@@ -2132,29 +2164,52 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
         hv.pages.insert(page_key.clone(), 1);
     }
     ui.add_space(12.0);
-    let page = hv.pages.get(&page_key).copied().unwrap_or(1);
     let lang = io.lang();
-    let key = hub::localized_user_files_key(user, kind, filter, page, &lang);
-    let req = || Request::UserFiles { steam_id: user, kind, filter, page, language: lang.clone() };
-    let have = io.state.hub.files.contains_key(&key);
-    hv.ask(io, key.clone(), have, req);
-    let data = match io.state.hub.files.get(&key) {
+    paint_user_file_page(hv, ui, t, io, user, kind, filter, page_key, &lang);
+}
+
+fn paint_user_file_page(
+    hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, user: model::SteamId,
+    kind: FileKind, filter: hub::UserFilter, page_key: String, lang: &str,
+) {
+    let page = hv.pages.get(&page_key).copied().unwrap_or(1);
+    let key = |page| hub::localized_user_files_key(user, kind, filter, page, lang);
+    let req = |page| Request::UserFiles { steam_id: user, kind, filter, page, language: lang.to_owned() };
+    let current_key = key(page);
+    let have = io.state.hub.files.contains_key(&current_key);
+    hv.ask(io, current_key.clone(), have, || req(page));
+    let data = match io.state.hub.files.get(&current_key) {
         None => return w::loading(ui, t, &t!("Loading…")),
         Some(Err(e)) if e == "private" => return w::empty(ui, t, icons::LOCK_SIMPLE, t!("This profile is private"), t!("Only their friends can see this.")),
         Some(Err(e)) => {
             if error(ui, t, e) {
-                hv.retry(io, req());
+                hv.retry(io, req(page));
             }
             return;
         }
         Some(Ok(d)) => d.clone(),
     };
-    if data.items.is_empty() {
-        return w::empty(ui, t, icons::CAMERA, t!("Nothing here yet"), t!("Nothing shared here yet."));
+    let pages = u32::try_from(data.total.div_ceil(hub::USER_PAGE as u64)).unwrap_or(u32::MAX).max(1);
+    if data.items.is_empty() && page > pages {
+        // Only a successful response for this exact query can prove that
+        // its current page fell beyond the tail. Reuse the scoped request
+        // gate and persist the clamp, so the abandoned page is not retried.
+        hv.pages.insert(page_key, pages);
+        let last_key = key(pages);
+        let have = io.state.hub.files.contains_key(&last_key);
+        hv.ask(io, last_key, have, || req(pages));
+        ui.ctx().request_repaint();
+        return w::loading(ui, t, &t!("Loading…"));
     }
-    let mixed: Vec<(FileKind, FileEntry)> = data.items.into_iter().map(|e| (kind, e)).collect();
-    grid(hv, ui, t, io, &mixed, 280.0);
-    let pages = (data.total.div_ceil(hub::USER_PAGE as u64) as u32).max(1);
+    if data.items.is_empty() {
+        if page == 1 && data.total == 0 {
+            return w::empty(ui, t, icons::CAMERA, t!("Nothing here yet"), t!("Nothing shared here yet."));
+        }
+        ui.label(w::text(t!("No results"), 13.0, t.text_dim));
+    } else {
+        let mixed: Vec<_> = data.items.into_iter().map(|entry| (kind, entry)).collect();
+        grid(hv, ui, t, io, &mixed, 280.0);
+    }
     if let Some(p) = pager(ui, t, page, pages) {
         hv.pages.insert(page_key, p);
     }
@@ -2163,6 +2218,193 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_center(output: &egui::FullOutput, matches: impl Fn(&str) -> bool) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, matches: &impl Fn(&str) -> bool) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if matches(text.galley.text()) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, matches)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| find(&shape.shape, &matches))
+    }
+
+    fn pointer_at(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w53_user_files_keeps_navigation_on_empty_locale_or_shrunk_tail() {
+        let user = 17;
+        let kind = FileKind::Art;
+        let filter = hub::UserFilter { app_id: 42, ..Default::default() };
+        let other = hub::UserFilter { app_id: 43, ..filter };
+        let page_key = format!("user{user}/{kind:?}");
+        let key = |filter, page, language| hub::localized_user_files_key(user, kind, filter, page, language);
+        let en = "english";
+        let zh = "schinese";
+        let receipt = |title: &str, app_id, total| Ok(hub::FilePage {
+            total,
+            items: vec![FileEntry { id: app_id as u64, title: title.to_owned(), app_id, ..Default::default() }],
+        });
+        for zoom in [1.0, 1.5] {
+            let mut state = client::State::default();
+            state.hub.files.insert(key(filter, 4, en), receipt("English tail", 42, 4 * hub::USER_PAGE as u64));
+            state.hub.files.insert(key(filter, 4, zh), Ok(hub::FilePage { total: 1, items: Vec::new() }));
+            state.hub.files.insert(key(other, 1, zh), receipt("Other app", 43, 1));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let theme = Theme::default();
+            let mut hv = HubView::default();
+            hv.pages.insert(page_key.clone(), 4);
+            let draw = |hv: &mut HubView, state: &client::State, filter, lang: &str, time, events| {
+                let mut io = Io::new(state, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events, time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 950.0))),
+                    ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui|
+                        paint_user_file_page(hv, ui, &theme, &mut io, user, kind, filter, page_key.clone(), lang));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (out, io.cmds)
+            };
+            let _ = draw(&mut hv, &state, filter, en, 0.0, vec![]);
+            let (before, cmds) = draw(&mut hv, &state, filter, en, 0.1, vec![]);
+            assert!(cmds.is_empty() && text_center(&before, |s| s == "English tail").is_some());
+            let (clamped, cmds) = draw(&mut hv, &state, filter, zh, 0.2, vec![]);
+            assert_eq!(hv.pages.get(&page_key), Some(&1));
+            assert!(text_center(&clamped, |s| matches!(s, "English tail" | "Other app")).is_none());
+            assert!(matches!(cmds.as_slice(), [Command::Hub(Request::UserFiles {
+                steam_id: 17, kind: FileKind::Art, filter: actual, page: 1, language,
+            })] if *actual == filter && language == zh));
+            assert!(draw(&mut hv, &state, filter, zh, 0.3, vec![]).1.is_empty());
+
+            state.hub.files.insert(key(filter, 1, zh), receipt("Current app", 42, 1));
+            let (first, _) = draw(&mut hv, &state, filter, zh, 0.4, vec![]);
+            assert!(text_center(&first, |s| s == "Current app").is_some());
+            assert!(text_center(&first, |s| s == "Other app").is_none());
+            let (other_page, _) = draw(&mut hv, &state, other, zh, 0.5, vec![]);
+            assert!(text_center(&other_page, |s| s == "Other app").is_some());
+            assert!(text_center(&other_page, |s| s == "Current app").is_none());
+
+            state.hub.files.insert(key(filter, 2, zh), Ok(hub::FilePage {
+                total: 3 * hub::USER_PAGE as u64, items: Vec::new(),
+            }));
+            hv.pages.insert(page_key.clone(), 2);
+            let _ = draw(&mut hv, &state, filter, zh, 0.6, vec![]);
+            let (middle, cmds) = draw(&mut hv, &state, filter, zh, 0.7, vec![]);
+            assert!(cmds.is_empty());
+            assert!(text_center(&middle, |s| s == t!("No results")).is_some());
+            assert!(text_center(&middle, |s| s == t!("Nothing shared here yet.")).is_none());
+            let prev = text_center(&middle, |s| s.ends_with(t!("Previous"))).expect("previous button");
+            let next = text_center(&middle, |s| s.ends_with(t!("Next"))).expect("next button");
+            let _ = draw(&mut hv, &state, filter, zh, 0.8, vec![egui::Event::PointerMoved(prev), pointer_at(prev, true)]);
+            let _ = draw(&mut hv, &state, filter, zh, 0.9, vec![pointer_at(prev, false)]);
+            assert_eq!(hv.pages.insert(page_key.clone(), 2), Some(1));
+            let _ = draw(&mut hv, &state, filter, zh, 1.0, vec![]);
+            let _ = draw(&mut hv, &state, filter, zh, 1.1, vec![egui::Event::PointerMoved(next), pointer_at(next, true)]);
+            let _ = draw(&mut hv, &state, filter, zh, 1.2, vec![pointer_at(next, false)]);
+            assert_eq!(hv.pages.insert(page_key.clone(), 1), Some(3));
+
+            for (index, (response, expected)) in [
+                (Ok(hub::FilePage::default()), t!("Nothing shared here yet.").to_string()),
+                (Err("private".into()), t!("This profile is private").to_string()),
+                (Err("Synthetic failure".into()), "Synthetic failure".to_owned()),
+            ].into_iter().enumerate() {
+                state.hub.files.insert(key(filter, 1, zh), response);
+                let (out, cmds) = draw(&mut hv, &state, filter, zh, 2.0 + index as f64, vec![]);
+                assert!(cmds.is_empty());
+                assert!(text_center(&out, |s| s == expected).is_some(), "{expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn w53_file_detail_keeps_valid_video_without_primary_thumbnail() {
+        let full = "https://example.invalid/full.png";
+        let other = "https://example.invalid/other.png";
+        let image = |url: &str| hub::Preview { url: Some(url.to_owned()), youtube: None };
+        let video = || hub::Preview { url: None, youtube: Some("fixture_001".into()) };
+        let item = hub::Item {
+            file_type: 3,
+            entry: FileEntry { id: 91, app_id: 42, image: Some(full.into()), ..Default::default() },
+            previews: vec![image(full), video(), image(other), video(), image("file:///bad.png")],
+            ..Default::default()
+        };
+        let previews = detail_previews(&item);
+        assert_eq!(previews.len(), 3);
+        assert_eq!(previews[0].url.as_deref(), Some(full));
+        assert_eq!(previews[1].youtube.as_deref(), Some("fixture_001"));
+        assert_eq!(previews[2].url.as_deref(), Some(other));
+        let thumb = "https://example.invalid/thumb.png";
+        let with_thumbnail = hub::Item {
+            entry: FileEntry { preview: Some(thumb.into()), ..item.entry.clone() },
+            previews: vec![
+                image(thumb), hub::Preview { url: Some(thumb.into()), ..video() }, image(other),
+            ],
+            ..item.clone()
+        };
+        assert_eq!(detail_previews(&with_thumbnail).len(), 3);
+        let next_item = hub::Item {
+            entry: FileEntry { id: 92, app_id: 43, image: Some(other.into()), ..Default::default() },
+            previews: vec![video(), image(full)],
+            ..item.clone()
+        };
+
+        for zoom in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let state = client::State::default();
+            let theme = Theme::default();
+            let mut hv = HubView::default();
+            let draw = |hv: &mut HubView, item: &hub::Item, time, events| {
+                let mut io = Io::new(&state, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events, time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 950.0))),
+                    ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| media(hv, ui, &theme, &mut io, item));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                assert!(io.cmds.is_empty() && io.open.is_empty());
+                out
+            };
+            let _ = draw(&mut hv, &item, 0.0, vec![]);
+            let before = draw(&mut hv, &item, 0.1, vec![]);
+            let video_thumb = text_center(&before, |s| s == icons::PLAY).expect("visible video thumbnail");
+            let img_thumb = video_thumb - vec2(118.0, 0.0);
+            let _ = draw(&mut hv, &item, 0.2, vec![egui::Event::PointerMoved(video_thumb), pointer_at(video_thumb, true)]);
+            let _ = draw(&mut hv, &item, 0.3, vec![pointer_at(video_thumb, false)]);
+            assert_eq!(hv.media.get(&item.entry.id), Some(&1));
+            let video_frame = draw(&mut hv, &item, 0.4, vec![]);
+            let play = text_center(&video_frame, |s| s == icons::PLAY).expect("main play affordance");
+            assert!(play.y + 80.0 < video_thumb.y);
+            let _ = draw(&mut hv, &item, 0.5, vec![egui::Event::PointerMoved(img_thumb), pointer_at(img_thumb, true)]);
+            let _ = draw(&mut hv, &item, 0.6, vec![pointer_at(img_thumb, false)]);
+            assert_eq!(hv.media.get(&item.entry.id), Some(&0));
+            let image_frame = draw(&mut hv, &item, 0.7, vec![]);
+            let after = text_center(&image_frame, |s| s == icons::PLAY).expect("video stays in the strip");
+            assert!((after.y - video_thumb.y).abs() < 2.0);
+            hv.media.insert(item.entry.id, 1);
+            let _ = draw(&mut hv, &next_item, 0.8, vec![]);
+            let fresh = draw(&mut hv, &next_item, 0.9, vec![]);
+            let next_play = text_center(&fresh, |s| s == icons::PLAY).expect("other file's video stays in strip");
+            assert!((next_play.y - video_thumb.y).abs() < 2.0);
+            assert_eq!(hv.media.get(&next_item.entry.id), None);
+            assert!(hv.lightbox.is_none());
+        }
+    }
 
     #[test]
     fn w52_native_guide_section_identity_rejects_reordered_or_replaced_content() {
