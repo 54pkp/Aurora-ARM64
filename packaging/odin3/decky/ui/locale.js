@@ -10,6 +10,7 @@ const languages = new Map([
 // Only normalize the host's interface locale. Never modify game metadata.
 export function interfaceLanguage(value) {
   const tag = typeof value === "string" ? value.trim().toLowerCase().replaceAll("_", "-") : "";
+  if (tag === "sc-schinese") return "schinese";
   if (/^zh-(hant|tw|hk|mo)(-|$)/.test(tag)) return "tchinese";
   return names.get(tag.split("-")[0]) ?? (tag || "english");
 }

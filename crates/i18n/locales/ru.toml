@@ -7809,3 +7809,6 @@
 "{n} more notification" = "Ещё {n} уведомление"
 "{n} more notifications" = "Ещё {n} уведомлений"
 "{n} more notifications|few" = "Ещё {n} уведомления"
+"Changes apply when the game restarts.|controller" = "Изменения вступят в силу после перезапуска игры."
+"Discard|recording" = "Отменить изменения"
+"Me" = "Я"

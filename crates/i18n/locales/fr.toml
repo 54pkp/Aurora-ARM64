@@ -7685,3 +7685,6 @@
 
 "{n} more notification" = "{n} notification de plus"
 "{n} more notifications" = "{n} notifications de plus"
+"Changes apply when the game restarts.|controller" = "Les modifications prendront effet au redémarrage du jeu."
+"Discard|recording" = "Abandonner"
+"Me" = "Moi"
