@@ -32,18 +32,29 @@ enum StorageRecovery { Mount, WriteAccess, Prefix, Capacity, RequiredSizeUnknown
 impl StorageRecovery {
     fn detail(lower: &str) -> Option<Self> {
         [
-            (Self::Prefix, &["proton save path", "proton save data exists", "proton prefix conflict", "compatdata conflict"][..]),
-            (Self::WriteAccess, &["read-only", "read only", "erofs", "write-protected", "permission denied", "eacces", "access denied"][..]),
+            (Self::Prefix, &["proton save path", "proton save data exists", "proton prefix conflict", "compatdata conflict",
+                "cannot verify the proton save path", "could not verify this game's proton save paths",
+                "both libraries already have a proton save path"][..]),
+            (Self::WriteAccess, &["read-only", "read only", "erofs", "write-protected", "permission denied", "eacces",
+                "access denied", "access is denied", "filesystem is read-only", "file system is read-only",
+                "media is write protected"][..]),
             (Self::Mount, &["not mounted", "unmounted", "sd card removed", "sd card was removed",
                 "sd card is missing", "microsd removed", "microsd is missing", "missing sd card",
                 "missing microsd", "no medium found", "enomedium", "sd card is unavailable",
-                "source library is missing", "original library is unavailable",
+                "source library is missing", "original library is unavailable", "target library is offline",
                 "selected library is unavailable", "library is offline", "library or mount changed",
+                "selected library or mount changed", "microsd card not mounted", "sd card not mounted",
                 "storage changed", "no such device", "enodev", "stale file handle", "estale"][..]),
-            (Self::RequiredSizeUnknown, &["the required space is unknown"][..]),
-            (Self::Capacity, &["insufficient space", "no space", "enospc", "disk full", "drive is full",
-                "not enough free space", "not enough space"][..]),
-        ].into_iter().find_map(|(kind, terms)| terms.iter().any(|s| lower.contains(*s)).then_some(kind))
+            (Self::RequiredSizeUnknown, &["required space is unknown"][..]),
+            (Self::Capacity, &["insufficient space", "no space left on device", "no space available",
+                "enospc", "disk full", "drive is full", "not enough free space", "not enough space",
+                "there is not enough space on the disk"][..]),
+        ].into_iter().find_map(|(kind, terms)| {
+            storage_causes(lower).any(|cause| {
+                matches_reason(cause, terms) || kind == Self::Capacity
+                    && (cause == "no space" || cause.starts_with("no space: "))
+            }).then_some(kind)
+        })
     }
 
     fn hint(self) -> &'static str {
@@ -92,6 +103,31 @@ fn starts_error_phrase(lower: &str, phrase: &str) -> bool {
             _ => false,
         }
     })
+}
+
+fn matches_reason(cause: &str, reasons: &[&str]) -> bool {
+    reasons.iter().any(|reason| starts_error_phrase(cause, reason))
+}
+
+fn local_cause(lower: &str) -> &str {
+    let body = lower.strip_prefix("download failed: ").unwrap_or(lower);
+    let body = body.strip_prefix("disk error: ").or_else(|| body.strip_prefix("io: ")).unwrap_or(body);
+    body.strip_prefix("the ").unwrap_or(body)
+}
+
+fn storage_causes(lower: &str) -> impl Iterator<Item = &str> {
+    let cause = local_cause(lower);
+    // Only peel a second clause from established compound receipts. The
+    // remainder of a filesystem diagnostic (including a path) is opaque.
+    let additional = cause.split_once(": ").and_then(|(head, detail)| {
+        (matches!(head, "no space" | "network offline")
+            || (explicit_http_status(head).is_some()
+                && !head.contains(['/', '\\', ':'])
+                && !head.contains(" for url")))
+        .then_some(detail)
+    });
+    let primary = cause.strip_prefix("move stopped. ").unwrap_or(cause);
+    std::iter::once(primary).chain(additional).map(|s| s.strip_prefix("the ").unwrap_or(s))
 }
 
 fn leading_http_status(text: &str) -> Option<(u16, &str)> {
@@ -206,12 +242,18 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
     // Check storage/mount/capacity failures first so disk errors on a full,
     // read-only, or removed SD card never look like transient retryable errors.
     const OTHER_STORAGE_FATAL: &[&str] = &[
-        "staging or destination changed", "original game folder is unavailable",
-        "game folder is unavailable", "unsafe or redirected", "library folder is unsafe",
-        "cannot identify", "cannot determine available space", "required space is too large",
+        "staging or destination changed", "download staging or destination changed",
+        "original game folder is unavailable", "game folder is unavailable",
+        "target directory is unsafe or redirected", "unsafe or redirected", "library folder is unsafe",
+        "cannot identify the selected storage device", "cannot identify mounted volume",
+        "cannot determine available space", "required space is too large",
         "size overflow", "confirm the installation location",
     ];
-    if StorageRecovery::detail(&lower).is_some() || OTHER_STORAGE_FATAL.iter().any(|s| lower.contains(*s)) {
+    let cause = local_cause(&lower);
+    if StorageRecovery::detail(&lower).is_some()
+        || storage_causes(&lower).any(|cause| matches_reason(cause, OTHER_STORAGE_FATAL))
+        || cause == "bad data: download staging or destination changed"
+    {
         return FailureKind::StorageFatal;
     }
 
@@ -226,11 +268,12 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
         "would block",
         "ewouldblock",
         "eagain",
-        "interrupted",
+        "operation interrupted",
+        "interrupted system call",
         "eintr",
         "sharing violation",
     ];
-    if TRANSIENT_DISK.iter().any(|needle| lower.contains(needle)) {
+    if cause == "interrupted" || matches_reason(cause, TRANSIENT_DISK) {
         return FailureKind::TransientDisk;
     }
 
@@ -239,7 +282,7 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
     }
     // Preserve the existing generic local-busy fallback, but don't mistake
     // an explicit Steam/HTTP service-unavailable response for storage busy.
-    if lower.contains("temporarily unavailable") {
+    if matches_reason(cause, &["temporarily unavailable", "resource temporarily unavailable"]) {
         return FailureKind::TransientDisk;
     }
 
@@ -1156,6 +1199,12 @@ fn w52_retry_class_keeps_ids_and_paths_outside_network_cooldown() {
         "Steam denied manifest access for depot 14031 (EResult 503). Check account ownership or retry later.",
         "manifest request code denied for depot 403 manifest 429502504 (EResult 15)",
         "bad manifest: unexpected EOF",
+        "bad data: not a directory: /media/No Space/Interrupted/Game",
+        r"bad data: not a directory: D:\Games\No Space\Interrupted",
+        "download failed: bad data: not a directory: /games/No Space/cannot identify",
+        "disk error: cannot open /games/interrupted/permission denied",
+        "disk error: not a directory: /games/failed: device or resource busy",
+        "bad data: refusing symlink directory: /games/Proton Save Path",
         "bad data: path /tmp/503/manifest/403.bin",
         r"failed to open D:\games\503\network_offline\manifest_14031.vdf",
         "cannot resolve /tmp/tls/dns/503/cache",
@@ -1173,6 +1222,7 @@ fn w52_retry_class_keeps_ids_and_paths_outside_network_cooldown() {
     ] {
         let kind = classify_failure(Some(raw));
         assert_eq!(kind, FailureKind::Other, "{raw}");
+        assert_eq!(StorageRecovery::detail(&raw.to_ascii_lowercase()), None, "{raw}");
         assert_eq!(backoff_seconds(kind, 1), None);
         let mut tracker = RetryTracker::default();
         tracker.observe(42, TransferLifecycle::Failed, Some(kind), 10.0);
@@ -1213,6 +1263,20 @@ fn w52_retry_class_preserves_real_protocol_and_storage_priority() {
         let expected = if raw.starts_with("disk error") { FailureKind::TransientDisk } else { FailureKind::StorageFatal };
         assert_eq!(classify_failure(Some(raw)), expected, "{raw}");
     }
+    for raw in [
+        "disk error: No space left on device (os error 28)",
+        "disk error: There is not enough space on the disk. (os error 112)",
+        "The required space is unknown",
+        "Cannot determine available space on the selected drive",
+        "bad data: download staging or destination changed",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::StorageFatal, "{raw}");
+    }
+
+    // A path in a real network receipt must not replace the actual status.
+    let raw = "HTTP status server error (503 Service Unavailable) for url (https://synthetic.invalid/No Space/interrupted)";
+    assert_eq!(classify_failure(Some(raw)), FailureKind::TransientNetwork);
+    assert_eq!(StorageRecovery::detail(&raw.to_ascii_lowercase()), None);
 
     // Run the actual classifier into the existing cooldown tracker, not a
     // guessed UI delay. Ordinary repeated paints don't renew the deadline.
@@ -1348,6 +1412,29 @@ fn wave3_cancelled_operation_never_retries_and_protected_prefix_routes_to_storag
         "Proton save data exists in library SD", "cannot verify the Proton save path in library SD"] {
         assert_eq!(classify_failure(Some(msg)), FailureKind::StorageFatal);
         assert_eq!(backoff_seconds(FailureKind::StorageFatal, 2), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29r_retry_cause_routes_from_the_diagnostic_not_the_install_path() {
+    let dir = Path::new("/sd/steamapps/common/No Space interrupted");
+    let libraries = [PathBuf::from("/sd")];
+    for (raw, expected, recovery, choice) in [
+        ("bad data: not a directory: /sd/steamapps/common/No Space interrupted",
+            FailureKind::Other, None, Choice::Update),
+        ("disk error: No space left on device (os error 28)",
+            FailureKind::StorageFatal, Some(StorageRecovery::Capacity), Choice::CheckLocation),
+        ("disk error: Device or resource busy (os error 16)",
+            FailureKind::TransientDisk, None, Choice::Update),
+        ("The required space is unknown",
+            FailureKind::StorageFatal, Some(StorageRecovery::RequiredSizeUnknown), Choice::CheckLocation),
+    ] {
+        let kind = classify_failure(Some(raw));
+        assert_eq!(kind, expected, "{raw}");
+        assert_eq!(StorageRecovery::detail(&raw.to_ascii_lowercase()), recovery, "{raw}");
+        assert_eq!(route_choice(Choice::Update, Some(dir), &libraries, &[], Some(kind)), choice, "{raw}");
+        assert_eq!(backoff_seconds(kind, 1).is_some(), kind == FailureKind::TransientDisk, "{raw}");
     }
 }
 
