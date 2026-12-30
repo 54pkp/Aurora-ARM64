@@ -171,4 +171,68 @@ mod tests {
             assert_eq!(state.signal(false), None);
         }
     }
+
+    #[test]
+    fn w52_m28o_multi_cycle_disconnect_duplicate_resume_and_setup_sleep_edges() {
+        let mut state = State::default();
+        assert_eq!(state.snapshot(false), None);
+        assert!(state.is_awake());
+
+        for cycle in 0..8 {
+            // Duplicate awake snapshots or spurious resumes never emit a wake.
+            assert_eq!(state.snapshot(false), None);
+            assert_eq!(state.signal(false), None);
+            assert_eq!(state.signal(false), None);
+
+            match cycle % 4 {
+                0 => {
+                    // Normal suspend/resume with duplicate prepare and duplicate resume messages.
+                    assert_eq!(state.signal(true), Some(PrepareForSleep));
+                    assert!(state.is_preparing());
+                    assert_eq!(state.signal(true), None);
+                    assert_eq!(state.snapshot(true), None);
+                    assert_eq!(state.signal(false), Some(Resume));
+                    assert!(state.is_awake());
+                    assert_eq!(state.signal(false), None);
+                    assert_eq!(state.signal(false), None);
+                }
+                1 => {
+                    // Disconnect while awake, repeated disconnect notifications, then awake reconnect.
+                    assert_eq!(state.disconnected(), Some(MonitorLost));
+                    assert_eq!(state.disconnected(), None);
+                    assert_eq!(state.signal(false), None);
+                    assert_eq!(state.signal(true), None);
+                    assert_eq!(state.snapshot(false), Some(Reconnected));
+                    assert!(state.is_awake());
+                    assert_eq!(state.snapshot(false), None);
+                    assert_eq!(state.signal(false), None);
+                }
+                2 => {
+                    // Disconnect during sleep preparation, reconnect while still preparing, then resume.
+                    assert_eq!(state.signal(true), Some(PrepareForSleep));
+                    assert_eq!(state.disconnected(), Some(MonitorLost));
+                    assert_eq!(state.disconnected(), None);
+                    assert_eq!(state.snapshot(true), Some(PrepareForSleep));
+                    assert!(state.is_preparing());
+                    assert_eq!(state.signal(true), None);
+                    assert_eq!(state.signal(false), Some(Resume));
+                    assert!(state.is_awake());
+                    assert_eq!(state.signal(false), None);
+                }
+                _ => {
+                    // Disconnect while awake; a full sleep/wake pair queues during Session::open
+                    // (`saw_prepare == true`, `preparing == false`), producing PrepareForSleep then Resume once.
+                    assert_eq!(state.disconnected(), Some(MonitorLost));
+                    assert_eq!(state.snapshot(true), Some(PrepareForSleep));
+                    assert!(state.is_preparing());
+                    let resumed = state.signal(false);
+                    assert_eq!(resumed, Some(Resume));
+                    assert!(resumed.unwrap().needs_recheck());
+                    assert!(state.is_awake());
+                    assert_eq!(state.signal(false), None);
+                    assert_eq!(state.snapshot(false), None);
+                }
+            }
+        }
+    }
 }
