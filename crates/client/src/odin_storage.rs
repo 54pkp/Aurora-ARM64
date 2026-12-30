@@ -43,6 +43,14 @@ impl MoveSource {
     }
 }
 
+/// Independent, read-only proof from configured scan roots and captured mount
+/// identities. This does not authorize a move or replace live worker checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoveMountProofs {
+    pub source: bool,
+    pub destination: bool,
+}
+
 impl MoveTicket {
     pub fn new(
         owner: model::SteamId,
@@ -71,6 +79,31 @@ impl MoveTicket {
 
     pub fn matches_source(&self, source: &model::InstalledGame) -> bool {
         self.app == source.app_id && self.source == MoveSource::from_game(source)
+    }
+
+    /// Read both endpoints independently from discovery, without probing disk.
+    pub fn observed_mounts(&self, roots: &[PathBuf], incomplete: &[PathBuf]) -> MoveMountProofs {
+        self.observed_mounts_with(roots, incomplete, odin_storage::scanned_library)
+    }
+
+    fn observed_mounts_with(
+        &self,
+        roots: &[PathBuf],
+        incomplete: &[PathBuf],
+        lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
+    ) -> MoveMountProofs {
+        let proof = |id: &LibraryId| {
+            roots.iter().any(|root| root == id.root())
+                && !incomplete.iter().any(|root| root == id.root())
+                && library_matches_discovery(id, &lookup)
+        };
+        MoveMountProofs {
+            source: self.source.library == self.selection.from.root() && proof(&self.selection.from),
+            // As in the existing dual-root scan gate, an incomplete
+            // canonical target also invalidates a requested target alias.
+            destination: !incomplete.iter().any(|root| root == self.selection.to.canonical_root())
+                && proof(&self.selection.to),
+        }
     }
 
     /// Snapshot check for UI and actor only. The worker must retain both original
@@ -170,6 +203,13 @@ fn checked_move_storage_failure(step: MoveStep, error: StorageError) -> StorageE
     }
 }
 
+fn library_matches_discovery(
+    selected: &LibraryId,
+    lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
+) -> bool {
+    lookup(selected.root()).is_ok_and(|current| selected.check(selected.root(), &current).is_ok())
+}
+
 fn distinct(from: &Path, to: &Path) -> Result<(), StorageError> {
     let invalid = |p: &Path| {
         p.as_os_str().is_empty()
@@ -211,11 +251,7 @@ impl Selection {
         &self,
         lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
     ) -> bool {
-        [&self.from, &self.to].into_iter().all(|selected| {
-            lookup(selected.root()).is_ok_and(|current| {
-                selected.check(selected.root(), &current).is_ok()
-            })
-        })
+        [&self.from, &self.to].into_iter().all(|selected| library_matches_discovery(selected, &lookup))
     }
 
     pub fn available(&self, game: &model::InstalledGame, dest: &Path) -> Result<u64, StorageError> {
@@ -501,6 +537,46 @@ mod move_stop_ticket_tests {
         assert!(!selection.matches_discovery(|p| observed(p, 11, 20)));
         assert!(!selection.matches_discovery(|p| observed(p, 10, 21)));
         assert!(!selection.matches_discovery(|_| Err(StorageError::Unavailable)));
+    }
+
+    #[test]
+    fn w53_move_mount_proofs_keep_only_the_independently_scanned_identity() {
+        let from = "/fixture/source";
+        let to = "/fixture/target";
+        let source = model::InstalledGame {
+            app_id: 42,
+            name: "Fixture".into(),
+            install_dir: "/fixture/source/steamapps/common/fixture".into(),
+            library: from.into(),
+            size_on_disk: 32,
+            last_updated: Some(1),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let selection = Selection::selected(volume(from, 10), volume(to, 20)).unwrap();
+        let ticket = MoveTicket::new(10, 3, 42, 9, selection, &source);
+        let roots: [PathBuf; 2] = [from.into(), to.into()];
+        let observe = |roots: &[PathBuf], incomplete: &[PathBuf], a, b: Option<u64>| {
+            ticket.observed_mounts_with(roots, incomplete, |path| {
+                if path == Path::new(from) {
+                    Ok(volume(from, a))
+                } else if path == Path::new(to) {
+                    b.map(|mount| volume(to, mount)).ok_or(StorageError::Unavailable)
+                } else {
+                    Err(StorageError::Unavailable)
+                }
+            })
+        };
+        assert_eq!(observe(&roots, &[], 10, Some(20)), MoveMountProofs { source: true, destination: true });
+        assert_eq!(observe(&roots[..1], &[], 10, Some(20)), MoveMountProofs { source: true, destination: false });
+        assert_eq!(observe(&roots, &[], 10, None), MoveMountProofs { source: true, destination: false });
+        assert_eq!(observe(&roots, &[], 10, Some(21)), MoveMountProofs { source: true, destination: false });
+        assert_eq!(observe(&roots, &[to.into()], 10, Some(20)), MoveMountProofs { source: true, destination: false });
+        assert_eq!(observe(&roots, &[], 11, Some(20)), MoveMountProofs { source: false, destination: true });
+        assert_eq!(observe(&roots, &[from.into()], 10, Some(20)), MoveMountProofs { source: false, destination: true });
+        assert!(ticket.matches_source(&source)); // The manifest is identical across these scans.
     }
 
     #[test]
