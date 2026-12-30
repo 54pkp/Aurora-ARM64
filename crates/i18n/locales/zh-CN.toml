@@ -7348,7 +7348,7 @@
 "Game audio authorization unavailable" = "游戏音频录制授权不可用"
 "Game audio recording failed" = "游戏音频录制失败"
 "No first approved recording frame" = "未取得首帧已授权画面"
-"Waiting for the approved game stream" = "正在等待已授权的游戏流"
+"Waiting for the approved game stream" = "正在等待已授权的游戏画面流"
 "Recording source unavailable" = "录制源不可用"
 "Recording storage limit reached" = "已达到录像存储上限"
 "Replay capture ended unsuccessfully" = "回放采集异常结束"
@@ -7570,3 +7570,6 @@
 "Analog deadzone start" = "模拟死区起点"
 "Restore both trigger outputs" = "恢复两个扳机输出"
 "Swap triggers" = "交换左右扳机"
+
+# M21C runtime views
+"Swap Quick Chat Options" = "交换快速聊天选项"

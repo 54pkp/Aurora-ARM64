@@ -20,6 +20,8 @@ mod cursor_sets;
 mod title_handoff;
 mod action_set_editor;
 mod axis_controls;
+mod gyro_layers;
+pub use gyro_layers::{gyro_edit_layer_scopes, gyro_parent_scope};
 pub use axis_controls::{NativeStickMode, NativeStickOptions, NativeStickSide};
 pub(crate) mod community;
 pub(crate) mod current;
@@ -186,6 +188,9 @@ impl ActionSetSummary {
 }
 
 struct RuntimeActionReceipt {
+    // The first sequence in this uninterrupted set/layer interval; polls cannot
+    // reuse an old projection after leaving and re-entering the same layer.
+    layer_epoch: u64,
     focus: Weak<()>,
     config_generation: Option<u64>,
     launch: Weak<StagedActionLaunch>,
@@ -267,6 +272,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[derive(Debug)]
 struct ActionProof {
+    gyro_layers: OnceLock<gyro_layers::Catalog>,
     app: AppId,
     account: u32,
     revision: u64,
@@ -992,8 +998,14 @@ impl LaunchLayout {
         }
         receipts.retain(|_, old| old.launch.upgrade().is_some_and(|old| old.live.load(Acquire)));
         if receipts.len() >= 16 && !receipts.contains_key(&observation.device) { return false; }
+        let now = Instant::now();
+        let layer_epoch = receipts.get(&observation.device).filter(|old|
+            old.launch.ptr_eq(&weak) && old.focus.ptr_eq(&focus) && old.config_generation == config_generation
+            && old.observation.revision == observation.revision && old.observation.set == observation.set
+            && old.observation.layers == observation.layers && fresh(old.at, now, Duration::from_secs(2)))
+            .map_or(observation.sequence, |old| old.layer_epoch);
         receipts.insert(observation.device, RuntimeActionReceipt {
-            focus, config_generation, launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
+            layer_epoch, focus, config_generation, launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
             pid, observation: observation.clone(),
         });
         true
@@ -1661,6 +1673,7 @@ pub(crate) async fn resolve_layout(
     {
         let (_, sets) = parse_vdf_summary(&document.write());
         let proof = std::sync::Arc::new(ActionProof {
+            gyro_layers: OnceLock::new(),
             app: app_id, account, revision: start.0, choice: choice.clone(),
             digest: layout_sha256(&document), document, sets,
             steam_root: steam_root.to_path_buf(), install_dir: install_dir.to_path_buf(),
@@ -2398,7 +2411,7 @@ fn valid_native_endpoint(device:&serde_json::Value)->bool{
         && device.get("gyro_source").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()))
 }
 fn scoped_native_v2(app:AppId,s:&serde_json::Value)->bool{
-    s.get("scope_version").and_then(|v|v.as_u64())==Some(2)
+    gyro_layers::well_formed(s) && s.get("scope_version").and_then(|v|v.as_u64())==Some(2)
         && s.get("game").and_then(|v|v.as_u64())==Some(u64::from(app)) && app!=0
         && s.get("owner").and_then(|v|v.as_u64()).is_some_and(|owner|owner!=0 &&
             s.get("account").and_then(|v|v.as_u64())==Some(u64::from(model::account_id(owner))) && model::account_id(owner)!=0)
@@ -2550,6 +2563,7 @@ pub fn gyro_device_scope(scope:&serde_json::Value)->Option<serde_json::Value>{
     let mut base=scope.clone();
     let fields=base.as_object_mut()?;
     fields.remove("gyro_set_version"); fields.remove("set"); fields.remove("index");
+    fields.remove("gyro_layer"); fields.remove("gyro_layer_index");
     Some(base)
 }
 /// Derive a target only from the document's unique actual non-layer preset and
@@ -3358,6 +3372,7 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
 /// the sole SDL handle and (when selected) the action set from the scoped handoff.
 #[derive(Clone)]
 pub(crate) struct NativeRoute {
+    gyro_layer_lease: Option<gyro_layers::Lease>,
     current:CurrentAction,scope:serde_json::Value,
     // Only sources copied from an independently admitted old group use
     // legacy_scope. Explicit V2 Unbound is still a V2-covered source.
@@ -3387,7 +3402,7 @@ impl NativeRoute {
     fn new(current:CurrentAction,scope:serde_json::Value,readback:u64,
         entries:BTreeMap<NativeSource,NativeTarget>,tuning:Option<ScopedAxisTuning>,device_generation:Option<u32>)->Self {
         let generation=(current.active_epoch,current.launch.key.instance,current.proof.revision,readback);
-        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,commands:NativeCommandBank::new(),tuning,menus:NativeMenus::new()}
+        Self {gyro_layer_lease:None,current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,commands:NativeCommandBank::new(),tuning,menus:NativeMenus::new()}
     }
     pub(crate) fn gyro_scope_identity(&self)->&serde_json::Value { &self.scope }
     fn device_id(&self)->Option<&str> {
@@ -3412,7 +3427,8 @@ impl NativeRoute {
     pub(crate) fn still_current(&self)->bool {
         if !self.device_current() || game_config_cache().lock().map_or(true,|g|
             !g.verified_current() || g.readback_generation!=self.generation.3){return false;}
-        action_runtime().lock().is_ok_and(|runtime|self.same_foreground(&runtime))
+        action_runtime().lock().is_ok_and(|runtime|self.same_foreground(&runtime)
+            && self.gyro_layer_lease.as_ref().is_none_or(|lease| lease.current(&runtime,&self.current,self.generation.3)))
     }
     fn retain_receipts(&self,runtime:&mut ActionRuntime,now:Instant){
         let Some(id)=self.device_id() else{return;};
@@ -3717,7 +3733,8 @@ pub fn selected_gyro_scope_for_review(base:&serde_json::Value,document:&LayoutDo
     let scope=gyro_scope_for_preset(base,document,sets,index,name)?;
     // Only a previously scoped program, or a separately confirmed exact new
     // row, permits this recovery of the selected set. Never copy its tuning.
-    (previous_gyro_set_source(groups,&scope) || groups.iter().any(|g|g.scope==scope)).then_some(scope)
+    (previous_gyro_set_source(groups,&scope) || groups.iter().any(|g|g.scope==scope)
+        || gyro_layers::required(groups,&scope)).then_some(scope)
 }
 pub fn gyro_scope_needs_exact_set(groups:&[NativeAxisGroup],base:&serde_json::Value)->bool{
     any_gyro_set_for_connection(groups,base)
@@ -3733,7 +3750,7 @@ fn exact_gyro_set_for_source(groups:&[NativeAxisGroup],base:&serde_json::Value)-
 fn scoped_gyro_set_requires_route(groups:&[NativeAxisGroup],base:&serde_json::Value,
     selected:Option<&serde_json::Value>)->bool{
     exact_gyro_set_for_source(groups,base) || match selected {
-        Some(scope)=>previous_gyro_set_source(groups,scope),
+        Some(scope)=>previous_gyro_set_source(groups,scope) || gyro_layers::required(groups,scope),
         None=>any_gyro_set_for_connection(groups,base),
     }
 }
@@ -3784,6 +3801,9 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
     let groups=guard.native_axes.get(&app)?;
     let selected=selected_gyro_scope_for_review(&base,&current.proof.document,&current.proof.sets,
         guard.identities.get(&app).map(Vec::as_slice).unwrap_or_default(),groups);
+    if let Some(parent)=selected.as_ref().filter(|p| gyro_layers::required(groups,p)) {
+        return gyro_layers::route(current,&base,parent,groups,guard.readback_generation);
+    }
     let tuning=gyro_route_tuning(groups,&base,selected.as_ref())?;
     Some(NativeRoute::new(current,selected.unwrap_or(base),guard.readback_generation,BTreeMap::new(),Some(tuning),None))
 }
@@ -4265,6 +4285,7 @@ mod tests {
         let document = LayoutDocument::parse(SAMPLE_VDF).unwrap();
         let (_, sets) = parse_vdf_summary(&document.write());
         let mut proof = ActionProof {
+            gyro_layers: OnceLock::new(),
             app: 42, account: 10, revision: 2,
             choice: BindingChoice::Auto, digest: layout_sha256(&document), document, sets,
             steam_root: PathBuf::new(), install_dir: PathBuf::new(),
@@ -4507,7 +4528,7 @@ mod tests {
     fn w30_merge_fixture_current(copy:&str,instance:u64)->CurrentAction{
         let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
         let (_,sets)=parse_vdf_summary(&document.write());
-        let proof=Arc::new(ActionProof{app:42,account:10,revision:5,choice:BindingChoice::Auto,
+        let proof=Arc::new(ActionProof{gyro_layers:OnceLock::new(),app:42,account:10,revision:5,choice:BindingChoice::Auto,
             digest:layout_sha256(&document),document,sets,steam_root:PathBuf::from("fixture-steam"),install_dir:PathBuf::from(copy)});
         let launch=Arc::new(StagedActionLaunch{
             key:ActionLaunchKey::new(76561197960265738,1,42,"fixture-token",instance).unwrap(),
@@ -4678,7 +4699,7 @@ mod tests {
         assert!(!valid_sdl_device(&virtual_pad));
         let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
         let (_,sets)=parse_vdf_summary(&document.write());
-        let proof=Arc::new(ActionProof{app:42,account:10,revision:1,choice:BindingChoice::Auto,
+        let proof=Arc::new(ActionProof{gyro_layers:OnceLock::new(),app:42,account:10,revision:1,choice:BindingChoice::Auto,
             digest:layout_sha256(&document),document,sets,steam_root:PathBuf::new(),install_dir:PathBuf::new()});
         let weak=Arc::downgrade(&proof);
         let make_launch=|token:&str,instance:u64|Arc::new(StagedActionLaunch{
@@ -4725,7 +4746,7 @@ mod tests {
         let now = Instant::now();
         let focus = Arc::new(());
         let mut receipt = RuntimeActionReceipt {
-            focus: Arc::downgrade(&focus), config_generation: Some(3),
+            layer_epoch: 1, focus: Arc::downgrade(&focus), config_generation: Some(3),
             launch: Arc::downgrade(&current.launch), active_epoch: current.active_epoch,
             at: now, pid: 42, observation: InputActionObservation {
                 instance: 11, revision: 5, layout_sha256: current.proof.digest.clone(),
@@ -4791,7 +4812,7 @@ mod tests {
         let make=|owner,login,copy:&str,epoch|{
             let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
             let (_,sets)=parse_vdf_summary(&document.write());
-            let proof=Arc::new(ActionProof{app:42,account:model::account_id(owner),revision:2,
+            let proof=Arc::new(ActionProof{gyro_layers:OnceLock::new(),app:42,account:model::account_id(owner),revision:2,
                 choice:BindingChoice::Auto,digest:layout_sha256(&document),document,sets,
                 steam_root:PathBuf::new(),install_dir:PathBuf::from(copy)});
             let launch=Arc::new(StagedActionLaunch{

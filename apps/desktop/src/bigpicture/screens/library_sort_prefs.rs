@@ -3,7 +3,7 @@ use super::{LibraryView, library_sort_name_owner, library_search_sort_scope, syn
 use crate::app::{LibrarySortReadback, Prefs};
 use crate::bigpicture::{BigPicture, Frame};
 use crate::bigpicture::screens::library_search::LibrarySortMode;
-use crate::bigpicture::steam_ui::library::{CollectionSort, ShortcutSort, set_root_collection_sort};
+use crate::bigpicture::steam_ui::library::{CollectionKey, CollectionSort, LibraryTab, ShortcutSort, set_root_collection_sort};
 
 pub(super) enum Choice { Steam(LibrarySortMode), NonSteam(ShortcutSort), Collections(CollectionSort) }
 
@@ -22,6 +22,45 @@ fn steam_code(mode: LibrarySortMode) -> u8 {
         LibrarySortMode::ReviewScore=>5, LibrarySortMode::FriendsPlaying=>6,
         LibrarySortMode::AchievementCompletion=>7, LibrarySortMode::AddedDate=>8, LibrarySortMode::Metacritic=>9 }
 }
+/// Stable view IDs, deliberately independent of translated names, ordering,
+/// filter text, timestamp, or member contents. The owner is separate in Prefs.
+pub(super) fn steam_view_key(tab: LibraryTab, collection: Option<&CollectionKey>, owner: model::SteamId) -> Option<String> {
+    if owner==0 { return None; }
+    if let Some(collection)=collection {
+        if tab!=LibraryTab::Collections || collection.owner()!=owner { return None; }
+        let key=match collection {
+            CollectionKey::AccountStatic{id,..} if !id.trim().is_empty()=>format!("collection/account-static/{id}"),
+            CollectionKey::LocalStaticSnapshot{id,..} if !id.trim().is_empty()=>format!("collection/local-snapshot/{id}"),
+            #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+            CollectionKey::LocalGroup{id,..}=>format!("collection/local-group/{id}"),
+            #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+            CollectionKey::AccountDynamic{id,..} if !id.trim().is_empty()=>format!("collection/account-dynamic/{id}"),
+            #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+            CollectionKey::DeviceDynamic{id,..} if !id.trim().is_empty()=>format!("collection/device-dynamic/{id}"),
+            _=>return None,
+        };
+        return Some(key);
+    }
+    Some(match tab {
+        LibraryTab::GreatOnDeck=>"tab/great-on-deck",
+        LibraryTab::AllGames=>"tab/all-games",
+        LibraryTab::Installed=>"tab/installed",
+        LibraryTab::Favorites=>"tab/favorites",
+        LibraryTab::RemotePlay=>"tab/remote-play",
+        LibraryTab::Soundtracks=>"tab/soundtracks",
+        LibraryTab::NonSteam|LibraryTab::Collections=>return None,
+    }.to_owned())
+}
+fn scoped_steam_mode(prefs:&Prefs, owner:model::SteamId, view:Option<&str>)->LibrarySortMode {
+    let legacy=prefs.bp_library_sort_readback(owner).unwrap_or_default().steam;
+    steam_mode(view.and_then(|view|prefs.bp_library_view_sort(owner,view)).or(legacy))
+}
+pub(super) fn projected_steam_mode(bp:&BigPicture,f:&Frame)->Option<LibrarySortMode> {
+    let who=owner(bp,f)?;
+    let key=steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),who);
+    Some(scoped_steam_mode(&f.app.prefs,who,key.as_deref()))
+}
+
 fn nonsteam_mode(value: Option<u8>) -> ShortcutSort {
     match value { Some(1)=>ShortcutSort::Alphabetical, Some(2)=>ShortcutSort::Recent, _=>ShortcutSort::Library }
 }
@@ -51,17 +90,69 @@ pub(super) fn owner(bp:&BigPicture, f:&Frame)->Option<model::SteamId> {
 pub(super) fn restore(bp:&mut BigPicture, ui:&egui::Ui, f:&Frame, view:&mut LibraryView) {
     let Some(who)=owner(bp,f).filter(|who|*who==view.owner) else {return};
     let saved=f.app.prefs.bp_library_sort_readback(who).unwrap_or_default();
-    view.steam_filter.sort_mode=steam_mode(saved.steam);
+    let key=steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),who);
+    if view.steam_sort_view!=key {
+        view.explicit_search_sort=None;
+        view.steam_sort_view=key;
+    }
+    view.steam_filter.sort_mode=scoped_steam_mode(&f.app.prefs,who,view.steam_sort_view.as_deref());
     sync_bp_sort_from_steam(bp,view.steam_filter.sort_mode);
     view.shortcut_view.sort=nonsteam_mode(saved.nonsteam);
     set_root_collection_sort(ui.ctx(),who,collection_mode(saved.collections));
 }
 pub(super) fn persist(bp:&BigPicture,f:&mut Frame,choice:Choice) {
-    if let Some(who)=owner(bp,f) { admit(&mut f.app.prefs,who,choice); }
+    if let Some(who)=owner(bp,f) {
+        match choice {
+            Choice::Steam(mode)=>{
+                if bp.library_search_open || !bp.library_query.trim().is_empty() {return;}
+                if let Some(key)=steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),who) {
+                    f.app.prefs.set_bp_library_view_sort(who,key,steam_code(mode));
+                }
+            }
+            other=>{admit(&mut f.app.prefs,who,other);}
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_library_sort_view_overrides_roundtrip_independent_typed_collections_and_tabs() {
+        use LibrarySortMode as Sort;
+        let mut prefs=Prefs::default();
+        let (owner,other)=(model::account_to_steam_id(1),model::account_to_steam_id(2));
+        let a=CollectionKey::AccountDynamic{owner,id:"same".into()};
+        let b=CollectionKey::DeviceDynamic{owner,id:"same".into()};
+        let c=CollectionKey::LocalGroup{owner,id:1};
+        let d=CollectionKey::LocalGroup{owner,id:2};
+        let key=|k|steam_view_key(LibraryTab::Collections,Some(k),owner).unwrap();
+        let keys=[key(&a),key(&b),key(&c),key(&d),
+            steam_view_key(LibraryTab::AllGames,None,owner).unwrap(),
+            steam_view_key(LibraryTab::Favorites,None,owner).unwrap()];
+        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(),keys.len());
+        assert!(steam_view_key(LibraryTab::Collections,Some(&a),other).is_none());
+        assert!(steam_view_key(LibraryTab::Favorites,Some(&a),owner).is_none());
+        assert!(steam_view_key(LibraryTab::Collections,None,owner).is_none());
+        assert!(steam_view_key(LibraryTab::NonSteam,None,owner).is_none());
+        assert_ne!(key(&CollectionKey::LocalGroup{owner,id:0}),keys[2]);
+        assert!(admit(&mut prefs,owner,Choice::Steam(Sort::Recent)));
+        for key in &keys {assert_eq!(scoped_steam_mode(&prefs,owner,Some(key)),Sort::Recent);}
+        for (key,mode) in keys.iter().zip([Sort::Size,Sort::Title,Sort::Playtime,Sort::Recent,Sort::Title,Sort::AddedDate]) {
+            assert!(prefs.set_bp_library_view_sort(owner,key.clone(),steam_code(mode)));
+            assert!(!prefs.set_bp_library_view_sort(owner,key.clone(),steam_code(mode)));
+        }
+        assert!(!prefs.set_bp_library_view_sort(0,keys[0].clone(),3));
+        assert!(!prefs.set_bp_library_view_sort(owner,keys[0].clone(),255));
+        let encoded=serde_json::to_string(&prefs).unwrap();
+        let reopened:Prefs=serde_json::from_str(&encoded).unwrap();
+        assert_eq!(reopened.bp_library_sort_readback(owner),prefs.bp_library_sort_readback(owner));
+        for (key,mode) in keys.iter().zip([Sort::Size,Sort::Title,Sort::Playtime,Sort::Recent,Sort::Title,Sort::AddedDate]) {
+            assert_eq!(scoped_steam_mode(&reopened,owner,Some(key)),mode);
+            assert_eq!(reopened.bp_library_view_sort(other,key),None);
+        }
+        assert_eq!(scoped_steam_mode(&reopened,owner,None),Sort::Recent);
+    }
+
     #[test]
     fn w52_library_sort_modes_roundtrip_same_owner_not_other_and_invalid_defaults() {
         let mut prefs=Prefs::default();

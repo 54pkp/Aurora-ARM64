@@ -887,6 +887,26 @@ pub fn odin_gyro_game_endpoint(key: Key) -> Option<pads::GyroInputEndpoint> {
     out.endpoint.as_ref().map(|(e, _)| e.clone())
 }
 
+// The unpaired raw reader never adopts a native SDL layer/output identity,
+// even when both counters happen to have the same numeric generation.
+fn exact_managed_endpoint(s: Selection, key: Key, device: &pads::GyroInputEndpoint) -> bool {
+    key == s.key && s.generation != 0 && s.generation == u64::from(device.device_generation)
+        && device.app == key.2 && device.id == format!("odin-deck-motion:{}", s.generation)
+}
+#[cfg(test)]
+#[test]
+fn w52_managed_gyro_does_not_borrow_a_layered_sdl_output() {
+    let key = (1, 2, 42, 3);
+    let s = Selection { key, generation: 7, config: GyroConfig::default() };
+    let mut endpoint = pads::GyroInputEndpoint { app: 42, device_generation: 7, id: "sdl-11-7".into() };
+    assert!(!exact_managed_endpoint(s, key, &endpoint));
+    endpoint.id = "odin-deck-motion:7".into();
+    assert!(exact_managed_endpoint(s, key, &endpoint));
+    assert!(!exact_managed_endpoint(s, (1, 2, 42, 4), &endpoint));
+    endpoint.app = 43;
+    assert!(!exact_managed_endpoint(s, key, &endpoint));
+}
+
 fn same_target(
     current: Option<&(String, u32, u32)>,
     (instance, surface, seat): (&str, u32, u32),
@@ -911,9 +931,7 @@ pub fn authorize_odin_gyro_game(
     }
     let arm = arm.as_mut()?;
     let s = arm.selection;
-    if key != s.key
-        || s.generation != u64::from(device.device_generation)
-        || device.app != key.2
+    if !exact_managed_endpoint(s, key, device)
         || !supported(s.config)
         || !odin_gyro_game_available(s.generation, key)
         || !live()

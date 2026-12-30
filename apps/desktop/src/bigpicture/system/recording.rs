@@ -6120,11 +6120,9 @@ fn record_scoped_save_receipt(
             let bounded = true;
             if duration_ok && bounded { (Ok(Some(path)), duration_ms, recovery_path) }
             else {
-                // Never publish a suspect path as a successful or foreign
-                // asset. Existing verified recovery provenance is retained.
-                let retained = recovery_path.or_else(||
-                    (expected_path.as_ref() == Some(&path)).then_some(path));
-                (Err("Recording result duration disagrees with admitted interval"), None, retained)
+                // Admission selected a name, not a retained file. Only the
+                // worker can provide independent evidence of a recovery path.
+                (Err("Recording result duration disagrees with admitted interval"), None, recovery_path)
             }
         }
         result => (result, duration_ms, recovery_path),
@@ -6304,12 +6302,21 @@ fn digest_open_asset(file:&mut fs::File,path:&Path,stamp:TrimSourceStamp,current
 #[cfg(target_os="linux")]
 fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Path,ms:u64)
     ->io::Result<RecordingAssetReceipt>{
+    persist_published_asset_stamped(root,scope,job_id,path,ms,None)
+}
+
+#[cfg(target_os="linux")]
+fn persist_published_asset_stamped(root:&Path,scope:&RecordingScope,job_id:u64,path:&Path,ms:u64,
+    expected:Option<TrimSourceStamp>)->io::Result<RecordingAssetReceipt>{
     use std::io::Write;
     if !scope.valid()||job_id==0||ms==0||path.parent()!=Some(root){
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let container=actual_container(path).ok_or(io::ErrorKind::InvalidData)?;
-    let stamp=TrimSourceStamp::read(path).map_err(io::Error::other)?;
+    let stamp=match expected {
+        Some(linked)=>linked,
+        None=>TrimSourceStamp::read(path).map_err(io::Error::other)?,
+    };
     let sha256=verified_asset_digest(path,stamp)?;
     let receipt=RecordingAssetReceipt{scope:scope.clone(),job_id,path:path.to_owned(),duration_ms:ms,container,sha256,stamp};
     let dir=published_asset_dir(root,true)?;
@@ -7855,7 +7862,37 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
 
 #[cfg(target_os="linux")]
 #[derive(Debug)]
-struct PublishedClip { path:PathBuf, duration_ms:u64, indexed:bool, index_space_error:Option<&'static str> }
+struct PublishedClip {
+    path: PathBuf,
+    duration_ms: u64,
+    linked_stamp: Option<TrimSourceStamp>,
+    index_result: Result<(), &'static str>,
+}
+
+#[cfg(target_os="linux")]
+const UNCONFIRMED_INDEX: &str = "Recording asset index could not be committed; decoded file retained";
+
+/// A successful link consumes the replay segment even if durability or indexing fails.
+/// Keep its exact post-link identity; a filename alone is not recovery evidence.
+#[cfg(target_os="linux")]
+fn finish_linked_clip(target:&Path, decoded:TrimSourceStamp, duration_ms:u64,
+    sync_root:impl FnOnce()->io::Result<()>, release_private_link:impl FnOnce()->bool,
+    index:impl FnOnce(TrimSourceStamp)->io::Result<()>) -> PublishedClip {
+    let linked=|| TrimSourceStamp::read(target).ok().filter(|now|
+        now.same_file(decoded) && now.len==decoded.len && now.modified==decoded.modified);
+    let durable=linked().ok_or("Recording publication source or destination changed")
+        .and_then(|_|sync_root().map_err(|e|recording_io_reason(e,"Recording directory writeback failed")));
+    // The verified source name remains in place through the directory barrier.
+    // Existing private-stage cleanup can change ctime, so sample the final identity after it.
+    let unlinked=release_private_link();
+    let linked_stamp=linked();
+    let index_result=durable.and_then(|()|match (linked_stamp, unlinked) {
+        (None, _) => Err("Recording publication source or destination changed"),
+        (Some(_), false) => Err(UNCONFIRMED_INDEX),
+        (Some(stamp), true) => index(stamp).map_err(|e|recording_io_reason(e,UNCONFIRMED_INDEX)),
+    });
+    PublishedClip { path:target.to_owned(), duration_ms, linked_stamp, index_result }
+}
 
 #[cfg(target_os="linux")]
 fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Path,ms:u64,scope:&RecordingScope,job:u64,permit:&PublicationPermit)
@@ -7874,27 +7911,35 @@ fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Pa
     }
     validate_publication_stage(root, &root_witness, stage, stamp, target)?;
     fs::hard_link(stage,target).map_err(|e| recording_io_reason(e, "Could not publish clip without overwriting media"))?;
-    let unlinked=fs::remove_file(stage).is_ok(); // existing private staging-link cleanup only
-    let same=TrimSourceStamp::read(target).is_ok_and(|final_stamp|
-        final_stamp.same_file(stamp)&&final_stamp.len==stamp.len&&final_stamp.modified==stamp.modified);
-    let (indexed,index_space_error) = if unlinked && same {
-        match persist_published_asset(root,scope,job,target,ms) {
-            Ok(_) => (true, None),
-            Err(error) => (false, recording_volume_error(&error)),
+    // The manifest lives in a different directory. Its fsync does not commit
+    // the new media name in the recording root, especially if the index existed.
+    Ok(finish_linked_clip(target,stamp,ms,|| {
+        use std::os::unix::fs::MetadataExt;
+        let dir=fs::File::open(root)?;
+        let meta=dir.metadata()?;
+        if (meta.dev(),meta.ino())!=root_witness.device_inode {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-    } else { (false, None) };
-    Ok(PublishedClip {path:target.to_owned(),duration_ms:ms,indexed,index_space_error})
+        dir.sync_all()
+    },||fs::remove_file(stage).is_ok(), // existing private staging-link cleanup only
+        |linked|persist_published_asset_stamped(root,scope,job,target,ms,Some(linked)).map(|_|())))
 }
 
 #[cfg(target_os="linux")]
 fn checked_saved_result(clip:PublishedClip,scope:Option<&RecordingScope>,job:u64)
     ->(Result<Option<PathBuf>,&'static str>,Option<u64>,Option<PathBuf>){
-    let indexed=clip.indexed && scope.is_some_and(|scope|
+    let Some(linked)=clip.linked_stamp.filter(|stamp|TrimSourceStamp::read(&clip.path).ok()==Some(*stamp)) else {
+        // Keep a specific storage error, but never describe a missing/changed file as retained.
+        let reason=clip.index_result.err().filter(|reason|*reason!=UNCONFIRMED_INDEX)
+            .unwrap_or("Recording publication source or destination changed");
+        return (Err(reason),None,None);
+    };
+    let indexed=clip.index_result.is_ok() && scope.is_some_and(|scope|
         clip.path.parent().and_then(|root|read_published_asset(root,scope.account,job))
             .is_some_and(|asset|&asset.scope==scope&&asset.job_id==job&&asset.path==clip.path
-                &&asset.duration_ms==clip.duration_ms));
+                &&asset.duration_ms==clip.duration_ms&&asset.stamp==linked));
     if indexed {(Ok(Some(clip.path)),Some(clip.duration_ms),None)}
-    else {(Err(clip.index_space_error.unwrap_or("Recording asset index could not be committed; decoded file retained")),None,Some(clip.path))}
+    else {(Err(clip.index_result.err().unwrap_or(UNCONFIRMED_INDEX)),None,Some(clip.path))}
 }
 #[cfg(all(test,target_os="linux"))]
 fn finalize_manual_recording_worker(
@@ -8894,13 +8939,49 @@ mod tests {
     #[test]
     fn w31_real_link_but_failed_index_retains_exact_original_job_path_not_success() {
         let owner=RecordingScope{account:9,app_id:11,session:13,output:"fixture".into()};
-        for name in ["fixture.mp4","fixture.mkv"]{
-            let path=PathBuf::from(name); // memory only: index flag false short-circuits filesystem
-            let (result,duration,recovery)=checked_saved_result(PublishedClip{path:path.clone(),duration_ms:500,indexed:false,index_space_error:None},Some(&owner),77);
-            assert!(result.is_err());
+        let dir=tempfile::tempdir().unwrap();
+        for name in ["fixture.mp4","fixture.mkv"] {
+            let path=dir.path().join(name);
+            fs::write(&path,b"synthetic identity fixture").unwrap();
+            let stamp=TrimSourceStamp::read(&path).unwrap();
+            let make=|| finish_linked_clip(&path,stamp,500,||Ok(()),||true,|_|Err(io::ErrorKind::Other.into()));
+            let (result,duration,recovery)=checked_saved_result(make(),Some(&owner),77);
+            assert_eq!(result,Err(UNCONFIRMED_INDEX));
             assert_eq!(duration,None);
-            assert_eq!(recovery,Some(path));
+            assert_eq!(recovery.as_deref(),Some(path.as_path()));
+            let outcome=make();
+            fs::write(&path,b"changed synthetic fixture").unwrap();
+            assert_eq!(checked_saved_result(outcome,Some(&owner),77),
+                (Err("Recording publication source or destination changed"),None,None));
         }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w52_replay_link_writeback_failure_never_indexes_or_reports_saved() {
+        let dir=tempfile::tempdir().unwrap();
+        let target=dir.path().join("aurora_replay_11_10_0.mp4");
+        let owner=RecordingScope{account:9,app_id:11,session:13,output:"synthetic".into()};
+        fs::write(&target,b"synthetic directory sync fixture").unwrap();
+        let decoded=TrimSourceStamp::read(&target).unwrap(); // fixture starts just after linking
+        let failed=finish_linked_clip(&target,decoded,500,
+            ||Err(io::ErrorKind::StorageFull.into()),||true,|_|panic!("index before durable name"));
+        assert_eq!(checked_saved_result(failed,Some(&owner),77),
+            (Err("Recording destination volume is full"),None,Some(target.clone())));
+        assert!(read_published_asset(dir.path(),owner.account,77).is_none());
+        let wrong=dir.path().join("other.mp4");
+        fs::write(&wrong,b"synthetic directory sync fixture").unwrap();
+        let mismatch=finish_linked_clip(&wrong,decoded,500,
+            ||panic!("unrelated target"),||true,|_|panic!("must not index another file"));
+        assert_eq!(checked_saved_result(mismatch,Some(&owner),77),
+            (Err("Recording publication source or destination changed"),None,None));
+        assert_eq!(fs::read(&target).unwrap().as_slice(),b"synthetic directory sync fixture");
+        let phase=std::cell::Cell::new(0);
+        let indexed=finish_linked_clip(&target,decoded,500,
+            ||{phase.set(1);Ok(())},
+            ||{assert_eq!(phase.get(),1);phase.set(2);true},
+            |stamp|{assert_eq!(phase.get(),2);assert_eq!(stamp,decoded);Ok(())});
+        assert!(indexed.index_result.is_ok()); // callback order only, not a media success receipt
     }
 
     #[test]
@@ -11802,6 +11883,7 @@ mod w28_prior_window_cover_tests {
         let receipt=&status.completed[&JOB];
         assert_eq!(receipt.scope.as_ref(),Some(&owner));
         assert!(receipt.result.is_err() && receipt.duration_ms.is_none());
+        assert!(receipt.recovery_path.is_none()); // the proposed name is not recovery evidence
         assert!(status.last_completed_clip.is_none() && status.scoped_pending.is_empty());
         assert_eq!(status.in_flight,0);
         assert_eq!(status.pending_delivery.len(),1);

@@ -2,9 +2,7 @@
     use crate::bigpicture::settings::property_input::{
         PROPERTY_INPUT_STATUS_LEN, PropertyConnectionSample, PropertyInputPolicy,
     };
-    use super::controller::property_readback::{
-        property_connection_status, property_family_readout_policy,
-    };
+    use super::controller::property_readback::property_family_readout_policy;
     use super::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
 
     let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
@@ -117,24 +115,10 @@
         && !bp.stack.is_empty() && parent_scroll.0.is_finite() && parent_scroll.1.is_finite()
         && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
     let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
-    let (inspection_counts, devices, settled) = if policy_access {
-        let pads = bp.pads;
-        let (observed, settled) = bp.settings.observe_controllers(pads, ui.ctx());
-        // The ordinary sampler already schedules its reconnect burst. Once
-        // stable, a same-count device swap still needs a new render to reach
-        // that sampler's existing 3s stale check even with no user input.
-        if settled {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(3_100));
-        }
-        // Same-family replacements need not change the counts. Keep only
-        // a transient gesture stamp, excluding live axes and battery state.
-        let devices = observed.controllers.iter().fold(Id::new((pads, settled, observed.backend)),
-            |stamp, pad| stamp.with((pad.backend, &pad.id, pad.vendor_id, pad.product_id, pad.slot)));
-        (property_connection_status(Some((observed, settled))), Some(devices), settled)
-    } else {
-        (property_connection_status(None), None, false)
-    };
-    let controller_scope = preference_key.map(|key| key.with((devices, inspection_counts)));
+    let observation = policy_access.then(|| observe_property_controller_devices(bp, ui.ctx()));
+    let devices = observation.map(|(key, _)| key);
+    let settled = observation.is_some_and(|(_, settled)| settled);
+    let controller_scope = preference_key.zip(devices).map(|(key, devices)| key.with(devices));
     let link_scope = controller_scope.filter(|_| configurator_available && accepts_input(ui));
     let mut restoring_outer = false;
     let mut configuration_activated = false;
@@ -264,7 +248,7 @@
         // The complete-row guard consumes A before Focus::item can reveal a
         // scrolled selector. Use that edge only to reveal its measured target;
         // a subsequent press on settled geometry is still required to open it.
-        if odin_body && input_scope.is_some() && ui.is_enabled() && ui.is_visible()
+        if input_scope.is_some() && ui.is_enabled() && ui.is_visible()
             && focus.last_dir.is_none() && !focus.moved && focus.controller_press_on(row_id)
             && controller_selector_needs_reveal(hit_rect, viewport)
         {
@@ -345,8 +329,8 @@
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
         &override_title, Some(restart), ctrl_label, reason, input_scope);
     y = bottom + if odin_body { card_gap } else { 0.0 };
-    if steam_input_act && let Some(review) = input_review {
-        opening_steam_input = Some(review);
+    if steam_input_act && let Some(opening) = input_review.zip(devices) {
+        opening_steam_input = Some(opening);
         active_dropdown = Some(PropertiesDropdownKind::SteamInput);
         ui.ctx().request_repaint();
     }

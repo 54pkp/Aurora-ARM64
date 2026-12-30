@@ -150,6 +150,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
         bp.store_shelf_live=None;
         with_store(f.app,f.actions,|store,_|store.close_native_shelf());
@@ -6236,6 +6237,8 @@ struct LibraryView {
     shortcut_view: super::steam_ui::library::ShortcutView,
     shortcut_login: u64,
     explicit_search_sort: Option<LibrarySearchSort>,
+    // The real durable Steam view owning the current temporary search sort.
+    steam_sort_view: Option<String>,
     // Restore the pre-search tile when the query is cleared in the same source.
     before_search: Option<(super::LibraryFilter, Id)>,
     editing: bool,
@@ -7654,6 +7657,44 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     h.finish()
 }
 
+fn library_projection_sort_clock(
+    now:Option<u64>,
+    games:&[super::steam_ui::library::LibraryCapsuleItem],
+    shortcuts:&[super::steam_ui::library::LibraryShortcutItem],
+)->library_search::SortClockWindow {
+    use super::shortcuts::NonSteamLaunchHistory::LastLaunch;
+    // A future shortcut launch is unranked now but can become comparable
+    // without a new catalogue revision, just like Steam game history.
+    library_search::SortClockWindow::new(now,
+        games.iter().flat_map(|item| [item.last_played_unix,item.acquired_unix]).flatten()
+            .chain(shortcuts.iter().filter_map(|item| match item.history {
+                Some(LastLaunch(unix))=>Some(unix),_=>None,
+            })))
+}
+
+#[test]
+fn w52_library_mixed_projection_clock_rebuilds_at_actual_shortcut_history_boundary() {
+    use super::shortcuts::NonSteamLaunchHistory::{LastLaunch,Unrecorded};
+    use super::steam_ui::library::LibraryShortcutItem;
+    let row=|index,history|LibraryShortcutItem {
+        owner:7,needs_import:false,import_source:None,index,focus_id:Id::new(index),
+        name:"same".into(),sort_name:"same".into(),cover_path:None,
+        has_custom_cover:false,stop:None,history,
+    };
+    let rows=[row(0,Some(LastLaunch(120))),row(1,Some(LastLaunch(130))),
+        row(2,Some(Unrecorded)),row(3,None)];
+    let before=library_projection_sort_clock(Some(100),&[],&rows);
+    assert!(before.matches(Some(119)));
+    assert!(!before.matches(Some(120)));
+    assert!(!before.matches(Some(99)));
+    assert!(!before.matches(None));
+    let next=library_projection_sort_clock(Some(120),&[],&rows);
+    assert!(next.matches(Some(129)));
+    assert!(!next.matches(Some(130)));
+    let final_clock=library_projection_sort_clock(Some(130),&[],&rows);
+    assert!(final_clock.matches(Some(200)));
+}
+
 pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
     let inputs = steam_library_inputs(bp, ui, f);
@@ -7670,8 +7711,7 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         return model;
     }
     let model = std::sync::Arc::new(build_steam_library_projection(bp, ui, f, collect_languages, inputs));
-    let clock = library_search::SortClockWindow::new(sort_now,
-        model.games.iter().flat_map(|item| [item.last_played_unix, item.acquired_unix]).flatten());
+    let clock = library_projection_sort_clock(sort_now,&model.games,&model.shortcuts);
     ui.ctx().data_mut(|d| {
         d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() });
         d.insert_temp(clock_key, clock);
@@ -7954,7 +7994,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
-    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision,sort_now } = inputs;
+    let SteamLibraryInputs { folders, draw_deck_badges, mut steam_filter, mut explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision,sort_now } = inputs;
+    let previous_sort_view=library_sort_prefs::steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),owner);
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
         discovered, shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
@@ -8008,6 +8049,17 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     } else {
         bp.steam_library_tab
     };
+    // Resolution can revoke a deleted/ambiguous group or change the active
+    // RemotePlay tab during this very projection. Do not paint it with the
+    // retired drill's sort, even for a single frame.
+    let current_sort_view=library_sort_prefs::steam_view_key(active_tab,drilled.as_ref().map(|(key,_)|key),owner);
+    if previous_sort_view!=current_sort_view {
+        explicit_search_sort=None;
+        if let Some(mode)=library_sort_prefs::projected_steam_mode(bp,f) {
+            steam_filter.sort_mode=mode;
+            sync_bp_sort_from_steam(bp,mode);
+        }
+    }
     let mut shortcuts = Vec::new();
     let non_steam_count = imported.unwrap_or(0) + discovered.len();
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
@@ -8452,6 +8504,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 #[derive(Clone)]
 struct CollectionReturn {
     visit: u64,
+    login: u64,
     key: super::steam_ui::library::CollectionKey,
     opener: Id,
     scroll: super::focus::Scroller,
@@ -8461,10 +8514,10 @@ fn collection_return_slot(bp: &BigPicture) -> Id {
     Id::unique(("bp-library-collection-return", bp.in_game()))
 }
 
-fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, key: &super::steam_ui::library::CollectionKey) {
+fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, login:u64, key: &super::steam_ui::library::CollectionKey) {
     let slot = collection_return_slot(bp);
-    let saved = bp.focus.current.map(|opener| CollectionReturn {
-        visit: bp.page_focus_epoch, key: key.clone(), opener, scroll: *bp.scroller("page"),
+    let saved = bp.focus.current.filter(|_|login!=0).map(|opener| CollectionReturn {
+        visit: bp.page_focus_epoch, login, key: key.clone(), opener, scroll: *bp.scroller("page"),
     });
     ctx.data_mut(|data| {
         data.remove::<CollectionReturn>(slot);
@@ -8475,7 +8528,7 @@ fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, key: &su
 // Both B (which removes the shared page scroller) and the breadcrumb reach this
 // parent paint. The opener is the actual registered input ID, not a name/index.
 fn restore_collection_return(
-    bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId,
+    bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId, login:u64,
     parent_interactive: bool, cards: &[super::steam_ui::library::LibraryCollectionCard],
 ) -> Option<Option<Id>> {
     if !parent_interactive { return None; }
@@ -8486,7 +8539,8 @@ fn restore_collection_return(
         Some(saved)
     })?;
     if saved.visit != bp.page_focus_epoch { return None; }
-    let valid = saved.key.owner() == owner && cards.iter().any(|card| card.key == saved.key);
+    let valid = login!=0 && login==saved.login && saved.key.owner() == owner
+        && cards.iter().filter(|card| card.key == saved.key).count()==1;
     *bp.scroller("page") = if valid { saved.scroll } else { Default::default() };
     bp.focus.current = valid.then_some(saved.opener);
     bp.focus.by_pointer = false;
@@ -8538,21 +8592,27 @@ fn collection_return_restores_exact_card_and_scroll_once() {
         bp.focus.current = Some(opener);
         bp.scroller("page").pos = 412.0;
         bp.scroller("page").target = 435.0;
-        remember_collection_return(&mut bp, &ctx, &source);
+        remember_collection_return(&mut bp, &ctx, 9, &source);
         bp.focus.current = None;
         *bp.scroller("page") = Default::default();
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, false, &cards), None);
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, true, &cards), Some(expect_restore.then_some(opener)));
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, false, &cards), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), Some(expect_restore.then_some(opener)));
         assert_eq!(bp.focus.current, expect_restore.then_some(opener));
         let s = bp.scroller("page");
         assert_eq!((s.pos, s.target), if expect_restore { (412.0, 435.0) } else { (0.0, 0.0) });
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, true, &cards), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), None);
     }
     bp.focus.current = Some(opener);
-    remember_collection_return(&mut bp, &ctx, &source);
+    remember_collection_return(&mut bp, &ctx, 9, &source);
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 10, true, &[card(source.clone())]), Some(None));
+    bp.focus.current=Some(opener);
+    remember_collection_return(&mut bp, &ctx, 9, &source);
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source.clone()),card(source.clone())]), Some(None));
+    bp.focus.current=Some(opener);
+    remember_collection_return(&mut bp, &ctx, 9, &source);
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
     bp.focus.current = None;
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, true, &[card(source)]), None);
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source)]), None);
     assert_eq!(bp.focus.current, None);
 }
 
@@ -8999,7 +9059,7 @@ pub(crate) fn apply_library_action(
                 let Some(catalog) = dynamic_filter_editor::catalog(ui,f,owner) else { return; };
                 if bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}",char::from(0u8)), &catalog).is_none() { return; }
             }
-            remember_collection_return(bp, ui.ctx(), &key);
+            remember_collection_return(bp, ui.ctx(), f.app.state.launch_epoch, &key);
             bp.steam_library_collection = Some((key, name));
             let sc = bp.scroller("page");
             sc.pos = 0.0;
@@ -9102,6 +9162,19 @@ pub(crate) fn apply_library_action(
         LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
             let Some(scope) = library_search_sort_scope(bp, f) else { return; };
+            if scoped && !bp.library_search_open && bp.library_query.trim().is_empty()
+                && library_sort_prefs::owner(bp,f).is_some() {
+                let tab=bp.steam_library_tab;
+                let collection=bp.steam_library_collection.as_ref().map(|(key,_)|key.clone());
+                let expected=library_sort_prefs::steam_view_key(tab,collection.as_ref(),scope.visit.owner);
+                // A stale/unresolved collection cannot save under another
+                // view after projection falls back to the collection root.
+                let model=cached_library_model(bp,ui,f,false);
+                if expected.is_none() || model.filter_scope!=Some(scope.visit)
+                    || model.active_tab!=tab
+                    || model.drilled_collection.as_ref().map(|(key,_)|key)!=collection.as_ref()
+                    || library_sort_prefs::owner(bp,f)!=Some(scope.visit.owner) {return;}
+            }
             if !bp.library_search_open && view.set_sort(mode, scope, &bp.library_query) {
                 if scoped && bp.library_query.trim().is_empty() {
                     library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode));
@@ -9223,7 +9296,8 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         let collection_interactive = parent_interactive
             && model.active_tab == super::steam_ui::library::LibraryTab::Collections
             && model.drilled_collection.is_none();
-        let restored = restore_collection_return(bp, ui.ctx(), f.app.state.steam_id, collection_interactive, &model.collections);
+        let restored = restore_collection_return(bp, ui.ctx(), super::identity::viewer(&f.app.state).unwrap_or(0),
+            f.app.state.launch_epoch, collection_interactive, &model.collections);
         // The host sampled the (possibly deleted) child offset before this call.
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
@@ -11766,6 +11840,53 @@ fn w29_integrity_start_contact_proof_is_per_owner_and_copy() {
     assert!(base!=IntegrityActionStamp{visit:2,..base.clone()});
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn verification_storage_failure(phase: &client::IntegrityVerifyPhase) -> Option<super::settings::StorageIssue> {
+    use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
+    match phase {
+        P::Terminal(O::Failed { reason }) => super::settings::StorageIssue::from_receipt(reason),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_verify_storage_failure(
+    state: &client::State, ticket: &client::IntegrityVerifyTicket,
+) -> Option<super::settings::StorageIssue> {
+    if state.phase != client::state::Phase::LoggedIn || state.account == "demo"
+        || state.integrity_verify_epoch != Some((state.steam_id,state.launch_epoch))
+        || !ticket.matches_context(state.steam_id,state.launch_epoch)
+        || state.integrity_verify_rejections.get(&ticket.app_id()).is_some_and(|(request,_)|
+            request.matches_context(state.steam_id,state.launch_epoch)
+                && request.attempt() > ticket.request().attempt()) { return None; }
+    let observed = state.integrity_verifies.get(&ticket.app_id())?;
+    if observed.ticket != *ticket { return None; }
+    verification_storage_failure(&observed.phase)
+}
+
+#[test]
+fn w52_verification_storage_failure_is_neither_a_pass_nor_a_transfer() {
+    use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
+    use super::settings::StorageIssue as I;
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "The selected library is unavailable".into(),
+    })), Some(I::Unavailable));
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "No space available on the selected drive".into(),
+    })), Some(I::Full));
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "private/path/No space available on the selected drive".into(),
+    })), None);
+    assert_eq!(verification_storage_failure(&P::Terminal(O::Failed {
+        reason: "Download failed due to a network or server error.".into(),
+    })), None);
+    for phase in [P::Running, P::CancelRequested, P::Terminal(O::Cancelled),
+        P::Terminal(O::Passed { report: Default::default() }),
+        P::Terminal(O::NeedsReview { report: Default::default() })] {
+        assert_eq!(verification_storage_failure(&phase), None);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn draw_independent_integrity(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, left: f32, width: f32, top: f32,
@@ -11778,7 +11899,29 @@ fn draw_independent_integrity(
         let selected=bp.installation(f.app,id);
         rows.retain(|row|selected.is_some_and(|g|g.library==row.copy.library && g.install_dir==row.copy.install_dir));
     }
-    if rows.is_empty(){return(top,vec![],false);}
+    // The real provider omits a row if there is no current scanned volume.
+    // An actor-confirmed old failure may still explain why the original
+    // verification disappeared, but cannot authorize any action on a mount.
+    // Reveal it only in Downloads, for the exact still-known original copy
+    // in this account/epoch, and not alongside a replacement task or view.
+    let mut unavailable_failures = Vec::new();
+    if app.is_none() && !f.app.demo {
+        let state = &f.app.state;
+        for (&id,snapshot) in &state.integrity_verifies {
+            if id != snapshot.ticket.app_id() || rows.iter().any(|r| r.copy.app == id)
+                || state.downloads.contains_key(&id) || state.download_queue.contains(&id)
+                || state.download_held(id) || state.held.worker().is_some_and(|(app,_)|app==id)
+                || super::manage::local_storage_worker_active(state,id) { continue; }
+            let Some(issue)=exact_verify_storage_failure(state,&snapshot.ticket) else {continue;};
+            let mut copies=local::odin_verify::manual_targets(id,&f.app.local.installations)
+                .filter(|g| snapshot.ticket.request().matches_game(g));
+            let Some(copy)=copies.next() else {continue;};
+            if copies.next().is_some(){continue;}
+            unavailable_failures.push((id,copy.name.clone(),issue));
+        }
+        unavailable_failures.sort_unstable_by_key(|(id,_,_)|*id);
+    }
+    if rows.is_empty() && unavailable_failures.is_empty(){return(top,vec![],false);}
     let s=scale.max(0.1);let mut y=top;
     let label=t!("File integrity verification");
     paint::line(ui.painter(),pos2(left,y+14.0*s),Align2::LEFT_CENTER,label,
@@ -11790,11 +11933,16 @@ fn draw_independent_integrity(
         && !bp.osk_open() && re5_download_commands_ready(bp,ui,f)
         && f.stick_scroll==0.0 && !ui.input(re5_download_scroll_active);
     for row in rows {
-        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,112.0*s));
         let action_w=(220.0*s).min(width*0.35);
-        let action=Rect::from_min_size(pos2(box_rect.right()-action_w-12.0*s,y+32.0*s),vec2(action_w,48.0*s));
+        let action=Rect::from_min_size(pos2(left+width-action_w-12.0*s,y+32.0*s),vec2(action_w,48.0*s));
         let text_w=(action.left()-left-28.0*s).max(1.0);
         let p=ui.painter();
+        let issue=row.ticket.as_ref().and_then(|ticket|exact_verify_storage_failure(&f.app.state,ticket));
+        let storage_galley=issue.map(|issue|p.layout(
+            format!("{}: {}",t!("Verification failed"),issue.label()),
+            w::font(14.0*s),SpPalette::AMBER,text_w));
+        let height=storage_galley.as_ref().map_or(112.0*s,|g|(112.0*s).max(65.0*s+g.size().y+12.0*s));
+        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
         p.rect_filled(box_rect,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
         paint::line(p,pos2(left+12.0*s,y+19.0*s),Align2::LEFT_CENTER,&row.title,
             w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,text_w);
@@ -11802,8 +11950,12 @@ fn draw_independent_integrity(
         paint::line(p,pos2(left+12.0*s,y+43.0*s),Align2::LEFT_CENTER,&volume,
             w::font(13.0*s),SpPalette::GREYNEUTRAL_11,text_w);
         let status=if let Some(ticket)=row.ticket.as_ref(){format!("{} · #{}",row.status,ticket.worker())}else{row.status.clone()};
-        paint::line(p,pos2(left+12.0*s,y+68.0*s),Align2::LEFT_CENTER,&status,
-            w::font(14.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        if let Some(g)=storage_galley {
+            p.galley(pos2(left+12.0*s,y+58.0*s),g,SpPalette::AMBER);
+        }else{
+            paint::line(p,pos2(left+12.0*s,y+68.0*s),Align2::LEFT_CENTER,&status,
+                w::font(14.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        }
         if let Some(fraction)=row.fraction {
             let track=Rect::from_min_size(pos2(left+12.0*s,y+88.0*s),vec2(text_w,6.0*s));
             p.rect_filled(track,paint::radius(2.0*s),SpPalette::GREYNEUTRAL_6);
@@ -11835,13 +11987,28 @@ fn draw_independent_integrity(
                 if !accepted{f.actions.push(Action::Toast(t!("Verification unavailable").into()));}
                 ui.ctx().request_repaint();
                 // A draw cannot submit another row action on the same input.
-                return (y+128.0*s,focus_ids,true);
+                return (y+height+16.0*s,focus_ids,true);
             }
         }else{
             paint::line(p,action.center(),Align2::CENTER_CENTER,t!("Unavailable"),
                 w::font(14.0*s),SpPalette::GREYNEUTRAL_11,action.width());
         }
-        y+=124.0*s;
+        y+=height+12.0*s;
+    }
+    for (id,name,issue) in unavailable_failures {
+        // This is the last exact failure receipt, not a current volume or
+        // verification result. No focusable retry or hidden action is added.
+        let p=ui.painter();
+        let status=format!("{}: {} · {}", t!("Verification failed"),issue.label(),t!("Verification unavailable"));
+        let g=p.layout(status,w::font(14.0*s),SpPalette::AMBER,(width-24.0*s).max(1.0));
+        let height=(68.0*s).max(38.0*s+g.size().y+12.0*s);
+        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
+        p.rect_filled(box_rect,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
+        let title=if name.trim().is_empty(){format!("#{id}")}else{name};
+        paint::line(p,pos2(left+12.0*s,y+19.0*s),Align2::LEFT_CENTER,&title,
+            w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,(width-24.0*s).max(1.0));
+        p.galley(pos2(left+12.0*s,y+34.0*s),g,SpPalette::AMBER);
+        y+=height+12.0*s;
     }
     (y+10.0*s,focus_ids,false)
 }
@@ -16787,6 +16954,18 @@ fn store_details_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, 
     500.0 * f.s
 }
 
+// A confirmed offline exclusion deserves its own explanation, with no
+// override or data read. Unknown access is not evidence of a restriction.
+enum OfflineStoreDetail<T> { Hidden, Cached(T), Unavailable }
+
+fn offline_store_detail<T>(visible: Option<bool>, cached: impl FnOnce() -> Option<T>) -> OfflineStoreDetail<T> {
+    match visible {
+        Some(false) => OfflineStoreDetail::Hidden,
+        Some(true) => cached().map_or(OfflineStoreDetail::Unavailable, OfflineStoreDetail::Cached),
+        None => OfflineStoreDetail::Unavailable,
+    }
+}
+
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
     restore_store_origin(bp, &f.app.state);
@@ -16795,9 +16974,16 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     if !f.app.state.online() {
         // Cached text only; neither art, trailer/reviews nor mutating controls
         // may mint a worker or imply a current license in an offline visit.
-        let cached = with_store(f.app, f.actions, |store, cx| store.big_picture_details(cx, id))
-            .flatten().and_then(Result::ok);
-        if let Some(details) = cached {
+        let detail = with_store(f.app, f.actions, |store, cx| {
+            let visible = store.big_picture_access(cx, id).and_then(Result::ok);
+            offline_store_detail(visible, || store.big_picture_details(cx, id).and_then(Result::ok))
+        }).unwrap_or(OfflineStoreDetail::Unavailable);
+        if let OfflineStoreDetail::Hidden = detail {
+            store_status_readout(ui, f, top, icons::LOCK, t!("Mature content"),
+                t!("This game contains content you chose to hide in your store preferences."));
+            return 500.0 * s;
+        }
+        if let OfflineStoreDetail::Cached(details) = detail {
             let left = f.view.left() + f.pad;
             let width = (f.view.width() - f.pad * 2.0).max(1.0);
             let p = ui.painter();
@@ -20945,6 +21131,7 @@ fn re5_failed_copy_update(
 ) -> Option<usize> {
     if d.phase != model::DownloadPhase::Failed
         || d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result)
+        || d.error.as_deref().and_then(super::settings::StorageIssue::from_receipt).is_some()
     { return None; }
     let dir = d.install_dir.as_deref().filter(|dir| !dir.as_os_str().is_empty())?;
     let mut games = games.iter().filter(|g| g.app_id == d.app_id && g.install_dir.as_path() == dir);
@@ -21687,6 +21874,11 @@ fn steam_downloads(
                 let text = match &r.reason {
                     Reason::Paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
                     Reason::ReleaseChanged => re5_held_summaries(i18n::language()).0.to_owned(),
+                    Reason::Storage(raw) => super::settings::StorageIssue::from_receipt(raw)
+                        .map_or_else(|| held_ui::hold_reason(&r.reason), |issue| format!("{}: {}", t!("Storage"), issue.label())),
+                    Reason::PausedFailure(Some(raw)) => super::settings::StorageIssue::from_receipt(raw)
+                        .map_or_else(|| held_ui::hold_reason(&r.reason), |issue|
+                            format!("{} · {}: {}", t!("Download failed while paused. Review before resuming."), t!("Storage"), issue.label())),
                     reason => held_ui::hold_reason(reason),
                 };
                 (text, failure && !canceled)
@@ -21753,7 +21945,21 @@ fn steam_downloads(
             updates.iter().map(|(id, ..)| lib.download_update_mode(cx.state.steam_id, *id)).collect()
         }).unwrap_or_default()
     };
+    // The terminal AppID cache alone does not identify a job. Query the
+    // existing retained per-app receipts once; a new worker, queued or held
+    // task never inherits an old result or recovery contact.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let terminal_receipts: std::collections::HashMap<_, _> = with_downloads(f.app,f.actions, |dl,cx| {
+        completed.iter().filter_map(|d| download_queue::current_terminal_receipt(cx.state,d,
+            dl.native_queue_terminal_result(cx.state,d.app_id)).map(|r| (d.app_id,r))).collect()
+    }).unwrap_or_default();
     let failed_copy_updates: std::collections::HashMap<_, _> = completed.iter()
+        .filter(|d| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { terminal_receipts.get(&d.app_id).is_some_and(|r| r.outcome == crate::builtin::downloads::NativeTransferOutcome::Failed) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { let _ = d; true }
+        })
         .filter_map(|d| re5_failed_copy_update(d, &f.app.local.games, updates).map(|idx| (d.app_id, idx)))
         .collect();
     for (i, (id, name, size, path, _required)) in updates.iter().enumerate() {
@@ -21782,20 +21988,40 @@ fn steam_downloads(
     }
     for d in completed {
         let id = d.app_id;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let Some(receipt) = terminal_receipts.get(&id).copied() else { continue; };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (failed,canceled) = (
+            receipt.outcome != crate::builtin::downloads::NativeTransferOutcome::Completed,
+            receipt.outcome == crate::builtin::downloads::NativeTransferOutcome::Cancelled,
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let canceled = failed && d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result);
+        let issue = (failed && !canceled).then(|| d.error.as_deref()
+            .and_then(super::settings::StorageIssue::from_receipt)).flatten();
         let meta = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
         let update = failed_copy_updates.get(&id).copied();
         let key = Id::unique(("bp-re5-dl-result", owner, id, update.map(|idx| (update_view, idx, update_armed))));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let key = download_queue::result_task_key(key,receipt,issue,d);
         let mut row = Re5DownloadRow::new(key, Some(id), re5_download_title(f, id), meta);
         row.right_status = if failed {
             let err_text = if canceled {
                 t!("Download canceled.").to_owned()
+            } else if let Some(issue) = issue {
+                format!("{}: {}", t!("Storage"), issue.label())
             } else if let Some(message) = d.error.as_deref().filter(|m| !m.trim().is_empty()) {
-                crate::builtin::downloads::format_download_error(message)
+                if crate::builtin::downloads::cancelled_result(message) {
+                    t!("The last download did not finish.").to_owned()
+                } else { crate::builtin::downloads::format_download_error(message) }
             } else {
                 i18n::steam_loc_or("#DisplayStatus_DownloadFailed", t!("Failed"))
             };
+            // A narrow/high-scale row can elide the numeric space detail.
+            // The existing options sheet keeps the full reason accessible.
+            if issue.is_some() { row.detail = Some(err_text.clone()); }
             Re5DownloadRightStatus::Text { text: err_text, error: true }
         } else if let Some(when) = re5_download_completion_time(&f.app.local.games, d) {
             Re5DownloadRightStatus::Text {
@@ -21806,12 +22032,21 @@ fn steam_downloads(
             Re5DownloadRightStatus::None
         };
         row.icon = if failed { ssv::DownloadActionIcon::Inspect } else { ssv::DownloadActionIcon::Play };
-        let manage = failed && !canceled && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
+        // A historical storage failure has no retained original mount
+        // capability. Only the real held card can Review location; here
+        // Game details is a non-mutating route, never a fabricated Retry.
+        let manage = failed && !canceled && issue.is_none() && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
+            && !super::manage::local_storage_worker_active(&f.app.state,id)
             && !is_soundtrack_app(&f.app.state, &f.app.local, id);
         if manage { row.option(Re5DownloadAction::Manage(id), &i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))); }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
-            else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Downloads_GoToGame_Tooltip", t!("Game details"))) });
+        // A known storage failure uses the existing in-place options/reason
+        // sheet on A; Game details stays an explicit non-mutating menu row.
+        // A held request with its original volume can still Review location.
+        if issue.is_none() {
+            row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
+                else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Downloads_GoToGame_Tooltip", t!("Game details"))) });
+        }
         if let Some(i) = update {
             // Never reconstruct the failed request from history. Expose only the
             // identified live update, through the same account/volume/view gate.
@@ -23379,6 +23614,14 @@ mod re5_download_tests {
         assert_eq!(re5_failed_copy_update(&failed, &[game.clone(), game.clone()], &[update(5, "one")]), None);
         failed.error = Some("Download cancelled.".into());
         assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
+        // Even an otherwise unique currently visible update cannot become the
+        // original request's storage recovery capability.
+        for error in ["No space available on the selected drive",
+            "The selected library is unavailable",
+            "Insufficient space: need 1024 bytes, 1 available"] {
+            failed.error = Some(error.into());
+            assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
+        }
         failed.error = None;
         failed.install_dir = None;
         assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
@@ -23681,6 +23924,33 @@ mod re5_download_tests {
         row.option(Re5DownloadAction::Manage(18), "Confirm and queue");
         let reset = Re5DownloadReview::current(Some(review), menu, text, &row, layout);
         assert_eq!((reset.page, reset.shown_frame), (0, None));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_download_space_held_review_keeps_original_task_and_back_focus() {
+        use client::download::held::Action;
+        let visit=7;
+        let key=re5_held_row_key(12,visit,1);
+        let row=||Re5DownloadRow::new(key,Some(17),"Fixture".into(),String::new());
+        let reason=super::super::settings::StorageIssue::Full.label();
+        let (mut jobs,mut policies)=(Vec::new(),Vec::new());
+        re5_push_held_card(&mut jobs,&mut policies,row(),Some((reason,true)),true,30,
+            [(Action::Review,"Review location"),(Action::AskRemove,"Remove task")]);
+        assert!(jobs[0].primary.is_none());
+        assert!(re5_held_menu_command(Some(&jobs[0]),30,Action::Review,visit,visit).is_some());
+        assert!(re5_held_menu_command(Some(&jobs[0]),30,Action::Confirm,visit,visit).is_none());
+        let mut reviewed=Vec::new();
+        re5_push_held_card(&mut reviewed,&mut policies,row(),Some(("review".into(),false)),false,31,
+            [(Action::Back,"Back"),(Action::Confirm,"Confirm and queue")]);
+        assert_eq!(reviewed[0].key,key);
+        assert!(re5_held_menu_command(Some(&reviewed[0]),30,Action::Confirm,visit,visit).is_none());
+        assert!(re5_held_menu_command(Some(&reviewed[0]),31,Action::Confirm,visit,visit+1).is_none());
+        assert!(re5_held_menu_command(Some(&reviewed[0]),31,Action::Back,visit,visit).is_some());
+        let menu=Re5DownloadMenu {target:key,opened:100,last_seen:100};
+        let (remaining,focus,action)=re5_download_menu_transition(key,menu,101,Re5DownloadMenuOutcome::Close,None);
+        assert!(remaining.is_none() && action.is_none());
+        assert_eq!(focus,Some(key));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

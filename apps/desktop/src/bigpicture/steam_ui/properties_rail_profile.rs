@@ -6,6 +6,22 @@ pub(crate) enum RailProfile {
     OdinWide,
 }
 
+/// Keep the reference D01 sheet when all captions and targets fit. Its rows
+/// have a fixed height and center on focus; a clipped edge is not a choice.
+pub(super) fn controller_picker_reflow(view: [f32; 2], scale: f32, row_height: f32,
+    widest_label: f32, rows_including_cancel: usize, text_percent: u8) -> bool {
+    let [width, height] = view;
+    if text_percent > 100 || ![width, height, scale, row_height].into_iter()
+        .all(|n| n.is_finite() && n > 0.0) || !widest_label.is_finite() {
+        return true;
+    }
+    // Same 14 CSS px side pads, 22 px checked-value space, and separator
+    // as paint_properties_d01_dropdown. Account for the full final Cancel.
+    let label_width = (420.0 * scale).min(width - 32.0 * scale) - 50.0 * scale;
+    let stack = row_height * rows_including_cancel as f32 + (2.0 * scale).max(1.0);
+    widest_label > label_width || stack > height - 30.0 * scale
+}
+
 impl RailProfile {
     /// `interface` is present only on an uncovered, verified Odin detail route.
     /// Use the full screen for aspect, and the actual body for usable room.
@@ -251,6 +267,17 @@ mod tests {
         }
         let a = super::WideBody { top: 0.0, unit: 0.5 };
         assert_eq!(a.version_height(0, 44.0), 44.0);
+    }
+
+    #[test]
+    fn w52_controller_picker_uses_reference_when_it_fits_and_scrollable_when_it_does_not() {
+        use super::controller_picker_reflow as reflow;
+        assert!(!reflow([1280.0, 720.0], 1.0, 48.0, 180.0, 4, 100));
+        assert!(reflow([1280.0, 720.0], 1.0, 48.0, 400.0, 4, 100));
+        assert!(reflow([1280.0, 720.0], 1.0, 48.0, 180.0, 4, 150));
+        assert!(reflow([800.0, 235.0], 1.5, 72.0, 180.0, 4, 100));
+        assert!(reflow([240.0, 720.0], 1.5, 72.0, 150.0, 4, 100));
+        assert!(reflow([f32::NAN, 720.0], 1.0, 48.0, 90.0, 4, 100));
     }
 
     #[test]

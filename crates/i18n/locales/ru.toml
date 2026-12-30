@@ -7471,7 +7471,7 @@
 "Game audio authorization unavailable" = "Разрешение на запись звука игры недоступно"
 "Game audio recording failed" = "Не удалось записать звук игры"
 "No first approved recording frame" = "Не получен первый разрешённый кадр записи"
-"Waiting for the approved game stream" = "Ожидание разрешённого игрового потока"
+"Waiting for the approved game stream" = "Ожидание разрешённого видеопотока игры"
 "Recording source unavailable" = "Источник записи недоступен"
 "Recording storage limit reached" = "Достигнут лимит хранилища записей"
 "Replay capture ended unsuccessfully" = "Запись повтора завершилась с ошибкой"
@@ -7693,3 +7693,6 @@
 "Analog deadzone start" = "Начало аналоговой мёртвой зоны"
 "Restore both trigger outputs" = "Восстановить оба выхода курков"
 "Swap triggers" = "Поменять курки местами"
+
+# M21C runtime views
+"Swap Quick Chat Options" = "Поменять местами варианты быстрых сообщений"

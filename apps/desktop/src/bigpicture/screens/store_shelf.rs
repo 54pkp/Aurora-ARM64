@@ -43,17 +43,112 @@ pub(super) fn opener(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,y:&mut f32,
     bp.page()==Page::StoreShelf(kind,visit)
 }
 
+// Detail navigation remembers only the painted id, not a Store capability or
+// cached product. The Store still owns every visibility and action decision.
+#[derive(Clone, Copy)]
+struct ShelfReturn { kind: NativeShelf, visit: u64, row: Id }
+
+impl ShelfReturn {
+    fn same_visit(self, kind: NativeShelf, visit: u64) -> bool {
+        self.kind == kind && self.visit == visit
+    }
+
+    fn destination(self, kind: NativeShelf, visit: u64, focus: Option<Id>,
+        still_visible: impl FnOnce(Id) -> bool, fallback: Id) -> Option<Id>
+    {
+        if !self.same_visit(kind, visit) {
+            return None;
+        }
+        match focus {
+            Some(row) if row == self.row => Some(if still_visible(row) { row } else { fallback }),
+            None => Some(fallback),
+            Some(_) => None,
+        }
+    }
+}
+
+fn return_slot(ctx: &egui::Context) -> Id {
+    Id::unique(("native-shelf-detail-return", ctx.viewport_id()))
+}
+
+// A shelf return is only a local focus anchor. Do not retain it across a
+// retired shelf, Family View restriction or loss of the online Store route.
+pub(super) fn retire_detail_return_elsewhere(bp: &BigPicture, ctx: &egui::Context, online: bool) {
+    let slot = return_slot(ctx);
+    ctx.data_mut(|data| {
+        let keep = online && !bp.is_surface_pin_restricted(
+            crate::bigpicture::system::family_pin::RestrictedSurface::Store)
+            && data.get_temp::<Option<ShelfReturn>>(slot).flatten().is_some_and(|anchor|
+                bp.stack.iter().any(|page| matches!(page, Page::StoreShelf(kind, visit)
+                    if anchor.same_visit(*kind, *visit))));
+        if !keep { let _ = data.remove_temp::<Option<ShelfReturn>>(slot); }
+    });
+}
+
+fn control_id(stamp: &NativeShelfStamp, key: &str) -> Id {
+    Id::unique(("native-shelf-control", stamp, key))
+}
+
+fn item_id(stamp: &NativeShelfStamp, app: AppId) -> Id {
+    Id::unique(("native-shelf-item", stamp, app))
+}
+
+fn restore_card(bp: &mut BigPicture, ui: &Ui, snap: &NativeShelfPage, kind: NativeShelf, visit: u64) {
+    let slot = return_slot(ui.ctx());
+    let Some(anchor) = ui.ctx().data_mut(|d| d.remove_temp::<Option<ShelfReturn>>(slot)).flatten() else { return; };
+    let visible = |row| matches!(&snap.status, NativeShelfStatus::Ready { items, .. }
+        if items.iter().any(|card| item_id(&snap.stamp, card.item.app_id) == row));
+    if !anchor.same_visit(kind, visit) { return; }
+    // Fence the entire exact return frame even if its original focus was
+    // revoked before paint. Do not transfer the detail's A or trailing up.
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    let Some(target) = anchor.destination(kind, visit, bp.focus.current, visible, control_id(&snap.stamp, "any")) else { return; };
+    if target != anchor.row {
+        bp.focus.redirect_direction(target);
+        bp.preferred = Some(target);
+        ui.ctx().request_repaint();
+    }
+}
+
+// No interactive registration for a missing cursor. Kind::Muted alone still
+// participates in focus navigation and emits a confirmation on pointer up.
+fn navigation_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
+    at: egui::Pos2, label: &str, selected: bool, enabled: bool) -> (Rect, Option<Hit>)
+{
+    if enabled {
+        let (r, hit) = button_with_theme(bp, ui, theme, s, id, at, 0.0, None, label,
+            if selected { Kind::Primary } else { Kind::Secondary }, None);
+        return (r, Some(hit));
+    }
+    let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, false, label, s), 72.0*s));
+    if is_steam_skin(ui.ctx()) {
+        use crate::bigpicture::steam_skin::{SpMetrics, SpPalette, SpTypography};
+        let height = (50.0*s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
+        let face = Rect::from_center_size(slot.center(), vec2(slot.width(), height));
+        let radius = paint::radius(SpMetrics::RADIUS_SM * s);
+        let p = ui.painter();
+        p.rect_filled(face, radius, SpPalette::GREYNEUTRAL_5);
+        p.rect_stroke(face, radius, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+        paint::line(p, face.center(), Align2::CENTER_CENTER, label, w::font_bold(SpTypography::FIELD_LABEL * s),
+            SpPalette::GREYNEUTRAL_10, (face.width() - 20.0*s).max(1.0));
+    } else {
+        let inert = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        paint::pill(ui, theme, slot, None, label, Kind::Muted, &inert, s, None);
+    }
+    (slot, None)
+}
+
 fn control(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,
     x:&mut f32,y:&mut f32,key:&str,label:&str,selected:bool,enabled:bool)->bool {
     let left=f.view.left()+f.pad;
     let right=f.view.right()-f.pad;
     let predicted=paint::pill_width(ui,false,label,f.s);
     if *x>left && *x+predicted>right { *x=left;*y+=76.0*f.s; }
-    let k=Id::unique(("native-shelf-control",&snap.stamp,key));
-    let (rect,hit)=button(bp,ui,f,k,pos2(*x,*y),0.0,None,label,
-        if !enabled{Kind::Muted}else if selected{Kind::Primary}else{Kind::Secondary},None);
+    let (rect,hit)=navigation_button(bp,ui,&f.t,f.s,control_id(&snap.stamp,key),
+        pos2(*x,*y),label,selected,enabled);
     *x=rect.right()+16.0*f.s;
-    enabled && visible_hit(&hit,rect,ui,f)
+    hit.is_some_and(|hit|visible_hit(&hit,rect,ui,f))
 }
 
 fn applied(bp:&mut BigPicture,f:&mut Frame,ui:&Ui,kind:NativeShelf,visit:u64,
@@ -88,6 +183,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     };
+    if allow_start { restore_card(bp,ui,&snap,kind,visit); }
     let mut x=left;
     let mut action=None;
     if control(bp,ui,f,&snap,&mut x,&mut y,"any",t!("Any price"),snap.limit.is_none(),true) {
@@ -147,7 +243,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 let item=&card.item;
                 let row=i/columns;let column=i%columns;
                 let rect=Rect::from_min_size(pos2(left+column as f32*(tile_w+gap),y+row as f32*row_h),vec2(tile_w,tile_h));
-                let key=Id::unique(("native-shelf-item",&snap.stamp,item.app_id));
+                let key=item_id(&snap.stamp,item.app_id);
                 let mut hit=bp.focus.item(ui,key,rect,clip,Place::Page);
                 let opened=visible_hit(&hit,rect,ui,f);
                 // Use the existing safe projection and art/text skin. Only
@@ -162,6 +258,10 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                         cx,&snap.stamp,NativeShelfAction::Open(item.app_id)))==Some(true) {
                     bp.focus.current=Some(key);
                     bp.open(Page::StoreApp(item.app_id),f.now);
+                    if bp.page()==Page::StoreApp(item.app_id) {
+                        let slot=return_slot(ui.ctx());
+                        ui.ctx().data_mut(|d|d.insert_temp(slot,Some(ShelfReturn{kind,visit,row:key})));
+                    }
                     return y-top+row_h*(row+1) as f32;
                 }
             }
@@ -169,4 +269,94 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         },
     }
     y-top+22.0*s
+}
+
+#[cfg(test)]
+mod family_store_nav_tests {
+    use super::*;
+
+    #[test]
+    fn w52_shelf_detail_return_preserves_only_current_row_and_origin() {
+        let mut bp = BigPicture::default();
+        bp.switch_tab(Tab::Store, 1.0, true);
+        let opener = Id::new("fixture see all");
+        bp.focus.current = Some(opener);
+        let kind = NativeShelf::Specials;
+        let visit = bp.page_focus_epoch.wrapping_add(1);
+        let page = Page::StoreShelf(kind, visit);
+        bp.open(page.clone(), 2.0);
+        let row = Id::new(("fixture stamp", 17));
+        let fallback = Id::new(("next fixture stamp", "any"));
+        let anchor = ShelfReturn { kind, visit, row };
+        bp.focus.current = Some(row);
+        bp.open(Page::StoreApp(17), 3.0);
+        bp.back(4.0);
+        assert_eq!(bp.page(), page);
+        assert_eq!(anchor.destination(kind, visit, bp.focus.current, |id| id == row, fallback), Some(row));
+        assert_eq!(anchor.destination(kind, visit, bp.focus.current, |_| false, fallback), Some(fallback));
+        assert_eq!(anchor.destination(kind, visit + 1, bp.focus.current, |_| true, fallback), None);
+        assert_eq!(anchor.destination(kind, visit, None, |_| panic!("old row must not be read"), fallback), Some(fallback));
+        assert_eq!(anchor.destination(kind, visit, Some(opener), |_| true, fallback), None);
+        bp.back(5.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Store));
+        assert_eq!(bp.focus.current, Some(opener));
+    }
+
+    #[test]
+    fn w52_shelf_return_ticket_drops_when_online_route_is_retired() {
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let key = return_slot(&ctx);
+        let kind = NativeShelf::Specials;
+        let visit = 19;
+        let ticket = ShelfReturn { kind, visit, row: Id::new("synthetic row") };
+        bp.stack.push(Page::StoreShelf(kind, visit));
+        ctx.data_mut(|data| data.insert_temp(key, Some(ticket)));
+        retire_detail_return_elsewhere(&bp, &ctx, true);
+        assert!(ctx.data(|data| data.get_temp::<Option<ShelfReturn>>(key).flatten()).is_some());
+        retire_detail_return_elsewhere(&bp, &ctx, false);
+        assert!(ctx.data(|data| data.get_temp::<Option<ShelfReturn>>(key).flatten()).is_none());
+        ctx.data_mut(|data| data.insert_temp(key, Some(ticket)));
+        let _ = bp.stack.pop();
+        retire_detail_return_elsewhere(&bp, &ctx, true);
+        assert!(ctx.data(|data| data.get_temp::<Option<ShelfReturn>>(key).flatten()).is_none());
+
+        use crate::bigpicture::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+        bp.stack.push(Page::StoreShelf(kind, visit));
+        let code = PinCode::from_digits("1234").expect("synthetic fixture PIN");
+        bp.pin_controller = Some(PinLockController::from_record(
+            PinLockRecord::with_salt(&code, "abcdef0123456789", LockScreenPolicy::default())));
+        ctx.data_mut(|data| data.insert_temp(key, Some(ticket)));
+        retire_detail_return_elsewhere(&bp, &ctx, true);
+        assert!(ctx.data(|data| data.get_temp::<Option<ShelfReturn>>(key).flatten()).is_none());
+    }
+
+    #[test]
+    fn w52_shelf_unavailable_paging_does_not_capture_a_or_page_entry() {
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let old = Id::new("fixture previous"); let live = Id::new("fixture next");
+            let t = ui::Theme::default();
+            bp.focus.current = Some(old);
+            bp.focus.begin(ui, None, true);
+            let (slot, hit) = navigation_button(&mut bp, ui, &t, 1.0, old, pos2(8.0,8.0), "Previous", false, false);
+            assert!(slot.is_positive() && hit.is_none());
+            assert!(bp.focus.controller_press_on(old));
+            bp.focus.take_press();
+            let (next, hit) = navigation_button(&mut bp, ui, &t, 1.0, live, pos2(slot.right()+8.0,8.0), "Next", false, true);
+            assert!(next.is_positive() && hit.is_some());
+            bp.focus.end_drawer_entry(&[old, live], Id::new("fixture rail"));
+            assert_eq!(bp.focus.current, Some(live));
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn w52_offline_store_explains_confirmed_filter_without_reading_hidden_or_unknown_data() {
+        assert!(matches!(offline_store_detail::<()>(Some(false), || panic!("no read")), OfflineStoreDetail::Hidden));
+        assert!(matches!(offline_store_detail::<()>(None, || panic!("no read")), OfflineStoreDetail::Unavailable));
+        assert!(matches!(offline_store_detail(Some(true), || Some(17)), OfflineStoreDetail::Cached(17)));
+        assert!(matches!(offline_store_detail::<()>(Some(true), || None), OfflineStoreDetail::Unavailable));
+    }
 }

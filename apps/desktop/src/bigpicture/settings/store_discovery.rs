@@ -405,7 +405,13 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
 }
 
 pub(super) fn root_rows(bp:&BigPicture,f:&Frame<'_>)->Vec<Row>{
-    let Some(scope)=Scope::capture(bp,f) else {return vec![info(t!("Store preferences"),t!("Unavailable"))];};
+    let Some(scope)=Scope::capture(bp,f) else {
+        let reason = if bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store) {
+            t!("Restricted by Family View PIN")
+        } else { t!("Unavailable") };
+        return vec![info(t!("Store preferences"),reason)];
+    };
     Pane::ALL.into_iter().map(|pane| {
         let key=scope.root_key(pane);
         // Preserve all content in the narrow generic fallback. The native

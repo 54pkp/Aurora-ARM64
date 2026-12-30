@@ -7354,7 +7354,7 @@
 "Game audio authorization unavailable" = "Autorización de audio del juego no disponible"
 "Game audio recording failed" = "No se pudo grabar el audio del juego"
 "No first approved recording frame" = "Sin primer fotograma de captura autorizado"
-"Waiting for the approved game stream" = "Esperando la transmisión autorizada del juego"
+"Waiting for the approved game stream" = "Esperando el flujo de vídeo del juego autorizado"
 "Recording source unavailable" = "Fuente de grabación no disponible"
 "Recording storage limit reached" = "Límite de almacenamiento de grabaciones alcanzado"
 "Replay capture ended unsuccessfully" = "La captura de repetición terminó con error"
@@ -7576,3 +7576,6 @@
 "Analog deadzone start" = "Inicio de la zona muerta analógica"
 "Restore both trigger outputs" = "Restaurar ambas salidas de gatillo"
 "Swap triggers" = "Intercambiar gatillos"
+
+# M21C runtime views
+"Swap Quick Chat Options" = "Intercambiar opciones de chat rápido"
