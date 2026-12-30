@@ -7282,6 +7282,14 @@ fn show_with_geometry(
             viewport: ui.ctx().viewport_id(), online: f.app.state.online(),
         });
     drawer.report.observe_discussions(discussions_visit);
+    let group_entry_scope=discussions_visit.and_then(|mut visit| {
+        visit.owner=report_scope.filter(|scope|scope.login!=0).map(|scope|(scope.account,scope.login));
+        visit.page=bp.page_focus_epoch.checked_add(1)?;
+        visit.owner?;
+        Some(help_discussions::EntryScope {visit,connection:f.app.state.connection_attempt_floor,
+            wake:wake_epoch,game:f.app.state.playing,playing_revision:f.app.state.playing_revision,
+            game_instance,language:client::hub::big_picture_topics::Language::from_steam(i18n::language().steam_name())?})
+    });
     if let Some(draft) = restore_report { drawer.report.restore_draft(draft); }
 
 
@@ -7520,6 +7528,10 @@ fn show_with_geometry(
                 &f.app.state, &f.app.client, &f.app._rt);
             None
         } else if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+            let group_entry=group_entry_scope.filter(|_|!input.help_back&&!input.block_activate
+                && input.dir.is_none()&&!manual_scroll).map(|entry|(entry,!input.press
+                && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape))));
             draw_scoped_help_report(
                 &mut rows,
                 gap12,
@@ -7527,6 +7539,7 @@ fn show_with_geometry(
                 logged_in,
                 modal_clear && !animating && !body_input_blocked && focused && !close && !f.app.exiting,
                 input.help_back,
+                group_entry,
             )
         } else {
             let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f, pad_mode);
@@ -7830,6 +7843,10 @@ fn show_with_geometry(
                 let lobby_resume_clear=!f.app.resume.as_ref().is_some_and(|manager| manager.has_pending());
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let lobby_resume_clear=false;
+                let lobby_visit=lobby_invites::Visit {
+                    drawer:drawer.instance,visit:drawer.visit,page:bp.page_focus_epoch,
+                    login,game_instance,wake:wake_epoch,viewport:rows.ui.ctx().viewport_id(),
+                };
                 let lobby_scope=if native_odin && steam_skin && drawer_surface && source_active
                     && active && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
                     && rows.ui.opacity()>=0.99 && !rows.ui.is_sizing_pass()
@@ -7840,10 +7857,7 @@ fn show_with_geometry(
                     && std::env::var("AURORA_ISOLATED_PROBE").as_deref()!=Ok("1")
                     && let super::Playback::Steam(app)=bp.playback
                 {
-                    lobby_invites::Scope::from_state(&f.app.state,app,lobby_invites::Visit {
-                        drawer:drawer.instance,visit:drawer.visit,page:bp.page_focus_epoch,
-                        login,game_instance,wake:wake_epoch,viewport:rows.ui.ctx().viewport_id(),
-                    })
+                    lobby_invites::Scope::from_state(&f.app.state,app,lobby_visit)
                 }else{None};
                 let candidates=if lobby_scope.is_some() {
                     lobby_invite_candidates(&f.app.state,&f.app.prefs)
@@ -7856,8 +7870,9 @@ fn show_with_geometry(
                         && !i.pointer.any_pressed() && !i.pointer.any_released()
                         && !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space));
                 let (lobby_owns,nav)=drawer.friend_cache.lobby.show(&mut rows,&f.app.state,
-                    &f.app.client,lobby_scope,&candidates,&game,section.scroll.pos,
-                    !input.block_activate && !manual_scroll && !repeat_confirm && !input.lobby_back,neutral);
+                    &f.app.client,lobby_visit,lobby_scope,&candidates,&game,section.scroll.pos,
+                    !input.block_activate && !manual_scroll && !repeat_confirm && !input.lobby_back
+                        && input.dir.is_none(),neutral);
                 if let Some(nav)=nav {
                     rows.focus.take_press();
                     rows.focus.retire_drawer_pointer_for_repaint();
@@ -8233,13 +8248,17 @@ fn show_with_geometry(
             let origin = help_discussions::reader::Position {
                 focus: qa_id("help-report-discussions"), scroll: section.scroll.pos, manual: true,
             };
-            drawer.group_visit.open(origin);
-            drawer.tab_motion = QamTabMotion::default();
-            enter_help_view(section, drawer.group_visit.focus());
-            // The reader's own new-geometry neutral gate prevents carrying
-            // the original open edge into Load. No cross-tab body fence.
-            play_sound(ui.ctx(), bp, f, Cue::Confirm);
-            ui.ctx().request_repaint();
+            if let Some(entry)=group_entry_scope {
+                drawer.group_visit.open_scoped(origin,entry);
+                drawer.tab_motion = QamTabMotion::default();
+                enter_help_view(section, drawer.group_visit.focus());
+                section.focus.take_press();
+                section.focus.retire_drawer_pointer_for_repaint();
+                // Both origin stamp and reader neutral gate prevent carrying
+                // the entry edge into a new game, row, or Load.
+                play_sound(ui.ctx(), bp, f, Cue::Confirm);
+                ui.ctx().request_repaint();
+            }
         } else {
         let leaving_report = nav == HelpNav::Back
             && matches!(&drawer.help_visit, HelpVisit::Report { .. });
@@ -18077,6 +18096,7 @@ fn draw_scoped_help_report(
     logged_in: bool,
     foreground: bool,
     pending_back: bool,
+    discussion_entry: Option<(help_discussions::EntryScope,bool)>,
 ) -> Option<HelpNav> {
     use help_report::Stage;
     let before = rows.active;
@@ -18117,8 +18137,17 @@ fn draw_scoped_help_report(
     match stage {
         Stage::Home => {
             copy = draw_link(rows, report, "help-report-copy");
+            let start=rows.y;
             let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), report.scope().is_some());
-            open_discussions = accepted && full;
+            let gap=style.map_or(20.0*rows.s,|s|s.px(30.0));
+            let rect=Rect::from_min_max(pos2(rows.span.min,start),pos2(rows.span.max,rows.y-gap));
+            let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
+                ||i.pointer.any_released(),i.pointer.any_released()));
+            let focused=rows.focus.current==Some(qa_id("help-report-discussions"));
+            let live=rows.active&&full&&!(released&&!accepted);
+            open_discussions=help_discussions::present_entry(rows.ui.ctx(),
+                discussion_entry.map(|(scope,_)|scope),live.then_some(rect),
+                focused,pointer,neutral&&discussion_entry.is_some_and(|(_,ready)|ready),accepted&&full);
             if report.scope().is_some() {
                 draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
                 if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
@@ -18162,7 +18191,13 @@ fn draw_scoped_help_report(
             }
         }
     }
+    if stage!=Stage::Home {
+        help_discussions::present_entry(rows.ui.ctx(),None,None,false,false,false,false);
+    }
     let clicked_back = action(rows, "help-detail-back", t!("Back"), !report.owns_input()).0;
+    if pending_back || clicked_back || report.stage!=stage || copy.is_some() {
+        help_discussions::present_entry(rows.ui.ctx(),None,None,false,false,false,false);
+    }
     rows.active = before;
     if pending_back || clicked_back {
         // B wins over a simultaneous copy/edit action; no CopyText output.
@@ -18230,7 +18265,7 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
                     span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
                     active: true, place: Place::Page, open_style: true,
                 };
-                returned = draw_scoped_help_report(&mut rows, None, report, true, true, pending_back);
+                returned = draw_scoped_help_report(&mut rows, None, report, true, true, pending_back, None);
                 if !pending_back {
                     let (action, place) = rows.focus.focused().expect("the live Review action");
                     assert_eq!(place, Place::Page);
@@ -18313,7 +18348,7 @@ fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
                 span:Rangef::new(40.0,420.0), y:30.0, s:1.495*1.5,
                 active:true, place:Place::Page, open_style:true,
             };
-            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back);
+            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back,None);
             if !back {
                 let (rect,place)=rows.focus.focused().expect("visible fixed link action");
                 assert_eq!(place,Place::Page);

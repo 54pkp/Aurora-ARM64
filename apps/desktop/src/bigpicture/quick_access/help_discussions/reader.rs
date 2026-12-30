@@ -81,6 +81,8 @@ impl Position {
         state.scroll.target = self.scroll;
         state.focus.current = Some(self.focus);
         state.focus.by_pointer = false;
+        state.focus.take_press();
+        state.focus.retire_drawer_pointer_for_repaint();
         state.steam_manual_row = self.manual.then_some(self.focus);
     }
 }
@@ -116,12 +118,13 @@ struct Painted { action: Action, rect: Rect }
 struct Presented {
     last: Option<u64>,
     revision: u64,
+    focus: Option<Action>,
     armed: Vec<Painted>,
 }
 impl Presented {
     fn retire(&mut self) { *self = Self::default(); }
     fn accept(&mut self, frame: u64, revision: u64, visible: bool, neutral: bool,
-        current: &[Painted], activated: Option<Action>) -> Option<Action> {
+        current: &[Painted], activated: Option<Action>, focus: Option<Action>, pointer:bool) -> Option<Action> {
         if !visible {
             self.retire();
             return None;
@@ -132,15 +135,20 @@ impl Presented {
         }
         self.revision = revision;
         self.last = Some(frame);
+        let stable_focus=self.focus==focus;
+        self.focus=focus;
         // Scroll/reflow/clip changes invalidate the exact old presented row.
         self.armed.retain(|old| current.contains(old));
         if neutral {
-            // A real separate neutral frame is required for every new input.
-            self.armed = current.to_vec();
+            self.armed = if activated.is_none(){current.to_vec()}else{Vec::new()};
             return None;
         }
-        let hit = activated.filter(|key| self.armed.iter().any(|old| old.action == *key));
-        if hit.is_some() { self.armed.clear(); }
+        if !pointer&&!stable_focus {self.armed.clear();}
+        let hit=activated.filter(|key|self.armed.iter().any(|old|old.action==*key)
+            && (pointer||(stable_focus&&focus==Some(*key))));
+        // Even a wrong/stale hit must not leave the preceding neutral proof
+        // for a subsequently focused different row.
+        if activated.is_some() {self.armed.clear();}
         hit
     }
 }
@@ -341,7 +349,12 @@ impl View {
         });
         let (painted, activated) = draw_body(self,rows,style,page);
         rows.active = before;
-        let key = self.gate.accept(frame,self.revision,active,neutral,&painted,activated)?;
+        let focus=painted.iter().find(|row|rows.focus.current==Some(self.action_id(row.action)))
+            .map(|row|row.action);
+        let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
+            ||i.pointer.any_released(),i.pointer.any_released()));
+        let admit=active&&rows.focus.last_dir.is_none()&&!(released&&activated.is_none());
+        let key = self.gate.accept(frame,self.revision,admit,neutral,&painted,activated,focus,pointer)?;
         self.accept(key,input.scroll,page)
     }
 }
@@ -569,19 +582,35 @@ mod tests {
         let mut gate=Presented::default();
         let rect=Rect::from_min_size(pos2(10.0,20.0),vec2(200.0,45.0));
         let witness=Painted{action:Action::Load,rect};
-        assert!(gate.accept(1,1,true,false,&[witness],Some(Action::Load)).is_none());
-        assert!(gate.accept(2,1,true,true,&[witness],None).is_none());
-        assert!(gate.accept(2,1,true,false,&[witness],Some(Action::Load)).is_none());
-        assert_eq!(gate.accept(3,1,true,false,&[witness],Some(Action::Load)),Some(Action::Load));
-        assert!(gate.accept(4,1,true,false,&[witness],Some(Action::Load)).is_none());
-        gate.accept(5,1,true,true,&[witness],None);
+        assert!(gate.accept(1,1,true,false,&[witness],Some(Action::Load),Some(Action::Load),false).is_none());
+        assert!(gate.accept(2,1,true,true,&[witness],None,Some(Action::Load),false).is_none());
+        assert!(gate.accept(2,1,true,false,&[witness],Some(Action::Load),Some(Action::Load),false).is_none());
+        assert_eq!(gate.accept(3,1,true,false,&[witness],Some(Action::Load),Some(Action::Load),false),Some(Action::Load));
+        assert!(gate.accept(4,1,true,false,&[witness],Some(Action::Load),Some(Action::Load),false).is_none());
+        gate.accept(5,1,true,true,&[witness],None,Some(Action::Load),false);
         let moved=Painted{rect:rect.translate(vec2(0.0,7.0)),..witness};
-        assert!(gate.accept(6,1,true,false,&[moved],Some(Action::Load)).is_none());
-        gate.accept(7,1,true,true,&[moved],None);
-        assert!(gate.accept(8,2,true,false,&[moved],Some(Action::Load)).is_none());
-        gate.accept(9,2,true,true,&[moved],None);
-        assert!(gate.accept(10,2,false,false,&[moved],Some(Action::Load)).is_none());
-        assert!(gate.accept(11,2,true,false,&[moved],Some(Action::Load)).is_none());
+        assert!(gate.accept(6,1,true,false,&[moved],Some(Action::Load),Some(Action::Load),false).is_none());
+        gate.accept(7,1,true,true,&[moved],None,Some(Action::Load),false);
+        assert!(gate.accept(8,2,true,false,&[moved],Some(Action::Load),Some(Action::Load),false).is_none());
+        gate.accept(9,2,true,true,&[moved],None,Some(Action::Load),false);
+        assert!(gate.accept(10,2,false,false,&[moved],Some(Action::Load),Some(Action::Load),false).is_none());
+        assert!(gate.accept(11,2,true,false,&[moved],Some(Action::Load),Some(Action::Load),false).is_none());
+    }
+
+    #[test]
+    fn w52_qam_group_view_held_controller_focus_change_and_pointer_retry_need_new_neutral() {
+        let mut gate=Presented::default();
+        let rect=Rect::from_min_size(pos2(0.,0.),vec2(200.,45.));
+        let a=Action::Load;let b=Action::Back;
+        let both=[Painted{action:a,rect},Painted{action:b,rect:rect.translate(vec2(0.,50.))}];
+        assert!(gate.accept(1,1,true,true,&both,None,Some(a),false).is_none());
+        assert!(gate.accept(2,1,true,false,&both,Some(b),Some(b),false).is_none());
+        assert!(gate.accept(3,1,true,false,&both,Some(b),Some(b),false).is_none());
+        assert!(gate.accept(4,1,true,true,&both,None,Some(b),false).is_none());
+        assert_eq!(gate.accept(5,1,true,false,&both,Some(b),Some(b),false),Some(b));
+        assert!(gate.accept(6,1,true,true,&both,None,Some(a),false).is_none());
+        assert_eq!(gate.accept(7,1,true,false,&both,Some(b),Some(b),true),Some(b));
+        assert!(gate.accept(8,1,true,false,&both,Some(a),Some(a),true).is_none());
     }
 
     #[test]
