@@ -3,7 +3,7 @@ use super::{
     RadioError, Target, WifiAp, WifiDisconnectTarget, WifiScanDevice, WifiSnapshot, selectable_bssid,
 };
 use super::super::audio_mixer::{
-    AppAudioStream, WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
+    WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
     parse_wpctl_status, set_card_profile, set_default_source,
 };
 use super::super::net_diag::{
@@ -15,7 +15,9 @@ use super::super::net_diag::{
     parse_nmcli_wifi_scan, validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
-use crate::bigpicture::quick_access::app_volume_target::{Intent, PulsePriority, StreamBackend, execute_pulse, observe_pulse_tracks};
+use crate::bigpicture::quick_access::app_volume_target::{
+    Intent, PulsePriority, execute_pulse, observe_pulse_inventory, resolve_mixer_inventory,
+};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1876,30 +1878,8 @@ impl<E: Executor> Host<E> {
             (source, level, muted, None, reply)
         };
 
-        let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), priority)
-            .unwrap_or_default();
-
-        let mut stream_backend = (!streams.is_empty()).then_some(StreamBackend::ObservedPulseSinkInput);
-        if streams.is_empty()
-            && let Some(snap) = wpctl_snap
-        {
-            stream_backend = Some(StreamBackend::WirePlumberNode);
-            streams = snap
-                .streams
-                .into_iter()
-                .map(|st| AppAudioStream {
-                    app_identity: Default::default(),
-                    stream_id: st.id,
-                    app_name: st.friendly_name,
-                    binary_name: String::new(),
-                    app_id: None,
-                    secure_pid: None,
-                    pulse_receipt: None,
-                    volume_pct: st.volume_pct.unwrap_or(100),
-                    muted: st.muted,
-                })
-                .collect();
-        }
+        let pulse = observe_pulse_inventory(&mut |tool, args| self.exec.command(tool, args), priority);
+        let (streams, stream_backend) = resolve_mixer_inventory(pulse, wpctl_snap);
         let bt_audio_cards = self
             .exec
             .command("pactl", &["list", "cards"])
@@ -4160,4 +4140,95 @@ mod w52_cold_route_tests {
         assert_eq!(observed(&MIX.replace("600", "50"), V6), [None, Some("a-one".into())]);
         assert_eq!(observed(MIX, "[]"), [Some("b-two".into()), None]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_host_read_mixer_snapshot_preserves_four_states_and_mic() {
+    use crate::bigpicture::quick_access::app_volume_target::StreamBackend;
+    struct Fixture {
+        wpctl_status: Option<String>,
+        pactl_info: Option<String>,
+        pactl_inputs: Option<String>,
+        pactl_sinks: Option<String>,
+        proc_stat: Option<String>,
+    }
+    impl Executor for Fixture {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            match (tool, args) {
+                ("wpctl", ["status"]) => self.wpctl_status.clone(),
+                ("wpctl", ["inspect", "@DEFAULT_AUDIO_SOURCE@"]) => Some(
+                    "id 17, type PipeWire:Interface:Node\n    media.class = \"Audio/Source\"\n    node.name = \"alsa_input.synthetic\"\n    node.description = \"Synthetic Mic\"\n    object.serial = \"81\"\n".into()
+                ),
+                ("wpctl", ["get-volume", "17"]) => Some("Volume: 0.65\n".into()),
+                ("pactl", ["info"]) => self.pactl_info.clone(),
+                ("pactl", ["list", "sink-inputs"]) => self.pactl_inputs.clone(),
+                ("pactl", ["list", "sinks"]) => self.pactl_sinks.clone(),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => self.proc_stat.clone(),
+                ("pactl", ["list", "cards"]) => Some(String::new()),
+                _ => None,
+            }
+        }
+    }
+    let wpctl_with_stale = "PipeWire fixture\nAudio\n ├─ Sinks:\n │ * 31. Speaker [vol: 0.50]\n ├─ Sources:\n │ * 17. Synthetic Mic [vol: 0.65]\n └─ Streams:\n   99. Stale Previous Song [vol: 0.80]\nVideo\n";
+    let wpctl_empty = "PipeWire fixture\nAudio\n ├─ Sinks:\n │ * 31. Speaker [vol: 0.50]\n ├─ Sources:\n │ * 17. Synthetic Mic [vol: 0.65]\n └─ Streams:\nVideo\n";
+    let info = "Server Name: PulseAudio (on PipeWire)\nCookie: 0000:0007\n";
+    let sinks = "Sink #9\n\tProperties:\n\t\tobject.serial = \"501\"\n";
+    let live_input = "Sink Input #41\n\tSink: 9\n\tMute: no\n\tVolume: mono: 32768 / 50% / -1 dB\n\tProperties:\n\t\tapplication.name = \"Player\"\n\t\tapplication.process.binary = \"player\"\n\t\tapplication.process.id = \"19\"\n\t\tpipewire.sec.pid = \"19\"\n\t\tobject.serial = \"74\"\n";
+    let stat = "19 (player) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 732 0 0\n";
+
+    // 1. Confirmed empty Pulse wins over a stale WirePlumber stream and preserves mic.
+    let mut host = Host { exec: Fixture {
+        wpctl_status: Some(wpctl_with_stale.into()),
+        pactl_info: Some(info.into()),
+        pactl_inputs: Some(String::new()),
+        pactl_sinks: Some(sinks.into()),
+        proc_stat: Some(stat.into()),
+    }};
+    let confirmed_empty = host.read_mixer_snapshot(None);
+    assert_eq!(confirmed_empty.stream_backend, Some(StreamBackend::ObservedPulseSinkInput));
+    assert!(confirmed_empty.streams.is_empty());
+    assert_eq!(confirmed_empty.mic_volume_pct, Some(65));
+    assert_eq!(confirmed_empty.mic_muted, Some(false));
+
+    // 2. Pulse failure + empty WirePlumber stays Unknown (None), never ConfirmedEmpty.
+    let mut host = Host { exec: Fixture {
+        wpctl_status: Some(wpctl_empty.into()),
+        pactl_info: Some(info.into()),
+        pactl_inputs: None,
+        pactl_sinks: Some(sinks.into()),
+        proc_stat: None,
+    }};
+    let failed = host.read_mixer_snapshot(None);
+    assert_eq!(failed.stream_backend, None);
+    assert!(failed.streams.is_empty());
+    assert_eq!(failed.mic_volume_pct, Some(65));
+
+    // 3. Unparseable Pulse + non-empty WirePlumber yields read-only WirePlumberNode fallback.
+    let mut host = Host { exec: Fixture {
+        wpctl_status: Some(wpctl_with_stale.into()),
+        pactl_info: Some(info.into()),
+        pactl_inputs: Some("Connection failure: Connection refused\n".into()),
+        pactl_sinks: Some(sinks.into()),
+        proc_stat: None,
+    }};
+    let fallback = host.read_mixer_snapshot(None);
+    assert_eq!(fallback.stream_backend, Some(StreamBackend::WirePlumberNode));
+    assert_eq!(fallback.streams.len(), 1);
+    assert!(fallback.streams[0].pulse_receipt.is_none());
+    assert_eq!(fallback.mic_volume_pct, Some(65));
+
+    // 4. Proven live Pulse stream yields ObservedPulseSinkInput with track_owner.
+    let mut host = Host { exec: Fixture {
+        wpctl_status: Some(wpctl_empty.into()),
+        pactl_info: Some(info.into()),
+        pactl_inputs: Some(live_input.into()),
+        pactl_sinks: Some(sinks.into()),
+        proc_stat: Some(stat.into()),
+    }};
+    let live = host.read_mixer_snapshot(None);
+    assert_eq!(live.stream_backend, Some(StreamBackend::ObservedPulseSinkInput));
+    assert_eq!(live.streams.len(), 1);
+    assert!(live.streams[0].pulse_receipt.and_then(|r| r.track_owner).is_some());
+    assert_eq!(live.mic_volume_pct, Some(65));
 }
