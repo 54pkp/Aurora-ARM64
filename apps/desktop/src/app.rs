@@ -1250,6 +1250,10 @@ pub struct Prefs {
     bp_library_sort_demo: bool,
     #[serde(default)]
     bp_library_sort_readback_by_owner: std::collections::BTreeMap<model::SteamId, LibrarySortReadback>,
+    /// Native Library display sort overrides by verified owner and stable view
+    /// identity. Legacy owner-wide Steam mode is still the read-only default.
+    #[serde(default)]
+    bp_library_view_sorts: std::collections::BTreeMap<model::SteamId, std::collections::BTreeMap<String,u8>>,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -2131,6 +2135,18 @@ impl Prefs {
         true
     }
 
+    pub(crate) fn bp_library_view_sort(&self, owner: model::SteamId, view: &str) -> Option<u8> {
+        if self.bp_library_sort_demo || owner == 0 || view.is_empty() { return None; }
+        self.bp_library_view_sorts.get(&owner)?.get(view).copied().filter(|v| *v <= 9)
+    }
+
+    pub(crate) fn set_bp_library_view_sort(&mut self, owner: model::SteamId, view: String, mode: u8) -> bool {
+        if self.bp_library_sort_demo || owner == 0 || view.is_empty() || mode > 9
+            || self.bp_library_view_sort(owner,&view)==Some(mode) { return false; }
+        self.bp_library_view_sorts.entry(owner).or_default().insert(view,mode);
+        true
+    }
+
     /// Owner-local revision, paired with the caller's actual session identity.
     /// Runtime-only: a fresh Prefs instance and fresh projection start together.
     pub(crate) fn bp_library_sort_revision(&self, owner: model::SteamId) -> u64 {
@@ -2323,6 +2339,7 @@ impl Default for Prefs {
             bp_library_sort_revisions: Default::default(),
             bp_library_sort_demo: false,
             bp_library_sort_readback_by_owner: Default::default(),
+            bp_library_view_sorts: Default::default(),
             bp_manage_screenshots_after_game: false,
             bp_screenshot_include_ui: false,
             bp_screenshot_include_ui_owner: 0,
@@ -12402,6 +12419,25 @@ mod tests {
         prefs.bp_library_sort_demo = false;
         assert_eq!(prefs.bp_library_sort_as(other, 12), Some("Other"));
         assert_eq!(prefs.bp_library_sort_revision(other), 1);
+    }
+
+    #[test]
+    fn w52_library_view_sort_demo_and_invalid_values_do_not_touch_saved_owner_view() {
+        let mut prefs=Prefs::default();
+        let (owner,other)=(1001,1002);
+        let key="collection/account-dynamic/fixture";
+        assert!(prefs.set_bp_library_view_sort(owner,key.into(),3));
+        assert_eq!(prefs.bp_library_view_sort(other,key),None);
+        prefs.bp_library_sort_demo=true;
+        assert_eq!(prefs.bp_library_view_sort(owner,key),None);
+        assert!(!prefs.set_bp_library_view_sort(owner,key.into(),0));
+        prefs.bp_library_sort_demo=false;
+        assert_eq!(prefs.bp_library_view_sort(owner,key),Some(3));
+        prefs.bp_library_view_sorts.entry(other).or_default().insert(key.into(),255);
+        assert_eq!(prefs.bp_library_view_sort(other,key),None);
+        assert!(prefs.set_bp_library_view_sort(other,key.into(),2));
+        assert_eq!(prefs.bp_library_view_sort(other,key),Some(2));
+        assert_eq!(prefs.bp_library_view_sort(owner,key),Some(3));
     }
 
     #[test]
