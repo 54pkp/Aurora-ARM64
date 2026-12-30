@@ -147,6 +147,7 @@ pub(super) enum WideSliderKind {
     Brightness,
     TextScale,
     ViewScale,
+    AccessibilityViewScale,
     ColorVibrance,
     ColorTemperature,
     NightWarmth,
@@ -316,7 +317,7 @@ fn w14_text_scale_pointer_may_select_both_neighbors_of_125() {
 pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
     let logical = match kind {
         WideSliderKind::Brightness => 74.0,
-        WideSliderKind::TextScale | WideSliderKind::ViewScale => 92.0,
+        WideSliderKind::TextScale | WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
         WideSliderKind::Keyboard(_) => 64.0,
         WideSliderKind::Magnifier | WideSliderKind::NightTint(..) => 52.0,
@@ -327,7 +328,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
 
 pub(super) fn settings_wide_slider_row_height(kind: WideSliderKind, scale: f32, steam_launcher: bool) -> f32 {
     let base = settings_wide_slider_height(kind, scale);
-    if steam_launcher && matches!(kind, WideSliderKind::TextScale | WideSliderKind::ViewScale) {
+    if steam_launcher && matches!(kind, WideSliderKind::TextScale | WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale) {
         base + 0.9 * primitives::sanitize_scale(scale)
     } else {
         base
@@ -341,13 +342,51 @@ pub(super) fn settings_text_scale_default_marker(card: Rect, field: Rect, scale:
     let s = primitives::sanitize_scale(scale);
     let default = TEXT_SCALE_STEPS.iter()
         .position(|&pct| pct == accessibility::DEFAULT_UI_TEXT_SCALE_PCT)?;
-    let guide = primitives::compute_sp_slider_geometry(field, default as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32, s);
+    settings_scale_marker(card, field, s, default as f32 / (TEXT_SCALE_STEPS.len() - 1) as f32)
+}
+
+fn settings_scale_marker(card: Rect, field: Rect, s: f32, fraction: f32) -> Option<[egui::Pos2; 3]> {
+    let guide = primitives::compute_sp_slider_geometry(field, fraction, s);
     if !guide.track.is_positive() {
         return None;
     }
     let tip = guide.handle_center - vec2(0.0, guide.handle_radius + 0.5 * s);
     let points = [tip + vec2(-6.1 * s, -6.3 * s), tip + vec2(6.1 * s, -6.3 * s), tip];
     points.iter().all(|&point| card.contains(point)).then_some(points)
+}
+
+fn accessibility_view_recommendation(card: Rect, field: Rect, scale: f32) -> Option<[egui::Pos2; 3]> {
+    let s = primitives::sanitize_scale(scale);
+    settings_scale_marker(card, field, s, super::account::view_slider_fraction(super::account::DEFAULT_BP_SCALE))
+}
+
+#[test]
+fn w52_accessibility_view_marker_and_pointer_scope_use_real_shared_detents() {
+    let kind = WideSliderKind::AccessibilityViewScale;
+    let id = Id::unique(("bp-set-row", ACCESSIBILITY, "gen-scale"));
+    let slider = WideSlider { kind, steps: SIZES.len(), enabled: true };
+    assert!(!settings_wide_slider_can_edit(slider, false, None));
+    assert!(!settings_wide_slider_can_edit(slider, false, Some(f32::NAN)));
+    assert!(!settings_wide_slider_can_edit(slider, true, Some(0.2)));
+    assert!(!settings_wide_slider_can_edit(WideSlider { enabled: false, ..slider }, false, Some(0.2)));
+    let key = |visit, fraction| wide_slider_pointer_id(id, kind, visit, fraction);
+    assert_ne!(key(7, Some(0.2)), key(8, Some(0.2)));
+    assert_ne!(key(7, Some(0.2)), key(7, Some(0.4)));
+    assert_ne!(key(7, Some(0.2)), key(7, None));
+    for scale in [1.0, 1.25, 1.42, 1.5] {
+        for width in [180.0, 540.0 * scale] {
+            let card = Rect::from_min_size(pos2(20., 20.),
+                vec2(width, settings_wide_slider_row_height(kind, scale, true)));
+            let field = settings_wide_slider_track(card, kind, scale).0;
+            assert_eq!(field, settings_wide_slider_track(card, WideSliderKind::ViewScale, scale).0);
+            let marker = accessibility_view_recommendation(card, field, scale).unwrap();
+            let expected = primitives::compute_sp_slider_geometry(field,
+                super::account::view_slider_fraction(super::account::DEFAULT_BP_SCALE), scale);
+            assert!(marker.into_iter().all(|p| card.contains(p)));
+            assert!((marker[2].x - expected.handle_center.x).abs() < 1e-3);
+            assert!(marker[2].y < expected.handle_center.y);
+        }
+    }
 }
 
 pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale: f32) -> (Rect, bool) {
@@ -392,6 +431,10 @@ pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, f
         return slider.enabled && !overlay && slider.steps==kind.steps().len()
             && fraction.is_some_and(|v|(0.0..=1.0).contains(&v));
     }
+    if slider.kind == WideSliderKind::AccessibilityViewScale {
+        return slider.enabled && !overlay && slider.steps == SIZES.len()
+            && fraction.is_some_and(|v| (0.0..=1.0).contains(&v));
+    }
     slider.enabled && !overlay && (!matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::NightWarmth)
         || fraction.is_some_and(|v| v.is_finite()))
 }
@@ -408,7 +451,7 @@ fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Op
     if let WideSliderKind::NightTint(revision, wake) = kind {
         return range.with((visit, revision, wake));
     }
-    if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::Magnifier) {
+    if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale | WideSliderKind::Magnifier) {
         range.with((visit, fraction.map(f32::to_bits)))
     } else { range }
 }
@@ -585,6 +628,10 @@ fn paint_settings_wide_slider_with_focus(
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
+    // Same pointer/dpad detents as Display, but only Accessibility owns
+    // the reference recommendation. Its paint never changes either setting.
+    let accessibility_view = slider.kind == WideSliderKind::AccessibilityViewScale;
+    let slider = if accessibility_view { WideSlider { kind: WideSliderKind::ViewScale, ..slider } } else { slider };
     if matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
         return paint_settings_inline_slider(p, rect, slider, fraction, label, value, focused, scale, steam_launcher, motion);
     }
@@ -634,7 +681,7 @@ fn paint_settings_wide_slider_with_focus(
     }
     if track.is_positive() {
         if !slider.enabled && (slider.kind == WideSliderKind::Brightness
-            || (slider.kind == WideSliderKind::TextScale && fraction.is_none())) {
+            || ((slider.kind == WideSliderKind::TextScale || accessibility_view) && fraction.is_none())) {
             let geometry = primitives::compute_sp_slider_geometry(track, fraction.unwrap_or(0.0), s);
             if geometry.track.is_positive() {
                 track_p.rect_filled(geometry.track, paint::radius(geometry.track_radius),
@@ -670,6 +717,19 @@ fn paint_settings_wide_slider_with_focus(
     }
     if slider.kind == WideSliderKind::ViewScale {
         let y = rect.bottom() - 11.6 * s;
+        // 100% is the neutral input to Aurora's responsive layout, not a
+        // copied screenshot percentage, the restored size, or the text scale.
+        if steam_launcher && accessibility_view {
+            let baseline = super::account::DEFAULT_BP_SCALE;
+            if let Some(points) = accessibility_view_recommendation(rect, track, s) {
+                p.add(egui::Shape::convex_polygon(points.into(), steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
+                if inner >= 300.0 * s {
+                    let caption = format!("{}: {}%", t!("Recommended"), (baseline * 100.0).round() as u32);
+                    paint::line(&p, pos2(rect.center().x, y), Align2::CENTER_BOTTOM, &caption,
+                        w::font_semibold(10.75 * s), steam_skin_settings::COLOR_TEXT_SECONDARY, inner * 0.55);
+                }
+            }
+        }
         for (align, x, size) in [
             (Align2::LEFT_BOTTOM, left, SIZES[0]),
             (Align2::RIGHT_BOTTOM, right, SIZES[SIZES.len() - 1]),

@@ -551,8 +551,9 @@ fn clear_scale_footer(ctx: &egui::Context) {
 }
 
 fn scale_footer_row(section: usize, key: &str, kind: host::dropdowns::WideSliderKind) -> bool {
-    use host::dropdowns::WideSliderKind::{TextScale, ViewScale};
+    use host::dropdowns::WideSliderKind::{AccessibilityViewScale, TextScale, ViewScale};
     matches!((section, key, kind), (host::DISPLAY, "gen-scale", ViewScale)
+        | (host::ACCESSIBILITY, "gen-scale", AccessibilityViewScale)
         | (host::DISPLAY | host::ACCESSIBILITY, "disp-acc-text-scale", TextScale))
 }
 
@@ -598,6 +599,9 @@ fn w52_settings_scale_footer_only_reports_exact_current_rendered_steps() {
     use host::dropdowns::WideSliderKind::{TextScale, ViewScale};
     assert!(scale_footer_row(host::DISPLAY, "gen-scale", ViewScale));
     assert!(scale_footer_row(host::ACCESSIBILITY, "disp-acc-text-scale", TextScale));
+    assert!(scale_footer_row(host::ACCESSIBILITY, "gen-scale", host::dropdowns::WideSliderKind::AccessibilityViewScale));
+    assert!(!scale_footer_row(host::ACCESSIBILITY, "gen-scale", ViewScale));
+    assert!(!scale_footer_row(host::DISPLAY, "gen-scale", host::dropdowns::WideSliderKind::AccessibilityViewScale));
     assert!(!scale_footer_row(host::INTERFACE, "gen-scale", ViewScale));
     assert!(!scale_footer_row(host::DISPLAY, "disp-auto-ui-scale", ViewScale));
     for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
@@ -7856,7 +7860,7 @@ mod categories {
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp, f, ctx),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
-                ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin, steam_skin.then_some(ctx)),
+                ACCESSIBILITY => display::accessibility_settings_rows(bp, f, steam_skin, ctx),
                 DISPLAY => display::display_rows(bp, f, ctx, steam_skin),
                 AUDIO => system::audio_rows(bp, f, ctx),
                 BLUETOOTH => system::bluetooth_rows(bp, f, ctx),

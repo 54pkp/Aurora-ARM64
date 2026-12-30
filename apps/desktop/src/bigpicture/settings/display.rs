@@ -4793,13 +4793,16 @@ pub(super) struct ScaleRowPaint {
     section: usize,
     visit: u64,
     viewport: egui::ViewportId,
+    appearance: Option<AppearanceTicket>,
     pub(super) preview: Option<SettingsScalePreview>,
 }
 
 impl ScaleRowPaint {
     pub(super) fn capture(bp: &BigPicture, ctx: &egui::Context) -> Self {
         let section = bp.settings.section;
-        Self { section, visit: bp.page_focus_epoch, viewport: ctx.viewport_id(), preview: scale_preview(ctx, section) }
+        let appearance = (section == ACCESSIBILITY && bp.is_steam_skin())
+            .then(|| appearance_readback(ctx).map(|a| a.ticket)).flatten();
+        Self { section, visit: bp.page_focus_epoch, viewport: ctx.viewport_id(), appearance, preview: scale_preview(ctx, section) }
     }
 
     fn current(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
@@ -4953,13 +4956,37 @@ fn retired_display_scale_focus_id(ctx: &egui::Context) -> Id {
     Id::new(("aurora-display-retired-scale-preview-focus", ctx.viewport_id()))
 }
 
+#[derive(Clone, Copy)]
+struct RetiredAccessibilityScaleFocus {
+    visit: u64,
+    frame: u64,
+    owner: ScaleFocusOwner,
+}
+
+impl RetiredAccessibilityScaleFocus {
+    fn target(self, visit: u64, frame: u64, current: Option<Id>, returned_to_rail: bool,
+        navigated: bool) -> Option<ScaleFocusOwner>
+    {
+        let retired_action = ["disp-scale-save", "disp-scale-cancel"].into_iter()
+            .any(|key| current == Some(Id::unique(("bp-set-row", ACCESSIBILITY, key))));
+        (self.visit == visit && self.frame == frame && !navigated
+            && (returned_to_rail || retired_action)).then_some(self.owner)
+    }
+}
+
+fn retired_accessibility_scale_focus_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-accessibility-retired-scale-focus", ctx.viewport_id()))
+}
+
 fn clear_scale_preview(ctx: &egui::Context) {
     let preview_id = scale_preview_id(ctx);
     let return_id = retired_display_scale_focus_id(ctx);
+    let access_return_id = retired_accessibility_scale_focus_id(ctx);
     let anchor_id = display_scale_anchor_id(ctx);
     ctx.data_mut(|d| {
         d.remove::<SettingsScalePreview>(preview_id);
         d.remove::<RetiredDisplayScaleFocus>(return_id);
+        d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
         d.remove::<DisplayScaleAnchor>(anchor_id);
     });
 }
@@ -5000,7 +5027,8 @@ pub(super) fn scale_preview_in_body(bp: &BigPicture) -> bool {
     // Focus::begin already moved geometrically to the rail. The column
     // router will return this Left to the registered slider, but only after
     // layout. Retiring Auto's manual draft here would remove that very row.
-    if bp.settings.section != DISPLAY || bp.focus.last_dir != Some(Dir::Left)
+    let section = bp.settings.section;
+    if !matches!(section, DISPLAY | ACCESSIBILITY) || bp.focus.last_dir != Some(Dir::Left)
         || bp.focus.by_pointer || settings_dropdown_open(bp)
     {
         return false;
@@ -5008,7 +5036,7 @@ pub(super) fn scale_preview_in_body(bp: &BigPicture) -> bool {
     bp.focus.direction_source().is_some_and(|(source, _)| {
         bp.settings.last_focus == Some(source)
             && [ScaleFocusOwner::ManualView, ScaleFocusOwner::Text].into_iter()
-                .any(|owner| owner.row(DISPLAY) == source)
+                .any(|owner| owner.row(section) == source)
             && bp.settings.choice_ids.contains(&source)
             && bp.settings.choice_can_step_left.contains(&source)
     })
@@ -5020,6 +5048,7 @@ pub(super) fn refresh_scale_preview(
     let frame = ctx.cumulative_frame_nr();
     let id = scale_preview_id(ctx);
     let return_id = retired_display_scale_focus_id(ctx);
+    let access_return_id = retired_accessibility_scale_focus_id(ctx);
     let anchor_id = display_scale_anchor_id(ctx);
     let now = Instant::now();
     let live = ctx.data_mut(|d| {
@@ -5029,12 +5058,14 @@ pub(super) fn refresh_scale_preview(
         if prior.is_some_and(|p| p.visit != visit) {
             d.remove::<SettingsScalePreview>(id);
             d.remove::<RetiredDisplayScaleFocus>(return_id);
+            d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
             d.remove::<DisplayScaleAnchor>(anchor_id);
             return None;
         }
         if let Some(p) = prior.filter(|p| keep && p.is_current(section, frame, now)) {
             d.insert_temp(id, SettingsScalePreview { frame, ..p });
             d.remove::<RetiredDisplayScaleFocus>(return_id);
+            d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
             return Some(p);
         }
         d.remove::<SettingsScalePreview>(id);
@@ -5042,6 +5073,14 @@ pub(super) fn refresh_scale_preview(
         d.remove::<DisplayScaleAnchor>(anchor_id);
         if let Some(p) = prior {
             d.remove::<RetiredDisplayScaleFocus>(return_id);
+            d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
+            if p.section == ACCESSIBILITY && section == ACCESSIBILITY
+                && frame.checked_sub(p.frame).is_some_and(|age| age <= 1)
+            {
+                d.insert_temp(access_return_id, RetiredAccessibilityScaleFocus {
+                    visit: p.visit, frame, owner: p.owner,
+                });
+            }
             if p.section == section && p.owner.returns_to_display(section) && p.frame <= frame
             {
                 d.insert_temp(return_id, RetiredDisplayScaleFocus {
@@ -5057,6 +5096,12 @@ pub(super) fn refresh_scale_preview(
             }
         } else if section != DISPLAY {
             d.remove::<RetiredDisplayScaleFocus>(return_id);
+        }
+        // Keep an exact same-frame receipt across a second layout pass only.
+        if section != ACCESSIBILITY || d.get_temp::<RetiredAccessibilityScaleFocus>(access_return_id)
+            .is_some_and(|r| r.visit != visit || r.frame != frame)
+        {
+            d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
         }
         None
     });
@@ -5077,6 +5122,97 @@ fn focus_scale_row(bp: &mut BigPicture, section: usize, owner: ScaleFocusOwner) 
     // then uses the actual current layout to reveal this semantic row.
     bp.settings.rows_paused = None;
     bp.settings.pending_step = None;
+}
+
+fn restore_retired_accessibility_scale_focus(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, rows: &[Row], ticket: Option<AppearanceTicket>,
+) {
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
+    let id = retired_accessibility_scale_focus_id(ctx);
+    let receipt = ctx.data_mut(|d| {
+        let value = d.get_temp::<RetiredAccessibilityScaleFocus>(id);
+        d.remove::<RetiredAccessibilityScaleFocus>(id);
+        value
+    });
+    let Some(receipt) = receipt else { return; };
+    if !appearance_edit_allowed(bp, f, ctx, ticket) || !bp.is_steam_skin()
+        || bp.page() != Page::Settings || bp.settings.section != ACCESSIBILITY
+        || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
+        || settings_dropdown_closed_this_frame(bp, ctx)
+    { return; }
+    let rail = nav_id(ACCESSIBILITY);
+    let current = bp.focus.current.or(bp.settings.last_focus);
+    let returned_to_rail = bp.focus.current == Some(rail) && bp.settings.last_focus == Some(rail)
+        && bp.settings.last_row_index.is_none();
+    if let Some(owner) = receipt.target(bp.page_focus_epoch, ctx.cumulative_frame_nr(), current,
+        returned_to_rail, bp.focus.last_dir.is_some() || bp.focus.by_pointer)
+        && rows.iter().any(|row| matches!(row,
+            Row::Choice { key, .. } | Row::Toggle { key, .. } if key == owner.row_key()))
+    {
+        bp.focus.take_press();
+        focus_scale_row(bp, ACCESSIBILITY, owner);
+        ctx.request_repaint();
+    }
+}
+
+#[test]
+fn w52_accessibility_retired_scale_returns_only_same_visit_and_actual_owner() {
+    let rail = nav_id(ACCESSIBILITY);
+    let cancel = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-scale-cancel"));
+    let save = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-scale-save"));
+    for owner in [ScaleFocusOwner::ManualView, ScaleFocusOwner::Auto, ScaleFocusOwner::Text] {
+        let p = RetiredAccessibilityScaleFocus { visit: 12, frame: 31, owner };
+        assert_eq!(p.target(12, 31, Some(rail), true, false), Some(owner));
+        assert_eq!(p.target(12, 31, Some(cancel), false, false), Some(owner));
+        assert_eq!(p.target(12, 31, Some(save), false, false), Some(owner));
+        assert_eq!(p.target(13, 31, Some(rail), true, false), None);
+        assert_eq!(p.target(12, 32, Some(rail), true, false), None);
+        assert_eq!(p.target(12, 31, Some(rail), true, true), None);
+        assert_eq!(p.target(12, 31, Some(rail), false, false), None);
+        assert_eq!(p.target(12, 31, Some(Id::new("other")), false, false), None);
+    }
+}
+
+#[test]
+fn w52_accessibility_actual_preview_retirement_is_visit_scoped_and_preserves_text() {
+    let ctx = egui::Context::default();
+    let saved = ViewScalePreference::Manual(1.42);
+    let auto = saved.request_auto(true).unwrap();
+    let key = scale_preview_id(&ctx);
+    let retirement = retired_accessibility_scale_focus_id(&ctx);
+    let text = 135;
+    for (owner, edit) in [
+        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(1.25) }),
+        (ScaleFocusOwner::Auto, ScaleEdit::View { expected: saved, next: auto }),
+        (ScaleFocusOwner::Text, ScaleEdit::Text { expected: text, next: 145 }),
+    ] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            let p = SettingsScalePreview { section: ACCESSIBILITY, frame, visit: 12, owner, edit, deadline: None };
+            assert!(p.matches_saved(text, Some(saved)));
+            if matches!(edit, ScaleEdit::View { .. }) {
+                assert!(p.text().is_none());
+                assert!(!p.matches_saved(text, Some(ViewScalePreference::Manual(1.0))));
+            } else {
+                assert!(p.view().is_none());
+                assert!(!p.matches_saved(100, Some(saved)));
+            }
+            ctx.data_mut(|d| d.insert_temp(key, p));
+            assert_eq!(refresh_scale_preview(ctx, ACCESSIBILITY, 12, true), Some(p));
+            assert!(ctx.data(|d| d.get_temp::<RetiredAccessibilityScaleFocus>(retirement)).is_none());
+            assert!(refresh_scale_preview(ctx, ACCESSIBILITY, 12, false).is_none());
+            assert!(ctx.data(|d| d.get_temp::<SettingsScalePreview>(key)).is_none());
+            let retired = ctx.data(|d| d.get_temp::<RetiredAccessibilityScaleFocus>(retirement)).unwrap();
+            assert_eq!(retired.target(12, frame, Some(nav_id(ACCESSIBILITY)), true, false), Some(owner));
+            assert!(refresh_scale_preview(ctx, ACCESSIBILITY, 13, false).is_none());
+            assert!(ctx.data(|d| d.get_temp::<RetiredAccessibilityScaleFocus>(retirement)).is_none());
+            assert!(take_scale_preview(ctx, ACCESSIBILITY, 12, p).is_none());
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(auto.request_auto(false), Some(saved));
+    assert_eq!(text, 135);
 }
 
 fn restore_retired_display_scale_focus(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
@@ -5188,7 +5324,8 @@ fn stage_view_scale_from(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference,
     next: ViewScalePreference, owner: ScaleFocusOwner, paint: ScaleRowPaint,
 ) {
-    if !paint.current(bp, ctx) {
+    if !paint.current(bp, ctx) || (bp.settings.section == ACCESSIBILITY && bp.is_steam_skin()
+        && !appearance_edit_allowed(bp, f, ctx, paint.appearance)) {
         ctx.request_repaint();
         return;
     }
@@ -5253,21 +5390,21 @@ pub(super) fn auto_view_scale_status(effective: Option<f32>, restore: f32) -> St
 
 pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec<Row> {
     let Some(preview) = scale_preview(ctx, bp.settings.section) else { return Vec::new(); };
-    let native_text = preview.text().is_some() && bp.settings.section == ACCESSIBILITY
-        && bp.is_steam_skin() && bp.page() == Page::Settings;
-    let appearance = native_text.then(|| {
+    let native_appearance = bp.settings.section == ACCESSIBILITY && bp.is_steam_skin() && bp.page() == Page::Settings;
+    let native_text = native_appearance && preview.text().is_some();
+    let appearance = native_appearance.then(|| {
         let visit = AppearanceVisit::capture(bp, ctx)?;
         let frame = ctx.cumulative_frame_nr();
         appearance_readback(ctx).filter(|p| p.current(visit, frame) && p.can_edit(frame))
             .map(|p| p.ticket)
     }).flatten();
-    if native_text && appearance.is_none() { return Vec::new(); }
+    if native_appearance && appearance.is_none() { return Vec::new(); }
     let preview_label = if preview.text().is_some() { t!("Previewing text size") } else { t!("Previewing interface size") };
     vec![
         Row::Info { label: preview_label.into(), value: t!("Not saved").into() },
         action_row("disp-scale-save", icons::CHECK, t!("Save scale"), act(move |bp, f, ctx| {
             if !scale_changes_allowed(bp, f, ctx)
-                || (native_text && !appearance_edit_allowed(bp, f, ctx, appearance)) { return; }
+                || (native_appearance && !appearance_edit_allowed(bp, f, ctx, appearance)) { return; }
             let Some(preview) = take_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, preview) else { return; };
             match preview.edit {
                 ScaleEdit::Text { expected, next } => {
@@ -5569,8 +5706,8 @@ fn unavailable_appearance_rows(rows: &mut [Row]) {
     }
 }
 
-fn retire_accessibility_text_preview(bp: &mut BigPicture, ctx: &egui::Context) {
-    if !scale_preview(ctx, ACCESSIBILITY).is_some_and(|p| p.text().is_some()) { return; }
+fn retire_accessibility_scale_preview(bp: &mut BigPicture, ctx: &egui::Context) {
+    let Some(preview) = scale_preview(ctx, ACCESSIBILITY) else { return; };
     clear_scale_preview(ctx);
     super::super::steam_ui::settings_paint::publish_settings_text_preview(ctx, None);
     // Move only the controls from the vanished preview, never the category
@@ -5580,11 +5717,24 @@ fn retire_accessibility_text_preview(bp: &mut BigPicture, ctx: &egui::Context) {
         .any(|key| focus == Some(Id::unique(("bp-set-row", ACCESSIBILITY, key))))
     {
         bp.focus.take_press();
-        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::Text);
+        focus_scale_row(bp, ACCESSIBILITY, preview.owner);
     }
 }
 
+pub(super) fn accessibility_view_label() -> String {
+    i18n::steam_loc_or("#Settings_Display_DisplayScaling_Slider_Label", "UI Scale")
+}
+
+pub(super) fn accessibility_settings_rows(bp: &mut BigPicture, f: &Frame, steam_ui: bool, ctx: &egui::Context) -> Vec<Row> {
+    accessibility_rows_with_view(bp, f.app.prefs.bigpicture_instant_menus, steam_ui, steam_ui.then_some(ctx), Some(f))
+}
+
 pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
+    accessibility_rows_with_view(bp, instant_menus, steam_ui, ctx, None)
+}
+
+fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool,
+    ctx: Option<&egui::Context>, frame: Option<&Frame>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     let native_appearance = steam_ui && bp.page() == Page::Settings && bp.settings.section == ACCESSIBILITY;
     if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
@@ -5595,7 +5745,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
         let before = appearance_readback(ctx).map(|p| p.ticket);
         let sampled = refresh_appearance(bp, ctx, visit, AppearanceRead::Paint)?;
         if before != Some(sampled.ticket) {
-            retire_accessibility_text_preview(bp, ctx);
+            retire_accessibility_scale_preview(bp, ctx);
         }
         Some(sampled)
     });
@@ -5755,7 +5905,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
     ];
     if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
         if unavailable {
-            retire_accessibility_text_preview(bp, ctx);
+            retire_accessibility_scale_preview(bp, ctx);
             bp.settings.listed_dropdown.retire_row(ACCESSIBILITY, Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind")));
             unavailable_appearance_rows(&mut rows);
             if let Some(ticket) = ticket {
@@ -5770,10 +5920,27 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
                     ctx.request_repaint();
                 })));
             }
-        } else {
-            rows.splice(1..1, scale_preview_actions(bp, ctx));
-            if appearance.is_some_and(|p| p.phase == AppearancePhase::Restored) {
-                rows.push(Row::Info { label: t!("Accessibility").into(), value: t!("Ready").into() });
+        } else if appearance.is_some_and(|p| p.phase == AppearancePhase::Restored) {
+            rows.push(Row::Info { label: t!("Accessibility").into(), value: t!("Ready").into() });
+        }
+        let mut saved_view = None;
+        if native_appearance && let Some(f) = frame {
+            if unavailable || f.app.demo || f.app.exiting
+                || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none() {
+                rows.insert(0, Row::Info { label: accessibility_view_label(), value: t!("Unavailable").into() });
+            } else {
+                saved_view = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+                rows.splice(0..0, [super::account::view_scale_row(bp, f, Some(ctx)), responsive_ui_row(bp, f, ctx)]);
+            }
+        }
+        if native_appearance && let Some(f) = frame {
+            restore_retired_accessibility_scale_focus(bp, f, ctx, &rows, ticket);
+        }
+        if !unavailable && let Some(preview) = scale_preview(ctx, ACCESSIBILITY) {
+            let owner = preview.owner.row_key();
+            if let Some(index) = rows.iter().position(|row| matches!(row,
+                Row::Choice { key, .. } | Row::Toggle { key, .. } if key == owner)) {
+                rows.splice(index + 1..index + 1, scale_preview_actions(bp, ctx));
             }
         }
         if steam_ui {
@@ -5783,7 +5950,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             // Reader's independent valid rows retain their public labels.
             // Disabled appearance placeholders do not announce dummy values.
             let labels = if unavailable { &rows[companion_rows..] } else { &rows[..] };
-            reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct, filter_feedback);
+            reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct, filter_feedback, saved_view);
         }
     }
     rows

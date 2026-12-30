@@ -410,19 +410,62 @@ fn public_row_label(
     Some((Id::unique(("bp-set-row", ACCESSIBILITY, key)), label))
 }
 
+// Accessibility uses the shared layout preference and its own public row
+// IDs. Never speak an unverified note or a stored Auto restore size as current.
+fn accessibility_layout_label(row: &Row, saved: Option<ViewScalePreference>, effective: Option<f32>,
+    preview: Option<SettingsScalePreview>) -> Option<(Id, String)> {
+    let saved = saved?;
+    let draft = preview.and_then(|p| p.view()).filter(|(expected, _)| *expected == saved);
+    let view = draft.map_or(saved, |(_, candidate)| candidate);
+    let (key, mut label) = match row {
+        Row::Choice { key, value, wide_slider: Some(slider), slider_fraction, .. }
+            if key == "gen-scale" && slider.kind == WideSliderKind::AccessibilityViewScale => {
+            if slider.steps != super::super::account::SIZES.len() { return None; }
+            let value_label = if view.is_auto() {
+                if value != t!("Automatic") || slider_fraction.is_some() || slider.enabled { return None; }
+                auto_view_scale_status(effective, view.manual_restore_value())
+            } else {
+                let input = view.effective_multiplier();
+                let fraction = (*slider_fraction)?;
+                if !(0.85..=1.5).contains(&input) || !(0.0..=1.0).contains(&fraction)
+                    || (super::super::account::view_slider_fraction(input) - fraction).abs() > 1e-5
+                    || !slider.enabled { return None; }
+                let pct = format!("{}%", (input * 100.0).round() as u32);
+                if *value != pct { return None; }
+                pct
+            };
+            let baseline = (super::super::account::DEFAULT_BP_SCALE * 100.0).round() as u32;
+            (key, format!("{} {}. {}: {baseline}%", accessibility_view_label(), value_label, t!("Recommended")))
+        }
+        Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => {
+            let (_, shared) = display_scale_label(row, Some(view), 100, effective, preview)?;
+            // This shared helper already adds the pending-state suffix.
+            return Some((Id::unique(("bp-set-row", ACCESSIBILITY, key.as_str())), shared));
+        }
+        Row::Button { key, .. } if draft.is_some() && matches!(key.as_str(), "disp-scale-save" | "disp-scale-cancel") => {
+            let (_, shared) = display_scale_label(row, Some(view), 100, effective, preview)?;
+            return Some((Id::unique(("bp-set-row", ACCESSIBILITY, key.as_str())), shared));
+        }
+        _ => return None,
+    };
+    if draft.is_some() { label.push_str(&format!(" ({})", t!("Not saved"))); }
+    Some((Id::unique(("bp-set-row", ACCESSIBILITY, key.as_str())), label))
+}
+
 // Construction is not actual visible focus. READER-FOCUS alone can offer a
 // same-pass public entry after a genuine fully visible final focus witness.
 pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row],reduced_motion:bool,
-    shown_text_pct:u8,filter_feedback:Option<FilterOutputFeedback>){
+    shown_text_pct:u8,filter_feedback:Option<FilterOutputFeedback>,saved_view:Option<ViewScalePreference>){
     let cfg=&bp.settings.accessibility_cfg;
     let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
         &&cfg.reader_settings().enabled&&!reader::failed();
-    let text_preview = scale_preview(ctx, ACCESSIBILITY)
-        .filter(|p| p.visit == bp.page_focus_epoch)
-        .and_then(|p| p.text());
+    let preview = scale_preview(ctx, ACCESSIBILITY)
+        .filter(|p| p.visit == bp.page_focus_epoch && p.matches_saved(cfg.ui_text_scale_pct, saved_view));
+    let text_preview = preview.and_then(|p| p.text());
+    let effective = rendered_settings_scale(ctx);
     let labels:Vec<(Id,String)>=if allowed{
         rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct,
-            text_preview, filter_feedback)).collect()
+            text_preview, filter_feedback).or_else(|| accessibility_layout_label(row, saved_view, effective, preview))).collect()
     }else{Vec::new()};
     publish_label_map(ctx,labels);
 }
@@ -500,6 +543,26 @@ fn publish_label_map(ctx:&egui::Context,labels:Vec<(Id,String)>){
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn w52_reader_accessibility_layout_uses_manual_or_auto_readback_not_text_or_restore() {
+        let view = ViewScalePreference::Manual(1.42);
+        let row = super::super::super::account::accessibility_view_slider(view, step_act(|_,_,_,_| {}));
+        let (id, label) = accessibility_layout_label(&row, Some(view), None, None).unwrap();
+        assert_eq!(id, Id::unique(("bp-set-row", ACCESSIBILITY, "gen-scale")));
+        assert!(label.contains("142%") && label.contains("100%"));
+        assert!(accessibility_layout_label(&row, None, None, None).is_none());
+        assert!(accessibility_layout_label(&row, Some(ViewScalePreference::Manual(1.25)), None, None).is_none());
+        let auto = view.request_auto(true).unwrap();
+        let row = super::super::super::account::accessibility_view_slider(auto, step_act(|_,_,_,_| {}));
+        let (_, known) = accessibility_layout_label(&row, Some(auto), Some(1.68), None).unwrap();
+        assert!(known.contains("1.68") && known.contains("142%"));
+        let (_, unknown) = accessibility_layout_label(&row, Some(auto), None, None).unwrap();
+        assert!(!unknown.contains("1.68") && unknown.contains("142%"));
+        let mut wrong = row;
+        if let Row::Choice { slider_fraction, .. } = &mut wrong { *slider_fraction = Some(0.2); }
+        assert!(accessibility_layout_label(&wrong, Some(auto), None, None).is_none());
+    }
+
     #[test]
     fn w52_reader_view_toggle_same_snapshot_fake_cas_success_and_failure(){
         let mut live=AccessibilityConfig::default();
