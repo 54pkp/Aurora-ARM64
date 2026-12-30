@@ -6,7 +6,7 @@ use egui::{Id,Rect,Ui};
 #[path = "friend_categories/return_focus.rs"]
 pub(super) mod return_focus;
 
-pub(super) use crate::shell::friend_category_projection::{Group, Member, Revision, project};
+pub(super) use crate::shell::friend_category_projection::{Group, Member, Revision, project, valid_revision};
 #[cfg(test)]
 use crate::app::FriendCategoryPrefs;
 
