@@ -1878,6 +1878,8 @@ struct HeldDirections {
     // Guide+South reports. Keep ownership until their joint neutral.
     quick_latched: QuickAlias,
     pending_west: Option<Instant>,
+    // An unmodified LB can become a magnifier chord only on this pad.
+    pending_lb: Option<Instant>,
     prev_buttons: u16,
     prev_misc: bool,
     dpad: [bool; 4],
@@ -2199,6 +2201,8 @@ impl HeldDirections {
     /// until it returns to neutral so no ghost repeat fires on the new screen.
     fn cancel_repeats(&mut self) {
         self.pending_west = None;
+        // A soft navigation boundary is not a retirement of an unrelated
+        // pad's LB edge. True source/epoch changes rebuild HeldDirections.
         for i in 0..4 {
             if self.dpad[i] || self.stick[i] {
                 self.suppressed_dirs[i] = true;
@@ -2236,12 +2240,9 @@ impl HeldDirections {
             let now_ms = self.chord_now_ms(now);
             let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
         }
-        // Flush an old standalone X before evaluating a newer Guide edge,
+        // Classify an expired standalone press before a newer Guide edge,
         // regardless of whether the sample or timer was serviced first.
-        if self.pending_west.is_some_and(|deadline| now >= deadline) {
-            self.pending_west = None;
-            out.push(Press::X);
-        }
+        self.flush_standalone_chord_partners(now, out);
         // Button edges (Guide processed first so Guide+A / Guide+X chording works in one frame).
         let changed = self.prev_buttons ^ sample.buttons;
         if changed != 0 {
@@ -2448,8 +2449,23 @@ impl HeldDirections {
                 self.guide_b_deadline = None;
                 self.guide_b_bit = None;
                 self.guide_b_touched = false;
-                return (follows_held_x && self.pending_west.take().is_some() && !self.quick_latched.active())
-                    .then_some(Press::ToggleOsk);
+                if follows_held_x && self.pending_west.take().is_some() && !self.quick_latched.active() {
+                    return Some(Press::ToggleOsk);
+                }
+
+                // An existing X gesture or a fresh established Guide partner
+                // (including View/Reader) still owns its original route.
+                let other_guide_edges = (buttons & !self.prev_buttons)
+                    & (BTN_A | BTN_B | BTN_X | BTN_RB | BTN_BACK);
+                let follows_held_lb = self.prev_buttons & buttons & BTN_LB != 0;
+                if follows_held_lb && other_guide_edges == 0 && !misc && !self.guide_chorded
+                    && self.pending_lb.take().is_some()
+                {
+                    self.guide_chorded = true;
+                    self.hide_guide_sheet();
+                    return Some(Press::ToggleMagnifier);
+                }
+                return None;
             }
             let short = self.guide_tap_until.take().is_some_and(|deadline| now < deadline);
             let emit_guide = self.guide_down && short && !self.guide_chorded
@@ -2470,6 +2486,9 @@ impl HeldDirections {
         }
         if bit == BTN_X && !pressed {
             return self.pending_west.take().map(|_| Press::X);
+        }
+        if bit == BTN_LB && !pressed && self.pending_lb.take().is_some() {
+            return Some(Press::Lb);
         }
         if self.guide_down {
             let mapped = button_press(bit, swap);
@@ -2530,19 +2549,30 @@ impl HeldDirections {
                 return None;
             }
         }
-        if bit == BTN_X && pressed {
-            self.pending_west = Some(now + super::quick_access::chord_bridge::GUIDE_CHORD_WINDOW);
+        let pending = match bit {
+            BTN_X if pressed => Some(&mut self.pending_west),
+            BTN_LB if pressed => Some(&mut self.pending_lb),
+            _ => None,
+        };
+        if let Some(pending) = pending {
+            *pending = Some(now + super::quick_access::chord_bridge::GUIDE_CHORD_WINDOW);
             return None;
         }
         pressed.then(|| button_press(bit, swap)).flatten()
     }
 
+    fn flush_standalone_chord_partners(&mut self, now: Instant, out: &mut Vec<Press>) {
+        for (pending, press) in [(&mut self.pending_west, Press::X), (&mut self.pending_lb, Press::Lb)] {
+            if pending.is_some_and(|deadline| now >= deadline) {
+                *pending = None;
+                out.push(press);
+            }
+        }
+    }
+
     fn due_chords(&mut self, now: Instant) -> Vec<Press> {
         let mut out = Vec::new();
-        if self.pending_west.is_some_and(|deadline| now >= deadline) {
-            self.pending_west = None;
-            out.push(Press::X);
-        }
+        self.flush_standalone_chord_partners(now, &mut out);
         if let Some(deadline) = self.guide_b_deadline
             && now >= deadline
         {
@@ -2632,6 +2662,7 @@ impl HeldDirections {
             .into_iter()
             .flatten()
             .chain(self.next_scroll)
+            .chain(self.pending_lb)
             .chain(self.guide_b_deadline)
             .chain(self.next_guide_ls)
             .chain(self.guide_sheet_deadline)
@@ -3267,6 +3298,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             }
                         });
                         let guide_was_down = state.guide_down;
+                        let lb_was_pending = state.pending_lb.is_some();
                         state.fps_raw.observe(&raw_sample, &mut fps_pad_generation, active && known_pad && raw_sample.buttons & BTN_GUIDE == 0, fps_scope);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         state.suppress_held(sample);
@@ -3292,17 +3324,18 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 x_presses += emitted;
                             }
                         }
-                        // A bare Guide does not emit Press until its release.
-                        // Name the actual physical owner before its held sheet
-                        // opens, not the pad which last moved the launcher.
+                        // Identify the pad at the physical edge, including
+                        // Guide or LB when its action is deliberately deferred.
                         let fresh_guide = !guide_was_down && state.guide_down;
-                        if active && (presses.len() != before || fresh_guide) {
+                        let fresh_lb = !lb_was_pending && state.pending_lb.is_some();
+                        if active && (presses.len() != before || fresh_guide || fresh_lb) {
                             multiple_glyph_sources |= glyph_source.replace(sample.id).is_some();
                         }
                         if !active {
                             // Keep Guide edges/chords for background wake, but
                             // never arm a direction or chord timer in a hidden window.
                             state.pending_west = None;
+                            state.pending_lb = None;
                             state.dpad = [false; 4];
                             state.stick = [false; 4];
                             state.next = [None; 4];
@@ -5234,11 +5267,19 @@ mod tests {
                 assert!(pad.guide_sheet_shown);
                 assert!(step(&mut pad, 0).is_empty());
                 for (buttons, expected) in [(pair, Press::ToggleMagnifier),
-                    (BTN_GUIDE | BTN_X, Press::ToggleOsk), (BTN_LB, Press::Lb)] {
+                    (BTN_GUIDE | BTN_X, Press::ToggleOsk)] {
                     assert_eq!(step(&mut pad, buttons), [expected]);
                     assert!(step(&mut pad, buttons).is_empty());
                     assert!(step(&mut pad, 0).is_empty());
                 }
+                let now = Instant::now();
+                let mut presses = Vec::new();
+                for (buttons, at) in [(BTN_LB, now), (0, now + Duration::from_millis(5))] {
+                    let mut sample = raw(buttons);
+                    pad.suppress_held(&mut sample);
+                    pad.update_sample_with_swap_at(&sample, &mut presses, false, at);
+                }
+                assert_eq!(presses, [Press::Lb]);
             }
         }
     }
@@ -5657,6 +5698,81 @@ mod tests {
         assert!(held.next_deadline().is_some());
         held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ly: 0.0, ..Default::default() }, &mut out, false);
         assert_eq!(held.next_deadline(), None);
+    }
+
+    #[test]
+    fn m29ye_lb_first_magnifier_keeps_plain_lb_and_peer_guides_independent() {
+        let now = Instant::now();
+        let pair = BTN_LB | BTN_GUIDE;
+        let window = super::super::quick_access::chord_bridge::GUIDE_CHORD_WINDOW;
+        let shortly = now + Duration::from_millis(5);
+        let release = now + Duration::from_millis(15);
+        let step = |pad: &mut HeldDirections, out: &mut Vec<Press>, id, buttons, at| {
+            pad.update_sample_with_swap_at(
+                &client::LauncherPadSample { id, buttons, ..Default::default() },
+                out,
+                false,
+                at,
+            );
+        };
+
+        for tail in [0, BTN_LB, BTN_GUIDE] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            step(&mut pad, &mut out, 1, BTN_LB, now);
+            assert!(out.is_empty());
+            assert_eq!(pad.next_deadline(), Some(now + window));
+            step(&mut pad, &mut out, 1, pair, shortly);
+            assert_eq!(out, [Press::ToggleMagnifier]);
+            assert_eq!(pad.next_deadline(), None);
+            step(&mut pad, &mut out, 1, pair, shortly);
+            step(&mut pad, &mut out, 1, tail, release);
+            step(&mut pad, &mut out, 1, 0, release);
+            assert_eq!(out, [Press::ToggleMagnifier]);
+            assert!(pad.due_chords(now + window).is_empty());
+        }
+
+        for timer_first in [false, true] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            step(&mut pad, &mut out, 1, BTN_LB, now);
+            let expires = now + window;
+            if timer_first {
+                out.extend(pad.due_chords(expires));
+            }
+            step(&mut pad, &mut out, 1, pair, expires);
+            out.extend(pad.due_chords(expires));
+            step(&mut pad, &mut out, 1, BTN_LB, expires + Duration::from_millis(1));
+            step(&mut pad, &mut out, 1, 0, expires + Duration::from_millis(2));
+            assert_eq!(out, [Press::Lb, Press::Guide]);
+        }
+
+        let mut left = HeldDirections::default();
+        let mut peer = HeldDirections::default();
+        let mut out = Vec::new();
+        step(&mut left, &mut out, 1, BTN_LB, now);
+        step(&mut peer, &mut out, 2, BTN_GUIDE, shortly);
+        step(&mut peer, &mut out, 2, 0, release);
+        // Guide's navigation boundary must neither promote nor spend the
+        // unrelated pad's ordinary LB.
+        left.cancel_repeats();
+        step(&mut left, &mut out, 1, 0, release);
+        assert_eq!(out, [Press::Guide, Press::Lb]);
+        step(&mut left, &mut out, 1, BTN_GUIDE, release);
+        step(&mut left, &mut out, 1, 0, release);
+        assert_eq!(out, [Press::Guide, Press::Lb, Press::Guide]);
+
+        // The LB can start again after an ordinary release. A simultaneous,
+        // established Guide partner does not get displaced by reverse LB.
+        for (bit, expected) in [(BTN_X, Press::ToggleOsk), (BTN_BACK, Press::SaveClip)] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            step(&mut pad, &mut out, 1, BTN_LB, now);
+            step(&mut pad, &mut out, 1, pair | bit, shortly);
+            assert_eq!(out, [expected]);
+            step(&mut pad, &mut out, 1, 0, release);
+            assert_eq!(out, [expected, Press::Lb]);
+        }
     }
 
     #[test]
