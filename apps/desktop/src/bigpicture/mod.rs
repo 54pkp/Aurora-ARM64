@@ -7726,7 +7726,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         }
     }
     #[cfg(target_os = "linux")]
-    screens::media::poll_recording_trim(app, current_owner, now);
+    screens::media::poll_recording_trim(app, now);
     recording_poll_needs_wake(
         mode,
         launch.is_some(),

@@ -857,6 +857,15 @@ fn selection_position_request(action: PlaybackAction, transport: ButtonIntent, r
     }
 }
 
+// Only the admitted explicit button can restart audio or emit this notice.
+fn selection_sound_request(action: PlaybackAction, enable: impl FnOnce() -> bool)
+    -> Option<Result<(), &'static str>>
+{
+    matches!(action, PlaybackAction::Button(ButtonIntent::SelectionSound)).then(|| {
+        if enable() { Ok(()) } else { Err(t!("Selection audio unavailable")) }
+    })
+}
+
 fn selection_seek_target(range: ClipTrimRangeMs, relative: f64) -> Option<f64> {
     if !relative.is_finite() || range.start_ms >= range.end_ms { return None; }
     let start = range.start_ms.checked_mul(1_000)?;
@@ -2272,16 +2281,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                                 s.player.set_volume(0.0);
                                 s.selection_played = true;
                                 s.player.play();
-                            } else if matches!(action, PlaybackAction::Button(ButtonIntent::SelectionSound))
-                                // Native validates the same submitted frame and only
-                                // explicitly grants a new decode epoch at range start.
-                                && s.player.enable_local_selection_audio(&s.lease, &frame)
+                            } else if let Some(result) = selection_sound_request(action,
+                                || s.player.enable_local_selection_audio(&s.lease, &frame))
                             {
-                                s.positioned_after_eof = s.held_eof;
-                                s.held_eof = false;
-                                s.resume_anchor = range.start_ms as f64 / 1000.0;
-                                s.selection_played = true;
-                                s.play_on_frame = true;
+                                match result {
+                                    Ok(()) => {
+                                        s.positioned_after_eof = s.held_eof;
+                                        s.held_eof = false;
+                                        s.resume_anchor = range.start_ms as f64 / 1000.0;
+                                        s.selection_played = true;
+                                        s.play_on_frame = true;
+                                    }
+                                    Err(message) => f.app.toast(f.now, message, ""),
+                                }
                                 retired_picture = true;
                             }
                         } else {
@@ -2539,6 +2551,17 @@ mod tests{
         }}}
         assert!(!can_offer(None,false));assert!(!can_offer(None,true));
     }
+    #[test]
+    fn w53_only_explicit_selection_sound_reports_native_refusal() {
+        let sound = PlaybackAction::Button(ButtonIntent::SelectionSound);
+        assert_eq!(selection_sound_request(sound, || false), Some(Err(t!("Selection audio unavailable"))));
+        assert_eq!(selection_sound_request(sound, || true), Some(Ok(())));
+        for other in [PlaybackAction::Back, PlaybackAction::Seek(0.0),
+            PlaybackAction::Button(ButtonIntent::SelectionMuted)] {
+            assert_eq!(selection_sound_request(other, || panic!("unexpected audio grant")), None);
+        }
+    }
+
     fn button_view(ticket: u64, epoch: u64, pts: f64, seq: u64, intent: ButtonIntent) -> ButtonView {
         let frame = video::LocalDecodedFrame {
             ticket, decode_epoch: epoch, sequence: seq, pts_seconds: pts,

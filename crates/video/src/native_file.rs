@@ -322,6 +322,14 @@ pub fn local_decode_available() -> bool {
 }
 
 
+// Availability and the explicit restart must agree, even when a container
+// clock and the verified frame spans end at different instants.
+fn selection_sound_start(bounds: SelectionBounds, duration: f64) -> Option<f64> {
+    let start = bounds.start_us as f64 / 1e6;
+    let end = bounds.end_us as f64 / 1e6;
+    (duration.is_finite() && start >= 0.0 && start < end && end <= duration).then_some(start)
+}
+
 fn selection_sound_edge(bounds:SelectionBounds, ticket:u64, frame_ticket:u64, epoch:u64,
     frame_epoch:u64, sequence:u64, painted:bool, live:bool, pts:f64) -> bool
 {
@@ -424,10 +432,7 @@ impl Player {
             || !selection.available.load(Ordering::Acquire)
             || st.epoch.checked_add(2).is_none()
         { return false; }
-        let start = selection.bounds.start_us as f64 / 1e6;
-        if !st.duration.is_finite() || selection.bounds.end_us as f64 / 1e6 > st.duration
-            || start >= st.duration
-        { return false; }
+        let Some(start) = selection_sound_start(selection.bounds, st.duration) else { return false };
         st.paused = true;
         st.muted = false;
         st.volume = 0.7;
@@ -644,7 +649,8 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
         if sh.stopped() {return Err("Local clip authorization expired".into());}
         state.duration = duration;
         if let Some(selection) = &control.selection {
-            selection.available.store(usable_selection_audio, Ordering::Release);
+            selection.available.store(usable_selection_audio
+                && selection_sound_start(selection.bounds, duration).is_some(), Ordering::Release);
             state.audio = crate::Audio::Off; // no clock/sink until explicit enable
         } else {
             state.local_index_tail = indexed_tail;
@@ -680,6 +686,17 @@ mod selection_contract {
         audio.samples.extend(packets.iter().enumerate().map(|(offset, &(dts, cts, duration))|
             mp4::Sample { offset, size: 1, dts, cts, duration, key: true }));
         mp4::Movie { tracks: vec![video, audio] }
+    }
+
+    #[test]
+    fn w53_selection_sound_covered_tail_and_restart_use_the_same_duration() {
+        let bounds = SelectionBounds::new_ms(999, 1_001).unwrap();
+        assert!(crate::local_playback::covered_selection(&[(999_000, 1_001_000)], bounds));
+        let movie = synthetic_aac_movie(1_000, 0, &[(999, 0, 2)]);
+        assert!(selection_audio_overlaps(&movie, 1, bounds, false, || true));
+        assert_eq!(selection_sound_start(bounds, 1.000), None); // header ends a millisecond early
+        assert_eq!(selection_sound_start(bounds, 1.001), Some(0.999));
+        assert_eq!(selection_sound_start(bounds, f64::NAN), None);
     }
 
     #[test]
