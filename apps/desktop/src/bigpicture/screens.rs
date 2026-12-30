@@ -11114,7 +11114,7 @@ pub(crate) fn build_game_detail_model(
             match action {
                 MainAction::Play | MainAction::Install | MainAction::Update
                     if !detail_catalog_license(&f.app.state,id) =>
-                        PrimaryCtaKind::Status{label:t!("License unavailable").into(),icon:icons::LOCK},
+                        PrimaryCtaKind::Status{label:crate::offline_ui::blocked_play_access_label(&f.app.state,id).into(),icon:icons::LOCK},
                 MainAction::Play => PrimaryCtaKind::Play,
                 MainAction::Update => PrimaryCtaKind::Update,
                 MainAction::Install => PrimaryCtaKind::Install,
@@ -11755,7 +11755,7 @@ fn dispatch_game_detail_action(
             let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
-                f.actions.push(Action::Toast(t!("License unavailable").into()));return;
+                f.actions.push(Action::Toast(crate::offline_ui::blocked_play_access_advice(&f.app.state,id).into()));return;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let shared_job = bp.slot.active(id)
