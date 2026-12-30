@@ -6361,11 +6361,38 @@ fn draw_friends_panel(
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = home_friend_row_id(friend);
-        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+        let app = friend.game_app_id.filter(|&id| id != 0);
+        let split = rect.top() + banner_h;
+        let game_hit = if app.is_some() {
+            Rect::from_min_max(rect.min, pos2(rect.right(), split))
+        } else { rect };
+        let (hit, open) = input.item(bp, ui, id, game_hit, card_w * 0.35 + gap);
         if open && action.is_none() {
             bp.focus.current = Some(id);
             action = Some(home_friend_game_action(friend));
         }
+        // As in the calibrated layout, the game and its visible player are
+        // different destinations. The single-player footer labels that person;
+        // in a group only the painted avatar identifies an individual.
+        let av_side = 36.0 * s;
+        let member_focused = app.is_some_and(|app| {
+            let member_id = home_playing_member_id(app, friend.steam_id);
+            let member_rect = if count == 1 {
+                Rect::from_min_max(pos2(rect.left(), split), rect.max)
+            } else {
+                Rect::from_min_size(pos2(rect.left() + 12.0 * s, split + (footer_h - av_side) * 0.5),
+                    vec2(av_side, av_side))
+            };
+            let (member_hit, open) = input.item(bp, ui, member_id, member_rect, card_w * 0.35 + gap);
+            if let Some(response) = &member_hit.response {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &friend.name));
+            }
+            if open && action.is_none() {
+                bp.focus.current = Some(member_id);
+                action = Some(HomeAction::OpenFriend(friend.steam_id));
+            }
+            member_hit.focused
+        });
 
         if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
             continue;
@@ -6394,7 +6421,6 @@ fn draw_friends_panel(
         }
 
         // Square `36×36` avatar + presence border in the bottom strip.
-        let av_side = 36.0 * s;
         let footer_cy = (banner_rect.bottom() + shown.bottom()) * 0.5;
         let av_rect = Rect::from_min_size(
             pos2(shown.left() + 12.0 * s, footer_cy - av_side * 0.5),
@@ -6457,6 +6483,8 @@ fn draw_friends_panel(
         );
         if hit.focused {
             bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        } else if member_focused {
+            bp.focus.ring_around_clipped(av_rect, SpMetrics::RADIUS_SM * s, clip);
         }
     }
 
@@ -12638,22 +12666,48 @@ mod tests {
                         let ctx = egui::Context::default();
                         let mut textures = crate::test_textures::FrameTextures::default();
                         let mut bp = BigPicture::default();
-                        // Removing the banner and stories also shortens the flow. The
-                        // former -500 tab offset leaves the first continuation completely
-                        // behind the pinned header. Exercise that stale/offscreen A
-                        // separately, then draw the actually visible scrolled row.
-                        let mut hidden = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        // Banner, empty notice and preceding shelves all affect the
+                        // row's position. Measure this model's actual registration
+                        // rather than assuming all targets have the same scroll offset.
+                        let probe_top = view.top() - 1.0;
+                        let mut measured = None;
+                        let mut header_y = None;
+                        let mut probe = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                             ui.set_clip_rect(outer);
                             bp.focus.current = Some(id);
-                            bp.focus.begin(ui, None, true);
-                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
-                            assert_eq!(got, None, "offscreen or missing row cannot open");
-                            if expected.is_some() {
-                                let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
-                                assert!(!rect.intersect(outer).is_positive());
-                            }
+                            bp.focus.begin(ui, None, false);
+                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, probe_top, 1400.0,
+                                None, Some(1.0), None, None, false, None, false, false, FavoriteRailView::default());
+                            assert_eq!(got, None);
+                            measured = bp.focus.focused().filter(|_| bp.focus.current == Some(id)).map(|(rect, _)| rect);
+                            header_y = ui.ctx().read_response(HomeTab::WhatsNew.id()).map(|r| r.interact_rect.center().y);
                         });
-                        textures.finish(&mut hidden);
+                        textures.finish(&mut probe);
+                        assert_eq!(measured.is_some(), expected.is_some(), "only live rows register");
+                        let header_y = header_y.expect("the pinned tab has a live hit area");
+                        let hidden_top = measured.map_or(probe_top - outer.height(), |r| probe_top + outer.top() - 1.0 - r.bottom());
+                        let covered_top = measured.map(|r| probe_top + header_y - r.bottom());
+                        let visible_top = measured.map_or(probe_top, |r| probe_top + (outer.center().y - r.center().y).min(0.0));
+                        for (tab_top, covered) in std::iter::once((hidden_top, false)).chain(covered_top.map(|y| (y, true))) {
+                            let mut hidden = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                                ui.set_clip_rect(outer);
+                                bp.focus.current = Some(id);
+                                bp.focus.begin(ui, None, true);
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, tab_top, 1400.0,
+                                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
+                                assert_eq!(got, None, "offscreen or missing row cannot open");
+                                if expected.is_some() {
+                                    let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
+                                    if covered {
+                                        assert!(rect.intersect(outer).is_positive() && rect.bottom() <= header_y + 0.01,
+                                            "on-screen card is completely behind the pinned header: {rect:?}");
+                                    } else {
+                                        assert!(!rect.intersect(outer).is_positive());
+                                    }
+                                }
+                            });
+                            textures.finish(&mut hidden);
+                        }
                         // Check idle and a fresh A separately after the page has
                         // settled at a visible continuation, never at the old
                         // scrolled offset. Keep the pinned tabs and source isolation.
@@ -12663,7 +12717,7 @@ mod tests {
                                 let original = ui.clip_rect();
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, active);
-                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active, false, FavoriteRailView::default());
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, visible_top, 1400.0, None, Some(1.0), None, None, false, None, active, false, FavoriteRailView::default());
                                 assert_eq!(ui.clip_rect(), original);
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("visible live row");
@@ -14139,11 +14193,11 @@ mod tests {
                     )
                 }
                 HomeTab::Friends => {
-                    // Exercise opening the friend, not the owned-game shortcut.
+                    // Selecting the person must not follow the adjacent unowned game.
                     model.friends[0].owns_game = false;
                     let friend = &model.friends[0];
                     (
-                        home_friend_row_id(friend),
+                        home_playing_member_id(friend.game_app_id.unwrap(), friend.steam_id),
                         HomeAction::OpenFriend(friend.steam_id),
                     )
                 }
@@ -14217,7 +14271,7 @@ mod tests {
             );
             let pos = visible.center();
 
-            let pointer = |pressed| {
+            let pointer = |pos, pressed| {
                 vec![
                     Event::PointerMoved(pos),
                     Event::PointerButton {
@@ -14228,13 +14282,13 @@ mod tests {
                     },
                 ]
             };
-            let (pressed, hit) = draw(&mut bp, 1.1, page_scroll, pointer(true));
+            let (pressed, hit) = draw(&mut bp, 1.1, page_scroll, pointer(pos, true));
             assert_eq!(pressed, None, "pointer down alone cannot activate {tab:?}");
             assert!(
                 hit.is_some_and(|r| r.is_pointer_button_down_on()),
                 "pointer down did not hit {tab:?}"
             );
-            let (released, hit) = draw(&mut bp, 1.2, page_scroll, pointer(false));
+            let (released, hit) = draw(&mut bp, 1.2, page_scroll, pointer(pos, false));
             assert!(
                 hit.is_some_and(|r| r.clicked()),
                 "pointer release did not click {tab:?}"
@@ -14244,6 +14298,19 @@ mod tests {
                 Some(expected),
                 "wrong HOME action: empty_recents={empty_recents}, {tab:?}"
             );
+            if tab == HomeTab::Friends {
+                let friend = &model.friends[0];
+                let game = ctx.read_response(home_friend_row_id(friend)).expect("visible game banner");
+                let banner = game.interact_rect.intersect(view);
+                assert!(banner.is_positive() && !banner.intersect(visible).is_positive());
+                let game_pos = banner.center();
+                assert_eq!(draw(&mut bp, 1.3, page_scroll, pointer(pos, true)).0, None);
+                assert_eq!(draw(&mut bp, 1.4, page_scroll, pointer(game_pos, false)).0, None,
+                    "crossing from the player to the game cannot open either destination");
+                assert_eq!(draw(&mut bp, 1.5, page_scroll, pointer(game_pos, true)).0, None);
+                assert_eq!(draw(&mut bp, 1.6, page_scroll, pointer(game_pos, false)).0,
+                    Some(HomeAction::OpenStoreApp(friend.game_app_id.unwrap())), "only the unowned game banner opens the store");
+            }
         }
     }
 
