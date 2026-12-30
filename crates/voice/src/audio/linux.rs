@@ -1413,13 +1413,27 @@ pub fn open_output_candidate(device: Option<&str>, pull: Pull, cancelled: &Atomi
     open(Direction::Output, device, None, Pump::Playback(pull), Some(cancelled))
 }
 
+// A late hotplug observation is read-only. In particular an unavailable
+// explicit node.name cannot use the current default or a matching label.
+pub(super) fn observe_call_output_route(device: Option<&str>, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+    output_cancelled(cancelled)?;
+    let graph = snapshot(cancelled)?;
+    output_cancelled(cancelled)?;
+    graph.route(graph.pick(Direction::Output, device)?)
+}
+
 /// Only the engine's actual call output may get a clock-capable source.
 /// Ringer, local monitor and ordinary playback retain the existing path.
 pub(super) fn open_call_output_candidate(device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+    open_call_output_pinned_candidate(device,None,pull,cancelled)
+}
+
+pub(super) fn open_call_output_pinned_candidate(device: Option<&str>, expected:Option<&DeviceRoute>,
+    pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
     #[cfg(all(target_os = "linux", aurora_pipewire_native))]
-    { native_output::open(device, pull, cancelled) }
+    { native_output::open(device, expected, pull, cancelled) }
     #[cfg(not(all(target_os = "linux", aurora_pipewire_native)))]
-    { open(Direction::Output, device, None, Pump::Playback(pull), Some(cancelled)) }
+    { open(Direction::Output, device, expected, Pump::Playback(pull), Some(cancelled)) }
 }
 
 #[cfg(test)]
@@ -1882,6 +1896,33 @@ mod tests {
         assert!(ambiguous.pick(Direction::Output, None).is_err());
         assert!(ambiguous.pick(Direction::Output, Some("sink.usb")).is_err());
         assert!(ambiguous.pick(Direction::Output, Some("sink.bt")).is_ok());
+    }
+
+    #[test]
+    fn w52_output_hotswap_graph_same_label_and_same_name_recreation_are_distinct(){
+        use serde_json::json;
+        let wired=rebind_graph(&rebind_fixture(Direction::Output,13,"sink.usb"));
+        let old=wired.pick(Direction::Output,Some("sink.usb")).unwrap().clone();
+        let route=wired.route(&old).unwrap();
+        let mut missing=rebind_fixture(Direction::Output,19,"sink.bt");
+        missing.retain(|node|number(&node["id"])!=Some(13));
+        let missing=rebind_graph(&missing);
+        assert!(missing.pick(Direction::Output,Some("sink.usb")).is_err());
+        assert_eq!(missing.pick(Direction::Output,None).unwrap().device.id,"sink.bt");
+        // Recreated node keeps the canonical name but not its previous
+        // serial or displayed title; no old stream can use that witness.
+        let mut recreated=rebind_fixture(Direction::Output,19,"sink.bt");
+        let replacement=recreated.iter_mut().find(|node|number(&node["id"])==Some(13)).unwrap();
+        replacement["info"]["props"]["object.serial"]=json!(230);
+        replacement["info"]["props"]["node.description"]=json!("New headset description");
+        let graph=rebind_graph(&recreated);
+        let new=graph.pick(Direction::Output,Some("sink.usb")).unwrap();
+        assert_eq!(new.device.id,old.device.id);
+        assert_ne!(graph.route(new).unwrap(),route);
+        assert!(graph.check_route(&old,&route,false).is_err());
+        assert!(graph.list(Direction::Output).iter().any(|dev|
+            dev.id=="sink.usb"&&dev.name=="New headset description"));
+        assert_eq!(graph.pick(Direction::Output,None).unwrap().device.id,"sink.bt");
     }
 
     #[test]
