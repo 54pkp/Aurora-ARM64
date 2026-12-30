@@ -319,6 +319,7 @@ pub(crate) struct NativeThroughputHistory {
     last_pause_boundary: Option<std::time::Instant>,
     break_before_next: bool,
     paused: bool,
+    producer: ProducerRateWindow,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -467,11 +468,30 @@ impl NativeThroughputHistory {
         }
     }
 
+    fn record_status(&mut self, now: std::time::Instant, d: &model::DownloadStatus,
+        rates: (u64, u64), paused: bool) {
+        if self.precedes_latest(now) { return; }
+        if paused {
+            self.producer.invalidate();
+            self.record(now, (0, 0), true);
+            return;
+        }
+        if self.paused {
+            self.begin_resume(now);
+        }
+        match self.producer.observe(now, d) {
+            RateAdmission::Ready => self.record(now, rates, false),
+            RateAdmission::NewInterval => self.begin_resume(now),
+            RateAdmission::Awaiting | RateAdmission::Reject => {}
+        }
+    }
+
     fn link_boundary(&mut self, now: std::time::Instant) {
         if self.precedes_latest(now) { return; }
         // Keep only history that the already-admitted worker actually
         // produced. Neither the event itself nor its cached status is a tick.
         self.last_link_boundary = Some(now);
+        self.producer.invalidate();
         self.current = None;
         self.break_before_next = true;
     }
@@ -480,6 +500,7 @@ impl NativeThroughputHistory {
     /// Keep aged, same-worker samples while paused, not as the next interval.
     fn pause_boundary(&mut self, now: std::time::Instant, paused: bool) {
         if paused == self.paused || self.precedes_latest(now) { return; }
+        self.producer.invalidate();
         if paused { self.record(now, (0, 0), true); }
         else { self.begin_resume(now); }
     }
@@ -1682,6 +1703,57 @@ pub(crate) fn live_rates(d: &model::DownloadStatus, online: bool) -> (u64, u64) 
     }
 }
 
+// The worker publishes a 10-tick (~500 ms cadence) moving window. Pausing
+// zeros the projection, not that window. A counter rewind, new phase or
+// missed local interval cannot promote the retained producer rates again.
+// disk_done is progress (including reuse), NOT the producer's written-byte
+// counter: it fences a reset but is never divided by time to invent disk I/O.
+#[derive(Default)]
+struct ProducerRateWindow {
+    latest: Option<(std::time::Instant, model::DownloadPhase, u64, u64)>,
+    priming: Option<(std::time::Instant, u8)>,
+    invalidated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RateAdmission { Ready, NewInterval, Awaiting, Reject }
+
+impl ProducerRateWindow {
+    const SOURCE_SAMPLES: u8 = 10;
+    const MIN_RECEIPT_SPACING: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn invalidate(&mut self) { self.invalidated |= self.latest.is_some(); }
+
+    fn observe(&mut self, now: std::time::Instant, d: &model::DownloadStatus) -> RateAdmission {
+        let mut new_interval = false;
+        if let Some((at, phase, net, disk)) = self.latest {
+            let Some(elapsed) = now.checked_duration_since(at) else { return RateAdmission::Reject };
+            if elapsed.is_zero() { return RateAdmission::Reject; }
+            new_interval = d.phase != phase || d.downloaded < net || d.disk_done < disk
+                || elapsed > NATIVE_RATE_FRESHNESS;
+        }
+        self.latest = Some((now, d.phase, d.downloaded, d.disk_done));
+        let invalidated = std::mem::take(&mut self.invalidated);
+        if new_interval || invalidated {
+            self.priming = Some((now, 1));
+            return if new_interval { RateAdmission::NewInterval } else { RateAdmission::Awaiting };
+        }
+        if let Some((last, count)) = self.priming {
+            // A burst of receipts delivered together cannot flush a
+            // pre-pause window. Keep that interval unmeasured, not zero.
+            if now.duration_since(last) < Self::MIN_RECEIPT_SPACING {
+                return RateAdmission::Awaiting;
+            }
+            if count + 1 < Self::SOURCE_SAMPLES {
+                self.priming = Some((now, count + 1));
+                return RateAdmission::Awaiting;
+            }
+            self.priming = None;
+        }
+        RateAdmission::Ready
+    }
+}
+
 #[cfg(test)]
 fn throughput_now<'a>(rows: impl Iterator<Item = &'a model::DownloadStatus>, online: bool) -> (u64, u64) {
     rows.map(|d| live_rates(d, online)).fold((0u64, 0u64), |(net, disk), (n, w)|
@@ -1719,6 +1791,7 @@ struct DesktopThroughput {
     // Each concurrent row must supply its own post-boundary event. An event
     // for the next task is not evidence of another row's cached rate.
     current: std::collections::BTreeMap<model::AppId, (std::time::Instant, (u64, u64))>,
+    producers: std::collections::BTreeMap<model::AppId, ProducerRateWindow>,
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
     revision: u64,
@@ -1731,9 +1804,44 @@ impl DesktopThroughput {
 
     fn set_scope(&mut self, scope: Option<DesktopRateScope>) {
         if self.scope != scope {
+            let mut producers = std::mem::take(&mut self.producers);
+            if let (Some(old), Some(new)) = (&self.scope, &scope)
+                && (old.owner, old.epoch, old.worker) == (new.owner, new.epoch, new.worker)
+            {
+                producers.retain(|app, producer| {
+                    let Some(row) = new.rows.iter().find(|(id, _, _)| id == app) else { return false };
+                    if old.link != new.link || !old.rows.contains(row) { producer.invalidate(); }
+                    true
+                });
+            } else {
+                producers.clear();
+            }
             self.reset();
+            self.producers = producers;
             self.scope = scope;
         }
+    }
+
+    fn record_status(&mut self, now: std::time::Instant, d: &model::DownloadStatus, rates: (u64, u64)) {
+        let Some(scope) = &self.scope else { return; };
+        let Some((_, _, paused)) = scope.rows.iter().find(|(id, _, _)| *id == d.app_id) else { return; };
+        let producer = self.producers.entry(d.app_id).or_default();
+        if *paused {
+            producer.invalidate();
+            self.record(d.app_id, now, (0, 0));
+            return;
+        }
+        match producer.observe(now, d) {
+            RateAdmission::Ready => self.record(d.app_id, now, rates),
+            RateAdmission::NewInterval | RateAdmission::Awaiting => self.reject_row_sample(d.app_id),
+            RateAdmission::Reject => {}
+        }
+    }
+
+    fn reject_row_sample(&mut self, app: model::AppId) {
+        self.current.remove(&app);
+        self.history.clear();
+        self.last_sample = None;
     }
 
     fn row_rates(&self, scope: &DesktopRateScope, app: model::AppId, now: std::time::Instant)
@@ -2306,7 +2414,7 @@ impl Downloads {
                     let event_metrics = client::download::transfer_readback(d, state.online(), pause);
                     let live = client::download::transfer_readback(current, state.online(), pause);
                     if current.app_id == w.app && current.install_dir == d.install_dir && live == event_metrics {
-                        self.capsule.graph.record(std::time::Instant::now(),
+                        self.capsule.graph.record_status(std::time::Instant::now(), current,
                             (live.network_bps, live.disk_bps),
                             matches!(live.phase, client::download::TransferActivity::Paused(_)));
                     }
@@ -2691,21 +2799,30 @@ impl Downloads {
         let Event::Download(d) = event else { return; };
         let Some(current) = state.downloads.get(&d.app_id) else { return; };
         if current.app_id != d.app_id || current.phase != d.phase || current.install_dir != d.install_dir
-            || current.paused != d.paused
+            || current.paused != d.paused || current.downloaded != d.downloaded || current.disk_done != d.disk_done
         { return; }
         let rates = live_rates(d, state.online());
         if rates != live_rates(current, state.online()) { return; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let rates = if d.verifying() {
-            rates
-        } else {
+        if !d.verifying() {
             let Some(rates) = self.native_queue_frame(state).and_then(|f| f.current)
                 .filter(|j| j.app == d.app_id)
                 .and_then(|j| self.native_throughput(state, &j))
-                .and_then(|v| v.rates) else { return; };
-            rates
-        };
-        self.throughput.record(d.app_id, std::time::Instant::now(), rates);
+                .and_then(|v| v.rates) else {
+                    // An exact native tick with an unqualified window cannot
+                    // leave the old desktop aggregate usable for two seconds.
+                    if self.throughput.scope.as_ref()
+                        .is_some_and(|scope| scope.rows.iter().any(|(id, _, _)| *id == d.app_id))
+                    {
+                        self.throughput.reject_row_sample(d.app_id);
+                    }
+                    return;
+                };
+            // Already qualified by the same worker's producer fence above.
+            self.throughput.record(d.app_id, std::time::Instant::now(), rates);
+            return;
+        }
+        self.throughput.record_status(std::time::Instant::now(), d, rates);
     }
 }
 
@@ -4580,6 +4697,69 @@ mod download_policy_tests {
         }
         assert_eq!(rates.history.len(), 120);
         assert_eq!(rates.rates(&successor, at(1300 + 127_000)), None);
+    }
+
+    #[test]
+    fn m26c_worker_rate_window_retires_peak_and_eta_witness_until_post_boundary_ticks() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut graph = NativeThroughputHistory::default();
+        let mut tick = D { phase: P::Downloading, downloaded: 900, disk_done: 700, ..D::default() };
+        graph.record_status(at(0), &tick, (4000, 3000), false);
+        assert_eq!(graph.view(at(0), false).peak, Some(4000));
+
+        graph.pause_boundary(at(1), true);
+        graph.pause_boundary(at(2), false);
+        graph.record_status(at(500), &tick, (4000, 3000), false);
+        for ms in 501..520 { graph.record_status(at(ms), &tick, (4000, 3000), false); }
+        assert_eq!(graph.view(at(519), false).rates, None);
+        for n in 1..9 {
+            graph.record_status(at(500 + n * 500), &tick, (4000, 3000), false);
+            assert_eq!(graph.view(at(500 + n * 500), false).peak, None);
+        }
+        tick.downloaded += 10;
+        // A positive write sample is independent of the disk progress total.
+        graph.record_status(at(5000), &tick, (21, 7), false);
+        assert_eq!(graph.view(at(5000), false).rates, Some((21, 7)));
+        assert_eq!(graph.view(at(5000), false).peak, Some(21));
+
+        tick.downloaded = 4;
+        graph.record_status(at(5500), &tick, (9000, 8000), false);
+        assert_eq!(graph.view(at(5500), false).rates, None);
+        assert_eq!(graph.view(at(5500), false).peak, None);
+        graph.record_status(at(5499), &tick, (9999, 9999), false);
+        assert!(graph.view(at(5500), false).net.is_empty());
+        tick.phase = P::Checking;
+        graph.record_status(at(6000), &tick, (0, 8000), false);
+        assert_eq!(graph.view(at(6000), false).rates, None);
+        graph.record_status(at(12_000), &tick, (0, 8000), false);
+        assert_eq!(graph.view(at(12_000), false).peak, None);
+    }
+
+    #[test]
+    fn m26c_desktop_counter_rewind_fences_row_and_shared_graph() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let scope = DesktopRateScope { owner: 3, epoch: 7, link: client::Link::Online,
+            worker: None, rows: vec![(9, P::Downloading, false)] };
+        let mut rates = DesktopThroughput::default();
+        rates.set_scope(Some(scope.clone()));
+        let mut tick = D { app_id: 9, phase: P::Downloading, downloaded: 99, disk_done: 88, ..D::default() };
+        rates.record_status(at(0), &tick, (90, 70));
+        assert_eq!(rates.rates(&scope, at(0)), Some((90, 70)));
+        tick.disk_done = 4;
+        rates.record_status(at(500), &tick, (90, 70));
+        assert_eq!(rates.rates(&scope, at(500)), None);
+        assert!(rates.history.is_empty());
+        for n in 1..9 { rates.record_status(at(500 + n * 500), &tick, (90, 70)); }
+        assert_eq!(rates.rates(&scope, at(4500)), None);
+        rates.record_status(at(5000), &tick, (0, 31));
+        assert_eq!(rates.rates(&scope, at(5000)), Some((0, 31)));
+        assert_eq!(rates.history.front(), Some(&(0, 31)));
     }
 
     #[test]

@@ -1787,13 +1787,9 @@ fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Optio
 }
 
 fn observed_download_fraction(completed: u64, total: u64) -> Option<(f32, u8)> {
-    if total == 0 || completed >= total {
-        return None;
-    }
-    // Floor independently of f32/format rounding: the final nonterminal
-    // sample may be less than one byte-percentage point short of equality.
-    let percent = (u128::from(completed) * 100 / u128::from(total)) as u8;
-    Some(((completed as f64 / total as f64) as f32, percent))
+    // Even a fully received byte axis does not prove the app is ready.
+    super::super::screens::measured_transfer_progress(completed, total)
+        .filter(|&(_, percent)| percent < 100)
 }
 
 fn header_download(f: &mut Frame<'_>) -> Option<crate::builtin::downloads::CapsuleTransfer> {
@@ -2221,7 +2217,7 @@ fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: Header
     if !battery.visible() { return; }
     let no_level = battery.percent.is_none();
     if !no_level && !matches!(battery.kind, Unknown | External | Stopped | Fault)
-        && !(battery.kind == Full && !battery.external)
+        && !(matches!(battery.kind, Full | Charging) && !battery.external)
     {
         return; // already painted by the unchanged measured battery painter
     }
@@ -2628,7 +2624,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
-    let battery = super::super::system::power::header_battery_display(&bp.sys_status);
+    let battery = super::super::system::power::frame_battery_snapshot(ui.ctx(), &bp.sys_status).display;
     let battery_percent = battery.percent;
     let battery_charging = battery.green();
     let battery_full = battery_charging && battery.kind == HeaderBatteryKind::Full;
@@ -4745,7 +4741,10 @@ mod tests {
         assert!(!gate.accepts(other_account, false));
         assert_ne!(download_worker_hero(first), download_worker_hero(same_app_new_job));
         assert_ne!(download_worker_hero(same_app_new_job), download_worker_hero(other_account));
-        assert_eq!(observed_download_fraction(u64::MAX - 1, u64::MAX).unwrap().1, 99);
+        let (fraction, percent) = observed_download_fraction(u64::MAX - 1, u64::MAX).unwrap();
+        assert!(fraction < 1.0);
+        assert_eq!(percent, 99);
+        assert_eq!(observed_download_fraction(u64::MAX, u64::MAX), None);
     }
 
     #[test]

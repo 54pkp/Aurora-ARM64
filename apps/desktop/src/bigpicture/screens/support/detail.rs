@@ -2,6 +2,7 @@
 //! path, link, account identifier or arguments on this page.
 use super::*;
 use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+use crate::offline_ui::OfflinePlayRecovery;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InstallIssue {
@@ -45,7 +46,6 @@ pub(super) fn launch_failure<'a>(
 ) -> Option<(LaunchScope, &'a str)> {
     let scope = state.launch_scope?;
     if state.phase != client::state::Phase::LoggedIn
-        || !state.online()
         || owner == 0
         || owner != state.steam_id
         || scope.owner != owner
@@ -61,12 +61,27 @@ pub(super) fn launch_failure<'a>(
     let LaunchOutcome::Failed(message) = state.launch_outcome.as_ref()? else {
         return None;
     };
-    Some((scope, message.as_str()))
+    let recovery = OfflinePlayRecovery::from_reason(message);
+    if !state.online() && !recovery.is_some_and(|kind| kind.matches_phase(scope.phase)) {
+        // Do not expose arbitrary offline failures, or turn an untouched
+        // offline/cached game into a missing-license diagnostic.
+        return None;
+    }
+    // A recognizable string at the wrong stage remains a generic failure.
+    let raw = if recovery.is_some_and(|kind| !kind.matches_phase(scope.phase)) {
+        ""
+    } else {
+        message.as_str()
+    };
+    Some((scope, raw))
 }
 
 /// Recognize only fixed producer prefixes. Do not scan arbitrary arguments,
 /// paths or later lines for diagnostic keywords, and never forward raw text.
 pub(super) fn launch_advice(raw: &str) -> Option<&'static str> {
+    if let Some(kind) = OfflinePlayRecovery::from_reason(raw) {
+        return Some(kind.advice());
+    }
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| raw.starts_with(*prefix));
     let copy = if raw.starts_with("The selected Proton version requires a missing Steam Linux Runtime.") {
         t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.")
@@ -209,6 +224,47 @@ mod tests {
         assert_eq!(InstallIssue::project(Some(InstallState::Downloading), None), Some(InstallIssue::Incomplete));
         assert_eq!(InstallIssue::project(Some(InstallState::Installed), None), Some(InstallIssue::FolderUnconfirmed));
         assert_eq!(InstallIssue::project(Some(InstallState::Installed), Some(true)), None);
+    }
+
+    #[test]
+    fn offline_support_only_explains_exact_current_launch_failures() {
+        use client::{Event, Link};
+        use OfflinePlayRecovery::{ConnectionUnavailable, RememberedSteamSignInRequired};
+
+        const REQUIRED: &str = "This game runs through the official Steam client. Steam can only start offline for an account it remembers: sign in to Steam once with \"Remember me\" while online.";
+        let mut state = client::State::default();
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        let mut scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn: 0, phase: LaunchPhase::Prepare };
+
+        for (phase, reason, expected) in [
+            (LaunchPhase::Prepare, "Offline", Some(ConnectionUnavailable)),
+            (LaunchPhase::Spawn, REQUIRED, Some(RememberedSteamSignInRequired)),
+            (LaunchPhase::Prepare, REQUIRED, None),
+            (LaunchPhase::Spawn, "Offline", None),
+            (LaunchPhase::Prepare, "Offline\nfixture-private-path", None),
+            (LaunchPhase::Spawn, "Steam didn't start the game. Check the Steam window for a message.", None),
+            (LaunchPhase::Spawn, "Game is unavailable", None),
+        ] {
+            scope.turn += 1;
+            scope.phase = phase;
+            state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+            assert!(launch_failure(&state, 7, 42).is_none());
+            state.apply(&Event::LaunchScoped { scope: LaunchScope { app_id: 43, ..scope },
+                outcome: LaunchOutcome::Failed(reason.into()) });
+            assert!(launch_failure(&state, 7, 42).is_none());
+            state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Failed(reason.into()) });
+            assert_eq!(launch_failure(&state, 7, 42).and_then(|(_, raw)| launch_advice(raw)),
+                expected.map(OfflinePlayRecovery::advice));
+            assert!(launch_failure(&state, 7, 43).is_none());
+            assert!(launch_failure(&state, 8, 42).is_none());
+        }
+        assert_ne!(ConnectionUnavailable.advice(), RememberedSteamSignInRequired.advice());
+        assert!(OfflinePlayRecovery::from_reason(&format!("{REQUIRED}\nfixture-private-path")).is_none());
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Failed(REQUIRED.into()) });
+        assert!(launch_failure(&state, 7, 42).is_none());
     }
 
     #[test]

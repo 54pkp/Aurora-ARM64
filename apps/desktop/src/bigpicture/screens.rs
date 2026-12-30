@@ -1562,11 +1562,61 @@ fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAct
 #[test]
 fn w29_detail_busy_view_is_not_pause_or_resume_and_unknown_has_no_fraction() {
     let (label, _, _, bar) = detail_transfer_button(
-        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }, GameButton::Normal, None, false);
+        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }, GameButton::Normal, None, false, true);
     assert!(label.contains(t!("View Downloads")));
     assert!(label.contains(t!("Paused")));
     assert_eq!(bar, None);
     assert!(!label.contains(t!("Resume")));
+}
+
+#[test]
+fn w52_detail_and_download_bars_do_not_claim_false_completion() {
+    use model::{DownloadPhase as Phase, DownloadStatus};
+    let id = 42;
+    let mut d = DownloadStatus { app_id: id, phase: Phase::Downloading,
+        downloaded: u64::MAX - 1, download_total: u64::MAX,
+        disk_done: 999, disk_total: 1000, ..Default::default() };
+    let detail = |d: &DownloadStatus, online| {
+        let action = MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
+        let (label, _, _, fraction) = detail_transfer_button(action, GameButton::Normal, Some(d), false, online);
+        (label, fraction)
+    };
+    let (label, fraction) = detail(&d, true);
+    assert!(label.ends_with("99%") && fraction.unwrap() < 1.0);
+    let (net, disk, _) = re5_download_active_bars(&d);
+    assert!(net.unwrap().fraction < 1.0);
+    let disk = disk.unwrap();
+    assert_eq!(disk.percent, 99);
+    assert!(disk.fraction < 1.0);
+    for phase in [client::download::TransferActivity::Waiting, client::download::TransferActivity::Offline] {
+        let (net, disk, _) = re5_download_observed_bars(&d, Some(phase));
+        assert!(net.unwrap().fraction < 1.0);
+        let disk = disk.unwrap();
+        assert!(disk.fraction < 1.0 && disk.percent == 99);
+    }
+
+    d.paused = true;
+    assert_eq!(re5_paused_head_percent(&d), Some(99));
+    assert!(detail(&d, true).0.contains(t!("Paused")));
+    d.paused = false;
+    assert!(detail(&d, false).0.contains(t!("Offline")));
+
+    d.downloaded = 4;
+    d.download_total = 0;
+    assert_eq!(detail(&d, true).1, None);
+    assert_eq!(re5_mini_transfer_percent(&d), None);
+    assert!(re5_download_active_bars(&d).0.is_none());
+
+    d.phase = Phase::Checking;
+    assert_eq!(detail(&d, true).1, None);
+    d.phase = Phase::Verifying;
+    assert!(detail(&d, true).0.ends_with("99%"));
+    d.disk_done = d.disk_total;
+    assert_eq!(detail(&d, true).1, None);
+    assert_eq!(re5_mini_transfer_percent(&d), None);
+    assert_eq!(re5_download_active_bars(&d).1.unwrap().percent, 100,
+        "an actual disk axis can finish without claiming the game is ready");
+    assert_eq!(d.app_id, id);
 }
 
 #[test]
@@ -1630,23 +1680,38 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
 /// Resume. Preserve the actual operation label without promising a false action.
 fn detail_transfer_button(
     a: MainAction, target: GameButton, status: Option<&model::DownloadStatus>,
-    waiting_for_steam: bool,
+    waiting_for_steam: bool, online: bool,
 ) -> (String, &'static str, Kind, Option<f32>) {
     if target == GameButton::Normal {
-        if let MainAction::Busy { fraction, verifying, paused } = a {
+        if let MainAction::Busy { verifying, paused, .. } = a {
             let phase = if paused { t!("Paused") }
                 else if verifying { t!("Verifying") }
                 else { match status.map(|d| &d.phase) {
                     Some(model::DownloadPhase::Preparing) => t!("Preparing"),
                     Some(model::DownloadPhase::Checking) => t!("Checking"),
                     Some(model::DownloadPhase::Finishing) => t!("Finishing"),
+                    Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
                     _ => t!("Downloading"),
                 }};
-            let measured = status.is_some_and(|d| d.shown().1 > 0);
-            let label = if fraction.is_finite() && measured {
-                format!("{} · {} {}%", t!("View Downloads"), phase, (fraction.clamp(0.0,1.0)*100.0).round() as u32)
-            } else { format!("{} · {}", t!("View Downloads"), phase) };
-            return (label, icons::DOWNLOAD, Kind::Secondary, measured.then_some(fraction.clamp(0.0,1.0)).filter(|v| v.is_finite()));
+            // The legacy fraction falls back to disk bytes for unknown wire
+            // totals and rounds float values. Use only the phase's own
+            // real byte denominator; equality is not a ready receipt.
+            let measured = status.and_then(|d| {
+                use model::DownloadPhase::*;
+                let (done, total) = match d.phase {
+                    Downloading => (d.downloaded, d.download_total),
+                    Verifying => (d.disk_done, d.disk_total),
+                    _ => return None,
+                };
+                download_rate::measured_transfer_progress(done, total)
+                    .filter(|&(_, percent)| percent < 100)
+            });
+            let command = t!("View Downloads");
+            let mut label = format!("{command} · {phase}");
+            if let Some((_, percent)) = measured {
+                label.push_str(&format!(" {percent}%"));
+            }
+            return (label, icons::DOWNLOAD, Kind::Secondary, measured.map(|(fraction, _)| fraction));
         }
     }
     main_button(a, target, waiting_for_steam)
@@ -8057,17 +8122,17 @@ fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->s
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let all_copies:&[model::InstalledGame]=&[];
         let stamp=library_ready_projection::Stamp {
-            frame:ui.ctx().cumulative_frame_nr(),owner,login,local_rev,apps_rev:f.app.apps_rev,
-            games:games.len(),rows:rows.len(),
+            owner,login,local_rev,apps_rev:f.app.apps_rev,games:games.len(),rows:rows.len(),
         };
-        // The context lock never covers app iteration or another context API.
-        // Only raw, order-preserving data indexes are reused within this frame.
+        // These indexes describe raw local/PICS data only. Owner/login and
+        // inventory/catalog revisions invalidate them even for same-size updates.
+        // Folder, family, worker and launch authorization stay live below.
         let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
         let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
-        let index=cached.filter(|c|c.stamp==stamp).map(|c|c.index).unwrap_or_else(||{
+        let index=cached.and_then(|c|c.into_matching_index(stamp)).unwrap_or_else(||{
             let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
                 f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
-            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached{stamp,index:index.clone()}));
+            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached::new(stamp,index.clone())));
             index
         });
         let mut candidates=Vec::new();
@@ -11159,7 +11224,7 @@ pub(crate) fn build_game_detail_model(
         } else {
             detail_transfer_button(
                 action, target, download_status_for_copy(&f.app.state, id, installed.as_ref()),
-                preparation == crate::launch_popup::Preparation::Steam,
+                preparation == crate::launch_popup::Preparation::Steam, f.app.state.online(),
             )
         };
         if let Some(face) = detail_running_face(f.app.state.playing, id, target, None) {
@@ -11168,7 +11233,7 @@ pub(crate) fn build_game_detail_model(
             match action {
                 MainAction::Play | MainAction::Install | MainAction::Update
                     if !detail_catalog_license(&f.app.state,id) =>
-                        PrimaryCtaKind::Status{label:t!("License unavailable").into(),icon:icons::LOCK},
+                        PrimaryCtaKind::Status{label:crate::offline_ui::blocked_play_access_label(&f.app.state,id).into(),icon:icons::LOCK},
                 MainAction::Play => PrimaryCtaKind::Play,
                 MainAction::Update => PrimaryCtaKind::Update,
                 MainAction::Install => PrimaryCtaKind::Install,
@@ -11845,7 +11910,7 @@ fn dispatch_game_detail_action(
             let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
-                f.actions.push(Action::Toast(t!("License unavailable").into()));return;
+                f.actions.push(Action::Toast(crate::offline_ui::blocked_play_access_advice(&f.app.state,id).into()));return;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let shared_job = bp.slot.active(id)
@@ -20160,6 +20225,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "download_rate.rs"]
 mod download_rate;
+pub(super) use download_rate::measured_transfer_progress;
 
 // Shared download selection and fresh-input helpers are used by every skin/platform.
 // The module itself fences the native ARM queue/review implementation.
@@ -20888,9 +20954,25 @@ fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
     d.phase == model::DownloadPhase::Preparing && !d.paused && d.error.is_none()
 }
 
+// Active local validation and a still-enumerating depot check do not
+// share the wire denominator. A positive wire count with unknown total
+// cannot silently borrow the disk percentage.
+fn re5_mini_transfer_percent(d: &model::DownloadStatus) -> Option<u8> {
+    use model::DownloadPhase::*;
+    let (done, total) = match d.phase {
+        Checking => return None,
+        Verifying => (d.disk_done, d.disk_total),
+        Downloading if d.downloaded > 0 || d.download_total > 0 =>
+            (d.downloaded, d.download_total),
+        _ if d.download_total > 0 => (d.downloaded, d.download_total),
+        _ => (d.disk_done, d.disk_total),
+    };
+    download_rate::measured_transfer_progress(done, total)
+        .and_then(|(_, percent)| (percent < 100).then_some(percent))
+}
+
 fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
-    (re5_paused_transfer(d) && d.phase != model::DownloadPhase::Checking && d.shown().1 != 0)
-        .then(|| (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
+    re5_paused_transfer(d).then(|| re5_mini_transfer_percent(d)).flatten()
 }
 
 fn re5_download_wait_status(activity: Option<client::download::TransferActivity>) -> Option<&'static str> {
@@ -21038,23 +21120,21 @@ fn re5_download_observed_bars(
     // The legacy phase projection is Preparing for Waiting/Offline. This is
     // not a real preallocation operation. Keep exact known counters and the
     // explicit state, without an invented indeterminate sweep/percentage.
-    let net = (d.download_total > 0).then(|| {
-        let done = d.downloaded.min(d.download_total);
-        let bytes = i18n::steam_loc_args(
-            "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
-            &[&ui::bytes(done), &ui::bytes(d.download_total)],
-        );
-        ActiveNetBarData { label: status.to_owned(), bytes_text: bytes,
-            fraction: (done as f32 / d.download_total as f32).clamp(0.0, 1.0) }
-    });
-    let disk = (d.disk_total > 0).then(|| {
-        let fraction = (d.disk_done.min(d.disk_total) as f32 / d.disk_total as f32).clamp(0.0, 1.0);
-        // If the network lane already shows the wait reason, the disk can
-        // independently display actual local work. Never claim a pause.
-        let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
-        ActiveDiskBarData { label: label.to_owned(), percent: (fraction * 100.0).round() as u8,
-            fraction, indeterminate: false }
-    });
+    let net = download_rate::measured_transfer_progress(d.downloaded, d.download_total)
+        .map(|(fraction, _)| {
+            let bytes_text = i18n::steam_loc_args(
+                "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
+                &[&ui::bytes(d.downloaded), &ui::bytes(d.download_total)],
+            );
+            ActiveNetBarData { label: status.to_owned(), bytes_text, fraction }
+        });
+    let disk = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+        .map(|(fraction, percent)| {
+            // If the network lane already shows the wait reason, the disk can
+            // independently display actual local work. Never claim a pause.
+            let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
+            ActiveDiskBarData { label: label.to_owned(), percent, fraction, indeterminate: false }
+        });
     let fallback = (net.is_none() && disk.is_none()).then(|| status.to_owned());
     (net, disk, fallback)
 }
@@ -21082,9 +21162,10 @@ fn re5_download_active_bars(
     if re5_paused_transfer(d) {
         return (None, None, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
     }
-    let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Downloading | Finishing) {
-        let clamped = d.downloaded.min(d.download_total);
-        let complete = clamped >= d.download_total;
+    let net_progress = download_rate::measured_transfer_progress(d.downloaded, d.download_total);
+    let net_bar = if let Some((fraction, percent)) = net_progress
+        .filter(|_| matches!(d.phase, Preparing | Downloading | Finishing)) {
+        let complete = percent == 100;
         let label = if d.paused {
             i18n::steam_loc_or("#Downloads_State_Paused", "Paused")
         } else if complete {
@@ -21097,9 +21178,8 @@ fn re5_download_active_bars(
         let bytes_text = i18n::steam_loc_args(
             "#Downloads_DownloadedBytesInProgress_Short",
             "%1$s / %2$s",
-            &[&ui::bytes(clamped), &ui::bytes(d.download_total)],
+            &[&ui::bytes(d.downloaded), &ui::bytes(d.download_total)],
         );
-        let fraction = (clamped as f32 / d.download_total as f32).clamp(0.0, 1.0);
         Some(ActiveNetBarData { label, bytes_text, fraction })
     } else {
         None
@@ -21109,10 +21189,9 @@ fn re5_download_active_bars(
     let disk_active = preallocating || (d.disk_total > 0
         && (matches!(d.phase, Verifying | Finishing)
             || (d.phase == Downloading && (d.disk_done > 0 || d.disk_speed > 0))));
-    let disk_bar = if disk_active {
-        let clamped = d.disk_done.min(d.disk_total);
-        let fraction = if d.disk_total > 0 { (clamped as f32 / d.disk_total as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+    let disk_progress = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+        .or_else(|| preallocating.then_some((0.0, 0)));
+    let disk_bar = if let Some((fraction, percent)) = disk_progress.filter(|_| disk_active) {
         let label = match d.phase {
             _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
@@ -22779,21 +22858,18 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, d.paused, d.verifying()));
         let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
-        let pct = (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8;
+        let mini_status = |label: String| match re5_mini_transfer_percent(d) {
+            Some(percent) => Re5DownloadRightStatus::PausedBar { label, percent },
+            None => Re5DownloadRightStatus::Text { text: label, error: false },
+        };
         if re5_paused_transfer(d) {
             // This row did not match the active worker. Paused metadata alone
             // cannot grant a Resume action or imply a global queue pause.
             row.icon = ssv::DownloadActionIcon::Inspect;
-            row.right_status = Re5DownloadRightStatus::PausedBar {
-                label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
-                percent: pct,
-            };
+            row.right_status = mini_status(i18n::steam_loc_or("#Downloads_State_Paused", "Paused"));
         } else if d.verifying() {
             row.icon = ssv::DownloadActionIcon::DownloadTray;
-            row.right_status = Re5DownloadRightStatus::PausedBar {
-                label: i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
-                percent: pct,
-            };
+            row.right_status = mini_status(i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"));
         } else {
             row.icon = ssv::DownloadActionIcon::DownloadTray;
             row.right_status = Re5DownloadRightStatus::Text {
@@ -24360,7 +24436,7 @@ mod re5_download_tests {
             let (net, disk, status) = re5_download_active_bars(&paused);
             assert!(net.is_none() && disk.is_none() && status.is_some());
             assert_eq!(re5_paused_head_percent(&paused), (phase != Checking).then_some(21));
-            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase != Checking).then_some(2));
+            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase == Preparing).then_some(2));
             assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, disk_total: 0, ..paused.clone() }), None);
             for ineligible in [DownloadStatus { paused: false, ..paused.clone() },
                 DownloadStatus { phase: Verifying, ..paused.clone() }, DownloadStatus { phase: Queued, ..paused.clone() },
@@ -32119,12 +32195,12 @@ mod steam_skin_screens_tests {
         use crate::bigpicture::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
         let pending = MainAction::ViewPendingDownloads;
         let verifying = MainAction::IntegrityVerification;
-        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false);
+        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false, true);
         assert_eq!(label, t!("View Downloads"));
         assert_eq!(icon, icons::DOWNLOAD);
         assert_eq!(progress, None);
         assert_eq!(detail_download_issue_subtitle(pending), None);
-        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false);
+        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false, true);
         assert_eq!(label, t!("File integrity verification"));
         assert_eq!(icon, icons::CLOCK);
         assert_eq!(progress, None);

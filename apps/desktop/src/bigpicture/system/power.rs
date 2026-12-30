@@ -1973,6 +1973,13 @@ impl HeaderBatteryDisplay {
         self.external && matches!(self.kind, HeaderBatteryKind::Charging | HeaderBatteryKind::Full | HeaderBatteryKind::Legacy)
     }
 
+    /// Match the measured fill's low-level color. A confirmed charging/full
+    /// mark supersedes low ink, while a fault keeps its independent warning.
+    pub(crate) fn low_level(self) -> bool {
+        self.kind == HeaderBatteryKind::Low || (!self.green()
+            && self.kind != HeaderBatteryKind::Fault && self.percent.is_some_and(|pct| pct <= 20))
+    }
+
     /// Keep an observed stop separate from both Full and an applied limit.
     /// No same-pack threshold is part of this worker publication.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2025,45 +2032,147 @@ impl HeaderBatteryDisplay {
     }
 }
 
-pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatteryDisplay {
-    use HeaderBatteryKind::*;
+/// Passive battery presentation for one UI frame. Both the header and the
+/// Settings rows use this exact owned value; writer capability stays separate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatteryUiSnapshot {
+    pub(crate) display: HeaderBatteryDisplay,
+    pub(crate) detail: String,
+    pub(crate) phase: super::hardware_info::BatteryStatus,
+}
+
+impl BatteryUiSnapshot {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use super::telemetry::Battery;
-        match status.health.battery {
-            Battery::Absent => return HeaderBatteryDisplay { kind: Absent, percent: None, external: false, critical: false, charge_limit: None, power_source: None },
-            Battery::Present { percent, .. } => {
-                // Copy the same worker publication as QAM, gated by its
-                // original age/wake epoch. Do not join an old AC reading to a
-                // fresh percent, or fall back to the legacy charging bool.
-                if let Some(pack) = super::SystemStatus::latest_qam_battery_readback()
-                    .filter(|pack| pack.percent == percent)
-                {
-                    if let Some(receipt) = pack.active_charge {
-                        return HeaderBatteryDisplay::from_active_charge(pack.percent, pack.low, pack.fault, receipt);
-                    }
-                    return HeaderBatteryDisplay::from_observation(
-                        pack.percent, pack.direction, pack.stopped, pack.full,
-                        pack.ac, pack.low, pack.fault,
-                    );
-                }
-            }
-            Battery::Unknown => {}
+    pub(crate) fn from_worker(
+        battery: super::telemetry::Battery, pack: Option<super::telemetry::QamBatteryReadback>,
+    ) -> Self {
+        use super::hardware_info::BatteryStatus as Phase;
+        use super::telemetry::{Battery, Charge};
+        use HeaderBatteryKind::*;
+        let Some(pack) = pack else {
+            let kind = if battery == Battery::Absent { Absent } else { Unknown };
+            return Self {
+                display: HeaderBatteryDisplay { kind, percent: None, external: false,
+                    critical: false, charge_limit: None, power_source: None },
+                detail: if kind == Absent { Battery::Absent } else { Battery::Unknown }
+                    .ui_detail(None, None),
+                phase: Phase::Unknown,
+            };
+        };
+        // The same selected internal pack owns all passive fields. A separate
+        // threshold read is corroboration only, never a newer phase/AC source.
+        let mut display = HeaderBatteryDisplay::from_observation(
+            pack.percent, pack.direction, pack.stopped, pack.full, pack.ac, pack.low, pack.fault);
+        if !pack.fault && pack.direction == Some(true) && !pack.stopped && !pack.full && pack.ac.is_none() {
+            // Explicit pack phase, unknown external input: no green fill.
+            display.kind = Charging;
         }
-        HeaderBatteryDisplay { kind: Unknown, percent: None, external: false, critical: false, charge_limit: None, power_source: None }
+        let phase = match display.kind {
+            Charging => Phase::Charging,
+            Full => Phase::Full,
+            Stopped => Phase::NotCharging,
+            Discharging | Low | External if pack.direction == Some(false) => Phase::Discharging,
+            _ => Phase::Unknown,
+        };
+        display.charge_limit = pack.active_charge
+            .filter(|receipt| receipt.status == phase && receipt.ac == pack.ac)
+            .map(|receipt| receipt.threshold_pct);
+        let charge = match phase {
+            Phase::Charging => Charge::Charging, Phase::Full => Charge::Full,
+            Phase::NotCharging => Charge::Stopped, Phase::Discharging => Charge::Discharging,
+            _ => Charge::Unknown,
+        };
+        let detail = battery.ui_detail(Some(charge), Some(display.low_level()));
+        Self { display, detail, phase }
     }
+
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    {
+    fn legacy(status: &super::SystemStatus) -> Self {
+        use HeaderBatteryKind::*;
         let percent = status.battery_percent.filter(|&pct| pct <= 100);
-        HeaderBatteryDisplay {
-            kind: if percent.is_some() { Legacy } else { Absent },
-            percent,
-            external: percent.is_some() && status.battery_charging,
-            critical: false,
-            charge_limit: None,
-            power_source: None,
+        Self {
+            display: HeaderBatteryDisplay {
+                kind: if percent.is_some() { Legacy } else { Absent },
+                percent, external: percent.is_some() && status.battery_charging,
+                critical: false, charge_limit: None, power_source: None,
+            },
+            detail: percent.map(|pct| format!("{pct}%")).unwrap_or_default(),
+            phase: super::hardware_info::BatteryStatus::Unknown,
         }
     }
+}
+
+#[derive(Clone)]
+struct FrameBatterySnapshot {
+    frame: u64,
+    wake: u64,
+    value: BatteryUiSnapshot,
+}
+
+fn frame_battery_with(
+    ctx: &egui::Context, wake: u64, sample: impl FnOnce() -> BatteryUiSnapshot,
+) -> BatteryUiSnapshot {
+    let frame = ctx.cumulative_frame_nr();
+    let id = egui::Id::unique("ui-internal-battery-snapshot").with(ctx.viewport_id());
+    if let Some(old) = ctx.data(|d| d.get_temp::<FrameBatterySnapshot>(id))
+        && old.frame == frame && old.wake == wake
+    { return old.value; }
+    let value = sample();
+    ctx.data_mut(|d| d.insert_temp(id, FrameBatterySnapshot { frame, wake, value: value.clone() }));
+    value
+}
+
+pub(crate) fn frame_battery_snapshot(ctx: &egui::Context, status: &super::SystemStatus) -> BatteryUiSnapshot {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let wake = crate::odin_resume::recovery::global_wake_epoch();
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let wake = 0;
+    frame_battery_with(ctx, wake, || {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let _ = status; // a percent-equal stale health cache is not identity.
+            use super::telemetry::Battery;
+            let Some((battery, pack, remaining)) = super::SystemStatus::latest_ui_battery_readback() else {
+                return BatteryUiSnapshot::from_worker(Battery::Unknown, None);
+            };
+            ctx.request_repaint_after(remaining);
+            BatteryUiSnapshot::from_worker(battery, pack)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { BatteryUiSnapshot::legacy(status) }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatteryDisplay {
+    frame_battery_snapshot(&egui::Context::default(), status).display
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
+    let ctx = egui::Context::default();
+    let make = |pct, charging| BatteryUiSnapshot {
+        display: HeaderBatteryDisplay::from_observation(Some(pct), Some(charging),
+            false, false, Some(charging), false, false),
+        detail: format!("{pct}%"), phase: super::hardware_info::BatteryStatus::Unknown,
+    };
+    let charging = make(18, true);
+    let draining = make(18, false);
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let a = frame_battery_with(ui.ctx(), 10, || charging.clone());
+        assert_eq!(a, charging);
+        let b = frame_battery_with(ui.ctx(), 10, || panic!("second read in same frame"));
+        assert_eq!(b, charging);
+        assert!(b.display.green() && !b.display.low_level());
+        let c = frame_battery_with(ui.ctx(), 11, || draining.clone());
+        assert_eq!(c, draining);
+        assert!(c.display.low_level() && !c.display.green());
+        assert_eq!(frame_battery_with(ui.ctx(), 11, || panic!("second read after wake")), draining);
+    });
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        assert_eq!(frame_battery_with(ui.ctx(), 11, || charging.clone()), charging);
+    });
 }
 
 #[cfg(test)]

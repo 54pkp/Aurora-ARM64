@@ -4,6 +4,35 @@
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use client::download::{TransferActivity, TransferReadback};
 
+/// Report only measured progress on one axis. Floor the integer percentage
+/// before converting to float and never paint an incomplete axis as full.
+pub(crate) fn measured_transfer_progress(done: u64, total: u64) -> Option<(f32, u8)> {
+    if total == 0 || done > total {
+        return None;
+    }
+    let percent = (u128::from(done) * 100 / u128::from(total)) as u8;
+    let fraction = if done == total {
+        1.0
+    } else {
+        ((done as f64 / total as f64) as f32).min(1.0_f32.next_down())
+    };
+    Some((fraction, percent))
+}
+
+#[test]
+fn measured_transfer_axis_never_rounds_incomplete_counts_up_to_full() {
+    for (done, total) in [(999, 1000), (u64::MAX - 1, u64::MAX)] {
+        let (fraction, percent) = measured_transfer_progress(done, total).unwrap();
+        assert!(fraction < 1.0);
+        assert_eq!(percent, 99);
+    }
+    assert_eq!(measured_transfer_progress(0, 100), Some((0.0, 0)));
+    assert_eq!(measured_transfer_progress(13, 100), Some((0.13, 13)));
+    assert_eq!(measured_transfer_progress(100, 100), Some((1.0, 100)));
+    assert_eq!(measured_transfer_progress(100, 0), None);
+    assert_eq!(measured_transfer_progress(101, 100), None);
+}
+
 pub(crate) const MIN_CAP_KIB: u32 = 256;
 pub(crate) const MAX_CAP_KIB: u32 = 100_000;
 pub(crate) const CAP_INPUT_MAX_BYTES: usize = 32;
