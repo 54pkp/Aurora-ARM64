@@ -87,15 +87,125 @@ fn resolve_return(ticket:ShelfReturn,kind:NativeShelf,visit:u64,domain:Id,
     if (ticket.kind,ticket.visit,ticket.domain,ticket.page,ticket.limit)!=(kind,visit,domain,page,limit) {
         return (None,None);
     }
-    if ticket.waiting.is_none() && current.is_none() {
+    // Shelf has a safe filter fallback; Home has no matching fallback row.
+    if ticket.waiting.is_none()
+        && (current.is_none() || (current == Some(ticket.opener) && complete && found.is_none()))
+    {
         return (None, Some(fallback));
     }
-    let first=ticket.waiting.is_none()&&current==Some(ticket.opener);
-    let waiting=ticket.waiting==Some(epoch)&&!deliberate;
+    let (wait,focus)=resolve_browse_return(ticket.opener,ticket.waiting,epoch,current,deliberate,found,complete);
+    (wait.map(|epoch|ShelfReturn{waiting:Some(epoch),..ticket}),focus)
+}
+
+// The accepted opener is stronger than the release used to return from
+// detail. After that first return, new browsing input always revokes it.
+fn resolve_browse_return(opener:Id,waiting:Option<u64>,epoch:u64,current:Option<Id>,
+    deliberate:bool,found:Option<Id>,complete:bool)->(Option<u64>,Option<Id>) {
+    let first=waiting.is_none()&&current==Some(opener);
+    let waiting=waiting==Some(epoch)&&!deliberate;
     if !first&&!waiting {return (None,None);}
     if let Some(id)=found {return (None,Some(id));}
-    if complete {return (None, first.then_some(fallback));}
-    (Some(ShelfReturn{waiting:Some(epoch),..ticket}),None)
+    if complete {return (None,None);}
+    (Some(epoch),None)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct HomeReturn {
+    domain:Id,
+    product:AppId,
+    opener:Id,
+    direct_return_epoch:u64,
+    waiting:Option<u64>,
+}
+
+fn home_return_key()->Id {Id::unique("native-store-home-logical-return")}
+fn home_domain(scope:&NativeShelfScope)->Id {Id::unique(("native-store-home-return",scope))}
+
+fn home_owner_current(bp:&BigPicture,f:&Frame)->bool {
+    bp.page()==Page::Tab(Tab::Store) && bp.active && !bp.in_game()
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active()
+        && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store)
+        && !f.app.demo && !f.app.exiting && f.app.state.online()
+}
+fn home_current(bp:&BigPicture,ui:&Ui,f:&Frame)->bool {
+    home_owner_current(bp,f) && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+        && crate::bigpicture::handoff::focused(ui.ctx())
+}
+
+pub(super) fn home_featured_id(app:AppId)->Id {Id::unique(("bp-feat",app))}
+pub(super) fn home_section_id(section:&str,app:AppId)->Id {Id::unique(("bp-sec",section,app))}
+pub(super) fn home_sections(sections:&[store::Section])->impl Iterator<Item=&store::Section> {
+    sections.iter().filter(|s| !s.items.is_empty() || NativeShelf::from_key(&s.id).is_some()).take(6)
+}
+
+// Same IDs and visible-section bounds used by the actual preview paint.
+// A different Pending card cannot extend this product's return. Denied
+// content cannot get a focus ID; a real replacement section for the same
+// product is eligible only after the original visibility gate has accepted it.
+fn home_projection(ticket:HomeReturn,featured:&[store::Item],sections:&[store::Section],
+    shown:&std::collections::HashMap<AppId,Option<bool>>)->(Option<Id>,bool) {
+    let mut candidates=featured.iter().filter(|item|item.app_id==ticket.product)
+        .map(|item|home_featured_id(item.app_id))
+        .chain(home_sections(sections).flat_map(|sec|sec.items.iter()
+            .filter(move |item|item.app_id==ticket.product)
+            .map(move |item|home_section_id(&sec.id,item.app_id))));
+    let first=candidates.next();
+    if first.is_none(){return (None,true);}
+    match shown.get(&ticket.product).copied().flatten() {
+        Some(true)=>{
+            let found=if first==Some(ticket.opener)||candidates.any(|id|id==ticket.opener){
+                Some(ticket.opener)
+            }else{first};
+            (found,true)
+        },
+        Some(false)=>(None,true),
+        None=>(None,false),
+    }
+}
+
+fn resolve_home(ticket:HomeReturn,domain:Option<Id>,epoch:u64,current:Option<Id>,
+    deliberate:bool,found:Option<Id>,complete:bool)->(Option<HomeReturn>,Option<Id>) {
+    if domain!=Some(ticket.domain)||epoch!=ticket.direct_return_epoch{return (None,None);}
+    let (wait,focus)=resolve_browse_return(ticket.opener,ticket.waiting,epoch,current,deliberate,found,complete);
+    (wait.map(|epoch|HomeReturn{waiting:Some(epoch),..ticket}),focus)
+}
+
+pub(super) fn home_opener(bp:&BigPicture,ui:&Ui,f:&mut Frame,hit:&Hit)->Option<(Id,Id)> {
+    if !home_current(bp,ui,f)||!hit.activated||!hit.focused{return None;}
+    let opener=bp.focus.current?;
+    if hit.response.as_ref().is_some_and(|r|r.id!=opener){return None;}
+    let scope=with_store(f.app,f.actions,|st,cx|st.native_shelf_scope(cx)).flatten()?;
+    Some((home_domain(&scope),opener))
+}
+
+pub(super) fn remember_home(bp:&BigPicture,ui:&Ui,product:AppId,origin:Option<(Id,Id)>) {
+    if let Some((domain,opener))=origin && bp.page()==Page::StoreApp(product) {
+        ui.ctx().data_mut(|d|d.insert_temp(home_return_key(),HomeReturn{
+            domain,product,opener,direct_return_epoch:bp.page_focus_epoch.wrapping_add(1),waiting:None,
+        }));
+    }
+}
+
+pub(super) fn recover_home(bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Option<&NativeShelfScope>,
+    projection:Option<(&[store::Item],&[store::Section],&std::collections::HashMap<AppId,Option<bool>>)>,
+    complete:bool) {
+    let key=home_return_key();
+    let Some(ticket)=ui.ctx().data(|d|d.get_temp::<HomeReturn>(key)) else{return;};
+    // Do not consume the ticket on a discarded layout pass. A transient
+    // paint-only return may arm the original opener, but cannot reveal it.
+    if ui.ctx().current_pass_index()!=0||ui.ctx().will_discard(){return;}
+    let domain=scope.filter(|_|home_owner_current(bp,f)&&crate::bigpicture::handoff::focused(ui.ctx())).map(home_domain);
+    let (found,complete)=if ui.is_enabled()&&ui.is_visible(){
+        projection.map_or((None,complete),|(featured,sections,shown)|home_projection(ticket,featured,sections,shown))
+    }else{(None,false)};
+    // Hover can intentionally change the selected card without a press.
+    let deliberate=super::store_editions::fresh_browse_input(bp,ui)
+        || ui.input(|i|i.pointer.delta()!=egui::Vec2::ZERO);
+    let (next,focus)=resolve_home(ticket,domain,bp.page_focus_epoch,bp.focus.current,deliberate,found,complete);
+    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<HomeReturn>(key)});
+    if let Some(focus)=focus{super::store_editions::reveal_browse_focus(bp,ui,focus);}
 }
 
 fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShelf,visit:u64,domain:Id) {
@@ -500,6 +610,66 @@ mod tests {
                 different_epoch,Some(neighbor),deliberate,Some(next),true,fallback),(None,None));
         }
         assert_eq!(resolve_return(wait,kind,7,domain,1,Some(1000),epoch,Some(neighbor),false,None,true,fallback),(None,None));
+    }
+
+    #[test]
+    fn w52_store_home_return_late_same_app_uses_real_preview_id_and_revokes_on_navigation() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture{active:true,..Default::default()};
+        let item=|app|store::Item{app_id:app,name:String::new(),header:String::new(),large:None,
+            price:store::Price::default(),windows:true};
+        let section=|id:&str,apps:&[AppId]|store::Section{id:id.into(),title:String::new(),
+            items:apps.iter().copied().map(item).collect()};
+        bp.switch_tab(Tab::Store,1.0,true);
+        let opener=home_section_id("synthetic original section",42);
+        bp.focus.current=Some(opener);
+        bp.open(Page::StoreApp(42),2.0);
+        let domain=Id::new("synthetic home scope");
+        let ticket=HomeReturn{domain,product:42,opener,direct_return_epoch:bp.page_focus_epoch.wrapping_add(1),waiting:None};
+        bp.back(3.0);
+        let epoch=bp.page_focus_epoch;
+        assert_eq!(epoch,ticket.direct_return_epoch);
+        assert_eq!(bp.page(),Page::Tab(Tab::Store));
+        assert_eq!(bp.focus.current,Some(opener));
+        let mut shown=std::collections::HashMap::from([(42,None),(43,Some(true)),(44,None)]);
+        let neighbor=home_featured_id(43);
+        let replacement=home_section_id("synthetic replacement",42);
+        let featured=vec![item(43)];
+        let sections=vec![section("synthetic replacement",&[43,42,44])];
+        let (found,complete)=home_projection(ticket,&featured,&sections,&shown);
+        assert_eq!((found,complete),(None,false));
+        let (wait,focus)=resolve_home(ticket,Some(domain),epoch,Some(opener),true,found,complete);
+        let wait=wait.unwrap();
+        assert!(focus.is_none());
+        bp.focus.current=Some(neighbor);
+        shown.insert(42,Some(true));
+        let (found,complete)=home_projection(wait,&featured,&sections,&shown);
+        assert_eq!((found,complete),(Some(replacement),true));
+        assert_eq!(resolve_home(wait,Some(domain),epoch,Some(neighbor),false,found,complete),(None,Some(replacement)));
+        for (scope,visit,manual) in [(None,epoch,false),(Some(Id::new("different scope")),epoch,false),
+            (Some(domain),epoch+1,false),(Some(domain),epoch,true)]{
+            assert_eq!(resolve_home(wait,scope,visit,Some(neighbor),manual,found,complete),(None,None));
+        }
+        assert_eq!(resolve_home(ticket,Some(domain),epoch+1,Some(opener),false,found,complete),(None,None));
+        let denied=std::collections::HashMap::from([(42,Some(false)),(44,None)]);
+        assert_eq!(home_projection(wait,&featured,&sections,&denied),(None,true));
+        let missing=vec![section("unrelated",&[43,44])];
+        assert_eq!(home_projection(wait,&featured,&missing,&shown),(None,true));
+        let both=vec![section("synthetic replacement",&[42]),section("synthetic original section",&[42])];
+        assert_eq!(home_projection(wait,&featured,&both,&shown),(Some(opener),true));
+        let mut outside=(0..6).map(|i|section(&format!("visible-{i}"),&[43])).collect::<Vec<_>>();
+        outside.push(section("synthetic replacement",&[42]));
+        assert_eq!(home_projection(wait,&featured,&outside,&shown),(None,true));
+        let clip=Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,600.0));
+        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            bp.focus.begin(ui,None,true);
+            super::super::store_editions::reveal_browse_focus(&mut bp,ui,replacement);
+            let left=Rect::from_min_size(pos2(20.0,20.0),vec2(200.0,100.0));
+            assert!(!bp.focus.item(ui,neighbor,left,clip,Place::Page).activated);
+            let returned=bp.focus.item(ui,replacement,left.translate(vec2(240.0,0.0)),clip,Place::Page);
+            assert!(returned.focused&&!returned.activated);
+        });
+        out.drop_without_applying_deltas();
     }
 
     #[test]
