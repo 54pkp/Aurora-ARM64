@@ -7166,7 +7166,6 @@ mod re5_search_geometry_tests {
     #[test]
     fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
         let ctx = search_paint_context();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "An exceptionally long synthetic library title ".repeat(12);
         exercise_long_missing_title(&ctx, &title);
     }
@@ -7179,6 +7178,7 @@ mod re5_search_geometry_tests {
     }
 
     fn exercise_long_missing_title(ctx: &egui::Context, title: &str) {
+        let mut textures = crate::test_textures::FrameTextures::default();
         for s in [1.0, 1.25, 1.42, 1.5] {
             let art = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards[0].art_rect;
             let mut out = ctx.run_ui(Default::default(), |ui| {

@@ -2152,9 +2152,8 @@ impl SectionState {
         if self.focus.current != Some(target) {
             return false;
         }
-        let clipped = self.focus.focused().is_some_and(|(row, Place::Page)| {
-            !body_clip.is_finite() || !body_clip.is_positive() || !body_clip.contains_rect(row)
-        });
+        let Some((row, Place::Page)) = self.focus.focused() else { return false };
+        let clipped = !body_clip.is_finite() || !body_clip.is_positive() || !body_clip.contains_rect(row);
         if clipped && self.steam_manual_row == Some(target) {
             self.steam_manual_row = None;
             return true;

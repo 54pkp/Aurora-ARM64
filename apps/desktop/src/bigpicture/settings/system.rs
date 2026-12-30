@@ -6926,7 +6926,8 @@ fn radio_settings_action(bp: &BigPicture, f: &Frame, ctx: &egui::Context, sectio
 }
 
 pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    let steam_skin = bp.is_steam_skin();
+    let steam_launcher = steam_skin && !bp.in_game();
     let mut out = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let wifi_proxy_mode = {
@@ -6935,7 +6936,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             &mut bp.system,
             &bp.sys_status,
             &mut bp.settings.wifi_scanned_once,
-            bp.is_steam_skin(),
+            steam_skin,
             steam_launcher,
             f.app.demo,
             f.app.exiting,
