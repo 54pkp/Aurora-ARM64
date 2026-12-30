@@ -556,11 +556,28 @@ pub(in crate::bigpicture) enum TrackChange {
     Mute { was: bool, set: bool },
 }
 
+/// A relative step is based on what the user actually saw, whereas a
+/// directed pointer has an absolute position. Neither may outlive a change
+/// of mute observation while waiting for the fresh worker sample.
+#[derive(Clone, Copy, Debug)]
+struct GainBasis {
+    painted: u8,
+    mute: Option<bool>,
+    relative: bool,
+}
+
+impl GainBasis {
+    fn matches(self, gain: u8, mute: Option<bool>) -> bool {
+        self.mute == mute && (!self.relative || self.painted == gain)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::bigpicture) struct Intent {
     binding: Binding,
     visit: Arc<AtomicBool>,
     owner_lease: Option<Arc<AtomicBool>>,
+    gain_basis: Option<GainBasis>,
     visible_lease: Option<Arc<AtomicBool>>,
     change: TrackChange,
 }
@@ -574,7 +591,7 @@ impl Intent {
     pub(in crate::bigpicture) fn mixer_probe_fixture(latest: Publication<'_>, change: TrackChange) -> Self {
         Self {
             binding: select_stream(None, latest, &latest.streams[0]).unwrap(),
-            visit: Arc::new(AtomicBool::new(true)), owner_lease: None, visible_lease: None, change,
+            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, visible_lease: None, change,
         }
     }
 
@@ -583,7 +600,7 @@ impl Intent {
         let stream = tests::stream("41", "Fixture", Some(42), 26);
         let binding = select(Some(42), tests::pulse(std::slice::from_ref(&stream))).unwrap();
         Self {
-            binding, visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
             visible_lease: Some(Arc::new(AtomicBool::new(true))), change: TrackChange::Volume(31),
         }
     }
@@ -614,7 +631,13 @@ impl Intent {
         }
         let stream = self.binding.verified_stream(latest)?;
         match self.change {
-            TrackChange::Volume(_) if stream.observed_pulse_volume().is_none() => None,
+            TrackChange::Volume(_) => {
+                let gain = stream.observed_pulse_volume()?;
+                let matches = self.gain_basis.map_or(cfg!(test), |basis| {
+                    basis.matches(gain, stream.observed_pulse_mute())
+                });
+                matches.then_some((stream.stream_id.as_str(), self.change))
+            }
             TrackChange::Mute { was, .. }
                 if !matches!(&self.binding.kind, BindingKind::Mixer)
                     || stream.observed_pulse_mute() != Some(was) => None,
@@ -1708,7 +1731,7 @@ impl Gate {
         Some(Intent {
             binding: shown.clone(),
             visit: Arc::clone(visit),
-            owner_lease: None,
+            gain_basis: None, owner_lease: None,
             visible_lease: None,
             change: TrackChange::Volume(proposed?.min(100)),
         })
@@ -2089,6 +2112,14 @@ impl Gate {
             self.pointer_owner = false;
             revoke(&mut self.gain_visible);
         } else if let Some(intent) = volume.as_mut() {
+            // The nudge target came from this painted percentage. Reusing it
+            // against a newer mixer read would undo an intervening level
+            // change even though the exact route and numeric ID still match.
+            intent.gain_basis = Some(GainBasis {
+                painted: current?,
+                mute,
+                relative: !pointer_frame,
+            });
             intent.visible_lease = Some(Arc::clone(self.gain_visible
                 .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))));
         }
@@ -2113,7 +2144,7 @@ impl Gate {
             return Some(Intent {
                 binding: binding.clone(),
                 visit: Arc::clone(visit),
-                owner_lease: None,
+                gain_basis: None, owner_lease: None,
                 visible_lease: Some(Arc::clone(self.mute_visible
                     .get_or_insert_with(|| Arc::new(AtomicBool::new(true))))),
                 change: TrackChange::Mute { was, set: !was },
@@ -2886,7 +2917,7 @@ mod tests {
             gate.displayed = Some(binding.clone());
             gate.visit = Some(Arc::clone(&visit));
             gate.gain_visible = Some(Arc::clone(&gain));
-            (gate, Intent { binding, visit, owner_lease: None, visible_lease: Some(gain),
+            (gate, Intent { binding, visit, gain_basis: None, owner_lease: None, visible_lease: Some(gain),
                 change: TrackChange::Volume(51) })
         }
 
@@ -3520,8 +3551,49 @@ mod tests {
         let latest = Publication { owner: Some(w15_owner()), streams: &streams,
             backend: StreamBackend::ObservedPulseSinkInput };
         Intent { binding: select_stream(None, latest, &streams[0]).unwrap(),
-            visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
             visible_lease: None, change }
+    }
+
+    #[test]
+    fn m26a_queued_relative_gain_never_overwrites_an_independent_mixer_change() {
+        let seed = w15_stream(41, 74, 19, Some(40), "no");
+        let mut relative = w15_intent(&seed, TrackChange::Volume(45));
+        relative.gain_basis = Some(GainBasis { painted: 40, mute: Some(false), relative: true });
+        let fake = |intent: &Intent, raw: &str, allowed: bool| {
+            let mut current = raw.to_owned();
+            let mut writes = 0;
+            let result = execute_pulse(intent, 100, || true, |tool, args| match (tool,args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(current.clone()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["set-sink-input-volume", "41", val]) => {
+                    writes += 1;
+                    let native: u32 = val.parse().expect("native volume argument");
+                    current = w15_stream(41, 74, 19, Some(45), "no")
+                        .replace(&format!("mono: {} / 45%", fixture_gain(45)),
+                                 &format!("mono: {native} / 45%"));
+                    Some(String::new())
+                }
+                _ => panic!("unexpected mock command {tool} {args:?}"),
+            });
+            assert_eq!(writes, if allowed { 1 } else { 0 });
+            assert_eq!(result, allowed);
+        };
+        fake(&relative, &seed, true);
+        fake(&relative, &w15_stream(41, 74, 19, Some(70), "no"), false);
+        fake(&relative, &w15_stream(41, 74, 19, Some(40), "yes"), false);
+        fake(&relative, &w15_stream(41, 74, 19, Some(40), "unknown"), false);
+        fake(&relative, &w15_stream(41, 75, 19, Some(40), "no"), false);
+        // An explicit pointer target is absolute, but a late mute change is
+        // still not a continuation of that gesture.
+        let absolute = Intent {
+            gain_basis: Some(GainBasis { painted: 40, mute: Some(false), relative: false }),
+            ..relative.clone()
+        };
+        fake(&absolute, &w15_stream(41, 74, 19, Some(70), "no"), true);
+        fake(&absolute, &w15_stream(41, 74, 19, Some(40), "yes"), false);
     }
 
     #[test]
@@ -3569,7 +3641,7 @@ mod tests {
             }
             if let Some(binding) = chosen {
                 let intent = |change| Intent { binding: binding.clone(),
-                    visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+                    visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
                     visible_lease: None, change };
                 assert_eq!(intent(TrackChange::Volume(45)).authorize(latest).is_some(), gain.is_some());
                 assert_eq!(intent(TrackChange::Mute { was: false, set: true }).authorize(latest).is_some(), mute == Some(false));
@@ -4080,7 +4152,7 @@ mod tests {
             let binding = select_bound(kind, latest, group[0]).expect("exact selected input");
             let intent = Intent {
                 binding, visit: Arc::new(AtomicBool::new(true)),
-                owner_lease: None, visible_lease: None, change,
+                gain_basis: None, owner_lease: None, visible_lease: None, change,
             };
             let after = format!("{updated}{sibling}");
             for (label, bad_before, bad_after, switched, accepted, expected_writes) in [
@@ -4474,7 +4546,7 @@ mod tests {
         let binding = select(Some(42), latest).expect("exact Pulse track, not a launch proof");
         let intent = Intent {
             binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
-            owner_lease: None, visible_lease: None, change: TrackChange::Volume(45),
+            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(45),
         };
         let now = Instant::now();
         let mut readback = SteamLaunchReadback::default();
@@ -4529,7 +4601,7 @@ mod tests {
         let launch = binding.steam_launch().unwrap();
         let observation = LaunchObservation { launch, sampled_at: now, verified: true };
         let intent = |binding: Binding| Intent {
-            binding, visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
             visible_lease: None, change: TrackChange::Volume(45),
         };
         assert!(intent(binding.clone()).authorize_cached_at(latest, now).is_none());
@@ -4953,7 +5025,7 @@ mod tests {
         let latest = w37_live_game(&good);
         let binding = select_bound(BindingKind::Steam(42), latest, &good[0]).unwrap();
         let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
-            owner_lease: None, visible_lease: None, change: TrackChange::Volume(45) };
+            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(45) };
         for bad in [
             w37_secure_game_track(42, 75, 20, 21), // different process
             w15_stream(42, 75, 19, Some(21), "no"), // self report alone
@@ -4986,7 +5058,7 @@ mod tests {
         let members = shortcut_cohort(authority.identity, scope).unwrap();
         let binding = select_bound(BindingKind::Shortcut(authority.clone()), scope, members[1]).unwrap();
         let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
-            owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
         assert_eq!(intent.authorize(scope), Some(("42", TrackChange::Volume(26))));
         live.store(false, Ordering::Release);
         assert!(intent.authorize(scope).is_none());
@@ -5194,7 +5266,7 @@ mod tests {
             assert_eq!(mixer_track_labels(&reversed_tracks), labels);
             let exact = select_stream(None, p, tracks[1]).unwrap();
             let old = Intent { binding: exact.clone(), visit: Arc::new(AtomicBool::new(true)),
-                owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+                gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
             assert_eq!(old.authorize(reversed_p), Some(("42", TrackChange::Volume(26))));
             let replacement = second.replace("object.serial = \"75\"", "object.serial = \"97\"");
             let replaced = w33_observed(&format!("{third}{first}{replacement}"));
@@ -5584,7 +5656,7 @@ mod tests {
         assert!(select_shortcut(&lease, w33_publication(&mute_only)).is_none());
         let mixer = select_stream(None, w33_publication(&mute_only), &mute_only[0]).unwrap();
         let mute = Intent { binding: mixer, visit: Arc::new(AtomicBool::new(true)),
-            owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
         assert!(mute.authorize(w33_publication(&mute_only)).is_some());
         let neither = w33_observed(&raw.replace("38%", "unknown").replace("Mute: no", "Mute: unknown"));
         assert!(select_shortcut(&lease, w33_publication(&neither)).is_none());
@@ -5604,7 +5676,7 @@ mod tests {
         let known = w33_observed(&raw);
         let binding = select_shortcut(&lease, w33_publication(&known)).unwrap();
         let dedicated_mute = Intent { binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
-            owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
         assert!(dedicated_mute.authorize(w33_publication(&known)).is_none());
         // Real native row geometry: before the horizontal crop a fresh
         // directed pad gesture may issue exactly one visible lease; after
