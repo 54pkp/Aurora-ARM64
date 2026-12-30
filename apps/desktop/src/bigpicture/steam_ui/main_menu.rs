@@ -2332,7 +2332,8 @@ mod tests {
                     let model = MainMenuModel {
                         running_game: Some(MainMenuRunningGame {
                             app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
-                            can_resume: !closing, closing, guides: Ok(None), achievement_notice: None,
+                            can_resume: !closing, closing, controls_available: !closing,
+                            guides: Ok(None), achievement_notice: None,
                             notes_available: false, recording_available: false, recording: None,
                             can_switch_windows: false,
                         }),
