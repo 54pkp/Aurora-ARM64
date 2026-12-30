@@ -268,6 +268,10 @@ struct PadAlertCache {
     measured_at: Option<std::time::Instant>,
     sampled_at: Option<std::time::Instant>,
     notice_feed: super::super::system::notif_rules::ControllerNoticeFeed,
+    route: Option<ControllerInventoryRoute>,
+    route_since: Option<std::time::Instant>,
+    low_channels: (bool, bool),
+    notices: std::collections::VecDeque<(ControllerNotice, Option<(bool, bool)>)>,
 }
 impl PadAlertCache {
     fn invalidate(&mut self) {
@@ -334,6 +338,116 @@ impl PadAlertCache {
     }
 }
 
+use super::super::system::notif_rules::{ControllerNotice, ControllerNoticeFeed, ControllerNoticeKind};
+
+pub(crate) type ControllerNativeKey = (model::SteamId, u64, model::AppId, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControllerInventoryRoute {
+    Root { game: u64, playing: Option<ControllerNativeKey>, notices: bool },
+    AwaitNative(ControllerNativeKey),
+    Native(ControllerNativeKey),
+}
+
+impl ControllerInventoryRoute {
+    // Only the same account/login's already running subscription can span the
+    // initial ROOT-to-game transfer. A new/returning owner starts cold.
+    fn preserves_baseline(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Root { playing, notices: true, .. }, Self::Native(key) | Self::AwaitNative(key)) =>
+                playing.is_none_or(|prior| prior == key),
+            (Self::Root { playing: None, notices: true, .. },
+                Self::Root { playing: Some(_), notices: true, .. }) => true,
+            (Self::AwaitNative(prior), Self::Native(key)) => prior == key,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn native_transition(
+        key: ControllerNativeKey, live: bool, prior: Option<(Self, std::time::Instant)>,
+        now: std::time::Instant,
+    ) -> Option<Self> {
+        if live { return Some(Self::Native(key)); }
+        // Initial compositor proof can arrive after ROOT blur. Hold only
+        // the already-warm baseline, never a notification-ready lease.
+        prior.filter(|(route, start)| match *route {
+            Self::Root { playing, notices: true, .. } => playing.is_none_or(|playing| playing == key),
+            Self::AwaitNative(old) => old == key && now.saturating_duration_since(*start) < PAD_ALERT_STALE,
+            _ => false,
+        }).map(|_| Self::AwaitNative(key))
+    }
+}
+
+impl PadAlertCache {
+    fn set_route(
+        &mut self, route: ControllerInventoryRoute, low_channels: (bool, bool),
+        now: std::time::Instant,
+    ) -> bool {
+        let changed = self.route != Some(route);
+        if changed {
+            if !self.route.is_some_and(|old| old.preserves_baseline(route)) {
+                self.notice_feed = ControllerNoticeFeed::new(now);
+            } else {
+                let _ = self.notice_feed.take_pending(now);
+            }
+            self.notices.clear();
+            // The badge keeps its own scope; a notification-only cover is
+            // not a header change. It never carries through native playback.
+            if !matches!((self.route, route),
+                (Some(ControllerInventoryRoute::Root { game: a, .. }),
+                    ControllerInventoryRoute::Root { game: b, .. }) if a == b)
+            {
+                self.invalidate();
+                self.seen_at = Some(now);
+            }
+            self.route = Some(route);
+            self.route_since = Some(now);
+        }
+        // Turning a channel off extinguishes that effect in pending edges;
+        // turning it back on must not give an old edge new permission.
+        for (_, channels) in &mut self.notices {
+            if let Some((popup, sound)) = channels {
+                *popup &= low_channels.0;
+                *sound &= low_channels.1;
+            }
+        }
+        self.low_channels = low_channels;
+        changed
+    }
+
+    fn observe_notices(&mut self, sample: &client::pads::PadInventorySnapshot, now: std::time::Instant) -> bool {
+        let Some(route) = self.route else { return false; };
+        if matches!(route, ControllerInventoryRoute::Root { notices: false, .. }) {
+            return false;
+        }
+        if self.route_since.is_some_and(|since| sample.sampled_at.is_some_and(|at| at <= since)) {
+            return false;
+        }
+        if matches!(route, ControllerInventoryRoute::AwaitNative(_))
+            && sample.valid && sample.sampled_at.is_some()
+        {
+            // While proof is pending, only the old fresh baseline is held,
+            // never a new sample/edge. The feed's normal gap bound still wins.
+            return false;
+        }
+        let changed = self.notice_feed.observe(sample, now);
+        self.notices.retain(|(notice, _)| self.notice_feed.keeps_visible(*notice, now));
+        for notice in self.notice_feed.take_pending(now) {
+            let low = notice.kind == ControllerNoticeKind::LowBattery;
+            if low || matches!(route, ControllerInventoryRoute::Root { .. }) {
+                let channels = low.then_some(self.low_channels);
+                if channels != Some((false, false)) {
+                    self.notices.push_back((notice, channels));
+                }
+            }
+        }
+        while self.notices.len() > 64 {
+            self.notices.pop_front();
+        }
+        changed
+    }
+}
+
 fn accept_header_inventory(
     cache: &std::sync::Mutex<Option<PadAlertCache>>,
     sample: &client::pads::PadInventorySnapshot,
@@ -345,8 +459,10 @@ fn accept_header_inventory(
     // if the previous and next samples both described a low battery.
     let was_visible = cache.remaining(now).is_some();
     let had_low = !cache.low_instances.is_empty();
-    let notices_changed = cache.notice_feed.observe(sample, now);
-    cache.observe(sample, now);
+    let notices_changed = cache.observe_notices(sample, now);
+    if cache.route.is_none_or(|route| matches!(route, ControllerInventoryRoute::Root { .. })) {
+        cache.observe(sample, now);
+    }
     let visible = cache.remaining(now).is_some();
     notices_changed || visible != was_visible || (!visible && had_low)
 }
@@ -355,24 +471,46 @@ pub(crate) type HeaderControllerScope = (model::SteamId, u64, u64);
 
 pub(crate) struct HeaderControllerObserver {
     _guard: Box<dyn Send + Sync>,
-    scope: HeaderControllerScope,
+    owner: (model::SteamId, u64),
     cache: std::sync::Arc<std::sync::Mutex<Option<PadAlertCache>>>,
 }
 
 impl HeaderControllerObserver {
-    pub(crate) fn belongs_to(&self, scope: HeaderControllerScope) -> bool {
-        self.scope == scope
+    pub(crate) fn belongs_to(&self, owner: (model::SteamId, u64)) -> bool {
+        self.owner == owner
     }
 
-    pub(crate) fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.remaining(now)
+    pub(crate) fn route(&self) -> Option<(ControllerInventoryRoute, std::time::Instant)> {
+        let lock = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = lock.as_ref()?;
+        Some((cache.route?, cache.route_since?))
+    }
+
+    pub(crate) fn set_route(
+        &self, route: ControllerInventoryRoute, low_channels: (bool, bool), now: std::time::Instant,
+    ) -> bool {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            .is_some_and(|cache| cache.set_route(route, low_channels, now))
+    }
+
+    pub(crate) fn remaining(
+        &self, scope: HeaderControllerScope, now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        if self.owner != (scope.0, scope.1) { return None; }
+        let lock = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = lock.as_ref()?;
+        matches!(cache.route, Some(ControllerInventoryRoute::Root { game, .. }) if game == scope.2)
+            .then(|| cache.remaining(now)).flatten()
     }
 
     pub(crate) fn take_notices(&self, now: std::time::Instant)
-        -> Vec<super::super::system::notif_rules::ControllerNotice>
+        -> Vec<(ControllerNotice, Option<(bool, bool)>)>
     {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            .map_or_else(Vec::new, |cache| cache.notice_feed.take_pending(now))
+            .map_or_else(Vec::new, |cache| {
+                let feed = &cache.notice_feed;
+                cache.notices.drain(..).filter(|(notice, _)| feed.keeps_visible(*notice, now)).collect()
+            })
     }
 
     pub(crate) fn keeps_notice(&self, notice: super::super::system::notif_rules::ControllerNotice,
@@ -393,13 +531,18 @@ impl Drop for HeaderControllerObserver {
 
 pub(crate) fn observe_header_controller_alert(
     ctx: &egui::Context,
-    scope: HeaderControllerScope,
+    owner: (model::SteamId, u64),
+    route: ControllerInventoryRoute,
+    low_channels: (bool, bool),
 ) -> HeaderControllerObserver {
     let ctx = ctx.clone();
     let now = std::time::Instant::now();
     let cache = std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache {
         seen_at: Some(now),
-        notice_feed: super::super::system::notif_rules::ControllerNoticeFeed::new(now),
+        notice_feed: ControllerNoticeFeed::new(now),
+        route: Some(route),
+        route_since: Some(now),
+        low_channels,
         ..PadAlertCache::default()
     })));
     let callback_cache = cache.clone();
@@ -408,7 +551,7 @@ pub(crate) fn observe_header_controller_alert(
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     });
-    HeaderControllerObserver { _guard: Box::new(guard), scope, cache }
+    HeaderControllerObserver { _guard: Box::new(guard), owner, cache }
 }
 
 fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active: bool) -> bool {
@@ -10594,6 +10737,113 @@ mod w14_shell_footer_tests {
             valid: true, sampled_at: Some(sampled_at),
             devices: vec![client::pads::PadInventoryEntry { instance_generation: generation, connection, battery_percent }],
         }
+    }
+
+    fn synthetic_controller_observer() -> HeaderControllerObserver {
+        HeaderControllerObserver {
+            _guard: Box::new(()),
+            owner: (7, 5),
+            cache: std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache::default()))),
+        }
+    }
+
+    #[test]
+    fn m30m_controller_notice_root_to_exact_native_keeps_only_fresh_low_edge() {
+        use client::pads::ConnectionKind::Wireless;
+        use ControllerInventoryRoute::*;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let t = |ms| now + Duration::from_millis(ms);
+        let key = (7, 23, 42, 4);
+        let old = (7, 23, 42, 3);
+        let observer = synthetic_controller_observer();
+        let sample = |ms, generation, pct| inventory(t(ms), generation, Wireless, pct);
+        observer.set_route(Root { game: 3, playing: None, notices: true }, (true, true), t(0));
+        accept_header_inventory(&observer.cache, &sample(100, 8, Some(87)), t(100));
+        assert!(observer.take_notices(t(100)).is_empty());
+        // GameStarted can arrive while launcher ROOT is still focused.
+        observer.set_route(Root { game: 4, playing: Some(key), notices: true }, (true, true), t(200));
+        assert_eq!(ControllerInventoryRoute::native_transition(old, false, observer.route(), t(300)), None);
+        let wait = ControllerInventoryRoute::native_transition(key, false, observer.route(), t(300)).unwrap();
+        observer.set_route(wait, (true, true), t(300));
+        assert_eq!(observer.route().unwrap().0, AwaitNative(key));
+        assert!(!accept_header_inventory(&observer.cache, &sample(350, 8, Some(14)), t(350)));
+        assert!(observer.take_notices(t(350)).is_empty());
+        assert!(ControllerInventoryRoute::native_transition(key, false, observer.route(), t(3300)).is_none());
+        let native = ControllerInventoryRoute::native_transition(key, true, observer.route(), t(400)).unwrap();
+        assert_eq!(native, Native(key));
+        observer.set_route(native, (true, true), t(400));
+        assert!(!accept_header_inventory(&observer.cache, &sample(350, 8, Some(14)), t(410)), "pre-proof observation");
+        assert!(accept_header_inventory(&observer.cache, &sample(420, 8, Some(15)), t(420)));
+        let [(notice, channels)] = observer.take_notices(t(420)).try_into().unwrap_or_else(|v: Vec<_>|
+            panic!("expected exactly one native low edge, got {v:?}"));
+        assert_eq!(notice.kind, ControllerNoticeKind::LowBattery);
+        assert_eq!(channels, Some((true, true)));
+        assert!(observer.keeps_notice(notice, t(420)));
+        assert!(observer.remaining((7, 5, 4), t(420)).is_none(), "native observations never paint the ROOT badge");
+        accept_header_inventory(&observer.cache, &sample(430, 8, Some(10)), t(430));
+        assert!(observer.take_notices(t(430)).is_empty());
+
+        // Returning to ROOT is a cold notice feed even for the same pad.
+        observer.set_route(Root { game: 5, playing: None, notices: true }, (true, true), t(450));
+        accept_header_inventory(&observer.cache, &sample(460, 8, Some(10)), t(460));
+        assert!(!observer.keeps_notice(notice, t(460)));
+        assert!(observer.remaining((7, 5, 5), t(460)).is_some(), "header still presents real current low");
+        assert!(observer.take_notices(t(460)).is_empty());
+    }
+
+    #[test]
+    fn m30m_controller_notice_policy_and_owner_fences_are_non_replaying() {
+        use client::pads::ConnectionKind::Wireless;
+        use ControllerInventoryRoute::*;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let t = |ms| now + Duration::from_millis(ms);
+        let key = (7, 23, 42, 4);
+        let next = (7, 23, 42, 5);
+        let observer = synthetic_controller_observer();
+        let emit = |ms, generation, pct| accept_header_inventory(
+            &observer.cache, &inventory(t(ms), generation, Wireless, pct), t(ms));
+        let native = Native(key);
+        observer.set_route(native, (true, true), t(0));
+        emit(100, 8, Some(90));
+        emit(200, 8, None);
+        assert!(observer.take_notices(t(200)).is_empty());
+        emit(300, 8, Some(13));
+        observer.set_route(native, (true, false), t(350));
+        observer.set_route(native, (true, true), t(360));
+        let first = observer.take_notices(t(360));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, Some((true, false)), "unplayed sound is not recreated");
+
+        emit(400, 8, Some(90));
+        observer.set_route(native, (false, true), t(450));
+        emit(500, 8, Some(15));
+        let sound_only = observer.take_notices(t(500));
+        assert_eq!(sound_only.len(), 1);
+        assert_eq!(sound_only[0].1, Some((false, true)));
+        emit(550, 8, Some(90));
+        observer.set_route(native, (false, false), t(560));
+        emit(570, 8, Some(15));
+        observer.set_route(native, (true, true), t(580));
+        assert!(observer.take_notices(t(580)).is_empty(), "DND/While-playing-off edges stay discarded");
+
+        emit(600, 8, Some(90));
+        emit(610, 9, Some(12));
+        assert!(observer.take_notices(t(610)).is_empty(), "replacement generation has no baseline");
+        assert!(ControllerInventoryRoute::native_transition(key, false, observer.route(), t(620)).is_none());
+        observer.set_route(Native(next), (true, true), t(630));
+        emit(640, 9, Some(8));
+        assert!(observer.take_notices(t(640)).is_empty(), "same app relaunch starts cold");
+        assert!(!observer.keeps_notice(first[0].0, t(640)), "previous native receipt cannot reappear");
+        emit(650, 9, Some(90));
+        observer.set_route(Root { game: 5, playing: Some(next), notices: false }, (true, true), t(660));
+        emit(670, 9, Some(8));
+        assert!(observer.take_notices(t(670)).is_empty(), "lock/privacy cover does not produce");
+        assert!(observer.remaining((7, 5, 5), t(670)).is_some(), "existing root badge is independent");
+        observer.set_route(Root { game: 5, playing: Some(next), notices: true }, (true, true), t(680));
+        emit(690, 9, Some(7));
+        assert!(observer.take_notices(t(690)).is_empty(), "uncover does not replay");
     }
 
     #[test]

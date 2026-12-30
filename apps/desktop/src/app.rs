@@ -2892,6 +2892,20 @@ impl PopupPolicy {
             deliver(NotificationEffect::Sound);
         }
     }
+    fn dispatch_controller_notification(
+        self, notice: ControllerNotice, sampled_channels: Option<(bool, bool)>,
+        playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+        mut deliver: impl FnMut(NotificationEffect),
+    ) {
+        self.dispatch_notification(ToastKind::Controller(notice), playback, |effect| {
+            if sampled_channels.is_none_or(|(popup, sound)| match effect {
+                NotificationEffect::Popup => popup,
+                NotificationEffect::Sound => sound,
+            }) {
+                deliver(effect);
+            }
+        });
+    }
 }
 
 // Use the state at this FIFO event's own notification boundary. In
@@ -4118,6 +4132,51 @@ mod popup_policy_tests {
                 assert!(notification_effects(master_off, kind, audible_notification()).is_empty());
                 assert!(notification_effects(quiet, kind, audible_notification()).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn m30m_native_controller_dispatch_intersects_sampled_and_live_policy() {
+        use std::time::{Duration, Instant};
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, ControllerNoticeFeed, ControllerNoticeKind, NotificationCategory, NotificationPolicy,
+        };
+        use super::{NotificationEffect::{Popup, Sound}, PopupPolicy, ToastKind};
+        let now = Instant::now();
+        let mut feed = ControllerNoticeFeed::new(now);
+        for (ms, pct) in [(1, 80), (2, 15)] {
+            let at = now + Duration::from_millis(ms);
+            feed.observe(&client::pads::PadInventorySnapshot {
+                valid: true, sampled_at: Some(at), devices: vec![client::pads::PadInventoryEntry {
+                    instance_generation: 7, connection: client::pads::ConnectionKind::Wireless,
+                    battery_percent: Some(pct),
+                }],
+            }, at);
+        }
+        let notice = feed.take_pending(now + Duration::from_millis(2)).pop().unwrap();
+        assert_eq!(notice.kind, ControllerNoticeKind::LowBattery);
+        let kind = ToastKind::Controller(notice);
+        let mut rules = NotificationPolicy::default();
+        rules.play_popup_sounds = true;
+        for (popup, sound, while_playing, quiet, sampled, expected) in [
+            (true, true, true, false, (true, true), vec![Popup, Sound]),
+            (true, false, true, false, (true, true), vec![Popup]),
+            (false, true, true, false, (true, true), vec![Sound]),
+            (true, true, false, false, (true, true), vec![]),
+            (true, true, true, true, (true, true), vec![]),
+            (true, true, true, false, (false, true), vec![Sound]),
+            (true, true, true, false, (true, false), vec![Popup]),
+            (true, true, true, false, (false, false), vec![]),
+        ] {
+            rules.rules.insert(NotificationCategory::ControllerLowBattery,
+                CategoryNotifRule { show_toast: popup, play_sound: sound, show_in_game: while_playing });
+            let policy = PopupPolicy::from_flags_and_rules(quiet, false, true, false, true, &rules);
+            let mut observed = Vec::new();
+            policy.dispatch_controller_notification(notice, Some(sampled), audible_notification(),
+                |effect| observed.push(effect));
+            assert_eq!(observed, expected);
+            assert_eq!(policy.allows(kind), popup && while_playing && !quiet,
+                "existing popup policy removes active cards, irrespective of their sampled channel");
         }
     }
 
@@ -6522,8 +6581,15 @@ pub struct SteamApp {
     download_queue_restore_pending: bool,
     window_mode: Option<WindowMode>,
     pub(crate) bigpicture: crate::bigpicture::BigPicture,
-    // Foreground-only native controller inventory; no action or IMU subscription.
+    // One read-only inventory subscription for the ROOT badge and local notices.
     header_controller_observer: Option<crate::bigpicture::steam_ui::chrome::HeaderControllerObserver>,
+    controller_notice_sound: crate::bigpicture::nav_sound::ControllerNoticeSound,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    controller_native_route: Option<(
+        crate::bigpicture::steam_ui::chrome::ControllerNativeKey,
+        Option<crate::odin_sway::game_input::ForegroundProof>,
+        f64,
+    )>,
     pub(crate) recording_ui: client_lifecycle::RecordingUiLifecycle,
     #[cfg(target_os = "linux")]
     pub(crate) recording_trim: crate::bigpicture::RecordingTrimJobs,
@@ -7364,6 +7430,9 @@ impl SteamApp {
             window_mode: None,
             bigpicture,
             header_controller_observer: None,
+            controller_notice_sound: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            controller_native_route: None,
             recording_ui: Default::default(),
             #[cfg(target_os = "linux")]
             recording_trim: Default::default(),
@@ -7802,14 +7871,11 @@ impl SteamApp {
         retain_current_voice_toasts(&mut self.toasts, &voice);
         // A removed friend or retired transport cannot expose an already
         // queued presence toast to either the launcher or game overlay.
+        self.prune_controller_notice_cards(policy);
         let presence = &self.friend_presence;
         let state = &self.state;
         let room_covered = self.group_notification_covered();
-        let (login, game_instance) = self.qam_identity_epochs();
-        let scope = (state.steam_id, login, game_instance);
-        let controller = self.header_controller_observer.as_ref()
-            .filter(|observer| !self.demo && !self.hidden && !self.exiting && observer.belongs_to(scope));
-        let now = std::time::Instant::now();
+        let (login, _) = self.qam_identity_epochs();
         let direct_scope = DirectNoticeScope::current(state, room_covered);
         let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
@@ -7819,7 +7885,6 @@ impl SteamApp {
             ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
                 toast.account_popup.as_ref().is_some_and(|proof| proof.is_current(owner, state.launch_epoch))),
             ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
-            ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
         });
         // Remove already visible details before either renderer reads the queue.
@@ -12056,42 +12121,167 @@ impl SteamApp {
         Some((self.state.steam_id, login, game))
     }
 
-    fn sync_header_controller_observer(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        use crate::bigpicture::steam_ui::chrome;
-        if ctx.viewport_id() != egui::ViewportId::ROOT {
-            return;
-        }
-        let scope = if frame.is_window_attached() { self.header_controller_scope(ctx, self.bigpicture.active) } else { None };
-        if self.header_controller_observer.as_ref()
-            .is_some_and(|observer| scope.is_none_or(|scope| !observer.belongs_to(scope)))
+    fn controller_native_key(&self) -> Option<crate::bigpicture::steam_ui::chrome::ControllerNativeKey> {
+        let state = &self.state;
+        let app = state.playing.filter(|&app| app != 0)?;
+        (state.online() && state.steam_id != 0 && state.launch_epoch != 0
+            && state.playing_revision != 0 && state.launching.is_none())
+            .then_some((state.steam_id, state.launch_epoch, app, state.playing_revision))
+    }
+
+    fn controller_notices_covered(&self) -> bool {
+        self.group_notification_covered() || self.recording_private_surface()
+            || !self.bigpicture.active
+    }
+
+    fn controller_native_visit(&self) -> Option<(crate::bigpicture::steam_ui::chrome::ControllerNativeKey, bool)> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            drop(self.header_controller_observer.take());
-            self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Controller(_)));
+            let (key, proof, _) = self.controller_native_route.as_ref()?;
+            if self.controller_notices_covered() || self.controller_native_key() != Some(*key) {
+                return None;
+            }
+            Some((*key, proof.as_ref().is_some_and(|proof| proof.matches(*key))))
         }
-        if let Some(scope) = scope.filter(|_| self.header_controller_observer.is_none()) {
-            self.header_controller_observer = Some(chrome::observe_header_controller_alert(ctx, scope));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn observe_controller_native_route(
+        &mut self,
+        key: Option<crate::bigpicture::steam_ui::chrome::ControllerNativeKey>,
+        proof: Option<crate::odin_sway::game_input::ForegroundProof>,
+        notice_time: f64,
+    ) {
+        use crate::bigpicture::steam_ui::chrome::ControllerInventoryRoute::Native;
+        // If the compositor's original focus object no longer matches, even a
+        // valid replacement for the same launch is a cold inventory boundary.
+        let old_native_lost = self.header_controller_observer.as_ref()
+            .and_then(|observer| observer.route()).is_some_and(|(route, _)| {
+                let Native(old) = route else { return false; };
+                key != Some(old) || !self.controller_native_visit().is_some_and(|(seen, live)| seen == old && live)
+            });
+        self.controller_native_route = key.map(|key| (key, proof, notice_time));
+        if old_native_lost {
+            drop(self.header_controller_observer.take());
+            self.controller_notice_sound.revoke();
+        }
+        // Native layers read app.toasts before ROOT's sole pending-event poll.
+        // An older card must not survive a DND/readback boundary into that draw.
+        if old_native_lost || self.header_controller_observer.is_some() {
+            let policy = self.controller_popup_policy();
+            self.prune_controller_notice_cards(policy);
         }
     }
 
-    // Consume the existing inventory callback once at the current root logic
-    // boundary. Never register another device observer or queue a replay on
-    // later consent, on focus loss, or after a replaced observation.
+    fn controller_popup_policy(&self) -> PopupPolicy {
+        let flags = *self.flags.lock().unwrap();
+        let rules = crate::bigpicture::system::notif_rules::live_policy();
+        notification_policy_for_state(
+            &self.state, self.overlay.game.is_some(), flags.do_not_disturb,
+            flags.toast_messages, flags.toast_notifications, flags.hide_chat_previews, &rules,
+        )
+    }
+
+    fn controller_notice_owner_current(&self) -> bool {
+        use crate::bigpicture::steam_ui::chrome::ControllerInventoryRoute::*;
+        if self.controller_notices_covered() { return false; }
+        let owner = (self.state.steam_id, self.qam_identity_epochs().0);
+        let Some((route, _)) = self.header_controller_observer.as_ref()
+            .filter(|observer| observer.belongs_to(owner)).and_then(|observer| observer.route())
+        else { return false; };
+        match route {
+            Root { game, playing, notices } => notices && playing == self.controller_native_key()
+                && self.header_controller_scope(&self.client_lifecycle_ctx, self.bigpicture.active)
+                    .is_some_and(|scope| scope.2 == game),
+            Native(key) => self.controller_native_visit() == Some((key, true)),
+            AwaitNative(_) => false,
+        }
+    }
+
+    fn prune_controller_notice_cards(&mut self, policy: PopupPolicy) {
+        let current = self.controller_notice_owner_current();
+        if !current || !policy.controller_presentation(ControllerNoticeKind::LowBattery).sound {
+            self.controller_notice_sound.revoke();
+        }
+        if !self.toasts.iter().any(|toast| matches!(toast.kind, ToastKind::Controller(_))) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let observer = self.header_controller_observer.as_ref();
+        self.toasts.retain(|toast| match toast.kind {
+            ToastKind::Controller(notice) => current && policy.allows(toast.kind)
+                && observer.is_some_and(|observer| observer.keeps_notice(notice, now)),
+            _ => true,
+        });
+    }
+
+    fn sync_header_controller_observer(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::bigpicture::steam_ui::chrome::{self, ControllerInventoryRoute, ControllerInventoryRoute::Root};
+        if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+        let now = std::time::Instant::now();
+        let owner = (self.state.steam_id, self.qam_identity_epochs().0);
+        let prior = self.header_controller_observer.as_ref()
+            .filter(|observer| observer.belongs_to(owner)).and_then(|observer| observer.route());
+        let route = if frame.is_window_attached()
+            && let Some((_, _, game)) = self.header_controller_scope(ctx, self.bigpicture.active)
+        {
+            Some(Root { game, playing: self.controller_native_key(), notices: !self.controller_notices_covered() })
+        } else if let Some((key, live)) = self.controller_native_visit() {
+            ControllerInventoryRoute::native_transition(key, live, prior, now)
+        } else {
+            None
+        };
+        let had_observer = self.header_controller_observer.is_some();
+        if route.is_none() && !had_observer { return; }
+        if prior.is_none() || route.is_none() {
+            drop(self.header_controller_observer.take());
+        }
+        let policy = self.controller_popup_policy();
+        let low = policy.controller_presentation(ControllerNoticeKind::LowBattery);
+        let channels = (low.popup, low.sound && self.notification_playback_policy().allows_playback());
+        let mut changed = had_observer && self.header_controller_observer.is_none();
+        if let Some(route) = route {
+            if let Some(observer) = &self.header_controller_observer {
+                changed |= observer.set_route(route, channels, now);
+            } else {
+                self.header_controller_observer = Some(chrome::observe_header_controller_alert(ctx, owner, route, channels));
+            }
+        }
+        if changed {
+            self.controller_notice_sound.revoke();
+            self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Controller(_)));
+        }
+        self.prune_controller_notice_cards(policy);
+    }
+
+    // Consume the one inventory callback only from ROOT logic. A native
+    // game owns local low-battery edges, not ROOT's header or its other toasts.
     fn poll_controller_notices(&mut self, ctx: &egui::Context) {
-        let Some(scope) = self.header_controller_scope(ctx, self.bigpicture.active) else { return; };
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !self.controller_notice_owner_current() { return; }
         let now = std::time::Instant::now();
         let notices = self.header_controller_observer.as_ref()
-            .filter(|observer| observer.belongs_to(scope))
             .map_or_else(Vec::new, |observer| observer.take_notices(now));
         if notices.is_empty() { return; }
-        let policy = self.refresh_popups();
+        let policy = self.controller_popup_policy();
         let playback = self.notification_playback_policy();
         let time = ctx.input(|i| i.time);
-        for notice in notices {
-            if !self.header_controller_observer.as_ref().is_some_and(|observer|
-                observer.belongs_to(scope) && observer.keeps_notice(notice, std::time::Instant::now()))
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let time = {
+            use crate::bigpicture::steam_ui::chrome::ControllerInventoryRoute::Native;
+            let route = self.header_controller_observer.as_ref().and_then(|observer| observer.route());
+            self.controller_native_route.as_ref()
+                .filter(|(key, _, _)| route.is_some_and(|(route, _)| route == Native(*key)))
+                .map_or(time, |(_, _, native_time)| *native_time)
+        };
+        for (notice, channels) in notices {
+            if !self.controller_notice_owner_current()
+                || !self.header_controller_observer.as_ref().is_some_and(|observer|
+                    observer.keeps_notice(notice, std::time::Instant::now()))
             { continue; }
             let kind = ToastKind::Controller(notice);
-            policy.dispatch_notification(kind, playback, |effect| match effect {
+            policy.dispatch_controller_notification(notice, channels, playback, |effect| match effect {
                 NotificationEffect::Popup => {
                     let title = match notice.kind {
                         ControllerNoticeKind::Connected => i18n::t!("Controller connected"),
@@ -12099,10 +12289,15 @@ impl SteamApp {
                         ControllerNoticeKind::LowBattery => i18n::t!("Controller battery low"),
                     };
                     self.push_toast(kind, time, title, "");
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
                 NotificationEffect::Sound => {
-                    use crate::bigpicture::nav_sound::{self, Cue};
-                    nav_sound::play_with_policy(Cue::Confirm, playback);
+                    if notice.kind == ControllerNoticeKind::LowBattery {
+                        self.controller_notice_sound.play(playback);
+                    } else {
+                        use crate::bigpicture::nav_sound::{self, Cue};
+                        nav_sound::play_with_policy(Cue::Confirm, playback);
+                    }
                 }
             });
         }
@@ -12112,8 +12307,7 @@ impl SteamApp {
         // bigpicture::show has moved the actual view into its stack frame.
         // Use that view, not the temporary placeholder in self.bigpicture.
         let scope = self.header_controller_scope(ctx, active)?;
-        self.header_controller_observer.as_ref().filter(|observer| observer.belongs_to(scope))?
-            .remaining(std::time::Instant::now())
+        self.header_controller_observer.as_ref()?.remaining(scope, std::time::Instant::now())
     }
 }
 
@@ -12163,7 +12357,6 @@ impl eframe::App for SteamApp {
         if !frame.is_window_attached() || self.bigpicture.ambient_owner(self,ctx).is_none(){
             self.bigpicture.system.retire_ambient_session();
         }
-        self.sync_header_controller_observer(ctx, frame);
         #[cfg(target_os = "linux")]
         self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
         // A minimized Wayland window may receive no further paints. A
@@ -13124,6 +13317,7 @@ impl eframe::App for SteamApp {
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
         drop(self.header_controller_observer.take());
+        self.controller_notice_sound.revoke();
         if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
         #[cfg(target_os = "linux")]
         self.recording_trim.invalidate();
