@@ -2731,6 +2731,34 @@ fn open_catalog_detail(bp: &mut BigPicture, tab: WorkshopTab, page: u32, anchor:
     bp.open(Page::Workshop(anchor.owner, anchor.app, Some(anchor.item)), now);
 }
 
+// Only the live catalog may consume a return bookmark or clear it on
+// explicit navigation. A settling receipt can arrive behind a cover or in a
+// discarded layout pass; let the next live pass reconcile the exact identity.
+fn take_catalog_return(
+    pending: &mut Option<(WorkshopTab, u32, ListAnchor)>,
+    live: (WorkshopTab, SteamId, AppId),
+    settled_page: Option<u32>,
+    current: Option<Id>,
+    back: Id,
+    focus_pass: bool,
+) -> Option<ListAnchor> {
+    if !focus_pass {
+        return None;
+    }
+    let (tab, owner, app) = live;
+    let (saved_tab, saved_page, anchor) = (*pending)?;
+    let returned_row = catalog_row_id(owner, app, tab, anchor.item);
+    if (saved_tab, anchor.owner, anchor.app) != live
+        || current.is_some_and(|id| id != back && id != returned_row)
+    {
+        *pending = None;
+        return None;
+    }
+    let page = settled_page?;
+    *pending = None;
+    (page == saved_page).then_some(anchor)
+}
+
 fn catalog_return_target(anchor: ListAnchor, ids: &[u64]) -> Option<u64> {
     if ids.contains(&anchor.item) { Some(anchor.item) }
     else { anchor.neighbor.filter(|id| ids.contains(id)).or_else(|| ids.first().copied()) }
@@ -4338,29 +4366,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 }
             }
             let ids:Vec<_>=entries.iter().map(|row|row.id).collect();
+            let focus_pass = active && ui.is_visible() && !ui.ctx().will_discard()
+                && !bp.osk_open() && !bp.workshop.search_osk_open
+                && !bp.pin_modal_open() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && !bp.is_lock_screen_active()
+                && bp.manage.launch.is_none() && bp.page()==Page::Workshop(owner,app,None);
+            let settled_page = shown_page.filter(|_| !loading);
+            let returned = take_catalog_return(
+                &mut bp.workshop.catalog_return, (tab, owner, app), settled_page,
+                bp.focus.current, back_id, focus_pass,
+            );
+            // Visibility retirement can remove a preceding row without
+            // advancing the transport receipt. Recover on a live pass only.
+            let refreshed = if focus_pass && settled_page.is_some() {
+                bp.workshop.catalog_focus.filter(|saved|
+                    saved.needs_reveal(tab,page_num,owner,app,revision,&ids,bp.focus.current))
+            } else {
+                None
+            };
             let mut reveal=None;
             let mut recovered=false;
-            if !loading && shown_page.is_some() {
-                let returned=bp.workshop.catalog_return.take().filter(|(saved_tab,saved_page,anchor)|
-                    (*saved_tab,*saved_page,anchor.owner,anchor.app)==(tab,page_num,owner,app)
-                    && (bp.focus.current.is_none() || bp.focus.current==Some(back_id)
-                        || bp.focus.current==Some(catalog_row_id(owner,app,tab,anchor.item))));
-                // Visibility retirement can remove a preceding row without
-                // advancing the transport receipt. Recover even then by
-                // exact current identity, never the old visual position.
-                let refreshed=bp.workshop.catalog_focus.filter(|saved|
-                    saved.needs_reveal(tab,page_num,owner,app,revision,&ids,bp.focus.current));
-                if let Some(anchor)=returned.map(|(_,_,a)|a).or_else(||refreshed.map(|a|a.anchor)){
-                    reveal=catalog_return_target(anchor,&ids);
-                    recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
-                    recovered=true;
-                }
-            } else if let Some((saved_tab,_,anchor))=bp.workshop.catalog_return
-                && (saved_tab!=tab || (bp.focus.current.is_some()
-                    && bp.focus.current!=Some(back_id)
-                    && bp.focus.current!=Some(catalog_row_id(owner,app,tab,anchor.item))))
-            {
-                bp.workshop.catalog_return=None; // an explicit new control now owns focus
+            if let Some(anchor)=returned.or_else(||refreshed.map(|a|a.anchor)) {
+                reveal=catalog_return_target(anchor,&ids);
+                recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
+                recovered=true;
             }
             let list_active=active && !recovered && !filter_changed && !bp.focus.moved && !loading && shown_page.is_some()
                 && !ui.ctx().will_discard() && !bp.osk_open() && !bp.workshop.search_osk_open
@@ -4507,7 +4536,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     ui.ctx().request_repaint();
                 }
             }
-            if !loading || focused_anchor.is_some() {bp.workshop.catalog_focus=focused_anchor;}
+            if focus_pass && (!loading || focused_anchor.is_some()) {
+                bp.workshop.catalog_focus=focused_anchor;
+            }
             if ui.ctx().current_pass_index() == 0 {
                 bp.workshop.list_geometry = focused_geometry
                     .filter(|_| bp.page() == Page::Workshop(owner, app, None));
@@ -6798,6 +6829,56 @@ mod tests {
         assert_eq!(history_page_for_index(ids.iter().position(|id|*id==74).unwrap()),1);
         h.forget_list_restore();
         assert!(h.catalog_return.is_none()&&h.catalog_focus.is_none());
+    }
+
+    #[test]
+    fn m26e_workshop_late_search_cannot_consume_return_on_a_discarded_pass() {
+        let tab = WorkshopTab::Subscribed;
+        let anchor = ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) };
+        let mut h = History {
+            owner: anchor.owner, catalog_app: anchor.app, active_tab: tab,
+            submitted_search: "old".into(), ..Default::default()
+        };
+        let old = search_test_request(&mut h, tab, true, false, 1, "old");
+        h.search_text = "new".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        let new = search_test_request(&mut h, tab, true, false, 1, "new");
+        h.catalog_return = Some((tab, 1, anchor));
+        let live = (tab, anchor.owner, anchor.app);
+        let back = Id::unique(("ws-back", anchor.owner, anchor.app, None::<u64>));
+
+        h.event(&search_test_result(old, 999));
+        assert!(h.sub_receipt.loading() && h.sub_items.is_empty());
+        assert_eq!(take_catalog_return(&mut h.catalog_return, live, None, Some(back), back, true), None);
+        h.event(&search_test_result(new, 74));
+        h.event(&search_test_result(old, 999)); // must not replace the settled revision
+        let shown = h.sub_receipt.shown_page();
+        assert_eq!(h.sub_revision, new);
+        assert_eq!(h.sub_items[0].id, 74);
+        assert_eq!(take_catalog_return(&mut h.catalog_return, live, shown, Some(back), back, false), None);
+        assert_eq!(h.catalog_return, Some((tab, 1, anchor)));
+        let returned = take_catalog_return(&mut h.catalog_return, live, shown, Some(back), back, true);
+        assert_eq!(returned.and_then(|a| catalog_return_target(a, &[75, 74])), Some(74));
+        assert_eq!(take_catalog_return(&mut h.catalog_return, live, shown, Some(back), back, true), None);
+    }
+
+    #[test]
+    fn m26e_workshop_explicit_focus_or_different_scope_retires_bookmark() {
+        let tab = WorkshopTab::Browse;
+        let anchor = ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) };
+        let back = Id::unique(("ws-back", anchor.owner, anchor.app, None::<u64>));
+        for (live, current) in [
+            ((tab, 41, 620), Some(Id::unique("sort-control"))),
+            ((tab, 42, 620), Some(back)),
+            ((tab, 41, 621), Some(back)),
+            ((WorkshopTab::Subscribed, 41, 620), Some(back)),
+        ] {
+            let mut pending = Some((tab, 1, anchor));
+            assert_eq!(take_catalog_return(&mut pending, live, None, current, back, false), None);
+            assert!(pending.is_some());
+            assert_eq!(take_catalog_return(&mut pending, live, None, current, back, true), None);
+            assert!(pending.is_none());
+        }
     }
 
     #[test]

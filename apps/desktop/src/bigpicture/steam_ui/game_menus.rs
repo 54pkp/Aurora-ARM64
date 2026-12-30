@@ -11487,8 +11487,14 @@ fn draw_properties_inner(
                 && !bp.pin_modal_open()&&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
                 && !bp.activate_product.is_open()&&!f.app.exiting&&bp.active;
             let review=bp.manage.dlc_plan.is_some();
+            // At extreme text scaling, the flat primitive must not expand
+            // its hit area outside the same card used by the input witness.
+            let row_fits = width >= paint::MIN_HIT_TARGET_PX;
+            let transient_lock = dlc_busy && owner.is_some()
+                && edit_copy == DlcEditCopy::Verified && catalog_loaded;
             let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&sizes,
-                review,view_clear,!rows_read_only,clip,left,&mut y,width,s);
+                review,view_clear,!rows_read_only&&row_fits,transient_lock,
+                clip,left,&mut y,width,s);
             let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
                 i18n::language().code(),online,dlc_busy,edit_copy as u8,projection.identity));
 
@@ -11532,12 +11538,13 @@ fn draw_properties_inner(
                     let (dlc_id,dlc_name)=&dlcs[index];
                     let dlc_id = *dlc_id;
                     let target = dlc_payload_row_id(id, dlc_id);
-                    let item_h = if odin_body { card_detail_h } else { row_h };
-                    let item_step = if odin_body { card_detail_h + card_gap } else { row_h };
+                    let item_h = if odin_body { card_detail_h } else { row_h.max(paint::MIN_HIT_TARGET_PX) };
+                    let item_step = item_h + if odin_body { card_gap } else { 0.0 };
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, item_h));
-                    if !rows_read_only && !clip.intersects(rect) {
+                    let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                    if !rows_read_only && row_fits && !row_clip.intersects(rect) {
                         retire_dlc_payload_input(ui.ctx(), target);
-                        bp.focus.item(ui, target, rect, clip, Place::Page);
+                        bp.focus.item(ui, target, rect, Rect::NOTHING, Place::Page);
                         y += item_step;
                         continue;
                     }
@@ -11547,7 +11554,7 @@ fn draw_properties_inner(
                     let readout = dlc_payload_readout(dlc_id, edit_copy == DlcEditCopy::Verified, has_content,
                         &bp.manage.installed_depots, &snap);
                     let sub = readout.disk_bytes.map(|bytes| format!("{}: {}", t!("Size on disk"), ui::bytes(bytes)));
-                    if rows_read_only {
+                    if rows_read_only || !row_fits {
                         retire_dlc_payload_input(ui.ctx(), target);
                         // A pending preference is neither saved nor installed. Keep
                         // the read-back for this child distinct from the parent task.
@@ -11567,7 +11574,7 @@ fn draw_properties_inner(
                         let reason = match edit_copy {
                             DlcEditCopy::None => t!("Game is not installed"),
                             DlcEditCopy::Unverified => t!("Not verified"),
-                            DlcEditCopy::Verified if owner.is_none() => t!("Unavailable"),
+                            DlcEditCopy::Verified if owner.is_none() || !row_fits => t!("Unavailable"),
                             DlcEditCopy::Verified => t!("Busy"),
                         };
                         let label = sub.as_deref().map_or_else(|| format!("{reason} · {status}"),
@@ -11579,10 +11586,10 @@ fn draw_properties_inner(
                             }
                             // Preserve the formal card/neutral unknown track without
                             // ever making it a focusable or effective toggle.
-                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, clip,
+                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, row_clip,
                                 dlc_name, Some(&label), known, false, s);
                         } else {
-                            paint_locked_property(ui, &mut bp.focus, target, rect, clip,
+                            paint_locked_property(ui, &mut bp.focus, target, rect, row_clip,
                                 dlc_name, &label, false, s);
                         }
                         y += item_step;
@@ -11594,14 +11601,18 @@ fn draw_properties_inner(
                         && !projection.blocked && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
-                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
+                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,row_clip,row_scope,|ui,focus| if odin_body {
                         paint_properties_card_toggle(
-                            ui, focus, target, rect, clip,
+                            ui, focus, target, rect, row_clip,
                             dlc_name, sub.as_deref(), on, s,
                         )
                     } else {
+                        // The legacy painter (including its divider, pill and
+                        // text) and click witness now share this exact row.
+                        let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(target).max_rect(rect));
+                        row_ui.set_clip_rect(row_clip.intersect(rect));
                         primitives::sp_row_toggle(
-                            ui, focus, target, rect, clip,
+                            &row_ui, focus, target, rect, row_clip,
                             dlc_name, sub.as_deref(), on, s,
                         ).activated
                     });
@@ -11611,6 +11622,9 @@ fn draw_properties_inner(
                     y += item_step;
                 }
 
+                if !rows_read_only && row_fits {
+                    dlc_view::remember_painted_child(ui.ctx(),bp,id,owner,f.app.state.launch_epoch,&dlcs,&projection.indices);
+                }
                 if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
                     let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(|r|r.has_choices());
@@ -12818,12 +12832,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = screen.shrink2(vec2(0.0, 48.0));
         let mut bp = BigPicture::default();
+        bp.active = true;
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
         bp.open(Page::GameManage(id), 0.0);
         let first_key = dlc_payload_row_id(id, first);
         let second_key = dlc_payload_row_id(id, second);
         let apply = Id::unique(("bp-manage-dlc-apply", id));
+        let search = |bp: &BigPicture, app: &crate::app::SteamApp| dlc_view::field_id(
+            dlc_view::binding(bp, identity::viewer(&app.state), app.state.launch_epoch).unwrap());
         let old_name = std::mem::replace(&mut app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name,
             format!("00 {}", "Synthetic DLC with a very long title ".repeat(6)));
         let old_link = std::mem::replace(&mut app.state.link, client::Link::Online);
@@ -12884,12 +12901,16 @@ mod tests {
             }
             tick(app, &mut bp, true, vec![]);
             assert!(!bp.focus.exists(first_key) && !bp.focus.exists(second_key) && !bp.focus.exists(apply));
+            assert_eq!(bp.focus.current, Some(search(&bp, app)));
         }
         app.state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
         tick(app, &mut bp, false, vec![touch(egui::TouchPhase::End), pointer(false)]);
         let after = bp.manage.dlc_draft.as_ref().unwrap();
         assert_eq!((&after.enabled, &after.disabled), (&before.enabled, &before.disabled));
         assert!(bp.focus.exists(first_key) && bp.focus.exists(second_key) && bp.manage.dlc_plan.is_none());
+        assert_eq!(bp.focus.current, Some(search(&bp, app)), "retired touch-up must not refocus a row");
+        tick(app, &mut bp, false, vec![]);
+        assert_eq!(bp.focus.current, Some(first_key), "neutral recovery returns to the same child");
         app.state.link = client::Link::Offline;
         tick(app, &mut bp, true, vec![]);
         assert!(!bp.focus.exists(apply) && bp.manage.dlc_plan.is_none());

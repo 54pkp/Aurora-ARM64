@@ -54,6 +54,7 @@ pub(super) struct EditState {
     /// Waiting for a fresh `ProfileEdit` after saving so stale state isn't re-cloned.
     reloading: bool,
     batch: SaveBatch,
+    privacy: PrivacyFlight,
     /// Location lists asked for.
     asked_locations: std::collections::HashSet<(Option<String>, Option<String>)>,
     /// Filter text for background / mini-profile lists.
@@ -66,7 +67,7 @@ pub(super) struct EditState {
 
 impl EditState {
     fn saving(&self) -> bool {
-        self.batch.active() || self.reloading
+        self.batch.active() || self.reloading || self.privacy.pending()
     }
 }
 
@@ -154,7 +155,97 @@ pub(crate) struct SaveBatch {
     failed: bool,
 }
 
-struct Lease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct Lease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Lease {
+    pub(crate) fn acquire(state: &client::State) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        state.profile_write.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| Self(state.profile_write.clone()))
+    }
+}
+
+// Keep a profile privacy write tied to a current authenticated editor.
+// Save receipts are kind-only and are not proof of the resulting settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PrivacyPhase {
+    #[default]
+    NeedsRead,
+    Ready,
+    Saving(ProfilePrivacy, std::time::Instant),
+    Reading(ProfilePrivacy, std::time::Instant),
+}
+
+#[derive(Default)]
+struct PrivacyFlight {
+    scope: Option<(model::SteamId, u64)>,
+    phase: PrivacyPhase,
+    lease: Option<Lease>,
+}
+
+pub(crate) fn privacy_scope(state: &client::State) -> Option<(model::SteamId, u64)> {
+    (state.online() && state.steam_id != 0 && state.launch_epoch != 0 && state.account != "demo")
+        .then_some((state.steam_id, state.launch_epoch))
+}
+
+pub(crate) use client::profile_edit::complete_privacy;
+
+pub(crate) fn observed_privacy(edit: &ProfileEdit, scope: Option<(model::SteamId, u64)>) -> Option<ProfilePrivacy> {
+    let (owner, epoch) = scope?;
+    // This stamp comes from the actor's profile edit request. A missing
+    // startup-items owner is independent of the profile settings response.
+    (edit.startup_movies_epoch == epoch
+        && (edit.startup_movies_owner == 0 || edit.startup_movies_owner == owner)
+        && complete_privacy(edit.privacy)).then_some(edit.privacy)
+}
+
+impl PrivacyFlight {
+    fn bind(&mut self, scope: Option<(model::SteamId, u64)>) -> bool {
+        if self.scope == scope { return false; }
+        *self = Self { scope, ..Self::default() };
+        true
+    }
+
+    fn ready(&self) -> bool { self.scope.is_some() && self.phase == PrivacyPhase::Ready }
+
+    fn pending(&self) -> bool {
+        matches!(self.phase, PrivacyPhase::Saving(..) | PrivacyPhase::Reading(..))
+    }
+
+    fn observe(&mut self, privacy: Option<ProfilePrivacy>) -> Option<bool> {
+        if self.scope.is_none() || matches!(self.phase, PrivacyPhase::Saving(..)) { return None; }
+        let desired = match self.phase { PrivacyPhase::Reading(desired, _) => Some(desired), _ => None };
+        let observed = privacy.filter(|p| complete_privacy(*p));
+        self.phase = if observed.is_some() { PrivacyPhase::Ready } else { PrivacyPhase::NeedsRead };
+        self.lease = None;
+        desired.map(|wanted| observed == Some(wanted))
+    }
+
+    fn expire(&mut self, now: std::time::Instant) -> bool {
+        let since = match self.phase {
+            PrivacyPhase::Saving(_, since) | PrivacyPhase::Reading(_, since) => since,
+            _ => return false,
+        };
+        if now.saturating_duration_since(since) < std::time::Duration::from_secs(30) { return false; }
+        self.phase = PrivacyPhase::NeedsRead;
+        self.lease = None;
+        true
+    }
+
+    fn begin(&mut self, state: &client::State, desired: ProfilePrivacy) -> bool {
+        if !self.ready() || self.scope != privacy_scope(state) || !complete_privacy(desired) { return false; }
+        let Some(lease) = Lease::acquire(state) else { return false; };
+        self.lease = Some(lease);
+        self.phase = PrivacyPhase::Saving(desired, std::time::Instant::now());
+        true
+    }
+
+    fn received_save(&mut self) -> bool {
+        let PrivacyPhase::Saving(desired, _) = self.phase else { return false; };
+        self.phase = PrivacyPhase::Reading(desired, std::time::Instant::now());
+        true
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -173,20 +264,13 @@ impl SaveBatch {
         now: &[Command],
         after: Vec<Command>,
     ) -> Result<(), &'static str> {
-        use std::sync::atomic::Ordering;
         if !state.online() || state.steam_id == 0 {
             return Err("Reconnect before saving your profile.");
         }
-        if now.is_empty()
-            || self.active()
-            || state
-                .profile_write
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
+        if now.is_empty() || self.active() {
             return Err("Another save is in progress. Try again later.");
         }
-        self.lease = Some(Lease(state.profile_write.clone()));
+        self.lease = Some(Lease::acquire(state).ok_or("Another save is in progress. Try again later.")?);
         self.pending.extend(now.iter().map(save_kind));
         self.after = after;
         Ok(())
@@ -231,13 +315,23 @@ impl Profile {
     pub(super) fn edit_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let me = ctx.state.steam_id;
         if me == 0 { return; }
-        if !self.edit.asked {
+        self.bind_privacy(ctx);
+        if self.edit.privacy.expire(std::time::Instant::now()) {
+            self.edit.asked = false;
+            self.edit.reloading = false;
+            ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
+        }
+        if !self.edit.asked && ctx.state.online() {
             self.edit.asked = true;
             ctx.send(Command::LoadProfileEdit { language: lang() });
         }
         if self.edit.draft.is_none() && !self.edit.reloading {
             if let Some(Ok(e)) = &ctx.state.profile_edit {
                 refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                // The cache can seed ordinary profile fields but cannot unlock
+                // the editor or populate privacy across editor sessions.
+                if let Some(d) = &mut self.edit.draft { d.privacy = ProfilePrivacy::default(); }
+                if let Some(base) = &mut self.edit.base { base.privacy = ProfilePrivacy::default(); }
             }
         }
         ui.horizontal(|ui| {
@@ -802,17 +896,50 @@ impl Profile {
     }
 
     fn edit_privacy(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some(d) = self.edit.draft.as_mut() else { return };
-        section_title(ui, t, t!("Privacy settings"), t!("Choose who can see your profile and its parts. Changes are saved right away."));
+        let Some(d) = self.edit.draft.as_ref() else { return };
         let before = d.privacy;
-        privacy_rows(ui, t, &mut d.privacy);
-        restrict_children(before, &mut d.privacy);
-        if d.privacy != before {
-            ctx.send(Command::SaveProfilePrivacy(d.privacy));
+        let pending = self.edit.privacy.pending();
+        let ready = self.edit.privacy.ready() && complete_privacy(before);
+        let note = if pending { t!("Pending") }
+            else if !ctx.state.online() { t!("Offline") }
+            else if ready { t!("Choose who can see your profile and its parts. Changes are saved right away.") }
+            else { t!("Could not confirm the write. Check the saved value before trying again.") };
+        section_title(ui, t, t!("Privacy settings"), note);
+        if !ready && !pending && ctx.state.online() {
+            if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                self.edit.asked = true;
+                ctx.send(Command::LoadProfileEdit { language: lang() });
+            }
+        }
+        // Keep rendering the last verified settings, not the proposed values.
+        // Missing values have no privacy choice and cannot be sent back.
+        if !complete_privacy(before) { return; }
+        let mut desired = before;
+        ui.add_enabled_ui(ready && !self.edit.saving(), |ui| privacy_rows(ui, t, &mut desired));
+        restrict_children(before, &mut desired);
+        if desired != before {
+            if self.edit.privacy.begin(ctx.state, desired) {
+                ctx.send(Command::SaveProfilePrivacy(desired));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+            } else {
+                ctx.toast(i18n::tr("Another save is in progress. Try again later."));
+            }
+        }
+    }
+
+    fn bind_privacy(&mut self, ctx: &mut Ctx) {
+        let pending = self.edit.privacy.pending();
+        if self.edit.privacy.bind(privacy_scope(ctx.state)) {
+            self.edit.asked = false;
+            self.edit.reloading = false;
+            if pending {
+                ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
+            }
         }
     }
 
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        self.bind_privacy(ctx);
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
             self.edit.asked = false;
             self.edit.reloading = false;
@@ -823,21 +950,31 @@ impl Profile {
         if let client::Event::ProfileEdit(res) = event {
             if self.edit.asked {
                 self.edit.reloading = false;
+                let previous = self.edit.draft.as_ref().map(|d| d.privacy);
+                let saving = matches!(self.edit.privacy.phase, PrivacyPhase::Saving(..));
+                let observed = res.as_ref().ok().and_then(|edit| observed_privacy(edit, self.edit.privacy.scope));
                 if let Ok(e) = res {
                     refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                    if saving || observed.is_none() {
+                        let privacy = previous.unwrap_or_default();
+                        if let Some(d) = &mut self.edit.draft { d.privacy = privacy; }
+                        if let Some(b) = &mut self.edit.base { b.privacy = privacy; }
+                    }
+                }
+                if self.edit.privacy.observe(observed) == Some(false) {
+                    ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
                 }
             }
             return;
         }
         let client::Event::ProfileSaved { what, result } = event else { return };
         if *what == ProfileSave::Privacy {
-            match result {
-                Ok(()) => ctx.toast(t!("Privacy settings saved")),
-                Err(e) => {
+            if self.edit.asked && self.edit.privacy.received_save() {
+                if let Err(e) = result {
                     ctx.toast(t!("Steam didn't save it: {error}", error = i18n::tr_dyn(e)));
-                    self.edit.reloading = true;
-                    ctx.send(Command::LoadProfileEdit { language: lang() });
                 }
+                // A receipt, successful or not, only prompts a new read.
+                ctx.send(Command::LoadProfileEdit { language: lang() });
             }
             return;
         }
@@ -1355,6 +1492,43 @@ mod tests {
         assert!(!acknowledge(&mut pending, ProfileSave::Theme));
         assert!(acknowledge(&mut pending, ProfileSave::Item));
         assert!(!acknowledge(&mut pending, ProfileSave::Item));
+    }
+
+    #[test]
+    fn m26e_privacy_receipt_needs_current_matching_read_and_releases_lease() {
+        use std::time::{Duration, Instant};
+        let before = ProfilePrivacy { profile: 3, games: 2, playtime: 1, friends: 2,
+            inventory: 2, gifts: 1, comments: 0 };
+        let desired = ProfilePrivacy { games: 1, ..before };
+        let current = Some((42, 9));
+        let mut flight = PrivacyFlight::default();
+        assert!(flight.bind(current));
+        assert!(!flight.ready());
+        assert_eq!(flight.observe(Some(before)), None);
+        assert!(flight.ready());
+        let now = Instant::now();
+        let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        flight.lease = Some(Lease(latch.clone()));
+        flight.phase = PrivacyPhase::Saving(desired, now);
+        assert_eq!(flight.observe(Some(desired)), None);
+        assert!(flight.pending());
+        assert!(flight.received_save());
+        assert!(!flight.received_save());
+        assert_eq!(flight.observe(Some(before)), Some(false));
+        assert!(!latch.load(std::sync::atomic::Ordering::Relaxed));
+        flight.phase = PrivacyPhase::Saving(desired, now);
+        assert!(flight.expire(now + Duration::from_secs(30)));
+        assert!(!flight.received_save());
+        assert!(flight.bind(Some((42, 10))));
+        let stale = ProfileEdit { privacy: desired, startup_movies_epoch: 9, ..Default::default() };
+        assert_eq!(observed_privacy(&stale, flight.scope), None);
+        let other_owner = ProfileEdit { startup_movies_epoch: 10, startup_movies_owner: 99, ..stale.clone() };
+        assert_eq!(observed_privacy(&other_owner, flight.scope), None);
+        let current_read = ProfileEdit { startup_movies_epoch: 10, ..stale };
+        assert_eq!(observed_privacy(&current_read, flight.scope), Some(desired));
+        assert!(!flight.ready());
+        flight.observe(observed_privacy(&current_read, flight.scope));
+        assert!(flight.ready());
     }
 
     #[test]
