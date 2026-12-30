@@ -317,6 +317,10 @@ impl WakeFence {
 }
 
 impl Saver {
+    fn pending_preview_back(&self, press: Press) -> bool {
+        self.started.is_none() && self.preview_ticket.is_some() && press == Press::B
+    }
+
     fn scope_lost(&self, current: Option<Scope>) -> bool {
         current.is_none() || self.scope != current
             || current.is_some_and(|s| s.kind == Kind::Automatic && s.minutes == 0)
@@ -402,12 +406,47 @@ impl PreviewVisit {
     }
 }
 
+/// Bind the confirmed source selectors, not image paths or optimistic drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreviewRequest { frame: u64, origin: PreviewVisit }
+struct PreviewSources {
+    recent_owner: Option<RecentArtOwner>,
+    recent: Option<bool>,
+    recent_revision: u64,
+    shot_owner: Option<ShotOwner>,
+    shots: Option<ShotMode>,
+    shot_revision: u64,
+}
+impl PreviewSources {
+    fn current(state: &client::State) -> Option<Self> {
+        let recent_owner = RecentArtOwner::current(state);
+        let shot_owner = ShotOwner::current(state);
+        let recent = recent_art_view(recent_owner);
+        let shot = shot_view(shot_owner);
+        if recent.saving || shot.saving { return None; }
+        Some(Self { recent_owner, recent: recent.confirmed, recent_revision: recent.revision,
+            shot_owner, shots: shot.confirmed, shot_revision: shot.revision })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewRequest {
+    frame: u64,
+    origin: PreviewVisit,
+    opener: Id,
+    sources: Option<PreviewSources>,
+}
 impl PreviewRequest {
     fn valid_at(self, frame: u64, current: Option<PreviewVisit>) -> bool {
         current == Some(self.origin)
             && frame.checked_sub(self.frame).is_some_and(|age| (1..=2).contains(&age))
+    }
+
+    fn source_matches(self, current: Option<PreviewSources>) -> bool {
+        self.sources.is_some() && self.sources == current
+    }
+
+    fn return_focus(self, current: Option<PreviewVisit>, safe: bool) -> Option<Id> {
+        (safe && current == Some(self.origin)).then_some(self.opener)
     }
 }
 
@@ -444,6 +483,13 @@ fn report_preview(ticket: PreviewRequest, status: PreviewStatus) {
         }
     });
 }
+fn preview_exit_status(kind: Kind, scope_lost: bool, timeout: bool, interaction: bool) -> PreviewStatus {
+    if scope_lost { PreviewStatus::Revoked }
+    else if kind == Kind::Preview && interaction { PreviewStatus::Cancelled }
+    else if timeout { PreviewStatus::Finished }
+    else { PreviewStatus::Finished }
+}
+
 fn terminal_preview(saver: &mut Saver, status: PreviewStatus) {
     if let Some(ticket) = saver.preview_ticket.take() { report_preview(ticket, status); }
 }
@@ -462,12 +508,13 @@ pub(crate) fn native_source_available() -> bool {
     { false }
 }
 
-pub(crate) fn request_preview(ctx: &Context, origin: PreviewVisit) {
-    if ctx.viewport_id() != ViewportId::ROOT || ctx.will_discard() { return; }
+pub(crate) fn request_preview(ctx: &Context, origin: PreviewVisit, opener: Id, state: &client::State) {
+    if ctx.viewport_id() != ViewportId::ROOT || ctx.will_discard() || ctx.current_pass_index()!=0 { return; }
     if preview_status(origin).is_some_and(PreviewStatus::pending) { return; }
-    let ticket = PreviewRequest { frame: ctx.cumulative_frame_nr(), origin };
+    let ticket = PreviewRequest { frame: ctx.cumulative_frame_nr(), origin, opener,
+        sources: PreviewSources::current(state) };
     let allowed = native_source_available() && origin.wake_epoch == saver_wake_epoch()
-        && origin.owner != 0 && origin.login != 0;
+        && origin.owner != 0 && origin.login != 0 && ticket.sources.is_some();
     PREVIEW_RECEIPT.with(|slot| slot.set(Some(PreviewReceipt {
         request: ticket, status: if allowed { PreviewStatus::Queued } else { PreviewStatus::NotAllowed },
     })));
@@ -494,9 +541,13 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
     if ctx.viewport_id() != ViewportId::ROOT { return false; }
     let owned = ctx.data_mut(|d| {
         let Some(mut saver) = d.get_temp::<Saver>(state_id()) else { return false; };
-        if saver.started.is_none() && !saver.fence.active { return false; }
+        // Before first paint, only explicit Back belongs to an already
+        // admitted manual preview. Automatic loading keeps its old behavior;
+        // the held opener A is not a cancellation.
+        let pending_back = saver.pending_preview_back(press);
+        if saver.started.is_none() && !saver.fence.active && !pending_back { return false; }
         saver.wake = true;
-        if ordinary(press) { saver.fence.begin(); }
+        if ordinary(press) && !pending_back { saver.fence.begin(); }
         d.insert_temp(state_id(), saver);
         ordinary(press)
     });
@@ -850,6 +901,24 @@ pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn finish_preview_return(saver:&mut Saver,status:PreviewStatus,app:&mut crate::app::SteamApp,ctx:&Context,visible_root:bool) {
+    let Some(ticket) = saver.preview_ticket else { return; };
+    terminal_preview(saver, status);
+    // Exact root visit only. Never move the focus of another account,
+    // page, overlay or protected surface when a late worker retires.
+    let safe = visible_root && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && scope(app,ctx,Kind::Preview).is_some();
+    if let Some(row) = ticket.return_focus(preview_visit(app,ctx),safe) {
+        let bp = &mut app.bigpicture;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.redirect_direction(row);
+        bp.preferred = Some(row);
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&mut bool) -> bool {
     let ctx = ui.ctx().clone();
     if ctx.viewport_id() != ViewportId::ROOT { return false; }
@@ -858,11 +927,12 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap_or_default();
     let wake_epoch = saver_wake_epoch();
     let origin = preview_visit(app, &ctx);
+    let sources_witness = origin.and_then(|_| PreviewSources::current(&app.state));
     let preview = ctx.data_mut(|d| {
         let ticket = d.get_temp::<PreviewRequest>(preview_id())?;
         if ticket.frame == frame && origin == Some(ticket.origin) { return None; }
         d.remove::<PreviewRequest>(preview_id());
-        if ticket.valid_at(frame, origin) { Some(ticket) }
+        if ticket.valid_at(frame, origin) && ticket.source_matches(sources_witness) { Some(ticket) }
         else { report_preview(ticket, PreviewStatus::Revoked); None }
     });
     let (edge, held) = inputs(&ctx);
@@ -897,7 +967,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     let current = if ui.is_enabled() {
         scope(app, &ctx, kind).filter(|s| s.wake_epoch == wake_epoch
             && (s.kind != Kind::Preview || preview.or(saver.preview_ticket)
-                .is_some_and(|t| Some(t.origin) == origin)))
+                .is_some_and(|t| Some(t.origin) == origin && t.source_matches(sources_witness))))
     } else {
         super::system::SystemStatus::retire_saver_power_origin(&ctx);
         None
@@ -908,11 +978,33 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     let automatic_reset = !scope_lost && current.is_some_and(|s| s.kind == Kind::Automatic
         && saver.automatic_interval_lost(now, idle, s.minutes));
 
+    // A valid pending Back must beat the timeout branch. A Back already
+    // consumed at the pad boundary also needs its neutral release fence.
+    let explicit_back = app.bigpicture.queued.iter().any(|p| *p == Press::B)
+        || ctx.input(|i| i.events.iter().any(|e| matches!(e,
+            Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })))
+        || (saver.wake && !was_active && saver.preview_ticket.is_some());
+    if kind == Kind::Preview && !was_active && explicit_back
+        && (preview.is_some() || saver.preview_ticket.is_some())
+        && (current.is_some() || saver.wake)
+    {
+        let status = if current.is_some() && (preview.is_some() || !scope_lost) {
+            PreviewStatus::Cancelled
+        } else { PreviewStatus::Revoked };
+        if saver.preview_ticket.is_none() { saver.preview_ticket = preview; }
+        finish_preview_return(&mut saver, status, app, &ctx, ui.is_enabled() && ui.is_visible());
+        saver.retire_cover(now);
+        saver.fence.begin();
+        clear_wake_edges(&mut app.bigpicture, ui, true);
+        ctx.request_repaint_after(Duration::from_millis(50));
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        return false;
+    }
     if automatic_reset || timeout || (was_active && (scope_lost || interaction)) {
         // Pending art has the same idle authority as a painted cover, but
         // only a cover that actually drew may consume a wake gesture.
-        // Focus remains on the original page; there is nothing to restore.
-        terminal_preview(&mut saver, if scope_lost { PreviewStatus::Revoked } else { PreviewStatus::Finished });
+        let status = preview_exit_status(kind, scope_lost, timeout, interaction);
+        finish_preview_return(&mut saver, status, app, &ctx, ui.is_enabled() && ui.is_visible());
         saver.retire_cover(now);
         if was_active && interaction {
             saver.fence.begin();
@@ -932,7 +1024,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         return false;
     }
     if scope_lost {
-        terminal_preview(&mut saver, PreviewStatus::Revoked);
+        finish_preview_return(&mut saver, PreviewStatus::Revoked, app, &ctx, ui.is_enabled() && ui.is_visible());
         saver.start_scope(current, now);
     }
     let Some(current) = current else {
@@ -943,8 +1035,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     if current.kind == Kind::Automatic {
         saver.last_auto_sample = Some((now, idle));
     }
-    // Pending, unpainted art owns no input. A new gesture can cancel
-    // loading and proceed through the normal Settings path.
+    // Other pending, unpainted gestures may cancel and proceed normally.
     if current.kind == Kind::Preview && saver.started.is_none()
         && saver.slides.is_some() && interaction {
         terminal_preview(&mut saver, PreviewStatus::Cancelled);
@@ -971,7 +1062,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         now.checked_duration_since(t).is_none_or(|elapsed| elapsed > Duration::from_secs(2))
     }) {
         saver.preview_armed = None;
-        terminal_preview(&mut saver, PreviewStatus::NotAllowed);
+        finish_preview_return(&mut saver, PreviewStatus::NotAllowed, app, &ctx, ui.is_enabled() && ui.is_visible());
     }
     let stable = saver.stable_for(now);
     let ready = match current.kind {
@@ -993,7 +1084,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     if saver.exhausted {
         retire_shot_media();
         saver.preview_armed = None;
-        terminal_preview(&mut saver,if shots_enabled(current.shot_mode){PreviewStatus::NoShots}else{PreviewStatus::NoArt});
+        finish_preview_return(&mut saver,if shots_enabled(current.shot_mode){PreviewStatus::NoShots}else{PreviewStatus::NoArt}, app, &ctx, ui.is_enabled() && ui.is_visible());
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
     }
@@ -1001,7 +1092,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     // paint; pending art and scope changes never grant input ownership.
     let rect = ui.max_rect();
     if current.kind == Kind::Preview && slideshow::paint_clip(rect, ui.clip_rect()).is_none() {
-        terminal_preview(&mut saver, PreviewStatus::NotAllowed);
+        finish_preview_return(&mut saver, PreviewStatus::NotAllowed, app, &ctx, ui.is_enabled() && ui.is_visible());
         saver.retire_cover(now);
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
@@ -1021,7 +1112,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
             Some(PreviewStatus::Revoked)
         } else { None };
     if let Some(reason) = invalid {
-        terminal_preview(&mut saver, reason);
+        finish_preview_return(&mut saver, reason, app, &ctx, ui.is_enabled() && ui.is_visible());
         retire_shot_media();
         saver.started = None;
         saver.slides = None;
@@ -1079,18 +1170,18 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
             saver.exhausted = true;
             saver.slides = None;
             retire_shot_media();
-            terminal_preview(&mut saver,match shot{
+            finish_preview_return(&mut saver,match shot{
                 ShotPaint::Unavailable=>PreviewStatus::ShotsUnavailable,
                 ShotPaint::Empty=>PreviewStatus::NoShots,
                 _=>PreviewStatus::NoArt,
-            });
+            },app,&ctx,ui.is_enabled() && ui.is_visible());
         } else if matches!(shot,ShotPaint::Pending|ShotPaint::Ready) {
             // A revalidation gap restores the ordinary UI, never old pixels.
             // The exact active request may still finish if no scope/input edge
             // was observed. "Started" is not fabricated before actual paint.
             let waiting=*saver.shot_wait_since.get_or_insert(now);
             if shot_wait_expired(waiting,now){
-                terminal_preview(&mut saver,PreviewStatus::ShotsUnavailable);
+                finish_preview_return(&mut saver,PreviewStatus::ShotsUnavailable,app,&ctx, ui.is_enabled() && ui.is_visible());
                 saver.retire_cover(now);saver.exhausted=true;
             }else{
                 if let Some(ticket)=saver.preview_ticket{report_preview(ticket,PreviewStatus::Loading);}
@@ -1100,7 +1191,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
             || saver.slides.as_ref().is_some_and(|slides| slides.has_art())) {
             saver.slides = None;
             retire_shot_media();
-            terminal_preview(&mut saver, PreviewStatus::Revoked);
+            finish_preview_return(&mut saver, PreviewStatus::Revoked,app,&ctx, ui.is_enabled() && ui.is_visible());
         }
     }
     ctx.data_mut(|d| d.insert_temp(state_id(), saver));
@@ -1344,7 +1435,7 @@ mod tests {
     #[test]
     fn w52_saver_preview_is_only_next_two_frames_of_its_wake_epoch() {
         let origin = PreviewVisit { owner: 42, login: 1, visit: 5, since: 9, wake_epoch: 6 };
-        let request = PreviewRequest { frame: 40, origin };
+        let request = PreviewRequest { frame: 40, origin, opener:Id::new("fixture"), sources:None };
         assert!(!request.valid_at(40, Some(origin)));
         assert!(request.valid_at(41, Some(origin)));
         assert!(request.valid_at(42, Some(origin)));
@@ -1359,9 +1450,46 @@ mod tests {
     }
 
     #[test]
+    fn w52_saver_manual_back_pending_or_painted_returns_only_exact_entry() {
+        let origin=PreviewVisit {owner:42,login:1,visit:5,since:9,wake_epoch:6};
+        let opener=Id::new("fixture-preview-opener");
+        let source=PreviewSources {
+            recent_owner:Some(RecentArtOwner::synthetic(42,1)), recent:Some(false),recent_revision:2,
+            shot_owner:Some(ShotOwner::synthetic(42,1)),shots:Some(ShotMode::All),shot_revision:3,
+        };
+        let ticket=PreviewRequest {frame:40,origin,opener,sources:Some(source)};
+        assert!(ticket.source_matches(Some(source)));
+        assert!(!ticket.source_matches(Some(PreviewSources {shots:Some(ShotMode::General),..source})));
+        assert!(!ticket.source_matches(Some(PreviewSources {shot_revision:4,..source})));
+        assert!(!ticket.source_matches(None));
+        let mut saver=Saver::default();
+        assert!(!saver.pending_preview_back(Press::B));
+        saver.preview_ticket=Some(ticket);
+        assert!(saver.pending_preview_back(Press::B));
+        assert!(!saver.pending_preview_back(Press::A));
+        saver.started=Some(Instant::now());
+        assert!(!saver.pending_preview_back(Press::B)); // existing visible wake path
+        assert_eq!(preview_exit_status(Kind::Preview,false,false,true),PreviewStatus::Cancelled);
+        assert_eq!(preview_exit_status(Kind::Preview,false,true,false),PreviewStatus::Finished);
+        assert_eq!(preview_exit_status(Kind::Preview,false,true,true),PreviewStatus::Cancelled);
+        assert_eq!(preview_exit_status(Kind::Preview,true,false,true),PreviewStatus::Revoked);
+        assert_eq!(preview_exit_status(Kind::Automatic,false,false,true),PreviewStatus::Finished);
+        assert_eq!(ticket.return_focus(Some(origin),true),Some(opener));
+        assert_eq!(ticket.return_focus(Some(origin),false),None);
+        assert_eq!(ticket.return_focus(Some(PreviewVisit{visit:6,..origin}),true),None);
+        // Existing fence blocks held/released input until a distinct neutral
+        // frame, with no synthetic media or physical input.
+        saver.fence.begin();
+        assert!(saver.fence.swallow(50,true));
+        assert!(saver.fence.swallow(50,false));
+        assert!(saver.fence.swallow(51,false));
+        assert!(!saver.fence.swallow(52,false));
+    }
+
+    #[test]
     fn w52_saver_receipt_only_exact_ticket_and_terminal() {
         let origin = PreviewVisit { owner: 42, login: 1, visit: 5, since: 9, wake_epoch: 6 };
-        let ticket = PreviewRequest { frame: 40, origin };
+        let ticket = PreviewRequest { frame: 40, origin, opener:Id::new("fixture"), sources:None };
         let other = PreviewRequest { frame: 41, ..ticket };
         PREVIEW_RECEIPT.with(|slot| slot.set(Some(PreviewReceipt { request: ticket, status: PreviewStatus::Queued })));
         report_preview(other, PreviewStatus::Started);

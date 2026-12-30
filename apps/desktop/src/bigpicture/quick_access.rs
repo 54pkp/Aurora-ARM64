@@ -17102,6 +17102,60 @@ fn qam_notice_effect(
     })
 }
 
+use super::screens::chat_invites::{self, QamIncomingInvite, QamInviteNotice, QamInviteNoticeIndex};
+
+fn qam_invite_preview(
+    state: &client::State, notice: &model::Notification,
+    route: QamInviteNotice, privacy: QamChatPrivacy,
+) -> (&'static str, String) {
+    privacy.preview(notice.kind, || match route {
+        QamInviteNotice::Card(card) => (icons::CHATS, card.label(state, false)),
+        QamInviteNotice::Uncertain => (icons::CHATS, t!("Unavailable").to_owned()),
+        QamInviteNotice::Ordinary => crate::shell::notification_preview_text(state, notice, false),
+    })
+}
+
+/// Only open the conversation already associated with the still-current
+/// managed invitation. Never send a message, launch, join or treat text as an action.
+fn qam_open_invite(
+    bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context, card: QamIncomingInvite,
+) -> bool {
+    if f.app.demo || f.app.exiting || ctx.will_discard() || ctx.current_pass_index() != 0
+        || !chat_invites::qam_incoming(&*f.app, ctx, bp.in_game()).contains(&card)
+    { return false; }
+    bp.open(Page::Chat(card.target), f.now);
+    true
+}
+
+fn qam_incoming_rows(
+    rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
+    privacy: QamChatPrivacy, notice_limit: usize,
+) -> bool {
+    let cards = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
+    let state = &f.app.state;
+    // A service row, if it actually correlates, already links to this card.
+    // Remaining local typed records require no fabricated notification/read state.
+    let notices = || state.notifications.iter().flat_map(|n| n.items.iter()).take(notice_limit);
+    let index = QamInviteNoticeIndex::new(state, notices());
+    let covered: Vec<_> = notices().filter(|_| state.notification_live())
+        .filter_map(|n| match index.resolve(n, &cards) {
+            QamInviteNotice::Card(card) => Some(card.identity), _ => None,
+        }).collect();
+    let mut remaining = cards.into_iter().filter(|c| !covered.contains(&c.identity)).take(8).peekable();
+    if remaining.peek().is_some() {
+        rows.separator();
+        rows.heading(t!("New chat messages"));
+    }
+    for card in remaining {
+        let label = card.label(&f.app.state, privacy.hidden());
+        if qa_button(rows, card.identity, icons::CHATS, &label, icons::CARET_RIGHT, false)
+            && qam_open_invite(bp, f, rows.ui.ctx(), card) {
+            return true;
+        }
+    }
+    false
+}
+
 fn steam_notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -17115,6 +17169,9 @@ fn steam_notification_rows(
     let data = state.notifications.as_ref();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
+    let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
+    let invite_index = QamInviteNoticeIndex::new(state,
+        data.into_iter().flat_map(|n| n.items.iter()).take(activity::MAX_NOTIFICATIONS));
     let read_scope = QamNotificationReadScope::capture(state);
     let unread = data.map_or(0, |inbox| inbox.unread);
     if *preferences_open {
@@ -17139,15 +17196,15 @@ fn steam_notification_rows(
         confirmations: data.map_or(0, |inbox| inbox.confirmations),
         items: data.into_iter().flat_map(|inbox| &inbox.items).take(activity::MAX_NOTIFICATIONS).enumerate()
             .map(|(index, notice)| {
-                let (_, preview_text) = privacy.preview(notice.kind, || {
-                    crate::shell::notification_preview_text(state, notice, false)
-                });
+                let invite = invite_index.resolve(notice, &incoming);
+                let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
                 let age = ui::ago(notice.time);
                 NotificationRowItem {
                     id: notice.id,
                     index,
                     time: notice.time,
                     is_chat: notice.kind == 13,
+                    invite_identity: invite.identity(),
                     preview_text,
                     age_label: match qam_notification_read_note(state, Some(notice.id)) {
                         Some(note) if !notice.read => format!("{age} · {note}"),
@@ -17167,7 +17224,8 @@ fn steam_notification_rows(
         |ui, id, index, rect| {
             if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
                 actor == state.steam_id, &inbox.items, id, index, |n| n.id,
-            )).filter(|notice| !privacy.hides_preview(notice.kind))
+            )).filter(|notice| !privacy.hides_preview(notice.kind)
+                && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
             {
                 let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
                 crate::shell::notification_picture_scaled(
@@ -17183,6 +17241,9 @@ fn steam_notification_rows(
         .then_some((f.app.state.steam_id, f.app.state.launch_epoch)))
         || model.refresh != f.app.state.notification_refresh
     { return false; }
+    if action.is_none() && !*preferences_open {
+        return qam_incoming_rows(rows, bp, f, privacy, activity::MAX_NOTIFICATIONS);
+    }
     let Some(effect) = action.and_then(|action| qam_notice_effect(actor, &f.app.state, f.app.demo, action)) else {
         return false;
     };
@@ -17236,12 +17297,24 @@ fn steam_notification_rows(
             )) else {
                 return false;
             };
-            let queued = f.actions.len();
-            let navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
-            if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
-                f.actions.remove(queued);
-                bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+            let route = invite_index.resolve(notice, &incoming);
+            if model.items.get(index).is_none_or(|row| row.invite_identity != route.identity()) {
+                return false;
             }
+            let navigated = match route {
+                QamInviteNotice::Card(card) => f.app.state.notification_live()
+                    && qam_open_invite(bp, f, rows.ui.ctx(), card),
+                QamInviteNotice::Uncertain => false,
+                QamInviteNotice::Ordinary => {
+                    let queued = f.actions.len();
+                    let opened = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
+                    if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
+                        f.actions.remove(queued);
+                        bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                    }
+                    opened
+                }
+            };
             if activity::read_after_open(navigated, mark_one, model.refresh == f.app.state.notification_refresh)
                 && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id)) {
                 rows.ui.ctx().request_repaint();
@@ -17496,7 +17569,11 @@ fn notification_rows(
         bp.open(Page::Notifications, f.now);
         return true;
     }
+    if qam_incoming_rows(rows, bp, f, privacy, 15) { return true; }
+    let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
     let data = f.app.state.notifications.as_ref();
+    let invite_index = QamInviteNoticeIndex::new(&f.app.state,
+        data.into_iter().flat_map(|n| n.items.iter()).take(15));
     if let Some(d) = data {
         let mut summary = Vec::new();
         if d.pending_gifts > 0 {
@@ -17522,13 +17599,15 @@ fn notification_rows(
     if let Some(data) = data.filter(|n| !n.items.is_empty()) {
         let mut navigated = false;
         let mut mark_read_id: Option<u64> = None;
+        let mut incoming_selected = None;
         let s = rows.s;
         for (idx, n) in data.items.iter().take(15).enumerate() {
-            let (icon, text) = privacy.preview(n.kind, || {
-                crate::shell::notification_preview_text(&f.app.state, n, false)
-            });
+            let route = invite_index.resolve(n, &incoming);
+            let (icon, text) = qam_invite_preview(&f.app.state, n, route, privacy);
             let rect = rows.next_rect(82.0);
-            let (hit, is_steam) = qa_tile(rows, Id::unique(("bp-qa-notification", n.id, idx)), rect);
+            let id = Id::unique(("bp-qa-notification", n.id, idx));
+            let id = route.identity().map_or(id, |key| id.with(key));
+            let (hit, is_steam) = qa_tile(rows, id, rect);
             if rect.intersects(rows.clip) {
                 let color = if is_steam && hit.focused {
                     palette.focus_text
@@ -17540,7 +17619,7 @@ fn notification_rows(
                 let time_fg = if is_steam && hit.focused { palette.focus_subtext } else { rows.theme.text_faint };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
                 let p = rows.ui.painter();
-                if privacy.hides_preview(n.kind) {
+                if privacy.hides_preview(n.kind) || route == QamInviteNotice::Uncertain {
                     p.text(pic.center(), Align2::CENTER_CENTER, icons::CHATS, w::font(20.0 * s), rows.theme.text_dim);
                 } else {
                     crate::shell::notification_picture_scaled(rows.ui, rows.theme, &f.app.state, n, icon, pic, s, false);
@@ -17571,16 +17650,31 @@ fn notification_rows(
                 }
             }
             if hit.activated && !navigated {
-                if !n.read && !f.app.demo {
-                    mark_read_id = Some(n.id);
-                }
-                let queued = f.actions.len();
-                navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
-                if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
-                    f.actions.remove(queued);
-                    bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                match route {
+                    QamInviteNotice::Uncertain => {}
+                    // Deferred until the immutable notification snapshot is
+                    // released; below we revalidate the actual typed card.
+                    QamInviteNotice::Card(card) => {
+                        if f.app.state.notification_live() {
+                            incoming_selected = Some((card, n.id, !n.read));
+                            navigated = true;
+                        }
+                    }
+                    QamInviteNotice::Ordinary => {
+                        if !n.read && !f.app.demo { mark_read_id = Some(n.id); }
+                        let queued = f.actions.len();
+                        navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
+                        if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
+                            f.actions.remove(queued);
+                            bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                        }
+                    }
                 }
             }
+        }
+        if let Some((card, id, unread)) = incoming_selected {
+            navigated = qam_open_invite(bp, f, rows.ui.ctx(), card);
+            if navigated && unread && !f.app.demo { mark_read_id = Some(id); }
         }
         if let Some(id) = mark_read_id
             && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id))
