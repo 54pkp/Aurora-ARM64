@@ -1744,6 +1744,45 @@ fn ordinary_time_label(timeline: RailRange, draft: Option<RailDraft>,
     else { String::new() }
 }
 
+// The selection header reports the exact immutable trim interval, not the
+// decoder's possibly shorter video tail. Keep the interval length visible
+// even when the mode or both absolute endpoints no longer fit.
+fn selection_header_label(mode: &str, range: ClipTrimRangeMs,
+    fits: impl Fn(&str) -> bool) -> String
+{
+    let duration = format_trim_ms(range.duration_ms());
+    let bounds = format!("{} – {} ({duration})",
+        format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
+    let full = format!("{mode} · {bounds}");
+    let compact = format!("{mode} · {duration}");
+    if fits(&full) { full }
+    else if fits(&bounds) { bounds }
+    else if fits(&compact) { compact }
+    else { duration }
+}
+
+// A selection's rail is real presented video time, which may end before
+// the selected interval. Never round a short fractional selection label
+// to whole seconds merely to fit; reduce the number of values instead.
+fn selection_time_label(timeline: RailRange, draft: Option<RailDraft>,
+    fits: impl Fn(&str) -> bool) -> String
+{
+    let exact = |seconds: f64| {
+        let ms = ((seconds.clamp(0.0, timeline.duration) * 1_000_000.0).round() as u64) / 1000;
+        format_trim_ms(ms)
+    };
+    let current = exact(timeline.position);
+    let end = exact(timeline.duration);
+    let shown = format!("{current} / {end}");
+    if let Some(draft) = draft {
+        return rail_draft_label(&shown, exact(timeline.seek_position(draft.target)), draft.input, fits);
+    }
+    if fits(&shown) { shown }
+    else if fits(&current) { current }
+    else { String::new() }
+}
+
+
 fn rail_draft_label(shown: &str, target: String, input: RailInput, fits: impl Fn(&str) -> bool) -> String {
     let keys = if input == RailInput::Keys { "  ← → · A" } else { "" };
     let full = format!("{shown}  →  {target}{keys}");
@@ -2086,14 +2125,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let paint_header = |s: &Session| {
             let mode = if !s.held_eof && s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
                 else { t!("Preview selection (muted)") };
-            let times = format!("{} – {}", format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
             let font = w::font_bold(16.0*scale);
-            let full = format!("{mode} · {times}");
-            let label = if paint::text_width(&painter,&full,font.clone()) <= area.width() { &full } else { &times };
+            let label = selection_header_label(mode, range, |text|
+                paint::text_width(&painter, text, font.clone()) <= area.width());
             painter.rect_filled(Rect::from_min_max(area.min,pos2(area.right(),area.top()+header)),
                 0.0,Color32::BLACK);
             paint::line(&painter,pos2(area.center().x,area.top()+header*0.5),Align2::CENTER_CENTER,
-                label,font,f.t.text,area.width());
+                &label,font,f.t.text,area.width());
         };
         paint_header(&s);
         // Deliberate, separate local playback choices: default entry is
@@ -2153,7 +2191,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             rail, axis, clip, scale, proof, timeline, Some(window),
         );
         let readback = timeline.map_or_else(|| "–:– / –:–".into(), |timeline|
-            ordinary_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
+            selection_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
         draw_seek_rail(&painter, rail, rail, scale, &readback, timeline, s.seek_draft, seek_focus, f.t.text);
         let mut chosen = seek.map(PlaybackAction::Seek);
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
