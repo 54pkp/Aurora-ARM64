@@ -395,13 +395,23 @@ pub(super) mod tests {
         Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))
     }
 
+    fn finish_ctx_frame(ctx: &egui::Context, out: &mut egui::FullOutput) {
+        let textures = ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<crate::test_textures::FrameTextures>>>(
+                Id::unique("m28lx-osk-dropdown-frame-textures"),
+            )
+            .clone()
+        });
+        textures.lock().expect("frame textures lock").finish(out);
+    }
+
     fn run_picker(
         ctx: &egui::Context,
         events: Vec<Event>,
         mut render: impl FnMut(&Ui) -> Outcome,
     ) -> Outcome {
         let mut seen = None;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 events,
                 screen_rect: Some(screen()),
@@ -410,9 +420,8 @@ pub(super) mod tests {
             |ui| {
                 seen.get_or_insert_with(|| render(ui));
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        finish_ctx_frame(ctx, &mut out);
         seen.expect("real egui modal frame")
     }
 
@@ -444,6 +453,7 @@ pub(super) mod tests {
     fn w52_keyboard_dropdown_notice_reflows_actual_painted_card_and_retires_on_cancel() {
         use crate::shell::painted_keyboard_notice_regions;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut picker = PositionDropdown::default();
         let live = OskPositionMode::DockBottom;
@@ -472,7 +482,7 @@ pub(super) mod tests {
                 }
                 assert!(crate::shell::painted_keyboard_rect(ui.ctx()).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -539,6 +549,7 @@ pub(super) mod tests {
                 (false, 0, separate), (false, 1, separate), (true, 1, separate), (true, 2, separate),
             ] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
                 let mut bp = BigPicture::default();
                 bp.open_settings_at(KEYBOARD, 0.0);
@@ -569,7 +580,7 @@ pub(super) mod tests {
                 super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
 
                 let mut writes = Vec::<OskPreferences>::new();
-                let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
+                let mut drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
                                  opening, events, mut presses| {
                     let mut out = ctx.run_ui(egui::RawInput {
                         focused: true, screen_rect: Some(screen()), events, ..Default::default()
@@ -584,7 +595,7 @@ pub(super) mod tests {
                             writes.push(prefs.clone());
                         });
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 };
                 drive(&mut bp, &mut writes, true, vec![], vec![]);
                 drive(&mut bp, &mut writes, false, vec![], vec![]);
@@ -735,7 +746,7 @@ pub(super) mod tests {
                         .ctx()
                         .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
                 });
-                out.textures_delta.clear();
+                finish_ctx_frame(&ctx, &mut out);
                 (current_pass_hit, painted_option_label_centers(&out.shapes, target))
             };
             // Focus and reveal Dock Top through the same pad path as Settings.
@@ -904,7 +915,7 @@ pub(super) mod tests {
                     .ctx()
                     .viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
             });
-            out.textures_delta.clear();
+            finish_ctx_frame(ctx, &mut out);
             (current_pass_hit, painted_option_label_centers(&out.shapes, target))
         };
 
@@ -1159,7 +1170,7 @@ pub(super) mod tests {
                         ));
                     },
                 );
-                output.textures_delta.clear();
+                finish_ctx_frame(&ctx, &mut output);
 
                 let (outcome, response, inputs) = seen.expect("real egui modal frame");
                 // Keep the after-frame cache only for diagnosis, never as
@@ -1250,6 +1261,7 @@ pub(super) mod tests {
         use super::super::super::osk::painted_keyboard_rect;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let mut bp = BigPicture::default();
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -1283,7 +1295,7 @@ pub(super) mod tests {
                         assert!(actions.is_empty(), "no input delivered to the synthetic field");
                         painted = painted_keyboard_rect(&ctx);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     painted
                 };
                 // egui may spend an Area's first pass sizing it offscreen.
@@ -1319,7 +1331,7 @@ pub(super) mod tests {
                 let mut out = ctx.run_ui(raw, |ui| {
                     result = picker.draw(ui, screen(), scale, live, i18n::language(), None, false);
                 });
-                out.textures_delta.clear();
+                finish_ctx_frame(&ctx, &mut out);
                 result
             };
             let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
@@ -1583,7 +1595,7 @@ pub(super) mod tests {
             );
 
             osk.field_rect = Some(Rect::from_min_size(Pos2::new(40.0, y), vec2(200.0, 32.0)));
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
                     screen_rect: Some(screen()),
@@ -1602,9 +1614,8 @@ pub(super) mod tests {
                     );
                     assert!(actions.is_empty());
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+            finish_ctx_frame(&ctx, &mut out);
             assert_eq!(dock_at_top(&osk, screen()), top);
         }
 
@@ -1666,7 +1677,7 @@ pub(super) mod tests {
         mut draw: impl FnMut(&Ui) -> ThemeOutcome,
     ) -> ThemeOutcome {
         let mut outcome = None;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 events,
                 screen_rect: Some(screen()),
@@ -1676,9 +1687,8 @@ pub(super) mod tests {
             |ui| {
                 outcome.get_or_insert_with(|| draw(ui));
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        finish_ctx_frame(ctx, &mut out);
         outcome.expect("real Keyboard theme picker frame")
     }
 
@@ -1798,9 +1808,9 @@ pub(super) mod tests {
         );
         let mut osk = OskState::default();
         let mut first = real_keyboard_frame(ctx, &mut osk);
-        // This headless harness does not upload textures. Consume the delta
-        // before checking responses so a failed assertion keeps its traceback.
-        first.textures_delta.clear();
+        // Consume the texture delta before checking responses so a failed
+        // assertion keeps its traceback.
+        finish_ctx_frame(ctx, &mut first);
         assert_eq!(osk.theme_preset, preset, "preferences already sync in sizing");
         let (response, q) = q_response(ctx);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("egui saved the measured Area");
@@ -1822,7 +1832,7 @@ pub(super) mod tests {
             "a visible sample (including after commit) must not run another sizing frame"
         );
         let mut out = real_keyboard_frame(ctx, &mut osk);
-        out.textures_delta.clear();
+        finish_ctx_frame(ctx, &mut out);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("visible keyboard Area");
         let bounds = osk.rendered_key_bounds().expect("real overlay registered keys");
         assert_eq!(osk.theme_preset, preset);

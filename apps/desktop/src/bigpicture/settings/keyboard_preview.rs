@@ -477,6 +477,7 @@ mod tests {
     fn w52_keyboard_preview_notice_uses_painted_hits_not_live_osk_or_previous_geometry() {
         use crate::shell::{KeyboardNoticeRegion as R, set_keyboard_notice_region, painted_keyboard_notice_regions};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
         let prefs = OskPreferences::default();
@@ -496,7 +497,7 @@ mod tests {
                 clear_notice_regions(ui.ctx());
                 assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -520,6 +521,7 @@ mod tests {
     #[test]
     fn w52_theme_preview_opener_generation_geometry_and_same_frame_are_not_transferable() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bp=BigPicture::default();
         let original=Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
             owner:42,epoch:3,wake:1 };
@@ -539,7 +541,7 @@ mod tests {
                 assert_eq!(p.observe_button(ui.ctx(),Some(scope),button,visible),expected);
                 assert!(!p.observe_button(ui.ctx(),Some(scope),button,visible));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
         p.clear();
         assert!(p.opener.is_none() && !p.is_open());
@@ -572,6 +574,7 @@ mod tests {
     #[test]
     fn w52_theme_preview_native_layout_fits_scales_at_142_dpr_without_actions() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.set_pixels_per_point(1.42);
         let screen=Rect::from_min_size(pos2(0.,0.),vec2(1100.,740.));
@@ -583,7 +586,7 @@ mod tests {
                 let panel=osk::paint_theme_preview(ui,&ui::Theme::default(),board,scale,&before).expect("native keyboard fits");
                 assert!(board.contains_rect(panel) && panel.height()>200. && panel.width()>500.);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(before.clone()));
         }
     }
@@ -591,6 +594,7 @@ mod tests {
     #[test]
     fn w52_keyboard_preview_dpr_matches_native_scale_and_keeps_short_grid_without_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(12., 19.), vec2(1352., 760.));
         for dpr in [1.0, 1.42, 1.5] {
@@ -616,7 +620,7 @@ mod tests {
                     }
                     assert!(osk::painted_keyboard_rect(ui.ctx()).is_none());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert_eq!(ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(prefs));
             }
         }
@@ -625,6 +629,7 @@ mod tests {
     #[test]
     fn w52_keyboard_preview_dpr_opener_repaints_same_logical_rect_after_density_change() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bp = BigPicture::default();
         let original = Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
             owner:42,epoch:1,wake:0 };
@@ -636,13 +641,14 @@ mod tests {
             let mut out=ctx.run_ui(raw, |ui|{
                 assert_eq!(preview.observe_button(ui.ctx(),Some(original),r,r.expand(1.)),expected);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_keyboard_preview_pointer_lease_keys_include_current_clip_and_density() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let bp = BigPicture::default();
         let original = Scope {
             visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
@@ -663,13 +669,14 @@ mod tests {
                 assert_ne!(key, Scope { epoch: 4, ..original }.pointer_id(ui.ctx(), clip));
                 prior = Some(key);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_preview_stale_language_and_composition_retire_same_position_targets() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let prefs = OskPreferences { current_layout: Some(OskInputLanguage::EnUsQwerty), ..Default::default() };
         let screen = Rect::from_min_size(pos2(5., 8.), vec2(940., 700.));
@@ -692,7 +699,7 @@ mod tests {
             assert!(keys.actual_touch(9, Some(hit), true, true, false).is_none());
             assert_eq!(keys.actual_touch(10, Some(hit), false, false, true), Some(hit));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -727,6 +734,7 @@ mod tests {
     #[test]
     fn w52_m26a_preview_reserves_real_keys_and_back_for_long_labels() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for scale in [1.0, 1.5] {
             let screen = Rect::from_min_size(pos2(31.0, 29.0), vec2(250.0, 160.0));
@@ -755,7 +763,7 @@ mod tests {
                 }
                 assert!(osk::painted_keyboard_rect(ui.ctx()).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -763,6 +771,7 @@ mod tests {
     fn w52_live_layout_preview_follows_published_snapshot_and_retires_old_back_contact() {
         use OskInputLanguage::*;
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.open_settings_at(KEYBOARD,0.);
         bp.settings.osk_prefs_loaded=true;
@@ -775,7 +784,7 @@ mod tests {
             opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default(),keys:Default::default()};
         let screen = Rect::from_min_size(pos2(0.,0.),vec2(640.,360.));
         let board = screen.shrink2(vec2(20.,75.));
-        let paint_layout = |visit: &mut Visit, scale: f32, density: f32| {
+        let mut paint_layout = |visit: &mut Visit, scale: f32, density: f32| {
             let mut layout = None;
             let mut raw = egui::RawInput {screen_rect:Some(screen), ..Default::default()};
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(density);
@@ -783,7 +792,7 @@ mod tests {
                 let keys = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
                 layout = Some(keys.paint(ui, &ui::Theme::default(), board, scale).unwrap().layout);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             layout.unwrap()
         };
         assert_eq!(paint_layout(&mut visit, 1.0, 1.0), EnUsQwerty);

@@ -1686,6 +1686,7 @@ mod tests {
     #[test]
     fn w52_distinct_wave_fallback_ink_fits_the_same_narrow_cap() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut expected = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (i, name) in ["W1", "W2", "W3", "W4", "W5"].into_iter().enumerate() {
@@ -1695,7 +1696,7 @@ mod tests {
                 expected.push((name,rect));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (name,rect) in expected {
             assert!(out.shapes.iter().any(|shape| {
                 let egui::Shape::Text(text)=&shape.shape else { return false };
@@ -1708,6 +1709,7 @@ mod tests {
     #[test]
     fn real_extra_keys_select_visible_ink_and_same_scalar_name() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
             let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
@@ -1762,13 +1764,13 @@ mod tests {
                 .is_none()
             );
         });
-        // The test creates a text galley but never uploads its atlas delta.
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn extra_cap_uses_original_ink_from_a_registered_alternate_face() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut defs = FontDefinitions::default();
         let alternate = FontFamily::Name("fixture-emoji".into());
         let (glyph, fallback) = if defs.font_data.contains_key("NotoEmoji-Regular") {
@@ -1827,7 +1829,7 @@ mod tests {
                 alternate.clone(),
             );
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let labels: Vec<_> = frame
             .shapes
             .iter()
@@ -1842,6 +1844,7 @@ mod tests {
     #[test]
     fn curated_color_rasterizer_only_glyph_is_admitted_without_tofu() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Real egui color fallback API, but no device font or downloaded art.
         // The bitmap is deliberately synthetic; the scalar is the real cap.
         ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("osk-fixture-color-only", |req| {
@@ -1884,14 +1887,15 @@ mod tests {
             }
             paint_label(p, rect, smile, Some("Smile"), 1.0, Color32::WHITE, family);
         });
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
             if t.galley.job.text == "\u{1f642}" && t.galley.rows[0].row.glyphs[0].is_color)));
-        out.textures_delta.clear();
     }
 
     #[test]
     fn clipped_cap_paints_only_inside_existing_painter_clip() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
         let clip = Rect::from_min_max(pos2(40.0, 0.0), pos2(100.0, 100.0));
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1905,9 +1909,7 @@ mod tests {
                 FontFamily::Name("not-installed".into()),
             );
         });
-        // The test only inspects the clipped text shapes; drop atlas uploads
-        // deliberately instead of tripping epaint's unapplied-delta guard.
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
         let text_shapes: Vec<_> = frame
             .shapes
             .iter()
@@ -1954,10 +1956,11 @@ mod tests {
         }
 
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5))), ..Default::default() }, |ui| {
             paint_candidate_bar(ui.painter(), &layout, "ni", &["A", "B", "C", "D", "E"], 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
@@ -1966,6 +1969,7 @@ mod tests {
     #[test]
     fn w52_measured_candidate_long_word_and_final_page_keep_complete_ink_and_hits() {
         let ctx=text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,600.0));
         for s in [0.85,1.5] {
             let bar=Rect::from_min_size(pos2(12.35,30.25),vec2(680.0,24.0*s));
@@ -1989,7 +1993,7 @@ mod tests {
                     paint_candidate_bar(ui.painter(),&lay,"shi",labels,0,
                         Some(CandidateBarFocus::Word(labels.len()-1)),18,18,s);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 for wanted in labels.iter().copied().chain(std::iter::once("18/18")){
                     assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
                         if t.galley.text()==wanted&&!t.galley.elided
@@ -2003,6 +2007,7 @@ mod tests {
     #[test]
     fn w52_search_osk_candidate_wrap_keeps_selection_ordinal_and_complete_ink() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(950.0, 640.0));
         // Use a bundled deterministic face, not a device-dependent CJK font.
         let word = "WWWWWWWW WWWWWWWW";
@@ -2048,7 +2053,7 @@ mod tests {
                         Some(CandidateBarFocus::Word(0)), 2, 5, s);
                     expected = Some((slot, ordinal, label));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let (slot, ordinal, label) = expected.expect("painted candidate");
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect == slot && r.fill == Color32::WHITE)));
@@ -2092,6 +2097,7 @@ mod tests {
     #[test]
     fn w52_search_osk_emoji_compressed_categories_keep_the_text_and_symbol_marks() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(950.0, 640.0));
         for y in [13.37, 460.27] {
             let panel = Rect::from_min_size(pos2(11.23, y), vec2(246.0, 126.75));
@@ -2100,7 +2106,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| paint_emoji_panel_chrome(ui.painter(), &l, 0, Some(11), s));
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             for (i, labels) in [(EmojiPanelLayout::TEXT_SYMBOL_CATEGORY, &["Aa", "A"][..]),
                 (11, &["&"][..])]
             {
@@ -2144,6 +2150,7 @@ mod tests {
     #[test]
     fn w51_extra_key_recovers_real_ink_at_fractional_origin_without_expanding_clip() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut expected = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
@@ -2165,7 +2172,7 @@ mod tests {
                 expected.push((glyph.to_owned(), rect));
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (glyph, cap) in expected {
             assert!(out.shapes.iter().any(|s| {
                 let egui::Shape::Text(t) = &s.shape else { return false };
@@ -2178,6 +2185,7 @@ mod tests {
     #[test]
     fn w52_text_board_ime_keeps_measured_asymmetric_ink_before_shrinking() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut expected = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
@@ -2201,7 +2209,7 @@ mod tests {
             paint_ime_line(p, bounds, bounds.center(), Align2::CENTER_CENTER, long,
                 FontId::proportional(20.0), Color32::WHITE);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (label, bounds, font) in expected {
             assert!(out.shapes.iter().any(|shape| {
                 let egui::Shape::Text(t) = &shape.shape else { return false };
@@ -2296,6 +2304,7 @@ mod tests {
     #[test]
     fn w98_ime_ink_fits_its_cell_and_emoji_grid_stays_inside_narrow_panels() {
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(512.0, 240.0));
         let bar = Rect::from_min_size(pos2(32.0, 24.0), vec2(384.0, 24.0));
         let layout = layout_candidate_bar(bar, 5, 1.0);
@@ -2303,7 +2312,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_candidate_bar(ui.painter(), &layout, "preedit", &labels, 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         for (word, slot) in labels.iter().zip(layout.candidate_rects.iter()) {
             let (shape, ink) = out.shapes.iter().find_map(|s| {
                 let egui::Shape::Text(t) = &s.shape else { return None; };
@@ -2347,10 +2356,11 @@ mod tests {
         assert!(layout.bottom_row[1].width() > layout.bottom_row[2].width() * 3.0);
 
         let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5))), ..Default::default() }, |ui| {
             paint_emoji_panel_chrome(ui.painter(), &layout, 0, Some(1), 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[0] && r.fill == EMOJI_TAB_ACTIVE_BG)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[1] && r.fill == Color32::WHITE)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[2] && r.fill == EMOJI_TAB_IDLE_BG)));
