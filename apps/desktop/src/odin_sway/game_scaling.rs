@@ -180,10 +180,35 @@ pub(crate) struct HudSeriesCursor {
     owner: Option<(NativeForegroundProof, u64, u64)>, // root + layer generation + wake
     since_ns: u64,
     last_ns: u64,
+    // A proof can disappear or rotate between the draw's sync and paint.
+    // Preserve this invalidation until the next explicit sync sees it.
+    paint_invalidated: bool,
 }
 
 impl HudSeriesCursor {
     pub(crate) fn clear(&mut self) { self.owner = None; }
+    pub(crate) fn paint_epoch_invalidated(&self) -> bool { self.paint_invalidated }
+
+    fn reject_paint(&mut self) {
+        self.paint_invalidated |= self.owner.is_some();
+        self.clear();
+    }
+
+    fn sample_current(&mut self, owner: (NativeForegroundProof,u64,u64), clock: Option<u64>) -> bool {
+        if self.owner != Some(owner) { self.reject_paint(); return false; }
+        if !self.observe(Some(owner),clock) {
+            self.paint_invalidated = true;
+            return false;
+        }
+        true
+    }
+
+    fn sync(&mut self, owner: Option<(NativeForegroundProof,u64,u64)>, clock: Option<u64>) -> (bool,bool) {
+        let previous=self.owner;
+        let invalidated=std::mem::take(&mut self.paint_invalidated);
+        let active=if owner.is_none() { self.clear(); false } else { self.observe(owner,clock) };
+        (active, invalidated || self.owner != previous)
+    }
 
     fn observe(&mut self, owner: Option<(NativeForegroundProof, u64, u64)>, clock: Option<u64>) -> bool {
         let Some(now) = clock.filter(|&n| n > 0 && n >= self.last_ns) else {
@@ -815,23 +840,23 @@ impl Controller {
 
     pub(crate) fn sync_hud_series(&self, cursor: &mut HudSeriesCursor, visit: Option<(Scope,u64)>,
         wake: u64) -> (bool, bool) {
-        let previous = cursor.owner;
         let owner = visit.and_then(|(scope, layer)| Some((self.native_foreground(scope)?, layer, wake)));
-        let active = if owner.is_none() { cursor.clear(); false }
-            else { cursor.observe(owner, super::feedback::monotonic_ns()) };
-        (active, cursor.owner != previous)
+        let clock=owner.and_then(|_|super::feedback::monotonic_ns());
+        cursor.sync(owner,clock)
     }
 
     pub(crate) fn hud_series_for_paint(&self, cursor: &mut HudSeriesCursor,
         scope: Scope, layer: u64, wake: u64) -> Option<crate::bigpicture::perf_hud_layout::FrametimeRing> {
-        if crate::odin_resume::recovery::global_wake_epoch() != wake { cursor.clear(); return None; }
-        let Some(root) = self.native_foreground(scope) else { cursor.clear(); return None; };
-        if !cursor.observe(Some((root,layer,wake)), super::feedback::monotonic_ns()) { return None; }
+        if crate::odin_resume::recovery::global_wake_epoch() != wake { cursor.reject_paint(); return None; }
+        let Some(root) = self.native_foreground(scope) else { cursor.reject_paint(); return None; };
+        // The draw's sync, not a late paint call, may install a new resource
+        // owner and reset the corresponding frame receipt/cadence.
+        if !cursor.sample_current((root,layer,wake), super::feedback::monotonic_ns()) { return None; }
         let peer = self.worker.as_ref()?.shared.hud_peer.get()?;
         let ring = super::feedback::game_present_ring(wake, peer, root.resource_generation,
             root.output_generation, cursor.since_ns, cursor.last_ns)?;
         if self.native_foreground(scope) != Some(root) || crate::odin_resume::recovery::global_wake_epoch() != wake {
-            cursor.clear(); return None;
+            cursor.reject_paint(); return None;
         }
         Some(ring)
     }
@@ -1274,6 +1299,30 @@ mod tests {
         assert!(!c.observe(owner,Some(100))); assert!(c.owner.is_none());
         assert!(!c.observe(owner,None)); assert!(!c.observe(owner,Some(at)));
         assert!(c.observe(owner,Some(at+2))); assert_eq!(c.since_ns,at+3);
+    }
+
+    #[test]
+    fn w52_m24i_hud_paint_cannot_retarget_between_sync_and_present() {
+        let old=NativeForegroundProof::new(Scope::new(1,2,3,4).unwrap(),5,target(),71,123).unwrap();
+        let new=NativeForegroundProof{resource_generation:19,..old};
+        let a=(old,41,6); let b=(new,41,6);
+        let mut c=HudSeriesCursor::default();
+        assert_eq!(c.sync(Some(a),Some(100)),(true,true));
+        assert!(c.sample_current(a,Some(101)));
+        assert!(!c.sample_current(b,Some(102))); // same app/output, new resource
+        assert!(c.owner.is_none() && c.paint_epoch_invalidated());
+        assert_eq!(c.sync(Some(b),Some(103)),(true,true));
+        assert!(!c.paint_epoch_invalidated());
+        assert!(!c.sample_current(a,Some(104)));
+        // An observed gap must retire old frame evidence even if there
+        // is no owner at the next sync, not disappear with cursor.clear().
+        assert_eq!(c.sync(None,Some(105)),(false,true));
+        assert_eq!(c.sync(None,Some(106)),(false,false));
+        assert_eq!(c.sync(Some(a),Some(107)),(true,true));
+        assert!(!c.sample_current((old,41,7),Some(108)));
+        assert_eq!(c.sync(Some(a),Some(109)),(true,true)); // old identity returns after a gap
+        assert!(c.sample_current(a,Some(110)));
+        assert_eq!(c.sync(Some(a),Some(111)),(true,false));
     }
 
     #[test]

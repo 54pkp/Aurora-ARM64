@@ -1971,6 +1971,28 @@ mod w15_managed_game_hud_tests {
     }
 
     #[test]
+    fn w52_m24i_retired_native_resource_clears_only_exact_presented_witness() {
+        let ctx=egui::Context::default();
+        let mut overlay=Overlay::new(&ctx);
+        let k=key();
+        let level=PerfOverlayLevel::FullVertical;
+        overlay.game=Some((k.app_id,Instant::now()));
+        overlay.enabled=true;
+        overlay.set_managed_game_hud_path(&ctx,Some(ManagedGameHudPath::NativeLayer));
+        overlay.sync_managed_game_hud(&ctx,Some(k),Some(level),true);
+        overlay.note_managed_game_hud_layer_presented(k,level,17);
+        overlay.retire_managed_game_hud_layer_presented(ManagedGameHudKey{output_generation:k.output_generation+1,..k},level);
+        assert_eq!(overlay.managed_game_hud_receipt(k).unwrap().presented_sequence,Some(17));
+        overlay.retire_managed_game_hud_layer_presented(k,PerfOverlayLevel::HorizontalBar);
+        assert_eq!(overlay.managed_game_hud_receipt(k).unwrap().presented_sequence,Some(17));
+        overlay.retire_managed_game_hud_layer_presented(k,level);
+        assert_eq!(overlay.managed_game_hud_layer(k),Some(level));
+        assert_eq!(overlay.managed_game_hud_receipt(k).unwrap().presented_sequence,None);
+        overlay.note_managed_game_hud_layer_presented(k,level,18);
+        assert_eq!(overlay.managed_game_hud_receipt(k).unwrap().presented_sequence,Some(18));
+    }
+
+    #[test]
     fn w52_lsfg_rotation_hook_verified_stream_cannot_reuse_previous_window() {
         let key = key();
         let now = Instant::now();
@@ -3267,6 +3289,15 @@ impl Overlay {
             return;
         }
         self.managed_game_hud.layer_presented = Some((key, level, sequence));
+    }
+
+    /// Native-root resource retirement does not withdraw the selected layer
+    /// or touch any Hook scope. Only its exact previously presented witness.
+    pub(crate) fn retire_managed_game_hud_layer_presented(&mut self, key: ManagedGameHudKey,
+        level: PerfOverlayLevel) {
+        if self.managed_game_hud.layer_presented.is_some_and(|(owner,shown,_)|owner==key && shown==level) {
+            self.managed_game_hud.layer_presented=None;
+        }
     }
 
     #[allow(dead_code)]

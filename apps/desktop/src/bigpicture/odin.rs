@@ -4235,6 +4235,34 @@ fn take_active_managed_hud_sequence(pending: &mut Option<u64>, presented: u64) -
     true
 }
 
+// A changed native-root readback has a different presentation epoch even
+// if the app/output/level key is the same. Retire only that local frame
+// witness and sampling budget, not the HUD/Hook selection.
+fn retire_managed_frame_epoch<T>(cadence:&mut PassiveHudCadence, next:&mut Option<Instant>,
+    pending:&mut Option<u64>, ack:&mut Option<T>) {
+    *cadence=PassiveHudCadence::default();
+    *next=None;
+    *pending=None;
+    *ack=None;
+}
+
+#[test]
+fn w52_m24i_same_output_new_resource_retires_frame_ack_and_cadence() {
+    let now=Instant::now();
+    let mut cadence=PassiveHudCadence::default();
+    cadence.observe(Duration::from_millis(20));
+    let mut next=now.checked_add(cadence.interval());
+    let mut pending=Some(21);
+    let mut ack=Some(20_u64);
+    retire_managed_frame_epoch(&mut cadence,&mut next,&mut pending,&mut ack);
+    assert_eq!(ack,None);
+    assert!(!take_active_managed_hud_sequence(&mut pending,21));
+    assert_eq!(passive_hud_sample(&mut next,now,true,cadence.interval()),(true,Some(PASSIVE_HUD_SAMPLE)));
+    pending=Some(22);
+    assert!(!take_active_managed_hud_sequence(&mut pending,21));
+    assert!(take_active_managed_hud_sequence(&mut pending,22));
+}
+
 #[test]
 fn managed_hud_presentation_requires_a_matching_active_submission_once() {
     let mut pending = None;
@@ -4457,7 +4485,18 @@ impl ToastOverlay {
         };
         let wake = crate::odin_resume::recovery::global_wake_epoch();
         let (armed, changed) = scaler.sync_hud_series(&mut self.game_series, series_visit, wake);
-        if changed { self.dirty = true; self.damage.reset(); }
+        if changed {
+            // The native L4 resource/peer/wake may rotate while the visible
+            // app/output/level key stays identical. Do not publish an ack
+            // drained earlier in this draw from the retired foreground.
+            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
+                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            if let Some((ManagedHudTarget::Steam(key),level))=managed {
+                app.overlay.retire_managed_game_hud_layer_presented(key,level);
+            }
+            self.dirty = true;
+            self.damage.reset();
+        }
         if armed {
             crate::odin_sway::feedback::schedule_display_feedback(main, wake);
         }
@@ -4593,6 +4632,22 @@ impl ToastOverlay {
                 hud.paint_frame(ui.ctx(), &overlay_hud_theme(t, skin), hud_now, reduced, false, steam);
             }
         });
+        // A native proof can change while constructing the actual HUD. The
+        // scoped no-history fallback may still be painted, but that frame
+        // cannot become a current-root presentation receipt. Keep the layer
+        // selection and its sticky submitted witness for safe Hook handoff.
+        let series_invalidated=self.game_series.paint_epoch_invalidated();
+        let retired_series_draw=series_invalidated && managed_draw.is_some();
+        if series_invalidated {
+            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
+                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            if let Some((ManagedHudTarget::Steam(key),level))=managed {
+                app.overlay.retire_managed_game_hud_layer_presented(key,level);
+            }
+            managed_draw=None;
+            self.dirty=true;
+            self.damage.reset();
+        }
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         let prepared = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true);
@@ -4623,7 +4678,7 @@ impl ToastOverlay {
         };
         self.slot = false;
         let candidate_sequence = managed_draw.as_ref().map(|draw| draw.sequence);
-        let steam_draw = managed_draw.as_ref().is_some_and(|draw|
+        let steam_draw = retired_series_draw || managed_draw.as_ref().is_some_and(|draw|
             matches!(draw.key, ManagedHudTarget::Steam(_)));
         let submitted = self.host.submit(odin_layer::Frame {
             navigation: None,
@@ -4640,7 +4695,7 @@ impl ToastOverlay {
         if submitted {
             self.steam_hud_submitted |= steam_draw;
             self.managed_pending_sequence = candidate_sequence;
-            if candidate_sequence.is_none() {
+            if candidate_sequence.is_none() && !retired_series_draw {
                 self.retire_managed_hud(main, app, false);
             }
         } else {
