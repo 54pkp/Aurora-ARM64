@@ -1696,6 +1696,16 @@ pub(super) fn controller_cloud_row() -> Row {
     }
 }
 
+pub(super) fn controller_saved_layout_row() -> Row {
+    // Global Controller settings have no current app/selection authority.
+    // Point to the real per-game chooser without inventing a cloud action.
+    Row::Info {
+        label: t!("Saved Layouts").into(),
+        value: format!("{} → {} → {} → {} → {}", t!("Game"), t!("Controller"),
+            t!("Browse Layouts"), t!("Local Layouts"), t!("Saved Layouts")),
+    }
+}
+
 pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: Row) -> Vec<Row> {
     // Controller root starts with the detected-count status and refresh.
     // A connected device can also own a choice. Split at the first actual
@@ -2159,6 +2169,7 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
                     } });
             }
             rows.push(controller_cloud_row());
+            rows.push(controller_saved_layout_row());
             rows.push(controller_toggle("ctrl-hub-face-layout", t!("Nintendo face-button layout (global)"),
                 cfg.calibration.nintendo_layout, |c| &mut c.calibration.nintendo_layout));
         }

@@ -627,6 +627,18 @@ fn personal_title(record: &PersonalTemplate) -> String {
             .filter(|name| !name.is_empty()).unwrap_or_else(|| t!("Local Layouts").to_owned()),
     }
 }
+/// Exact stored identity, not a title, row index or merely the same active
+/// controller document. Only explicit selection/review actions reread the
+/// bounded scoped personal catalog; no passive repaint performs this read.
+fn personal_record_current_with(scope: &PersonalScope, record: &PersonalTemplate,
+    read: impl FnOnce() -> Result<Vec<PersonalTemplate>, templates::PersonalFailure>) -> bool
+{
+    if &record.scope != scope { return false; }
+    let Ok(rows) = read() else { return false; };
+    let mut matches = rows.iter().filter(|row| row.scope == *scope && row.id == record.id);
+    matches.next() == Some(record) && matches.next().is_none()
+}
+
 fn personal_action_ready(ui: &Ui, f: &Frame, ready: bool, hit: &Hit, rect: Rect) -> bool {
     ready && hit.activated && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect)
@@ -4104,6 +4116,11 @@ struct EditorCatalogOrigin {
     tab: usize,
     button: EditorCatalogButton,
 }
+impl EditorCatalogOrigin {
+    fn current(&self, visit: Visit, login: (u64, u64)) -> bool {
+        self.visit == visit && self.login == login
+    }
+}
 
 /// Direct overview recovery is a navigation bookmark only. It can restore the
 /// Browse Action Sets pill (or the View Layout opener), never authorize source writes or selection.
@@ -4706,7 +4723,16 @@ impl Picker {
         &mut self, visit: Visit, login: (u64, u64), tab: usize, button: EditorCatalogButton,
     ) {
         self.editor_catalog_origin = Some(EditorCatalogOrigin { visit, login, tab, button });
-        self.switch(View::Templates);
+        if button == EditorCatalogButton::SavedLayouts {
+            // This is the personal saved source, never the previously
+            // selected Community/Templates tab or a stale catalog search.
+            self.retire_personal_navigation();
+            self.choose_tab = 1;
+            self.after_catalog_tab = None;
+            self.switch(View::PersonalTemplates);
+        } else {
+            self.switch(View::Templates);
+        }
     }
 
     fn take_editor_catalog_return(
@@ -4714,7 +4740,7 @@ impl Picker {
     ) -> Option<EditorCatalogButton> {
         let origin = self.editor_catalog_origin.take()?;
         self.return_choice = None; // A catalog index is not an editor focus target.
-        (origin.visit == visit && origin.login == login && origin.tab == tab).then_some(origin.button)
+        (origin.current(visit, login) && origin.tab == tab).then_some(origin.button)
     }
 
     fn open_axis_review(&mut self,field:AxisField,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
@@ -4982,6 +5008,22 @@ impl Picker {
         self.personal_review = None;
         self.personal_rename = None;
         self.personal_rename_return = false;
+    }
+
+    fn reject_personal_record(&mut self) {
+        // Never select the replacement record (even a reused title/id). Keep
+        // the original list/catalog back route and require a fresh read/tap.
+        self.personal_record = None;
+        self.personal_rows = None;
+        self.personal_rows_checked = false;
+        self.personal_confirm = false;
+        self.personal_delete = false;
+        self.personal_review = None;
+        self.personal_record_opener = None;
+        self.return_personal_record = None;
+        self.return_personal_detail = None;
+        self.notice = Some(Notice::ControllerSaveFailed);
+        self.switch(View::PersonalTemplates);
     }
 
     fn cancel_personal_review(&mut self) {
@@ -5258,6 +5300,13 @@ impl Picker {
                 let opener = self.personal_record_opener.take();
                 self.switch(View::PersonalTemplates);
                 self.return_personal_record = opener;
+            } else if self.personal_catalog_opener.is_none()
+                && self.editor_catalog_origin.as_ref().is_some_and(|origin|
+                    origin.button == EditorCatalogButton::SavedLayouts)
+            {
+                // Direct editor Saved Layouts returns to that exact scoped
+                // opener, without a detour to a previously browsed catalog.
+                self.switch(View::Browse);
             } else {
                 let opener = self.personal_catalog_opener.take();
                 self.choose_tab = opener.as_ref().map_or(1, |origin| origin.tab);
@@ -8026,6 +8075,10 @@ fn catalog_matches(query: &str, labels: &[&str]) -> bool {
     })
 }
 
+fn personal_catalog_matches(query: &str) -> bool {
+    catalog_matches(query, &[t!("Saved Layouts"), t!("Local Layouts"), t!("Saved")])
+}
+
 impl CatalogSearch {
     fn editing(&self) -> bool { self.keyboard.is_some() }
 
@@ -8321,9 +8374,9 @@ fn draw_steam_choose_config(
                 y = rr.bottom()+card_gap;
             }
         }
-        if active_tab == 1 && catalog_matches(query, &[t!("Local Layouts"), t!("Templates"), t!("Saved")]) {
-            let label = format!("{} · {}", t!("Local Layouts"), t!("Templates"));
-            let value = t!("Browse Layouts");
+        if active_tab == 1 && personal_catalog_matches(query) {
+            let label = t!("Saved Layouts").to_owned();
+            let value = t!("Local Layouts");
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,value,None);
             let cid = Id::unique(("bp-personal-layouts", scope.owner, id, picker.epoch, revision));
             if personal_restored.as_ref().is_some_and(|opener| opener.target == PersonalReturnTarget::Personal) {
@@ -10397,6 +10450,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let login = catalog_login(f);
     if picker.selection.bind(scope, &saved)
         || picker.overview_catalog_origin.as_ref().is_some_and(|origin| !origin.current(scope, login))
+        || picker.editor_catalog_origin.as_ref().is_some_and(|origin| !origin.current(scope, login))
         || picker.catalog_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.return_catalog.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
@@ -12964,7 +13018,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings."));
                 let personal_row = rect(y);
                 let personal = layout_action_row(bp, ui, f, key(1), personal_row, icons::CONTROLLER,
-                    &format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Browse Layouts"));
+                    t!("Saved Layouts"), t!("Local Layouts"));
                 y += step;
                 if personal_action_ready(ui, f, ready, &personal, personal_row) {
                     picker.switch(View::PersonalTemplates);
@@ -13177,6 +13231,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             let hit = layout_action_row(bp, ui, f, key(2), row, icons::REFRESH, t!("Refresh"), "");
                             y += step;
                             if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::Refresh); }
+                            if rows.is_empty() {
+                                note(ui, f, &mut y, t!("No saved layouts available."));
+                            }
                             for (i, record) in rows.iter().enumerate() {
                                 let row = rect(y);
                                 let record_key = key(usize::MAX - 4).with((record.id, record.revision));
@@ -13205,23 +13262,39 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
                             }else{match action {
                                 Action::Select(record) => {
-                                    picker.summary_set=0;
-                                    picker.personal_record_opener = Some(PersonalRecordOpener {
-                                        scope: record.scope.clone(), id: record.id, revision: record.revision,
-                                        scroll: bp.scroller("page").pos.max(0.0),
-                                    });
-                                    picker.personal_record = Some(record);
-                                    picker.switch(View::PersonalTemplates);
+                                    let exact = personal_record_current_with(&proof.scope, &record,
+                                        || templates::personal_templates(&proof.scope));
+                                    if personal_guard(input.as_ref(), wake, || (exact
+                                        && personal_template_surface(bp,ui,f,scope)
+                                        && proof.current(bp,f,picker.native_endpoint.as_ref())).then_some(())).is_none() {
+                                        picker.reject_personal_record();
+                                    } else {
+                                        picker.summary_set=0;
+                                        picker.personal_record_opener = Some(PersonalRecordOpener {
+                                            scope: record.scope.clone(), id: record.id, revision: record.revision,
+                                            scroll: bp.scroller("page").pos.max(0.0),
+                                        });
+                                        picker.personal_record = Some(record);
+                                        picker.switch(View::PersonalTemplates);
+                                    }
                                 }
                                 Action::AskUse => {
-                                    let review = picker.personal_record.as_ref().and_then(|record|
+                                    let review = picker.personal_record.as_ref().and_then(|record| {
+                                        let exact = personal_record_current_with(&proof.scope, record,
+                                            || templates::personal_templates(&proof.scope));
+                                        personal_guard(input.as_ref(), wake, || (exact
+                                            && personal_template_surface(bp,ui,f,scope)
+                                            && proof.current(bp,f,picker.native_endpoint.as_ref())).then_some(()))?;
                                         game_input::personal_template_document(&proof.scope, record, &proof.document)
                                             .map(|document| PersonalReview { proof: proof.as_ref().clone(), record: record.clone(),
-                                                document, first_painted: None, origin_scroll: bp.scroller("page").pos.max(0.0) }));
-                                    if review.is_some() {
+                                                document, first_painted: None, origin_scroll: bp.scroller("page").pos.max(0.0) })
+                                    });
+                                    if let Some(review) = review {
                                         picker.personal_confirm = true;
                                         picker.switch(View::PersonalTemplates);
-                                        picker.personal_review = review;
+                                        picker.personal_review = Some(review);
+                                    } else {
+                                        picker.reject_personal_record();
                                     }
                                 }
                                 Action::AskDelete => { picker.personal_delete = true; picker.switch(View::PersonalTemplates); }
@@ -13540,6 +13613,23 @@ mod tests {
         let mut changed = record.clone();
         changed.revision += 1;
         assert!(!review.matches(&proof, &changed, &doc));
+        // The currently selected source can remain identical while a
+        // particular saved record changes. Selection and AskUse must prove
+        // that exact stored revision, not just the live document.
+        assert!(personal_record_current_with(&proof.scope, &record, || Ok(vec![record.clone()])));
+        assert!(!personal_record_current_with(&proof.scope, &record, || Ok(vec![changed.clone()])));
+        assert!(!personal_record_current_with(&proof.scope, &record, || Ok(vec![record.clone(), changed.clone()])));
+        assert!(!personal_record_current_with(&proof.scope, &record, || Ok(vec![])));
+        assert!(!personal_record_current_with(&proof.scope, &record, || Err(templates::PersonalFailure::Unavailable)));
+        let mut foreign = proof.scope.clone();
+        foreign.owner = model::account_to_steam_id(10);
+        assert!(!personal_record_current_with(&foreign, &record, || panic!("foreign scope cannot read")));
+        foreign = proof.scope.clone();
+        foreign.app += 1;
+        assert!(!personal_record_current_with(&foreign, &record, || panic!("wrong game cannot read")));
+        foreign = proof.scope.clone();
+        foreign.device.id = "different".into();
+        assert!(!personal_record_current_with(&foreign, &record, || panic!("replacement device cannot read")));
         let mut picker = Picker { view: View::PersonalTemplates, personal_record: Some(record.clone()),
             personal_confirm: true, personal_review: Some(review),
             personal_catalog_opener: Some(PersonalCatalogOpener { target: PersonalReturnTarget::Personal,
@@ -14918,6 +15008,39 @@ mod tests {
         picker.open_editor_catalog(visit, login, 0, EditorCatalogButton::SavedLayouts);
         picker.finish_layout_commit(Some(BindingChoice::Auto));
         assert_eq!(picker.take_editor_catalog_return(visit, login, 0), Some(EditorCatalogButton::SavedLayouts));
+    }
+
+    #[test]
+    fn w52_saved_layout_editor_uses_the_personal_source_and_returns_without_apply() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (5, 6);
+        let mut picker = Picker { view: View::Browse, choose_tab: 3, ..Default::default() };
+        picker.selection.bind(visit, &BindingChoice::Auto);
+        picker.open_editor_catalog(visit, login, 2, EditorCatalogButton::SavedLayouts);
+        assert!(picker.view == View::PersonalTemplates);
+        assert_eq!(picker.choose_tab, 1);
+        assert!(picker.personal_record.is_none() && picker.personal_review.is_none());
+        assert!(!picker.personal_confirm && picker.selection.preview.is_none());
+        let origin = picker.editor_catalog_origin.as_ref().unwrap();
+        assert!(origin.current(visit, login));
+        assert!(!origin.current(Visit { owner: 8, ..visit }, login));
+        assert!(!origin.current(Visit { game: 43, ..visit }, login));
+        assert!(!origin.current(visit, (5, 7)));
+        assert!(personal_catalog_matches(t!("Saved Layouts")));
+        assert!(personal_catalog_matches(t!("Local Layouts")));
+        assert!(!personal_catalog_matches(t!("Community")));
+        // A read failure or changed record refreshes the list without
+        // choosing a replacement and preserves the original editor opener.
+        picker.reject_personal_record();
+        assert!(picker.personal_record.is_none() && picker.personal_rows.is_none());
+        assert!(picker.selection.preview.is_none() && !picker.personal_confirm);
+        assert!(picker.back() && picker.view == View::Browse);
+        assert_eq!(picker.take_editor_catalog_return(visit, login, 2), Some(EditorCatalogButton::SavedLayouts));
+        assert_eq!(picker.take_editor_catalog_return(visit, login, 2), None);
+        picker.open_editor_catalog(visit, login, 2, EditorCatalogButton::SavedLayouts);
+        assert!(picker.back() && picker.view == View::Browse);
+        assert_eq!(picker.take_editor_catalog_return(visit, (5, 7), 2), None);
+        assert!(picker.selection.preview.is_none());
     }
 
     #[test]
