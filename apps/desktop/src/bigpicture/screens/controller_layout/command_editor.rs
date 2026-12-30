@@ -1093,7 +1093,7 @@ mod tests {
                     let hit = focus.current.and_then(|id| ui.ctx().read_response(id)).map(|r| r.interact_rect);
                     result = (outcome, allow, hit);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result
             };
             let click = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,

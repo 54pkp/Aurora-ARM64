@@ -784,7 +784,7 @@ mod tests {
                     out = draw(ui, &mut focus, sheet, visible, base, p, first, ready, true);
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             (out, focus.current)
         };
         assert_eq!(frame(true, false, None, false), (None, Some(base.with(5usize))));
@@ -834,7 +834,7 @@ mod tests {
                     out = draw(ui, &mut focus, sheet, visible, base.with(generation), p, !stable, stable, true);
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             (sheet, stable, out)
         };
         let s1 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
