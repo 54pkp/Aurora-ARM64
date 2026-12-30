@@ -117,7 +117,9 @@ impl BtDeviceWitness {
 
     #[cfg(any(target_os = "linux", test))]
     fn select_current(&self, witnesses: Vec<Self>, exact_state: bool) -> Option<Self> {
-        let mut matching = witnesses.into_iter().filter(|w| w.mac == self.mac);
+        let mut matching = witnesses.into_iter().filter(|w| {
+            w.mac.eq_ignore_ascii_case(&self.mac) || w.path == self.path
+        });
         let current = matching.next()?;
         (matching.next().is_none() && self.same_object(&current)
             && (!exact_state || current == *self)).then_some(current)
@@ -434,14 +436,18 @@ impl BtForgetObservation {
     }
 
     fn permits_remove(&self, expected: &BtDeviceWitness) -> bool {
-        let mut matching = self.witnesses.iter().filter(|w| w.mac == expected.mac);
+        let mut matching = self.witnesses.iter().filter(|w| {
+            w.mac.eq_ignore_ascii_case(&expected.mac) || w.path == expected.path
+        });
         expected.paired && self.same_complete_controller(expected) && self.target_path_present
             && matching.next() == Some(expected) && matching.next().is_none()
     }
 
     fn confirms_remove(&self, expected: &BtDeviceWitness) -> bool {
         self.same_complete_controller(expected) && !self.target_path_present
-            && !self.witnesses.iter().any(|w| w.path == expected.path || w.mac == expected.mac)
+            && !self.witnesses.iter().any(|w| {
+                w.path == expected.path || w.mac.eq_ignore_ascii_case(&expected.mac)
+            })
     }
 }
 
@@ -1392,6 +1398,9 @@ struct PairState {
     visible_at: Instant,
     phase: PairPhase,
     entry: Option<PairEntry>,
+    // Track the exact DisplayPasskey prompt ID so a user Cancel racing with
+    // daemon dismissal or Pair completion still cancels this session.
+    keyboard_prompt_id: Option<u64>,
     // DisplayPasskey is a notification, never a request the UI can approve.
     pending: Option<(BtPasskeyPrompt, Option<PairAnswer>)>,
 }
@@ -1414,6 +1423,7 @@ impl PairState {
         self.terminal.get_or_insert(reason);
         self.active = false;
         self.entry = None;
+        self.keyboard_prompt_id = None;
         if let Some((_, Some(tx))) = self.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
     }
 }
@@ -1432,11 +1442,16 @@ const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
+        let mac = normalize_mac(&mac).unwrap_or(mac);
+        let clean_name: String = device_name.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean_name.trim();
+        let device_name = if trimmed.is_empty() { mac.clone() } else { trimmed.to_owned() };
         Arc::new(Self {
             mac, device_name,
             state: std::sync::Mutex::new(PairState {
                 active: true, saw_connection: false, target_retired: false, terminal: None,
-                visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
+                visible_at: Instant::now(), phase: PairPhase::Ready, entry: None,
+                keyboard_prompt_id: None, pending: None,
             }),
             #[cfg(target_os = "linux")]
             scope_for_connect: std::sync::Mutex::new(None),
@@ -1512,8 +1527,10 @@ impl BtPairSession {
             }
         }
         if s.phase != PairPhase::Ready { return false; }
+        let prompt = self.prompt(kind, now);
         s.phase = PairPhase::Keyboard;
-        s.pending = Some((self.prompt(kind, now), None));
+        s.keyboard_prompt_id = Some(prompt.id);
+        s.pending = Some((prompt, None));
         true
     }
 
@@ -1549,7 +1566,24 @@ impl BtPairSession {
     fn answer_with_reason(&self, id: u64, choice: BtPairDecision, reason: Option<BtNativeFailure>) -> bool {
         let mut s = self.locked();
         Self::expire(&mut s, Instant::now());
-        if !s.active || !s.pending.as_ref().is_some_and(|(p, tx)|
+        if !s.active { return false; }
+        if s.pending.is_none() {
+            // If BlueZ dismissed a DisplayPasskey (or finished Pair) right as
+            // the user pressed Cancel/Back on that exact prompt, honor cancel.
+            if s.keyboard_prompt_id == Some(id)
+                && matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel)
+            {
+                let terminal = reason.unwrap_or(if matches!(choice, BtPairDecision::Reject) {
+                    BtNativeFailure::Rejected
+                } else {
+                    BtNativeFailure::Cancelled
+                });
+                s.cancel_with(terminal);
+                return true;
+            }
+            return false;
+        }
+        if !s.pending.as_ref().is_some_and(|(p, tx)|
             p.id == id && p.kind.accepts(&choice) && (tx.is_some() || matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel))) { return false; }
         let (_, tx) = s.pending.take().expect("checked above under lock");
         s.entry = None;
@@ -1558,6 +1592,7 @@ impl BtPairSession {
                 BtNativeFailure::Rejected
             } else { BtNativeFailure::Cancelled }));
             s.active = false;
+            s.keyboard_prompt_id = None;
         }
         if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel_with(BtNativeFailure::Failed); return false; }
         true
@@ -1621,6 +1656,21 @@ impl BtPairSession {
         s.cancel_with(reason);
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn record_native_error(&self, reason: BtNativeFailure) -> BtNativeFailure {
+        let mut s = self.locked();
+        if matches!(
+            reason,
+            BtNativeFailure::TargetChanged
+                | BtNativeFailure::DaemonNotRunning
+                | BtNativeFailure::ControllerMissing
+        ) {
+            s.target_retired = true;
+        }
+        s.cancel_with(reason);
+        s.terminal.unwrap_or(reason)
+    }
+
     pub(crate) fn failure(&self) -> Option<BtNativeFailure> {
         let mut state = self.locked();
         Self::expire(&mut state, Instant::now());
@@ -1669,13 +1719,32 @@ impl PairBinding {
         self.is_owner(sender) && device == self.device.as_str()
     }
 
+    fn matches_session(&self, session: &BtPairSession) -> bool {
+        is_valid_mac(&session.mac)
+            && self.device == format!("/org/bluez/{}/dev_{}", DEFAULT_ADAPTER, session.mac.replace(':', "_"))
+    }
+
     fn request(&self, sender: Option<&str>, device: &str, session: &BtPairSession, kind: BtPairPromptKind) -> Option<PairResponse> {
-        if !self.selected(sender, device) { return None; }
+        if !self.selected(sender, device) || !self.matches_session(session) { return None; }
         session.request(kind)
     }
 
     fn display(&self, sender: Option<&str>, device: &str, session: &BtPairSession, passkey: u32, entered: u16) -> bool {
-        self.selected(sender, device) && session.display(passkey, entered)
+        self.selected(sender, device) && self.matches_session(session) && session.display(passkey, entered)
+    }
+
+    fn cancel(&self, sender: Option<&str>, session: &BtPairSession) -> bool {
+        if !self.is_owner(sender) || !self.matches_session(session) { return false; }
+        session.daemon_cancel();
+        true
+    }
+
+    fn release(&self, sender: Option<&str>, unregistering: bool, session: &BtPairSession) -> bool {
+        if !self.is_owner(sender) || !self.matches_session(session) { return false; }
+        if !unregistering {
+            session.cancel();
+        }
+        true
     }
 }
 
@@ -2285,13 +2354,18 @@ pub(crate) mod native {
             Ok(())
         }
         async fn cancel(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.sender(&header)?;
-            self.session.daemon_cancel(); self.ctx.request_repaint(); Ok(())
+            if !self.binding.cancel(header.sender().map(|n| n.as_str()), &self.session) {
+                return Err(AgentError::Rejected("Not the active BlueZ daemon".into()));
+            }
+            self.ctx.request_repaint(); Ok(())
         }
         async fn release(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Result<(), AgentError> {
-            self.sender(&header)?;
-            if !self.unregistering.load(AtomicOrdering::Acquire) {
-                self.session.cancel(); self.ctx.request_repaint();
+            let unregistering = self.unregistering.load(AtomicOrdering::Acquire);
+            if !self.binding.release(header.sender().map(|n| n.as_str()), unregistering, &self.session) {
+                return Err(AgentError::Rejected("Not the active BlueZ daemon".into()));
+            }
+            if !unregistering {
+                self.ctx.request_repaint();
             }
             Ok(())
         }
@@ -2354,7 +2428,11 @@ pub(crate) mod native {
                         match msg.and_then(|msg| msg.body().deserialize::<(String, Properties, Vec<String>)>().ok()) {
                             Some((interface, changed, invalidated)) => interface == ADAPTER
                                 && (changed.get("Powered").is_some_and(|v| bool::try_from(v).ok() != Some(true))
-                                    || invalidated.iter().any(|name| name == "Powered"))
+                                    || invalidated.iter().any(|name| name == "Powered")
+                                    || changed.get("Address").is_some_and(|v|
+                                        <&str>::try_from(v).ok().and_then(|mac| normalize_mac(mac).ok()).as_deref()
+                                            != Some(expected.adapter_address.as_str()))
+                                    || invalidated.iter().any(|name| name == "Address"))
                                 && ends_bt_device_scope(expected, &self.adapter, AdapterPowerUnavailable),
                             None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
                         }
@@ -2408,10 +2486,10 @@ pub(crate) mod native {
             require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
             let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|_| BtNativeFailure::Failed)?;
             bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
-                session: session.clone(), ctx }).await.map_err(|e| native_failure(&e))?;
+                session: session.clone(), ctx }).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
             if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
             bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
-                &(&path, "KeyboardDisplay")).await.map_err(|e| native_failure(&e))?;
+                &(&path, "KeyboardDisplay")).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
             let mut dispatch = PairDispatch::default();
             let pair = async {
                 require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
@@ -2421,7 +2499,7 @@ pub(crate) mod native {
                 // A completed call, including BlueZ declining to start it, is not
                 // authority to cancel whatever may now be running on that path.
                 dispatch.reply();
-                reply.map_err(|e| session.failure().unwrap_or_else(|| native_failure(&e)))?;
+                reply.map_err(|e| session.record_native_error(native_failure(&e)))?;
                 if !session.finish_pair() { return Err(session.failure().unwrap_or(BtNativeFailure::Failed)); }
                 Ok(())
             };
@@ -2465,7 +2543,8 @@ pub(crate) mod native {
             let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
                 Some(MGR), "UnregisterAgent", &(&path,))).await;
             result?;
-            unregister.map_err(|_| BtNativeFailure::TimedOut)?.map_err(|e| native_failure(&e))?;
+            unregister.map_err(|_| session.record_native_error(BtNativeFailure::TimedOut))?
+                .map_err(|e| session.record_native_error(native_failure(&e)))?;
             confirm_bound_device_state(expected, BtDeviceReadback::Pair, ||
                 require_live_action_target(&bus, name, expected, false, Some(session.as_ref()))
             ).await
@@ -2548,7 +2627,10 @@ pub(crate) mod native {
             };
             require_live_action_target(bus, name, expected, true, pair).await?;
             bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
-                .await.map_err(|e| pair.and_then(BtPairSession::failure).unwrap_or_else(|| native_failure(&e)))?;
+                .await.map_err(|e| {
+                    let reason = native_failure(&e);
+                    pair.map_or(reason, |session| session.record_native_error(reason))
+                })?;
             confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
                 || require_live_action_target(bus, name, expected, false, pair)).await?;
             Ok(())
@@ -3851,5 +3933,155 @@ mod wave8_pair_tests {
             assert_eq!(rx2.try_recv(), Ok(payload));
             assert!(!second.target_retired());
         }
+    }
+
+    #[test]
+    fn m27v_out_of_order_cancel_and_new_request_reflect_current_device() {
+        use BtPairPromptKind::{AuthorizeJustWorks, ConfirmPasskey, DisplayPasskey, RequestPasskey, RequestPinCode};
+        let mac_a = "02:00:00:00:00:0a";
+        let canonical_a = "02:00:00:00:00:0A";
+        let path_a = "/org/bluez/hci0/dev_02_00_00_00_00_0A";
+        let mac_b = "02:00:00:00:00:0B";
+        let path_b = "/org/bluez/hci0/dev_02_00_00_00_00_0B";
+
+        // Session normalizes lowercase MAC and strips control chars / blank names to current identity.
+        let sanitized = BtPairSession::new(mac_a.into(), " \u{001b}\n ".into());
+        assert_eq!(sanitized.mac, canonical_a);
+        let binding_a_old = PairBinding { owner: ":1.42".into(), device: path_a.into() };
+        let mut rx_san = binding_a_old.request(Some(":1.42"), path_a, &sanitized, AuthorizeJustWorks).unwrap();
+        let prompt_san = sanitized.visible_prompt().unwrap();
+        assert_eq!(prompt_san.mac, canonical_a);
+        assert_eq!(prompt_san.device_name, canonical_a);
+        assert!(sanitized.answer_cancelled(prompt_san.id));
+        assert_eq!(rx_san.try_recv(), Ok(BtPairDecision::Reject));
+
+        // Out-of-order daemon cancel before any prompt arrives fails closed and blocks late prompts/displays.
+        for kind in [AuthorizeJustWorks, ConfirmPasskey(123_456), RequestPasskey, RequestPinCode] {
+            let early = BtPairSession::new(canonical_a.into(), "#1 · Odin Gamepad".into());
+            assert!(!binding_a_old.cancel(Some(":1.43"), &early));
+            assert!(!binding_a_old.cancel(Some("org.bluez"), &early));
+            assert!(!binding_a_old.cancel(None, &early));
+            assert!(early.active());
+            assert!(binding_a_old.cancel(Some(":1.42"), &early));
+            assert!(!early.active());
+            assert!(!early.target_retired());
+            assert_eq!(early.failure(), Some(BtNativeFailure::Cancelled));
+            assert!(binding_a_old.request(Some(":1.42"), path_a, &early, kind).is_none());
+            assert!(!binding_a_old.display(Some(":1.42"), path_a, &early, 123_456, 0));
+        }
+
+        // DisplayPasskey user Cancel racing after daemon_cancel (or finish_pair) still cancels
+        // this exact session while rejecting stale/wrong IDs and Confirm.
+        for finish_first in [false, true] {
+            let session = BtPairSession::new(canonical_a.into(), "#1 · Odin Gamepad".into());
+            assert!(binding_a_old.display(Some(":1.42"), path_a, &session, 654_321, 2));
+            let prompt = session.visible_prompt().unwrap();
+            assert_eq!(prompt.mac, canonical_a);
+            assert_eq!(prompt.device_name, "#1 · Odin Gamepad");
+            assert_eq!(prompt.kind, DisplayPasskey { passkey: 654_321, entered: 2 });
+            if finish_first {
+                assert!(session.finish_pair());
+            } else {
+                assert!(binding_a_old.cancel(Some(":1.42"), &session));
+            }
+            assert!(session.visible_prompt().is_none());
+            assert!(session.active());
+            assert!(!session.answer_cancelled(prompt.id + 1));
+            assert!(!session.answer(prompt.id, BtPairDecision::Confirm));
+            assert!(session.active());
+            assert!(session.answer_cancelled(prompt.id));
+            assert!(!session.active());
+            assert!(!session.target_retired());
+            assert_eq!(session.failure(), Some(BtNativeFailure::Cancelled));
+            assert!(!session.answer_cancelled(prompt.id));
+            assert!(!session.finish_pair());
+        }
+
+        // Same-name sibling & daemon-restarted new session reject cross-binding requests/cancels/releases.
+        let session_b = BtPairSession::new(mac_b.into(), "#2 · Odin Gamepad".into());
+        let binding_b_new = PairBinding { owner: ":1.43".into(), device: path_b.into() };
+        assert!(binding_a_old.request(Some(":1.42"), path_a, &session_b, ConfirmPasskey(777_777)).is_none());
+        assert!(!binding_a_old.display(Some(":1.42"), path_a, &session_b, 777_777, 0));
+        assert!(!binding_a_old.cancel(Some(":1.42"), &session_b));
+        assert!(!binding_a_old.release(Some(":1.42"), false, &session_b));
+        assert!(!binding_b_new.cancel(Some(":1.42"), &session_b));
+        assert!(!binding_b_new.release(Some(":1.42"), false, &session_b));
+        assert!(binding_b_new.release(Some(":1.43"), true, &session_b));
+        assert!(session_b.active());
+
+        let mut rx_b = binding_b_new.request(Some(":1.43"), path_b, &session_b, ConfirmPasskey(777_777)).unwrap();
+        let prompt_b = session_b.visible_prompt().unwrap();
+        assert_eq!(prompt_b.mac, mac_b);
+        assert_eq!(prompt_b.device_name, "#2 · Odin Gamepad");
+        assert_ne!(prompt_b.id, prompt_san.id);
+        assert!(!session_b.answer_cancelled(prompt_san.id));
+        assert!(session_b.active());
+        assert!(binding_b_new.release(Some(":1.43"), false, &session_b));
+        assert!(!session_b.active());
+        assert_eq!(session_b.failure(), Some(BtNativeFailure::Cancelled));
+        assert_eq!(rx_b.try_recv(), Ok(BtPairDecision::Cancel));
+    }
+
+    #[test]
+    fn m27v_native_error_retirement_retry_and_case_path_witness_conflict() {
+        use BtNativeFailure::*;
+        let mac = "02:00:00:00:00:0C";
+        let path = "/org/bluez/hci0/dev_02_00_00_00_00_0C";
+        let witness = unpaired_witness(":1.42", mac, path, "public");
+
+        // Case-variant duplicate MAC or same-path witness conflict must fail closed.
+        let mut lower_dup = witness.clone();
+        lower_dup.mac = mac.to_ascii_lowercase();
+        assert!(witness.select_current(vec![witness.clone(), lower_dup], false).is_none());
+        let mut same_path_other_mac = witness.clone();
+        same_path_other_mac.mac = "02:00:00:00:00:0D".into();
+        assert!(witness.select_current(vec![witness.clone(), same_path_other_mac], false).is_none());
+
+        // Retryable errors keep !target_retired(); target/daemon loss retires immediately.
+        for retryable in [Rejected, TimedOut, Failed, PermissionDenied, Cancelled] {
+            let session = BtPairSession::new(mac.into(), "Retry Gamepad".into());
+            let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            assert_eq!(session.record_native_error(retryable), retryable);
+            assert!(!session.active());
+            assert!(!session.target_retired());
+            assert_eq!(session.failure(), Some(retryable));
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel));
+        }
+        for fatal in [TargetChanged, DaemonNotRunning, ControllerMissing] {
+            let session = BtPairSession::new(mac.into(), "Retry Gamepad".into());
+            let mut rx = session.request(BtPairPromptKind::ConfirmPasskey(999_999)).unwrap();
+            assert_eq!(session.record_native_error(fatal), fatal);
+            assert!(!session.active());
+            assert!(session.target_retired());
+            assert_eq!(session.failure(), Some(fatal));
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel));
+        }
+
+        // User cancel followed by daemon disappearance preserves Cancelled (first-wins) while retiring target.
+        let session = BtPairSession::new(mac.into(), "Retry Gamepad".into());
+        let mut rx = session.request(BtPairPromptKind::RequestPinCode).unwrap();
+        let prompt = session.visible_prompt().unwrap();
+        assert!(session.answer_cancelled(prompt.id));
+        assert_eq!(rx.try_recv(), Ok(BtPairDecision::Reject));
+        assert!(!session.target_retired());
+        assert_eq!(session.record_native_error(DaemonNotRunning), Cancelled);
+        assert!(session.target_retired());
+        assert_eq!(session.failure(), Some(Cancelled));
+
+        // Fresh retry session on current device reflects clean state and new prompt ID.
+        let retry = BtPairSession::new(mac.into(), "Retry Gamepad".into());
+        let binding = PairBinding { owner: ":1.44".into(), device: path.into() };
+        let mut rx_retry = binding.request(Some(":1.44"), path, &retry, BtPairPromptKind::RequestPinCode).unwrap();
+        let retry_prompt = retry.visible_prompt().unwrap();
+        assert_ne!(retry_prompt.id, prompt.id);
+        assert_eq!(retry_prompt.mac, mac);
+        assert_eq!(retry_prompt.device_name, "Retry Gamepad");
+        let draft = retry.take_entry(retry_prompt.id).unwrap();
+        assert!(draft.text.is_empty() && !draft.editing);
+        assert!(retry.return_entry(retry_prompt.id, draft));
+        assert!(retry.answer(retry_prompt.id, BtPairDecision::SubmitPin("9876".into())));
+        assert_eq!(rx_retry.try_recv(), Ok(BtPairDecision::SubmitPin("9876".into())));
+        assert!(retry.finish_pair());
+        assert!(!retry.target_retired());
     }
 }

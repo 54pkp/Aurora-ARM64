@@ -225,7 +225,7 @@ pub(super) fn project(
     let rfkill_blocked =
         crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
             .is_some_and(|e| e.soft_blocked || e.hard_blocked);
-    if !cached.available {
+    if !cached.available || cached.failure.is_some() {
         // A failed BlueZ snapshot does not revoke an independent, fresh
         // onboard rfkill observation. Match the root's blocked recovery
         // state, but do not infer device counts from the missing snapshot.
@@ -849,4 +849,109 @@ fn w52_m24g_bluetooth_new_or_rescaled_row_requires_prior_whole_paint() {
     assert!(!roster.observe(7, enlarged, true));
     assert!(!roster.observe(9, enlarged, true)); // no adjacent prior frame
     assert!(roster.observe(10, enlarged, true));
+}
+
+#[test]
+fn w52_m27v_overview_failure_retires_stale_devices_and_recovers_same_name_snapshot() {
+    use super::super::system::bluez_manager::{
+        BtNativeFailure, apply_bluetooth_rfkill, parse_bluetoothctl_info, parse_rfkill_list,
+    };
+    let now = Instant::now();
+    let mut cache = (now, BluetoothProbeSnapshot {
+        available: true,
+        sampled_at: Some(now),
+        ..Default::default()
+    });
+    cache.1.adapter.powered = true;
+    cache.1.devices = vec![
+        parse_bluetoothctl_info("Device 02:00:00:00:00:21\nName: Odin Gamepad\nPaired: yes\nConnected: yes\nRSSI: -41").unwrap(),
+        parse_bluetoothctl_info("Device 02:00:00:00:00:22\nName: Odin Gamepad\nPaired: no\nRSSI: -52").unwrap(),
+    ];
+    let baseline = project(Some(&cache), now);
+    assert_eq!((baseline.paired, baseline.nearby, baseline.connected, baseline.radio),
+        (Some(1), Some(1), Some(1), CachedRadio::On));
+
+    // Daemon restart / native error must never leak prior devices even if available stayed true.
+    for failure in [BtNativeFailure::DaemonNotRunning, BtNativeFailure::TargetChanged, BtNativeFailure::TimedOut] {
+        let mut failed = cache.clone();
+        failed.1.failure = Some(failure);
+        assert_eq!(
+            project(Some(&failed), now),
+            DeviceOverview { radio: CachedRadio::Unavailable, repaint_in: Some(CACHE_TTL), ..Default::default() },
+        );
+        failed.1.rfkill = parse_rfkill_list("0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no");
+        apply_bluetooth_rfkill(&mut failed.1.adapter, &failed.1.rfkill);
+        assert_eq!(
+            project(Some(&failed), now),
+            DeviceOverview { radio: CachedRadio::Blocked, repaint_in: Some(CACHE_TTL), ..Default::default() },
+        );
+    }
+
+    // Recovery publication after restart reflects only current same-name devices.
+    let recovered_at = now + Duration::from_secs(1);
+    let mut recovered = (recovered_at, BluetoothProbeSnapshot {
+        available: true,
+        sampled_at: Some(recovered_at),
+        ..Default::default()
+    });
+    recovered.1.adapter.powered = true;
+    recovered.1.devices = vec![
+        parse_bluetoothctl_info("Device 02:00:00:00:00:21\nName: Odin Gamepad\nPaired: yes\nConnected: no").unwrap(),
+        parse_bluetoothctl_info("Device 02:00:00:00:00:22\nName: Odin Gamepad\nPaired: yes\nConnected: yes\nRSSI: -48").unwrap(),
+    ];
+    let after = project(Some(&recovered), recovered_at);
+    assert_eq!((after.paired, after.nearby, after.connected, after.unknown, after.radio),
+        (Some(2), None, Some(1), None, CachedRadio::On));
+}
+
+#[test]
+fn w52_m27v_row_release_rejects_replacement_overlay_and_out_of_order_cancel() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase::*};
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+    let rect = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(260.0, 52.0));
+    let pos = rect.center();
+    let touch = |id, phase| Event::Touch {
+        device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+    };
+    let mouse = |pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+
+    // Out-of-order Cancel mixed with new Start/End in one batch never mints a release.
+    for events in [
+        vec![touch(7, Cancel), touch(8, Start), touch(8, End)],
+        vec![touch(8, Start), touch(7, Cancel), touch(8, End)],
+        vec![touch(8, Start), touch(8, End), touch(7, Cancel)],
+    ] {
+        assert_eq!(row_contact_edges(&events, rect, None), (None, false));
+    }
+
+    // End-to-end across frames: replaced ticket ID or modal overlay retires prior press.
+    let ctx = egui::Context::default();
+    let row_old = Id::unique(("m27v-bt-row", 1_u8));
+    let row_replaced = Id::unique(("m27v-bt-row", 2_u8));
+    let step = |events: Vec<Event>, row: Id, eligible: bool| {
+        let mut released = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+            |ui| { released |= current_row_release(ui, row, rect, screen, eligible); },
+        );
+        out.textures_delta.clear();
+        released
+    };
+
+    assert!(!step(vec![], row_old, true)); // initial paint
+    assert!(!step(vec![touch(7, Start), mouse(true)], row_old, true)); // held on old row
+    assert!(!step(vec![touch(7, End), mouse(false)], row_replaced, true)); // replaced row at same rect
+    assert!(!step(vec![touch(7, End), mouse(false)], row_replaced, true)); // no held contact on replacement
+
+    // Overlay (eligible=false) retires held press even when the same row returns next frame.
+    assert!(!step(vec![touch(9, Start), mouse(true)], row_replaced, true));
+    assert!(!step(vec![], row_replaced, false)); // pairing modal covered row
+    assert!(!step(vec![touch(9, End), mouse(false)], row_replaced, true)); // first frame back not stable
+    assert!(!step(vec![touch(9, End), mouse(false)], row_replaced, true)); // prior press retired
+
+    // Fresh complete tap on the stabilized current row succeeds cleanly.
+    assert!(!step(vec![touch(10, Start), mouse(true)], row_replaced, true));
+    assert!(step(vec![touch(10, End), mouse(false)], row_replaced, true));
 }
