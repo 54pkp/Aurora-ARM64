@@ -3894,4 +3894,243 @@ mod tests {
         assert!(state.family_details.is_none());
         assert!(state.family_copy.pending.is_none() && state.family_copy.notice.is_none());
     }
+
+    #[test]
+    fn w52_m27v_multicopy_selection_transitions_borrow_offline_release_and_other_family() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9, 10]);
+        for steam_id in [10, 11, 12] {
+            family.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        family.preferred = vec![(key.1, 8)];
+        let mut manage = ManageState::default();
+        manage.family_details = Some(key);
+        let deliver_catalogue = |state: &mut State, manage: &mut ManageState, group: &Family| {
+            let event = Event::Family {
+                steam_id: key.0,
+                result: Ok(model::FamilyStatus {
+                    family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+                }),
+            };
+            state.apply(&event);
+            manage.family_event(&event, key.0);
+        };
+        deliver_catalogue(&mut state, &mut manage, &family);
+
+        let hold_8 = model::FamilyPlayingMember { member: 11, owner: 8 };
+        let hold_9 = model::FamilyPlayingMember { member: 12, owner: 9 };
+        let hold_10 = model::FamilyPlayingMember { member: 10, owner: 10 };
+
+        // Start with preferred copy 8 borrowed; 9 and 10 are free to review.
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+        let initial = Catalog::read(&state, key).unwrap();
+        assert_eq!(initial.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&initial), vec![9, 10]);
+        manage.family_copy.catalog = Some(initial);
+        manage.family_copy.select(9, 10, None);
+        assert_eq!(manage.family_copy.review.map(|r| r.lender), Some(9));
+
+        // Another member begins borrowing copy 9 while review is open:
+        // review retires, 9 becomes Unavailable, focus rehomes to remaining free copy 10.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        assert!(manage.family_copy.refresh_occupancy(&state));
+        assert!(manage.family_copy.review.is_none());
+        let two_busy = manage.family_copy.catalog.as_ref().unwrap().clone();
+        assert_eq!(OwnerRow::project(&two_busy, 9), OwnerRow::Unavailable);
+        assert_eq!(OwnerRow::project(&two_busy, 10).description("x"), None);
+        assert_eq!(two_busy.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&two_busy), vec![10]);
+        assert_eq!(
+            chooser_return(&two_busy, &chooser_actions(&two_busy), None,
+                Some(owner_row_id(key, 9)), manage.family_copy.return_focus.as_ref(), true),
+            Some(owner_row_id(key, 10))
+        );
+        assert!(manage.family_copy.confirm(Some(&two_busy), 11, None).is_none());
+
+        // Another member borrows copy 10 too (all copies busy -> blocked wait hint).
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9, hold_10]);
+        assert!(manage.family_copy.refresh_occupancy(&state));
+        let all_busy = manage.family_copy.catalog.as_ref().unwrap().clone();
+        assert_eq!(all_busy.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(chooser_actions(&all_busy).is_empty());
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        assert_eq!(
+            chooser_return(&all_busy, &chooser_actions(&all_busy), None,
+                Some(owner_row_id(key, 10)), None, false),
+            Some(refresh_row_id(key))
+        );
+
+        // Another member going Offline/Invisible or another family's idle report
+        // never releases a borrowed copy or leaks other family state.
+        state.apply(&Event::Personas(vec![
+            model::Persona { steam_id: 12, name: "Synthetic member 12".into(), state: model::PersonaState::Invisible, ..Default::default() },
+            model::Persona { steam_id: 10, name: "Synthetic member 10".into(), state: model::PersonaState::Offline, ..Default::default() },
+        ]));
+        state.apply(&Event::FamilyRunningApps {
+            steam_id: key.0, family_id: 99,
+            apps: vec![model::FamilyRunningApp { app_id: key.1, playing_members: vec![] }],
+        });
+        assert!(!manage.family_copy.refresh_occupancy(&state));
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        assert!(chooser_actions(manage.family_copy.catalog.as_ref().unwrap()).is_empty());
+
+        // Borrow on copy 9 is released: blocked wait hint transitions back to review hint.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_10]);
+        assert!(manage.family_copy.refresh_occupancy(&state));
+        let released = manage.family_copy.catalog.as_ref().unwrap().clone();
+        assert_eq!(released.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&released), vec![9]);
+        assert!(matches!(OwnerRow::project(&released, 9), OwnerRow::Select(Target { lender: 9, .. })));
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.pending.is_none());
+
+        // Deliberate selection on released copy 9, then viewer goes offline:
+        // review and chooser clear cleanly without sending a preference change.
+        manage.family_copy.select(9, 12, None);
+        assert!(manage.family_copy.review.is_some());
+        let offline = Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        manage.family_event(&offline, key.0);
+        assert!(manage.family_details.is_none());
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.catalog.is_none());
+        assert!(manage.family_copy.pending.is_none());
+        assert!(Catalog::read(&state, key).is_none());
+    }
+
+    #[test]
+    fn w52_m27v_block_sheet_scrolls_long_prompt_tracks_transitions_and_cancels_cleanly() {
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9]);
+        for steam_id in [8, 9] {
+            state.personas.insert(steam_id, model::Persona {
+                steam_id,
+                name: format!("SyntheticLongBorrowerName{steam_id}_").repeat(6),
+                ..Default::default()
+            });
+        }
+        let hold_8 = model::FamilyPlayingMember { member: 8, owner: 8 };
+        let hold_9 = model::FamilyPlayingMember { member: 9, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(key.1));
+        bp.set_family_copy_panel(&ctx, &state, key, true);
+        let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
+
+        // Scroll a long prompt inside a compact viewport so text overflows body height.
+        let compact = Rect::from_min_size(pos2(8.0, 8.0), vec2(340.0, 210.0));
+        let (title, details, can_review) = sheet.presentation(&state);
+        assert!(!can_review);
+        let mut scrolled = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(compact), ..Default::default() }, |ui| {
+            let s = 1.0_f32;
+            let (_, measure, _, _) = block_sheet_layout_measured(compact, s, 1.0, can_review, [48.0 * s; 2]);
+            let rows = block_body_rows(ui, title, &details, measure.width(), s);
+            let gap = 8.0 * s;
+            let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
+                + gap * rows.len().saturating_sub(1) as f32;
+            let (_, body, _, _) = block_sheet_layout_measured(compact, s, text_h, can_review, [48.0 * s; 2]);
+            assert!(text_h > body.height(), "long prompt must overflow compact body");
+            scrolled = super::super::move_ui::paint_move_review_body(
+                ui, body, Id::unique(("m27v-scroll", key)), rows, text_h, gap, 60.0, true, false, &mut sheet.offset,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(scrolled && sheet.offset > 0.0);
+
+        // Release copy 9 -> transitions to reviewable prompt and resets scroll offset.
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+        assert!(sheet.observe(&state).is_some());
+        assert_eq!(sheet.offset, 0.0);
+        assert!(sheet.presentation(&state).2);
+
+        // Another member re-borrows copy 9 -> transitions back to blocked prompt.
+        sheet.offset = 24.0;
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        assert!(sheet.observe(&state).is_some());
+        assert_eq!(sheet.offset, 0.0);
+        assert!(!sheet.presentation(&state).2);
+
+        // Temporary invisibility (contradictory row) keeps wait state, never idle.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_8]);
+        assert!(sheet.observe(&state).is_none());
+        let (unknown_title, unknown_lines, unknown_review) = sheet.presentation(&state);
+        assert_eq!(unknown_title, t!("Copy availability unknown"));
+        assert_eq!(unknown_lines, vec![wait_for_copy_note().to_owned()]);
+        assert!(!unknown_review);
+
+        // Switching to another family drops old witness and hides prior family details.
+        family.id = 99;
+        w47_copy_catalogue(&mut state, &family);
+        assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
+        let (_, changed_lines, changed_review) = sheet.presentation(&state);
+        assert!(!changed_review && changed_lines.iter().all(|line| !line.contains('#')));
+
+        // Cancel returns cleanly on GameManage without popping page or sending writes.
+        assert!(bp.cancel_family_review());
+        assert_eq!(bp.page(), Page::GameManage(key.1));
+        let closing = bp.manage.family_block_sheet.as_ref().unwrap();
+        assert!(closing.closing && !closing.open_chooser);
+        assert!(bp.manage.family_copy.pending.is_none());
+    }
+
+    #[test]
+    fn w52_m27v_own_copy_in_multicopy_pool_preserves_ownership_and_rejects_temp_invisible_as_idle() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[7, 8, 9]);
+        for steam_id in [10, 11] {
+            family.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        w47_copy_catalogue(&mut state, &family);
+
+        let hold_8 = model::FamilyPlayingMember { member: 10, owner: 8 };
+        let hold_9 = model::FamilyPlayingMember { member: 11, owner: 9 };
+        let hold_own = model::FamilyPlayingMember { member: 10, owner: 7 };
+        let unbound = model::FamilyPlayingMember { member: 10, owner: 0 };
+
+        // Other copies busy while viewer's own copy is free -> own copy available, no block sheet.
+        w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
+        let own_free = Catalog::read(&state, key).unwrap();
+        assert!(own_free.has_personal_copy());
+        assert_eq!(own_free.copy_use(7), CopyUse::NotInUseByOther);
+        assert_eq!(own_free.occupancy_remedy(), None);
+        assert_eq!(family_launch_block(&state, key.1), None);
+        assert!(BlockSheet::open(&state, key, 1, 1).is_none());
+
+        // Own copy borrowed while another copy is free -> wait for availability, never substitute.
+        w47_copy_running(&mut state, key.1, vec![hold_own]);
+        let own_busy = Catalog::read(&state, key).unwrap();
+        assert_eq!(own_busy.copy_use(7), CopyUse::InUse);
+        assert_eq!(own_busy.copy_use(9), CopyUse::NotInUseByOther);
+        assert_eq!(own_busy.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(own_busy.review_target(8).is_none() && own_busy.review_target(9).is_none());
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
+        assert!(BlockSheet::open(&state, key, 1, 1).is_none(), "personal copy stays out of borrowed block sheet");
+
+        // Temporary invisibility (ambiguous owner=0 or missing report) is Unknown, never idle.
+        w47_copy_running(&mut state, key.1, vec![unbound]);
+        let ambiguous = Catalog::read(&state, key).unwrap();
+        assert_eq!(ambiguous.copy_use(7), CopyUse::Unknown);
+        assert!(ambiguous.waiting_for_exact_copy_use());
+        assert_eq!(family::inspect(&state, key.1).availability, family::Availability::Unknown);
+
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(ambiguous), ..Default::default() };
+        assert!(panel.replace_occupancy(None));
+        let missing = panel.catalog.as_ref().unwrap();
+        assert_eq!(missing.copy_use(7), CopyUse::Unknown);
+        assert!(missing.waiting_for_exact_copy_use());
+
+        // Own copy released -> available again.
+        w47_copy_running(&mut state, key.1, vec![hold_8]);
+        let restored = Catalog::read(&state, key).unwrap();
+        assert_eq!(restored.copy_use(7), CopyUse::NotInUseByOther);
+        assert_eq!(restored.occupancy_remedy(), None);
+        assert_eq!(family_launch_block(&state, key.1), None);
+    }
 }
