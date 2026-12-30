@@ -127,7 +127,7 @@ use crate::builtin::{is_soundtrack_app, music_copy};
 use crate::builtin::is_soundtrack_entry;
 use crate::builtin::library::{Library, MainAction, download_status_for_copy};
 use crate::builtin::store::{Store, StoreShot, StoreShotFeed, StoreShotKey, StoreShotScope};
-use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_tabs};
+use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_location, inventory_tabs};
 use client::Command;
 use egui::{Align2, Color32, Id, Rect, Ui, Vec2, pos2, vec2};
 use extensions::Action;
@@ -29584,21 +29584,25 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 struct InventoryTarget {
     owner: model::SteamId,
     app_id: Option<AppId>,
+    context: Option<u64>,
     listings: bool,
 }
 
 fn parse_inventory_arg(arg: Option<&str>, self_id: model::SteamId) -> InventoryTarget {
     if arg == Some("listings") {
-        return InventoryTarget { owner: self_id, app_id: None, listings: true };
+        return InventoryTarget { owner: self_id, app_id: None, context: None, listings: true };
     }
-    let mut parts = arg.unwrap_or_default().split('/');
-    let owner = parts
-        .next()
-        .and_then(|s| s.parse::<model::SteamId>().ok())
-        .filter(|id| *id != 0)
-        .unwrap_or(self_id);
-    let app_id = parts.next().and_then(|s| s.parse::<AppId>().ok()).filter(|a| *a != 0);
-    InventoryTarget { owner, app_id, listings: false }
+    let (owner, app_id, context, _) = inventory_location(arg);
+    InventoryTarget { owner: owner.unwrap_or(self_id), app_id, context, listings: false }
+}
+
+fn inventory_active_location(
+    target: &InventoryTarget, live: Option<(AppId, u64)>, tabs: &[InventoryTab],
+) -> Option<(AppId, u64)> {
+    live.or_else(|| target.app_id.zip(target.context)).or_else(|| {
+        target.app_id.and_then(|a| tabs.iter().find(|g| g.0 == a))
+            .or(tabs.first()).map(|g| (g.0, g.1))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29898,10 +29902,7 @@ fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area
         if let Some(listings) = inv.strip_listings(me, target.owner) { target.listings = listings; }
         let live = inv.strip_selection(me, target.owner);
         let tabs = inventory_tabs(ctx.state, target.owner);
-        let active = live.map(|(loc, _)| loc).or_else(|| {
-            target.app_id.and_then(|a| tabs.iter().find(|g| g.0 == a))
-                .or(tabs.first()).map(|g| (g.0, g.1))
-        });
+        let active = inventory_active_location(&target, live.map(|(loc, _)| loc), &tabs);
         let items = active.map(|(a, c)| inv.strip_tiles(ctx.state, target.owner, a, c)).unwrap_or_default();
         build_inventory_controls(&target, me, ctx.state.friends.get(&target.owner) == Some(&model::Relationship::Friend),
             &tabs, active, live.and_then(|(_, asset)| asset), &items, inv.strip_sale(ctx.state, target.owner))
@@ -29949,13 +29950,14 @@ fn activate_inventory_control(bp: &mut BigPicture, now: f64, target: &InventoryT
         } else { Some("listings".to_owned()) },
         InventoryControlAction::Sale(_) => return, // handled only by the guarded Inventory extension
         InventoryControlAction::SelectApp { app_id, context } => {
+            if target.owner == 0 || app_id == 0 || context == 0 { return; }
             bp.focus.redirect_direction(Id::unique(("bp-inv-app", target.owner, app_id, context, None::<bool>)));
-            Some(format!("{}/{}", target.owner, app_id))
+            Some(format!("{}/{}/@{}", target.owner, app_id, context))
         }
         InventoryControlAction::SelectItem { app_id, context, asset_id } => {
             if target.owner == 0 || app_id == 0 || context == 0 || asset_id == 0 { return; }
             bp.focus.redirect_direction(Id::unique(("bp-inv-item", target.owner, app_id, context, asset_id, None::<bool>)));
-            Some(format!("{}/{}/{}", target.owner, app_id, asset_id))
+            Some(format!("{}/{}/@{}/{}", target.owner, app_id, context, asset_id))
         }
     };
     if let Some(Page::Embedded(_, cur_arg)) = bp.stack.last_mut() { *cur_arg = next_arg.clone(); }
@@ -30894,15 +30896,15 @@ mod inventory_focus_tests {
         let self_id = 76561198000000001;
         assert_eq!(
             parse_inventory_arg(None, self_id),
-            InventoryTarget { owner: self_id, app_id: None, listings: false }
+            InventoryTarget { owner: self_id, app_id: None, context: None, listings: false }
         );
         assert_eq!(
             parse_inventory_arg(Some("listings"), self_id),
-            InventoryTarget { owner: self_id, app_id: None, listings: true }
+            InventoryTarget { owner: self_id, app_id: None, context: None, listings: true }
         );
         assert_eq!(
             parse_inventory_arg(Some("76561198000000002/753"), self_id),
-            InventoryTarget { owner: 76561198000000002, app_id: Some(753), listings: false }
+            InventoryTarget { owner: 76561198000000002, app_id: Some(753), context: None, listings: false }
         );
     }
 
@@ -30987,7 +30989,7 @@ mod inventory_focus_tests {
     #[test]
     fn dpad_down_from_top_bar_enters_inventory_controls_and_items() {
         let owner = 76561198000000001;
-        let target = InventoryTarget { owner, app_id: Some(753), listings: false };
+        let target = InventoryTarget { owner, app_id: Some(753), context: None, listings: false };
         let apps = vec![(753, 6, "Steam".to_owned(), Some(2))];
         let items = vec![
             model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
@@ -31169,11 +31171,48 @@ mod inventory_focus_tests {
         let mut sent = Vec::new();
         activate_inventory_control(&mut bp, 2.0, &target, chips[1].action.clone(),
             |arg| sent.push(arg.unwrap().to_owned()));
-        assert_eq!(sent, ["90/753/502"]);
-        assert_eq!(bp.page(), Page::Embedded("inventory".into(), Some("90/753/502".into())));
+        assert_eq!(sent, ["90/753/@6/502"]);
+        assert_eq!(bp.page(), Page::Embedded("inventory".into(), Some("90/753/@6/502".into())));
         activate_inventory_control(&mut bp, 3.0, &target, InventoryControlAction::CommunityMarket,
             |_| panic!("market is not an external or embedded handoff"));
         assert_eq!(bp.page(), Page::Market(MarketTab::BuyOrders));
+    }
+
+    #[test]
+    fn inventory_context_pagination_and_back_keep_the_same_origin() {
+        let tabs = vec![(730, 2, "First".into(), Some(8)), (730, 4, "Second".into(), Some(8))];
+        let origin = Page::Profile(90);
+        let mut bp = BigPicture::default();
+        bp.open(origin.clone(), 1.0);
+        bp.open(Page::Embedded("inventory".into(), Some("90/730/@2/7".into())), 2.0);
+        let target = parse_inventory_arg(Some("90/730/@2/7"), 90);
+        let mut sent = Vec::new();
+        activate_inventory_control(&mut bp, 3.0, &target,
+            InventoryControlAction::SelectApp { app_id: 730, context: 4 },
+            |arg| sent.push(arg.unwrap().to_owned()));
+        let target = parse_inventory_arg(sent.last().map(String::as_str), 90);
+        assert_eq!(inventory_active_location(&target, None, &tabs[..1]), Some((730, 4)));
+        let items = (1..=8).map(|asset_id| model::InventoryItem {
+            asset_id, context_id: 4, name: format!("item {asset_id}"), ..Default::default()
+        }).collect::<Vec<_>>();
+        let items = items.iter().map(|i| (i, 1)).collect::<Vec<_>>();
+        let (_, first) = build_inventory_controls(&target, 90, false, &tabs, Some((730, 4)), None, &items, None);
+        let next = first.last().unwrap().action.clone();
+        assert_eq!(next, InventoryControlAction::SelectItem { app_id: 730, context: 4, asset_id: 7 });
+        activate_inventory_control(&mut bp, 4.0, &target, next,
+            |arg| sent.push(arg.unwrap().to_owned()));
+        let item_page = Page::Embedded("inventory".into(), Some("90/730/@4/7".into()));
+        assert_eq!(sent, ["90/730/@4", "90/730/@4/7"]);
+        assert_eq!(bp.page(), item_page);
+        let (_, tail) = build_inventory_controls(&target, 90, false, &tabs, Some((730, 4)), Some(7), &items, None);
+        assert_eq!(tail.len(), 3);
+        assert!(tail[1].active);
+        activate_inventory_control(&mut bp, 5.0, &target, InventoryControlAction::CommunityMarket,
+            |_| panic!("market never enters the embedded inventory registry"));
+        bp.back(6.0);
+        assert_eq!(bp.page(), item_page);
+        bp.back(7.0);
+        assert_eq!(bp.page(), origin);
     }
 
     #[test]
@@ -31207,7 +31246,7 @@ mod inventory_focus_tests {
         use super::super::steam_skin_switch::ActiveSkin;
 
         let owner = 76561198000000001;
-        let target = InventoryTarget { owner, app_id: Some(753), listings: false };
+        let target = InventoryTarget { owner, app_id: Some(753), context: None, listings: false };
         let apps = vec![(753, 6, "Steam".to_owned(), Some(2))];
         let items = vec![
             model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
