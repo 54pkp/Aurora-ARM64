@@ -738,7 +738,7 @@
                 return (y - top).max(orig_view.height());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !scoped_blocking
+            if !scoped_blocking && active_language_hold.is_none()
                 && manage::retry_show(
                 bp,
                 ui,
@@ -1259,7 +1259,8 @@
             // An unsettled failed operation owns its safe recovery path, not
             // Move/Verify/Manage over the same files. Retry itself still sees
             // the real worker state, never this display-only recovery lock.
-            let busy = !language_write_ready
+            let installed_writes_ready = installed_writes_ready(language_write_ready, active_language_hold);
+            let busy = !installed_writes_ready
                 || work_state.active()
                 || scan_pending
                 || transfer_state == manage::PropertiesTransferState::Recovery;
@@ -1654,7 +1655,7 @@
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let verify_ready=legacy_verify_ready;
             let show_rescan = !live_target || !copy_live || scan_state != InstalledScanState::Idle;
-            let can_rescan = show_rescan && !conflicting_work && language_write_ready
+            let can_rescan = show_rescan && !conflicting_work && installed_writes_ready
                 && base_enabled && copy.account != 0
                 && f.app.state.phase == client::state::Phase::LoggedIn;
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,

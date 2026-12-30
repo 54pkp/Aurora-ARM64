@@ -4279,6 +4279,7 @@ struct PendingRecordingTrim {
     job: TrimJob,
     permit: Option<recording::PublicationPermit>,
     cancelled: Arc<AtomicBool>,
+    login_lost: bool,
     reconciling: bool,
     rx: oneshot::Receiver<TrimTerminal>,
     wake: egui::Context,
@@ -4325,10 +4326,23 @@ impl RecordingTrimJobs {
         self.unconfirmed.retain(|entry| entry.origin.owner != owner || entry.job.job_id != job_id);
     }
 
+    fn accept_publication(&mut self, pending: &PendingRecordingTrim, done: &VerifiedTrimCompletion) -> bool {
+        let view = &pending.origin;
+        if !done.matches_selection(&pending.job.key) || done.job_id != pending.job.job_id
+            || done.scope.account != view.owner || pending.job.trace.scope.get() != Some(&done.scope)
+            || done.scope.app_id != done.tagged_app || (view.view_game != 0 && done.tagged_app != view.view_game)
+        { return false; }
+        self.forget_unconfirmed(view.owner, done.job_id);
+        true
+    }
+
     fn take_terminal(&mut self, owner: Option<u64>, login_epoch: u64, steam_root: &Path)
         -> Option<(PendingRecordingTrim, TrimTerminal)>
     {
         if !self.pending.as_ref()?.origin.same_login(owner, login_epoch, steam_root) {
+            // An observed identity boundary is final, even if the old numeric
+            // owner reappears before a buffered terminal is drained.
+            self.pending.as_mut()?.login_lost = true;
             self.invalidate();
         }
         let result = match self.pending.as_mut()?.rx.try_recv() {
@@ -4337,9 +4351,18 @@ impl RecordingTrimJobs {
             Ok(result) => result,
         };
         let pending = self.pending.take()?;
-        if pending.cancelled.load(Ordering::Acquire) {
-            if matches!(result, TrimTerminal::WorkerClosed | TrimTerminal::Unconfirmed) {
-                self.retain_unconfirmed(&pending);
+        // Worker cancellation cannot undo a verified publication already in
+        // the channel. Only the original live login may consume that receipt.
+        if pending.cancelled.load(Ordering::Acquire)
+            && (pending.login_lost || !matches!(&result, TrimTerminal::Saved(_)))
+        {
+            match &result {
+                TrimTerminal::WorkerClosed | TrimTerminal::Unconfirmed => self.retain_unconfirmed(&pending),
+                TrimTerminal::Saved(done) => {
+                    // Retire only the old job's reservation; never deliver it to the new login.
+                    self.accept_publication(&pending, done);
+                }
+                _ => {}
             }
             return None;
         }
@@ -4347,11 +4370,13 @@ impl RecordingTrimJobs {
     }
 }
 
+fn local_trim_account(state: &client::State, unavailable: bool) -> Option<u64> {
+    (!unavailable && state.phase == client::state::Phase::LoggedIn
+        && state.steam_id != 0 && state.launch_epoch != 0).then_some(state.steam_id)
+}
+
 fn trim_account(app: &SteamApp) -> Option<u64> {
-    let owner = app.state.steam_id;
-    (!app.demo && !app.exiting && !app.login.cancelling && app.login.signing_in.is_none()
-        && app.state.phase == client::state::Phase::LoggedIn && owner != 0
-        && app.state.online() && app.state.launch_epoch != 0).then_some(owner)
+    local_trim_account(&app.state, app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some())
 }
 
 fn trim_visit(app: &SteamApp, view_game: AppId, page_epoch: u64) -> Option<TrimVisit> {
@@ -4429,7 +4454,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
     let job = TrimJob { key, root, job_id, trace: Arc::default() };
     app.recording_trim.pending = Some(PendingRecordingTrim {
         origin, draft, job: job.clone(), permit: Some(permit.clone()),
-        cancelled: Arc::clone(&cancelled), reconciling: false, rx, wake: ctx.clone(),
+        cancelled: Arc::clone(&cancelled), login_lost: false, reconciling: false, rx, wake: ctx.clone(),
     });
     let mut reply = TrimWorkerReply { tx: Some(tx), wake: ctx.clone() };
     app._rt.spawn_blocking(move || {
@@ -4561,7 +4586,7 @@ fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: Ap
     let draft = take_trim_recheck_draft(draft, &job)?;
     let (_, rx) = oneshot::channel();
     let pending = PendingRecordingTrim { origin, draft, job, permit: None,
-        cancelled: Arc::new(AtomicBool::new(false)), reconciling: true, rx, wake: ctx.clone() };
+        cancelled: Arc::new(AtomicBool::new(false)), login_lost: false, reconciling: true, rx, wake: ctx.clone() };
     reconcile_recording_trim(app, pending, false);
     Some(selected_job_id)
 }
@@ -4574,8 +4599,9 @@ fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Optio
     Some(draft)
 }
 
-pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f64) {
-    let owner = owner.filter(|id| trim_account(app) == Some(*id));
+pub(crate) fn poll_recording_trim(app: &mut SteamApp, now: f64) {
+    // The capture actor's connected owner is not the local edit session.
+    let owner = trim_account(app);
     let Some((pending, outcome)) = app.recording_trim.take_terminal(owner, app.state.launch_epoch,
         &app.local.steam_root) else { return; };
     if !pending.reconciling && matches!(outcome, TrimTerminal::Unconfirmed | TrimTerminal::WorkerClosed) {
@@ -4586,7 +4612,7 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
     let view = &pending.origin;
     let key = &pending.job.key;
     let owns_focus = app.bigpicture.media.take_trim_focus_job(pending.job.job_id);
-    let same_page = owns_focus && {
+    let same_page = owns_focus && !pending.cancelled.load(Ordering::Acquire) && {
         let bp = &app.bigpicture;
         let media = &bp.media;
         let selected = media.album.as_ref().and_then(|album| album.entry_path(album.at));
@@ -4595,13 +4621,13 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
     };
     match outcome {
-        TrimTerminal::Saved(done) if done.matches_selection(key)
-            && done.job_id == pending.job.job_id && done.scope.account == view.owner
-            && pending.job.trace.scope.get() == Some(&done.scope)
-            && done.scope.app_id == done.tagged_app && (view.view_game == 0 || done.tagged_app == view.view_game) =>
-        {
-            app.recording_trim.forget_unconfirmed(view.owner, done.job_id);
+        TrimTerminal::Saved(done) if app.recording_trim.accept_publication(&pending, &done) => {
             app.recording_ui.mark_published(view.owner, done.tagged_app);
+            // The separate recording actor deliberately has no owner offline.
+            // Dirty only this local gallery; do not transfer focus to the result.
+            if !app.state.online() {
+                app.bigpicture.media.note_offline_trim(view, done.tagged_app);
+            }
             if same_page {
                 let media = &mut app.bigpicture.media;
                 media.queue_trim_output(done.path, done.published, view.view_game);
@@ -7044,6 +7070,22 @@ impl Gallery {
     fn observe_recording_revision(&mut self, revision: u64) -> bool {
         if self.recording_revision == revision { return false; }
         self.recording_revision = revision;
+        self.dirty_recording_snapshot();
+        true
+    }
+
+    fn note_offline_trim(&mut self, view: &TrimVisit, game: AppId) {
+        if self.shared || self.storage_visit.is_some() || self.explicit_replay.is_some()
+            || self.tab == MediaTab::Screenshots { return; }
+        let Some((_, page, _)) = self.scope.as_ref() else { return; };
+        if (*page == 0 || *page == game)
+            && self.matches_login(view.owner, *page, &view.steam_root, view.login_epoch)
+        {
+            self.dirty_recording_snapshot();
+        }
+    }
+
+    fn dirty_recording_snapshot(&mut self) {
         self.viewer_previous = None;
         if self.retire_viewer_preview().is_some() {
             self.viewer_index = None;
@@ -7062,7 +7104,6 @@ impl Gallery {
                 self.pending_recording_focus = false;
             }
         }
-        true
     }
 
     fn observe_recording_receipts(
@@ -16077,12 +16118,29 @@ mod tests {
             steam_root: dir.to_owned(), view_game: 42, page_epoch: 3 };
         let pending = PendingRecordingTrim { origin, draft, job,
             permit: Some(recording::PublicationPermit::new()), cancelled: Arc::new(AtomicBool::new(false)),
-            reconciling: false, rx, wake: egui::Context::default() };
+            login_lost: false, reconciling: false, rx, wake: egui::Context::default() };
         (RecordingTrimJobs { pending: Some(pending), unconfirmed: Vec::new() }, tx)
     }
 
     #[test]
     fn w12_trim_terminal_survives_navigation_but_not_owner_switch() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 99;
+        for link in [client::Link::Online, client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 5 }] {
+            state.link = link;
+            assert_eq!(local_trim_account(&state, false), Some(7));
+            assert_eq!(local_trim_account(&state, true), None);
+        }
+        state.phase = client::state::Phase::LoggedOut;
+        assert_eq!(local_trim_account(&state, false), None);
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 0;
+        assert_eq!(local_trim_account(&state, false), None);
+        state.launch_epoch = 99;
+        state.steam_id = 0;
+        assert_eq!(local_trim_account(&state, false), None);
         let dir = tempfile::tempdir().unwrap();
         let (mut root, tx) = w18_trim_fixture(dir.path());
         Gallery::default().reset_for_scope_change(&mut Default::default());
@@ -16165,6 +16223,50 @@ mod tests {
     }
 
     #[test]
+    fn w53_cancelled_trim_saved_receipt_retires_only_its_original_job_and_login() {
+        let dir = tempfile::tempdir().unwrap();
+        // Inject a known worker result at the same boundary as w18; no real recording or export.
+        for (owner, epoch, root_changed) in [(7, 99, false), (8, 99, false), (7, 100, false), (7, 99, true)] {
+            let (mut jobs, tx) = w18_trim_fixture(dir.path());
+            let pending = jobs.pending.take().unwrap();
+            let scope = recording::RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+            pending.job.trace.scope.set(scope.clone()).unwrap();
+            jobs.retain_unconfirmed(&pending);
+            let saved = VerifiedTrimCompletion {
+                key: pending.job.key.clone(), duration_ms: pending.job.key.range.duration_ms(),
+                published: pending.job.key.stamp, path: dir.path().join("synthetic-result.mp4"),
+                scope, job_id: pending.job.job_id, tagged_app: 42,
+            };
+            jobs.pending = Some(pending);
+            jobs.invalidate();
+            let other = dir.path().join("another-root");
+            let observed = if root_changed { other.as_path() } else { dir.path() };
+            assert!(jobs.take_terminal(Some(owner), epoch, observed).is_none()); // empty receiver
+            assert!(tx.send(TrimTerminal::Saved(saved)).is_ok());
+            let drained = jobs.take_terminal(Some(7), 99, dir.path());
+            if (owner, epoch, root_changed) == (7, 99, false) {
+                let (pending, TrimTerminal::Saved(mut done)) = drained.unwrap() else { panic!("missing saved receipt") };
+                done.job_id += 1;
+                assert!(!jobs.accept_publication(&pending, &done));
+                assert_eq!(jobs.unconfirmed.len(), 1);
+                done.job_id -= 1;
+                assert!(jobs.accept_publication(&pending, &done));
+                assert!(jobs.unconfirmed.is_empty());
+                let mut gallery = Gallery { scope: Some((7, 42, dir.path().to_owned())),
+                    scope_login_epoch: 99, tab: MediaTab::Clips, ..Default::default() };
+                gallery.note_offline_trim(&pending.origin, 43);
+                assert!(!gallery.refresh);
+                gallery.note_offline_trim(&pending.origin, 42);
+                assert!(gallery.refresh && gallery.pending_focus_clip.is_none());
+            } else {
+                assert!(drained.is_none()); // no late notification/reveal even after returning to old tuple
+                assert!(jobs.unconfirmed.is_empty()); // the old, verified job does not block a future export
+            }
+            assert!(!jobs.is_pending());
+        }
+    }
+
+    #[test]
     fn w18_trim_closed_channel_is_not_a_failed_or_saved_publication() {
         let dir = tempfile::tempdir().unwrap();
         let (mut root, tx) = w18_trim_fixture(dir.path());
@@ -16191,6 +16293,13 @@ mod tests {
         let output = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
         std::fs::write(&output, synthetic_movie(10)).unwrap();
         assert!(verify_trim_output(&pending.job, &scope, output, 42, &pending.cancelled).is_err());
+
+        let (mut cancelled, closed) = w18_trim_fixture(dir.path());
+        cancelled.pending.as_ref().unwrap().job.trace.scope.set(scope).unwrap();
+        cancelled.invalidate();
+        drop(closed);
+        assert!(cancelled.take_terminal(Some(7), 99, dir.path()).is_none());
+        assert_eq!(cancelled.unconfirmed.len(), 1); // a closed channel never clears the reservation
     }
 
     #[test]
@@ -16279,7 +16388,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             let pending = PendingRecordingTrim { origin: prior.clone(), draft: reopened.clone(),
                 job, permit: None, cancelled: Arc::new(AtomicBool::new(false)),
-                reconciling: true, rx, wake: egui::Context::default() };
+                login_lost: false, reconciling: true, rx, wake: egui::Context::default() };
             // Unknown/repeated worker receipts reserve one original export.
             drop(tx);
             jobs.retain_unconfirmed(&pending);

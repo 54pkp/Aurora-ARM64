@@ -82,6 +82,32 @@ impl PlaybackPlan {
         else { self.order.sort_unstable(); }
         self.shuffle = enabled;
     }
+    fn skip_target(&self, intent: PlaybackIntent, index: usize, action: Transport) -> Option<usize> {
+        self.skip_target_at_rank(intent, self.rank(index)?, action)
+    }
+
+    fn skip_availability(&self, intent: PlaybackIntent, index: usize) -> Option<(bool, bool)> {
+        let rank = self.rank(index)?;
+        Some((
+            self.skip_target_at_rank(intent, rank, Transport::Next).is_some(),
+            self.skip_target_at_rank(intent, rank, Transport::Previous).is_some(),
+        ))
+    }
+
+    // Manual transport does not use Repeat One's automatic EOF behavior.
+    fn skip_target_at_rank(&self, intent: PlaybackIntent, rank: usize, action: Transport) -> Option<usize> {
+        let count = self.order.len();
+        let wrap = intent == PlaybackIntent::Album && self.repeat == RepeatMode::All && count > 1;
+        let target = match action {
+            Transport::Next => rank.checked_add(1).filter(|&next| next < count)
+                .or_else(|| wrap.then_some(0)),
+            Transport::Previous => rank.checked_sub(1)
+                .or_else(|| wrap.then(|| count - 1)),
+            _ => None,
+        }?;
+        self.order.get(target).copied()
+    }
+
     fn after(&self, intent: PlaybackIntent, index: usize) -> Option<usize> {
         let rank = self.rank(index)?;
         if self.repeat == RepeatMode::One { return Some(index); }
@@ -1062,6 +1088,46 @@ mod tests {
             }
         }
         assert_eq!(PlaybackPlan::new(0).after(PlaybackIntent::Album,0),None);
+    }
+
+    #[test]
+    fn m29v_repeat_all_album_wraps_manual_next_and_previous_only_in_album_mode() {
+        for count in 1..=8 {
+            for shuffled in [false, true] {
+                let mut plan = PlaybackPlan::new(count);
+                if shuffled {
+                    plan.set_shuffle(count - 1, true, |idx| (count - idx) as u64);
+                }
+                for intent in [PlaybackIntent::Single, PlaybackIntent::Album] {
+                    for repeat in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+                        plan.repeat = repeat;
+                        let wraps = matches!((intent, repeat), (PlaybackIntent::Album, RepeatMode::All))
+                            && count > 1;
+                        for (rank, &index) in plan.order.iter().enumerate() {
+                            let next = plan.order.get(rank + 1).copied()
+                                .or_else(|| wraps.then_some(plan.order[0]));
+                            let previous = if rank > 0 {
+                                Some(plan.order[rank - 1])
+                            } else if wraps {
+                                Some(plan.order[count - 1])
+                            } else {
+                                None
+                            };
+                            assert_eq!(plan.skip_target(intent, index, Transport::Next), next);
+                            assert_eq!(plan.skip_target(intent, index, Transport::Previous), previous);
+                            assert_eq!(plan.skip_availability(intent, index),
+                                Some((next.is_some(), previous.is_some())));
+                            assert_eq!(plan.skip_target(intent, index, Transport::Pause), None);
+                        }
+                        assert_eq!(plan.skip_target(intent, count, Transport::Next), None);
+                        assert_eq!(plan.skip_availability(intent, count), None);
+                    }
+                }
+            }
+        }
+        let empty = PlaybackPlan::new(0);
+        assert_eq!(empty.skip_target(PlaybackIntent::Album, 0, Transport::Previous), None);
+        assert_eq!(empty.skip_availability(PlaybackIntent::Album, 0), None);
     }
 
     #[test]

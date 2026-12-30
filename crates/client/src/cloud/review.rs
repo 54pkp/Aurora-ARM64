@@ -65,6 +65,7 @@ pub(crate) struct Review {
     transfers: Vec<Transfer>,
     previous: Option<(Files, Vec<Transfer>)>,
     storage: Option<Binding>,
+    storage_changed: bool,
     answering: bool,
     pending: Option<crate::offline::Claim>,
 }
@@ -98,6 +99,7 @@ impl Review {
             files: Files::new(),
             pending: previous.as_mut().and_then(|old| old.pending.take()),
             storage: previous.as_mut().and_then(|old| old.storage.take()),
+            storage_changed: false,
             transfers: Vec::new(),
             previous: previous.map(|old| (old.files, old.transfers)),
             answering: receipt.is_some(),
@@ -107,21 +109,15 @@ impl Review {
     // Identical paths, timestamps and bytes can belong to a replacement
     // drive. A new preview is required even when the choice is unchanged.
     pub(super) fn bind_storage(&mut self, scope: String) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let parents = self.parent_ids(|dir| {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(dir)?;
-            if !m.is_dir() {
-                return Err(std::io::ErrorKind::NotADirectory.into());
-            }
-            Ok((m.dev(), m.ino()))
-        });
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let parents = Some(Vec::new());
+        let parents = self.parent_ids(directory_stamp);
         self.bind(Binding { scope, parents });
     }
 
     fn bind(&mut self, current: Binding) {
+        // An answer against a different directory cannot issue a retry receipt
+        // for that copy. This is a changed source, not a failed directory scan.
+        self.storage_changed |= self.answering && current.parents.is_some()
+            && self.storage.as_ref().is_some_and(|old| old != &current);
         if current.parents.is_none() || self.storage.as_ref() != Some(&current) {
             self.previous = None;
         }
@@ -130,7 +126,6 @@ impl Review {
 
     // A save directory can be a separate mount under unchanged outer
     // roots. Also bind the other transfers that this answer would release.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn parent_ids(
         &self, mut inspect: impl FnMut(&Path) -> std::io::Result<(u64, u64)>,
     ) -> Option<Vec<(usize, u64, u64)>> {
@@ -228,7 +223,7 @@ impl Review {
     }
 
     pub(super) fn decide(&self, mode: Mode, local: &[String], cloud: &[String]) -> Decision {
-        if self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
+        if self.storage_changed || self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
             return Decision::Refresh;
         }
         if !self.answering && local.is_empty() && cloud.is_empty() {
@@ -276,11 +271,11 @@ impl Review {
         if self.account == 0 || self.app == 0 || report.app_id != self.app {
             return None;
         }
-        if self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
-            report.review = None;
+        if self.storage_changed || self.storage.as_ref().is_some_and(|s| s.parents.is_none()) {
             report.conflicts.clear();
             report.review_changed = true;
-            report.errors.push((String::new(), super::SCAN_FAILED.into()));
+            let reason = if self.storage_changed { CHANGED } else { super::SCAN_FAILED };
+            report.errors.push((String::new(), reason.into()));
             return None;
         }
         if !report.errors.is_empty()
@@ -711,15 +706,20 @@ impl BackupReceipt {
 // Additional manifest metadata, without changing the public BackupReceipt shape.
 type DirectoryStamp = (u64, u64);
 fn source_directory_stamp(path: &Path) -> Result<DirectoryStamp, String> {
-    let parent = path.parent().ok_or(CHANGED)?;
-    let m = std::fs::symlink_metadata(parent).map_err(|_| CHANGED.to_owned())?;
-    if !m.is_dir() || super::is_symlink_or_reparse(&m) { return Err(CHANGED.into()); }
+    directory_stamp(path.parent().ok_or(CHANGED)?).map_err(|_| CHANGED.to_owned())
+}
+
+fn directory_stamp(dir: &Path) -> std::io::Result<DirectoryStamp> {
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.is_dir() || super::is_symlink_or_reparse(&m) {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
     #[cfg(unix)]
     { use std::os::unix::fs::MetadataExt; Ok((m.dev(), m.ino())) }
     #[cfg(windows)]
     { use std::os::windows::fs::MetadataExt; Ok((m.creation_time(), 0)) }
     #[cfg(not(any(unix, windows)))]
-    { let _ = m; Ok((0, 0)) }
+    { Err(std::io::ErrorKind::Unsupported.into()) }
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1702,6 +1702,47 @@ mod cloud_policy {
             now.decide(Mode::Check, &["slot".into()], &["other".into()]),
             Decision::Refresh
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn w53_real_parent_replacement_requires_a_fresh_storage_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("card");
+        let next = tmp.path().join("replacement");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&next).unwrap();
+        // Use distinct creation times even on coarse Windows filesystems.
+        #[cfg(windows)]
+        {
+            let file = std::fs::OpenOptions::new().access_mode(0x0100)
+                .custom_flags(0x0200_0000).open(&next).unwrap();
+            use std::os::windows::fs::{OpenOptionsExt, FileTimesExt};
+            file.set_times(std::fs::FileTimes::new().set_created(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(123456))).unwrap();
+        }
+        let path = dir.join("slot.sav");
+        let observe = |review: &mut Review| {
+            let row = add(review, "slot", path.to_str().unwrap(), "a", "b", "slot");
+            review.bind_storage("same-outer-root".into());
+            row
+        };
+        let mut original = Review::new(&target(), None, None);
+        let row = observe(&mut original);
+        let mut report = CloudReport { app_id: 7, conflicts: vec![row], ..Default::default() };
+        let first = original.publish(&mut report).unwrap();
+        let mut unchanged = Review::new(&target(), Some(first), report.review.as_ref());
+        observe(&mut unchanged);
+        assert_eq!(unchanged.decide(Mode::Sync, &["slot".into()], &[]), Decision::Apply);
+        let again = unchanged.publish(&mut report).unwrap();
+        std::fs::rename(&dir, tmp.path().join("original")).unwrap();
+        std::fs::rename(&next, &dir).unwrap();
+        let mut swapped = Review::new(&target(), Some(again), report.review.as_ref());
+        observe(&mut swapped);
+        assert_eq!(swapped.decide(Mode::Sync, &["slot".into()], &[]), Decision::Refresh);
+        assert!(swapped.publish(&mut report).is_none());
+        assert!(report.review_changed && report.review.is_none());
+        assert_eq!(report.errors.last().unwrap().1, CHANGED);
     }
 
     #[test]

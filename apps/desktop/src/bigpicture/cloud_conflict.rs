@@ -943,6 +943,7 @@ pub(crate) struct ReviewSession {
     continue_focused: bool,
     pending_source: Option<ConflictAction>,
     source_revision: u64,
+    held_copy: Option<client::CloudReportSource>,
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
     manual_retry_unsent: bool,
@@ -984,6 +985,7 @@ impl ReviewSession {
             continue_focused: false,
             pending_source: None,
             source_revision: 0,
+            held_copy: None,
             manual_copy: None,
             manual_retry: None,
             manual_retry_unsent: false,
@@ -991,6 +993,12 @@ impl ReviewSession {
             family_block: None,
             family_block_reason: None,
         }
+    }
+
+    fn held_copy_current(&self, resolved: Option<&std::path::Path>, drive: DriveLocation) -> bool {
+        self.held_copy.as_ref().is_some_and(|source|
+            source.install_dir() == self.install_dir.as_path() && resolved == Some(source.install_dir())
+                && drive == self.drive && source.still_current())
     }
 
     pub(crate) fn same_receipt(&self, owner: SteamId, app_id: AppId, report: &CloudReport) -> bool {
@@ -1655,6 +1663,9 @@ pub(crate) struct ReviewModal {
     // pass, not a merely open modal or a previous AppID.
     initial_conflict_paint: Option<(u64, u64, crate::builtin::library::InitialCloudConflictKey)>,
     unavailable_hold: Option<client::LaunchScope>,
+    // Retiring a view does not consume its Library ticket. Remember stale
+    // receipt identities weakly so that ticket cannot reopen on a new copy.
+    retired_hold_copies: Vec<std::sync::Weak<()>>,
     // One input pass with no rendered card: drain the old owner's queued
     // input instead of delivering it to the page or a replacement modal.
     retiring_frame: Option<u64>,
@@ -1688,6 +1699,37 @@ impl ReviewModal {
 
     pub(crate) fn close(&mut self) {
         self.session = None;
+    }
+
+    fn forget_held_copy(&mut self, report: &CloudReport) {
+        self.retired_hold_copies.retain(|r| r.strong_count() != 0);
+        if let Some(token) = &report.review {
+            let key = Arc::downgrade(token);
+            if !self.retired_hold_copies.iter().any(|r| r.ptr_eq(&key)) {
+                self.retired_hold_copies.push(key);
+            }
+        }
+    }
+
+    fn retire_changed_copy(&mut self, frame: u64) {
+        if let Some(s) = self.take() {
+            if s.held_launch.is_some() { self.forget_held_copy(&s.report); }
+            self.finish_sync(true, frame);
+        }
+    }
+
+    fn bind_held_copy(&mut self, state: &client::State, scope: client::LaunchScope,
+        dir: &std::path::Path, report: &CloudReport) -> Option<client::CloudReportSource> {
+        let token = Arc::downgrade(report.review.as_ref()?);
+        self.retired_hold_copies.retain(|r| r.strong_count() != 0);
+        if self.retired_hold_copies.iter().any(|r| r.ptr_eq(&token)) { return None; }
+        let source = self.session.as_ref().filter(|s| s.origin == Some(scope) && same_live_report(&s.report, report))
+            .and_then(|s| s.held_copy.clone())
+            .or_else(|| state.cloud_source_for_manual_review(scope.app_id, dir, report).map(|(source, _)| source))
+            .or_else(|| client::CloudReportSource::capture(scope.owner, scope.login_epoch, scope.app_id, dir));
+        let source = source.filter(|source| source.install_dir() == dir && source.still_current());
+        if source.is_none() { self.forget_held_copy(report); }
+        source
     }
 
     /// Same visibility/owner proof at synchronization and at the actual
@@ -1926,8 +1968,12 @@ impl ReviewModal {
 
 /// The visible selection and the installed copy must remain the same.
 fn manual_copy_current(bp: &BigPicture, app: &SteamApp, s: &ReviewSession) -> bool {
+    if let Some(args) = &s.held_launch {
+        return app.demo || s.held_copy_current(resolve_hold_install_dir(app, s.app_id, args).ok().flatten().as_deref(),
+            DriveLocation::for_install(app, &s.install_dir));
+    }
     let Some((source, _, visit)) = s.manual_copy.as_ref() else {
-        return !client::STANDALONE_ARM || app.demo || s.held_launch.is_some();
+        return !client::STANDALONE_ARM || app.demo;
     };
     let dir = if let Some(visit) = visit {
         if *visit != bp.page_since.to_bits() { return false; }
@@ -1937,8 +1983,7 @@ fn manual_copy_current(bp: &BigPicture, app: &SteamApp, s: &ReviewSession) -> bo
         &s.install_dir
     };
     s.install_dir == *dir && source.install_dir() == dir.as_path()
-        && client::CloudReportSource::capture(app.state.steam_id, app.state.launch_epoch, s.app_id, dir)
-            .as_ref() == Some(source)
+        && source.app_id() == s.app_id && source.still_current()
         && DriveLocation::for_install(app, dir) == s.drive
 }
 
@@ -1997,16 +2042,14 @@ pub(crate) fn sync_state(
 
     // Other existing manual entry points (e.g. Settings) must prove the
     // same worker copy before they can display or act on a generic report.
-    if client::STANDALONE_ARM && !app.demo {
-        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
-            s.held_launch.is_none() && s.manual_copy.is_none())
-        {
-            session.manual_copy = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, &session.report)
-                .map(|(source, read)| (source, read, None));
-        }
-        if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, app, s)) {
-            bp.cloud_conflict.close();
-        }
+    if !app.demo && let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
+        s.held_launch.is_none() && s.manual_copy.is_none())
+    {
+        session.manual_copy = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, &session.report)
+            .map(|(source, read)| (source, read, None));
+    }
+    if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, app, s)) {
+        bp.cloud_conflict.retire_changed_copy(frame);
     }
 
     let shared = if live {
@@ -2142,13 +2185,17 @@ pub(crate) fn sync_state(
             if show && let Ok(Some(dir)) = resolve_hold_install_dir(app, scope.app_id, &args) {
                 let drive = DriveLocation::for_install(app, &dir);
                 let report = live_held_report(&app.state, scope, report);
-                let mut session = ReviewSession::open(owner, scope.app_id, dir, report, Some(args), drive, frame);
-                session.login_epoch = epoch;
-                session.origin = Some(scope);
-                session.watch = watch;
-                session.hold_cancel = cancel_wait;
-                session.hold_cancel_rejected = cancel_rejected;
-                bp.cloud_conflict.session = Some(session);
+                let source = if app.demo { None } else { bp.cloud_conflict.bind_held_copy(&app.state, scope, &dir, &report) };
+                if app.demo || source.is_some() {
+                    let mut session = ReviewSession::open(owner, scope.app_id, dir, report, Some(args), drive, frame);
+                    session.held_copy = source;
+                    session.login_epoch = epoch;
+                    session.origin = Some(scope);
+                    session.watch = watch;
+                    session.hold_cancel = cancel_wait;
+                    session.hold_cancel_rejected = cancel_rejected;
+                    bp.cloud_conflict.session = Some(session);
+                }
             }
         }
     }
@@ -2220,14 +2267,25 @@ pub(crate) fn sync_state(
                             bp.cloud_conflict.close();
                         }
                         let report = live_held_report(&app.state, scope, report);
-                        bp.cloud_conflict.sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
-                        if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                            session.origin = Some(scope);
-                            session.login_epoch = epoch;
+                        let source = if app.demo { None } else { bp.cloud_conflict.bind_held_copy(&app.state, scope, &dir, &report) };
+                        if app.demo || source.is_some() {
+                            bp.cloud_conflict.sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
+                            if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                                session.origin = Some(scope);
+                                session.login_epoch = epoch;
+                                session.held_copy = source;
+                            }
+                        } else {
+                            bp.cloud_conflict.retire_changed_copy(frame);
+                            if bp.cloud_conflict.unavailable_hold != Some(scope) {
+                                bp.cloud_conflict.unavailable_hold = Some(scope);
+                                actions.push(extensions::Action::Toast(t!("The selected game installation is unavailable.").into()));
+                            }
                         }
                     }
                     Ok(None) | Err(_) => {
-                        bp.cloud_conflict.close();
+                        bp.cloud_conflict.forget_held_copy(&report);
+                        bp.cloud_conflict.retire_changed_copy(frame);
                         if bp.cloud_conflict.unavailable_hold != Some(scope) {
                             bp.cloud_conflict.unavailable_hold = Some(scope);
                             actions.push(extensions::Action::Toast(t!("The selected game installation is unavailable.").into()));
@@ -2577,7 +2635,8 @@ pub(crate) fn show(
         return;
     }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, f.app, s)) {
-        bp.cloud_conflict.close();
+        bp.cloud_conflict.retire_changed_copy(frame);
+        ui.ctx().request_repaint();
         return;
     }
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog
@@ -2723,7 +2782,7 @@ pub(crate) fn show(
     let cancel_budget = (max_card_h - 2.0 * inner_pad - header_h).max(0.0);
     let (footer_buttons, needed_btn_h, footer_recovery_only) =
         fit_review_footer(ui, &footer_labels, inner_w, s, text_s, steam_skin, footer_budget, cancel_budget);
-    let file_row_h = 34.0 * s;
+    let file_row_h = first_conflict_height(&mut files_ui, &session.report, &session.reading, inner_w, text_s);
     let extra_row_h = 24.0 * s;
     let files_block_pad = 12.0 * s;
     let files_block_h = if ideal_files > 0 {
@@ -3130,10 +3189,7 @@ pub(crate) fn show(
             let current = live && s.owner == f.app.state.steam_id && s.login_epoch == f.app.state.launch_epoch
                 && !s.displaced_by_held_review(&f.app.state);
             if action == ConflictAction::Cancel { return current; }
-            if !manual_copy_current(bp, f.app, s)
-                || s.manual_copy.as_ref().is_some_and(|(source, _, _)| !source.still_current()) {
-                return false;
-            }
+            if !manual_copy_current(bp, f.app, s) { return false; }
             if action == ConflictAction::CheckAgain {
                 // The actual scoped send below may refuse an expired holder;
                 // let that path render the failure rather than silently swallowing it.
@@ -3367,43 +3423,64 @@ fn reading_comparison_cards(
     }
 }
 
+fn paint_conflict_file(ui: &mut Ui, c: &model::CloudConflict, remote: Option<&model::CloudFile>,
+    changed: bool, s: f32, text: Color32, dim: Color32, accent: Color32) -> Rect {
+    ui.vertical(|ui| {
+        if changed {
+            ui.add(egui::Label::new(egui::RichText::new(t!("Updated"))
+                .font(w::font_semibold(14.5 * s)).color(accent)).wrap().selectable(false));
+        }
+        // The display-safe path owns the full width. The backend's raw
+        // object key is never painted; the labelled version values wrap.
+        let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+        ui.add(egui::Label::new(egui::RichText::new(name)
+            .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
+        // The exact current remote row distinguishes known zero from
+        // unavailable size; keep this signed readback inside C54's anchor
+        // and disambiguate colliding rounded sizes when bytes differ.
+        let (cloud, local) = review_file_version_labels(c, remote);
+        let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
+        let paint_version = |ui: &mut Ui, (label, value): (&str, String)| {
+            ui.add(egui::Label::new(egui::RichText::new(label)
+                .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
+            ui.add(egui::Label::new(egui::RichText::new(value)
+                .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
+        };
+        if stack_review_comparison(ui.available_width(), ui.spacing().item_spacing.x, s) {
+            for version in versions { paint_version(ui, version); }
+        } else {
+            ui.columns(2, |columns| {
+                for (column, version) in columns.iter_mut().zip(versions) {
+                    paint_version(column, version);
+                }
+            });
+        }
+    }).response.rect
+}
+
+// Use the same widgets, width, spacing, translations, and both versions as
+// the actual row. This noninteractive child does not paint, scroll, or take
+// an anchor from the real reading surface.
+fn first_conflict_height(ui: &mut Ui, report: &CloudReport, reading: &ReviewReading,
+    width: f32, text_s: f32) -> f32 {
+    let Some(c) = report.conflicts.first() else { return 0.0 };
+    let width = (width - ui.spacing().scroll.allocated_width()).max(1.0).floor();
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, f32::INFINITY));
+    let mut measure = ui.new_child(egui::UiBuilder::new().id_salt("first-cloud-file-measure")
+        .max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)).invisible());
+    let remote = report.files.iter().rev().find(|file| file.name == c.name);
+    paint_conflict_file(&mut measure, c, remote, reading.changed.contains(&c.name), text_s,
+        Color32::PLACEHOLDER, Color32::PLACEHOLDER, Color32::PLACEHOLDER).height().ceil()
+}
+
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut ReviewReading,
     s: f32, text: Color32, dim: Color32, accent: Color32) {
     let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
     let reveal = reading.reveal.take();
     let mut first_visible = None;
     for c in &report.conflicts {
-        let row = ui.vertical(|ui| {
-            if reading.changed.contains(c.name.as_str()) {
-                ui.add(egui::Label::new(egui::RichText::new(t!("Updated"))
-                    .font(w::font_semibold(14.5 * s)).color(accent)).wrap().selectable(false));
-            }
-            // The display-safe path owns the full width. The backend's raw
-            // object key is never painted; the labelled version values wrap.
-            let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
-            ui.add(egui::Label::new(egui::RichText::new(name)
-                .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
-            // The exact current remote row distinguishes known zero from
-            // unavailable size; keep this signed readback inside C54's anchor
-            // and disambiguate colliding rounded sizes when bytes differ.
-            let (cloud, local) = review_file_version_labels(c, remote.get(c.name.as_str()).copied());
-            let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
-            let paint_version = |ui: &mut Ui, (label, value): (&str, String)| {
-                ui.add(egui::Label::new(egui::RichText::new(label)
-                    .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
-                ui.add(egui::Label::new(egui::RichText::new(value)
-                    .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
-            };
-            if stack_review_comparison(ui.available_width(), ui.spacing().item_spacing.x, s) {
-                for version in versions { paint_version(ui, version); }
-            } else {
-                ui.columns(2, |columns| {
-                    for (column, version) in columns.iter_mut().zip(versions) {
-                        paint_version(column, version);
-                    }
-                });
-            }
-        }).response.rect;
+        let row = paint_conflict_file(ui, c, remote.get(c.name.as_str()).copied(),
+            reading.changed.contains(&c.name), s, text, dim, accent);
         if first_visible.is_none() && row.intersect(ui.clip_rect()).is_positive() {
             first_visible = Some(c.name.clone());
         }
@@ -4800,6 +4877,94 @@ mod tests {
             assert!(session.admits_dispatch(ConflictAction::KeepLocalUpload, 1, true, Some(&current)));
             assert_eq!(session.admits_dispatch(ConflictAction::UseCloudWithBackup, 1, true, Some(&current)),
                 !new.insufficient());
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_held_copy_retirement_fences_input_and_refuses_same_receipt_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        std::fs::create_dir(&game).unwrap();
+        let state = client::State::default();
+        let scope = client::LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11,
+            phase: client::LaunchPhase::Cloud };
+        let report = sample_report(true);
+        let mut modal = ReviewModal::default();
+        let source = modal.bind_held_copy(&state, scope, &game, &report).unwrap();
+        let drive = DriveLocation::Internal;
+        let args = client::LaunchArgs::user(String::new());
+        modal.sync_launch_hold(scope.owner, Some((scope.app_id, game.clone(), report.clone(), args, drive)), 10);
+        let s = modal.session.as_mut().unwrap();
+        s.origin = Some(scope);
+        s.login_epoch = scope.login_epoch;
+        s.held_copy = Some(source);
+        assert!(s.held_copy_current(Some(&game), drive));
+        s.click_control(ReviewControl::Action(ConflictAction::KeepLocalUpload), 11);
+        assert_eq!(s.selected_source(), Some(ConflictAction::KeepLocalUpload));
+        s.hold_cancel_rejected = true;
+        assert!(!s.held_copy_current(None, drive), "failed watch still needs the selected install");
+        let replacement = temp.path().join("ready");
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::rename(&game, temp.path().join("retained")).unwrap();
+        std::fs::rename(replacement, &game).unwrap();
+        assert!(!s.held_copy_current(Some(&game), drive));
+        modal.retire_changed_copy(12);
+        assert!(modal.session.is_none() && modal.is_open(), "retirement owns this entire input pass");
+        assert!(modal.bind_held_copy(&state, scope, &game, &report).is_none(), "Library retains the old ticket");
+        assert!(!modal.begin_sync(13) && !modal.is_open());
+        let mut fresh = report;
+        fresh.review = Some(Arc::new(()));
+        assert!(modal.bind_held_copy(&state, scope, &game, &fresh).is_some());
+
+        modal.open_manual(7, 440, game, fresh, drive, 14);
+        modal.retire_changed_copy(15);
+        assert!(modal.session.is_none() && modal.is_open(), "late manual invalidation fences the frame too");
+        assert!(!modal.begin_sync(16) && !modal.is_open());
+    }
+
+    #[test]
+    fn w53_first_cloud_file_reserves_both_versions_or_switches_to_scrolling() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut report = sample_report(true);
+                let original = report.conflicts[0].name.clone();
+                let name = "本地/cloud localized directory/".repeat(8) + "slot.save";
+                for f in &mut report.files { if f.name == original { f.name = name.clone(); } }
+                report.conflicts[0].name = name.clone();
+                let mut reading = ReviewReading::default();
+                reading.changed.insert(name);
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let width = 460.0;
+                        let first = first_conflict_height(ui, &report, &reading, width, scale);
+                        let c = &report.conflicts[0];
+                        let rect = Rect::from_min_size(screen.min, vec2(width, screen.height()));
+                        let mut real = ui.new_child(egui::UiBuilder::new().max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)));
+                        let row = paint_conflict_file(&mut real, c, report.files.iter().find(|f| f.name == c.name),
+                            true, scale, Color32::WHITE, Color32::GRAY, Color32::BLUE);
+                        assert!(first >= row.height() && row.height() > 34.0 * scale);
+                        let gap = 10.0;
+                        let fixed = 100.0;
+                        let short = review_body_scroll(rect, 0.0, fixed + first - 1.0 + gap,
+                            gap, fixed + first, 44.0, false);
+                        let tall = review_body_scroll(rect, 0.0, fixed + first + 2.0 + gap,
+                            gap, fixed + first, 44.0, false);
+                        assert!(short.source_strip.is_some() && tall.source_strip.is_none());
+                    });
+                    let labels = [t!("Cloud saves"), t!("Local saves")];
+                    assert!(labels.iter().all(|label| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == *label && !text.galley.elided))));
+                    textures.finish(&mut out);
+                }
+            });
         }
     }
 
