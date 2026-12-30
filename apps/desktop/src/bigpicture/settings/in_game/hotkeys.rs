@@ -589,6 +589,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     fn synthetic_draft() -> Draft {
         Draft::new(EditScope { owner: crate::app::ScreenshotUiScope::synthetic(1001, 2, Some(3)),
             visit: 4, opened: 5, viewport: egui::ViewportId::ROOT },
@@ -646,14 +647,16 @@ mod tests {
             vec![press(egui::Key::K,true), press(egui::Key::R,false)],
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut d = Draft::new(synthetic_draft().scope,Which::Recent,menu_chords::MenuChords::default(),0);
             let k = serde_json::from_value(serde_json::json!({
                 "key":"M", "shift":true, "ctrl":true, "alt":false
             })).unwrap();
             d.update(Some(k));
             let old = d.value.clone();
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 // Inject already-normalized synthetic input just as the existing capture tests do.
@@ -663,15 +666,17 @@ mod tests {
                 assert_eq!(d.value,old);
                 assert!(d.invalid && d.replacement().is_none());
                 assert!(ConfirmationView::from_draft(&d).confirmed(&d,true,false,true).is_none());
-            }).textures_delta.clear();
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 ctx.input_mut(|i| i.events.push(press(egui::Key::K,false)));
                 capture_edge(ctx,&mut d);
                 assert_eq!(d.replacement().unwrap().get(Which::Recent)
                     .and_then(menu_chords::Chord::recording_symbol),Some('k'));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -746,8 +751,9 @@ mod tests {
             vec![key(egui::Key::Tab, true, false), key(egui::Key::Tab, true, true)],
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
-            first.textures_delta.clear();
+            textures.finish(&mut first);
             let mut output = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
@@ -763,7 +769,7 @@ mod tests {
                 assert!(shown.confirmed(&draft, true, false,
                     confirm_intent(edge, true, competing, true)).is_none());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -778,16 +784,18 @@ mod tests {
             key(egui::Key::Enter, egui::Modifiers::NONE, true),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let initial = synthetic_draft().initial;
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 let mut draft = synthetic_draft();
                 draft.frame = ctx.cumulative_frame_nr();
                 draft.update(None); // reviewed but not yet committed
                 menu_chords::store_draft(ctx,Some(draft));
-            }).textures_delta.clear();
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 // Inject exactly the synthetic repeat that the existing
@@ -815,7 +823,8 @@ mod tests {
                 assert_eq!(draft.initial,initial);
                 menu_chords::store_draft(ctx,None);
                 assert!(menu_chords::modal_fenced(ctx));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -826,8 +835,9 @@ mod tests {
             key, physical_key: None, pressed: true, repeat: false, modifiers,
         };
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut draft = synthetic_draft();
-        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT)],
+        let mut out = ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT)],
             ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
@@ -836,7 +846,8 @@ mod tests {
             assert!(ctx.input(|i| capture_modified(&i.events, i.modifiers)));
             ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
             menu_chords::store_draft(ctx, Some(draft.clone()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let initial = draft.value.clone();
 
         // The user's modifier was already down. Neither the next key nor
@@ -844,7 +855,7 @@ mod tests {
         for events in [vec![key(Key::J, Modifiers::SHIFT)],
             vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::ModifiersChanged(Modifiers::NONE)]]
         {
-            ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 menu_chords::queue_draft_pad(ctx, DraftEdge::Confirm);
@@ -853,9 +864,10 @@ mod tests {
                     (CaptureKeys::Competing, DraftEdge::None, true, false));
                 assert_eq!(draft.value, initial);
                 menu_chords::store_draft(ctx, Some(draft));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
-        ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             let mut draft = menu_chords::draft(ctx).unwrap();
@@ -864,8 +876,9 @@ mod tests {
             let release = release_key(ctx);
             ctx.data_mut(|d| { d.remove::<CaptureRelease>(release); });
             menu_chords::store_draft(ctx, Some(draft));
-        }).textures_delta.clear();
-        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT),
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT),
             key(Key::K, Modifiers::SHIFT)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
@@ -873,21 +886,24 @@ mod tests {
             assert_eq!(capture_edge(ctx, &mut draft),
                 (CaptureKeys::Competing, DraftEdge::None, false, false));
             assert_eq!(draft.value.as_ref().map(menu_chords::Chord::label).as_deref(), Some("Shift+K"));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_hotkey_waiting_release_still_allows_fresh_cancel() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut draft = synthetic_draft();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             draft.frame = ctx.cumulative_frame_nr();
             let release = release_key(ctx);
             ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key {
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key {
             key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
             modifiers: egui::Modifiers::NONE,
         }], ..Default::default() }, |ui| {
@@ -896,7 +912,8 @@ mod tests {
             assert_eq!(capture_edge(ctx, &mut draft),
                 (CaptureKeys::Competing, DraftEdge::Cancel, true, false));
             assert_eq!(draft.value.as_ref(), draft.initial.get(draft.which));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -991,20 +1008,22 @@ mod tests {
             key: k, physical_key: None, pressed: true, repeat, modifiers: shift_ctrl,
         };
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let mut draft = Draft::new(synthetic_draft().scope, Which::Manual,
             menu_chords::MenuChords::default(), 0);
         // 1. Waiting for inherited modifier release blocks pad step/reset/confirm,
         //    while pad B Cancel still cancels cleanly.
-        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(shift_ctrl)], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(shift_ctrl)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             draft.frame = ctx.cumulative_frame_nr();
             let release = release_key(ctx);
             ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
             menu_chords::store_draft(ctx, Some(draft.clone()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         for pad_edge in [DraftEdge::Next, DraftEdge::Previous, DraftEdge::Reset, DraftEdge::Confirm] {
-            ctx.run_ui(RawInput { events: vec![key(Key::R, true)], ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { events: vec![key(Key::R, true)], ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 menu_chords::queue_draft_pad(ctx, pad_edge);
@@ -1013,9 +1032,10 @@ mod tests {
                     (CaptureKeys::Competing, DraftEdge::None, true, false));
                 assert!(active.value.is_none());
                 menu_chords::store_draft(ctx, Some(active));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
-        ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             menu_chords::queue_draft_pad(ctx, DraftEdge::Cancel);
@@ -1023,7 +1043,8 @@ mod tests {
             assert_eq!(capture_edge(ctx, &mut active),
                 (CaptureKeys::Competing, DraftEdge::Cancel, true, false));
             assert!(active.value.is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // 2. Auto-repeating a newly captured recording key keeps ConfirmationFence
         //    blocked until a quiet unmodified frame arrives.

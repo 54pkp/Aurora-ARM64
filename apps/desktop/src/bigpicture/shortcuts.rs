@@ -3202,6 +3202,7 @@ impl<T: PartialEq> ShortcutActionHistory<T> {
 #[cfg(test)]
 mod w27_shortcut_action_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
     fn stamp(scale: f32, action: &'static str) -> ShortcutActionStamp<&'static str> {
@@ -3271,17 +3272,19 @@ mod w27_shortcut_action_tests {
         assert!(!shortcut_manual_scroll(0.0, &input));
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for (time, events, expected) in [
             (1.0, vec![wheel(egui::Vec2::ZERO, TouchPhase::Start)], true),
             (1.02, vec![wheel(vec2(0.0, 4.0), TouchPhase::Move)], true),
             (1.04, vec![], true), // resting finger: no new delta or wheel event
             (1.06, vec![wheel(egui::Vec2::ZERO, TouchPhase::End)], false),
         ] {
-            ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
                 // A nested scroll consumer can already have taken this delta.
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
                 assert_eq!(ui.input(|i| shortcut_manual_scroll(0.0, i)), expected);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -3315,6 +3318,7 @@ mod w27_shortcut_action_tests {
     #[test]
     fn w27_shortcut_actual_focus_hit_cannot_turn_offscreen_a_into_action() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         let original = stamp(1.42, "play");
         bp.focus.current = Some(original.control);
@@ -3330,14 +3334,15 @@ mod w27_shortcut_action_tests {
             (original.clone(), true, true, true, true),
             (original.clone(), false, false, true, false),
         ] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 bp.recording_fresh_a = fresh;
                 bp.focus.begin(ui, None, press);
                 let before = bp.focus.controller_press_on(current.control);
                 let hit = bp.focus.item(ui, current.control, current.rect, current.clip, super::super::focus::Place::Page);
                 if press { assert!(hit.activated, "Focus accepts the A edge even offscreen"); }
                 assert_eq!(visible_shortcut_action(&mut bp, ui, current.clone(), &hit, before, settled, true), expected);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -3992,6 +3997,7 @@ fn take_property_input(ctx: &egui::Context, owner: &PropertyKeyboard) -> Option<
 #[cfg(test)]
 mod property_keyboard_tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use super::super::{Press, osk, pinyin::Pinyin};
 
     fn owner() -> PropertyKeyboard {
@@ -4013,7 +4019,8 @@ mod property_keyboard_tests {
             assert!(!field.matches(&page, visit, Some(who), login, launch));
         }
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |_| {
+        let mut textures = FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {
             for other in [PropertyKeyboard { slot: 3, ..owner() }, PropertyKeyboard { opened: 13, ..owner() }] {
                 let mut edges = vec![(Press::B, false)];
                 route_property_keyboard(&ctx, owner(), &mut edges);
@@ -4021,7 +4028,8 @@ mod property_keyboard_tests {
                 assert!(take_property_input(&ctx, &other).is_none());
                 assert!(take_property_input(&ctx, &field).is_none());
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4090,11 +4098,12 @@ mod property_keyboard_tests {
     #[test]
     fn w52_shortcut_property_retire_clears_old_osk_input_without_canceling_new_owner() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let field = owner();
         let back = field.visit.detail_control("properties", "back-fixture");
         let mut bp = BigPicture::default();
         bp.focus.current = Some(field.visit.property_control(field.slot));
-        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             if ctx.current_pass_index() != 0 { return; }
             let key = keyboard_key(&ctx);
             ctx.data_mut(|d| d.insert_temp(key, field.clone()));
@@ -4111,13 +4120,15 @@ mod property_keyboard_tests {
             let next_input = take_property_input(&ctx, &next).unwrap();
             assert!(next_input.back && !next_input.confirm && !next_input.rt);
             assert!(take_property_input(&ctx, &next).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_shortcut_native_ime_cancel_late_commit_and_exact_same_frame_text() {
         use egui::{Event, ImeEvent, Key, Modifiers};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let field = owner();
         let mut state = osk::OskState::default();
@@ -4151,7 +4162,7 @@ mod property_keyboard_tests {
                     &ui::Theme::default(), 0.0, true, state.caret, state.selected_all);
                 state.selected_all = false;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shape = out.shapes.iter().find_map(|entry| match &entry.shape {
                 egui::Shape::Text(text) if text.galley.job.text == draft => Some((entry.clip_rect, text)),
                 _ => None,
@@ -4164,20 +4175,23 @@ mod property_keyboard_tests {
     #[test]
     fn w52_property_retired_composition_cannot_enter_next_owner_text() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let field = owner();
-        ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Preedit {
             text: "old".into(), active_range_chars: None })], ..Default::default() }, |_| {
             if ctx.current_pass_index() != 0 { return; }
             route_property_ime(&ctx, &field, osk::OskInput::default());
             retire_property_ime(&ctx);
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Commit("late".into())),
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Commit("late".into())),
             egui::Event::Text("fresh".into())], ..Default::default() }, |_| {
             if ctx.current_pass_index() != 0 { return; }
             fence_retired_property_ime(&ctx);
             assert!(ctx.input(|i| !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))));
             assert!(ctx.input(|i| i.events.contains(&egui::Event::Text("fresh".into()))));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4201,6 +4215,7 @@ mod property_keyboard_tests {
     #[test]
     fn w52_shortcut_pad_back_then_escape_cancel_preedit_then_hide_without_submit() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut state = osk::OskState::default();
         state.nav_sounds = false;
@@ -4224,7 +4239,7 @@ mod property_keyboard_tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 if ctx.current_pass_index() != 0 { return; }
                 let mut edges = if escape { vec![] } else {
                     vec![(Press::A, false), (Press::B, false), (Press::Rt, false)]
@@ -4247,7 +4262,8 @@ mod property_keyboard_tests {
                 }
                 assert!(!state.composing());
                 assert_eq!(draft, "fixture");
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 }
@@ -5135,6 +5151,7 @@ pub(super) fn games(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn shortcut_refresh_reveals_a_new_download_without_selecting_it() {
@@ -6003,6 +6020,7 @@ mod tests {
     #[test]
     fn w52_shortcut_preview_marks_long_inactive_values_without_leaking_across_fields() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let long = "Fixture label — anonymous path ".repeat(12);
         for (left, width, scale) in [(17.0, 200.0, 1.0), (65.0, 88.0, 1.5)] {
             let inner = Rect::from_min_size(pos2(left, 30.0), vec2(width, 35.0));
@@ -6016,8 +6034,8 @@ mod tests {
                 paint_shortcut_property_preview(ui.painter(), inner.translate(vec2(0.0, 40.0)),
                     "Short", font, color);
             });
-            // Headless fixture inspects shapes without submitting GPU textures.
-            output.textures_delta.clear();
+            // Apply the texture updates before inspecting the layout shapes.
+            textures.finish(&mut output);
             let text = |value: &str| output.shapes.iter().find_map(|entry| match &entry.shape {
                 egui::Shape::Text(text) if text.galley.job.text == value => Some((entry.clip_rect, text)),
                 _ => None,
@@ -6040,6 +6058,7 @@ mod tests {
         let cover = visit.detail_control("manage", "cover");
         let back = visit.detail_control("manage", "back");
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let clip = Rect::from_min_size(pos2(0.0, 110.0), vec2(300.0, 230.0));
             let cover_rect = shortcut_button_hit_rect(pos2(20.0, 52.0), 132.0 * scale, scale, true);
@@ -6047,7 +6066,7 @@ mod tests {
             bp.focus.current = Some(clear);
             bp.scroller("page").pos = 110.0;
             bp.scroller("page").target = 110.0;
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for failure in [None, Some(false)] {
                     focus_after_manage_cover_clear(&mut bp, ui, Some((cover, cover_rect)), clip, failure);
                     assert_eq!(bp.focus.current, Some(clear));
@@ -6062,18 +6081,20 @@ mod tests {
                 bp.focus.item(ui, cover, cover_rect, clip, super::super::focus::Place::Page);
                 assert!(!bp.focus.end(&[back], back));
                 assert_eq!(bp.focus.current, Some(cover));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_shortcut_cover_breadcrumb_keeps_the_folder_tail_at_narrow_scales() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let parent = PathBuf::from("Fixture").join("SharedLongDirectorySegment".repeat(8)).join("Images");
         let paths = [parent.join("cover-a"), parent.join("cover-b"), PathBuf::from("Fixtures").join("Short")];
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let width = 220.0 - (scale - 1.0) * 90.0;
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for (path, tail) in paths.iter().zip(["cover-a", "cover-b", "Short"]) {
                     let galley = cover_breadcrumb_galley(ui.painter(), path, width, scale);
                     assert!(galley.job.text.ends_with(tail));
@@ -6086,7 +6107,8 @@ mod tests {
                         assert!(galley.job.text.starts_with('…'));
                     }
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
@@ -6096,6 +6118,7 @@ mod tests {
             owner: 7, key: Id::new("fixture"), nonce: 2, login: 3, launch_epoch: 4,
         };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let parent = ShortcutCoverParent {
             ctx: ctx.clone(), visit: visit.clone(), page_epoch: 11, scroll_pos: 42.0, scroll_target: 53.0,
         };
@@ -6113,10 +6136,11 @@ mod tests {
         bp.stack = vec![visit.route("manage")];
         bp.page_focus_epoch = parent.page_epoch;
         bp.shortcut_picker = Some(picker());
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.back(1.0);
             assert!(shortcut_cover_returned_this_frame(ui.ctx()));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!shortcut_cover_returned_this_frame(&ctx));
         assert!(bp.shortcut_picker.is_none());
         assert_eq!(bp.page(), visit.route("manage"));
@@ -6142,6 +6166,7 @@ mod tests {
     #[test]
     fn program_form_focus_and_controller_back_do_not_dismiss_the_whole_form() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.active = true; bp.tab = Tab::Library; bp.stack.clear();
         let mut picker = Picker::new(7, Vec::new(), String::new());
@@ -6154,12 +6179,13 @@ mod tests {
         assert_eq!(draft.focus_id(), create_add_id());
         draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], disambiguated: vec![], instance: 0, revision: 0 });
         picker.create_program = Some(draft); bp.shortcut_picker = Some(picker);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.flash = Some((crate::bigpicture::input::Press::B, ui.input(|i| i.time)));
             assert!(close_picker(&mut bp));
             assert_eq!(bp.focus.current, Some(create_add_id()));
             assert!(bp.shortcut_picker.as_ref().unwrap().create_program.as_ref().unwrap().browser.is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(close_picker(&mut bp));
         assert!(bp.shortcut_picker.is_none());
     }
@@ -6269,6 +6295,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -6288,7 +6315,7 @@ mod tests {
                 apply_shortcut_game_focus_ring(&mut bp, steam_skin, hit.focused && focused_target, bounds, 10.0);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()
