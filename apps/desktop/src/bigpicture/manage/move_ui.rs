@@ -982,13 +982,33 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
     }
 }
 
-/// A Stop review is separate from the preflight review and cannot dispatch MoveGame.
+/// Evidence for the real Stop button drawn in the previous pass.
+#[derive(Clone, Copy)]
+struct StopFooterPaint {
+    frame: u64,
+    layout: MoveReviewLayout,
+    dpr: u32,
+    rect: Rect,
+    clip: Rect,
+    down: Option<super::super::RecordingContactDown>,
+}
+
+impl StopFooterPaint {
+    fn follows(self, old: Self) -> bool {
+        old.frame.checked_add(1) == Some(self.frame)
+            && self.layout == old.layout && self.dpr == old.dpr
+            && self.rect == old.rect && self.clip == old.clip
+    }
+}
+
+/// A Stop review is separate from preflight and cannot dispatch MoveGame.
 pub(super) struct StopMoveReview {
     ticket: MoveTicket,
     phase: MovePhase,
     visit: Visit,
     opened_frame: u64,
     viewport: egui::ViewportId,
+    stop_paint: Option<StopFooterPaint>,
 }
 
 pub(super) enum Review {
@@ -1113,6 +1133,7 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         visit,
         opened_frame: visit.frame,
         viewport: ui.ctx().viewport_id(),
+        stop_paint: None,
     }));
     super::enter_move_cancel(bp, keep);
     bp.manage.review_text_offset = 0.0;
@@ -1153,6 +1174,21 @@ fn stop_confirmed(activated: bool, moved: bool, frame: u64, opened: u64, phase: 
     observed == phase && observed.can_cancel() && fresh_confirmation(activated, moved, frame, opened)
 }
 
+fn stop_footer_contact(
+    current: StopFooterPaint, prior: Option<StopFooterPaint>, eligible: bool,
+    events: &[egui::Event],
+) -> (bool, Option<super::super::RecordingContactDown>, bool) {
+    let continuous = eligible && prior.is_some_and(|old| current.follows(old));
+    let (down, released) = super::super::recording_contact_edges(
+        events, current.rect, prior.and_then(|old| old.down), continuous,
+    );
+    (continuous, down, released)
+}
+
+fn stop_footer_activation(continuous: bool, clicked: Option<bool>, controller: bool, released: bool) -> bool {
+    continuous && clicked.is_some_and(|clicked| if clicked { released } else { controller })
+}
+
 fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, mut review: StopMoveReview) -> f32 {
     use super::super::steam_skin::SpPalette;
     use super::super::steam_ui::modals::zoo;
@@ -1163,9 +1199,10 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     let observed = stoppable_move(bp, ui, f, id)
         .filter(|snapshot| snapshot.ticket == review.ticket)
         .map(|snapshot| snapshot.phase);
-    let viewport = f.view.intersect(ui.clip_rect());
+    let viewport = f.view.intersect(ui.clip_rect()).intersect(ctx.content_rect());
     if ctx.viewport_id() != review.viewport
-        || !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive()
+        || !visit.follows(review.visit) || observed != Some(review.phase)
+        || !viewport.is_finite() || !viewport.is_positive()
     {
         close_stop_review(bp, &review.ticket, false);
         ctx.request_repaint();
@@ -1186,27 +1223,37 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     let stop = t!("Stop move");
     let measure = move_confirm_modal_layout(viewport, s, [0.0; 2], 0.0).1.width().max(1.0);
     let mut rows = Vec::new();
-    let body = if review.phase == MovePhase::CopiedSourceRetained {
+    let reason = if review.phase == MovePhase::CopiedSourceRetained {
         t!("The copy has been published. If stopped, check both libraries before trying again.")
     } else {
         t!("The original files stay in place. The move will clean up its own temporary files when it is safe.")
     };
+    // The consent dialog names the immutable ticket, not the current
+    // picker order/name, a fresh mount, or a different copy of the game.
+    let source = review.ticket.source_path();
+    let destination = review.ticket.selection().destination_requested();
+    let target = source.file_name().map(|folder| destination.join("steamapps/common").join(folder));
+    let target = target.as_deref().unwrap_or(destination);
     for (text, font, color) in [
-        (t!("Stop moving this game?"), w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS),
-        (body, w::font(18.0 * s), SpPalette::GREYNEUTRAL_12),
+        (t!("Stop moving this game?").to_owned(), w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS),
+        (t!("Move from {path}", path = source.display()), w::font(17.5 * s), SpPalette::FIELD_LABEL),
+        (t!("Move to {path}", path = target.display()), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
+        (reason.to_owned(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12),
     ] {
-        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, measure);
+        let mut job = egui::text::LayoutJob::simple(text, font, color, measure);
         job.wrap.break_anywhere = true;
         rows.push((ui.painter().layout_job(job), color));
     }
     let gap = 8.0 * s;
-    let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + gap;
+    let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
+        + rows.len().saturating_sub(1) as f32 * gap;
     let wanted = [
         move_footer_label_width(ui, icons::X, keep, s),
         move_footer_label_width(ui, icons::DRIVES, stop, s),
     ];
     let (card, body, [keep_rect, stop_rect]) = move_confirm_modal_layout(viewport, s, wanted, text_h);
-    let stop_visible = move_footer_label_visible(ui, stop_rect, card, icons::DRIVES, stop, s);
+    let footer_clip = card.intersect(viewport);
+    let stop_visible = move_footer_label_visible(ui, stop_rect, footer_clip, icons::DRIVES, stop, s);
     let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
     if current && !stop_visible && bp.focus.current == Some(stop_id) {
         super::enter_move_cancel(bp, keep_id);
@@ -1219,13 +1266,29 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
 
     let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
     if fresh || !current || scrolling { buttons.disable(); }
-    let back = move_footer_label_visible(ui, keep_rect, card.intersect(viewport), icons::X, keep, s)
+    let back = move_footer_label_visible(ui, keep_rect, footer_clip, icons::X, keep, s)
         .then(|| zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, keep_id, keep_rect, card,
+        &buttons, &mut bp.focus, keep_id, keep_rect, footer_clip,
         Some(icons::X), keep, zoo::ZooButtonState::Idle, false, true, s,
     ));
+    let paint = StopFooterPaint {
+        frame: visit.frame, layout: MoveReviewLayout::new(viewport, s),
+        dpr: ctx.pixels_per_point().to_bits(), rect: stop_rect, clip: footer_clip, down: None,
+    };
+    let (continuous, controller, down, released) = buttons.input(|input| {
+        let (continuous, down, released) = stop_footer_contact(
+            paint, review.stop_paint, !fresh && current && !scrolling && stop_visible, &input.events,
+        );
+        let pointer = input.pointer.primary_down() || input.pointer.primary_released()
+            || input.events.iter().any(|event| matches!(event, egui::Event::Touch { .. }));
+        let repeated_enter = input.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. }));
+        let controller = continuous && !pointer && !repeated_enter
+            && bp.focus.last_dir.is_none() && bp.focus.controller_press_on(stop_id);
+        (continuous, controller, down, released)
+    });
     let confirm = stop_visible.then(|| zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, stop_id, stop_rect, card,
+        &buttons, &mut bp.focus, stop_id, stop_rect, footer_clip,
         Some(icons::DRIVES), stop, zoo::ZooButtonState::Idle, false, true, s,
     ));
     if !current || ctx.will_discard() {
@@ -1233,12 +1296,20 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
         bp.manage.review = Some(Review::Stop(review));
         return f.view.height();
     }
+    let response = confirm.as_ref().and_then(|hit| hit.response.as_ref())
+        .filter(|response| response.enabled() && response.rect == stop_rect
+            && response.interact_rect == stop_rect);
+    // Capture only a real first pass. On a reflow, clip, or scroll, any
+    // earlier down/press is retired; the new geometry cannot consume it.
+    review.stop_paint = (!fresh && !scrolling && response.is_some())
+        .then_some(StopFooterPaint { down, ..paint });
     if !fresh && !scrolling
         && (chrome.dismissed_outside || back.is_some_and(|hit| hit.activated)) {
         close_stop_review(bp, &review.ticket, true);
         ctx.request_repaint();
-    } else if !scrolling && confirm.is_some_and(|hit| hit.response.is_some()
-        && observed.is_some_and(|phase| stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
+    } else if stop_footer_activation(continuous, response.map(egui::Response::clicked), controller, released)
+        && confirm.as_ref().is_some_and(|hit| observed.is_some_and(|phase|
+            stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
     {
         let mut transport_failed = false;
         send_stop_once(&ctx, &review.ticket, review.phase, || {
@@ -1283,6 +1354,77 @@ fn stop_confirmation_requires_a_fresh_activation_in_the_reviewed_cancellable_pha
 
 #[cfg(test)]
 #[test]
+fn m25j_stop_footer_retires_pre_reflow_contact_and_rearms_only_a_fresh_one() {
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+    let footer = Rect::from_min_size(pos2(500.0, 402.0), vec2(160.0, 56.0));
+    let mock = StopFooterPaint {
+        frame: 20, layout: MoveReviewLayout::new(viewport, 1.0),
+        dpr: 1.0_f32.to_bits(), rect: footer, clip: viewport, down: None,
+    };
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: footer.center(), button: egui::PointerButton::Primary, pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let touch = |id, phase| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase,
+        pos: footer.center(), force: None,
+    };
+    for (start, end, foreign) in [
+        (pointer(true), pointer(false), Some(egui::Event::WindowFocused(false))),
+        (touch(11, egui::TouchPhase::Start), touch(11, egui::TouchPhase::End),
+            Some(touch(12, egui::TouchPhase::End))),
+    ] {
+        let frame21 = StopFooterPaint { frame: 21, ..mock };
+        let (continuous, down, released) =
+            stop_footer_contact(frame21, Some(mock), true, std::slice::from_ref(&start));
+        assert!(continuous && down.is_some() && !released);
+        let recorded = StopFooterPaint { down, ..frame21 };
+        let frame22 = StopFooterPaint { frame: 22, ..mock };
+        let (continuous, _, released) =
+            stop_footer_contact(frame22, Some(recorded), true, std::slice::from_ref(&end));
+        assert!(stop_footer_activation(continuous, Some(true), false, released));
+        let forged = foreign.unwrap();
+        let (continuous, _, released) =
+            stop_footer_contact(frame22, Some(recorded), true, &[forged, end.clone()]);
+        assert!(!stop_footer_activation(continuous, Some(true), false, released));
+
+        let scaled = StopFooterPaint {
+            layout: MoveReviewLayout::new(viewport, 1.5), ..frame22
+        };
+        for variant in [
+            scaled,
+            StopFooterPaint { frame: 23, ..frame22 },
+            StopFooterPaint { dpr: 2.0_f32.to_bits(), ..frame22 },
+            StopFooterPaint { rect: footer.translate(vec2(1.0, 0.0)), ..frame22 },
+            StopFooterPaint { clip: viewport.shrink(1.0), ..frame22 },
+        ] {
+            let (continuous, _, released) =
+                stop_footer_contact(variant, Some(recorded), true, std::slice::from_ref(&end));
+            assert!(!stop_footer_activation(continuous, Some(true), true, released));
+        }
+        let (continuous, down, released) =
+            stop_footer_contact(frame22, Some(recorded), false, std::slice::from_ref(&end));
+        assert!(!continuous && down.is_none() && !released, "scroll or clipped footer retires contact");
+
+        let (continuous, down, released) =
+            stop_footer_contact(scaled, Some(recorded), true, std::slice::from_ref(&end));
+        assert!(!continuous && down.is_none() && !released);
+        let new_down_frame = StopFooterPaint { frame: 23, ..scaled };
+        let (continuous, down, released) =
+            stop_footer_contact(new_down_frame, Some(scaled), true, &[start]);
+        assert!(continuous && down.is_some() && !released);
+        let new_release_frame = StopFooterPaint { frame: 24, ..scaled };
+        let (continuous, _, released) = stop_footer_contact(
+            new_release_frame, Some(StopFooterPaint { down, ..new_down_frame }), true, &[end],
+        );
+        assert!(stop_footer_activation(continuous, Some(true), false, released));
+        assert!(stop_footer_activation(continuous, Some(false), true, false));
+        assert!(!stop_footer_activation(continuous, None, true, true));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_phase() {
     use MovePhase::{CopiedSourceRetained, Copying};
 
@@ -1305,6 +1447,8 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     let ticket = MoveTicket::new(10, 3, 42, 9, selection.clone(), &source);
     let replacement = MoveTicket::new(10, 3, 42, 10, selection.clone(), &source);
     let relogin = MoveTicket::new(10, 4, 42, 9, selection, &source);
+    let remount = Selection::selected(volume("/fixture/source", 10), volume("/fixture/target", 21)).unwrap();
+    let same_path_remount = MoveTicket::new(10, 3, 42, 9, remount, &source);
     assert_eq!(stop_return_focus(&ticket, true), Some(stop_row_id(&ticket)));
     assert_eq!(stop_return_focus(&ticket, false), None);
     assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&replacement, true));
@@ -1313,11 +1457,12 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     let next = Visit { frame: 6, ..opened };
     let review = StopMoveReview {
         ticket: ticket.clone(), phase: Copying, visit: opened,
-        opened_frame: opened.frame, viewport: egui::ViewportId::ROOT,
+        opened_frame: opened.frame, viewport: egui::ViewportId::ROOT, stop_paint: None,
     };
     assert!(stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&ticket)));
     assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, None));
     assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&replacement)));
+    assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&same_path_remount)));
     assert!(!stop_return_current(&review, next, egui::ViewportId::from_hash_of("different"), Some(&ticket)));
     assert!(!stop_return_current(&review, Visit { frame: 7, ..next }, egui::ViewportId::ROOT, Some(&ticket)));
 
