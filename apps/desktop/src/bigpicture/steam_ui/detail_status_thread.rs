@@ -224,6 +224,19 @@ fn restored_scroll(mut original: Scroller, original_scale: f32, scale: Option<f3
     original
 }
 
+// Authorization to return to the saved feed is distinct from authorization
+// to focus a particular comment thread. A changed or vanished source keeps
+// only inert view coordinates for this exact visit, never its gestures.
+fn parent_view(parent: Option<(Scroller, f32)>, scale: Option<f32>, opener: Option<Id>, tab: Id) -> (Scroller, Id) {
+    let Some((scroll, original_scale)) = parent else { return (Scroller::default(), tab); };
+    let saved = restored_scroll(scroll, original_scale, scale);
+    if let Some(id) = opener { return (saved, id); }
+    let mut position = Scroller::default();
+    position.pos = saved.pos;
+    position.target = saved.target;
+    (position, tab)
+}
+
 fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> bool {
     let mut seen: HashSet<_> = rows.iter().map(|row| row.id).collect();
     rows.len() == seen.len() && next.iter().all(|row| row.id != 0 && seen.insert(row.id))
@@ -401,13 +414,12 @@ impl Reader {
     }
 
     fn restore(&self, bp: &mut BigPicture, app: &SteamApp, scale: Option<f32>) -> Id {
-        if self.origin.same_page(bp, app) && current_source(self, app) {
-            *bp.scroller("page") = restored_scroll(self.parent_scroll, self.scale, scale);
-            self.origin.focus()
-        } else {
-            *bp.scroller("page") = Scroller::default();
-            bp.steam_detail_tab.id()
-        }
+        let same = self.origin.same_page(bp, app);
+        let opener = (same && current_source(self, app)).then(|| self.origin.focus());
+        let (scroll, focus) = parent_view(same.then_some((self.parent_scroll, self.scale)),
+            scale, opener, bp.steam_detail_tab.id());
+        *bp.scroller("page") = scroll;
+        focus
     }
 }
 
@@ -834,6 +846,25 @@ mod tests {
         assert_eq!((scaled.pos, scaled.target), (264.0, 270.0));
         let unknown = restored_scroll(scroll, 1.0, Some(f32::NAN));
         assert_eq!((unknown.pos, unknown.target), (176.0, 180.0));
+    }
+
+    #[test]
+    fn m27y_detail_thread_refresh_preserves_only_same_visit_position_and_clamps_new_extent() {
+        let opener = Id::new("synthetic-comments");
+        let tab = DetailTab::Activity.id();
+        let mut parent = Scroller::default();
+        parent.pos = 640.0;
+        parent.target = 680.0;
+        for scale in [1.0, 1.5] {
+            let (same, focus) = parent_view(Some((parent, 1.0)), Some(scale), Some(opener), tab);
+            assert_eq!((focus, same.pos, same.target), (opener, 640.0 * scale, 680.0 * scale));
+            let (mut fresh, focus) = parent_view(Some((parent, 1.0)), Some(scale), None, tab);
+            assert_eq!((focus, fresh.pos, fresh.target), (tab, same.pos, same.target));
+            fresh.clamp(740.0 * scale, 320.0 * scale);
+            assert_eq!((fresh.pos, fresh.target), (420.0 * scale, 420.0 * scale));
+            let (other, focus) = parent_view(None, Some(scale), Some(opener), tab);
+            assert_eq!((focus, other.pos, other.target), (tab, 0.0, 0.0));
+        }
     }
 
     #[test]
