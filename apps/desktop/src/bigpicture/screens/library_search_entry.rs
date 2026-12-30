@@ -249,6 +249,8 @@ struct SearchIme {
     frame: Option<u64>,
     owned: bool,
     preediting: bool,
+    back_frame: Option<u64>,
+    needs_new_preedit: bool,
     retired: bool,
     retired_boundary: bool,
     fenced: bool,
@@ -256,6 +258,43 @@ struct SearchIme {
 }
 
 impl SearchIme {
+    /// The host processes a gamepad B before this page consumes platform IME events.
+    /// Claim only this exact editor; an ordinary second B must still run normal Back.
+    fn cancel_candidate_on_back(&mut self, scope: SearchImeScope, frame: u64, new_preedit: bool) -> bool {
+        if self.scope != Some(scope) || !self.owned {
+            return false;
+        }
+        if self.back_frame == Some(frame) {
+            return true;
+        }
+        if !self.preediting && !new_preedit {
+            return false;
+        }
+        self.retire_candidate();
+        self.frame = Some(frame);
+        self.back_frame = Some(frame);
+        // take() discards this physical frame, including a simultaneous terminal/A.
+        self.fenced = true;
+        true
+    }
+
+    fn retire_candidate(&mut self) {
+        self.needs_new_preedit = true;
+        self.preediting = false;
+        self.retired = true;
+        self.retired_boundary = false;
+    }
+
+    fn leave_tab(&mut self) {
+        // A forced Hidden fallback may interrupt live preedit. A direct late
+        // commit on the first paint of a different tab is not a new editor edge.
+        if self.preediting {
+            self.retire_candidate();
+            self.fenced = true;
+        }
+        self.owned = false;
+    }
+
     fn take(
         &mut self,
         scope: SearchImeScope,
@@ -279,7 +318,14 @@ impl SearchIme {
             }
             // Layout passes can revisit the same raw events. Never commit twice.
             events.retain(|event| {
-                if matches!(event, Event::Ime(_)) {
+                if let Event::Ime(ime) = event {
+                    if self.needs_new_preedit {
+                        // The cancelled physical batch can itself contain the final
+                        // commit. Remember the boundary, never the text. More terminal
+                        // echoes are not positive evidence of a new candidate.
+                        self.retired_boundary |= matches!(ime, ImeEvent::Commit(_) | ImeEvent::Disabled)
+                            || matches!(ime, ImeEvent::Preedit { text, .. } if text.is_empty());
+                    }
                     self.fenced = true;
                     false
                 } else {
@@ -322,13 +368,18 @@ impl SearchIme {
                     retire_boundary |= focused && text.is_empty();
                 }
                 ImeEvent::Commit(text) => {
-                    if current && !self.retired {
+                    let renewed = self.needs_new_preedit && can_start_fresh && self.preediting;
+                    if current && (!self.retired || renewed) {
                         committed.extend(text.chars().filter(|ch| {
                             !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}')
                         }));
                     }
                     self.preediting = false;
-                    rearm_after_frame |= focused;
+                    if self.needs_new_preedit {
+                        retire_boundary |= focused;
+                    } else {
+                        rearm_after_frame |= focused;
+                    }
                 }
                 ImeEvent::DeleteSurrounding { .. } => {}
                 _ => {
@@ -342,6 +393,7 @@ impl SearchIme {
         // even when the platform splits them across frames. After retirement
         // drain the old terminal batch, or see fresh preedit after a marker.
         if rearm_after_frame {
+            self.needs_new_preedit = false;
             self.retired = false;
             self.retired_boundary = false;
         } else if self.retired {
@@ -2181,6 +2233,84 @@ mod card_activation_tests {
         }
     }
 
+    #[test]
+    fn m21_search_candidate_back_owns_one_frame_and_discards_late_commit() {
+        use egui::{Event, ImeEvent};
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+        for (language, candidate) in [("schinese", "\u{4f60}"), ("japanese", "\u{306b}"), ("french", "e\u{301}")] {
+            let scope = SearchImeScope { visit: 5, account: 42, session: (1, 2), language, edit_epoch: 3 };
+            let mut ime = SearchIme::default();
+            ime.take(scope, 0, true, &mut vec![]);
+            assert!(!ime.cancel_candidate_on_back(scope, 1, false));
+            assert!(ime.take(scope, 1, true, &mut vec![preedit()]).1);
+            for foreign in [SearchImeScope { visit: 6, ..scope }, SearchImeScope { edit_epoch: 4, ..scope },
+                SearchImeScope { account: 43, ..scope }, SearchImeScope { session: (1, 3), ..scope }] {
+                assert!(!ime.cancel_candidate_on_back(foreign, 2, false));
+            }
+            assert!(ime.cancel_candidate_on_back(scope, 2, false));
+            let terminal = || Event::Ime(ImeEvent::Commit(candidate.into()));
+            assert_eq!(ime.take(scope, 2, true, &mut vec![terminal()]), (String::new(), true));
+            assert!(ime.cancel_candidate_on_back(scope, 2, false)); // repeated layout pass
+            assert!(!ime.cancel_candidate_on_back(scope, 3, false)); // ordinary next B
+            assert_eq!(ime.take(scope, 3, true, &mut vec![terminal()]), (String::new(), true));
+            assert_eq!(ime.take(scope, 4, true, &mut vec![terminal()]), (String::new(), true)); // another late echo
+            assert_eq!(ime.take(scope, 5, true, &mut vec![preedit(), terminal()]), (candidate.into(), true));
+        }
+    }
+
+    #[test]
+    fn m21_search_same_query_tab_switch_rejects_unwitnessed_or_retired_commit() {
+        use egui::{Event, ImeEvent};
+        let scope = SearchImeScope { visit: 9, account: 42, session: (1, 2), language: "schinese", edit_epoch: 7 };
+        let mut ime = SearchIme::default();
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+        let terminal = || Event::Ime(ImeEvent::Commit("\u{4f60}".into()));
+        ime.take(scope, 1, true, &mut vec![]);
+        // All -> Library -> All; the literal, account, visit and epoch are identical.
+        for frame in [2, 3] {
+            ime.leave_tab();
+            assert_eq!(ime.take(scope, frame, true, &mut vec![terminal()]), (String::new(), true));
+        }
+        assert!(ime.take(scope, 4, true, &mut vec![preedit()]).1);
+        ime.leave_tab(); // forced fallback from a disappearing Hidden column
+        assert_eq!(ime.take(scope, 5, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(scope, 6, true, &mut vec![terminal()]), (String::new(), true));
+        assert!(ime.take(scope, 7, true, &mut vec![preedit()]).1);
+        assert_eq!(ime.take(scope, 8, true, &mut vec![terminal()]), ("\u{4f60}".into(), true));
+        assert!(ime.take(scope, 9, true, &mut vec![]).1); // delayed footer A cannot open a row
+        assert!(!ime.take(scope, 10, true, &mut vec![]).1);
+        assert!(ime.cancel_candidate_on_back(scope, 11, true)); // B with first preedit batch
+        assert_eq!(ime.take(scope, 11, true, &mut vec![preedit(), terminal()]), (String::new(), true));
+    }
+
+    #[test]
+    fn m21_search_shoulder_same_word_does_not_transfer_touch_to_new_column_or_row() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let visit = visit();
+        let lib = FocusAnchor::Row(visit.key(Source::Library, 42));
+        let store = FocusAnchor::Row(visit.key(Source::Store, 42)); // equal title and numeric app
+        let rect = Rect::from_min_size(pos2(1.0, 1.0), vec2(96.0, 40.0));
+        let pos = rect.center();
+        let touch = |phase| Event::Touch { device_id: TouchDeviceId(3), id: TouchId(7), phase, pos, force: None };
+        let (down, _) = card_contact(&[touch(TouchPhase::Start)], rect, None);
+        assert!(down.is_some());
+        let previous = SearchCardPaint { frame: 8, visit: 2, tab: SearchTab::All, clip: rect,
+            scale: 1.42f32.to_bits(), pad_tap: None,
+            cards: vec![PaintedCard { anchor: lib.into(), rect, contact: down, focused_since: None }] };
+        let following = |tab| SearchCardPaint { frame: 9, tab, cards: Vec::new(), ..previous.clone() };
+        let accepts_release = |next: SearchTab, row: FocusAnchor| {
+            let contact = previous.continuous_with(&following(next)).then(|| previous.shown(row, rect))
+                .flatten().and_then(|old| old.contact);
+            card_contact(&[touch(TouchPhase::End)], rect, contact).1
+        };
+        let tabs = SearchTab::visible("same", 0);
+        assert!(accepts_release(SearchTab::All, lib));
+        assert!(!accepts_release(SearchTab::All, store)); // late different source arrived at same rect
+        for dest in [SearchTab::All.shoulder(false, true, tabs), SearchTab::All.shoulder(true, false, tabs)] {
+            assert!(!accepts_release(dest.unwrap(), lib)); // neither RB nor LB inherits the outgoing touch
+        }
+    }
+
     fn visit() -> Visit {
         let mut visit = Visit::default();
         visit.sync(Owner {
@@ -2681,6 +2811,40 @@ pub(in crate::bigpicture::screens) struct Entry {
     prepared_edit_epoch: u64,
 }
 
+impl BigPicture {
+    pub(in crate::bigpicture) fn take_native_search_candidate_back(
+        &mut self, ctx: &egui::Context, app: &crate::app::SteamApp,
+    ) -> bool {
+        if self.page() != Page::Search || !self.active || self.in_game() || self.osk_open()
+            || self.guide_chord_sheet || self.launch_modal_owns_input() || self.is_lock_screen_active()
+            || self.shortcut_picker.is_some() || ctx.viewport_id() != egui::ViewportId::ROOT
+            || !crate::bigpicture::handoff::focused(ctx)
+        {
+            return false;
+        }
+        let scope = SearchImeScope {
+            visit: self.page_focus_epoch, account: app.state.steam_id,
+            session: (app.state.launch_epoch, app.qam_identity_epochs().0),
+            language: i18n::language().steam_name(), edit_epoch: self.query_changed.to_bits(),
+        };
+        let frame = ctx.cumulative_frame_nr();
+        let preedit = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty())));
+        let claimed = ctx.data_mut(|d| {
+            let Some(mut ext) = d.get_temp::<SearchTabExt>(ext_key()) else { return false };
+            if !ext.ime.cancel_candidate_on_back(scope, frame, preedit) { return false }
+            d.insert_temp(ext_key(), ext);
+            true
+        });
+        if claimed {
+            // Do not leave the physical/footer editor fenced forever if the
+            // compositor never supplies a Disabled event after this button.
+            self.editor_footer_ime.composing = false;
+        }
+        claimed
+    }
+}
+
 impl Entry {
     /// Called before the existing field: returning from a native result should
     /// not reopen the editor and replace the stack-restored result focus.
@@ -2874,6 +3038,7 @@ impl Entry {
         let tabs = SearchTab::visible(&query, hidden_hits.len());
         let forced_switch = !tabs.contains(&self.ext.tab);
         if forced_switch {
+            self.ext.ime.leave_tab();
             self.ext.tab = SearchTab::All;
             self.ext.grid_focus = None;
             self.visit.scope = Scope::All;
@@ -3162,6 +3327,7 @@ impl Entry {
         let outgoing = switched && transition.as_ref().is_some_and(BodyPaint::is_start);
         let painted_tab = friend_body_tab(self.ext.tab, next_tab, outgoing);
         if switched {
+            self.ext.ime.leave_tab();
             with_store(f.app, f.actions, |st, _| st.cancel_native_search_next());
             self.visit.cancel_native_store_next();
             self.ext.continuation_focus = None;
