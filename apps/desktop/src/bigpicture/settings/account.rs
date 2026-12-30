@@ -621,7 +621,10 @@ pub(super) fn local_interface_rows(bp: &BigPicture, f: &Frame, saved_scroll_spee
             t!("UI navigation sounds"),
             t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
             f.app.prefs.ui_nav_sounds,
-            act(|_, f, _| f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds),
+            act(|_, f, ctx| {
+                f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
+                crate::bigpicture::nav_sound::publish_ui_sounds_preference(ctx, f.app.prefs.ui_nav_sounds);
+            }),
         ),
         interface_language_row(false),
         choice(

@@ -219,17 +219,46 @@ pub(crate) fn is_tls_clock_skew_error(err_msg: &str) -> bool {
     false
 }
 
+/// Minimum interval before a read-only clock diagnostic refreshes on the same wake.
+pub(crate) const CLOCK_READBACK_REFRESH_AFTER: Duration = Duration::from_secs(15);
+
+/// Maximum age of a read-only clock diagnostic proof (shared or private).
+pub(crate) const CLOCK_READBACK_MAX_AGE: Duration = Duration::from_secs(20);
+
+/// Maximum duration a single local `timedatectl` probe may take to count as fresh.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const CLOCK_READBACK_READ_WINDOW: Duration = Duration::from_secs(4);
+
+/// Read-only clock diagnostic measurement carrying its internal generation
+/// and actual sampling start time so same-value refreshes remain distinct from
+/// pre-step readings and expire cleanly after [`CLOCK_READBACK_MAX_AGE`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClockReadbackWitness {
+    pub(crate) generation: u64,
+    pub(crate) sampled_at: std::time::Instant,
+    pub(crate) value: (bool, String),
+}
+
+impl ClockReadbackWitness {
+    pub(crate) fn fresh_at(&self, now: std::time::Instant) -> bool {
+        now.checked_duration_since(self.sampled_at)
+            .is_some_and(|age| age < CLOCK_READBACK_MAX_AGE)
+    }
+
+    pub(crate) fn stamp(&self) -> (u64, std::time::Instant) {
+        (self.generation, self.sampled_at)
+    }
+}
+
 // Read-only clock diagnostics have their own generation: a real time correction
 // is not a suspend, and must not synthesize a game/network/pad wake.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) mod wake_readback {
-    use std::time::{Duration, Instant};
-
-    const REFRESH_AFTER: Duration = Duration::from_secs(15);
-    // Let the existing bounded worker refresh without flickering the value
-    // on every request, but do not cache a healthy service or zone forever.
-    const MAX_AGE: Duration = Duration::from_secs(20);
-    const READ_WINDOW: Duration = Duration::from_secs(4);
+    use super::{
+        CLOCK_READBACK_MAX_AGE as MAX_AGE, CLOCK_READBACK_READ_WINDOW as READ_WINDOW,
+        CLOCK_READBACK_REFRESH_AFTER as REFRESH_AFTER, ClockReadbackWitness,
+    };
+    use std::time::Instant;
 
     #[derive(Default)]
     struct Cache {
@@ -268,17 +297,25 @@ pub(crate) mod wake_readback {
             Some(self.generation)
         }
 
-        fn request_snapshot(&mut self, wake_epoch: u64, now: Instant) -> Option<(bool, String)> {
+        fn request_witness(&mut self, wake_epoch: u64, now: Instant) -> Option<ClockReadbackWitness> {
             self.requested = true;
-            let fresh = self
-                .completed_at
-                .and_then(|at| now.checked_duration_since(at))
-                .is_some_and(|age| age < MAX_AGE);
-            if self.wake_epoch == wake_epoch && fresh {
-                self.snapshot.clone()
+            let sampled_at = self.completed_at.filter(|at| {
+                now.checked_duration_since(*at)
+                    .is_some_and(|age| age < MAX_AGE)
+            })?;
+            if self.wake_epoch == wake_epoch {
+                self.snapshot.clone().map(|value| ClockReadbackWitness {
+                    generation: self.generation,
+                    sampled_at,
+                    value,
+                })
             } else {
                 None
             }
+        }
+
+        fn request_snapshot(&mut self, wake_epoch: u64, now: Instant) -> Option<(bool, String)> {
+            self.request_witness(wake_epoch, now).map(|witness| witness.value)
         }
 
         // Only the newest generation may publish. Coalesce any intervening
@@ -315,7 +352,14 @@ pub(crate) mod wake_readback {
     /// the existing observation path; unmeasured or stale data stays unknown.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn cached_snapshot() -> Option<(bool, String)> {
-        cache().try_lock().ok()?.request_snapshot(
+        cached_witness().map(|witness| witness.value)
+    }
+
+    /// Diagnostic-only witness retaining internal generation and actual
+    /// sampling start time without changing the read-only snapshot projection.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn cached_witness() -> Option<ClockReadbackWitness> {
+        cache().try_lock().ok()?.request_witness(
             crate::odin_resume::recovery::global_wake_epoch(),
             Instant::now(),
         )
@@ -411,6 +455,7 @@ pub(crate) mod wake_readback {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Duration;
 
         #[test]
         fn stale_result_cannot_replace_latest_wake_or_clock_step() {
@@ -472,9 +517,32 @@ pub(crate) mod wake_readback {
             assert_eq!(c.request_snapshot(0, t + READ_WINDOW), None);
             let next_t = t + READ_WINDOW + REFRESH_AFTER;
             let next = c.poll(0, false, next_t).unwrap();
-            c.finish(next, Some((true, "Asia/Kathmandu".into())), next_t + Duration::from_secs(2));
-            assert!(c.request_snapshot(0, next_t + MAX_AGE - Duration::from_millis(1)).is_some());
+            c.finish(next, Some((true, "Asia/Kathmandu".into())), next_t + std::time::Duration::from_secs(2));
+            assert!(c.request_snapshot(0, next_t + MAX_AGE - std::time::Duration::from_millis(1)).is_some());
             assert_eq!(c.request_snapshot(0, next_t + MAX_AGE), None);
+        }
+
+        #[test]
+        fn witness_distinguishes_same_value_post_step_and_refresh_until_expiry() {
+            let t0 = Instant::now();
+            let mut c = Cache::default();
+            let t1 = t0 + std::time::Duration::from_secs(1);
+            let first = c.poll(8, false, t0).unwrap();
+            assert_eq!(c.finish(first, Some((true, "Etc/UTC".into())), t0), None);
+            let before = c.request_witness(8, t0).unwrap();
+            assert_eq!(before.value, (true, "Etc/UTC".into()));
+            assert_eq!(before.sampled_at, t0);
+
+            let stepped = c.poll(8, true, t1).unwrap();
+            assert_eq!(c.request_witness(8, t1), None);
+            assert_eq!(c.finish(stepped, Some((true, "Etc/UTC".into())), t1), None);
+            let after = c.request_witness(8, t1).unwrap();
+            assert_eq!(after.value, before.value);
+            assert_ne!(after.generation, before.generation);
+            assert_eq!(after.sampled_at, t1);
+            assert!(after.fresh_at(t1 + MAX_AGE - std::time::Duration::from_millis(1)));
+            assert!(!after.fresh_at(t1 + MAX_AGE));
+            assert_eq!(c.request_witness(8, t1 + MAX_AGE), None);
         }
 
         #[test]

@@ -219,6 +219,58 @@ fn policy_revision_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::new(("w40-nav-policy-revision", viewport))
 }
 
+fn ui_sounds_pref_id() -> egui::Id {
+    egui::Id::unique("m29ye-ui-sounds-pref-enabled")
+}
+
+fn ui_sounds_pref_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(ui_sounds_pref_id())).unwrap_or(true)
+}
+
+/// Publish a persisted global UI-sound preference change. Never call on local
+/// mute, discarded paint, or failed save; never cancels TTS or other outputs.
+pub(in crate::bigpicture) fn publish_ui_sounds_preference(ctx: &egui::Context, enabled: bool) {
+    #[cfg(test)]
+    let mailbox = (!CAPTURED_CUES.with(|slot| slot.borrow().is_some())).then(|| shared_mailbox());
+    #[cfg(not(test))]
+    let mailbox = Some(shared_mailbox());
+    publish_ui_sounds_preference_on(ctx, enabled, mailbox);
+}
+
+fn publish_ui_sounds_preference_on(ctx: &egui::Context, enabled: bool, mailbox: Option<&Mailbox>) {
+    let prev = ctx.data_mut(|d| {
+        let id = ui_sounds_pref_id();
+        let prev = d.get_temp::<bool>(id).unwrap_or(true);
+        d.insert_temp(id, enabled);
+        prev
+    });
+    if !enabled || prev != enabled {
+        let viewport = ctx.viewport_id();
+        let epoch_id = input_epoch_id(viewport);
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if let Some(epoch) = d.get_temp::<InputEpoch>(epoch_id) {
+                epoch.revoke();
+            }
+            if viewport == egui::ViewportId::ROOT {
+                let id = retained_feedback_id();
+                if let Some(mut state) = d.get_temp::<RetainedFeedback>(id)
+                    && state.frame == frame
+                {
+                    state.cues.clear();
+                    d.insert_temp(id, state);
+                }
+            }
+        });
+        if !enabled {
+            clear_input_policy(ctx);
+        }
+    }
+    if let Some(mailbox) = mailbox {
+        mailbox.observe_ui_sounds_preference(enabled);
+    }
+}
+
 /// This web editor has actually left its input owner. Keep any already
 /// accepted terminal cue, but do not let a stale controller snapshot, generic
 /// focus restore or a nested painter emit a second cue in the same frame.
@@ -268,7 +320,7 @@ fn set_input_policy_observing_master(
     observe_master: impl FnOnce(PlaybackPolicy) -> u64,
 ) -> PlaybackPolicy {
     let first_pass = ctx.current_pass_index() == 0;
-    if !first_pass || input_muted(ctx) || handoff_retired(ctx) {
+    if !first_pass || input_muted(ctx) || handoff_retired(ctx) || !ui_sounds_pref_enabled(ctx) {
         // A local denial cannot grant or revoke global authority on its own,
         // but a fresh system veto still stops cues from other owners.
         if first_pass && master_blocks(policy) {
@@ -442,7 +494,7 @@ pub(super) fn finish_reader_feedback(ctx: &egui::Context, focused: bool, speech_
         data.insert_temp(id, state);
         Some(cues)
     });
-    if focused && !speech_claimed && let Some(cues) = cues {
+    if focused && !speech_claimed && ui_sounds_pref_enabled(ctx) && let Some(cues) = cues {
         let now = Instant::now();
         let mut focus = None;
         let mut action = None;
@@ -667,19 +719,21 @@ fn observe_master_policy(policy: PlaybackPolicy) -> u64 {
 }
 
 /// Publish cached system audio readback, never query a backend on the UI
-/// thread. The Odin path already tracks the observed default-output route.
+/// thread. The Odin path tracks the confirmed current playback endpoint only.
 pub(super) fn observe_system_audio(status: &super::system::SystemStatus) {
     #[cfg(all(target_os = "linux", not(test)))]
     {
         #[cfg(target_arch = "aarch64")]
-        let (output_generation, switching) =
-            (Some(status.controls.qam_output_generation()), status.controls.switching);
+        let (output_route, route_unknown) = {
+            let route = status.controls.nav_output_route();
+            (route, route.is_none() || status.controls.switching)
+        };
         #[cfg(not(target_arch = "aarch64"))]
-        let (output_generation, switching) = (None, false);
+        let (output_route, route_unknown) = (None, false);
 
         shared_mailbox().observe_audio_readback(
-            output_generation,
-            switching || status.volume_muted || status.volume_percent == Some(0),
+            output_route,
+            route_unknown || status.volume_muted || status.volume_percent == Some(0),
         );
     }
     #[cfg(any(not(target_os = "linux"), test))]
@@ -714,31 +768,76 @@ fn master_blocks(policy: PlaybackPolicy) -> bool {
     policy.do_not_disturb || policy.system_muted || matches!(policy.volume_percent, Some(0))
 }
 
-/// Exponential cooldown applied when the audio server (e.g. PipeWire) is
-/// temporarily unavailable or hangs, preventing runaway failing subprocesses.
+const BACKOFF_PARTITIONS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FailureBackoff {
+struct RouteBackoffEntry {
+    route: u64,
+    active: bool,
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
 }
 
+/// Exponential cooldown applied when the audio server (e.g. PipeWire) is
+/// temporarily unavailable or hangs, partitioned by confirmed output route so
+/// switching to a healthy endpoint is not blocked by an earlier failing route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FailureBackoff {
+    entries: [RouteBackoffEntry; BACKOFF_PARTITIONS],
+}
+
 impl FailureBackoff {
+    fn entry_index(&self, route: u64) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.active && entry.route == route)
+    }
+
     pub(crate) fn is_cooling_down(&self, now: Instant) -> bool {
-        self.cooldown_until.is_some_and(|until| now < until)
+        self.is_cooling_down_for(0, now)
+    }
+
+    pub(crate) fn is_cooling_down_for(&self, route: u64, now: Instant) -> bool {
+        self.entry_index(route)
+            .and_then(|idx| self.entries[idx].cooldown_until)
+            .is_some_and(|until| now < until)
     }
 
     pub(crate) fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        self.cooldown_until = None;
+        self.record_success_for(0);
+    }
+
+    pub(crate) fn record_success_for(&mut self, route: u64) {
+        if let Some(idx) = self.entry_index(route) {
+            self.entries[idx] = RouteBackoffEntry::default();
+        }
     }
 
     pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let shift = self.consecutive_failures.saturating_sub(1).min(4);
+        self.record_failure_for(0, now)
+    }
+
+    pub(crate) fn record_failure_for(&mut self, route: u64, now: Instant) -> Duration {
+        let idx = self.entry_index(route)
+            .or_else(|| self.entries.iter().position(|entry| !entry.active))
+            .or_else(|| {
+                self.entries.iter().position(|entry| {
+                    entry.cooldown_until.is_none_or(|until| now >= until)
+                })
+            })
+            .unwrap_or_else(|| {
+                self.entries.iter().enumerate()
+                    .min_by_key(|(_, entry)| entry.cooldown_until)
+                    .map_or(0, |(idx, _)| idx)
+            });
+        let entry = &mut self.entries[idx];
+        if !entry.active || entry.route != route {
+            *entry = RouteBackoffEntry { route, active: true, consecutive_failures: 0, cooldown_until: None };
+        }
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(4);
         let delay = INITIAL_FAILURE_BACKOFF
             .saturating_mul(1u32 << shift)
             .min(MAX_FAILURE_BACKOFF);
-        self.cooldown_until = Some(now + delay);
+        entry.cooldown_until = Some(now + delay);
         delay
     }
 }
@@ -1163,6 +1262,8 @@ struct QueuedCue {
     queued_at: Instant,
     generation: u64,
     focus_generation: u64,
+    ui_sounds_generation: u64,
+    output_route: u64,
     owner: Option<InputPermit>,
 }
 
@@ -1208,6 +1309,8 @@ struct Mailbox {
     pending: Mutex<PendingCues>,
     generation: AtomicU64,
     focus_generation: AtomicU64,
+    ui_sounds_enabled: AtomicBool,
+    ui_sounds_generation: AtomicU64,
     #[cfg(any(target_os = "linux", test))]
     output_generation: AtomicU64,
     output_blocked: AtomicBool,
@@ -1223,6 +1326,8 @@ impl Mailbox {
             pending: Mutex::new(PendingCues::default()),
             generation: AtomicU64::new(0),
             focus_generation: AtomicU64::new(0),
+            ui_sounds_enabled: AtomicBool::new(true),
+            ui_sounds_generation: AtomicU64::new(0),
             #[cfg(any(target_os = "linux", test))]
             output_generation: AtomicU64::new(0),
             output_blocked: AtomicBool::new(false),
@@ -1240,18 +1345,38 @@ impl Mailbox {
         self.master_generation()
     }
 
+    fn observe_ui_sounds_preference(&self, enabled: bool) -> u64 {
+        let prev = self.ui_sounds_enabled.swap(enabled, Ordering::AcqRel);
+        if !enabled || prev != enabled {
+            self.ui_sounds_generation.fetch_add(1, Ordering::AcqRel);
+            self.revoke_master();
+        }
+        self.ui_sounds_generation.load(Ordering::Acquire)
+    }
+
     fn master_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
+    fn current_output_route(&self) -> u64 {
+        #[cfg(any(target_os = "linux", test))]
+        {
+            self.output_generation.load(Ordering::Acquire)
+        }
+        #[cfg(not(any(target_os = "linux", test)))]
+        {
+            0
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
-    fn observe_audio_readback(&self, output_generation: Option<u64>, blocked: bool) {
+    fn observe_audio_readback(&self, output_route: Option<u64>, blocked: bool) {
         // The UI owns this publication, while the player may already hold a
         // cue. Fence both queued and taken work without waiting for its lock.
         if blocked {
             self.output_blocked.store(true, Ordering::Release);
         }
-        let changed_route = output_generation.is_some_and(|next| {
+        let changed_route = output_route.is_some_and(|next| {
             self.output_generation.swap(next, Ordering::AcqRel) != next
         });
         if changed_route || blocked {
@@ -1263,11 +1388,29 @@ impl Mailbox {
     }
 
     fn authorized(&self, item: &QueuedCue) -> bool {
-        !self.output_blocked.load(Ordering::Acquire)
+        self.ui_sounds_enabled.load(Ordering::Acquire)
+            && !self.output_blocked.load(Ordering::Acquire)
             && self.master_generation() == item.generation
+            && self.ui_sounds_generation.load(Ordering::Acquire) == item.ui_sounds_generation
+            && self.current_output_route() == item.output_route
             && (item.cue != Cue::FocusMove
                 || self.focus_generation.load(Ordering::Acquire) == item.focus_generation)
             && item.owner.as_ref().is_none_or(InputPermit::current)
+    }
+
+    fn record_playback_outcome(&self, item: &QueuedCue, outcome: PlaybackOutcome, now: Instant) {
+        if !self.authorized(item) {
+            return;
+        }
+        if let Ok(mut backoff) = self.backoff.lock() {
+            match outcome {
+                PlaybackOutcome::Finished => backoff.record_success_for(item.output_route),
+                PlaybackOutcome::Failed => {
+                    backoff.record_failure_for(item.output_route, now);
+                }
+                PlaybackOutcome::Revoked => {}
+            }
+        }
     }
 
     fn playable(&self, item: &QueuedCue, now: Instant) -> bool {
@@ -1317,12 +1460,16 @@ impl Mailbox {
         );
         let focus_generation = owner.as_ref().and_then(|permit| permit.focus_generation)
             .unwrap_or_else(|| self.focus_generation.load(Ordering::Acquire));
-        let item = QueuedCue { cue, queued_at: admitted_at, generation, focus_generation, owner };
+        let ui_sounds_generation = self.ui_sounds_generation.load(Ordering::Acquire);
+        let output_route = self.current_output_route();
+        let item = QueuedCue {
+            cue, queued_at: admitted_at, generation, focus_generation, ui_sounds_generation, output_route, owner,
+        };
         if !self.available.load(Ordering::Acquire) || !self.playable(&item, now) {
             return false;
         }
         match self.backoff.try_lock() {
-            Ok(backoff) if backoff.is_cooling_down(now) => return false,
+            Ok(backoff) if backoff.is_cooling_down_for(output_route, now) => return false,
             Ok(_) => {}
             Err(_) => return false,
         }
@@ -1428,7 +1575,7 @@ fn worker_loop(mailbox: &'static Mailbox) {
                 continue;
             }
             if let Ok(backoff) = mailbox.backoff.lock()
-                && backoff.is_cooling_down(Instant::now())
+                && backoff.is_cooling_down_for(item.output_route, Instant::now())
             {
                 continue;
             }
@@ -1436,11 +1583,7 @@ fn worker_loop(mailbox: &'static Mailbox) {
                 if let Some(rebuilt) = CueFiles::materialize() {
                     files = rebuilt;
                 } else {
-                    if let Ok(mut backoff) = mailbox.backoff.lock()
-                        && mailbox.authorized(&item)
-                    {
-                        backoff.record_failure(Instant::now());
-                    }
+                    mailbox.record_playback_outcome(&item, PlaybackOutcome::Failed, Instant::now());
                     continue;
                 }
             }
@@ -1452,15 +1595,7 @@ fn worker_loop(mailbox: &'static Mailbox) {
                 || mailbox.admit_playback(&item, Instant::now()),
                 || mailbox.authorized(&item),
             );
-            if let Ok(mut backoff) = mailbox.backoff.lock() {
-                match outcome {
-                    PlaybackOutcome::Finished => backoff.record_success(),
-                    PlaybackOutcome::Failed if mailbox.authorized(&item) => {
-                        backoff.record_failure(Instant::now());
-                    }
-                    PlaybackOutcome::Failed | PlaybackOutcome::Revoked => {}
-                }
-            }
+            mailbox.record_playback_outcome(&item, outcome, Instant::now());
         }
     }
 }
@@ -1638,9 +1773,119 @@ mod tests {
         assert!(!mailbox.try_enqueue(Cue::Back, at(4)));
         mailbox.observe_audio_readback(Some(13), false); // A -> B -> A, new witness
         assert!(!mailbox.authorized(&playing));
+        // Late outcomes from the retired route cannot mutate the new route's backoff.
+        mailbox.record_playback_outcome(&playing, PlaybackOutcome::Failed, at(5));
         assert!(mailbox.try_enqueue_owned(Cue::Back, at(5), Some(permit(5))));
         assert!(mailbox.admit_playback(&take(), at(5)));
         assert!(!mailbox.try_enqueue_owned(Cue::Back, at(6), Some(permit(6))));
+    }
+
+    #[test]
+    fn m29ye_ui_sounds_off_retires_staged_and_taken_cues() {
+        let ctx = egui::Context::default();
+        let mailbox = Mailbox::new();
+        let t0 = Instant::now();
+        let owner = InputEpoch::default();
+
+        // Queued and already-dequeued cues exist before the user disables UI sounds.
+        let prior_permit = owner.permit(mailbox.master_generation());
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, t0, Some(prior_permit.clone())));
+        let taken = mailbox.pending.lock().unwrap().take().unwrap();
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, t0 + FOCUS_DEBOUNCE, Some(prior_permit.clone())));
+        assert!(mailbox.authorized(&taken));
+
+        // Same retained ROOT frame: stage a cue, then persist Off -> settle must emit nothing
+        // and retire both queued and already-dequeued cues.
+        let (_, cues_off) = record_test_cues(|| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                {
+                    let _frame = input_frame(ctx);
+                    set_input_policy(ctx, audible());
+                    assert!(play_with_policy(Cue::Confirm, audible()));
+                    publish_ui_sounds_preference_on(ctx, false, Some(&mailbox));
+                    // Same frame after Off cannot stage another cue.
+                    assert!(!play_with_policy(Cue::Back, audible()));
+                }
+                finish_reader_feedback(ctx, true, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        });
+        assert!(cues_off.is_empty(), "same-frame staged cue must be retired when UI sounds turn Off");
+        assert!(!mailbox.authorized(&taken));
+        assert!(mailbox.pending.lock().unwrap().is_none());
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, t0 + Duration::from_millis(60), Some(prior_permit.clone())));
+
+        // Turning back On cannot revive old cues or permits; only fresh input can emit.
+        publish_ui_sounds_preference_on(&ctx, true, Some(&mailbox));
+        assert!(!mailbox.authorized(&taken));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, t0 + Duration::from_millis(70), Some(prior_permit)));
+
+        // Failed save does not call publish_ui_sounds_preference_on: staged cue settles normally.
+        let (_, cues_on) = record_test_cues(|| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                {
+                    let _frame = input_frame(ctx);
+                    set_input_policy(ctx, audible());
+                    assert!(play_with_policy(Cue::Confirm, audible()));
+                }
+                finish_reader_feedback(ctx, true, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        });
+        assert_eq!(cues_on, [Cue::Confirm]);
+        let fresh_permit = owner.permit(mailbox.master_generation());
+        assert!(mailbox.try_enqueue_owned(Cue::Back, t0 + Duration::from_millis(80), Some(fresh_permit)));
+    }
+
+    #[test]
+    fn m29ye_nav_route_recovery_keeps_current_only_and_partitions_backoff() {
+        let mailbox = Mailbox::new();
+        let owner = InputEpoch::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let permit = |frame| owner.permit(mailbox.master_generation())
+            .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire));
+        let take = || mailbox.pending.lock().unwrap().take().unwrap();
+
+        // Confirmed endpoint A (route 10): inventory changes of unrelated B keep route 10 unchanged.
+        mailbox.observe_audio_readback(Some(10), false);
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(0), Some(permit(1))));
+        let taken_a = take();
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(1), Some(permit(2))));
+        mailbox.observe_audio_readback(Some(10), false);
+        assert!(mailbox.authorized(&taken_a));
+        assert!(mailbox.authorized(mailbox.pending.lock().unwrap().as_ref().unwrap()));
+
+        // A fails and enters cooldown; switching through unknown retires all old cues on A.
+        mailbox.record_playback_outcome(&taken_a, PlaybackOutcome::Failed, at(10));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, at(50), Some(permit(3))));
+        mailbox.observe_audio_readback(None, true);
+        assert!(!mailbox.authorized(&taken_a));
+        assert!(mailbox.pending.lock().unwrap().is_none());
+
+        // Returning to same A via A -> unknown -> A jitter cannot bypass A's cooldown.
+        mailbox.observe_audio_readback(Some(10), false);
+        assert!(!mailbox.authorized(&taken_a));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, at(60), Some(permit(4))));
+
+        // Switching to confirmed B (route 20) gets its own backoff partition and allows a fresh cue.
+        mailbox.observe_audio_readback(Some(20), false);
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(70), Some(permit(5))));
+        let taken_b = take();
+        assert!(mailbox.admit_playback(&taken_b, at(70)));
+
+        // Late Finished/Failed outcomes from A are isolated and cannot touch B or clear A's backoff.
+        mailbox.record_playback_outcome(&taken_a, PlaybackOutcome::Finished, at(80));
+        mailbox.record_playback_outcome(&taken_a, PlaybackOutcome::Failed, at(80));
+        assert!(mailbox.backoff.lock().unwrap().is_cooling_down_for(10, at(80)));
+        assert!(!mailbox.backoff.lock().unwrap().is_cooling_down_for(20, at(80)));
+        // Rate limiter and TTL remain active on B.
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(75), Some(permit(6))));
+        assert!(!mailbox.playable(&taken_b, at(70) + MAX_QUEUE_AGE + Duration::from_millis(1)));
     }
 
     #[test]
@@ -2479,6 +2724,15 @@ mod tests {
         // Recovery clears cooldown immediately.
         backoff.record_success();
         assert!(!backoff.is_cooling_down(t));
+
+        // Partitioned routes cool down independently without leaking across endpoints.
+        assert_eq!(backoff.record_failure_for(10, t), INITIAL_FAILURE_BACKOFF);
+        assert!(backoff.is_cooling_down_for(10, t + Duration::from_secs(1)));
+        assert!(!backoff.is_cooling_down_for(20, t + Duration::from_secs(1)));
+        backoff.record_success_for(20);
+        assert!(backoff.is_cooling_down_for(10, t + Duration::from_secs(1)));
+        backoff.record_success_for(10);
+        assert_eq!(backoff, FailureBackoff::default());
     }
 
     #[test]
