@@ -2599,7 +2599,7 @@ fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
 
 /// The actual help button and either painted shoulder hint are independent:
 /// neither their intervening gap nor the lower gyro/binding rows is occupied.
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub(crate) enum ControllerNoticeTop {
     Help,
     LeftShoulder,
