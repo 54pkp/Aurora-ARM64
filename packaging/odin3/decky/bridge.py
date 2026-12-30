@@ -194,6 +194,8 @@ def main():
     document_sealed = False
     source_token = secrets.token_hex(16)
     visible = boot.get("visible", True) is not False
+    visibility_epoch = 0
+    snapshot_epoch = 0
     changed = False
     drawing = False
     scheduled = False
@@ -201,35 +203,37 @@ def main():
     draw_start = 0.0
     interval_ms = 8
 
-    def snapshot_done(view, result):
+    def snapshot_done(view, result, epoch=None):
         nonlocal changed, drawing, prev_frame, interval_ms
+        if epoch is None:
+            epoch = snapshot_epoch
         try:
             # Finish the async operation, even when the WebView terminated
             # earlier in the same GLib dispatch. No new frame after settlement.
             texture = view.get_snapshot_finish(result)
             if stopping or terminal is not None:
                 return
-            if not visible:
+            if not visible or epoch != visibility_epoch:
                 changed = True
-                return
-            if (texture.get_width(), texture.get_height()) != (width, height):
-                send({"type": "error", "message": "Invalid frame size"})
-                settle(75)
-                return
-            try:
-                frame = _raw_frame(texture, Gdk, width, height)
-            except GLib.Error:
-                frame = None
-            if frame is None:
-                png = bytes(texture.save_to_png_bytes().get_data())
-                require(0 < len(png) <= MAX_PNG)
-                frame = ("png", 0, png)
-            if frame != prev_frame:
-                if frame[0] != "png":
-                    png = _png_rgba(frame, width, height)
-                require(0 < len(png) <= MAX_PNG)
-                send({"type": "frame", "bytes": len(png)}, png)
-                prev_frame = frame
+            else:
+                if (texture.get_width(), texture.get_height()) != (width, height):
+                    send({"type": "error", "message": "Invalid frame size"})
+                    settle(75)
+                    return
+                try:
+                    frame = _raw_frame(texture, Gdk, width, height)
+                except GLib.Error:
+                    frame = None
+                if frame is None:
+                    png = bytes(texture.save_to_png_bytes().get_data())
+                    require(0 < len(png) <= MAX_PNG)
+                    frame = ("png", 0, png)
+                if frame != prev_frame:
+                    if frame[0] != "png":
+                        png = _png_rgba(frame, width, height)
+                    require(0 < len(png) <= MAX_PNG)
+                    send({"type": "frame", "bytes": len(png)}, png)
+                    prev_frame = frame
         except OSError:
             # quit() alone does not fence other already-dispatched callbacks.
             # A partial frame cannot be followed by another wire message.
@@ -250,18 +254,22 @@ def main():
             schedule()
 
     def capture():
-        nonlocal changed, drawing, scheduled, draw_start
+        nonlocal changed, drawing, scheduled, draw_start, snapshot_epoch
         scheduled = False
         if drawing or stopping or terminal is not None or not changed or not visible:
             return False
         changed = False
         drawing = True
+        epoch = visibility_epoch
+        snapshot_epoch = epoch
         draw_start = time.monotonic()
         web.get_snapshot(
             WebKit.SnapshotRegion.VISIBLE,
             WebKit.SnapshotOptions.NONE,
             None,
-            snapshot_done,
+            lambda view, result, snap_epoch=epoch: snapshot_done(
+                view, result, snap_epoch
+            ),
         )
         return False
 
@@ -304,7 +312,7 @@ def main():
         return False
 
     def receive(_channel, condition):
-        nonlocal buf, visible
+        nonlocal buf, visible, visibility_epoch
         if stopping or terminal is not None:
             return False
         try:
@@ -328,6 +336,8 @@ def main():
                 if op == "visible":
                     was_visible = visible
                     visible = bool(event.get("data"))
+                    if visible != was_visible:
+                        visibility_epoch += 1
                     evaluate(op, event.get("data"))
                     if visible and not was_visible and changed:
                         schedule()
