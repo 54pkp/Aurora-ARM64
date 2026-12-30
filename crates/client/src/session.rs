@@ -1210,6 +1210,18 @@ pub fn prefix_cleanup_block_reason() -> &'static str {
     launch::PrepareFailure::CleanupUnverified.message()
 }
 
+fn prefix_cleanup_blocks_failed_cloud_copy(path: &std::path::Path) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        prefix_cleanup_blocks_copy(path)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(not(windows))]
 struct PrefixWorkerLease {
     scope: crate::LaunchScope,
@@ -11812,62 +11824,47 @@ async fn online(
                     }
                 }
                 Some(Command::ContinueFailedCloudLaunch(ticket)) => {
-                    let scope = ticket.scope;
-                    let app_id = scope.app_id;
-                    // Only the explicit client action can move an offer to queued.
-                    if !ticket.queued() { continue; }
-                    // A late/foreign/replayed request must not consume a newer offer.
-                    if !st.failed_cloud_launch.as_ref().is_some_and(|offer| offer.ticket.same(&ticket)) {
-                        ticket.retire();
-                        continue;
-                    }
-                    let offer = st.failed_cloud_launch.take().expect("matched failed cloud offer");
-                    let reject = |why: &str| {
-                        st.auto_cloud.retire_failed_launch();
-                        sink(Event::StoreError(why.into()));
+                    let app_id = ticket.scope.app_id;
+                    let (dir, args, guard) = {
+                        let ticket = ticket;
+                        let scope = ticket.scope;
+                        // Only the explicit client action can move an offer to queued.
+                        if !ticket.queued() { continue; }
+                        // A late/foreign/replayed request must not consume a newer offer.
+                        if !st.failed_cloud_launch.as_ref().is_some_and(|offer| offer.ticket.same(&ticket)) {
+                            ticket.retire();
+                            continue;
+                        }
+                        let offer = st.failed_cloud_launch.take().expect("matched failed cloud offer");
+                        let reject = |st: &Online, why: &str| {
+                            st.auto_cloud.retire_failed_launch();
+                            sink(Event::StoreError(why.into()));
+                        };
+                        let dir = offer.source.install_dir().to_path_buf();
+                        if !st.failed_cloud_launch_ready(&offer, &ticket, scope, cloud_revision, storage) {
+                            reject(&st, "The failed launch or its installed copy changed. Open the game again."); continue;
+                        }
+                        let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                            reject(&st, "Steam Cloud is already syncing this game."); continue;
+                        };
+                        if !st.failed_cloud_launch_ready(&offer, &ticket, scope, cloud_revision, storage) {
+                            reject(&st, "The failed launch changed before approval."); continue;
+                        }
+                        if let Some(reason) = st.family_play_block(app_id) { reject(&st, reason); continue; }
+                        if !st.apps.get(&app_id).is_some_and(|app| st.game_launch_mode(app, &dir, &offer.args)
+                            .is_ok_and(|mode| mode.uses_aurora_sync()))
+                        {
+                            reject(&st, "The original launch options are unavailable."); continue;
+                        }
+                        let args = offer.args.without_automatic_cloud();
+                        if offline::hold_cloud_pending(st.me, app_id).is_err() {
+                            reject(&st, "Could not pause an earlier Steam Cloud upload."); continue;
+                        }
+                        if !st.auto_cloud.admit_failed_launch(&ticket, cloud_revision) {
+                            reject(&st, "Steam Cloud settings changed. Open the game again."); continue;
+                        }
+                        (dir, args, guard)
                     };
-                    let ready = || {
-                        st.link == Link::Online && scope == st.launch_scope(app_id, crate::LaunchPhase::Cloud)
-                            && st.auto_cloud.failed_launch_current(&ticket, cloud_revision)
-                            && st.pending_play.is_empty() && !st.running.contains_key(&app_id)
-                            && !st.cloud_conflicts_seen.contains(&app_id) && !st.cloud_reviews.contains_key(&app_id)
-                            && !st.cloud_review_origins.contains_key(&app_id) && !st.cloud_choices.contains_key(&app_id)
-                            && !st.cloud_active.contains_key(&app_id)
-                            && !st.cloud_target_busy(app_id, offer.source.install_dir())
-                            && !st.verifying.contains_key(&app_id)
-                            && !st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
-                            && !storage_busy(storage, app_id)
-                            && !st.prefix_setups.running(app_id)
-                            && !prefix_cleanup_blocks_copy(offer.source.install_dir())
-                            && offer.source.is_owner(st.me, st.launch_epoch) && offer.source.app_id() == app_id
-                            && offer.source.still_current()
-                            && st.cloud_target(app_id, offer.source.install_dir()).is_some()
-                            && launch::safe_connect_args(&offer.args.connect).is_ok()
-                            && !store::qa_transfers_active()
-                    };
-                    let dir = offer.source.install_dir().to_path_buf();
-                    if !ready() {
-                        reject("The failed launch or its installed copy changed. Open the game again."); continue;
-                    }
-                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
-                        reject("Steam Cloud is already syncing this game."); continue;
-                    };
-                    if !ready() {
-                        reject("The failed launch changed before approval."); continue;
-                    }
-                    if let Some(reason) = st.family_play_block(app_id) { reject(reason); continue; }
-                    if !st.apps.get(&app_id).is_some_and(|app| st.game_launch_mode(app, &dir, &offer.args)
-                        .is_ok_and(|mode| mode.uses_aurora_sync()))
-                    {
-                        reject("The original launch options are unavailable."); continue;
-                    }
-                    let args = offer.args.without_automatic_cloud();
-                    if offline::hold_cloud_pending(st.me, app_id).is_err() {
-                        reject("Could not pause an earlier Steam Cloud upload."); continue;
-                    }
-                    if !st.auto_cloud.admit_failed_launch(&ticket, cloud_revision) {
-                        reject("Steam Cloud settings changed. Open the game again."); continue;
-                    }
                     st.cloud_turn += 1; // the offer rejects MAX before it can be created
                     st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -19707,6 +19704,39 @@ impl Online {
                         && s.login_epoch == self.launch_epoch && s.app_id == app_id && s.phase == crate::LaunchPhase::Cloud))
     }
 
+    fn failed_cloud_launch_ready(
+        &self,
+        offer: &FailedCloudLaunch,
+        ticket: &crate::CloudFailureTicket,
+        scope: crate::LaunchScope,
+        cloud_revision: u64,
+        storage: &SharedStorageJobs,
+    ) -> bool {
+        let app_id = scope.app_id;
+        self.link == Link::Online
+            && scope == self.launch_scope(app_id, crate::LaunchPhase::Cloud)
+            && self.auto_cloud.failed_launch_current(ticket, cloud_revision)
+            && self.pending_play.is_empty()
+            && !self.running.contains_key(&app_id)
+            && !self.cloud_conflicts_seen.contains(&app_id)
+            && !self.cloud_reviews.contains_key(&app_id)
+            && !self.cloud_review_origins.contains_key(&app_id)
+            && !self.cloud_choices.contains_key(&app_id)
+            && !self.cloud_active.contains_key(&app_id)
+            && !self.cloud_target_busy(app_id, offer.source.install_dir())
+            && !self.verifying.contains_key(&app_id)
+            && !self.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+            && !storage_busy(storage, app_id)
+            && !self.prefix_setups.running(app_id)
+            && !prefix_cleanup_blocks_failed_cloud_copy(offer.source.install_dir())
+            && offer.source.is_owner(self.me, self.launch_epoch)
+            && offer.source.app_id() == app_id
+            && offer.source.still_current()
+            && self.cloud_target(app_id, offer.source.install_dir()).is_some()
+            && launch::safe_connect_args(&offer.args.connect).is_ok()
+            && !store::qa_transfers_active()
+    }
+
     fn retire_cloud_choices(&mut self, sink: &Sink) {
         self.failed_cloud_launch = None;
         self.auto_cloud.retire_failed_launch();
@@ -20983,5 +21013,63 @@ mod w15_frozen_dlc_admission_tests {
         actor.report(false,&sink); actor.report(true,&sink);
         assert!(matches!(rx.try_recv(),Ok(Event::DlcPlanReceipt{owner:7,login_epoch:9,app_id:42,ticket:10,accepted:false})));
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod m27d_cloud_continue_build_tests {
+    use super::*;
+
+    #[test]
+    fn session_run_future_is_send() {
+        fn assert_send<F: std::future::Future<Output = ()> + Send + 'static>(_: F) {}
+        let _check = |rx, sink, cloud, voice_rooms| {
+            assert_send(run(rx, sink, cloud, voice_rooms));
+        };
+    }
+
+    #[test]
+    fn prefix_cleanup_failed_cloud_copy_aligns_with_platform_cfg() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-m27d-cloud-continue-{n}"));
+        let a = root.join("copy-a");
+        let b = root.join("copy-b");
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            assert!(!prefix_cleanup_blocks_failed_cloud_copy(&a));
+            assert!(!prefix_cleanup_blocks_failed_cloud_copy(&b));
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert!(!prefix_cleanup_blocks_failed_cloud_copy(&a));
+            assert!(!prefix_cleanup_blocks_failed_cloud_copy(&b));
+            let scope = crate::LaunchScope {
+                owner: 777,
+                login_epoch: 23,
+                app_id: 42,
+                turn: n as u64,
+                phase: crate::LaunchPhase::Spawn,
+            };
+            let jobs = launch::odin_helper::PrefixSetups::default();
+            let setup = jobs.begin(scope.app_id).unwrap();
+            let mut lease = PrefixWorkerLease {
+                scope,
+                instance: setup.instance(),
+                setup: Some(setup),
+                files: Some(cloud_policy::CopyUse::claim(scope.owner, scope.login_epoch, scope.app_id, &a).unwrap()),
+                started: false,
+                verified: false,
+            };
+            lease.begin_run();
+            lease.observe_result(&Err(PrefixJobError::Prepare(launch::PrepareFailure::CleanupUnverified)));
+            assert!(prefix_cleanup_blocks_failed_cloud_copy(&a));
+            assert!(!prefix_cleanup_blocks_failed_cloud_copy(&b));
+            drop(lease);
+        }
     }
 }
