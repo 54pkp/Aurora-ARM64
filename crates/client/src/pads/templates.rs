@@ -1240,6 +1240,10 @@ impl Default for PersonalStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersonalFailure { Invalid, Conflict, Unavailable }
 
+pub fn personal_template_name_valid(title: &str) -> bool {
+    !title.is_empty() && title.trim() == title && !title.starts_with('#')
+        && title.chars().count() <= 128 && !title.chars().any(char::is_control)
+}
 impl PersonalStore {
     fn valid(&self) -> bool {
         self.schema_version == 1 && self.next_id != 0 && self.records.len() <= PERSONAL_MAX_RECORDS
@@ -1264,6 +1268,35 @@ impl PersonalStore {
         if let Some(i) = index { self.records[i] = next.clone(); }
         else { self.records.push(next.clone()); self.next_id += 1; }
         Ok(next)
+    }
+    fn rename(&mut self, scope: &PersonalScope, expected: &PersonalTemplate, title: &str)
+        -> Result<PersonalTemplate, PersonalFailure>
+    {
+        if !self.records.iter().any(|r| r == expected && &r.scope == scope) {
+            return Err(PersonalFailure::Conflict);
+        }
+        let Some(mut doc) = expected.document() else { return Err(PersonalFailure::Invalid); };
+        if !personal_template_name_valid(title) {
+            return Err(PersonalFailure::Invalid);
+        }
+        let folded = title.to_lowercase();
+        if self.records.iter().filter(|r| &r.scope == scope && r.id != expected.id).any(|r| {
+            match &r.content {
+                PersonalContent::Document(_) => r.document().and_then(|doc|
+                    doc.title().map(|name| name.to_lowercase() == folded)).unwrap_or(false),
+                PersonalContent::Preview(layout) => layout.template_id.name_en().to_lowercase() == folded,
+            }
+        }) {
+            return Err(PersonalFailure::Invalid);
+        }
+        if doc.title() == Some(title) {
+            return Ok(expected.clone());
+        }
+        doc.set_title(title);
+        if doc.title() != Some(title) {
+            return Err(PersonalFailure::Invalid);
+        }
+        self.save(scope, Some(expected), expected.origin.clone(), PersonalContent::Document(doc.write()))
     }
     fn delete(&mut self, scope: &PersonalScope, expected: &PersonalTemplate) -> Result<(), PersonalFailure> {
         let index = self.records.iter().position(|r| r == expected && &r.scope == scope)
@@ -1315,6 +1348,13 @@ fn read_personal(path: &Path) -> Result<PersonalStore, PersonalFailure> {
     Ok(store)
 }
 fn write_personal(path: &Path, before: &PersonalStore, next: &PersonalStore) -> Result<(), PersonalFailure> {
+    write_personal_guarded(path, before, next, &|| true)
+}
+
+fn write_personal_guarded(path: &Path, before: &PersonalStore, next: &PersonalStore,
+    current: &impl Fn() -> bool,
+) -> Result<(), PersonalFailure> {
+    if !current() { return Err(PersonalFailure::Conflict); }
     if !next.valid() { return Err(PersonalFailure::Invalid); }
     let payload = serde_json::to_vec(next).map_err(|_| PersonalFailure::Invalid)?;
     if payload.len() > PERSONAL_MAX_BYTES { return Err(PersonalFailure::Unavailable); }
@@ -1330,6 +1370,10 @@ fn write_personal(path: &Path, before: &PersonalStore, next: &PersonalStore) -> 
     drop(file);
     if wrote.is_err() { let _ = std::fs::remove_file(&temp); return Err(PersonalFailure::Unavailable); }
     if read_personal(path).as_ref() != Ok(before) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PersonalFailure::Conflict);
+    }
+    if !current() {
         let _ = std::fs::remove_file(&temp);
         return Err(PersonalFailure::Conflict);
     }
@@ -1353,6 +1397,18 @@ pub fn save_personal_template(scope: &PersonalScope, expected: Option<&PersonalT
     let mut next = before.clone();
     let record = next.save(scope, expected, origin, content)?;
     write_personal(&path, &before, &next)?;
+    Ok(record)
+}
+pub fn rename_personal_template(scope: &PersonalScope, expected: &PersonalTemplate, title: &str,
+    current: impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalFailure> {
+    let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
+    if !current() { return Err(PersonalFailure::Conflict); }
+    let path = personal_path();
+    let before = read_personal(&path)?;
+    let mut next = before.clone();
+    let record = next.rename(scope, expected, title)?;
+    if next != before { write_personal_guarded(&path, &before, &next, &current)?; }
     Ok(record)
 }
 pub fn delete_personal_template(scope: &PersonalScope, expected: &PersonalTemplate) -> Result<(), PersonalFailure> {
@@ -1397,6 +1453,61 @@ mod tests {
         assert_eq!(reopened.records, vec![newer.clone(), other.clone()]);
         store.delete(&scope, &newer).unwrap();
         assert_eq!(store.records, vec![other]);
+    }
+
+    #[test]
+    fn w52_personal_rename_preserves_mappings_and_rejects_stale_duplicate_or_long_title() {
+        let scope = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let mut doc = crate::LayoutDocument::automatic();
+        doc.set_title("Original");
+        doc.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
+        doc.add_action_set("Driving").unwrap();
+        let raw = doc.write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 13, document: raw.clone() };
+        let mut store = PersonalStore::default();
+        let old = store.save(&scope, None, origin.clone(), PersonalContent::Document(raw)).unwrap();
+        let mut second = doc.clone();
+        second.set_title("Straße");
+        store.save(&scope, None, origin, PersonalContent::Document(second.write())).unwrap();
+        assert_eq!(store.rename(&scope, &old, "STRAßE"), Err(PersonalFailure::Invalid));
+        assert_eq!(store.rename(&scope, &old, &"界".repeat(129)), Err(PersonalFailure::Invalid));
+        assert_eq!(store.rename(&scope, &old, "Original"), Ok(old.clone()));
+        let title = "界".repeat(128);
+        let renamed = store.rename(&scope, &old, &title).unwrap();
+        assert_eq!(renamed.revision, old.revision + 1);
+        assert_eq!(renamed.origin, old.origin);
+        assert_eq!(renamed.id, old.id);
+        let mut reopened = renamed.document().unwrap();
+        assert_eq!(reopened.title(), Some(title.as_str()));
+        reopened.set_title("Original");
+        doc.set_title("Original");
+        assert_eq!(reopened, doc);
+        assert_eq!(store.rename(&scope, &old, "Stale"), Err(PersonalFailure::Conflict));
+
+        // Synthetic file only. Invalidate after staging and check the exact
+        // preimage on disk; a late worker must not publish the new name.
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aurora-personal-rename-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("synthetic.json");
+        let mut before = store.clone();
+        let before_record = before.rename(&scope, &renamed, "Before").unwrap();
+        let empty = PersonalStore::default();
+        write_personal(&path, &empty, &before).unwrap();
+        let mut next = before.clone();
+        next.rename(&scope, &before_record, "Do not publish").unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert_eq!(write_personal_guarded(&path, &before, &next, &|| {
+            let count = checks.get() + 1;
+            checks.set(count);
+            count == 1
+        }), Err(PersonalFailure::Conflict));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(read_personal(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

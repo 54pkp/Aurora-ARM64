@@ -2417,14 +2417,14 @@ struct PreviewVisit {
     kind: usize,
     parent: PreviewParent,
     login: PreviewLogin,
-    // Lossless, finite nonnegative page offset only for a Library-root visit.
-    root_scroll: Option<u32>,
+    // Lossless, finite nonnegative offset for the scoped parent page.
+    parent_scroll: Option<u32>,
 }
 
 impl PreviewVisit {
     fn new(owner: SteamId, kind: usize, parent: PreviewParent, login: PreviewLogin) -> Option<Self> {
         (owner != 0 && matches!(kind, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW))
-            .then_some(Self { owner, kind, parent, login, root_scroll: None })
+            .then_some(Self { owner, kind, parent, login, parent_scroll: None })
     }
 
     fn parent_page(self) -> Page {
@@ -2456,17 +2456,17 @@ struct PreviewReturn {
     parent: PreviewParent,
     opener_kind: Option<usize>,
     login: PreviewLogin,
-    root_scroll: Option<u32>,
+    parent_scroll: Option<u32>,
 }
 
 impl PreviewReturn {
     fn from_visit(visit: PreviewVisit) -> Self {
         Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind), login: visit.login,
-            root_scroll: visit.root_scroll }
+            parent_scroll: visit.parent_scroll }
     }
 
     fn safe(owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> Self {
-        Self { owner, parent, opener_kind: None, login, root_scroll: None }
+        Self { owner, parent, opener_kind: None, login, parent_scroll: None }
     }
 
     fn parent_page(self) -> Page {
@@ -2543,11 +2543,15 @@ fn restore_preview_focus(bp: &mut BigPicture, target: Id) {
     bp.preferred = Some(target);
 }
 
-fn open_bound_preview(bp: &mut BigPicture, visit: PreviewVisit, now: f64) -> bool {
+fn open_bound_preview(bp: &mut BigPicture, mut visit: PreviewVisit, now: f64) -> bool {
     if bp.page() != visit.parent_page()
         || (visit.parent == PreviewParent::LibraryRoot && !collection_root(bp))
     {
         return false;
+    }
+    if visit.parent == PreviewParent::Manager && visit.kind == ACCOUNT_HIDDEN_DETAIL {
+        let offset = bp.scroller("page").pos;
+        visit.parent_scroll = (offset.is_finite() && offset >= 0.0).then_some(offset.to_bits());
     }
     // A lazy Shelf bind must not retire either genuine account preview.
     // Bind the owner before the visit; this does not load or write a Shelf.
@@ -2611,7 +2615,7 @@ fn open_library_preview(bp: &mut BigPicture, ui: &Ui, f: &Frame, kind: usize) ->
         return false;
     }
     let offset = bp.scroller("page").pos;
-    visit.root_scroll = (offset.is_finite() && offset >= 0.0).then_some(offset.to_bits());
+    visit.parent_scroll = (offset.is_finite() && offset >= 0.0).then_some(offset.to_bits());
     open_bound_preview(bp, visit, f.now)
 }
 
@@ -2666,9 +2670,9 @@ fn manager_preview_target(owner: SteamId, target: Id, steam_skin: bool, hidden: 
     }
 }
 
-fn restore_library_preview_scroll(bp: &mut BigPicture, marker: Option<PreviewReturn>, target: Id) {
+fn restore_preview_scroll(bp: &mut BigPicture, marker: Option<PreviewReturn>, target: Id) {
     if let Some(offset) = marker.filter(|m| m.target() == target)
-        .and_then(|m| m.root_scroll).map(f32::from_bits)
+        .and_then(|m| m.parent_scroll).map(f32::from_bits)
         .filter(|offset| offset.is_finite() && *offset >= 0.0)
     {
         let scroll = bp.scroller("page");
@@ -2697,7 +2701,7 @@ pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, ui: &Ui, f: &Fr
     if let Some(target) = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot, login) {
         let target = if hidden_preview_allowed(bp, f) { target }
             else { super::steam_ui::library::LibraryTab::Collections.id() };
-        restore_library_preview_scroll(bp,marker,target);
+        restore_preview_scroll(bp,marker,target);
         bp.local_groups.library_preview_recovery = Some(ManagerPreviewFrame { owner, login, frame, target });
     }
     // A second layout pass sees the same return-only frame, not fresh input.
@@ -3772,6 +3776,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let steam_skin = f.is_steam_skin();
     let mut recovering = false;
     let mut restoring_manager = false;
+    let return_marker = bp.local_groups.preview_return;
     if let Some(index) = group {
         let Some(((groups, _), _)) = archive.as_ref() else { return 0.0 };
         let expected = bp.memory.get(&parent).copied();
@@ -3792,6 +3797,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         // the parent actually owns input again.
     } else if let Some(id) = take_manager_preview_return(bp, ui, owner, login) {
         let target = manager_preview_target(owner, id, steam_skin, hidden_available, create_available);
+        restore_preview_scroll(bp, return_marker, target);
         restore_preview_focus(bp, target);
         recovering = true;
         // The retiring child's pointer release/A must not activate a parent
@@ -5373,13 +5379,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w52_hidden_manager_return_restores_scroll_only_to_an_available_opener() {
+        let mut bp = BigPicture::default();
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
+        bp.open(visit.parent_page(), 1.0);
+        for available in [true, false] {
+            bp.scroller("page").pos = 437.5;
+            assert!(open_bound_preview(&mut bp, visit, 2.0));
+            bp.back(3.0);
+            let marker = bp.local_groups.preview_return;
+            assert_eq!(marker.and_then(|m| m.parent_scroll), Some(437.5f32.to_bits()));
+            let returned = take_preview_return(&mut bp, 41, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
+            assert_eq!(returned, visit.opener());
+            let target = manager_preview_target(41, returned, true, available, false);
+            bp.scroller("page").pos = 9.0;
+            bp.scroller("page").target = 9.0;
+            restore_preview_scroll(&mut bp, marker, target);
+            let expected = if available { 437.5 } else { 9.0 };
+            assert_eq!(bp.scroller("page").pos, expected);
+            assert_eq!(bp.scroller("page").target, expected);
+            assert!(take_preview_return(&mut bp, 41, PreviewParent::Manager, PREVIEW_LOGIN).is_none());
+        }
+    }
+
     #[test]
     fn w52_hidden_root_return_preserves_only_the_exact_scoped_scroll() {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
         let mut visit = PreviewVisit::new(41,ACCOUNT_HIDDEN_DETAIL,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
-        visit.root_scroll=Some(437.5f32.to_bits());
+        visit.parent_scroll=Some(437.5f32.to_bits());
         let opener = visit.opener();
         let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
         assert!(open_bound_preview(&mut bp,visit,1.0));
@@ -5389,7 +5420,7 @@ mod tests {
         bp.scroller("page").pos=9.0;
         let target=take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
         assert_eq!(target,opener);
-        restore_library_preview_scroll(&mut bp,marker,target);
+        restore_preview_scroll(&mut bp,marker,target);
         assert_eq!(bp.scroller("page").pos,437.5);
         assert_eq!(bp.scroller("page").target,437.5);
         assert!(take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).is_none());
@@ -5401,7 +5432,7 @@ mod tests {
         let target=take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
         assert_eq!(target,tab);
         bp.scroller("page").pos=0.0;
-        restore_library_preview_scroll(&mut bp,marker,target);
+        restore_preview_scroll(&mut bp,marker,target);
         assert_eq!(bp.scroller("page").pos,0.0);
 
         assert!(open_bound_preview(&mut bp,visit,5.0));
