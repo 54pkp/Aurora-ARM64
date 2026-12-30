@@ -26168,9 +26168,9 @@ fn retire_friend_category_return_elsewhere(bp: &BigPicture, ctx: &egui::Context)
 fn open_friend_category(bp: &mut BigPicture, ctx: &egui::Context, now: f64,
     section: &FriendSectionOrder, sid: model::SteamId,
 ) {
-    let origin = section.category.as_ref().zip(section.revision)
+    let origin = section.revision
         .filter(|_| bp.page() == Page::Tab(Tab::Friends) && bp.stack.is_empty())
-        .map(|((category,_), revision)| friend_categories::return_focus::Origin::new(revision,*category,sid));
+        .map(|revision| friend_categories::return_focus::Origin::for_partition(revision,section.partition(),sid));
     if let Some(origin) = origin {
         // Save the actual activated key in the existing parent memory.
         bp.focus.current = Some(origin.opener());
@@ -26199,14 +26199,29 @@ fn restore_friend_category_return(
         saved
     }) else { return false; };
     if active_tab != 0 || bp.focus.current != Some(origin.opener()) { return false; }
-    let section = roster.sections.iter().find(|s|
-        s.partition() == friend_categories::Partition::Category(origin.category));
-    let header_live = section.is_some_and(|s| s.header_id().is_some());
-    let member_live = section.is_some_and(|s|
-        s.members.contains(&origin.member) && s.still_live(state, origin.member));
-    let collapsed = section.is_some_and(|s| s.collapsed(&bp.friends_collapsed, custom));
-    let neutral = Id::unique("bp-friends-tab-friends");
-    bp.focus.current = Some(origin.destination(roster.revision, header_live, member_live, collapsed, neutral));
+    let section = roster.sections.iter().find(|s|s.partition()==origin.partition);
+    let header=section.and_then(|s|s.header_id());
+    let exact=section.filter(|s|s.members.contains(&origin.member)&&s.still_live(state,origin.member))
+        .map(|s|s.row_id(origin.member));
+    let collapsed=section.is_some_and(|s|s.collapsed(&bp.friends_collapsed,custom));
+    // Filter/offline status can move the same person to the ordinary list.
+    // It is a return address only if exactly one current ordinary partition
+    // still owns that SteamID; no arbitrary alternate custom category.
+    let unique_destination=|ordinary:bool| {
+        let mut candidates=roster.sections.iter().filter(|s|
+            matches!(s.partition(),friend_categories::Partition::Ordinary(_))==ordinary
+                && s.members.contains(&origin.member)&&s.still_live(state,origin.member));
+        candidates.next().filter(|_|candidates.next().is_none()).and_then(|s|
+            if s.collapsed(&bp.friends_collapsed,custom){s.header_id()}else{Some(s.row_id(origin.member))})
+    };
+    // An ordinary opener that becomes hidden by the categorized-main filter
+    // may follow the exact friend into a unique custom group. A custom
+    // opener never jumps to another custom group (even identically named).
+    let alternate=unique_destination(true).or_else(||
+        matches!(origin.partition,friend_categories::Partition::Ordinary(_))
+            .then(||unique_destination(false)).flatten());
+    let neutral=Id::unique("bp-friends-tab-friends");
+    bp.focus.current=Some(origin.destination_projected(roster.revision,exact,header,collapsed,alternate,neutral));
     bp.focus.by_pointer = false;
     // Register the live destination, even outside the scroll window; the
     // existing reveal consumes its new rectangle, never the opener's.
