@@ -12,8 +12,9 @@ use ui::{Theme, icons, widgets as w};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
-// One active card and at most two ready cards while it is on screen.
-const MAX_QUEUED_TOASTS: usize = 3;
+// Match the existing HUD's three routine-card presentation budget.
+pub(super) const MAX_VISIBLE_TOASTS: usize = 3;
+const MAX_QUEUED_TOASTS: usize = MAX_VISIBLE_TOASTS;
 // Keep a short simultaneous burst separate from the active presentation budget.
 const MAX_WAITING_TOASTS: usize = 8;
 const PENDING_TOAST_TTL: Duration = Duration::from_secs(20);
@@ -44,7 +45,9 @@ pub(super) struct Notifications {
     seen_unnamed_stored: bool,
     queue: VecDeque<PendingAchievement>,
     waiting: VecDeque<PendingAchievement>,
-    active: Option<ActiveAchievement>,
+    active: VecDeque<ActiveAchievement>,
+    // Paint identity, not an achievement ID (which is scoped to a game).
+    next_presentation_id: u64,
     // Independent game/fallback viewports can start or finish a card after
     // ROOT already scheduled the longer pending TTL. Keep ROOT's handle so
     // expiry and frame-interruption recovery can wake advance() on time.
@@ -54,6 +57,7 @@ pub(super) struct Notifications {
 }
 
 struct PendingAchievement {
+    id: u64,
     // Source age if dated; otherwise the first qualified receipt time.
     admitted: Instant,
     achievement: Achievement,
@@ -67,6 +71,11 @@ impl PendingAchievement {
 }
 
 struct ActiveAchievement {
+    id: u64,
+    // Bounded egui Area/layer identity; surviving cards retain their slot
+    // while positions compact. The independent serial above still wakes
+    // painters for a different achievement reusing a retired slot.
+    slot: usize,
     achievement: Achievement,
     admitted: Instant,
     // The ROOT update offers the candidate before the game may paint it.
@@ -338,6 +347,12 @@ fn paint_expanded_steam_achievement(
     Some(resting)
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct StackFootprint {
+    pub(super) occupied: Option<Rect>,
+    pub(super) count: usize,
+}
+
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
         self.start_at(app_id, unix_seconds());
@@ -350,6 +365,7 @@ impl Notifications {
             private: self.private,
             last_since: self.last_since,
             root_ctx: self.root_ctx.clone(),
+            next_presentation_id: self.next_presentation_id,
             ..Self::default()
         };
         if app_id == 0 {
@@ -384,25 +400,37 @@ impl Notifications {
     }
 
     fn retire_active(&mut self) {
-        if let Some(active) = self.active.take() {
+        for active in self.active.drain(..) {
             active.wake_last_painter();
         }
     }
 
-    // Higher-priority feedback takes the drawing slot without refreshing
-    // this routine queue. Never replay a card that was already on screen.
+    fn wake_active_painters(&self) {
+        for active in &self.active { active.wake_last_painter(); }
+    }
+
+    // Higher-priority feedback takes the drawing space without refreshing
+    // this routine queue. Drop each already-painted card, retaining only
+    // unpainted offers with their original FIFO position and admission age.
     pub(super) fn yield_to_priority_feedback(&mut self) {
-        if self.active.as_ref().is_some_and(|toast| toast.visible_until.get().is_some()) {
-            self.retire_active();
-        }
+        self.active.retain(|toast| {
+            if toast.visible_until.get().is_some() {
+                toast.wake_last_painter();
+                false
+            } else { true }
+        });
     }
 
     pub(super) fn yield_to_verified_screenshot_at(&mut self, now: Instant) {
-        if self.active.as_ref().is_some_and(|toast| now >= toast.admitted + PENDING_TOAST_TTL) {
-            self.retire_active();
-        } else if let Some(active) = self.active.as_ref() {
-            active.pause_for_screenshot_at(now);
-        }
+        self.active.retain(|toast| {
+            if now >= toast.admitted + PENDING_TOAST_TTL || now >= toast.deadline() {
+                toast.wake_last_painter();
+                false
+            } else {
+                toast.pause_for_screenshot_at(now);
+                true
+            }
+        });
     }
 
     fn clear_presentation(&mut self) {
@@ -435,7 +463,7 @@ impl Notifications {
         // Keep delivery, but never recover a preview that was admitted or
         // displayed in private mode. Dedupe uses the original identity.
         if self.private || private {
-            if let Some(active) = self.active.as_mut() {
+            for active in &mut self.active {
                 redact_achievement(&mut active.achievement);
             }
             for toast in self.queue.iter_mut().chain(self.waiting.iter_mut()) {
@@ -443,10 +471,10 @@ impl Notifications {
             }
         }
         self.private = private;
-        if revoke_preview && let Some(active) = self.active.as_ref() {
-            // The card stays visible, but its already-painted text and rarity
-            // must not linger until the next animation/expiry tick.
-            active.wake_last_painter();
+        if revoke_preview {
+            // Redact every already-painted card, including on an independent
+            // viewport whose static reduced-motion stack might otherwise sleep.
+            self.wake_active_painters();
         }
     }
 
@@ -471,13 +499,16 @@ impl Notifications {
     }
 
     fn ready_len(&self) -> usize {
-        self.queue.len() + usize::from(self.active.is_some())
+        self.queue.len() + self.active.len()
     }
 
     fn promote_waiting(&mut self, now: Instant) {
-        if self.active.as_ref().is_some_and(|toast| now >= toast.deadline()) {
-            self.retire_active();
-        }
+        self.active.retain(|toast| {
+            if now >= toast.deadline() {
+                toast.wake_last_painter();
+                false
+            } else { true }
+        });
         self.queue.retain(|toast| toast.is_fresh_at(now));
         self.waiting.retain(|toast| toast.is_fresh_at(now));
         while self.ready_len() < MAX_QUEUED_TOASTS {
@@ -504,7 +535,9 @@ impl Notifications {
         if self.private {
             redact_achievement(&mut achievement);
         }
-        let toast = PendingAchievement { admitted, achievement };
+        let Some(id) = self.next_presentation_id.checked_add(1) else { return; };
+        self.next_presentation_id = id;
+        let toast = PendingAchievement { id, admitted, achievement };
         if ready {
             self.queue.push_back(toast);
         } else {
@@ -583,21 +616,30 @@ impl Notifications {
             self.clear_presentation();
             return None;
         }
-        if !visible && let Some(active) = self.active.take() {
-            if active.visible_until.get().is_none() {
-                // A frame never drew this candidate. Keep its FIFO position
-                // and original admission so re-entry cannot refresh it.
-                self.queue.push_front(PendingAchievement {
-                    admitted: active.admitted,
-                    achievement: active.achievement,
-                });
-            } else {
-                active.wake_last_painter();
+        let old_ids: Vec<_> = self.active.iter().map(|toast| toast.id).collect();
+        if !visible {
+            while let Some(active) = self.active.pop_back() {
+                if active.visible_until.get().is_none() {
+                    // Requeue only never-painted offers, in their original
+                    // FIFO order and without minting a new identity or TTL.
+                    self.queue.push_front(PendingAchievement {
+                        id: active.id,
+                        admitted: active.admitted,
+                        achievement: active.achievement,
+                    });
+                } else {
+                    active.wake_last_painter();
+                }
             }
         }
         self.promote_waiting(now);
-        if visible && self.active.is_none() {
-            self.active = self.queue.pop_front().map(|toast| ActiveAchievement {
+        while visible && self.active.len() < MAX_VISIBLE_TOASTS {
+            let Some(slot) = (0..MAX_VISIBLE_TOASTS)
+                .find(|&slot| !self.active.iter().any(|toast| toast.slot == slot)) else { break; };
+            let Some(toast) = self.queue.pop_front() else { break; };
+            self.active.push_back(ActiveAchievement {
+                id: toast.id,
+                slot,
                 achievement: toast.achievement,
                 admitted: toast.admitted,
                 visible_until: Cell::default(),
@@ -606,25 +648,45 @@ impl Notifications {
                 paint_target: RefCell::default(),
             });
         }
-        self.active.as_ref().map(ActiveAchievement::deadline)
+        // A sibling can arrive/expire while an existing reduced-motion card
+        // is visible. Wake its painter for a new stack layout, not just on
+        // the first/last visibility edge.
+        if self.active.iter().map(|toast| toast.id).ne(old_ids) {
+            self.wake_active_painters();
+        }
+        self.active.iter().map(ActiveAchievement::deadline).min()
     }
 
     pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
         self.root_ctx = Some(ctx.clone());
         let now = Instant::now();
-        let had_live_offer = self.active.as_ref().is_some_and(|toast| now < toast.deadline());
-        if let Some(until) = self.advance(now, visible) {
-            if !had_live_offer {
-                // poll_ingame can run before this update; give the new offer
-                // its first paint opportunity without waiting for its expiry.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
+        let before = self.visible_signature_at(now);
+        let until = self.advance(now, visible);
+        if before != self.visible_signature_at(now) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if let Some(until) = until {
             ctx.request_repaint_after_for(until.saturating_duration_since(now), egui::ViewportId::ROOT);
         }
     }
 
+    fn visible_signature_at(&self, now: Instant) -> [u64; MAX_VISIBLE_TOASTS] {
+        let mut ids = [0; MAX_VISIBLE_TOASTS];
+        if !self.quiet {
+            for (slot, toast) in ids.iter_mut().zip(self.active.iter().filter(|toast| now < toast.deadline())) {
+                *slot = toast.id;
+            }
+        }
+        ids
+    }
+
+    /// Identity-only change detector for ROOT and each independent viewport.
+    pub(super) fn visible_signature(&self) -> [u64; MAX_VISIBLE_TOASTS] {
+        self.visible_signature_at(Instant::now())
+    }
+
     pub(super) fn visible(&self) -> bool {
-        !self.quiet && self.active.as_ref().is_some_and(|toast| Instant::now() < toast.deadline())
+        !self.quiet && self.active.iter().any(|toast| Instant::now() < toast.deadline())
     }
 
     fn displayed_title(&self, achievement: &Achievement) -> Option<String> {
@@ -666,24 +728,74 @@ impl Notifications {
         self.show_at(ctx, theme, ToastPlacement::from_policy(ctx.content_rect(), corner, overlay_open), reduced_motion)
     }
 
-    /// Returns the occupied footprint for the ordinary HUD stack, including
-    /// Aurora's actual layout height rather than an estimate based on font size.
+    /// Reserve the actual painted stack footprint and count for the shared
+    /// routine HUD budget. Offers without room retain their admission TTL
+    /// and no presentation clock until there is a real slot to paint.
+    pub(super) fn show_stack(
+        &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
+    ) -> StackFootprint {
+        self.show_stack_at_time(ctx, theme, placement, reduced_motion, Instant::now())
+    }
+
+    #[cfg(test)]
     pub(super) fn show_at(
         &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
     ) -> Option<Rect> {
-        self.show_at_time(ctx, theme, placement, reduced_motion, Instant::now())
+        self.show_stack(ctx, theme, placement, reduced_motion).occupied
     }
 
+    #[cfg(test)]
     fn show_at_time(
         &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
         now: Instant,
     ) -> Option<Rect> {
-        let active = self.active.as_ref().filter(|_| !self.quiet)?;
+        self.show_stack_at_time(ctx, theme, placement, reduced_motion, now).occupied
+    }
+
+    fn show_stack_at_time(
+        &self, ctx: &egui::Context, theme: &Theme, mut placement: ToastPlacement,
+        reduced_motion: bool, now: Instant,
+    ) -> StackFootprint {
+        let mut stack = StackFootprint::default();
+        if self.quiet { return stack; }
+        let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx);
+        for active in &self.active {
+            if now >= active.deadline() {
+                if let Some(root) = &self.root_ctx { root.request_repaint_of(egui::ViewportId::ROOT); }
+                continue;
+            }
+            if now < active.admitted { continue; }
+            let content = placement.bounds;
+            if !content.is_finite() || !content.is_positive() { break; }
+            if stack.count > 0 {
+                // Do not squeeze a cropped stub into an already occupied
+                // corner. Native cards need their 42pt badge and real frame
+                // margins; Steam uses its official nominal card height.
+                let fits = if steam {
+                    let nominal = crate::bigpicture::steam_skin_overlay::compute_toast_rect_in_corner(content, placement.anchor, 0.0);
+                    nominal.height() >= crate::bigpicture::steam_skin_overlay::TOAST_HEIGHT
+                } else {
+                    content.height() >= 62.0 + 22.0_f32.min(content.height() * 0.10)
+                };
+                if !fits { break; }
+            }
+            if let Some(resting) = self.show_card_at_time(active, ctx, theme, placement, reduced_motion, now) {
+                let resting = resting.intersect(content);
+                if !resting.is_positive() { break; }
+                stack.occupied = Some(stack.occupied.map_or(resting, |old| old.union(resting)));
+                stack.count += 1;
+                placement = placement.after(Some(resting));
+            }
+        }
+        stack
+    }
+
+    fn show_card_at_time(
+        &self, active: &ActiveAchievement, ctx: &egui::Context, theme: &Theme,
+        placement: ToastPlacement, reduced_motion: bool, now: Instant,
+    ) -> Option<Rect> {
         let achievement = &active.achievement;
         let content = placement.bounds;
-        if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
-            return None;
-        }
         let was_unpainted = active.visible_until.get().is_none()
             || active.screenshot_remaining.get().is_some();
         let Some(remaining) = active.begin_paint_at(now) else {
@@ -718,7 +830,7 @@ impl Notifications {
             };
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
-                egui::Id::unique("overlay-achievement-notification-steam"),
+                egui::Id::unique(("overlay-achievement-notification-steam", active.slot)),
             ));
             use crate::bigpicture::steam_skin_overlay as skin;
             if let Some(resting) = paint_expanded_steam_achievement(&painter, placement, &spec, reduced_motion) {
@@ -737,7 +849,7 @@ impl Notifications {
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
         let text_w = (max_w - 76.0).clamp(1.0, 234.0);
-        let area = placement.area(egui::Id::unique("overlay-achievement-notification"), 20.0, 22.0)
+        let area = placement.area(egui::Id::unique(("overlay-achievement-notification", active.slot)), 20.0, 22.0)
             .show(ctx, |ui| {
                 ui.multiply_opacity(alpha);
                 ui.set_clip_rect(ui.clip_rect().intersect(content));
@@ -805,7 +917,7 @@ mod tests {
                 assert_eq!(notices.advance(first_frame, true), Some(admitted + PENDING_TOAST_TTL));
                 let no_surface = ToastPlacement::new(Rect::NOTHING, corner, false);
                 assert!(notices.show_at_time(&ctx, &theme, no_surface, true, first_frame).is_none());
-                assert!(notices.active.as_ref().unwrap().visible_until.get().is_none());
+                assert!(notices.active.front().unwrap().visible_until.get().is_none());
                 let render = |at| {
                     let mut achievement = None;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -820,7 +932,7 @@ mod tests {
                 };
                 let _ = render(first_frame); // egui Area measures itself on its first pass.
                 let (achievement, out) = render(first_frame + Duration::from_secs(1));
-                let live = notices.active.as_ref().unwrap();
+                let live = notices.active.front().unwrap();
                 assert_eq!(live.visible_until.get(), Some(first_frame + TOAST_DURATION));
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape,
                     Shape::Text(t) if t.galley.job.text == "Ach probe"
@@ -858,6 +970,109 @@ mod tests {
     }
 
     #[test]
+    fn w52_m27u_visible_achievement_stack_respects_aperture_lifetimes_and_shared_budget() {
+        use egui::{FontDefinitions, FontFamily, Shape};
+        use super::super::{HudQuiet, render_toasts_hud_view_budget, sync_overlay_active_skin_ctx};
+        let at = Instant::now();
+        for steam in [false, true] {
+            for corner in [Align2::LEFT_TOP, Align2::RIGHT_BOTTOM] {
+                let ctx = egui::Context::default();
+                let mut fonts = FontDefinitions::default();
+                let fallback = fonts.families[&FontFamily::Proportional].clone();
+                for family in ["semibold", "bold"] {
+                    fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                sync_overlay_active_skin_ctx(&ctx, steam);
+                let theme = Theme::aurora();
+                let mut notices = Notifications::default();
+                notices.start_at(7, 100);
+                let burst: Vec<_> = (1..=5).map(|id| (id, Achievement {
+                    name:format!("Synthetic award {id}"), unlocked:true, ..Default::default()
+                })).collect();
+                notices.enqueue_at(7, 100, &burst, at, 100);
+                assert_eq!(notices.advance(at, true), Some(at + PENDING_TOAST_TTL));
+                assert_eq!(notices.active.len(), MAX_VISIBLE_TOASTS);
+                assert_eq!(notices.waiting.len(), 2);
+                let first_signature = notices.visible_signature_at(at);
+                let slots = notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>();
+                assert_eq!(slots, [0, 1, 2]);
+                let hud = [crate::app::Toast::feedback_for_test("Extra HUD card", "", 5.0)];
+                let paint = |n: &Notifications, time, height: f32| {
+                    let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(600.0, height));
+                    let mut footprint = StackFootprint::default();
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, false);
+                        footprint = n.show_stack_at_time(ui.ctx(), &theme, placement, true, time);
+                        render_toasts_hud_view_budget(
+                            HudQuiet::default().allowed(&hud), false, steam, ui.ctx(), &theme,
+                            1.0, true, placement.after(footprint.occupied), true, false,
+                            MAX_VISIBLE_TOASTS.saturating_sub(footprint.count),
+                        );
+                    });
+                    out.textures_delta.clear();
+                    let inks = (1..=5).map(|id| {
+                        let label = format!("Synthetic award {id}");
+                        out.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(text) if text.galley.job.text == label => {
+                                let ink = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
+                                ink.is_positive().then_some(ink)
+                            }
+                            _ => None,
+                        })
+                    }).collect::<Vec<_>>();
+                    let extra_hud = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        Shape::Text(text) if text.galley.job.text == "Extra HUD card"));
+                    (footprint, inks, extra_hud)
+                };
+                let _ = paint(&notices, at, 120.0); // native Area measures on first pass
+                let (tiny, inks, _) = paint(&notices, at, 120.0);
+                assert_eq!(tiny.count, 1);
+                assert!(inks[0].is_some() && inks[1..].iter().all(Option::is_none));
+                assert_eq!(notices.active[0].visible_until.get(), Some(at + TOAST_DURATION));
+                assert!(notices.active.iter().skip(1).all(|toast| toast.visible_until.get().is_none()));
+
+                // A larger logical aperture (resolution or DPI change) makes
+                // room for actual sibling cards, each with its own paint clock.
+                let larger = at + Duration::from_secs(2);
+                let _ = paint(&notices, larger, 600.0);
+                let (stack, inks, extra) = paint(&notices, larger, 600.0);
+                assert_eq!(stack.count, MAX_VISIBLE_TOASTS);
+                assert!(inks[..3].iter().all(Option::is_some));
+                assert!(inks[3..].iter().all(Option::is_none));
+                assert!(!extra, "no fourth HUD card beyond the shared budget");
+                let [a,b,c] = [inks[0].unwrap(), inks[1].unwrap(), inks[2].unwrap()];
+                assert!(!a.intersect(b).is_positive() && !b.intersect(c).is_positive());
+                assert_eq!(a.center().y < b.center().y, corner.y() == Align::Min);
+                assert_eq!(b.center().y < c.center().y, corner.y() == Align::Min);
+                assert_eq!(notices.active[1].visible_until.get(), Some(larger + TOAST_DURATION));
+
+                notices.advance(at + TOAST_DURATION, true);
+                let next_signature = notices.visible_signature_at(at + TOAST_DURATION);
+                assert_ne!(first_signature, next_signature);
+                assert_eq!(notices.active.len(), 3);
+                assert_eq!(notices.waiting.len(), 1);
+                assert_eq!(notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>(), [1, 2, 0]);
+                assert_eq!(notices.active[0].visible_until.get(), Some(larger + TOAST_DURATION));
+                assert!(notices.active[2].visible_until.get().is_none());
+                let _ = paint(&notices, at + TOAST_DURATION, 600.0);
+                notices.set_private(true);
+                notices.set_private(false);
+                let (_, inks, _) = paint(&notices, at + TOAST_DURATION, 600.0);
+                assert!(inks.iter().all(Option::is_none), "no redacted preview returns");
+                notices.set_quiet(true);
+                assert!(notices.active.is_empty() && notices.queue.is_empty() && notices.waiting.is_empty());
+                notices.set_quiet(false);
+                notices.start_at(8, 110);
+                let (_, epoch) = notices.session.unwrap();
+                notices.enqueue_at(8, epoch, &[(1, Achievement { name:"Synthetic award 1".into(),
+                    unlocked:true, ..Default::default() })], larger, epoch);
+                assert_eq!(notices.ready_len(), 1, "equal numeric ID in next game is independent");
+            }
+        }
+    }
+
+    #[test]
     fn w52_unpainted_offer_keeps_its_fifo_age_and_never_crosses_game_switch() {
         let admitted = Instant::now();
         let ttl = admitted + PENDING_TOAST_TTL;
@@ -874,7 +1089,7 @@ mod tests {
         assert_eq!(n.queue.front().unwrap().achievement.name, "First game card");
         let before_expiry = ttl - Duration::from_millis(1);
         assert_eq!(n.advance(before_expiry, true), Some(ttl));
-        let active = n.active.as_ref().unwrap();
+        let active = n.active.front().unwrap();
         assert_eq!(active.begin_paint_at(ttl), None, "exact waiting expiry cannot start a card");
         assert!(active.visible_until.get().is_none());
         assert_eq!(n.advance(ttl, true), None);
@@ -884,7 +1099,7 @@ mod tests {
         assert!(n.advance(ttl, true).is_some());
         n.start_at(8, 120);
         assert_eq!(n.session, Some((8, 120)));
-        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
         n.enqueue_stored_at(7, &[a("Late old game")], ttl, 120);
         assert_eq!(n.advance(ttl, true), None);
         // A locked same-key notification must not consume the actual fresh
@@ -896,7 +1111,7 @@ mod tests {
         assert_eq!(n.advance(ttl, true), None);
         n.enqueue_stored_at(8, &[current], ttl, 120);
         assert_eq!(n.advance(ttl, true), Some(ttl + PENDING_TOAST_TTL));
-        let shown = n.active.as_ref().unwrap();
+        let shown = n.active.front().unwrap();
         assert_eq!(shown.achievement.name, "Current game");
         assert_eq!(shown.begin_paint_at(ttl), Some(TOAST_DURATION));
         assert_eq!(shown.begin_paint_at(ttl + Duration::from_secs(4)), Some(Duration::from_secs(1)));
@@ -951,29 +1166,39 @@ mod tests {
             assert!(draws_name(&n));
         }
         wakes.store(0, Ordering::Relaxed);
+        assert_eq!(n.active.len(), 2);
+        assert!(n.active.iter().all(|toast| toast.visible_until.get().is_some()));
         n.set_private(true);
-        assert!(n.visible(), "redaction does not remove the generic card");
-        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(n.visible(), "redaction does not remove the generic cards");
+        let privacy_wakes = wakes.load(Ordering::Relaxed);
+        assert!(privacy_wakes >= 1);
+        assert!(n.active.iter().all(|toast| toast.achievement.name.is_empty()
+            && toast.achievement.global_percent.is_nan()));
         n.set_private(true);
-        assert_eq!(wakes.load(Ordering::Relaxed), 1, "no recurring wake at the same policy");
+        assert_eq!(wakes.load(Ordering::Relaxed), privacy_wakes, "no recurring wake at the same policy");
         n.set_private(false);
         for _ in 0..4 {
-            assert!(!draws_name(&n), "the retired preview may not return");
+            assert!(!draws_name(&n), "the retired previews may not return");
         }
 
+        let handoff = n.active.front().unwrap().deadline();
+        let admitted = now;
+        n.set_private(true);
+        n.queue_completion(&Achievement { name:"Synthetic successor".into(), ..Default::default() },
+            admitted, Duration::ZERO);
+        n.set_private(false);
         wakes.store(0, Ordering::Relaxed);
-        let handoff = n.active.as_ref().unwrap().deadline();
-        let next_pending = n.queue.front().unwrap().admitted + PENDING_TOAST_TTL;
-        assert_eq!(n.advance(handoff, true), Some(next_pending));
-        assert_eq!(wakes.load(Ordering::Relaxed), 1, "one card replaced another without hiding");
-        assert!(n.active.as_ref().unwrap().paint_target.borrow().is_none());
-        assert!(n.active.as_ref().unwrap().achievement.global_percent.is_nan());
+        assert_eq!(n.advance(handoff, true), Some(admitted + PENDING_TOAST_TTL));
+        assert!(wakes.load(Ordering::Relaxed) >= 1, "stack replaced without an empty visibility edge");
+        assert_eq!(n.active.len(), 1);
+        assert!(n.active.front().unwrap().paint_target.borrow().is_none());
+        assert!(n.active.front().unwrap().achievement.global_percent.is_nan());
         for _ in 0..4 {
             assert!(!draws_name(&n));
         }
         wakes.store(0, Ordering::Relaxed);
         n.start(8);
-        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
         assert_eq!(wakes.load(Ordering::Relaxed), 1, "retire the old game's painted card");
     }
 
@@ -989,7 +1214,7 @@ mod tests {
         n.set_quiet(true);
         n.enqueue(7, 1, &[(2, Achievement { unlocked: true, ..Achievement::default() })]);
         n.enqueue_stored(7, &[Achievement { unlocked: true, ..Achievement::default() }]);
-        assert!(n.queue.is_empty() && !n.visible() && n.active.is_none());
+        assert!(n.queue.is_empty() && !n.visible() && n.active.is_empty());
         n.set_quiet(false);
         let (_, since) = n.session.unwrap();
         assert!(since > 1);
@@ -1036,7 +1261,7 @@ mod tests {
         let ctx = egui::Context::default();
         notices.update(true, &ctx);
         assert!(notices.visible());
-        notices.active.as_ref().unwrap().visible_until.set(Some(Instant::now()));
+        notices.active.front().unwrap().visible_until.set(Some(Instant::now()));
         notices.update(true, &ctx);
         assert!(!notices.visible());
     }
@@ -1052,18 +1277,18 @@ mod tests {
             }, admitted, Duration::ZERO);
         }
         assert_eq!(n.advance(admitted, true), Some(admitted + PENDING_TOAST_TTL));
-        let first = n.active.as_ref().unwrap();
+        let first = n.active.front().unwrap();
         assert_eq!(first.achievement.name, "First unlock");
         assert_eq!(first.begin_paint_at(admitted), Some(TOAST_DURATION));
         assert_eq!(n.ready_len(), 2);
 
         assert_eq!(n.advance(admitted + Duration::from_secs(1), false), None);
-        assert!(n.active.is_none());
+        assert!(n.active.is_empty());
         assert_eq!(n.queue.len(), 1);
 
         let reentered = admitted + TOAST_DURATION + Duration::from_secs(1);
         assert_eq!(n.advance(reentered, true), Some(admitted + PENDING_TOAST_TTL));
-        let active = n.active.as_ref().unwrap();
+        let active = n.active.front().unwrap();
         assert_eq!(active.achievement.name, "Next unlock");
         assert_eq!(active.begin_paint_at(reentered), Some(TOAST_DURATION));
         assert_eq!(active.achievement.icon, "next.png");
@@ -1083,7 +1308,7 @@ mod tests {
         }
         assert_eq!(n.waiting.len(), 1);
         let _ = n.advance(admitted, true);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(admitted), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(admitted), Some(TOAST_DURATION));
         let _ = n.advance(admitted + Duration::from_secs(1), false);
         assert!(n.waiting.is_empty());
         assert_eq!(n.queue.back().unwrap().admitted, admitted);
@@ -1095,7 +1320,7 @@ mod tests {
         }, reentered - Duration::from_secs(1), Duration::ZERO);
         assert_eq!(n.waiting.len(), 1);
         assert_eq!(n.advance(reentered, true), Some(reentered - Duration::from_secs(1) + PENDING_TOAST_TTL));
-        let active = n.active.as_ref().unwrap();
+        let active = n.active.front().unwrap();
         assert_eq!(active.achievement.name, "Fresh unlock");
         assert_eq!(active.achievement.icon, "fresh.png");
         assert!(n.queue.is_empty() && n.waiting.is_empty());
@@ -1150,7 +1375,7 @@ mod tests {
         n.enqueue_at(7, epoch, &[(17, stale.clone())], now, 100);
         n.enqueue_stored_at(7, &[stale], now, 100);
         assert!(n.seen.is_empty() && n.seen_keys.is_empty());
-        assert!(n.queue.is_empty() && n.waiting.is_empty() && n.active.is_none());
+        assert!(n.queue.is_empty() && n.waiting.is_empty() && n.active.is_empty());
         let completed = Achievement { unlocked: true, unlock_time: 100, ..progress.clone() };
         n.enqueue_stored_at(7, &[completed.clone()], now, 100);
         n.enqueue_at(7, epoch, &[(17, completed.clone()), (17, completed.clone())], now, 100);
@@ -1158,7 +1383,7 @@ mod tests {
         assert_eq!(n.ready_len(), 1);
         assert_eq!(n.seen.len(), 1);
         assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
-        let visible = n.active.as_ref().unwrap();
+        let visible = n.active.front().unwrap();
         assert!(visible.achievement.unlocked);
         assert_eq!(visible.achievement.icon, "current");
         assert_eq!(visible.begin_paint_at(now), Some(TOAST_DURATION));
@@ -1177,13 +1402,13 @@ mod tests {
             ..first.clone() };
         n.enqueue_at(7, epoch, &[(1, first.clone()), (2, next.clone())], now, 100);
         assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(now), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(now), Some(TOAST_DURATION));
         n.next_poll = Some(now + POLL_INTERVAL);
         // Same-second renderer connection loss/replacement, not GameStarted.
         n.restart_renderer_at(7, 100);
         let (_, retry) = n.session.unwrap();
         assert!(retry > epoch);
-        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
         assert!(n.next_poll.is_none());
         assert_eq!(n.seen.len(), 2);
         // A late reply of the retired poll, then an undated stored duplicate
@@ -1209,10 +1434,10 @@ mod tests {
             unlock_time: current, ..first };
         n.enqueue_at(8, current, &[(1, b)], now, current);
         assert_eq!(n.advance(now, true), Some(now + PENDING_TOAST_TTL));
-        assert_eq!(n.active.as_ref().unwrap().achievement.icon, "B-art");
+        assert_eq!(n.active.front().unwrap().achievement.icon, "B-art");
         n.start_at(0, 103);
         n.restart_renderer_at(8, 103);
-        assert!(n.session.is_none() && n.queue.is_empty() && n.active.is_none());
+        assert!(n.session.is_none() && n.queue.is_empty() && n.active.is_empty());
     }
 
     #[test]
@@ -1291,9 +1516,10 @@ mod tests {
         n.enqueue_stored(7,&[a,b]);
         assert_eq!(n.waiting.len(),3,"elided display titles are not dedupe keys");
         let _ = n.advance(Instant::now(), true);
-        n.active.as_ref().unwrap().visible_until.set(Some(Instant::now()));
+        n.active.front().unwrap().visible_until.set(Some(Instant::now()));
         n.update(true,&egui::Context::default());
-        assert_eq!(n.queue.back().unwrap().achievement.icon,"different.png");
+        assert_eq!(n.active.back().unwrap().achievement.icon,"different.png");
+        assert_eq!(n.active.len(), MAX_VISIBLE_TOASTS);
         assert_eq!(n.waiting.len(),2);
         n.start(8);
         assert!(n.waiting.is_empty()&&n.queue.is_empty());
@@ -1331,7 +1557,7 @@ mod tests {
         assert_eq!(n.displayed_title(&secret).as_deref(), Some("Secret Boss"));
 
         n.set_private(true);
-        let active = &n.active.as_ref().unwrap().achievement;
+        let active = &n.active.front().unwrap().achievement;
         assert!(active.name.is_empty() && active.icon.is_empty());
         assert_eq!(n.displayed_title(&secret), None);
 
@@ -1376,7 +1602,7 @@ mod tests {
         let ctx = egui::Context::default();
         n.set_quiet(true);
         n.update(true, &ctx);
-        assert!(!n.visible() && n.queue.is_empty() && n.active.is_none());
+        assert!(!n.visible() && n.queue.is_empty() && n.active.is_empty());
     }
 
     #[test]
@@ -1449,13 +1675,13 @@ mod tests {
         // A screenshot before the first paint does not start the award clock.
         n.yield_to_verified_screenshot_at(at);
         let first_paint = at + Duration::from_secs(1);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
         let screenshot = first_paint + Duration::from_secs(1);
         n.yield_to_verified_screenshot_at(screenshot);
         let later = screenshot + Duration::from_secs(8);
         n.yield_to_verified_screenshot_at(later);
         assert_eq!(n.advance(later, true), Some(at + PENDING_TOAST_TTL));
-        let active = n.active.as_ref().unwrap();
+        let active = n.active.front().unwrap();
         assert_eq!(active.achievement.name, "First");
         assert_eq!(active.begin_paint_at(later), Some(Duration::from_secs(4)));
         // Cross-source repeats do not add another First, before or after yield.
@@ -1463,7 +1689,7 @@ mod tests {
         n.enqueue_at(7, since, &[(1, row("First"))], later, 110);
         let after = later + Duration::from_secs(4);
         n.advance(after, true);
-        assert_eq!(n.active.as_ref().unwrap().achievement.name, "Second");
+        assert_eq!(n.active.front().unwrap().achievement.name, "Second");
         assert!(n.queue.is_empty());
     }
 
@@ -1477,10 +1703,10 @@ mod tests {
         n.enqueue_at(7, old_generation, &[(1, row.clone())], at, 100);
         let paint = at + Duration::from_secs(16);
         n.advance(paint, true);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(paint), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(paint), Some(TOAST_DURATION));
         n.yield_to_verified_screenshot_at(paint + Duration::from_secs(1));
         let resume = at + PENDING_TOAST_TTL - Duration::from_secs(1);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(resume), Some(Duration::from_secs(4)));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(resume), Some(Duration::from_secs(4)));
         assert_eq!(n.advance(at + PENDING_TOAST_TTL, true), None);
         n.start_at(8, 110);
         let next_generation = n.session.unwrap().1;
@@ -1490,7 +1716,7 @@ mod tests {
         assert_eq!(n.advance(later, true), None);
         n.enqueue_at(8, next_generation, &[(1, row.clone())], later, 121);
         n.advance(later, true);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(later), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(later), Some(TOAST_DURATION));
         n.yield_to_verified_screenshot_at(later + Duration::from_millis(300));
         n.restart_renderer_at(8, 122);
         n.enqueue_at(8, next_generation, &[(2, row.clone())], later, 122);
@@ -1509,18 +1735,19 @@ mod tests {
         n.enqueue_stored_at(7, &[row("A"), row("B"), row("C")], at, 100);
         assert_eq!(n.advance(at, true), Some(at + PENDING_TOAST_TTL));
         n.yield_to_priority_feedback();
-        assert_eq!(n.active.as_ref().unwrap().achievement.name, "A");
-        assert_eq!(n.active.as_ref().unwrap().deadline(), at + PENDING_TOAST_TTL);
+        assert_eq!(n.active.front().unwrap().achievement.name, "A");
+        assert_eq!(n.active.front().unwrap().deadline(), at + PENDING_TOAST_TTL);
 
         let first_paint = at + Duration::from_secs(4);
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
         n.yield_to_priority_feedback();
         n.yield_to_priority_feedback();
-        assert!(n.active.is_none());
+        assert_eq!(n.active.iter().map(|toast| toast.achievement.name.as_str()).collect::<Vec<_>>(), ["B", "C"]);
+        assert!(n.active.iter().all(|toast| toast.visible_until.get().is_none()));
 
         let just_before_ttl = at + PENDING_TOAST_TTL - Duration::from_millis(1);
         assert_eq!(n.advance(just_before_ttl, true), Some(at + PENDING_TOAST_TTL));
-        assert_eq!(n.active.as_ref().unwrap().achievement.name, "B");
+        assert_eq!(n.active.front().unwrap().achievement.name, "B");
         n.yield_to_priority_feedback();
         assert_eq!(n.advance(at + PENDING_TOAST_TTL, true), None);
         assert!(n.queue.is_empty() && n.waiting.is_empty());
@@ -1543,9 +1770,9 @@ mod tests {
         n.enqueue_at(7, 100, &burst, at, 100);
         assert_eq!(n.ready_len() + n.waiting.len(), MAX_QUEUED_TOASTS + MAX_WAITING_TOASTS);
         assert!(n.advance(at, true).is_some());
-        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(at), Some(TOAST_DURATION));
+        assert_eq!(n.active.front().unwrap().begin_paint_at(at), Some(TOAST_DURATION));
         n.set_quiet(true);
-        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
         n.set_quiet(false);
         let (_, current) = n.session.unwrap();
         let next = at + Duration::from_secs(1);
@@ -1586,14 +1813,14 @@ mod tests {
         assert_eq!(n.advance(now + Duration::from_secs(13), false), None);
         let reenter = now + Duration::from_secs(14);
         assert_eq!(n.advance(reenter, true), Some(now + PENDING_TOAST_TTL));
-        assert_eq!(n.active.as_ref().unwrap().achievement.name, immediate.name);
+        assert_eq!(n.active.front().unwrap().achievement.name, immediate.name);
         assert!(n.queue.is_empty() && n.waiting.is_empty());
 
         n.start_at(0, 114);
         n.enqueue_stored_at(7, &[immediate.clone()], reenter, 114);
         n.start_at(8, 114);
         n.enqueue_at(7, 70, &[(3, immediate)], reenter, 114);
-        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert!(n.active.is_empty() && n.queue.is_empty() && n.waiting.is_empty());
         let (_, epoch) = n.session.unwrap();
         assert_eq!(epoch, 114);
         let current = row("Current game unlock", 114);
@@ -1631,7 +1858,7 @@ mod tests {
             notices.start(7);
             notices.enqueue_stored(7, &[Achievement { name: name.into(), description: "Jeu terminé".into(), unlocked: true, ..Default::default() }]);
             let _ = notices.advance(Instant::now(), true);
-            notices.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
+            notices.active.front().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
             // The same physical aperture at two logical scales; use real fonts
             // and the production painter, not an estimated character count.
             let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(400.0, 400.0) / scale);
@@ -1695,7 +1922,7 @@ mod tests {
                 name: title.into(), description: description.into(), unlocked: true, ..Default::default()
             }]);
             let _ = notices.advance(Instant::now(), true);
-            notices.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
+            notices.active.front().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
 
             let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(400.0, 400.0) / scale);
             let placement = ToastPlacement::new(screen, Align2::RIGHT_BOTTOM, true);
@@ -1762,7 +1989,7 @@ mod tests {
             }],
         );
         let _ = n.advance(Instant::now(), true);
-        n.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
+        n.active.front().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
 
         let ctx = egui::Context::default();
         ctx.data_mut(|d| {
@@ -1871,7 +2098,7 @@ mod tests {
             if n.visible() {
                 // Sample the real stable paint phase rather than waiting out
                 // the animation (or mistaking a transparent entry for no cue).
-                n.active.as_ref().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
+                n.active.front().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
             }
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
@@ -1916,7 +2143,7 @@ mod tests {
             if rows.len() == 1 && rows[0].name == ALPHA && rows[0].unlocked && rows[0].unlock_time == since));
         assert!(matches!(state.achievement_list.get(&B), Some(Ok(rows))
             if rows.len() == 1 && rows[0].name == BETA && !rows[0].unlocked));
-        n.active.as_ref().unwrap().visible_until.set(Some(Instant::now()));
+        n.active.front().unwrap().visible_until.set(Some(Instant::now()));
         assert_eq!(render(&mut n), [0, 0, 0], "after the actual expiry, no duplicate title may surface");
 
         n.start(B);
