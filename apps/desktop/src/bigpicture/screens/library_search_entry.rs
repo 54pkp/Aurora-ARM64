@@ -430,6 +430,7 @@ struct SearchTabExt {
     submitted_scope: Option<SearchImeScope>,
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
+    grid_back: Option<GridFocusStamp>,
     ime: SearchIme,
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
@@ -776,6 +777,26 @@ fn grid_focus_change(
         Some((_, anchor)) => GridFocusChange::Reveal(anchor),
         None => GridFocusChange::Retire,
     }
+}
+
+/// Only Back can leave a missing result's position as a *focus* hint. Stay in
+/// the current tab's admitted grid and the same result source: a Library game
+/// becoming hidden must not move A to that game's Store card, for example.
+fn returned_grid_neighbor(
+    visit: &Visit, old: GridFocusStamp, anchors: impl IntoIterator<Item = (usize, FocusAnchor)>,
+) -> Option<FocusAnchor> {
+    let FocusAnchor::Row(prior) = old.anchor else { return None };
+    if visit.key(prior.source, prior.app) != prior {
+        return None;
+    }
+    anchors.into_iter().filter(|&(_, anchor)| {
+        matches!(anchor, FocusAnchor::Row(row)
+            if row.source == prior.source && visit.key(row.source, row.app) == row)
+    }).min_by_key(|&(slot, _)| {
+        let rows = (slot / SEARCH_GRID_COLUMNS).abs_diff(old.slot / SEARCH_GRID_COLUMNS);
+        let cols = (slot % SEARCH_GRID_COLUMNS).abs_diff(old.slot % SEARCH_GRID_COLUMNS);
+        (rows.saturating_add(cols), slot.abs_diff(old.slot), slot)
+    }).map(|(_, anchor)| anchor)
 }
 
 fn append_store_more(cards: &mut Vec<UnifiedCard<'_>>, tab: SearchTab, visit: &Visit) {
@@ -2883,6 +2904,58 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn m24j_search_ime_async_store_return_uses_current_same_source_neighbor_only() {
+        use egui::{Event, ImeEvent};
+        let who = Owner { account: 7, language: "schinese", country: Some("CN".into()),
+            online: true, demo: false, store_allowed: true };
+        let mut visit = Visit::default();
+        let session = (2, 3);
+        visit.sync_session(session);
+        let scope = SearchImeScope { visit: 1, account: who.account, session,
+            language: who.language, edit_epoch: 4 };
+        let mut ime = SearchIme::default();
+        let committed = "\u{4f60}\u{597d}";
+        let mut submitted = committed.to_owned();
+        let mut vetted = Some(scope);
+        visit.sync(who.clone(), committed, 4, 1, false);
+        assert!(ime.take(scope, 1, true, &mut vec![]).0.is_empty());
+        let preedit = Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+        assert!(ime.take(scope, 2, true, &mut vec![preedit]).1);
+        assert!(ime.cancel_candidate_on_back(scope, 3, false));
+        let late = Event::Ime(ImeEvent::Commit("late".into()));
+        let (text, fenced) = ime.take(scope, 3, true, &mut vec![late]);
+        assert_eq!((text.as_str(), fenced), ("", true));
+        fence_search_submission(&mut vetted, scope, fenced, committed, &mut submitted);
+        assert_eq!(submitted, committed);
+        assert!(visit.store_poll(&who, session, committed, 4, &submitted, fenced).is_none());
+        assert_eq!(visit.store_poll(&who, session, committed, 4, &submitted, false), Some(true));
+        visit.update_store_response(true, &Projection::<Vec<u32>>::Empty, Some(0));
+        assert_eq!(visit.pill_count(Scope::Store), Some(0));
+        visit.observe_store(true, &Projection::Ready(vec![42_u32, 43]));
+        visit.set_source_count(Source::Store, Some(2));
+        visit.scope = SearchTab::Store.projection_scope();
+        let old = FocusAnchor::Row(visit.key(Source::Store, 42));
+        let stamp = GridFocusStamp { tab: SearchTab::Store, anchor: old, slot: 9 };
+        visit.remember_focus(old);
+        assert_eq!(visit.sync(who.clone(), committed, 4, 2, true), (false, true));
+        assert_eq!(visit.focus_anchor(), Some(old));
+        assert_eq!(visit.scope, Scope::Store);
+        let near = FocusAnchor::Row(visit.key(Source::Store, 43));
+        let far = FocusAnchor::Row(visit.key(Source::Store, 44));
+        let now_hidden = FocusAnchor::Row(visit.key(Source::Hidden, 42));
+        let wrong = FocusAnchor::Row(visit.key(Source::Library, 42));
+        assert_eq!(grid_focus_change(Some(stamp), SearchTab::Store, Some(focus_id(old)),
+            [(3, old), (8, near)]), GridFocusChange::Reveal(old));
+        let changed = [(9, now_hidden), (10, wrong), (8, near), (20, far)];
+        assert_eq!(grid_focus_change(Some(stamp), SearchTab::Store, Some(focus_id(old)), changed),
+            GridFocusChange::Retire);
+        assert_eq!(returned_grid_neighbor(&visit, stamp, changed), Some(near));
+        assert_eq!(returned_grid_neighbor(&visit, stamp, [(9, now_hidden), (10, wrong)]), None);
+        visit.sync(who, "edited", 5, 2, false);
+        assert_eq!(returned_grid_neighbor(&visit, stamp, [(8, near)]), None);
+    }
+
+    #[test]
     fn w39_search_store_more_reorders_then_retires_on_blank_or_replaced_response() {
         let mut visit = visit();
         visit.observe_store(true, &Projection::<()>::Ready(()));
@@ -3089,6 +3162,7 @@ impl Entry {
         }
         visit.scope = ext.tab.projection_scope();
         if changed {
+            ext.grid_back = None;
             ext.clear_counts();
             *bp.scroller("global-library-hits") = Default::default();
             *bp.scroller("global-store-hits") = Default::default();
@@ -3116,6 +3190,8 @@ impl Entry {
             ext.continuation_focus = None;
             visit.cancel_native_store_next();
             restore_search_result_focus(bp, &visit);
+            ext.grid_back = ext.grid_focus.filter(|stamp|
+                stamp.tab == ext.tab && visit.focus_anchor() == Some(stamp.anchor));
         }
         let mut keyboard_result = None;
         if let Some(candidate) = keyboard_return {
@@ -3221,6 +3297,7 @@ impl Entry {
             self.ext.ime.leave_tab();
             self.ext.tab = SearchTab::All;
             self.ext.grid_focus = None;
+            self.ext.grid_back = None;
             self.ext.keyboard_result = None;
             self.keyboard_result = None;
             self.visit.scope = Scope::All;
@@ -3521,6 +3598,7 @@ impl Entry {
             self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
             bp.focus.suppress_drawer_pointer();
             self.ext.grid_focus = None;
+            self.ext.grid_back = None;
             self.visit.clear_focus();
             // Paint the exiting tab once with its own original projection
             // and no body activation. Commit selection once, before save.
@@ -3532,7 +3610,7 @@ impl Entry {
         }
 
         let browse = browse && !switched && !block_pointer;
-        let activate = browse && self.accepts_inputs();
+        let mut activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
         // Standard pill bottom is y86 CSS. If a long localized label
@@ -3664,15 +3742,35 @@ impl Entry {
                 ui.ctx().request_repaint();
             }
 
+            // A Back qualifying during an IME or covered frame is resolved only
+            // on the first current interactive projection. A later reply must
+            // not reopen this one-shot fallback or steal explicit user focus.
+            let grid_back = if browse {
+                self.ext.grid_back.take().filter(|old|
+                    old.tab == self.ext.tab && previous_anchor == Some(old.anchor)
+                        && bp.focus.current == Some(focus_id(old.anchor)))
+            } else {
+                None
+            };
             let unchanged_slot = self.ext.grid_focus.is_some_and(|old|
                 cards.get(old.slot).and_then(|card| card.retained_grid_anchor(&self.visit, old.slot)) == Some(old.anchor));
             if browse && !unchanged_slot {
-                let anchors = cards.iter().enumerate()
-                    .filter_map(|(slot, card)| card.retained_grid_anchor(&self.visit, slot).map(|anchor| (slot, anchor)));
-                let preferred = match grid_focus_change(self.ext.grid_focus, self.ext.tab, bp.focus.current, anchors) {
+                let visit = &self.visit;
+                let anchors = || cards.iter().enumerate()
+                    .filter_map(move |(slot, card)| card.retained_grid_anchor(visit, slot).map(|anchor| (slot, anchor)));
+                let preferred = match grid_focus_change(self.ext.grid_focus, self.ext.tab, bp.focus.current, anchors()) {
                     GridFocusChange::Unchanged => None,
                     GridFocusChange::Reveal(anchor) => Some(focus_id(anchor)),
-                    GridFocusChange::Retire => Some(tab_focus_id(self.ext.tab)),
+                    GridFocusChange::Retire => {
+                        let neighbor = grid_back.and_then(|old| returned_grid_neighbor(&self.visit, old, anchors()));
+                        if neighbor.is_some() {
+                            // A new focus target cannot inherit the old result's
+                            // click/confirm receipt, including a held contact.
+                            bp.focus.suppress_drawer_pointer();
+                            activate = false;
+                        }
+                        Some(neighbor.map_or_else(|| tab_focus_id(self.ext.tab), focus_id))
+                    }
                 };
                 if let Some(id) = preferred {
                     // Focus::end sees a surviving ID and otherwise does not
