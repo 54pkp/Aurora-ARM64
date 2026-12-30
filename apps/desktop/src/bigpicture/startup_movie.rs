@@ -1424,7 +1424,7 @@ mod tests {
             repeat: false,
             modifiers: Default::default(),
         };
-        ctx.run_ui(egui::RawInput { events: vec![escape_down], focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![escape_down], focused: true, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             assert!(enqueue_preview(ctx, scope, 8, choice.clone(), prefs));
             hidden.preview_return = PreviewReturn::capture(ctx, scope, 8);
@@ -1433,7 +1433,8 @@ mod tests {
             assert!(hidden.active.is_none());
             assert!(hidden.preview_return.is_none());
             assert!(ctx.data(|d| d.get_temp::<Preview>(preview_key())).is_none());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(hide_probe_tx.try_send(true).is_err());
         assert!(hidden.failed_source.is_none());
         assert!(hidden.legacy_intro());

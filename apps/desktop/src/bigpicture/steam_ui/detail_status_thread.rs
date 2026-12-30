@@ -1161,7 +1161,7 @@ mod tests {
                     assert_eq!(accepted, expected, "rev={rev} sending={sending} scale={scale}");
                     bp.focus.end(&[anchor], anchor);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
         }
         let rows = [

@@ -1051,7 +1051,7 @@ mod w33_launcher_caret_tests {
                         true, caret, Some(selected.clone()));
                     expected_x = Some(x);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let x = expected_x.unwrap();
                 assert!(out.shapes.iter().any(|shape| shape.clip_rect == visible
                     && matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }

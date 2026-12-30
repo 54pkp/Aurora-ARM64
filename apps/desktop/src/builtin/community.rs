@@ -1731,7 +1731,7 @@ mod tests {
             let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
             assert!(ui.data(|data| data.get_temp::<ImagePicker>(id.with("image-picker")).is_some()));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         let escape = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -1749,7 +1749,7 @@ mod tests {
             assert!(!ui.input(|i| i.key_pressed(Key::Escape)));
             assert!(!direct_attachment_open(ui, id));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         let path = std::path::PathBuf::from("synthetic.png");
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1763,7 +1763,7 @@ mod tests {
             let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
             assert!(direct_attachment_open(ui, id));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
 
         for friend in [3, 2] {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1774,7 +1774,7 @@ mod tests {
                 assert_eq!(image_draft(ui.ctx(), 1, 4, peer), Some(path.clone()));
                 assert!(image_draft(ui.ctx(), 1, 4, ChatRecipient::Friend(3)).is_none());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 

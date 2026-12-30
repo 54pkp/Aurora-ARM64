@@ -13967,12 +13967,12 @@ mod memory_trim_tests {
         let mut queue = vec![Press::Move(Dir::Down), Press::Move(Dir::Down)];
 
         // Frame 0: open dialog and move focus onto ExitAnyway.
-        let out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!dialog.sync_review(ExitDownloadReview::capture(&state), ui.ctx().cumulative_frame_nr()));
             let _ = dialog.read_frame(ui.ctx(), Some(&mut queue));
             assert_eq!(dialog.focus, ExitDialogFocus::ExitAnyway);
         });
-        out0.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out0);
 
         // Between frames: job swaps to a different app/job!
         state.downloads.remove(&10);
@@ -13988,7 +13988,7 @@ mod memory_trim_tests {
         // Frame 1: user attempts to confirm ExitAnyway (A or click) after job swap.
         // Must reset focus to Stay, disarm Exit on this frame, and flag re-review.
         queue.push(Press::A);
-        let out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             let changed = dialog.sync_review(ExitDownloadReview::capture(&state), frame);
             assert!(changed);
@@ -14011,11 +14011,11 @@ mod memory_trim_tests {
                 ExitDialogAction::Cancel
             );
         });
-        out1.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out1);
 
         // Frame 2: after seeing the updated copy for job 20, user explicitly re-selects ExitAnyway.
         queue.extend([Press::Move(Dir::Down), Press::Move(Dir::Down), Press::A]);
-        let out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             let changed = dialog.sync_review(ExitDownloadReview::capture(&state), frame);
             assert!(!changed);
@@ -14027,7 +14027,7 @@ mod memory_trim_tests {
                 ExitDialogAction::Exit
             );
         });
-        out2.drop_without_applying_deltas();
+        crate::test_textures::finish_frame(&ctx, &mut out2);
     }
 }
 

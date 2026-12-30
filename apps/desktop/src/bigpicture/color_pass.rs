@@ -1617,7 +1617,7 @@ pub(super) mod native_drawer {
                     paint_tier2_color_pass_checked(ui.ctx(), &plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
                 },
             );
-            drawer_first.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut drawer_first);
             let mesh_count = drawer_first.shapes.iter()
                 .filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
             let viewport_tints = drawer_first.shapes.iter().filter(|s| {
@@ -1637,7 +1637,7 @@ pub(super) mod native_drawer {
                     panel.paint_checked(ui, tint);
                 },
             );
-            viewport_first.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut viewport_first);
             let mesh_count = viewport_first.shapes.iter()
                 .filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
             let viewport_tints = viewport_first.shapes.iter().filter(|s| {
@@ -2835,7 +2835,7 @@ mod w21_hdr_tests {
                 paint_tier2_color_pass_checked(ui.ctx(), &tier2_plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let fills = out.shapes.iter().filter(|s| {
             matches!(&s.shape, egui::Shape::Rect(r) if r.rect == screen && r.fill != Color32::TRANSPARENT)
         }).count();
@@ -2847,7 +2847,7 @@ mod w21_hdr_tests {
             egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
             |ui| paint_tier2_color_pass(ui.ctx(), &tier2_plan),
         );
-        ctm_veto.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut ctm_veto);
         assert!(ctm_veto.shapes.is_empty());
         set_live_compositor_supports_ctm(false);
 

@@ -2554,7 +2554,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (intent, check_exists, texts)
         };
 

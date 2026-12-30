@@ -12855,7 +12855,7 @@ mod tests {
             let mut result = None;
             let mut hit = None;
             let create = std::cell::Cell::new(false);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
                 let metrics = shortcut_grid_metrics(view, 1.0);
                 let mut input = base_draw_input(view, &theme);
@@ -12863,7 +12863,8 @@ mod tests {
                 result = draw_non_steam_grid(bp, ui, metrics.gutter, 0.0, view.width() - 2.0 * metrics.gutter,
                     view, &input, &metrics, model, 1.0).1;
                 hit = ui.ctx().read_response(id).map(|r| (r.interact_rect.center(), r.clicked(), r.sense.senses_click()));
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (result, hit.expect("visible toolbar control"), create.get())
         };
 
@@ -12928,14 +12929,15 @@ mod tests {
                 if let Some(dir) = dir { assert!(!drawer.handle_press(Press::Move(dir), 1.0)); }
                 if confirm { assert!(!drawer.handle_press(Press::A, 1.0)); }
                 let mut result = (None, false);
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                     w08_store_view(ui, W08View {
                         owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(), tab: LibraryTab::NonSteam,
                         ready: false, shortcut_scope: model.shortcut_view.scope,
                         shortcut_alphabetical: false, shortcut_opener: opener,
                     });
                     result = draw_library_overlay(drawer, ui, screen, 1.5, 0.0, &model, true);
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 result
             };
             let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
@@ -15722,7 +15724,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     action = draw_library_overlay(state, ui, screen, scale, 2.0, m, true);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 action
             };
             let mut state = LibraryFilterDrawerState::sort_menu(1.0);

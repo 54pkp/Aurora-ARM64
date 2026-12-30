@@ -1491,7 +1491,7 @@ mod tests {
                 write(ctx, view);
                 assert_eq!(field_value(&bp, ctx, key).as_deref(), expected);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 

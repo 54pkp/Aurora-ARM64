@@ -5275,7 +5275,7 @@ fn w53_m28w_move_same_mount_insufficient_removal_and_cancel_report_change() {
             ));
         }
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 
     // 3. Device removal refuses dispatch and retires prior selection/return.
     assert_eq!(

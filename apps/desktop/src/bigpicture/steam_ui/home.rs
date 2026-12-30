@@ -12007,7 +12007,7 @@ mod tests {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.42, false, press);
                 (_, action) = draw_whats_new_cards(rail, &mut bp, ui, 185.0, view, &model, true, 1.42);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(action, press.then_some(HomeAction::OpenNews(model.news[0].app_id, model.news[0].post_index)));
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == model.news[0].title)));
@@ -12034,7 +12034,7 @@ mod tests {
                 bp.focus.begin(ui, None, false);
                 draw_whats_new_cards(rail, &mut bp, ui, top, view, &model, true, 1.0);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let shapes = flatten_clipped_shapes(&out.shapes);
             let positions = |label: &str| {
                 shapes.iter().filter_map(|shape| match shape {
@@ -12078,7 +12078,7 @@ mod tests {
                     assert_eq!(bp.steam_home_navigation.news_anchor.is_some(), enabled);
                     assert_eq!(action, (press && enabled).then_some(HomeAction::OpenStore));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
         }
     }
@@ -12114,7 +12114,7 @@ mod tests {
                 assert!(!bp.focus.exists(hidden));
                 assert_eq!(bp.focus.current, Some(id));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -12161,7 +12161,7 @@ mod tests {
                         if i == 2 { y[1] = rect.top(); }
                         assert!(height > 0.0);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
                 if owned && stores {
                     assert!(y[1] > y[0], "Play Next and Store must register on different rows");

@@ -1066,7 +1066,7 @@ mod tests {
                 let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
                 let prepared = damage.prepare_sized(primitives, ppp, [800, 480], &out.textures_delta,
                     None, egui_wait >= idle_cutoff).is_some();
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (prepared, host_wait, blocked_wait, egui_wait)
             };
 

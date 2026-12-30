@@ -2878,7 +2878,7 @@ mod tests {
                             Some(CandidateBarFocus::Word(4)), 12, 18, s);
                         painted_layout = Some(lay);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     let lay = painted_layout.expect("candidate bar layout");
                     for (cell, expected_text) in [
                         (lay.prev_btn, Some("<")),

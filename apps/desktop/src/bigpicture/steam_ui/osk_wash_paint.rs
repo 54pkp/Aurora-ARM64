@@ -474,7 +474,7 @@ mod tests {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen.expand(200.0)), ..Default::default() }, |ui| {
             paint_steam_osk_shell(ui.painter(), screen, &shifted);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!out.shapes.is_empty());
         assert!(out.shapes.iter().all(|s| screen.contains_rect(s.clip_rect)));
     }

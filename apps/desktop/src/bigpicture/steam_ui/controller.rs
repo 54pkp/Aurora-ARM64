@@ -3448,11 +3448,11 @@ mod tests {
                 assert!(take_overview_toggle_witness(ui,42,rect,true,&before,quick));
                 assert!(!take_overview_toggle_witness(ui,42,rect,true,&before,quick),"only once");
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let painted=out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text()),_=>None
             }).collect::<Vec<_>>();
             for label in &labels { assert!(painted.contains(&label.as_str()),"saved preview missing: {label}"); }
-            out.textures_delta.clear();
             model.quick.as_mut().unwrap().rear_input_missing=false;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
                 focus.begin(ui,None,false);
@@ -3463,7 +3463,7 @@ mod tests {
                     assert!(view.contains_rect(rect) && rect.width()>=paint::MIN_HIT_TARGET_PX);
                 }}
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 

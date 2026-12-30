@@ -1574,7 +1574,7 @@ use crate::test_textures::FrameTextures;
         let (_, cues) = record_test_cues(|| {
             for (terminal, confirm_first) in [(Cue::Back, true), (Cue::Back, false),
                 (Cue::TabSwitch, true), (Cue::TabSwitch, false)] {
-                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                     let ctx = ui.ctx();
                     begin_reader_feedback(ctx);
                     {
@@ -1591,9 +1591,10 @@ use crate::test_textures::FrameTextures;
                         assert!(!play_with_policy(terminal, policy)); // generic duplicate
                     }
                     finish_reader_feedback(ctx, true, false);
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
-            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 begin_reader_feedback(ctx);
                 {
@@ -1602,7 +1603,8 @@ use crate::test_textures::FrameTextures;
                     assert!(play_with_policy(Cue::Confirm, policy));
                 }
                 finish_reader_feedback(ctx, true, false);
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         });
         assert_eq!(cues, [Cue::Back, Cue::Back, Cue::TabSwitch, Cue::TabSwitch, Cue::Confirm]);
     }

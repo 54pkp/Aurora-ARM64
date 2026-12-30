@@ -1044,7 +1044,7 @@ fn m29j_soundtrack_rail_cancels_same_frame_vertical_excursion() {
             let response = ui.interact(row, id, Sense::click());
             result = soundtrack_rail_release(ui, id, row, track, 1.0, true, Some(&response));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     assert_eq!(draw(vec![], id), None);

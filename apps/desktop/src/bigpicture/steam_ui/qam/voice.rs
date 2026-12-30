@@ -883,7 +883,7 @@ mod tests {
                             session == scope.session && scope.target == (CallTarget::Room { group, room }),
                         1., true, true, true).is_none());
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let text = output.shapes.into_iter().filter_map(|s| match s.shape {
                     egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
                     _ => None,
@@ -1408,7 +1408,7 @@ mod tests {
             assert_eq!(rows.focus.current, Some(Action::Leave(scope).id()),
                 "pending Leave keeps focus without allowing retry");
         });
-        same_frame_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut same_frame_out);
         assert_eq!(same_frame_action, None, "pending Leave cannot re-trigger");
         assert_suppressed(&collect_text(&same_frame_out), t!("Waiting for confirmation"));
 
@@ -1425,7 +1425,7 @@ mod tests {
                 mute_picked = paint(&mut rows, &mut gestures, Id::new("m29k-same-frame"),
                     &View::Call(scope), &state, |_, _, _| true, 1.5, true, true, true);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_suppressed(&collect_text(&out), t!("Waiting for confirmation"));
         }
         assert_eq!(mute_picked, Some(Action::Mute(scope)), "one-way Mute remains available");
@@ -1451,7 +1451,7 @@ mod tests {
             assert!(paint(&mut rows, &mut cross_gestures, Id::new("m29k-cross-page"),
                 &View::Call(scope), &state, |_, _, _| true, 1.2, true, true, true).is_none());
         });
-        cross_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&cross_ctx, &mut cross_out);
         assert_suppressed(&collect_text(&cross_out), t!("Waiting for confirmation"));
 
         // 3. ProcessedLocally receipt -> late InCall never claims remote exit or live media.
@@ -1465,7 +1465,7 @@ mod tests {
             assert!(paint_call(&mut rows, &mut cross_gestures, Id::new("m29k-local"),
                 scope, &state, |_, _, _| true, Some(local_fb), true, true, true).is_none());
         });
-        local_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&cross_ctx, &mut local_out);
         assert_suppressed(&collect_text(&local_out),
             t!("Leave request processed locally. Remote departure not confirmed."));
 
@@ -1481,7 +1481,7 @@ mod tests {
             assert!(paint(&mut rows, &mut gestures, Id::new("m29k-same-frame"),
                 &View::Call(scope), &state, |_, _, _| false, 2.0, true, true, true).is_none());
         });
-        retired_after_reject.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut retired_after_reject);
         let retired_text = collect_text(&retired_after_reject);
         assert!(retired_text.iter().any(|s| s == rejected_label));
         assert!(retired_text.iter().any(|s| s == t!("Not confirmed")));
@@ -1503,7 +1503,7 @@ mod tests {
             retry_first = paint(&mut rows, &mut gestures, Id::new("m29k-same-frame"),
                 &View::Call(scope), &state, |_, _, _| true, 2.1, true, true, true);
         });
-        restored_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut restored_out);
         assert_eq!(retry_first, None, "rejected Leave needs a fresh frame before retry");
         let restored_text = collect_text(&restored_out);
         assert!(restored_text.iter().any(|s| s == rejected_label));
@@ -1523,7 +1523,7 @@ mod tests {
             retry_second = paint(&mut rows, &mut gestures, Id::new("m29k-same-frame"),
                 &View::Call(scope), &state, |_, _, _| true, 2.2, true, true, true);
         });
-        retry_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut retry_out);
         assert_eq!(retry_second, Some(Action::Leave(scope)), "fresh retry after rejection succeeds");
 
         // 5. New call generation retires the old call's leave receipt and projects only its own evidence.
@@ -1542,7 +1542,7 @@ mod tests {
             assert!(paint(&mut rows, &mut gestures, Id::new("m29k-same-frame"),
                 &View::Call(next), &state, |_, _, _| true, 2.3, true, true, true).is_none());
         });
-        next_out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut next_out);
         let next_text = collect_text(&next_out);
         assert!(!next_text.iter().any(|s| s == rejected_label || s == t!("Waiting for confirmation")),
             "new generation must not inherit old call leave feedback");

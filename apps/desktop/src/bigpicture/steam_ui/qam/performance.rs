@@ -2665,7 +2665,7 @@ mod tests {
                         row = Rect::from_min_size(pos2(36.0, 40.0), vec2(width * s, h * s));
                         paint_disabled_performance_slider(ui.painter(), row, title, reason, stops, s, 1.0);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     let rails: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
                         Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
                             && row.contains_rect(r.rect)
@@ -2723,7 +2723,7 @@ mod tests {
                         &["24", "120"], true, s, None,
                     );
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(bar, Rect::NOTHING);
                 for draw in &out.shapes {
                     match &draw.shape {

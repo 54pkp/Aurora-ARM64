@@ -11620,7 +11620,7 @@ mod tests {
                 state.1 = qa::end_qam_perf_edits(ui.ctx()).is_some_and(|(id, _)| id == item);
                 state.2 = rows.focus.exists(item);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             if state.0 {
                 assert_eq!(before.changed_scopes(&panel.store), vec![expected_scope]);
             } else {
@@ -14323,7 +14323,7 @@ mod m28c_qam_profile_back_tests {
                 assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
                 displayed = edit.displayed_armada;
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             displayed
         };
 
@@ -14488,7 +14488,7 @@ mod m28c_qam_profile_back_tests {
                         .and_then(|gate| gate.current.and_then(|frame| frame.fps.map(|paint| paint.bar)));
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (next, bar, focused_exists, steppable, out.shapes)
             };
 
@@ -14555,7 +14555,7 @@ mod m28c_qam_profile_back_tests {
                     changed = steam_overlay_choice(&mut rows, Step { item: Some(hud_id), delta: 0 }, store, Some(42));
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 (changed, out.shapes)
             };
             let right = pos2(40.0 + 340.0 * scale, 40.0 + 44.0 * scale);
@@ -14591,7 +14591,7 @@ mod m28c_qam_profile_back_tests {
                     qa::PerfUnavailableReason::ReadOnly);
                 assert!(rows.focus.current.is_none());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for draw in &out.shapes {
                 match &draw.shape {
                     Shape::Circle(c) => panic!("disabled/pending slider @ s={scale} painted false thumb at {:?}", c.center),

@@ -886,13 +886,14 @@ mod tests {
         visit.flow.event = Event::Failed(Error::Rejected(15));
         visit.flow.set_stage(Stage::Result);
         for scale in [1.0, 1.5] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
                 visit.flow.paint(&mut bp, ui, 42, area, viewport, scale, true);
                 assert_eq!(visit.flow.current_rows.len(), 2);
                 assert_eq!(visit.flow.current_rows[0].id, visit.flow.action_row_id(0, Intent::Retry));
                 assert!(visit.flow.intent.is_none());
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         let old = visit.flow.action_row_id(0, Intent::Retry);
         bp.focus.current = Some(old);

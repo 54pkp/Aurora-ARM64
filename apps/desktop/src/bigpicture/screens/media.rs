@@ -18744,7 +18744,7 @@ mod tests {
                                 outcome = Some((visible, positive, layout, action_clip));
                             },
                         );
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         outcome.unwrap()
                     };
 
@@ -18849,7 +18849,7 @@ mod tests {
                         "Game Recording · DATE: 2023-11-14 22:16", None, false, false, scale,
                     );
                 });
-                clip_out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut clip_out);
                 let mut clip_rects = Vec::new();
                 let mut clip_texts = Vec::new();
                 for s in &clip_out.shapes { collect(&s.shape, &mut clip_rects, &mut clip_texts); }
@@ -18874,7 +18874,7 @@ mod tests {
                         "Modified: 2023-11-14 22:15", None, false, false, scale,
                     );
                 });
-                shot_out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut shot_out);
                 let mut shot_rects = Vec::new();
                 let mut shot_texts = Vec::new();
                 for s in &shot_out.shapes { collect(&s.shape, &mut shot_rects, &mut shot_texts); }

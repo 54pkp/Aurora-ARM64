@@ -3025,7 +3025,7 @@ mod tests {
                 );
                 assert_eq!(actual, expected);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let (clip, text) = out.shapes.iter().find_map(|shape| match &shape.shape {
                 Shape::Text(t) if t.galley.job.text == value => Some((shape.clip_rect, t)),
                 _ => None,

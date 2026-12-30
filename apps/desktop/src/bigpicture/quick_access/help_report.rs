@@ -601,7 +601,7 @@ use crate::test_textures::FrameTextures;
             flow.restore_draft("synthetic local draft".into());
             flow.edit(ctx.cumulative_frame_nr());
 
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -620,9 +620,10 @@ use crate::test_textures::FrameTextures;
                 assert!(flow.owns_input());
                 assert_eq!(flow.draft(), "synthetic local draft");
                 assert!(!flow.copy_requested());
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
 
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
                 events: vec![key(Key::Enter, true)],
@@ -634,7 +635,8 @@ use crate::test_textures::FrameTextures;
                 assert_eq!(flow.stage, if route_hidden { Stage::Home } else { Stage::Editing });
                 assert_eq!(flow.draft(), "synthetic local draft");
                 assert!(!flow.copy_requested());
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 

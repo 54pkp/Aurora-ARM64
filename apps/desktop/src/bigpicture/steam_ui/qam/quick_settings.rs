@@ -3857,7 +3857,7 @@ mod tests {
                 (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(id), delta,
                     pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             intent
         };
         assert_eq!(frame(1.0, 0), None);

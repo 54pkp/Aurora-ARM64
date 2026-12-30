@@ -2184,7 +2184,7 @@ mod tests {
                     ticket = cache.request_news(owner, app, lang, NEWS_LIST, true);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert_eq!(attempts, 1);
         let Some(Request::ScopedNews(retry)) = ticket else { panic!("expected same-scope retry") };
