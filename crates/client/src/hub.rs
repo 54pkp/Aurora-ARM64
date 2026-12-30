@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
+pub mod big_picture_topics;
+
 const COMMUNITY: &str = "https://steamcommunity.com";
 const BASE_ID: u64 = 76561197960265728;
 
