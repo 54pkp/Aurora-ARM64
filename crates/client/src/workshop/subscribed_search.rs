@@ -98,7 +98,7 @@ fn get_user_files(request: SubscribedSearchRequest<'_>, page: u32) -> CPublished
     }
 }
 
-async fn search_with<F, Fut>(
+pub(crate) async fn search_with<F, Fut>(
     request: SubscribedSearchRequest<'_>,
     is_current: impl Fn() -> bool,
     mut fetch: F,
@@ -497,6 +497,18 @@ mod tests {
         .await;
         assert_eq!(dropped.unwrap_err(), Error::Retired);
         assert_eq!(sent, [1, 2]);
+
+        // A replacement that happens inside the first outstanding fetch
+        // must take precedence even over its transport error.
+        live.set(true);
+        sent.clear();
+        let stale_failure = search_with(request("hit", 1), || live.get(), |rq| {
+            sent.push(rq.page());
+            live.set(false);
+            ready(Err(Error::ReadFailed))
+        }, ATTEMPT_BUDGET).await;
+        assert_eq!(stale_failure.unwrap_err(), Error::Retired);
+        assert_eq!(sent, [1]);
     }
 
     #[tokio::test]

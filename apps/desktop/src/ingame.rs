@@ -824,10 +824,15 @@ impl PresentTracker {
         self.sample = Some((requested, PresentIntervals {connection_generation:t.connection_generation,
             chain_generation:t.chain_generation, last_sequence, intervals_us:values.to_vec()}));
     }
-    fn get(&self, scope: PresentScope, now:Instant) -> Option<PresentIntervals> {
-        let (at, sample) = self.sample.as_ref()?;
+    fn fresh(&self, scope: PresentScope, now: Instant) -> Option<(PresentIntervals, Instant)> {
+        let (sent, sample) = self.sample.as_ref()?;
+        let until = sent.checked_add(PROBE_TTL)?;
         (self.scope == Some(scope) && self.last_clock.is_none_or(|c| now >= c)
-            && now.checked_duration_since(*at)? < PROBE_TTL).then(|| sample.clone())
+            && *sent <= now && now < until).then(|| (sample.clone(), until))
+    }
+    #[cfg(test)]
+    fn get(&self, scope: PresentScope, now: Instant) -> Option<PresentIntervals> {
+        self.fresh(scope, now).map(|(sample, _)| sample)
     }
 }
 
@@ -932,7 +937,7 @@ impl Session {
 
     /// Call only for the active detailed game HUD. A request is registered on
     /// demand; None means no authenticated, fresh successful-present evidence.
-    pub(crate) fn present_intervals(&self, scope: Scope) -> Option<PresentIntervals> {
+    pub(crate) fn present_intervals(&self, scope: Scope) -> Option<(PresentIntervals, Instant)> {
         if !self.is_alive() || self.conn.app_id != scope.app_id || self.render.scope != Some(scope) {
             return None;
         }
@@ -941,7 +946,8 @@ impl Session {
         let now = Instant::now();
         if offer.connection != c || now.checked_duration_since(offer.at)? >= PROBE_TTL {return None;}
         self.present_interest.store(true, Ordering::Relaxed);
-        self.present.get((scope,c,offer.chain), now)
+        let (batch, until) = self.present.fresh((scope,c,offer.chain), now)?;
+        Some((batch, until.min(offer.at.checked_add(PROBE_TTL)?)))
     }
 
     fn mark_disconnected(&mut self) {
@@ -2099,6 +2105,8 @@ mod managed_wire_tests {
         assert!(h.get(key,at).is_none());
         h.receive(ticket,p,Some(7),at);
         assert_eq!(h.get(key,t+Duration::from_millis(1499)).unwrap().intervals_us,[8_000,24_000,64_000]);
+        assert_eq!(h.fresh(key,at).unwrap().1, t + PROBE_TTL);
+        assert_eq!(h.fresh(key,t+Duration::from_millis(1499)).unwrap().1, t + PROBE_TTL);
         assert!(h.get(key,t+Duration::from_millis(1500)).is_none());
         h.drive(Some(key),at,true, |_|true);
         let (second,_) = h.pending.unwrap();
