@@ -1,10 +1,52 @@
-//! Single-source processed IIO lux. No backlight, raw-count, or write interface.
+//! Single-source IIO illuminance in lux. Only processed lux or explicitly
+//! calibrated illuminance counts; no backlight, intensity-count, or write interface.
 use super::{AmbientIssue, AmbientLightView, AmbientSnapshot, ambient_brightness_suggestion};
 use std::time::{Duration, Instant};
 
 pub(in crate::bigpicture::system) const INPUT: &str = "in_illuminance_input";
+pub(in crate::bigpicture::system) const CLEAR_INPUT: &str = "in_illuminance_clear_input";
+pub(in crate::bigpicture::system) const RAW: &str = "in_illuminance_raw";
+pub(in crate::bigpicture::system) const CLEAR_RAW: &str = "in_illuminance_clear_raw";
+pub(in crate::bigpicture::system) const SCALE: &str = "in_illuminance_scale";
+pub(in crate::bigpicture::system) const CLEAR_SCALE: &str = "in_illuminance_clear_scale";
+pub(in crate::bigpicture::system) const OFFSET: &str = "in_illuminance_offset";
+pub(in crate::bigpicture::system) const CLEAR_OFFSET: &str = "in_illuminance_clear_offset";
 pub(in crate::bigpicture::system) const INPUT_LIMIT: usize = 64;
 pub(in crate::bigpicture::system) const PROBE_BUDGET: Duration = Duration::from_millis(350);
+
+/// Fixed IIO ABI names, never driver-name guesses or intensity/color counts.
+/// Prefer the direct processed lux readout. With no processed value, two
+/// different raw illuminance channels cannot identify a unique lux source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture::system) enum Channel {
+    Processed(&'static str),
+    Calibrated { raw: &'static str, scale: &'static str, offset: Option<&'static str> },
+}
+
+pub(in crate::bigpicture::system) fn select_channel(
+    mut present: impl FnMut(&str) -> Result<bool, AmbientIssue>,
+) -> Result<Option<Channel>, AmbientIssue> {
+    for name in [INPUT, CLEAR_INPUT] {
+        if present(name)? { return Ok(Some(Channel::Processed(name))); }
+    }
+    let raw = present(RAW)?;
+    let clear = present(CLEAR_RAW)?;
+    let (raw, specific_scale, specific_offset) = match (raw, clear) {
+        (false, false) => return Ok(None),
+        (true, true) => return Err(AmbientIssue::Ambiguous),
+        (true, false) => (RAW, SCALE, OFFSET),
+        (false, true) => (CLEAR_RAW, CLEAR_SCALE, CLEAR_OFFSET),
+    };
+    // With the one remaining illuminance channel, an ABI scale/offset shared
+    // by channel type is meaningful; prefer its channel-specific attribute.
+    let scale = if present(specific_scale)? { specific_scale }
+        else if specific_scale != SCALE && present(SCALE)? { SCALE }
+        else { return Err(AmbientIssue::ReadFailed); };
+    let offset = if present(specific_offset)? { Some(specific_offset) }
+        else if specific_offset != OFFSET && present(OFFSET)? { Some(OFFSET) }
+        else { None };
+    Ok(Some(Channel::Calibrated { raw, scale, offset }))
+}
 const PERIOD: Duration = Duration::from_secs(2);
 const VALID: Duration = Duration::from_secs(6);
 const BACKOFF: Duration = Duration::from_secs(30);
@@ -15,6 +57,43 @@ const DEADBAND: u8 = 4;
 pub(in crate::bigpicture::system) struct Source {
     pub directory: (u64, u64),
     pub attribute: (u64, u64),
+    // A changed scale, offset, or calibration file is a new source generation,
+    // even when the IIO directory and raw attribute inode remain the same.
+    pub calibration: Option<Calibration>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture::system) struct Calibration {
+    scale_inode: (u64, u64),
+    offset_inode: Option<(u64, u64)>,
+    scale_bits: u64,
+    offset_bits: u64,
+}
+
+impl Calibration {
+    pub fn new(
+        scale: ((u64, u64), &str),
+        offset: Option<((u64, u64), &str)>,
+    ) -> Result<Self, AmbientIssue> {
+        let factor = parse_lux(scale.1)?;
+        if factor <= 0.0 { return Err(AmbientIssue::ReadFailed); }
+        let origin = offset.map_or(Ok(0.0), |(_, text)| parse_decimal(text, true))?;
+        Ok(Self {
+            scale_inode: scale.0,
+            offset_inode: offset.map(|(inode, _)| inode),
+            scale_bits: factor.to_bits(),
+            offset_bits: origin.to_bits(),
+        })
+    }
+
+    fn lux(self, raw: &str) -> Result<f64, AmbientIssue> {
+        // Linux IIO illuminance ABI: (raw + offset) * scale yields lux.
+        // Do not clamp a missing/negative/overflowed sample into a fake zero.
+        let raw = parse_lux(raw)?;
+        let lux = (raw + f64::from_bits(self.offset_bits)) * f64::from_bits(self.scale_bits);
+        if !lux.is_finite() || lux < 0.0 { return Err(AmbientIssue::ReadFailed); }
+        Ok(lux)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,18 +117,21 @@ pub(in crate::bigpicture::system) fn is_iio_device(name: &str) -> bool {
     })
 }
 
-fn parse_lux(text: &str) -> Result<f64, AmbientIssue> {
+fn parse_decimal(text: &str, signed: bool) -> Result<f64, AmbientIssue> {
     let text = text.trim();
-    if text.len() > INPUT_LIMIT
-        || text.is_empty()
-        || !text.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    let digits = if signed { text.strip_prefix('-').unwrap_or(text) } else { text };
+    if text.len() > INPUT_LIMIT || digits.is_empty()
+        || !digits.bytes().all(|c| c.is_ascii_digit() || c == b'.')
     {
         return Err(AmbientIssue::ReadFailed);
     }
-    text.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+    text.parse::<f64>().ok()
+        .filter(|v| v.is_finite() && (signed || *v >= 0.0))
         .ok_or(AmbientIssue::ReadFailed)
+}
+
+fn parse_lux(text: &str) -> Result<f64, AmbientIssue> {
+    parse_decimal(text, false)
 }
 
 fn unique<T>(nodes: Vec<(Source, T)>) -> Result<(Source, T), AmbientIssue> {
@@ -70,7 +152,11 @@ pub(in crate::bigpicture::system) fn observe(
     if !valid() {
         return Err(AmbientIssue::Stale);
     }
-    let lux = parse_lux(&sysfs.input(&mut bound)?)?;
+    let value = sysfs.input(&mut bound)?;
+    let lux = match source.calibration {
+        Some(calibration) => calibration.lux(&value)?,
+        None => parse_lux(&value)?,
+    };
     // Keep the original directory/attribute open until the new inventory has
     // proved the exact same unique source; never join readings across devices.
     if !valid() {
@@ -271,8 +357,8 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    const A: Source = Source { directory: (3, 1), attribute: (3, 2) };
-    const B: Source = Source { directory: (3, 1), attribute: (3, 5) };
+    const A: Source = Source { directory: (3, 1), attribute: (3, 2), calibration: None };
+    const B: Source = Source { directory: (3, 1), attribute: (3, 5), calibration: None };
 
     // Synthetic sysfs inventories carry identity even if their IIO number is
     // reused. No real files, sensor or permissions are needed on any test host.
@@ -313,6 +399,68 @@ mod tests {
             assert!(!is_iio_device(other));
         }
         assert!(is_iio_device("iio:device12"));
+    }
+
+    #[test]
+    fn m27e_ambient_selects_only_processed_or_calibrated_illuminance_channels() {
+        let pick = |names: &[&str]| select_channel(|name| Ok(names.contains(&name)));
+        assert_eq!(pick(&["in_intensity_clear_raw", "in_intensity_clear_scale"]), Ok(None));
+        assert_eq!(pick(&["in_intensity_clear_input", "in_proximity_raw"]), Ok(None));
+        assert_eq!(pick(&[INPUT, RAW, SCALE, CLEAR_RAW]), Ok(Some(Channel::Processed(INPUT))));
+        assert_eq!(pick(&[CLEAR_INPUT]), Ok(Some(Channel::Processed(CLEAR_INPUT))));
+        assert_eq!(pick(&[RAW]), Err(AmbientIssue::ReadFailed));
+        assert_eq!(pick(&[RAW, SCALE]), Ok(Some(Channel::Calibrated { raw: RAW, scale: SCALE, offset: None })));
+        assert_eq!(pick(&[CLEAR_RAW, CLEAR_SCALE, CLEAR_OFFSET]),
+            Ok(Some(Channel::Calibrated { raw: CLEAR_RAW, scale: CLEAR_SCALE, offset: Some(CLEAR_OFFSET) })));
+        assert_eq!(pick(&[CLEAR_RAW, SCALE, OFFSET]),
+            Ok(Some(Channel::Calibrated { raw: CLEAR_RAW, scale: SCALE, offset: Some(OFFSET) })));
+        assert_eq!(pick(&[RAW, CLEAR_RAW, SCALE]), Err(AmbientIssue::Ambiguous));
+        assert_eq!(select_channel(|_| Err(AmbientIssue::PermissionDenied)), Err(AmbientIssue::PermissionDenied));
+    }
+
+    #[test]
+    fn m27e_ambient_calibration_identity_values_and_signed_offset_fence_samples() {
+        let raw = |scale: &str, offset: Option<&str>| Source { calibration: Some(Calibration::new(((3, 6), scale),
+            offset.map(|value| ((3, 7), value))).unwrap()), ..A };
+        let source = raw("0.25", Some("-4"));
+        let mut fs = fixture(vec![vec![source], vec![source]], "12");
+        assert_eq!(observe(&mut fs, &|| true), Ok(Sample { source, lux: 2.0 }));
+        let mut fs = fixture(vec![vec![source], vec![source]], "4");
+        assert_eq!(observe(&mut fs, &|| true), Ok(Sample { source, lux: 0.0 }));
+        let mut fs = fixture(vec![vec![source], vec![source]], "3");
+        assert_eq!(observe(&mut fs, &|| true), Err(AmbientIssue::ReadFailed));
+        for bad in ["0", "-1", "NaN", "inf", "1 lx", "1e3", ""] {
+            assert_eq!(Calibration::new(((3, 6), bad), None), Err(AmbientIssue::ReadFailed));
+        }
+        assert_eq!(Calibration::new(((3, 6), "0.25"), Some(((3, 7), "invalid"))), Err(AmbientIssue::ReadFailed));
+        let shifted = raw("0.5", Some("-4"));
+        let offset_changed = raw("0.25", Some("-2"));
+        let offset_disappeared = raw("0.25", None);
+        let scale_replaced = Source { calibration: Some(Calibration::new(((3, 8), "0.25"),
+            Some(((3, 7), "-4"))).unwrap()), ..A };
+        for changed in [shifted, offset_changed, offset_disappeared, scale_replaced, A] {
+            let mut fs = fixture(vec![vec![source], vec![changed]], "12");
+            assert_eq!(observe(&mut fs, &|| true), Err(AmbientIssue::Stale));
+        }
+
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        for (now, source, value) in [(at, source, 2.0), (at + PERIOD, source, 2.0),
+            (at + PERIOD * 2, shifted, 4.0)] {
+            let ticket = cache.request(now).unwrap();
+            cache.complete(ticket, now, now, Ok(Sample { source, lux: value }));
+        }
+        let (_, measured, stable) = cache.adaptive_sample(at + PERIOD * 2).unwrap();
+        assert_eq!(measured.source_generation, 2);
+        assert_eq!(measured.suggested_percent, None);
+        assert!(!stable);
+        let old = cache.request(at + PERIOD * 3).unwrap();
+        cache.invalidate();
+        let fresh = cache.request(at + PERIOD * 3).unwrap();
+        cache.complete(old, at + PERIOD * 3, at + PERIOD * 3, Ok(Sample { source, lux: 2.0 }));
+        assert!(cache.adaptive_sample(at + PERIOD * 3).is_none());
+        cache.complete(fresh, at + PERIOD * 3, at + PERIOD * 3, Ok(Sample { source: shifted, lux: 4.0 }));
+        assert!(matches!(cache.adaptive_sample(at + PERIOD * 3), Some((s, _, false)) if s == shifted));
     }
 
     #[test]

@@ -4875,7 +4875,7 @@ fn w52_ambient_job_stays_on_existing_slow_lane_and_rejects_other_ticket() {
     let (job, ag, lg) = state.next_slow();
     assert_eq!(job.read_ambient, Some(ticket));
     let sample = ambient_light::Sample {
-        source: ambient_light::Source { directory: (1, 2), attribute: (1, 3) },
+        source: ambient_light::Source { directory: (1, 2), attribute: (1, 3), calibration: None },
         lux: 0.0,
     };
     state.complete_slow(Report {
