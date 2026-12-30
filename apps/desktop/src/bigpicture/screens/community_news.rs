@@ -3,7 +3,9 @@
 use super::*;
 use super::super::steam_skin::SpPalette;
 use crate::builtin::hub::rich::{self, Block};
-use client::hub::{News, NEWS_LIST};
+use client::hub::News;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use client::hub::NEWS_LIST;
 use egui::{Pos2, Stroke, StrokeKind};
 use model::SteamId;
 use std::sync::Arc;
@@ -383,6 +385,7 @@ fn return_scroll(gap:f32, row:Rect, view:Rect, old_scroll:f32)->Option<f32> {
     target.is_finite().then_some(target.max(0.0))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn request(f: &mut Frame, owner: SteamId, app: AppId, retry: bool) -> bool {
     match super::broadcasts::with_home(f, |home, ctx| home.pad_news(ctx, owner, app, retry)) {
         Some(accepted) => accepted,
@@ -1092,7 +1095,7 @@ fn feed_gallery(
     (photo, rect.bottom() + 16.0 * s)
 }
 
-fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,event:Id,origin:Id,
+pub(super) fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,event:Id,origin:Id,
     launch:u64,login:u64,language:&str)->f32{
     let active=bp.active&&ui.is_enabled()&&ui.is_visible()
         &&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
@@ -1394,6 +1397,7 @@ fn w52_friend_feed_reader_images_never_request_external_or_tokenized_urls(){
     assert!(feed_plain_text(&huge).ends_with('…'));
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, view: View) -> f32 {
     if let View::Feed{event,origin,launch,login,language}=&view{
         return feed_page(bp,ui,f,top,owner,*event,*origin,*launch,*login,language);
@@ -1916,7 +1920,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     (y - top).max(height)
 }
 
-#[cfg(test)]
+// Keep the previously ARM-only Article/Headlines tests on that surface.
+// The standalone Home Feed tests above follow the now shared read-only reader.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod tests {
     use super::*;
 

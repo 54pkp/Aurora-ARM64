@@ -440,7 +440,7 @@ mod article_return_tests {
             let close_rail = NewsRail::calibrated(36.0, 500.0, 1.5);
             let card = |post_index, gid: &str| HomeNewsCard {
                 app_id: 7, post_index, gid: gid.into(), title: "Synthetic article".into(),
-                summary: String::new(), source_meta: String::new(), image_urls: vec![],
+                summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: vec![],
             };
             let mut model = HomeModel {
                 installed_ready: true, carousel: vec![], active_tab: HomeTab::WhatsNew,
@@ -1115,7 +1115,7 @@ mod tests {
             exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: "english",
             articles: vec![(7, 1, "fixture-a".into())] };
         let mut card = HomeNewsCard { app_id: 7, post_index: 1, gid: "fixture-a".into(), title: "fixture".into(),
-            summary: String::new(), source_meta: String::new(), image_urls: vec![] };
+            summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: vec![] };
         let key = card_key(&live, &card).unwrap();
         live.articles.push((7, 2, "fixture-a".into()));
         assert!(card_key(&live, &card).is_none());
@@ -1176,7 +1176,7 @@ mod tests {
             articles: vec![(7, 1, "fixture-visible".into()), (7, 2, "fixture-hidden".into())] };
         let card = |post_index, gid: &str| HomeNewsCard {
             app_id: 7, post_index, gid: gid.into(), title: "fixture".into(),
-            summary: String::new(), source_meta: String::new(), image_urls: vec![],
+            summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: vec![],
         };
         let model = HomeModel {
             installed_ready: true, carousel: vec![], active_tab: HomeTab::WhatsNew,

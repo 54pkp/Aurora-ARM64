@@ -850,9 +850,10 @@ impl SteamHeaderGroup {
             | Page::ProfileGroups(_)
             | Page::ProfileEdit
             | Page::Support(..)
+            | Page::CommunityNews(..)
             | Page::Embedded(..) => Self::OpaqueBlack { left: Native },
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::Workshop(..) | Page::Broadcasts(..) | Page::CommunityNews(..) => {
+            Page::Workshop(..) | Page::Broadcasts(..) => {
                 Self::OpaqueBlack { left: Native }
             }
 

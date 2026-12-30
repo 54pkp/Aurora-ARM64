@@ -3,7 +3,6 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod broadcasts;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod community_news;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod feed_thread;
@@ -294,6 +293,23 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
             feed_thread::page(bp, ui, f, top, owner, event, origin, launch, login, language),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Page::CommunityNews(owner, community_news::View::Feed { event, origin, launch, login, language })
+            if origin != super::steam_ui::home::status_thread_object(event) =>
+        {
+            community_news::feed_page(bp, ui, f, top, owner, event, origin, launch, login, language)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Page::CommunityNews(..) => {
+            // Other CommunityNews variants have no production opener on this
+            // platform. In particular do not substitute an Article or editor.
+            bp.focus.take_press();
+            if ui.is_enabled() && ui.is_visible() {
+                bp.back(f.now);
+                ui.ctx().request_repaint();
+            }
+            0.0
+        }
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
@@ -3550,6 +3566,20 @@ pub(super) fn current_home_shared_post<'a>(state:&'a client::State,owner:model::
     matches.next().is_none().then_some(post)
 }
 
+// The platform-independent Home opener still requires one exact current
+// friend event and a positively selected read-only object. No URL or text is
+// retained in the navigation stack; the reader independently rechecks scope.
+fn home_readonly_shared_post_page(state: &client::State, owner: model::SteamId, event: Id, origin: Id,
+    launch: u64, login: u64, language: &'static str) -> Option<Page>
+{
+    use super::steam_ui::home::{HomeActivityTarget, status_thread_object};
+    if login == 0 || origin == status_thread_object(event) { return None; }
+    let post = current_home_shared_post(state, owner, launch, language, event)?;
+    home_activity_objects(event, post, true).iter()
+        .any(|item| item.focus_id == origin && item.target == HomeActivityTarget::Post)
+        .then(|| Page::CommunityNews(owner, community_news::View::feed(event, origin, launch, login, language)))
+}
+
 fn home_activity_objects(event: Id, post: &client::feed::Post,reader_allowed:bool) -> Vec<super::steam_ui::home::HomeActivityObject> {
     use super::steam_ui::home::{HomeActivityObject, HomeActivityTarget};
     let mut objects = Vec::new();
@@ -3606,7 +3636,10 @@ fn home_activity_keeps_distinct_real_entities_without_fake_image_route() {
     assert_eq!(objects[1].target, HomeActivityTarget::Workshop(3, 7));
     assert_ne!(objects[2].focus_id, objects[3].focus_id);
     assert!(!objects[2].target.openable());
-    assert_eq!(HomeActivityTarget::Post.openable(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
+    assert!(HomeActivityTarget::Post.openable());
+    let arm = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    assert_eq!(objects[1].target.openable(), arm);
+    assert_eq!(HomeActivityTarget::StatusThread.openable(), arm);
 }
 
 fn home_friends_activity(
@@ -3741,6 +3774,17 @@ fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
     assert!(current_home_shared_post(&state,41,4,"english",event).is_none());
     assert!(current_home_shared_post(&state,42,3,"english",event).is_none());
     assert!(current_home_shared_post(&state,41,3,"schinese",event).is_none());
+    let target = home_activity_objects(event, &post, true).into_iter()
+        .find(|object| object.target == super::steam_ui::home::HomeActivityTarget::Post).unwrap();
+    let page = home_readonly_shared_post_page(&state, 41, event, target.focus_id, 3, 9, "english");
+    assert!(matches!(page, Some(Page::CommunityNews(41, community_news::View::Feed {
+        event: same_event, origin, launch: 3, login: 9, language: "english"
+    })) if same_event == event && origin == target.focus_id));
+    assert!(home_readonly_shared_post_page(&state, 41, event, target.focus_id, 3, 0, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 42, event, target.focus_id, 3, 9, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 41, event, target.focus_id, 4, 9, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 41, event,
+        super::steam_ui::home::status_thread_object(event), 3, 9, "english").is_none());
     // A new count must update the visible card and the open reader without
     // changing either the event or the scoped reader target.
     for (comments, comments_reported, expected) in [
@@ -3962,6 +4006,29 @@ fn news_date_label(event: u64, now: u64, local_now: Option<u64>) -> String {
         NewsCalendarLabel::Yesterday => t!("Yesterday").to_owned(),
         NewsCalendarLabel::Absolute => ui::date(local_event.unwrap_or(event)),
     }
+}
+
+// The ready copy and recent tuple already belong to this Home model's
+// source generation. A stale/mismatched copy index must not lend another app's name.
+fn home_news_source_label<'a>(name: Option<&'a str>, app: AppId,
+    copy: Option<(AppId, &'a str)>, recent: &'a [(AppId, String, u64)]) -> &'a str {
+    name.map(str::trim).filter(|name| !name.is_empty())
+        .or_else(|| copy.filter(|(id, _)| *id == app).map(|(_, label)| label.trim()).filter(|label| !label.is_empty()))
+        .or_else(|| recent.iter().find_map(|(id, title, _)| {
+            let title = title.trim();
+            (*id == app && !title.is_empty()).then_some(title)
+        }))
+        .unwrap_or("")
+}
+
+#[test]
+fn m29e_home_news_source_uses_only_same_app_and_nonblank_labels() {
+    let copy = Some((12, "Installed name"));
+    let recent = [(11, "Wrong card".into(), 100), (12, " ".into(), 99), (12, "Recent exact title".into(), 98)];
+    assert_eq!(home_news_source_label(Some(" Known title "), 12, copy, &recent), "Known title");
+    assert_eq!(home_news_source_label(Some(" "), 12, copy, &recent), "Installed name");
+    assert_eq!(home_news_source_label(None, 12, Some((11, "Wrong copy")), &recent), "Recent exact title");
+    assert_eq!(home_news_source_label(None, 13, copy, &recent), "");
 }
 
 // Home never runs the action. The shared detail resolver supplies all live
@@ -4397,13 +4464,11 @@ fn build_home_model(
         let cards = posts.into_iter()
             .take(12)
             .map(|(app_id, post_index, e)| {
-                let game = f.app.state.app_name(app_id).unwrap_or_default().to_string();
-                let when = news_date_label(e.time, now_ts, local_now);
-                let source_meta = if game.is_empty() {
-                    when
-                } else {
-                    format!("{game} · {when}")
-                };
+                let copy = installed.and_then(|rows| rows.get(&app_id))
+                    .and_then(|&index| folder_rows(f.app).get(index))
+                    .map(|row| (row.app_id, row.name.as_str()));
+                let source_label = home_news_source_label(f.app.state.app_name(app_id), app_id, copy, recent).to_owned();
+                let date_label = news_date_label(e.time, now_ts, local_now);
                 let mut image_urls = Vec::with_capacity(3);
                 if let Some(u) = e.capsule {
                     image_urls.push(u);
@@ -4418,7 +4483,8 @@ fn build_home_model(
                     gid: e.gid,
                     title: e.title,
                     summary: e.summary,
-                    source_meta,
+                    source_label,
+                    date_label,
                     image_urls,
                 }
             })
@@ -4600,20 +4666,17 @@ fn apply_home_action(
                         feed_thread::open(bp, ui, f, owner, event, object);
                     }
                 }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Post => {
-                    let Some(owner)=owner else{return;};
-                    if bp.page()!=Page::Tab(Tab::Home)||f.app.demo||f.app.exiting||bp.in_game()
-                        ||f.app.state.playing.is_some()||f.app.qam_identity_epochs().0==0{return;}
-                    let language=i18n::language().steam_name();
-                    let launch=f.app.state.launch_epoch;
-                    if current_home_shared_post(&f.app.state,owner,launch,language,event).is_none(){return;}
-                    // The actual selected Home object retains its stable focus
-                    // and scroll through the existing open/back stack.
-                    bp.focus.current=Some(object);
-                    bp.open(Page::CommunityNews(owner,community_news::View::feed(
-                        event,object,launch,f.app.qam_identity_epochs().0,language)),
-                        f.now);
+                    let Some(owner) = owner else { return; };
+                    if bp.page() != Page::Tab(Tab::Home) || f.app.demo || f.app.exiting || bp.in_game()
+                        || f.app.state.playing.is_some() { return; }
+                    let Some(page) = home_readonly_shared_post_page(
+                        &f.app.state, owner, event, object, f.app.state.launch_epoch,
+                        f.app.qam_identity_epochs().0, i18n::language().steam_name(),
+                    ) else { return; };
+                    // The exact selected Home object and scroll remain return anchors.
+                    bp.focus.current = Some(object);
+                    bp.open(page, f.now);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Workshop(app, file) => {

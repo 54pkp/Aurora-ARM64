@@ -210,8 +210,20 @@ pub(crate) struct HomeNewsCard {
     pub gid: String,
     pub title: String,
     pub summary: String,
-    pub source_meta: String,
+    pub source_label: String,
+    pub date_label: String,
     pub image_urls: Vec<String>,
+}
+
+impl HomeNewsCard {
+    // Older in-card layouts still show both known labels inline, but the
+    // calibrated shelf never parses translated text or guesses which slot it belongs to.
+    fn inline_meta(&self) -> std::borrow::Cow<'_, str> {
+        match (self.source_label.trim(), self.date_label.trim()) {
+            ("", other) | (other, "") => std::borrow::Cow::Borrowed(other),
+            (source, date) => std::borrow::Cow::Owned(format!("{source} · {date}")),
+        }
+    }
 }
 
 /// View-model for a friend activity card in the Home "Friends" tab.
@@ -252,8 +264,8 @@ pub(crate) enum HomeActivityTarget {
 
 impl HomeActivityTarget {
     pub(crate) fn openable(self) -> bool {
-        matches!(self, Self::Game(_)) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && matches!(self, Self::Post | Self::StatusThread | Self::Workshop(_, _)))
+        matches!(self, Self::Game(_) | Self::Post) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && matches!(self, Self::StatusThread | Self::Workshop(_, _)))
     }
 }
 
@@ -296,17 +308,62 @@ fn home_friend_row_id(friend: &HomeFriendCard) -> Id {
 }
 
 fn home_friend_game_action(friend: &HomeFriendCard) -> HomeAction {
-    if let Some(app) = friend.game_app_id.filter(|&app| app != 0 && friend.owns_game) {
-        HomeAction::OpenGame(app)
-    } else {
-        HomeAction::OpenFriend(friend.steam_id)
+    match friend.game_app_id.filter(|&app| app != 0) {
+        Some(app) if friend.owns_game => HomeAction::OpenGame(app),
+        // The ordinary StoreApp route performs its existing Family View
+        // and scoped store checks. Unknown/non-Steam play still opens the friend.
+        Some(app) => HomeAction::OpenStoreApp(app),
+        None => HomeAction::OpenFriend(friend.steam_id),
     }
 }
 
+const HOME_PLAYING_AVATARS: usize = 4;
+
+struct HomePlayingGroup<'a> {
+    first: &'a HomeFriendCard,
+    count: usize,
+    avatars: [Option<&'a HomeFriendCard>; HOME_PLAYING_AVATARS],
+}
+
+impl<'a> HomePlayingGroup<'a> {
+    fn new(first: &'a HomeFriendCard) -> Self {
+        Self { first, count: 1, avatars: [Some(first), None, None, None] }
+    }
+
+    fn push(&mut self, friend: &'a HomeFriendCard) {
+        if let Some(slot) = self.avatars.get_mut(self.count) { *slot = Some(friend); }
+        self.count += 1;
+    }
+}
+
+fn home_playing_member_id(app: AppId, friend: SteamId) -> Id {
+    Id::unique(("bp-steam-home-playing-friend", app, friend))
+}
+
+fn home_playing_member_focus(friends: &[HomeFriendCard], id: Id) -> bool {
+    let Some((app, member)) = friends.iter().find_map(|friend| {
+        let app = friend.game_app_id.filter(|&app| app != 0)?;
+        (id == home_playing_member_id(app, friend.steam_id)).then_some((app, friend.steam_id))
+    }) else { return false; };
+    friends.iter().filter(|friend| friend.game_app_id == Some(app))
+        .take(HOME_PLAYING_AVATARS).any(|friend| friend.steam_id == member)
+}
+
+fn home_playing_caption(count: usize) -> String {
+    let amount = count.to_string();
+    let (token, fallback) = if count == 1 {
+        ("#AppPortraitHover_FriendsPlaying", "%1$s Friend Playing")
+    } else {
+        ("#AppPortraitHover_FriendsPlaying_Plural", "%1$s Friends Playing")
+    };
+    i18n::steam_loc_args(token, fallback, &[&amount])
+}
+
 /// Aggregation only when Steam supplied a nonzero AppID, never by game title.
-fn home_playing_groups(friends: &[HomeFriendCard]) -> Vec<(&HomeFriendCard, usize)> {
+/// Keep the full count and at most the first four current members per game.
+fn home_playing_groups(friends: &[HomeFriendCard]) -> Vec<HomePlayingGroup<'_>> {
     let mut by_app = std::collections::HashMap::<AppId, usize>::new();
-    let mut groups: Vec<(&HomeFriendCard, usize)> = Vec::new();
+    let mut groups = Vec::<HomePlayingGroup<'_>>::new();
     for friend in friends {
         let app = friend.game_app_id.filter(|&app| app != 0);
         if !friend.in_game && app.is_none() {
@@ -314,12 +371,12 @@ fn home_playing_groups(friends: &[HomeFriendCard]) -> Vec<(&HomeFriendCard, usiz
         }
         if let Some(app) = app {
             if let Some(&i) = by_app.get(&app) {
-                groups[i].1 += 1;
+                groups[i].push(friend);
                 continue;
             }
             by_app.insert(app, groups.len());
         }
-        groups.push((friend, 1));
+        groups.push(HomePlayingGroup::new(friend));
     }
     groups
 }
@@ -507,7 +564,7 @@ fn news_card_id(live: Option<&HomeNewsLive>, card: &HomeNewsCard) -> Id {
 #[test]
 fn home_news_focus_uses_gid_not_reordered_index() {
     let mut card = HomeNewsCard { app_id: 13, post_index: 1, gid: "fixture-a".into(),
-        title: String::new(), summary: String::new(), source_meta: String::new(), image_urls: Vec::new() };
+        title: String::new(), summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: Vec::new() };
     let id = news_card_id(None, &card);
     card.post_index = 4;
     assert_eq!(news_card_id(None, &card), id);
@@ -871,7 +928,7 @@ fn home_pane_content_id(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool 
         HomeTab::WhatsNew => model.news_feed_focus(id) || observed_news_focus(ctx, model, id),
         HomeTab::Friends => model.friends_panel_focus(id),
         HomeTab::Recommended => id == discovery_queue_entry_id() || model.store_recommendation_focus(id)
-            || model.recommended.iter().any(|r| Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)) == id),
+            || model.recommended.iter().any(|r| home_recommendation_id(r.app_id, r.owned_play_next) == id),
     }
 }
 
@@ -1732,7 +1789,7 @@ const NEWS_POPULAR: &str = "home-news-popular";
 const NEWS_SPECIALS: &str = "home-news-specials";
 
 pub(crate) fn retire_store_recommendation_contacts(ui: &Ui) {
-    for key in ["steam-home-recommended", NEWS_POPULAR] {
+    for key in [HOME_STORE_RECS_RAIL, NEWS_POPULAR] {
         let id = HomeRailInput::pointer_id(ui, key);
         ui.ctx().data_mut(|data| data.remove::<(Id, u64)>(id));
     }
@@ -1761,7 +1818,7 @@ impl HomeModel {
     pub(crate) fn store_recommendation_focus(&self, id: Id) -> bool {
         self.store_cards().any(|card| match self.active_tab {
             HomeTab::WhatsNew => Id::unique((NEWS_POPULAR, card.app_id)) == id,
-            HomeTab::Recommended => Id::unique(("bp-steam-home-rec", card.app_id, false)) == id,
+            HomeTab::Recommended => home_recommendation_id(card.app_id, false) == id,
             _ => false,
         })
     }
@@ -1781,6 +1838,7 @@ impl HomeModel {
         (matches!(&self.friend_activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)
             && self.friend_owner.is_some_and(|owner| id == Id::unique(("steam-home-refresh-activity", owner, i18n::language().steam_name()))))
             || self.friends.iter().any(|friend| id == home_friend_row_id(friend))
+            || home_playing_member_focus(&self.friends, id)
             || self.friend_favorites.iter().any(|favorite| id == favorite.id())
             || matches!(&self.friend_activity, HomeFriendActivity::Ready(rows)
                 if rows.iter().any(|row| row.focus_id == id || row.objects.iter().any(|object| object.target.openable() && object.focus_id == id)))
@@ -1790,7 +1848,7 @@ impl HomeModel {
             || self.news_feed_focus(id)
             || self.friends_panel_focus(id)
             || (self.active_tab == HomeTab::Recommended && id == discovery_queue_entry_id())
-            || self.recommended.iter().any(|r| id == Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)))
+            || self.recommended.iter().any(|r| id == home_recommendation_id(r.app_id, r.owned_play_next))
     }
     /// Options are for a live library game, not a soundtrack or a store-only card.
     fn focused_options_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
@@ -3877,7 +3935,7 @@ fn draw_lower_tabs(
     let cal_css = calibrated_css.filter(|_| input.odin_recents && !model.carousel.is_empty());
     let clip = ui.clip_rect();
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
-    let bands = news_unit.filter(|_| model.show_whats_new && !model.news.is_empty())
+    let bands = news_unit.filter(|_| model.active_tab == HomeTab::WhatsNew && model.show_whats_new)
         .and_then(|u| gap16::NewsBands::fit(view.width(), u).map(|g| (u,g)));
     let (content_left, content_w) = if let Some(css) = cal_css {
         let side = (38.0 * css).min(view.width() * 0.08);
@@ -4084,7 +4142,9 @@ fn draw_lower_tabs(
     } else {
         home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty())
     };
-    if let Some(css) = cal_css.filter(|_| model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.news.is_empty()) {
+    if let Some(css) = calibrated_css.filter(|_| input.odin_recents
+        && model.active_tab == HomeTab::WhatsNew && model.show_whats_new)
+    {
         bp.steam_home_navigation.news_anchor = Some((tab_bar_top - top).max(0.0));
         let banner = Rect::from_min_size(
             pos2(content_left, panel_top),
@@ -4125,16 +4185,10 @@ fn draw_lower_tabs(
             );
             let open = paint_recommended_discovery_entry(bp, ui, entry, feed_clip.intersect(view), model, panel_s);
             let shelf_top = entry.bottom() + 20.0 * panel_s;
-            let (height, shelf_action) = if let Some(css) = cal_css {
-                draw_recommended_panel_calibrated(
-                    bp, ui, content_left, shelf_top, content_w, feed_clip, model, css,
-                )
-            } else {
-                draw_recommended_panel(
-                    bp, ui, content_left, shelf_top, content_w, feed_clip, model,
-                    input.reduced_motion, s,
-                )
-            };
+            let (height, shelf_action) = draw_recommended_panel(
+                bp, ui, content_left, shelf_top, content_w, feed_clip, model,
+                cal_css.is_some(), input.reduced_motion, panel_s,
+            );
             (shelf_top - panel_top + height, open.then_some(HomeAction::OpenDiscoveryQueue).or(shelf_action))
         },
     };
@@ -5062,7 +5116,8 @@ fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, 
             w::font_semibold(40.0*u), ink, rect.width()-40.0*u);
         if paint_news_entry_border(&p, rect, clip, u, hit.focused) { bp.focus.hide_ring(); }
     }
-    ui.is_enabled() && hit.activated
+    ui.is_enabled() && ui.is_visible() && !dragged && rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
+        && hit.activated
 }
 
 // One geometry source for painting, hit testing and reveal. A fitted gap16
@@ -5129,7 +5184,7 @@ impl NewsRail {
 
     fn paint_reader(self, p: &Painter, art: Rect, clip: Rect, summary: &str, focused: bool, s: f32) {
         let visible = art.intersect(clip).intersect(p.clip_rect());
-        if !self.odin || !focused || summary.trim().is_empty() || !visible.is_positive() { return; }
+        if self.calibrated || !self.odin || !focused || summary.trim().is_empty() || !visible.is_positive() { return; }
         let reader = p.with_clip_rect(visible);
         reader.rect_filled(art, CornerRadius::ZERO, Color32::from_black_alpha(190));
         let pad = 12.0 * s;
@@ -5416,24 +5471,18 @@ fn draw_whats_new_cards(
                 max_text_w,
                 2,
             );
-            if !item.source_meta.is_empty() {
-                let (source_label, date_label) = match item.source_meta.rsplit_once(" · ") {
-                    Some((src, date)) if !src.trim().is_empty() && !date.trim().is_empty() => {
-                        (src.trim(), Some(date.trim()))
-                    }
-                    _ => (item.source_meta.as_str(), None),
-                };
-                if let Some(date) = date_label {
-                    paint::line(
-                        p,
-                        pos2(rect.left(), rect.top() - date_h),
-                        Align2::LEFT_TOP,
-                        date,
-                        w::font(14.0 * s),
-                        Color32::from_rgb(139, 146, 154),
-                        shown.width(),
-                    );
-                }
+            if !item.date_label.trim().is_empty() {
+                paint::line(
+                    p,
+                    pos2(rect.left(), rect.top() - date_h),
+                    Align2::LEFT_TOP,
+                    item.date_label.trim(),
+                    w::font(14.0 * s),
+                    Color32::from_rgb(139, 146, 154),
+                    shown.width(),
+                );
+            }
+            if !item.source_label.trim().is_empty() {
                 let icon_side = 20.0 * s;
                 let icon_rect = Rect::from_min_size(
                     pos2(shown.left() + pad_x, img_rect.bottom() + 66.0 * s),
@@ -5448,7 +5497,7 @@ fn draw_whats_new_cards(
                     p,
                     pos2(src_x, icon_rect.center().y),
                     Align2::LEFT_CENTER,
-                    source_label,
+                    item.source_label.trim(),
                     w::font(14.0 * s),
                     Color32::from_rgb(139, 146, 154),
                     (shown.right() - src_x - pad_x).max(1.0),
@@ -5457,19 +5506,21 @@ fn draw_whats_new_cards(
         } else if odin && date_h == 0.0 {
             paint::wrapped(p, pos2(shown.left() + pad_x, img_rect.bottom() + 12.0 * s), &item.title,
                 w::font_semibold(21.0 * s), SpPalette::HIGH_EMPHASIS, max_text_w, 2);
-            if !item.source_meta.is_empty() {
+            let meta = item.inline_meta();
+            if !meta.is_empty() {
                 paint::wrapped(p, pos2(shown.left() + pad_x, img_rect.bottom() + 72.0 * s),
-                    &item.source_meta, w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, max_text_w, 2);
+                    &meta, w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, max_text_w, 2);
             }
         } else {
             // A gap16 shelf keeps its date/source above the art and its title
             // below, not in the taller footer of the unbanded gap1b rail.
             paint::line(p, pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s), Align2::LEFT_TOP,
                 &item.title, w::font_semibold(15.0 * s), SpPalette::HIGH_EMPHASIS, max_text_w);
-            if !item.source_meta.is_empty() {
+            let meta = item.inline_meta();
+            if !meta.is_empty() {
                 let meta_pos = if date_h > 0.0 { pos2(rect.left(), rect.top() - date_h) }
                     else { pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s) };
-                paint::line(p, meta_pos, Align2::LEFT_TOP, &item.source_meta,
+                paint::line(p, meta_pos, Align2::LEFT_TOP, &meta,
                     w::font(SpTypography::ACTIVITY_META * s), SpPalette::LABEL_SUBTEXT, max_text_w);
             }
         }
@@ -6080,7 +6131,7 @@ fn draw_friends_panel_calibrated(
     }
 
     if !playing.is_empty() {
-        let count: usize = playing.iter().map(|(_, count)| *count).sum();
+        let count: usize = playing.iter().map(|group| group.count).sum();
         let heading = t!("Friends playing right now: {n}", n = count);
         paint::line(
             ui.painter(),
@@ -6099,18 +6150,46 @@ fn draw_friends_panel_calibrated(
         let row = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
         let content_w = (playing.len() as f32 * (card_w + gap) - gap).max(0.0);
         let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, css, false);
-        for (i, &(friend, count)) in playing.iter().enumerate() {
+        for (i, group) in playing.iter().enumerate() {
+            let friend = group.first;
             let local_x = i as f32 * (card_w + gap);
             let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, cursor_y), vec2(card_w, card_h));
+            let app = friend.game_app_id.filter(|&app| app != 0);
             let id = home_friend_row_id(friend);
-            let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+            let avatar_top = rect.top() + 72.5 * css;
+            // The game and the individual avatars are separate targets.
+            // Do not overlap pointer rectangles or let A open two destinations.
+            let game_hit = if app.is_some() {
+                Rect::from_min_max(rect.min, pos2(rect.right(), avatar_top))
+            } else { rect };
+            let (hit, open) = input.item(bp, ui, id, game_hit, card_w * 0.35 + gap);
             if open && action.is_none() {
                 bp.focus.current = Some(id);
                 action = Some(home_friend_game_action(friend));
             }
-            if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
-                continue;
+            let av_side = (if group.count == 1 { 31.0 } else { 25.0 }) * css;
+            let member_x = rect.left() + 116.5 * css;
+            let mut members = [None; HOME_PLAYING_AVATARS];
+            for (index, member) in group.avatars.iter().flatten().enumerate() {
+                let avatar = Rect::from_min_size(
+                    pos2(member_x + index as f32 * (av_side + 5.0 * css), avatar_top),
+                    vec2(av_side, av_side),
+                );
+                let focused = if let Some(app) = app {
+                    let member_id = home_playing_member_id(app, member.steam_id);
+                    let (member_hit, open) = input.item(bp, ui, member_id, avatar, card_w * 0.35 + gap);
+                    if let Some(response) = &member_hit.response {
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &member.name));
+                    }
+                    if open && action.is_none() {
+                        bp.focus.current = Some(member_id);
+                        action = Some(HomeAction::OpenFriend(member.steam_id));
+                    }
+                    member_hit.focused
+                } else { false };
+                members[index] = Some((member, avatar, focused));
             }
+            if !rect.intersect(clip).is_positive() { continue; }
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::ZERO, if hit.focused { card_bg_focused } else { card_bg });
 
@@ -6148,8 +6227,7 @@ fn draw_friends_panel_calibrated(
                 Color32::WHITE,
                 max_text_w,
             );
-            let status = if count == 1 { t!("Friends playing now").to_owned() }
-                else { t!("Friends playing right now: {n}", n = count) };
+            let status = home_playing_caption(group.count);
             paint::line(
                 p,
                 pos2(text_x, rect.top() + 43.5 * css),
@@ -6160,27 +6238,24 @@ fn draw_friends_panel_calibrated(
                 max_text_w,
             );
 
-            let av_side = 31.0 * css;
-            let av_rect = Rect::from_min_size(
-                pos2(text_x + 8.5 * css, rect.top() + 72.5 * css),
-                vec2(av_side, av_side),
-            );
-            let av_url = art::avatar(friend.avatar_hash.as_deref());
-            if !w::paint_cover_first(ui, av_rect, &[av_url.as_str()], CornerRadius::ZERO) {
-                p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
-                p.text(av_rect.center(), Align2::CENTER_CENTER, icons::USER, w::font(15.0 * css), SpPalette::FIELD_LABEL);
+            for (member, avatar, focused) in members.into_iter().flatten() {
+                if !avatar.intersect(clip).is_positive() { continue; }
+                let avatar_url = art::avatar(member.avatar_hash.as_deref());
+                if !w::paint_cover_first(ui, avatar, &[avatar_url.as_str()], CornerRadius::ZERO) {
+                    p.rect_filled(avatar, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
+                    p.text(avatar.center(), Align2::CENTER_CENTER, icons::USER, w::font(15.0 * css), SpPalette::FIELD_LABEL);
+                }
+                if group.count == 1 {
+                    let bar = home_scene_paint::paint_home_friend_presence_bar(p, avatar, css, SpPalette::PLAY_GREEN);
+                    let name_x = bar.right() + 6.0 * css;
+                    paint::line(p, pos2(name_x, avatar.center().y), Align2::LEFT_CENTER,
+                        &member.name, w::font(16.0 * css), ingame_name, (rect.right() - name_x - 10.0 * css).max(1.0));
+                }
+                if focused {
+                    bp.focus.hide_ring();
+                    paint_news_entry_border(p, avatar, clip, css, true);
+                }
             }
-            let bar = home_scene_paint::paint_home_friend_presence_bar(p, av_rect, css, SpPalette::PLAY_GREEN);
-            let name_x = bar.right() + 6.0 * css;
-            paint::line(
-                p,
-                pos2(name_x, av_rect.center().y),
-                Align2::LEFT_CENTER,
-                &friend.name,
-                w::font(16.0 * css),
-                ingame_name,
-                (rect.right() - name_x - 10.0 * css).max(1.0),
-            );
             if friend.owns_game {
                 paint::line(
                     p,
@@ -6233,12 +6308,13 @@ fn draw_friends_panel(
     let mut action = None;
     let rows = home_playing_groups(&model.friends).into_iter()
         .chain(model.friends.iter().filter(|f| !f.in_game && f.game_app_id.is_none_or(|app| app == 0))
-            .map(|f| (f, 1)))
+            .map(HomePlayingGroup::new))
         .collect::<Vec<_>>();
     let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     let content_w = (rows.len() as f32 * (card_w + gap) - gap).max(0.0);
     let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, s, false);
-    for (i, &(friend, count)) in rows.iter().enumerate() {
+    for (i, group) in rows.iter().enumerate() {
+        let (friend, count) = (group.first, group.count);
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = home_friend_row_id(friend);
@@ -6364,9 +6440,9 @@ fn paint_recommended_discovery_entry(
     let checked = home_open_item(bp, ui, discovery_queue_entry_id(), HomeOpenTarget::Discovery,
         rect, clip, false, false, false, false);
     let hit = checked.hit;
-    let title = t!("Your discovery queue");
+    let title = i18n::steam_loc_or("#DiscoveryQueue_WidgetHeader_Yours", "Explore Your Discovery Queue");
     if let Some(response) = &hit.response {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &title));
     }
 
     let visible = clip.intersect(rect);
@@ -6418,12 +6494,15 @@ fn paint_recommended_discovery_entry(
         let text_w = if has_art_space { 0.56 * rect.width() - text_pad }
             else { rect.width() - 2.0 * text_pad };
         paint::line(
-            &painter, pos2(text_x, rect.top() + 46.0 * u), Align2::LEFT_TOP, title,
+            &painter, pos2(text_x, rect.top() + 46.0 * u), Align2::LEFT_TOP, &title,
             w::font_bold(22.0 * u), Color32::WHITE, text_w,
         );
+        let subtitle = i18n::steam_loc_or(
+            "#DiscoveryQueue_WidgetHeader",
+            "Click to open your queue of top-selling, new, and recommended titles",
+        );
         paint::line(
-            &painter, pos2(text_x, rect.top() + 79.0 * u), Align2::LEFT_TOP,
-            t!("Steam picks a new set of games for you each time."),
+            &painter, pos2(text_x, rect.top() + 79.0 * u), Align2::LEFT_TOP, &subtitle,
             w::font(19.0 * u), Color32::WHITE, text_w,
         );
         let ring_painter = ui.painter().with_clip_rect(clip);
@@ -6434,122 +6513,55 @@ fn paint_recommended_discovery_entry(
     checked.open
 }
 
-/// Official calibrated 1.42x SteamOS Recommended tab (`home.tab.recommended.default.layout.json`):
-/// sharp `r = 0` `300×218 CSS` cards (`16:9` art + `49 CSS` translucent footer, `12 CSS` gap)
-/// under a `18px/500` `#FFFFFF` heading, aligned to the `38 CSS` content gutter.
-#[allow(clippy::too_many_arguments)]
-fn draw_recommended_panel_calibrated(
-    bp: &mut BigPicture,
-    ui: &Ui,
-    left: f32,
-    top: f32,
-    width: f32,
-    clip: Rect,
-    model: &HomeModel,
-    css: f32,
-) -> (f32, Option<HomeAction>) {
-    if model.recommended.is_empty() {
-        return (
-            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), css),
-            None,
-        );
-    }
+const HOME_PLAY_NEXT_RAIL: &str = "steam-home-play-next";
+// Keep the historical Store rail key for its existing contact-retirement path.
+const HOME_STORE_RECS_RAIL: &str = "steam-home-recommended";
 
-    paint::line(
-        ui.painter(),
-        pos2(left, top),
-        Align2::LEFT_TOP,
-        t!("Recommended|home"),
-        w::font_medium(18.0 * css),
-        Color32::WHITE,
-        width,
-    );
-    let row_top = top + 22.0 * css + 10.0 * css;
-    let card_w = 300.0 * css;
-    let img_h = 169.0 * css;
-    let meta_h = 49.0 * css;
-    let card_h = img_h + meta_h;
-    let gap = 12.0 * css;
-    let row = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
-    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let input = HomeRailInput::begin(bp, ui, "steam-home-recommended", row, clip, content_w, css, false);
-    let mut action = None;
-
-    for (i, rec) in model.recommended.iter().enumerate() {
-        let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, row_top), vec2(card_w, card_h));
-        let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
-        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
-        if open && action.is_none() {
-            action = Some(if rec.owned_play_next {
-                HomeAction::OpenGame(rec.app_id)
-            } else {
-                HomeAction::OpenStoreRecommendation(rec.app_id, false)
-            });
-        }
-        if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
-            continue;
-        }
-        let img_rect = Rect::from_min_size(rect.min, vec2(card_w, img_h));
-        let header_u = art::header(rec.app_id);
-        let cap_u = art::capsule(rec.app_id);
-        if !w::paint_cover_first(ui, img_rect, &[header_u.as_str(), cap_u.as_str()], CornerRadius::ZERO) {
-            paint_art_placeholder(ui.painter(), img_rect, CornerRadius::ZERO);
-        }
-        let p = ui.painter();
-        let footer = Rect::from_min_max(pos2(rect.left(), img_rect.bottom()), rect.max);
-        let footer_bg = if hit.focused {
-            Color32::from_rgb(56, 58, 65)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-        };
-        p.rect_filled(footer, CornerRadius::ZERO, footer_bg);
-        let pad_x = 10.0 * css;
-        let max_text_w = (card_w - 2.0 * pad_x).max(1.0);
-        paint::line(
-            p,
-            pos2(rect.left() + pad_x, img_rect.bottom() + 7.0 * css),
-            Align2::LEFT_TOP,
-            &rec.title,
-            w::font_medium(15.0 * css),
-            Color32::WHITE,
-            max_text_w,
-        );
-        if !rec.subtitle.is_empty() {
-            let sub_col = if rec.owned_play_next {
-                SpPalette::BLUE_8
-            } else {
-                Color32::from_rgb(139, 146, 154)
-            };
-            paint::line(
-                p,
-                pos2(rect.left() + pad_x, img_rect.bottom() + 27.0 * css),
-                Align2::LEFT_TOP,
-                &rec.subtitle,
-                w::font(12.0 * css),
-                sub_col,
-                max_text_w,
-            );
-        }
-        if hit.focused {
-            bp.focus.hide_ring();
-            paint_news_entry_border(p, rect, clip, css, true);
-        }
-    }
-
-    input.finish(bp, ui, content_w);
-    (row_top - top + card_h, action)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeRecommendationRail {
+    PlayNext,
+    Store,
 }
 
+impl HomeRecommendationRail {
+    const ALL: [Self; 2] = [Self::PlayNext, Self::Store];
+
+    fn key(self) -> &'static str {
+        match self { Self::PlayNext => HOME_PLAY_NEXT_RAIL, Self::Store => HOME_STORE_RECS_RAIL }
+    }
+
+    fn accepts(self, card: &HomeRecommendedCard) -> bool {
+        card.owned_play_next == (self == Self::PlayNext)
+    }
+
+    fn heading(self) -> String {
+        match self {
+            Self::PlayNext => i18n::steam_loc_or("#GamepadHome_PlayNext", "Play next from your library"),
+            Self::Store => t!("Store recommendations").to_string(),
+        }
+    }
+
+    fn action(self, id: AppId) -> HomeAction {
+        match self { Self::PlayNext => HomeAction::OpenGame(id), Self::Store => HomeAction::OpenStoreRecommendation(id, false) }
+    }
+}
+
+fn home_recommendation_id(id: AppId, play_next: bool) -> Id {
+    Id::unique(("bp-steam-home-rec", id, play_next))
+}
+
+/// The discovery CTA stays separate. Each non-empty recommendation source
+/// has its own scroll, pointer contact, focus IDs and existing action route.
 #[allow(clippy::too_many_arguments)]
 fn draw_recommended_panel(
     bp: &mut BigPicture,
-    ui: &Ui,
+    ui: &mut Ui,
     left: f32,
     top: f32,
     width: f32,
     clip: Rect,
     model: &HomeModel,
+    calibrated: bool,
     reduced_motion: bool,
     s: f32,
 ) -> (f32, Option<HomeAction>) {
@@ -6560,92 +6572,90 @@ fn draw_recommended_panel(
         );
     }
 
-    let card_w = 280.0 * s;
-    let img_h = 158.0 * s; // 16:9
-    let meta_h = 60.0 * s;
+    let (card_w, img_h, meta_h, gap, cr) = if calibrated {
+        (300.0 * s, 169.0 * s, 49.0 * s, 12.0 * s, CornerRadius::ZERO)
+    } else {
+        (280.0 * s, 158.0 * s, 60.0 * s, SpMetrics::CAROUSEL_CARD_GAP * s,
+            primitives::corner_radius(SpMetrics::RADIUS_SM * s))
+    };
     let card_h = img_h + meta_h;
-    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
-    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-
-    let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
-    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let input = HomeRailInput::begin(bp, ui, "steam-home-recommended", row, clip, content_w, s, false);
     let mut action = None;
-    for (i, rec) in model.recommended.iter().enumerate() {
-        let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
-        let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
-        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
-        if open && action.is_none() {
-            action = Some(if rec.owned_play_next {
-                HomeAction::OpenGame(rec.app_id)
+    let mut end = top;
+
+    for rail in HomeRecommendationRail::ALL {
+        let cards = model.recommended.iter().filter(|card| rail.accepts(card));
+        let count = cards.clone().count();
+        if count == 0 { continue; }
+        let band_top = if end == top { top } else { end + 24.0 * s };
+        let heading = rail.heading();
+        paint::line(&ui.painter().with_clip_rect(clip), pos2(left, band_top), Align2::LEFT_TOP,
+            &heading, w::font_medium(18.0 * s), Color32::WHITE, width);
+        let row_top = band_top + 32.0 * s;
+        let row = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
+        let content_w = (count as f32 * (card_w + gap) - gap).max(0.0);
+        let input = HomeRailInput::begin(bp, ui, rail.key(), row, clip, content_w, s, true);
+        // Keep moving artwork within this rail's horizontal viewport without
+        // clipping its focus ring/zoom vertically. The child has no input.
+        let paint_clip = Rect::from_min_max(pos2(row.left(), clip.top()), pos2(row.right(), clip.bottom()))
+            .intersect(clip).intersect(ui.clip_rect());
+        let mut artwork_ui = ui.new_child(egui::UiBuilder::new().id_salt(rail.key()).max_rect(row));
+        artwork_ui.set_clip_rect(paint_clip);
+        for (i, rec) in cards.enumerate() {
+            let local_x = i as f32 * (card_w + gap);
+            let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, row_top), vec2(card_w, card_h));
+            let id = home_recommendation_id(rec.app_id, rec.owned_play_next);
+            let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+            if open && action.is_none() {
+                action = Some(rail.action(rec.app_id));
+            }
+            let shown = if calibrated { rect } else { primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion) };
+            if !shown.intersect(paint_clip).is_positive() { continue; }
+
+            let p = artwork_ui.painter();
+            if !calibrated {
+                p.rect_filled(shown, cr, if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+            }
+            let img_rect = Rect::from_min_size(shown.min, vec2(shown.width(), shown.height() * (img_h / card_h)));
+            let header_u = art::header(rec.app_id);
+            let cap_u = art::capsule(rec.app_id);
+            let urls = [header_u.as_str(), cap_u.as_str()];
+            if img_rect.intersect(paint_clip).is_positive() && !w::paint_cover_first(&artwork_ui, img_rect, &urls, cr) {
+                paint_art_placeholder(p, img_rect, cr);
+            }
+            if calibrated {
+                let footer = Rect::from_min_max(pos2(shown.left(), img_rect.bottom()), shown.max);
+                let footer_bg = if hit.focused { Color32::from_rgb(56, 58, 65) }
+                    else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) };
+                p.rect_filled(footer, CornerRadius::ZERO, footer_bg);
+            }
+            let pad_x = if calibrated { 10.0 * s } else { 12.0 * s };
+            let max_text_w = (shown.width() - 2.0 * pad_x).max(1.0);
+            paint::line(p, pos2(shown.left() + pad_x, img_rect.bottom() + if calibrated { 7.0 * s } else { 10.0 * s }),
+                Align2::LEFT_TOP, &rec.title,
+                if calibrated { w::font_medium(15.0 * s) } else { w::font_semibold(15.0 * s) },
+                if calibrated { Color32::WHITE } else { SpPalette::HIGH_EMPHASIS }, max_text_w);
+            if !rec.subtitle.is_empty() {
+                let sub_col = if rec.owned_play_next { SpPalette::BLUE_8 }
+                    else if calibrated { Color32::from_rgb(139, 146, 154) } else { SpPalette::LABEL_SUBTEXT };
+                paint::line(p,
+                    pos2(shown.left() + pad_x, img_rect.bottom() + if calibrated { 27.0 * s } else { 34.0 * s }),
+                    Align2::LEFT_TOP, &rec.subtitle,
+                    w::font(if calibrated { 12.0 * s } else { SpTypography::ACTIVITY_META * s }), sub_col, max_text_w);
+            }
+            if calibrated {
+                if hit.focused {
+                    bp.focus.hide_ring();
+                    paint_news_entry_border(p, shown, paint_clip, s, true);
+                }
             } else {
-                HomeAction::OpenStoreRecommendation(rec.app_id, false)
-            });
+                p.rect_stroke(shown, cr, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)), StrokeKind::Inside);
+                if hit.focused { bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s); }
+            }
         }
-
-        if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
-            continue;
-        }
-        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
-        let surface = if hit.focused {
-            SpPalette::GREYNEUTRAL_7
-        } else {
-            SpPalette::GREYNEUTRAL_6
-        };
-        ui.painter().rect_filled(shown, cr, surface);
-
-        let img_rect = Rect::from_min_size(
-            shown.min,
-            vec2(shown.width(), (shown.height() * (img_h / card_h)).max(1.0)),
-        );
-        let header_u = art::header(rec.app_id);
-        let cap_u = art::capsule(rec.app_id);
-        if !w::paint_cover_first(ui, img_rect, &[header_u.as_str(), cap_u.as_str()], cr) {
-            paint_art_placeholder(ui.painter(), img_rect, cr);
-        }
-
-        let p = ui.painter();
-        let pad_x = 12.0 * s;
-        let max_text_w = (shown.width() - pad_x * 2.0).max(1.0);
-        paint::line(
-            p,
-            pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s),
-            Align2::LEFT_TOP,
-            &rec.title,
-            w::font_semibold(15.0 * s),
-            SpPalette::HIGH_EMPHASIS,
-            max_text_w,
-        );
-        if !rec.subtitle.is_empty() {
-            let sub_col = if rec.owned_play_next {
-                SpPalette::BLUE_8
-            } else {
-                SpPalette::LABEL_SUBTEXT
-            };
-            paint::line(
-                p,
-                pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s),
-                Align2::LEFT_TOP,
-                &rec.subtitle,
-                w::font(SpTypography::ACTIVITY_META * s),
-                sub_col,
-                max_text_w,
-            );
-        }
-        p.rect_stroke(
-            shown,
-            cr,
-            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
-            StrokeKind::Inside,
-        );
-        if hit.focused {
-            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
-        }
+        input.finish(bp, ui, content_w);
+        end = row.bottom();
     }
-
-    input.finish(bp, ui, content_w);
-    (card_h, action)
+    (end - top, action)
 }
 
 fn advance_horizontal_scroller(
@@ -8092,7 +8102,7 @@ mod tests {
     #[test]
     fn w09_news_gid_focus_tracks_reorder_and_distinguishes_scope() {
         let card = HomeNewsCard { app_id: 42, post_index: 3, gid: "gid-a".into(), title: "Fixture".into(), summary: String::new(),
-            source_meta: "Real source".into(), image_urls: Vec::new() };
+            source_label: "Real source".into(), date_label: String::new(), image_urls: Vec::new() };
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: 1, login_epoch: 1, country: "us".into(), language: "english",
             articles: vec![(42, 3, "gid-a".into())] };
@@ -8420,7 +8430,8 @@ mod tests {
                 gid: String::new(),
                 title: "Patch 2.2 Notes".into(),
                 summary: "Live event summary".into(),
-                source_meta: "Update Bulletin · Today".into(),
+                source_label: "Update Bulletin".into(),
+                date_label: "Today".into(),
                 image_urls: Vec::new(),
             }],
             online_friends_count: 3,
@@ -11880,6 +11891,190 @@ mod tests {
     }
 
     #[test]
+    fn m29e_calibrated_news_focus_does_not_cover_art() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let live = w25_news_fixture(&mut model);
+        let story = news_card_id(Some(&live), &model.news[0]);
+        let rail = NewsRail::calibrated(54.0, 1812.0, 1.42);
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+        let mut bp = BigPicture::default();
+        for (focused, press) in [(true, false), (true, true), (false, false)] {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = focused.then_some(story);
+                bp.focus.begin(ui, None, press);
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.42, false, press);
+                (_, action) = draw_whats_new_cards(rail, &mut bp, ui, 185.0, view, &model, true, 1.42);
+            });
+            out.textures_delta.clear();
+            assert_eq!(action, press.then_some(HomeAction::OpenNews(model.news[0].app_id, model.news[0].post_index)));
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == model.news[0].title)));
+            assert!(!shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == model.news[0].summary)
+                || matches!(s, Shape::Rect(r) if r.fill == Color32::from_black_alpha(190))));
+        }
+    }
+
+    #[test]
+    fn m29e_calibrated_news_date_stays_above_art_without_source() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 680.0));
+        let rail = NewsRail::calibrated(32.0, 900.0, 1.0);
+        let top = 75.0;
+        let date = "Synthetic date";
+        let source = "Game · Subtitle";
+        for has_source in [false, true] {
+            let ctx = egui::Context::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            let event = &mut model.news[0];
+            event.date_label = date.into();
+            event.source_label = if has_source { source.into() } else { String::new() };
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                draw_whats_new_cards(rail, &mut bp, ui, top, view, &model, true, 1.0);
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let positions = |label: &str| {
+                shapes.iter().filter_map(|shape| match shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some(t.pos.y),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let date_y = positions(date);
+            assert_eq!(date_y.len(), 1, "date cannot be dropped or painted again as a source");
+            assert!(date_y[0] < top + rail.date_h);
+            let source_y = positions(source);
+            assert_eq!(source_y.len(), usize::from(has_source));
+            assert!(source_y.iter().all(|&y| y > top + rail.date_h + rail.img_h));
+        }
+    }
+
+    #[test]
+    fn m29e_calibrated_news_loading_and_empty_keep_live_store_anchor() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1020.0));
+        let ctx = egui::Context::default();
+        let input = HomeDrawInput {
+            view, top: 0.0, scale: 1.42, now: 1.0, lb: false, rb: false, start: false,
+            glyph_family: GlyphFamily::SteamDeck, reduced_motion: true, odin_recents: true,
+        };
+        for (enabled, loading, have_recents) in [(true, true, true), (true, false, true), (true, false, false), (false, false, true)] {
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.news.clear();
+            if !have_recents { model.carousel.clear(); }
+            model.show_whats_new = enabled;
+            model.news_loading = loading;
+            for press in [false, true] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current = Some(news_store_id());
+                    bp.focus.begin(ui, None, press);
+                    let (_, action) = draw_lower_tabs(&mut bp, ui, &input, &model, 125.0, 1400.0,
+                        None, None, Some(1.42), None, false, None, press, false, FavoriteRailView::default());
+                    assert_eq!(bp.focus.exists(news_store_id()), enabled);
+                    assert_eq!(bp.steam_home_navigation.news_anchor.is_some(), enabled);
+                    assert_eq!(action, (press && enabled).then_some(HomeAction::OpenStore));
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn m29e_friends_avatars_keep_distinct_native_focus_and_store_action() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::Friends);
+        let app = 246_u32;
+        model.friends = (1..=6).map(|steam_id| HomeFriendCard {
+            steam_id, name: format!("Fixture {steam_id}"), status_text: "Same synthetic game".into(),
+            game_app_id: Some(app), owns_game: false, avatar_hash: None, in_game: true,
+        }).collect();
+        let game = home_friend_row_id(&model.friends[0]);
+        let member = home_playing_member_id(app, 3);
+        let hidden = home_playing_member_id(app, 5);
+        assert!(model.friends_panel_focus(member));
+        assert!(!model.friends_panel_focus(hidden));
+        for (id, press, expected) in [
+            (game, false, None),
+            (game, true, Some(HomeAction::OpenStoreApp(app))),
+            (member, false, None),
+            (member, true, Some(HomeAction::OpenFriend(3))),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, press);
+                let (_, action) = draw_friends_panel_calibrated(&mut bp, ui, 30.0, 60.0, 1100.0, screen, &model, 1.0, None);
+                assert_eq!(action, expected);
+                assert!(bp.focus.exists(game) && bp.focus.exists(member));
+                assert!(!bp.focus.exists(hidden));
+                assert_eq!(bp.focus.current, Some(id));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m29e_recommendation_bands_have_independent_focus_scroll_and_routes() {
+        use crate::bigpicture::focus::Dir;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 860.0));
+        let card = |app_id, owned_play_next| HomeRecommendedCard {
+            app_id, title: format!("Fixture {app_id}"), subtitle: String::new(), update_size: None, owned_play_next,
+        };
+        let play = home_recommendation_id(20, true);
+        let store = home_recommendation_id(30, false);
+        assert_ne!(home_recommendation_id(20, false), play);
+        for (calibrated, bias) in [(true, 1.42), (false, 1.0)] {
+            for (owned, stores) in [(true, false), (false, true), (true, true)] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                let mut model = sample_home_model(HomeTab::Recommended);
+                model.recommended = [card(30, false), card(20, true), card(29, true), card(31, false)]
+                    .into_iter().filter(|card| if card.owned_play_next { owned } else { stores }).collect();
+                let first = if owned { play } else { store };
+                let expected_first = if owned { HomeAction::OpenGame(20) } else { HomeAction::OpenStoreRecommendation(30, false) };
+                let frames = [
+                    (None, false, first, None),
+                    (None, true, first, Some(expected_first)),
+                    (Some(Dir::Down), false, store, None),
+                    (None, true, store, Some(HomeAction::OpenStoreRecommendation(30, false))),
+                ];
+                let mut y = [0.0; 2];
+                bp.focus.current = Some(first);
+                bp.scroller(HOME_PLAY_NEXT_RAIL).pos = 18.0;
+                bp.scroller(HOME_PLAY_NEXT_RAIL).target = 18.0;
+                for (i, (dir, press, id, expected)) in frames.into_iter().take(if owned && stores { 4 } else { 2 }).enumerate() {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, dir, press);
+                        let (height, action) = draw_recommended_panel(&mut bp, ui, 28.0, 49.0, 485.0,
+                            screen, &model, calibrated, true, bias);
+                        assert_eq!(action, expected);
+                        assert_eq!(bp.focus.exists(play), owned);
+                        assert_eq!(bp.focus.exists(store), stores);
+                        assert_eq!(bp.focus.current, Some(id));
+                        let (rect, _) = bp.focus.focused().expect("real row focus");
+                        if i == 0 { y[0] = rect.top(); }
+                        if i == 2 { y[1] = rect.top(); }
+                        assert!(height > 0.0);
+                    });
+                    out.textures_delta.clear();
+                }
+                if owned && stores {
+                    assert!(y[1] > y[0], "Play Next and Store must register on different rows");
+                }
+                assert_eq!(bp.scroller(HOME_STORE_RECS_RAIL).pos, 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn w197_news_preview_paints_only_the_visible_art_with_real_nonempty_text() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let clip = Rect::from_min_max(pos2(0.0, 166.0), pos2(1920.0, 1004.0));
@@ -12049,7 +12244,7 @@ mod tests {
                 if t.galley.job.text == "Live event summary")), expected);
             if banded {
                 assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
-                    if t.galley.job.text == post.source_meta && (t.pos.y - 100.0).abs() < 1.0)));
+                    if t.galley.job.text == post.inline_meta().as_ref() && (t.pos.y - 100.0).abs() < 1.0)));
             }
         }
     }
@@ -12162,7 +12357,7 @@ mod tests {
                                     assert!(rect.intersect(outer).is_positive(), "{rect:?}");
                                 }
                                 assert_eq!(got, if active { expected } else { None });
-                                assert!(!bp.focus.exists(news_store_id()));
+                                assert_eq!(bp.focus.exists(news_store_id()), !disabled);
                                 assert_eq!(bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))), updates);
                                 assert_eq!(bp.focus.exists(Id::unique((NEWS_POPULAR, 73_u32))), popular);
                             });
@@ -12254,7 +12449,8 @@ mod tests {
                 odin_recents:true },&empty,HomeBackdropStyle::Off,Some(1.0),None);
         });
         out.textures_delta.clear();
-        assert!(!bp.focus.exists(news_store_id()));
+        assert!(bp.focus.exists(news_store_id()));
+        assert!(bp.steam_home_navigation.news_anchor.is_some());
         assert!(!bp.focus.exists(post_id));
     }
 
@@ -14445,14 +14641,19 @@ fn steam_home_friends_groups_full_roster_by_real_app_and_keep_stable_focus() {
     cards.push(make(122, None, false));
     cards.push(make(123, Some(0), false));
     let groups = home_playing_groups(&cards);
-    assert_eq!(groups.iter().map(|(_, n)| *n).collect::<Vec<_>>(), vec![21, 1, 1, 1]);
-    assert_eq!(home_friend_game_action(groups[0].0), HomeAction::OpenGame(25));
-    assert_eq!(home_friend_game_action(groups[1].0), HomeAction::OpenFriend(121));
-    assert_ne!(home_friend_row_id(groups[2].0), home_friend_row_id(groups[3].0));
-    let source = home_friend_row_id(groups[0].0);
+    assert_eq!(groups.iter().map(|group| group.count).collect::<Vec<_>>(), vec![21, 1, 1, 1]);
+    assert_eq!(groups[0].avatars.iter().flatten().map(|card| card.steam_id).collect::<Vec<_>>(), vec![100, 101, 102, 103]);
+    assert_ne!(home_playing_member_id(25, 100), home_playing_member_id(25, 101));
+    assert_ne!(home_playing_member_id(25, 100), home_playing_member_id(26, 100));
+    assert_eq!(home_friend_game_action(groups[0].first), HomeAction::OpenGame(25));
+    assert_eq!(home_friend_game_action(groups[1].first), HomeAction::OpenStoreApp(26));
+    assert_eq!(home_friend_game_action(groups[2].first), HomeAction::OpenFriend(122));
+    assert_eq!(home_friend_game_action(groups[3].first), HomeAction::OpenFriend(123));
+    assert_ne!(home_friend_row_id(groups[2].first), home_friend_row_id(groups[3].first));
+    let source = home_friend_row_id(groups[0].first);
     drop(groups);
     cards.remove(0);
-    assert_eq!(home_friend_row_id(home_playing_groups(&cards)[0].0), source);
+    assert_eq!(home_friend_row_id(home_playing_groups(&cards)[0].first), source);
     let favorite = HomeFriendFavorite { card: cards[0].clone(), online: false };
     assert_ne!(favorite.id(), source);
 }
