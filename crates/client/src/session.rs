@@ -1352,6 +1352,7 @@ mod chat_policy;
 pub mod group_read_scope;
 pub mod group_board;
 mod workshop_search;
+mod workshop_page;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
@@ -16426,10 +16427,24 @@ impl Online {
             });
             return;
         }
+        // Nonblank subscribed search returned above; Legacy keeps its original sink.
+        let native = if matches!(caller, WorkshopQueryCaller::Native) {
+            let request = workshop_page::NativePageRequest {
+                owner: self.me, launch_epoch: self.launch_epoch, request_id, app_id, page,
+            };
+            let Some(read) = workshop_page::NativePageRead::admit(
+                request, self.link == Link::Online && self.account != "demo" && !language.is_empty(),
+                &self.conn, &self.workshop_events,
+            ) else { return };
+            Some(read)
+        } else {
+            None
+        };
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
+            if native.as_ref().is_some_and(|read| !read.is_current(&conn)) { return; }
             if crate::workshop::is_subscribed_query(query_type) {
-                let req = CPublishedFileGetUserFilesRequest {
+                let mut req = CPublishedFileGetUserFilesRequest {
                     steamid: Some(me),
                     appid: Some(app_id),
                     page: Some(page.max(1)),
@@ -16443,7 +16458,13 @@ impl Online {
                     language: Some(crate::hub::language_id(&language)),
                     ..Default::default()
                 };
-                match conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await {
+                if native.is_some() { workshop_page::scope_subscribed(&mut req); }
+                let response = conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await;
+                if let Some(read) = &native {
+                    read.finish_subscribed(&conn, response);
+                    return;
+                }
+                match response {
                     Ok(r) => {
                         let raw_items: Vec<model::WorkshopEntry> = r
                             .publishedfiledetails
@@ -16458,7 +16479,7 @@ impl Online {
                 }
                 return;
             }
-            let req = CPublishedFileQueryFilesRequest {
+            let mut req = CPublishedFileQueryFilesRequest {
                 query_type: Some(if search.trim().is_empty() { query_type } else { 12 }),
                 page: Some(page.max(1)),
                 numperpage: Some(30),
@@ -16475,7 +16496,13 @@ impl Online {
                 match_all_tags: Some(true),
                 ..Default::default()
             };
-            match conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await {
+            if native.is_some() { workshop_page::scope_browse(&mut req); }
+            let response = conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await;
+            if let Some(read) = &native {
+                read.finish_browse(&conn, response);
+                return;
+            }
+            match response {
                 Ok(r) => {
                     let items = r
                         .publishedfiledetails
