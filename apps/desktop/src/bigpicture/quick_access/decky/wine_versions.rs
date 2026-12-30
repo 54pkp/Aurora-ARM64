@@ -380,8 +380,13 @@ impl Picker {
     }
 
     fn poll_read(&mut self, now: Instant, preferences: u64) -> Option<Duration> {
-        self.forget_if_stale(now, preferences);
-        let pending = self.pending.as_ref()?;
+        if self.preferences.is_some_and(|observed| observed != preferences) {
+            self.forget_if_stale(now, preferences);
+        }
+        let Some(pending) = self.pending.as_ref() else {
+            self.forget_if_stale(now, preferences);
+            return None;
+        };
         let result = pending.poll_at(now);
         let recheck = pending.recheck;
         let started_preferences = pending.preferences;
@@ -417,6 +422,9 @@ impl Picker {
                 }
             }
         }
+        // A same-generation recheck that already completed can renew an
+        // unchanged witness before a late frame retires the previous lease.
+        self.forget_if_stale(now, preferences);
         None
     }
 
