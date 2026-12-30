@@ -1451,7 +1451,7 @@ mod tests {
         let start = Instant::now();
         box_.configure(on(), en);
         accept_probe(&mut box_, start, en);
-        let frame = |box_: &mut Mailbox, tick, visible, covered| {
+        let frame = |box_: &mut Mailbox, tick, visible: bool, covered: bool| {
             let at = start + Duration::from_millis(tick);
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();

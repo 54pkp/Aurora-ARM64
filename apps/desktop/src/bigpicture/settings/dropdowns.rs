@@ -1459,7 +1459,7 @@ impl BigPicture {
             || picker.keyboard_layout.is_some() || picker.wishlist_categories.is_some()
             || picker.mode_preview.as_ref().is_some_and(|preview| !preview.detached)
             || super::downloads::cap_editor_visible(self)
-            || !super::reader::language_picker_reader_known(self, ctx)
+            || !super::display::language_picker_reader_known(self, ctx)
             || !public_reader_language_catalogue(origin)
         {
             return None;
@@ -1467,7 +1467,7 @@ impl BigPicture {
         Some(origin.row.with(("listed-options", origin.section, *opened)))
     }
 
-    fn remember_reader_language_opening(&mut self, ctx: &egui::Context, app: &SteamApp) {
+    fn remember_reader_language_opening(&mut self, ctx: &egui::Context, app: &crate::app::SteamApp) {
         let Some((origin, opened)) = self.settings.listed_dropdown.opened.as_ref() else { return; };
         if *opened != ctx.cumulative_frame_nr() || !self.reader_language_host_allowed(ctx, app) { return; }
         // Do not let a same-frame repaint replace the opening owner.
