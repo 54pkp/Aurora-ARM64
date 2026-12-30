@@ -56,6 +56,12 @@ impl LayoutValues {
     }
     fn choose(&mut self, item: Item) -> bool {
         let changed = match item {
+            // A defensive empty draft can recover with exactly the explicitly
+            // selected genuine layout, not an implicit default insertion.
+            Item::Check(lang) if self.next.enabled_languages.is_empty() => {
+                self.next.enabled_languages.push(lang);
+                true
+            }
             Item::Check(lang) => self.next.toggle_language(lang),
             Item::Earlier(lang) => self.next.move_layout_earlier(lang),
         };
@@ -168,58 +174,109 @@ pub(super) fn capture(draft: &mut LayoutDraft, ctx: &egui::Context,
     result
 }
 
+fn fitted_label(p: &egui::Painter, text: String, mut font: FontId, color: Color32,
+    width: f32, room: f32) -> std::sync::Arc<egui::Galley> {
+    // Natural wrapping is the ordinary case. Fit only a genuinely oversized
+    // label in the short view, keeping the full accessible label on its row.
+    let mut g = p.layout(text.clone(), font.clone(), color, width);
+    for _ in 0..8 {
+        if (g.size().y <= room + 0.25 && g.size().x <= width + 0.25) || font.size <= 4.0 { break; }
+        let factor = (room / g.size().y.max(1.0)).min(width / g.size().x.max(1.0));
+        let smaller = (font.size * factor.clamp(0.5, 0.92)).max(4.0);
+        if smaller >= font.size { break; }
+        font.size = smaller;
+        g = p.layout(text.clone(), font.clone(), color, width);
+    }
+    g
+}
+
 fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     input: &SettingsDropdownFrame) -> bool {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let fresh = frame != draft.opened && draft.painted.is_some_and(|last|last.checked_add(1)==Some(frame))
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
-    let s = primitives::sanitize_scale(scale);
     let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
-    if !screen.is_positive() || !screen.is_finite() { draft.back = None; return false; }
+    if !screen.is_positive() || !screen.is_finite() || screen.width()<24.0 || screen.height()<24.0 {
+        draft.back = None;
+        return false;
+    }
+    let s = option_sheet::checklist_fit_scale(screen, primitives::sanitize_scale(scale));
     let p = ui.painter();
     let width = (640.0*s).min(screen.width()*0.94);
     let pad = (16.0*s).min(width * 0.1);
     let check = (26.0*s).min(width * 0.12);
     let font = FontId::proportional(21.0*s);
+    let card_max = screen.height() * 0.90;
+    let title_room = (card_max * 0.4).min((card_max - 48.0*s).max(1.0)).max(1.0);
     let title = t!("Select Available Keyboards");
-    let title_g = p.layout(title.into(), font.clone(), Color32::WHITE, (width-2.0*pad).max(1.0));
-    let title_h = (title_g.size().y+2.0*pad).max(48.0*s).min(screen.height()*0.4);
+    let title_g = fitted_label(p, title.into(), font.clone(), Color32::WHITE,
+        (width-2.0*pad).max(1.0), (title_room-2.0*pad).max(1.0));
+    let title_h = (title_g.size().y+2.0*pad).max(48.0*s).min(title_room);
+    let body_capacity = (card_max - title_h).max(1.0);
+    // Reserve the real scrollbar lane permanently so a contact on its edge
+    // cannot toggle a language. Measure labels in the actual remaining width.
+    let gutter = (6.0*s).max(3.0).min(width*0.08);
+    let row_width = (width-gutter).max(1.0);
     let items = draft.values.items();
     let rows: Vec<_> = items.iter().map(|&item| {
-        let g = p.layout(item.label(), font.clone(), Color32::PLACEHOLDER,
-            (width-3.0*pad-check).max(1.0));
-        let h = (g.size().y+2.0*pad).max(48.0*s);
+        let label_room = if matches!(item,Item::Check(_)) { row_width-3.0*pad-check }
+            else { row_width-2.0*pad };
+        let g = fitted_label(p, item.label(), font.clone(), Color32::PLACEHOLDER,
+            label_room.max(1.0), (body_capacity-2.0*pad).max(1.0));
+        let h = (g.size().y+2.0*pad).max(48.0*s).min(body_capacity);
         (item,g,h)
     }).collect();
     let total: f32 = rows.iter().map(|x|x.2).sum();
-    let body_h = total.min((screen.height()*0.90-title_h).max(1.0));
+    let body_h = total.min(body_capacity);
     let card = Rect::from_center_size(screen.center(), vec2(width,title_h+body_h));
     let body = Rect::from_min_max(pos2(card.left(),card.top()+title_h),card.max);
     let _shell = primitives::sp_modal_shell(ui, screen, card, 1.0, None, s);
-    let chrome = p.with_clip_rect(card);
+    let title_band = Rect::from_min_max(card.min, pos2(card.right(),body.top()));
+    let chrome = p.with_clip_rect(title_band);
     chrome.galley(pos2(card.left()+pad,card.top()+(title_h-title_g.size().y)*0.5),title_g,Color32::WHITE);
-    let (wheel, pos, pressed, down, released, contact) = ui.input(|i| {
+    let (wheel, pos, press_pos, pressed, down, released, contact) = ui.input(|i| {
         let pointer = &i.pointer;
         let wheel = if pointer.hover_pos().is_some_and(|pt|body.contains(pt)) { i.smooth_scroll_delta.y } else { 0.0 };
         let pressed=pointer.primary_pressed(); let down=pointer.primary_down(); let released=pointer.primary_released();
-        (wheel,pointer.interact_pos(),pressed,down,released,
+        let edge = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } => Some(*pos),
+            _ => None,
+        });
+        let press_pos = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        (wheel,edge.or(pointer.interact_pos()),press_pos,pressed,down,released,
             pressed||down||released||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})))
     });
-    let (reflow, retired) = draft.geometry.observe_surface(ctx, screen, s, None, contact);
+    // Include the original requested scale as well: compact-fitting two
+    // different host scales to the same measured size still retires the
+    // old input presentation.
+    let (reflow, retired) = draft.geometry.observe_surface(ctx, screen,
+        primitives::sanitize_scale(scale), Some(s), contact);
     let reflow=reflow||(!draft.last_items.is_empty()&&draft.last_items!=items);
     draft.last_items=items.clone();
     #[cfg(test)]
     draft.visible_rows.clear();
     let allowed = fresh && !reflow && !retired;
-    if safe_back(draft, frame, allowed && !contact && !input.raw_move) { return true; }
+    // Native B/Escape Done is explicit only on a fresh, neutral pass.
+    // A simultaneous scroll/release is not a save or a second edge.
+    if safe_back(draft, frame, allowed && !contact && !input.raw_move
+        && wheel.abs()<=0.01 && draft.drag.is_none()) { return true; }
     let mut drag_delta=0.0;
     let mut scrolling=false;
     if allowed {
-        if pressed { draft.drag=pos.filter(|pt|body.contains(*pt)).map(|pt|(pt,pt,false)); }
+        if pressed {
+            // If both edges arrived in one frame, the release must not
+            // replace the actual down origin before the distance check.
+            draft.drag=press_pos.or(pos).filter(|pt|body.contains(*pt)).map(|pt|(pt,pt,false));
+        }
         if let Some((start,last,dragging))=draft.drag.as_mut() {
             if let Some(pos)=pos {
-                if down && (pos.y-start.y).abs()>8.0*s { *dragging=true; }
+                // The first movement sample beyond the threshold can be the
+                // release itself. It must not turn into a click on lift.
+                if (down || released) && (pos-*start).length()>8.0*s { *dragging=true; }
                 if *dragging { drag_delta=pos.y-last.y; *last=pos; scrolling=true; }
             }
         }
@@ -227,7 +284,8 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     } else { draft.drag=None; }
     let root=opener().with(("keyboard-checklist",draft.opened));
     let previous=draft.focus.current;
-    draft.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact),allowed&&!contact&&input.confirm&&!input.raw_move, |_|false,false);
+    draft.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact&&!scrolling&&wheel.abs()<=0.01),
+        allowed&&!contact&&input.confirm&&!input.raw_move&&!scrolling&&wheel.abs()<=0.01, |_|false,false);
     if draft.focus.current.is_none() || !items.iter().any(|item|Some(item.id(root))==draft.focus.current) {
         draft.focus.current=items.first().map(|item|item.id(root));
     }
@@ -236,21 +294,47 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         draft.focus.retire_drawer_pointer_for_repaint();
     }
     let active = rows.iter().position(|(item,_,_)|Some(item.id(root))==draft.focus.current).unwrap_or(0);
-    let top: f32=rows.iter().take(active).map(|x|x.2).sum();
-    let height=rows.get(active).map_or(0.0,|x|x.2);
+    let manual_scroll = allowed && (scrolling || wheel.abs()>0.01);
     if allowed { draft.offset=(draft.offset-wheel-drag_delta).clamp(0.0,(total-body_h).max(0.0)); }
-    if previous != draft.focus.current || reflow || draft.focus.moved {
-        if top < draft.offset { draft.offset=top; }
-        else if top+height>draft.offset+body_h { draft.offset=top+height-body_h; }
+    if manual_scroll {
+        // Carry actual focus with the viewport, without snapping the physical
+        // drag. Prefer a completely shown row; otherwise the closest visibly
+        // intersecting row and let a subsequent controller A reveal only.
+        let mut top = 0.0;
+        let mut best_full = None;
+        let mut best_part = None;
+        for (i,(_,_,h)) in rows.iter().enumerate() {
+            let visible = (top+*h).min(draft.offset+body_h)-top.max(draft.offset);
+            if visible > 0.0 {
+                let distance = i.abs_diff(active);
+                if best_part.is_none_or(|(d,_)| distance < d) {best_part=Some((distance,i));}
+                if visible+0.5>=*h && best_full.is_none_or(|(d,_)| distance<d) {
+                    best_full=Some((distance,i));
+                }
+            }
+            top+=*h;
+        }
+        if let Some((_,i))=best_full.or(best_part) {
+            draft.focus.current=Some(rows[i].0.id(root));
+        }
+    } else if previous != draft.focus.current || reflow || draft.focus.moved {
+        let top: f32=rows.iter().take(active).map(|x|x.2).sum();
+        let height=rows.get(active).map_or(0.0,|x|x.2);
+        draft.offset=option_sheet::checklist_reveal(draft.offset,top,height,body_h,total);
     }
     draft.offset=draft.offset.clamp(0.0,(total-body_h).max(0.0));
     let mut y=body.top()-draft.offset;
     let mut picked=None;
     let mut paint_rows=Vec::new();
     for (item,g,h) in rows {
-        let rect=Rect::from_min_size(pos2(body.left(),y),vec2(body.width(),h)); y+=h;
+        let rect=Rect::from_min_size(pos2(body.left(),y),vec2(row_width,h)); y+=h;
         let visible=rect.intersect(body);
-        let fully_visible=visible.height()+0.5>=rect.height();
+        // A pathological tiny label that cannot actually fit is reveal-only,
+        // never an invisible or clipped confirmation target.
+        let label_width=if matches!(item,Item::Check(_)) {rect.width()-3.0*pad-check}
+            else {rect.width()-2.0*pad};
+        let fully_visible=visible.is_positive() && visible.height()+0.5>=rect.height()
+            && g.size().y<=rect.height()+0.5 && g.size().x<=label_width+0.5;
         #[cfg(test)]
         if fully_visible {draft.visible_rows.push((item,rect));}
         let hit=draft.focus.item(ui,item.id(root),rect,
@@ -265,8 +349,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
             if fully_visible {picked=Some(item);}
             else {
                 let start=rect.top()-body.top()+draft.offset;
-                draft.offset=if start<draft.offset{start}else{start+h-body_h};
-                draft.offset=draft.offset.clamp(0.0,(total-body_h).max(0.0));
+                draft.offset=option_sheet::checklist_reveal(draft.offset,start,h,body_h,total);
                 ctx.request_repaint(); // reveal only; a new confirm is required
             }
         }
@@ -288,7 +371,9 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         let ink=if focused{Color32::from_rgb(35,38,46)}else{Color32::from_rgb(220,222,223)};
         if focused { painter.rect_filled(rect,0,Color32::WHITE); }
         let row=painter.with_clip_rect(rect.intersect(body));
-        row.galley(pos2(rect.left()+pad,rect.center().y-g.size().y*0.5),g,ink);
+        let label_right=rect.right()-pad-if matches!(item,Item::Check(_)){pad+check}else{0.0};
+        let label_band=Rect::from_min_max(pos2(rect.left()+pad,rect.top()),pos2(label_right,rect.bottom()));
+        row.with_clip_rect(label_band).galley(pos2(rect.left()+pad,rect.center().y-g.size().y*0.5),g,ink);
         if let Item::Check(lang)=item {
             let checked=draft.values.next.enabled_languages.contains(&lang);
             let square=Rect::from_center_size(pos2(rect.right()-pad-check*0.5,rect.center().y),vec2(check,check));
@@ -299,7 +384,8 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     if total>body_h+0.5 {
         let h=(body_h*body_h/total).max(4.0).min(body_h);
         let top=body.top()+(body_h-h)*draft.offset/(total-body_h);
-        painter.rect_filled(Rect::from_min_size(pos2(body.right()-3.0,top),vec2(3.0,h)),1,Color32::GRAY);
+        let thumb_width=gutter.min(3.0);
+        painter.rect_filled(Rect::from_min_size(pos2(body.right()-thumb_width,top),vec2(thumb_width,h)),1,Color32::GRAY);
     }
     draft.focus.hide_ring();
     draft.painted=Some(frame);
@@ -509,6 +595,101 @@ mod tests {
             assert_eq!((scroll.pos,scroll.target),(27.0,53.0));
             assert_eq!(bp.settings.osk_prefs,before); // no production preference I/O in this fixture
         }
+    }
+
+    #[test]
+    fn w52_layout_checklist_release_only_drag_and_gutter_leave_edited_set_unchanged() {
+        use OskInputLanguage::*;
+        for scale in [0.75,1.5] {
+            let ctx=egui::Context::default();
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
+            let mut bp=BigPicture::default();
+            bp.open_settings_at(KEYBOARD,0.0);
+            let mut actual=OskPreferences::default();
+            let before=actual.clone();
+            let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+            let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
+            draft.root_scroll=(27.0,53.0);
+            let root=opener().with(("keyboard-checklist",draft.opened));
+            let mut time=0.0;
+            let mut pass=|draft:&mut LayoutDraft, presses:&[(Press,bool)],events:Vec<egui::Event>| {
+                time+=1.0/120.0;
+                let mut closed=false;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|{
+                    let input=capture(draft,&ctx,presses);
+                    closed=draw_draft(draft,ui,screen,scale,&input);
+                });
+                out.textures_delta.clear();
+                closed
+            };
+            let pointer=|pos,pressed|vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(!pass(&mut draft,&[],vec![]));
+            let first=draft.visible_rows.iter().find(|(item,_)|*item==Item::Check(ZhCnPinyin)).unwrap().1;
+            assert!(!pass(&mut draft,&[],pointer(first.center(),true)));
+            // No intervening move frame: the release is the first actual
+            // sample beyond the scroll threshold.
+            let release=first.center()-vec2(0.0,100.0);
+            assert!(!pass(&mut draft,&[],pointer(release,false)));
+            assert!(draft.offset>0.0);
+            assert_eq!(draft.values.next,before);
+            assert!(draft.visible_rows.iter().any(|(item,_)|Some(item.id(root))==draft.focus.current));
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(!pass(&mut draft,&[],vec![]));
+            let row=draft.visible_rows[0].1;
+            let old_offset=draft.offset;
+            let mut both=pointer(row.center(),true);
+            both.extend(pointer(row.center()-vec2(0.0,60.0),false));
+            assert!(!pass(&mut draft,&[],both));
+            assert!(draft.offset>old_offset);
+            assert_eq!(draft.values.next,before);
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(!pass(&mut draft,&[],vec![]));
+            let row=draft.visible_rows[0].1;
+            // The measured row stops before the scrollbar edge.
+            let gutter=pos2(row.right()+0.5,row.center().y);
+            assert!(!pass(&mut draft,&[],pointer(gutter,true)));
+            assert!(!pass(&mut draft,&[],pointer(gutter,false)));
+            assert_eq!(draft.values.next,before);
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(!pass(&mut draft,&[],vec![]));
+            assert!(pass(&mut draft,&[(Press::B,false)],vec![]));
+            return_to_root(&mut bp,draft.root_scroll);
+            assert_eq!(bp.focus.current,Some(opener()));
+            let scroll=bp.scroller("rows"); assert_eq!((scroll.pos,scroll.target),(27.0,53.0));
+            assert!(!draft.values.commit(&mut actual,|_,_|panic!("untouched Done must not save")).unwrap());
+            assert_eq!(actual,before);
+        }
+    }
+
+    #[test]
+    fn w52_layout_checklist_short_long_label_and_empty_draft_are_visible_without_fake_layouts() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(250.0,140.0));
+        let s=option_sheet::checklist_fit_scale(screen,1.5);
+        assert!(s<1.5 && s>0.0);
+        // The short view reserves both real bands, including one full row.
+        let room=screen.height()*0.90;
+        assert!(room>=96.0*s);
+        let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
+            let text="Déplacer le clavier norvégien (QWERTY) plus tôt dans la liste".to_owned();
+            let g=fitted_label(ui.painter(),text.clone(),FontId::proportional(21.0*s),
+                Color32::WHITE,130.0,45.0);
+            assert_eq!(g.job.text,text);
+            assert!(g.size().y<=45.5);
+            assert!(g.size().x<=130.5);
+        });
+        out.textures_delta.clear();
+        let before=OskPreferences{enabled_languages:Vec::new(),current_layout:None,..Default::default()};
+        let mut actual=before.clone();
+        let mut draft=LayoutValues::new(before.clone());
+        assert_eq!(draft.items().len(),OskInputLanguage::ALL.len());
+        assert!(!draft.clone().commit(&mut actual,|_,_|panic!("empty Done cannot save")).unwrap());
+        assert!(draft.choose(Item::Check(OskInputLanguage::FiFiQwerty)));
+        assert_eq!(draft.next.enabled_languages,vec![OskInputLanguage::FiFiQwerty]);
+        assert!(!draft.choose(Item::Check(OskInputLanguage::FiFiQwerty)));
+        assert_eq!(actual,before);
     }
 
     #[test]
