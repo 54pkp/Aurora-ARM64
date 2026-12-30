@@ -1570,6 +1570,50 @@ pub fn prepare_public_shot_rgb(width:u32,height:u32,rgb:Vec<u8>)->Result<Prepare
     with_parent_screenshot_permission(parent_screenshot_allowed(),||encode_public_shot_rgb_memory(width,height,rgb))
 }
 
+/// Native game-only retains its lossless PNG, including its original bytes.
+/// Prepare entirely in memory before entering the shared scoped publisher.
+pub struct PreparedNativeShotPng {
+    png:Vec<u8>,
+    thumbnail:Vec<u8>,
+}
+
+fn encode_native_shot_png_memory(png:Vec<u8>)->Result<PreparedNativeShotPng,String>{
+    // Same maximum raw geometry/PNG bound as the one-frame game producer.
+    const MAX_NATIVE_PNG:usize=3840*2160*4+1024*1024;
+    if png.len()>MAX_NATIVE_PNG || png.get(..8)!=Some(b"\x89PNG\r\n\x1a\n".as_slice())
+        || png.get(8..16)!=Some(b"\0\0\0\rIHDR".as_slice()){
+        return Err("invalid native screenshot PNG".into());
+    }
+    let dimension=|range:std::ops::Range<usize>|->Option<u32>{
+        Some(u32::from_be_bytes(png.get(range)?.try_into().ok()?))
+    };
+    let width=dimension(16..20).ok_or("invalid native screenshot width")?;
+    let height=dimension(20..24).ok_or("invalid native screenshot height")?;
+    if width==0||height==0||width>3840||height>2160{
+        return Err("invalid native screenshot dimensions".into());
+    }
+    // This is the already bounded, authenticated game-only PNG, not desktop
+    // or user filesystem input. Check dimensions before decoding/thumbnail.
+    let decoded=image::load_from_memory_with_format(&png,image::ImageFormat::Png)
+        .map_err(|_|"invalid native screenshot PNG")?;
+    if decoded.width()!=width||decoded.height()!=height{
+        return Err("native screenshot dimensions changed".into());
+    }
+    let th=200u32.min(width).max(1);
+    let thumb=decoded.thumbnail(th,(height as u64*th as u64/width as u64).max(1) as u32);
+    let mut thumbnail=std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut thumbnail,image::ImageFormat::Png).map_err(|_|"native screenshot thumbnail failed")?;
+    let thumbnail=thumbnail.into_inner();
+    if thumbnail.is_empty()||thumbnail.len()>MAX_NATIVE_PNG{
+        return Err("native screenshot thumbnail exceeds bounds".into());
+    }
+    Ok(PreparedNativeShotPng{png,thumbnail})
+}
+
+pub fn prepare_native_shot_png(png:Vec<u8>)->Result<PreparedNativeShotPng,String>{
+    with_parent_screenshot_permission(parent_screenshot_allowed(),||encode_native_shot_png_memory(png))
+}
+
 fn public_shot_commit_allowed(allowed:&dyn Fn()->bool)->Result<(),String>{
     if parent_screenshot_allowed()&&allowed(){Ok(())}else{Err("public screenshot ticket revoked".into())}
 }
@@ -1591,9 +1635,21 @@ fn remove_own_public_link(source:&std::path::Path,dest:&std::path::Path){
 /// No fallback directory, re-encoding, network or overwrite is possible.
 pub fn publish_prepared_public_shot_rgb(dir:&std::path::Path,prepared:PreparedPublicShotRgb,
     allowed:&dyn Fn()->bool)->Result<std::path::PathBuf,String>{
+    publish_prepared_screenshot(dir,prepared.jpeg,prepared.thumbnail,"jpg",allowed)
+}
+
+/// Lossless game-only counterpart; identical target checks and own-link
+/// rollback as the already guarded public path, never the legacy raw writer.
+pub fn publish_prepared_native_shot_png(dir:&std::path::Path,prepared:PreparedNativeShotPng,
+    allowed:&dyn Fn()->bool)->Result<std::path::PathBuf,String>{
+    publish_prepared_screenshot(dir,prepared.png,prepared.thumbnail,"png",allowed)
+}
+
+fn publish_prepared_screenshot(dir:&std::path::Path,main_bytes:Vec<u8>,thumb_bytes:Vec<u8>,ext:&'static str,
+    allowed:&dyn Fn()->bool)->Result<std::path::PathBuf,String>{
     public_shot_commit_allowed(allowed)?;
     #[cfg(not(target_os="linux"))]
-    {let _=(dir,prepared);return Err("native public screenshot unavailable".into());}
+    {let _=(dir,main_bytes,thumb_bytes,ext);return Err("native public screenshot unavailable".into());}
     #[cfg(target_os="linux")]
     {
         use std::io::Write;
@@ -1615,15 +1671,15 @@ pub fn publish_prepared_public_shot_rgb(dir:&std::path::Path,prepared:PreparedPu
         let mut main=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
         public_shot_commit_allowed(allowed)?;
         let mut thumb=tempfile::NamedTempFile::new_in(&thumb_dir).map_err(|e|e.to_string())?;
-        main.write_all(&prepared.jpeg).and_then(|_|main.flush()).map_err(|e|e.to_string())?;
+        main.write_all(&main_bytes).and_then(|_|main.flush()).map_err(|e|e.to_string())?;
         public_shot_commit_allowed(allowed)?;
-        thumb.write_all(&prepared.thumbnail).and_then(|_|thumb.flush()).map_err(|e|e.to_string())?;
+        thumb.write_all(&thumb_bytes).and_then(|_|thumb.flush()).map_err(|e|e.to_string())?;
         let stamp=screenshot_stamp();
         // The temporary byte files remain ours until both unique hard links
         // are published. hard_link never replaces an existing destination.
         for n in 1..=10_000u32{
             public_shot_commit_allowed(allowed)?;
-            let name=format!("{stamp}_{n}.jpg");
+            let name=format!("{stamp}_{n}.{ext}");
             let path=dir.join(&name);
             let thumb_path=thumb_dir.join(&name);
             match std::fs::hard_link(thumb.path(),&thumb_path){
@@ -1664,6 +1720,28 @@ fn w50_public_screenshot_preparation_is_bounded_memory_and_rejects_bad_dimension
     assert!(prepared.jpeg.starts_with(&[0xff,0xd8]));
     assert!(prepared.thumbnail.starts_with(&[0xff,0xd8]));
     assert!(public_shot_commit_allowed(&||false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_screenshot_preparation_retains_lossless_bytes_and_rejects_bad_header(){
+    // Entirely synthetic 2x2 buffer; no screenshot file, account, or path.
+    let img=image::RgbaImage::from_pixel(2,2,image::Rgba([11,22,33,255]));
+    let mut bytes=std::io::Cursor::new(Vec::new());
+    img.write_to(&mut bytes,image::ImageFormat::Png).unwrap();
+    let bytes=bytes.into_inner();
+    let p=encode_native_shot_png_memory(bytes.clone()).unwrap();
+    assert_eq!(p.png,bytes);
+    assert!(p.thumbnail.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let thumb=image::load_from_memory_with_format(&p.thumbnail,image::ImageFormat::Png).unwrap();
+    assert_eq!((thumb.width(),thumb.height()),(2,2));
+    let mut huge=bytes.clone();huge[16..20].copy_from_slice(&3841u32.to_be_bytes());
+    assert!(encode_native_shot_png_memory(huge).is_err());
+    assert!(encode_native_shot_png_memory(bytes[..20].to_vec()).is_err());
+    assert!(encode_native_shot_png_memory(vec![1,2,3]).is_err());
+    // Authorization is checked before any directory inspection.
+    let result=publish_prepared_native_shot_png(std::path::Path::new("not-a-destination"),p,&||false);
+    assert!(result.is_err());
 }
 
 /// Persist a validated PNG screenshot + 200px wide thumbnail into Aurora's screenshot directory.

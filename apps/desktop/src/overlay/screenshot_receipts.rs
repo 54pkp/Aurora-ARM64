@@ -14,7 +14,7 @@ mod game_only;
 pub(super) fn capture_game_only_png(
     scope: &crate::bigpicture::system::recording::RecordingScope,
     allowed: &dyn Fn() -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<game_only::CapturedGameShot, String> {
     game_only::capture(scope, allowed)
 }
 
@@ -39,6 +39,29 @@ impl CaptureKey {
         if owner == 0 || active.is_some_and(|(id, _)| id == 0)
             || active.map_or(0, |(id, _)| id) != game { return None; }
         Some(Self { game, owner, launch: active.map(|(_, t)| t) })
+    }
+
+    /// The native ticket belongs to a real game, never the launcher. Check
+    /// the full Steam owner and login generation before any receipt, gallery
+    /// or toast effect, including an already committed old-game late result.
+    pub(super) fn native_receipt_owner(self, id: super::shot_route::Identity,
+        owner: u64, login: u64, login_generation: u64) -> bool {
+        self.game!=0 && self.owner!=0 && self.launch.is_some() && !id.include_ui
+            && id.app==self.game && id.owner==owner && owner!=0
+            && model::account_id(owner)==self.owner
+            && id.login==login && id.login_generation==login_generation
+            && id.revision!=0 && id.game_instance!=0
+    }
+
+    // A same-account ended receipt is only a candidate for the existing
+    // one-shot post-game lease, never a launcher receipt or a new game.
+    pub(super) fn native_receipt_context(self,id:super::shot_route::Identity,
+        owner:u64,login:u64,login_generation:u64,current:bool,idle:bool,
+        playing:Option<AppId>,revision:u64,game_instance:u64)->bool {
+        self.native_receipt_owner(id,owner,login,login_generation)
+            && if current {
+                playing==Some(id.app)&&revision==id.revision&&game_instance==id.game_instance
+            } else {idle}
     }
 
     /// A staged or queued connection was never admitted to the active overlay.
@@ -154,6 +177,41 @@ impl CaptureWorker {
 
 
 #[cfg(test)]
+#[test]
+fn w52_native_receipt_cannot_be_relabelled_after_login_game_or_launcher_change(){
+    // Synthetic account and application identities only.
+    let steam=76_561_197_960_265_728u64+8;
+    let id=super::shot_route::Identity{owner:steam,login:3,app:9,revision:11,
+        login_generation:12,game_instance:13,include_ui:false};
+    let now=std::time::Instant::now();
+    let game=Some((9,now));
+    let key=CaptureKey::for_game(9,8,game).unwrap();
+    let check=|id,owner,login,login_gen,current,idle,playing,revision,instance|
+        key.native_receipt_context(id,owner,login,login_gen,current,idle,playing,revision,instance);
+    assert!(check(id,steam,3,12,true,false,Some(9),11,13));
+    assert!(!check(id,steam+1,3,12,true,false,Some(9),11,13));
+    assert!(!check(id,steam,4,12,true,false,Some(9),11,13));
+    assert!(!check(id,steam,3,14,true,false,Some(9),11,13));
+    assert!(!check(id,steam,3,12,true,false,Some(9),14,13));
+    assert!(!check(id,steam,3,12,true,false,Some(9),11,14));
+    assert!(!check(id,steam,3,12,true,false,Some(10),11,13));
+    assert!(!check(id,steam,3,12,false,false,Some(10),14,14));
+    assert!(!check(super::shot_route::Identity{include_ui:true,..id},
+        steam,3,12,true,false,Some(9),11,13));
+    assert!(check(id,steam,3,12,false,true,None,14,14)); // candidate for exact ended lease only
+    assert!(!check(id,steam,3,14,false,true,None,14,14));
+    let launcher=CaptureKey::for_game(0,8,None).unwrap();
+    assert!(!launcher.native_receipt_context(id,steam,3,12,false,true,None,14,14));
+    let mut post=PostGameShots::default();
+    post.stopped(9,8,key.launch,true,true,now);
+    if client::ingame::parent_screenshot_allowed() {
+        assert!(post.accepts_ended(9,8,key.launch,8,true,now));
+        assert!(!post.accepts_ended(10,8,key.launch,8,true,now));
+    } else {
+        assert!(!post.accepts_ended(9,8,key.launch,8,true,now));
+    }
+}
+
 #[test]
 fn w39_retired_renderer_must_have_original_admitted_scope() {
     use std::time::{Duration, Instant};

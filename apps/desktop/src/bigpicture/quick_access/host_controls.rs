@@ -1049,6 +1049,77 @@ impl TrackReceipt {
     }
 }
 
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GameAudioRowWitness {
+    id:egui::Id, ticket:(u64,u64), rect:egui::Rect, frame:u64,
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl GameAudioRowWitness {
+    fn precedes(self, next:Self)->bool {
+        self.id==next.id&&self.ticket==next.ticket&&self.rect==next.rect
+            && self.frame.checked_add(1)==Some(next.frame)
+    }
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn game_audio_same_scope(origin:super::quick_settings::QuickSettingsDragScope,game:u64,wake:u64,
+    current:super::quick_settings::QuickSettingsDragScope,instance:u64,current_wake:u64)->bool{
+    origin==current&&game==instance&&instance!=0&&current.game.is_some()
+        &&current.configure.is_some()&&wake==current_wake
+}
+
+#[test]
+fn w52_game_qam_audio_scope_never_survives_owner_game_visit_or_wake(){
+    use super::quick_settings::QuickSettingsDragScope;
+    let origin=QuickSettingsDragScope{account:1,login:2,launch_epoch:3,game:Some(4),launch_revision:5,
+        drawer:6,visit:7,page_visit:8,configure:Some(9),viewport:egui::ViewportId::ROOT,
+        pixels_per_point:1.42f32.to_bits(),bounds:egui::Rect::from_min_size(pos2(0.,0.),egui::vec2(400.,600.))};
+    assert!(game_audio_same_scope(origin,10,11,origin,10,11));
+    for changed in [QuickSettingsDragScope{account:9,..origin},QuickSettingsDragScope{login:12,..origin},
+        QuickSettingsDragScope{launch_epoch:13,..origin},QuickSettingsDragScope{game:Some(123),..origin},
+        QuickSettingsDragScope{launch_revision:6,..origin},QuickSettingsDragScope{drawer:12,..origin},
+        QuickSettingsDragScope{visit:12,..origin},QuickSettingsDragScope{page_visit:12,..origin},
+        QuickSettingsDragScope{configure:None,..origin},QuickSettingsDragScope{configure:Some(10),..origin}]{
+        assert!(!game_audio_same_scope(origin,10,11,changed,10,11));
+    }
+    assert!(!game_audio_same_scope(origin,10,11,origin,0,11));
+    assert!(!game_audio_same_scope(origin,10,11,origin,12,11));
+    assert!(!game_audio_same_scope(origin,10,11,origin,10,12));
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Default)]
+struct GameAudioUi {
+    origin:Option<(super::AudioQamRecall,u64,u64)>,
+    readback:super::super::settings::GameAudioReadback,
+    // Row registration, not list ordinal or a previous endpoint label.
+    painted:Vec<GameAudioRowWitness>,
+    entering:bool,
+    return_requested:bool,
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl GameAudioUi {
+    fn retire(&mut self)->Option<super::AudioQamRecall>{
+        self.readback.retire();self.painted.clear();self.entering=false;self.return_requested=false;self.origin.take().map(|v|v.0)
+    }
+    fn current(&self, scope:super::quick_settings::QuickSettingsDragScope,instance:u64,wake:u64)->bool{
+        self.origin.is_some_and(|(recall,game,epoch)|game_audio_same_scope(recall.scope,game,epoch,scope,instance,wake))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_contained_game_audio_choice_witness_does_not_follow_relayout_or_ticket() {
+    let row=GameAudioRowWitness{id:egui::Id::new("output-a"),ticket:(1,2),
+        rect:egui::Rect::from_min_size(pos2(8.,10.),egui::vec2(200.,48.)),frame:10};
+    assert!(row.precedes(GameAudioRowWitness{frame:11,..row}));
+    assert!(!row.precedes(GameAudioRowWitness{frame:10,..row}));
+    assert!(!row.precedes(GameAudioRowWitness{frame:12,..row}));
+    assert!(!row.precedes(GameAudioRowWitness{frame:11,ticket:(1,3),..row}));
+    assert!(!row.precedes(GameAudioRowWitness{frame:11,id:egui::Id::new("input-a"),..row}));
+    assert!(!row.precedes(GameAudioRowWitness{frame:11,rect:row.rect.translate(egui::vec2(0.,24.)),..row}));
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -1062,6 +1133,8 @@ pub(super) struct Panel {
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
     audio_visit: Option<Arc<AtomicBool>>,
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    game_audio:GameAudioUi,
     mic_mute: MicMuteGate,
     game_volume_view: Option<GameVolumeView>,
     game_mixer_request: Option<TrackReceipt>,
@@ -1357,7 +1430,131 @@ impl Panel {
         std::mem::take(&mut self.mixer_open)
     }
 
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn game_audio_open(&self)->bool { self.game_audio.origin.is_some() }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn open_game_audio(&mut self,recall:super::AudioQamRecall,instance:u64,wake:u64)->bool {
+        if instance==0||recall.scope.game.is_none()||recall.scope.configure.is_none()
+            ||self.game_audio_open(){return false;}
+        let Some(lease)=self.audio_visit.as_ref().filter(|v|v.load(Ordering::Acquire)).cloned()else{return false;};
+        self.game_audio.readback.begin(lease);
+        self.game_audio.origin=Some((recall,instance,wake));
+        self.game_audio.painted.clear();self.game_audio.entering=true;true
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn dismiss_game_audio(&mut self)->Option<(super::AudioQamRecall,u64,u64)>{
+        let origin=self.game_audio.origin;
+        self.game_audio.retire();
+        origin
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn take_game_audio_return(&mut self)->Option<(super::AudioQamRecall,u64,u64)>{
+        if self.game_audio.return_requested{self.dismiss_game_audio()}else{None}
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn draw_game_audio(&mut self,rows:&mut DrawerRows<'_>,bp:&mut BigPicture,f:&mut Frame<'_>,
+        scope:Option<super::quick_settings::QuickSettingsDragScope>,instance:u64,wake:u64,eligible:bool) {
+        let ctx=rows.ui.ctx().clone();
+        let valid=eligible&&rows.active&&!ctx.will_discard()&&bp.in_game_normal_play()
+            &&scope.is_some_and(|scope|self.game_audio.current(scope,instance,wake))
+            &&self.game_audio.origin.is_some_and(|(recall,_,_)|
+                recall.same_identity(&f.app.state,f.app.qam_identity_epochs().0,ctx.viewport_id(),ctx.pixels_per_point().to_bits()))
+            && matches!(bp.playback,Playback::Steam(id) if Some(id)==f.app.state.playing);
+        if !valid{self.game_audio.retire();ctx.request_repaint();return;}
+        let Some((recall,_,_))=self.game_audio.origin else{return;};
+        let view=self.game_audio.readback.view(bp,f,&ctx,recall.direction);
+        qa_caption(rows,match recall.direction {
+            super::AudioDirection::Output=>t!("Audio Output"),
+            super::AudioDirection::Input=>t!("Microphone"),
+        });
+        rows.note(&view.current);
+        if !view.reason.is_empty(){rows.note(view.reason);}
+        let before=std::mem::take(&mut self.game_audio.painted);
+        let frame=ctx.cumulative_frame_nr();
+        let mut chosen=None;
+        let mut first_visible=None;
+        let viewport=rows.clip.intersect(rows.ui.clip_rect());
+        let pointer_frame=ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+        for choice in view.choices {
+            let item=egui::Id::new(("qam-game-audio-choice",recall.direction.settings_key(),&choice.key));
+            let nominal=super::steam_qam_field_rect(rows,48.);
+            let pane=rows.ui.max_rect();
+            let rect=egui::Rect::from_min_max(pos2(nominal.left().max(pane.left()),nominal.top()),
+                pos2(nominal.right().min(pane.right()),nominal.bottom()));
+            let whole=super::super::steam_ui::qam::rail::complete_activity_row(rect,viewport).is_some();
+            if whole&&first_visible.is_none(){first_visible=Some(item);}
+            let enabled=whole&&choice.enabled&&rows.active&&rows.ui.is_enabled()&&rows.ui.is_visible()&&!ctx.will_discard();
+            let witness=GameAudioRowWitness{id:item,ticket:choice.stamp(),rect,frame};
+            let stable=before.iter().any(|old|old.precedes(witness));
+            let focused_before=rows.focus.current==Some(item);
+            let hit=rows.focus.item(rows.ui,item,rect,if whole{viewport}else{egui::Rect::NOTHING},rows.place);
+            let glyph=if choice.selected{icons::CHECK}else{icons::SPEAKER_HIGH};
+            let value=if choice.current{t!("Current")}else if choice.selected{t!("Selected")}else if !choice.enabled{t!("Read-only")}else{""};
+            super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(),rect,glyph,&choice.label,value,
+                whole&&hit.focused,false,rows.s,&SteamSkinPalette::steam_deck_dark());
+            if !whole&&hit.focused{rows.focus.hide_ring();}
+            let pointer=super::super::steam_ui::qam::activity::audio_output_pointer_allows(rows.ui,
+                item.with(choice.stamp()),rect,enabled&&stable,hit.response.as_ref());
+            let clicked=hit.response.as_ref().is_some_and(|response|response.clicked());
+            let gesture=if pointer_frame||clicked {pointer&&clicked} else {focused_before&&hit.activated&&rows.focus.current==Some(item)};
+            if enabled&&stable&&gesture&&chosen.is_none(){chosen=Some(choice);}
+            if enabled{self.game_audio.painted.push(witness);}
+        }
+        // The reference selector has a separate Cancel row. It is only a
+        // navigation receipt: no audio request can follow its gesture.
+        let cancel=egui::Id::new(("qam-game-audio-cancel",recall.direction.settings_key()));
+        let nominal=super::steam_qam_field_rect(rows,48.);
+        let pane=rows.ui.max_rect();
+        let rect=egui::Rect::from_min_max(pos2(nominal.left().max(pane.left()),nominal.top()),
+            pos2(nominal.right().min(pane.right()),nominal.bottom()));
+        let whole=super::super::steam_ui::qam::rail::complete_activity_row(rect,viewport).is_some();
+        let enabled=whole&&rows.active&&rows.ui.is_enabled()&&rows.ui.is_visible()&&!ctx.will_discard();
+        let witness=GameAudioRowWitness{id:cancel,ticket:(instance,recall.scope.visit),rect,frame};
+        let stable=before.iter().any(|old|old.precedes(witness));
+        let was_focused=rows.focus.current==Some(cancel);
+        let hit=rows.focus.item(rows.ui,cancel,rect,if whole{viewport}else{egui::Rect::NOTHING},rows.place);
+        super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(),rect,icons::CARET_LEFT,t!("Cancel"),"",
+            whole&&hit.focused,false,rows.s,&SteamSkinPalette::steam_deck_dark());
+        if !whole&&hit.focused{rows.focus.hide_ring();}
+        let pointer=super::super::steam_ui::qam::activity::audio_output_pointer_allows(rows.ui,
+            cancel.with(witness.ticket),rect,enabled&&stable,hit.response.as_ref());
+        let clicked=hit.response.as_ref().is_some_and(|response|response.clicked());
+        let gesture=if pointer_frame||clicked{pointer&&clicked}else{was_focused&&hit.activated&&rows.focus.current==Some(cancel)};
+        if enabled&&stable&&gesture {
+            self.game_audio.return_requested=true;
+            self.game_audio.readback.retire();
+            self.game_audio.painted.clear();
+            play_sound(&ctx,bp,f,Cue::Back);
+            ctx.request_repaint();
+            return;
+        }
+        if enabled{self.game_audio.painted.push(witness);}
+        if whole&&first_visible.is_none()&&view.reason.is_empty(){first_visible=Some(cancel);}
+        if self.game_audio.entering && let Some(first)=first_visible {
+            self.game_audio.entering=false;
+            rows.focus.current=Some(first);
+            rows.focus.by_pointer=false;
+            ctx.request_repaint();
+        }
+        if let Some(choice)=chosen {
+            // The chosen immutable ticket and freshly registered item are
+            // consumed once. The same worker checks the actual route again.
+            if self.game_audio.readback.submit(bp,f,&ctx,choice){
+                self.game_audio.painted.clear();
+                play_sound(&ctx,bp,f,Cue::Confirm);
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn revoke_audio_visit(&mut self) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        self.game_audio.retire();
         if let Some(visit) = self.audio_visit.take() {
             visit.store(false, Ordering::Release);
         }

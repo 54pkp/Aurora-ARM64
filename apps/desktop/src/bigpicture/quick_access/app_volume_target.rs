@@ -1562,12 +1562,20 @@ impl Gate {
         let surface = TrackSurface::current(rows);
         let same_surface = self.surface == Some(surface);
         let label_overflows = track_label_overflows(rows, name, steam_skin);
-        let gain_geometry = control_geometry(rows, if steam_skin { 64.0 } else { 80.0 });
-        let dedicated_shortcut = presentation.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
-        let shortcut_visible = !dedicated_shortcut || gain_geometry.is_some();
-        // Both independent facts are necessary: an observed current gain
-        // and the complete dedicated shortcut control in this frame.
-        let gain_present = current.is_some() && presentation.is_some() && shortcut_visible && rows.active;
+        let gain_height = if steam_skin { 64.0 } else { 80.0 };
+        let gain_geometry = control_geometry(rows, gain_height);
+        let needs_whole_gain = self.group_member || presentation.as_ref()
+            .is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)));
+        let known_gain = current.is_some() && presentation.is_some() && rows.active;
+        let gain_present = known_gain && (!needs_whole_gain || gain_geometry.is_some());
+        if known_gain && !gain_present && rows.ui.is_enabled() && !ctx.will_discard() {
+            // The next proved game track may be beyond the fold. Register
+            // only its exact logical ID and content bounds for D-pad reveal.
+            // No hit area, step, pointer response or write lease comes from
+            // this registration; the live widget still needs the whole row.
+            let rect = control_rect(rows, gain_height);
+            let _ = rows.focus.item(rows.ui, qa_id(&key), rect, egui::Rect::NOTHING, rows.place);
+        }
         let gain_enabled = gain_present && binding.is_some();
         let proposed = level(
             rows,
@@ -1935,15 +1943,29 @@ fn draw_track_overflow(rows: &mut DrawerRows<'_>, name: &str) {
     p.galley(pos, galley, rows.theme.text_dim);
 }
 
-fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
+fn control_rect(rows: &DrawerRows<'_>, height: f32) -> egui::Rect {
     // Match the live widget's inner row, without the Steam paint bleed.
+    egui::Rect::from_min_size(egui::pos2(rows.span.min, rows.y),
+        egui::vec2(rows.span.span(), height * rows.s))
+}
+
+fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
     // Focus::item clips its Response.rect first; it cannot prove that the
     // original row is fully visible in both the drawer and the UI clip.
-    let rect = egui::Rect::from_min_size(egui::pos2(rows.span.min, rows.y),
-        egui::vec2(rows.span.span(), height * rows.s));
+    let rect = control_rect(rows, height);
     (rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
         && rect.is_positive() && rect.is_finite()
         && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)).then_some(rect)
+}
+
+/// Return from the inline mixer without reusing a tail row's hit area,
+/// touch owner, or manual-scroll anchor. The opener itself is re-registered
+/// by the parent; a held A or release cannot reopen it on the return paint.
+pub(super) fn restore_mixer_parent(section: &mut super::SectionState, opener: Id) {
+    section.focus.current = Some(opener);
+    section.focus.clear_page_geometry();
+    section.scroll.cancel_drawer_gesture();
+    section.steam_manual_row = None;
 }
 
 /// Rows belong to the actual sink-input, not its position or a guessed app
@@ -3896,6 +3918,131 @@ mod tests {
         assert!(!text.iter().any(|(label, _, _)| label == &hint || label == icons::SPEAKER_X),
             "a later unknown observation must retire the read-only indication");
         assert!(text.iter().any(|(label, shown, _)| label == "80%" && shown == "80%"));
+    }
+
+    #[test]
+    fn w52_mixer_back_after_mute_revokes_the_receipt_and_reveals_only_the_opener() {
+        let raw = format!("{}{}", w33_track(41, Some(74), 19, Some(19), 38),
+            w33_track(42, Some(75), 20, Some(20), 21));
+        let streams = w33_observed(&raw);
+        let p = w33_publication(&streams);
+        let muted = select_stream(None, p, &streams[1]).unwrap();
+        let mute_id = qa_id(&format!("{}:mute", muted.row_key()));
+        let opener = qa_id("audio-mixer");
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut mixer = Mixer::default();
+        let mut section = super::super::SectionState::default();
+        section.focus.current = Some(mute_id);
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 800.));
+        let mut receipt = None;
+        for n in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                section.focus.begin_drawer(ui, None, n == 1, |_| false, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut section.focus, clip: screen,
+                    span: Rangef::new(120., 640.), y: 70., s: 1., active: true, place: Place::Page, open_style: true };
+                receipt = mixer.draw(&mut rows, Step { item: Some(mute_id), delta: 0 }, Some(p), true, false);
+                rows.focus.end(&[mute_id], mute_id);
+            });
+            out.textures_delta.clear();
+        }
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.authorize(p), Some(("42", TrackChange::Mute { was: false, set: true })));
+        // Simulate the immediate B on the same app, before the worker confirms.
+        section.focus.by_pointer = true;
+        section.steam_manual_row = Some(mute_id);
+        section.scroll.pos = 1000.;
+        section.scroll.target = 1000.;
+        mixer.reset(); // Panel::dismiss_mixer revokes the exact child before focus returns.
+        restore_mixer_parent(&mut section, opener);
+        assert!(!receipt.active() && receipt.authorize(p).is_none());
+        assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+        for n in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let clip = Rect::from_min_size(egui::pos2(60., 60.), vec2(560., 160.));
+                ui.set_clip_rect(clip);
+                section.focus.begin_drawer(ui, None, true, |_| false, false);
+                let rect = Rect::from_min_size(egui::pos2(90., clip.top() + 640. - section.scroll.pos),
+                    vec2(420., 48.));
+                let hit = section.focus.item(ui, opener, rect, clip, Place::Page);
+                assert_eq!(section.focus.current, Some(opener));
+                assert_eq!(hit.activated, n == 2, "a hidden/restoring opener can never toggle on the first A");
+                section.focus.end(&[opener], opener);
+                section.reveal_steam_row(clip, 1400., 1., false, None);
+                section.scroll.pos = section.scroll.target;
+                if n == 0 { assert!(section.scroll.pos < 1000., "B brings the actual opener back into view"); }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_game_gain_navigation_reveals_the_nineteenth_exact_track_without_a_hidden_write() {
+        use crate::bigpicture::focus::{Dir, Scroller};
+        let _launch = SyntheticLaunch::new(w52_observed_launch());
+        // The foreign application has the same displayed name, not the live game's ticket.
+        let foreign = w33_track(80, Some(300), 20, Some(20), 77);
+        let raw: String = (41..60).rev()
+            .map(|id| w37_secure_game_track(id, 190 + u64::from(id), 19, 38)).collect();
+        let streams = w33_observed(&format!("{foreign}{raw}"));
+        let latest = w37_live_game(&streams);
+        let ids: Vec<_> = steam_cohort(42, latest).unwrap().into_iter()
+            .map(|s| select_bound(BindingKind::Steam(42), latest, s).unwrap().row_id()).collect();
+        assert_eq!(ids.len(), 19);
+        let foreign = streams.iter().find(|s| s.stream_id == "80").unwrap();
+        assert!(!game_candidate(foreign, 42));
+        let alien = select_stream(None, latest, foreign).unwrap().row_id();
+        let tail = ids[18];
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            let clip = Rect::from_min_size(egui::pos2(25., 40.), vec2(500. * scale, 120. * scale));
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut gate = Gate::default();
+            let theme = Theme::default();
+            focus.current = Some(ids[0]);
+            for n in 0_usize..=20 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+                    ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    let prev = focus.current;
+                    let down = (1..19).contains(&n).then_some(Dir::Down);
+                    focus.begin_drawer(ui, down, false, |_| false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                        span: Rangef::new(clip.left() + 20., clip.right() - 20.),
+                        y: clip.top() - scroll.pos, s: scale, active: true, place: Place::Page, open_style: true };
+                    // The simultaneous horizontal step on the incoming, offscreen tail isn't authority.
+                    let step = Step { item: prev, delta: if n == 18 || n == 20 { 1 } else { 0 } };
+                    let intent = gate.draw_live_game(&mut rows, step, 42, Some(latest), true, false);
+                    assert!(rows.focus.exists(tail), "the exact tail participates in navigation before it is visible");
+                    assert!(!rows.focus.exists(alien));
+                    if n == 0 {
+                        assert!(gate.group_rows[&59].gain_rect.is_none());
+                        assert!(rows.ui.ctx().read_response(tail).is_none());
+                    }
+                    assert_eq!(rows.focus.current, Some(ids[n.min(18)]));
+                    assert!(!rows.focus.end(&ids[..1], ids[0]));
+                    if n == 20 {
+                        let receipt = intent.expect("a fresh step after exact tail is fully revealed");
+                        assert_eq!(receipt.authorize(latest), Some(("59", TrackChange::Volume(43))));
+                        assert!(rows.clip.contains_rect(gate.group_rows[&59].gain_rect.unwrap()));
+                    } else {
+                        assert!(intent.is_none(), "navigation, scroll and settle never adjust a gain");
+                    }
+                    let content = rows.y - clip.top() + scroll.pos;
+                    scroll.follow_drawer(rows.focus, clip, false);
+                    scroll.clamp(content, clip.height());
+                    scroll.step(rows.ui);
+                });
+                out.textures_delta.clear();
+            }
+        }
     }
 
     #[test]

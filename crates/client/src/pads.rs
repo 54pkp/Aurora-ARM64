@@ -17,7 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
-pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,selected_gyro_scope,gyro_device_scope};
+pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,ScopedGyroResponse,selected_gyro_scope,selected_gyro_scope_for_review,gyro_scope_needs_exact_set,gyro_source_review_pending,gyro_device_scope};
 pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
@@ -323,6 +323,9 @@ pub mod haptics;
 mod idle;
 mod sdl_mapping;
 pub mod transport_origin;
+mod sdl_odin_origin;
+pub use sdl_odin_origin::{SdlOdinSourceObservation, LocalButtonOrigin, local_button_origin};
+pub use sdl_mapping::LocalButtonObservation;
 
 pub(crate) use sdl_mapping::repair_sdl_mapping_line;
 
@@ -929,6 +932,10 @@ pub struct LiveInput {
     /// Display-only transport observation from this exact open input
     /// instance, never an input permission or binding/slot identity.
     pub transport_origin: Option<transport_origin::Observation>,
+    /// Physical source identity for this SDL connection, not a guest or output grant.
+    pub sdl_odin_source: Option<SdlOdinSourceObservation>,
+    /// Read-only button bindings from this exact SDL handle, never a Steam/game layout.
+    pub local_buttons: Option<LocalButtonObservation>,
     pub fallback_quicktest: Option<FallbackQuickTestStamp>,
 }
 
@@ -1401,6 +1408,8 @@ fn build_live_input(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        sdl_odin_source: None,
+        local_buttons: None,
         fallback_quicktest: None,
     }
 }
@@ -1979,6 +1988,8 @@ fn build_live_input_runtime_with_deadzone(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        sdl_odin_source: None,
+        local_buttons: None,
         fallback_quicktest: None,
     }
 }
@@ -2405,6 +2416,23 @@ fn gyro_with_scoped_gate(config:Option<gyro::GyroConfig>,gate:Option<ScopedGyroG
         _=>Some(config),
     }
 }
+/// Apply only the current exact route's response after the existing output
+/// capability and activation checks. These fields neither enable a sensor nor
+/// create an output path; the processor still requires the live source/grant.
+fn gyro_with_scoped_response(config:Option<gyro::GyroConfig>,tuning:Option<ScopedAxisTuning>)->Option<gyro::GyroConfig>{
+    let mut config=config?;
+    let mode=match config.behavior{
+        gyro::GyroBehavior::AsMouse=>ScopedGyroMode::AsMouse,
+        gyro::GyroBehavior::AsRightStick=>ScopedGyroMode::AsRightStick,
+        _=>return Some(config),
+    };
+    if let Some(response)=tuning.and_then(|t|t.gyro_response(mode)){
+        if !response.valid(){return None;}
+        if let Some(v)=response.sensitivity_pct{config.sensitivity=f32::from(v)/100.0;}
+        if let Some(v)=response.deadzone_deg_s{config.deadzone_deg_s=f32::from(v);}
+    }
+    Some(config)
+}
 
 #[test]
 fn w52_gyro_provenance_denial_uses_physical_endpoint_without_grant_or_gate(){
@@ -2448,6 +2476,43 @@ fn w52_gyro_set_gate_requires_exact_route_and_valid_physical_hold(){
     assert!(gyro_with_scoped_gate(Some(stick),Some(hold),caps,GyroOutputCapability::RelativeOnly).is_none());
     assert!(gyro_with_scoped_gate(Some(stick),Some(hold),caps,GyroOutputCapability::NativePad).is_some());
     assert!(gyro_with_scoped_gate(Some(cfg),Some(ScopedGyroGate{button_mask:0x0300,..hold}),caps,GyroOutputCapability::NativePad).is_none());
+}
+
+#[test]
+fn w52_gyro_mode_specific_response_uses_existing_processor_and_live_output_capability(){
+    use gyro::{GyroActivation,GyroBehavior,GyroConfig,GyroOutput,GyroProcessor,GyroTriggerState};
+    let global=GyroConfig{behavior:GyroBehavior::AsMouse,activation:GyroActivation::AlwaysOn,
+        sensitivity:1.0,deadzone_deg_s:0.0,mouse_counts_per_deg:10.0,stick_full_scale_deg_s:100.0,
+        ..Default::default()};
+    let tuning=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+        gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(200),deadzone_deg_s:Some(5)},
+        gyro_stick_response:ScopedGyroResponse{sensitivity_pct:Some(50),deadzone_deg_s:Some(10)},
+        ..Default::default()};
+    let caps=GyroActivationCapabilities::default();
+    let response=|enabled,mode,output|gyro_with_scoped_response(
+        gyro_with_scoped_gate(effective_scoped_gyro_config(enabled,global,None,Some(mode)),None,caps,output),
+        Some(tuning));
+    let mouse=response(true,ScopedGyroMode::AsMouse,GyroOutputCapability::RelativeOnly).unwrap();
+    assert_eq!((mouse.sensitivity,mouse.deadzone_deg_s),(2.0,5.0));
+    let trigger=GyroTriggerState::default();
+    let mouse=GyroProcessor::new(mouse,true);
+    let raw=[0.0,-20.0,0.0];
+    let GyroOutput::MouseDelta{dx,dy}=mouse.step(raw,trigger,0.1)else{panic!("mouse output")};
+    assert!((dx-30.0).abs()<0.001 && dy==0.0);
+    assert_eq!(mouse.step([0.0,-5.0,0.0],trigger,0.1),GyroOutput::MouseDelta{dx:0.0,dy:0.0});
+    let stick=response(true,ScopedGyroMode::AsRightStick,GyroOutputCapability::NativePad).unwrap();
+    assert_eq!((stick.sensitivity,stick.deadzone_deg_s),(0.5,10.0));
+    let stick=GyroProcessor::new(stick,true);
+    let GyroOutput::RightStick{x,y}=stick.step(raw,trigger,0.1)else{panic!("stick output")};
+    assert!((x-0.05).abs()<0.001 && y==0.0);
+    assert_eq!(stick.step([0.0,-10.0,0.0],trigger,0.1),GyroOutput::RightStick{x:0.0,y:0.0});
+    assert!(response(true,ScopedGyroMode::AsRightStick,GyroOutputCapability::RelativeOnly).is_none());
+    assert!(response(true,ScopedGyroMode::AsMouse,GyroOutputCapability::Unavailable).is_none());
+    assert!(response(false,ScopedGyroMode::AsMouse,GyroOutputCapability::NativePad).is_none());
+    assert!(response(true,ScopedGyroMode::Off,GyroOutputCapability::NativePad).is_none());
+    assert_eq!(gyro_with_scoped_response(Some(global),None),Some(global));
+    let missing=GyroProcessor::new(mouse.config(),false);
+    assert_eq!(missing.step(raw,trigger,0.1),GyroOutput::NoImuSensor);
 }
 
 #[test]
@@ -3581,6 +3646,10 @@ mod sdl_dyn {
         pub connection_state: Option<unsafe extern "C" fn(Gp) -> i32>,
         pub power_info: Option<unsafe extern "C" fn(Gp, *mut i32) -> i32>,
         pub get_path: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub gamepad_id: Option<unsafe extern "C" fn(Gp) -> u32>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub path_for_gamepad_id: Option<unsafe extern "C" fn(u32) -> *const c_char>,
         pub get_serial: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
         pub gamepad_properties: Option<unsafe extern "C" fn(Gp) -> u32>,
         pub boolean_property: Option<unsafe extern "C" fn(u32, *const c_char, bool) -> bool>,
@@ -3726,6 +3795,10 @@ mod sdl_dyn {
             connection_state: opt!("SDL_GetGamepadConnectionState"),
             power_info: opt!("SDL_GetGamepadPowerInfo"),
             get_path: opt!("SDL_GetGamepadPath"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            gamepad_id: opt!("SDL_GetGamepadID"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            path_for_gamepad_id: opt!("SDL_GetGamepadPathForID"),
             get_serial: opt!("SDL_GetGamepadSerial"),
             gamepad_properties: opt!("SDL_GetGamepadProperties"),
             boolean_property: opt!("SDL_GetBooleanProperty"),
@@ -7106,6 +7179,10 @@ mod platform {
         kernel_input: Option<PathBuf>,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         transport_origin: super::transport_origin::Binding,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        sdl_source_fenced: bool,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        local_buttons: super::sdl_mapping::LocalButtonReader,
         deck_proof_required: bool,
         deck_open: Option<DeckHidraw>,
         deck_generation: Option<u32>,
@@ -7615,6 +7692,8 @@ mod platform {
         let mut pair = OdinPair::default();
         let mut deck_uhid = DeckUhidLease::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut odin_source = super::sdl_odin_origin::Tracker::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut gyro_monitor = super::odin_gyro::managed::Monitor::default();
         let odin_session = cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -7699,6 +7778,8 @@ mod platform {
                     .and_then(|_| parked.vpad.reset_feedback()).is_ok());
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if force || soft_reprobe || flush_neutral { odin_source.clear(); }
             if force {
                 deck_uhid.select(None);
                 super::publish_native_gyro_endpoints(Vec::new());
@@ -7769,13 +7850,20 @@ mod platform {
                     pad.transport_origin.refresh(Path::new(&path), pad.kernel_input.as_deref(),
                         None, Instant::now());
                 }
-                for id in list {
+                for &id in &list {
                     // An old disconnected handle is still in the vector
                     // until retain_mut below. Do not skip a new instance
                     // with the same numeric id for another scan interval.
                     if pads.iter().any(|o| o.id == id && unsafe { (sdl.connected)(o.gp) }) {
                         continue;
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let source_before = (odin_session && id != 0).then(|| {
+                        let path = PathBuf::from(sdl_dyn::cstr_lossy(unsafe { (sdl.path_for_gamepad_id?)(id) }));
+                        let input = evdev_identity(&path)?;
+                        if !input.starts_with("/sys/devices/platform") { return None; }
+                        super::transport_origin::event_endpoint(&path, &input)
+                    }).flatten();
                     let gp = unsafe { (sdl.open)(id) };
                     if gp.is_null() {
                         continue;
@@ -7799,8 +7887,16 @@ mod platform {
                     let deck_proof_required =
                         deck_uhid_identity::proof_required(odin_session, kernel_input.is_some(), vendor, product);
                     let deck_open = deck_proof_required.then(|| probe_deck_hidraw(Path::new(&path_str))).flatten();
-                    let raw_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp)
-                        .or_else(|| sdl_dyn::mapping_for_id(sdl, id));
+                    let direct_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let before_repair = direct_mapping.as_deref().and_then(|line| {
+                        let get_id=sdl.gamepad_id?;
+                        let has=sdl.has_button?;
+                        super::sdl_mapping::fenced_button_read(id,
+                            || unsafe { (sdl.connected)(gp).then(|| get_id(gp)) },
+                            || Some(super::sdl_mapping::opened_button_rows(line, |i| unsafe {has(gp,i)})))
+                    });
+                    let raw_mapping = direct_mapping.or_else(|| sdl_dyn::mapping_for_id(sdl, id));
                     let (mapping, repaired) = sanitize_linux_sdl_mapping(
                         raw_mapping,
                         evdev_kernel.as_deref(),
@@ -7832,6 +7928,16 @@ mod platform {
                     let cal_key = device_calibration_key(vendor, product, &name);
                     let hardware = sysfs_hardware(kernel_input.as_deref()).or_else(|| sdl_dyn::serial(sdl, gp));
                     let conn_id = super::with_hardware_token(sdl_connection_id(id, launcher_id), hardware.as_deref());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let (transport_origin, sdl_source_fenced) = {
+                        let now = Instant::now();
+                        let path = Path::new(&path_str);
+                        let binding = super::transport_origin::Binding::opened(path, evdev_kernel.as_deref(), None, now);
+                        let fenced = source_before.is_some() && super::sdl_odin_origin::fenced_open(
+                            id, sdl.gamepad_id.map(|f| unsafe { f(gp) }), unsafe { (sdl.connected)(gp) },
+                            source_before.as_ref(), binding.sdl_platform_event(path, now).as_ref());
+                        (binding, fenced)
+                    };
                     pads.push(SdlPad {
                         r5: Default::default(),
                         r5_scope: None,
@@ -7859,8 +7965,12 @@ mod platform {
                         motor_owner: Default::default(),
                         kernel_input,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        transport_origin: super::transport_origin::Binding::opened(
-                            Path::new(&path_str), evdev_kernel.as_deref(), None, Instant::now()),
+                        transport_origin,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        sdl_source_fenced,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        local_buttons: super::sdl_mapping::LocalButtonReader::new(
+                            (repaired || before_repair.is_none()).then(|| before_repair.unwrap_or_default())),
                         deck_proof_required, deck_open, deck_generation: None,
                         deck_gyro: Default::default(),
                         deck_button_gate: Default::default(),
@@ -7894,6 +8004,26 @@ mod platform {
                     }
                 }
                 if odin_session { deck_uhid.select(live_deck_binding(&pads, sdl)); }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    // Enumerated instance, independently allocated connection and exact
+                    // currently attached SDL handle, not a slot or product/model name.
+                    let candidate = (odin_session && !flush_neutral).then(|| {
+                        let (path_of, id_of) = (sdl.get_path?, sdl.gamepad_id?);
+                        let views: Vec<_> = pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
+                            .map(|p| (p, sdl_dyn::cstr_lossy(unsafe { path_of(p.gp) }))).collect();
+                        let mut found = views.iter().filter_map(|(p, path)| {
+                            if !p.sdl_source_fenced || !list.contains(&p.id) || p.id == 0 || p.launcher_id == 0
+                                || unsafe { id_of(p.gp) } != p.id { return None; }
+                            let node = p.transport_origin.sdl_platform_event(Path::new(path), Instant::now())?;
+                            Some((p.id, p.launcher_id, path, node))
+                        });
+                        let (instance, connection, path, node) = found.next()?;
+                        (found.next().is_none() && views.iter().filter(|(_, view)| view == path).count() == 1)
+                            .then_some((instance, connection, node))
+                    }).flatten();
+                    odin_source.scan(candidate, Instant::now(), super::sdl_odin_origin::native::verify);
+                }
             }
             deck_uhid.poll(Instant::now());
             let cfg = settings_cache.get();
@@ -7979,6 +8109,8 @@ mod platform {
             } else { Vec::new() };
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    odin_source.disconnect(o.id, o.launcher_id);
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
@@ -8010,6 +8142,8 @@ mod platform {
                     return false;
                 }
                 if pair.defer_input(o.kernel_input.as_deref()) {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    o.local_buttons.retire();
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
@@ -8279,11 +8413,11 @@ mod platform {
                 let has_unproven_set=crate::STANDALONE_ARM && scoped_gyro.is_none()
                     && crate::input_config::has_scoped_gyro_set(game_id,
                         super::gyro_denial_endpoint(gyro_mode_endpoint.as_ref(),gyro_connection_endpoint).as_ref());
-                let gyro_config=super::gyro_with_scoped_gate(
+                let gyro_config=super::gyro_with_scoped_response(super::gyro_with_scoped_gate(
                     super::effective_scoped_gyro_config(pad_cal.gyro_enabled && !has_unproven_set,
                         gyro_config,game_cfg.as_ref(),scoped_tuning.map(|t|t.gyro_mode)),
                     scoped_tuning.and_then(|t|t.gyro_gate),gyro_activation_caps,gyro_output_cap,
-                );
+                ),scoped_tuning);
                 let hold_mask = gyro_config.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
@@ -8804,7 +8938,31 @@ mod platform {
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    { live.transport_origin = o.transport_origin.observation(); }
+                    {
+                        live.transport_origin = o.transport_origin.observation();
+                        live.sdl_odin_source = odin_source.observation(o.id, o.launcher_id);
+                        // The virtual Deck target alone does not prove physical controls.
+                        // Signed Odin source or a positively observed physical USB/BT pad only.
+                        let physical = super::local_button_origin(live.sdl_odin_source.as_ref(), live.transport_origin);
+                        if physical.is_none() { o.local_buttons.retire(); }
+                        else {
+                        let gp = o.gp;
+                        let instance = o.id;
+                        live.local_buttons = o.local_buttons.sample(&gyro_endpoint_id, o.launcher_id,
+                            Instant::now(), || {
+                                let get_id = sdl.gamepad_id?;
+                                let has = sdl.has_button?;
+                                let live_id = || unsafe { (sdl.connected)(gp).then(|| get_id(gp)) };
+                                super::sdl_mapping::fenced_button_read(instance, live_id, || {
+                                    // Query the opened object, not the ID lookup/launch cache.
+                                    let line = sdl_dyn::mapping_for_gamepad(sdl, gp)?;
+                                    let rows = super::sdl_mapping::opened_button_rows(&line, |i| unsafe {has(gp,i)});
+                                    // Reject a remap concurrent with per-button capability checks.
+                                    (sdl_dyn::mapping_for_gamepad(sdl, gp)?.as_str() == line.as_str()).then_some(rows)
+                                })
+                            });
+                        }
+                    }
                     ui_list.push(DetectedController {
                         id: gyro_endpoint_id,
                         name: o.name.clone(),

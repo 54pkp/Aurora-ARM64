@@ -30,6 +30,35 @@ pub(super) struct Draft {
     revision: u64,
     next_id: u32,
     before_first_paint: bool,
+    armed: bool,
+}
+
+// Native A/B are the existing XInput face masks in the editor's already
+// sampled live roster. Check both raw and layout-projected values so either
+// confirm/back assignment drains on a replacement page.
+pub(super) fn face_neutral(states: impl IntoIterator<Item=(u16,u16)>) -> bool {
+    const FACE_CONFIRM_OR_BACK:u16=0x1000|0x2000;
+    states.into_iter().all(|(raw,mapped)|(raw|mapped)&FACE_CONFIRM_OR_BACK==0)
+}
+
+pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,bool) {
+    ui.input(|i|{
+        let keys=[egui::Key::Enter,egui::Key::Space,egui::Key::Escape];
+        let repeating=i.raw.events.iter().any(|e|matches!(e,egui::Event::Key{key,pressed:true,repeat:true,..}if keys.contains(key)));
+        let live=i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
+            && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false)));
+        let touch=i.raw.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Start|egui::TouchPhase::Move,..}));
+        (live && pad_neutral && !i.pointer.any_down() && !touch && keys.iter().all(|&k|!i.key_down(k)),repeating||!live)
+    })
+}
+
+fn activator_choice(a:NativeActivator)->NativeActivator {
+    match a {
+        NativeActivator::Press=>NativeActivator::Press,
+        NativeActivator::LongPress{..}=>NativeActivator::LongPress{hold_ms:500},
+        NativeActivator::DoublePress{..}=>NativeActivator::DoublePress{window_ms:300},
+        NativeActivator::HoldRepeat{..}=>NativeActivator::HoldRepeat{period_ms:100},
+    }
 }
 
 fn activator_label(activator: NativeActivator) -> &'static str {
@@ -84,15 +113,20 @@ impl Draft {
         };
         let next_id=match &edit {NativeCommandEdit::Program(p)=>p.commands.iter().map(|c|c.id).max()
             .unwrap_or(0).checked_add(1).unwrap_or(0),_=>1};
-        Some(Self{original:edit.clone(),edit,page:Page::List,focus:None,revision:1,next_id,before_first_paint:true})
+        Some(Self{original:edit.clone(),edit,page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
-    pub(super) fn allow_pass(&mut self, real:bool)->bool {
-        // Root Back happens before this paint. Consume that old raw Escape
-        // and any delayed A/touch in the first paint of every new owner.
+    pub(super) fn allow_pass(&mut self, real:bool, neutral:bool, repeating:bool)->bool {
+        // Root Back happens before this paint. Never re-arm a replacement
+        // row merely because a second frame has passed with A/Enter held.
+        // The actual neutral/release frame is consumed as well.
         if !real {return false;}
-        !std::mem::take(&mut self.before_first_paint)
+        if std::mem::take(&mut self.before_first_paint) || !self.armed {
+            self.armed=neutral;
+            return false;
+        }
+        !repeating
     }
     pub(super) fn mode_label(&self)->&'static str {
         match &self.edit {
@@ -115,6 +149,7 @@ impl Draft {
         self.page=page;self.focus=focus;
         self.revision=self.revision.saturating_add(1);
         self.before_first_paint=true;
+        self.armed=false;
     }
 
     pub(super) fn back(&mut self)->bool {
@@ -204,7 +239,10 @@ impl Draft {
             }
             Page::Timing(id)=>{
                 if let Some(c)=self.command(id){
-                    for &ms in timing_choices(c.activator){rows.push((ChooseTiming(ms),format!("{ms} ms")));}
+                    let mut choices=timing_choices(c.activator).to_vec();
+                    if let Some(ms)=timing(c.activator).filter(|&ms|with_timing(c.activator,ms).is_some())
+                        && !choices.contains(&ms) {choices.push(ms);choices.sort_unstable();}
+                    for ms in choices{rows.push((ChooseTiming(ms),format!("{ms} ms")));}
                 }
                 rows.push((Back,t!("Cancel").into()));
                 t!("Timing")
@@ -235,7 +273,10 @@ impl Draft {
                 };
                 self.go(Page::Target(slot),selected.map(ChooseTarget));
             },
-            EditActivator(id)=>self.go(Page::Activator(id),None),
+            EditActivator(id)=>{
+                let selected=self.command(id).map(|c|ChooseActivator(activator_choice(c.activator)));
+                self.go(Page::Activator(id),selected);
+            }
             EditTiming(id)=>{
                 let selected=self.command(id).and_then(|c|timing(c.activator)).map(ChooseTiming);
                 self.go(Page::Timing(id),selected);
@@ -261,8 +302,9 @@ impl Draft {
                         self.go(Page::Main(id),Some(EditTarget(slot)));
                     }
                     Slot::AddSub(id)=>{
-                        if let Some(c)=self.command_mut(id){c.subcommands.push(target);}
-                        self.go(Page::Main(id),Some(AddSub(id)));
+                        let mut added=None;
+                        if let Some(c)=self.command_mut(id){added=Some(c.subcommands.len());c.subcommands.push(target);}
+                        self.go(Page::Main(id),added.map(|i|OpenSub(id,i)));
                     }
                     Slot::Sub(id,i)=>{
                         if let Some(t)=self.command_mut(id).and_then(|c|c.subcommands.get_mut(i)){*t=target;}
@@ -279,26 +321,43 @@ impl Draft {
                 self.go(Page::Main(id),Some(EditTiming(id)));
             },
             MoveMain(id,down)=>{
+                let mut focus=None;
                 if let Some(cs)=self.commands_mut() && let Some(i)=cs.iter().position(|c|c.id==id){
                     let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
-                    if let Some(j)=j.filter(|&j|j<cs.len()){cs.swap(i,j);}
+                    if let Some(j)=j.filter(|&j|j<cs.len()){
+                        cs.swap(i,j);
+                        // Keep the same command's movement controls in view;
+                        // at the boundary the only remaining move is opposite.
+                        let still=if down {j+1<cs.len()} else {j>0};
+                        focus=Some(MoveMain(id,if still{down}else{!down}));
+                    }
                 }
-                self.go(Page::Main(id),None);
+                self.go(Page::Main(id),focus);
             }
             RemoveMain(id)=>{
-                if let Some(cs)=self.commands_mut(){cs.retain(|c|c.id!=id);}
+                let mut neighbor=None;
+                if let Some(cs)=self.commands_mut() && let Some(i)=cs.iter().position(|c|c.id==id){
+                    cs.remove(i);
+                    neighbor=cs.get(i).or_else(||i.checked_sub(1).and_then(|j|cs.get(j))).map(|c|Main(c.id));
+                }
                 if self.commands().is_empty(){self.edit=NativeCommandEdit::Inherit;}
-                self.go(Page::List,Some(AddMain));
+                self.go(Page::List,neighbor.or(Some(if self.next_id!=0 {AddMain}else{Cancel})));
             }
             MoveSub(id,i,down)=>{
                 let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
                 if let Some(c)=self.command_mut(id) && let Some(j)=j.filter(|&j|i<c.subcommands.len()&&j<c.subcommands.len()){
-                    c.subcommands.swap(i,j);self.go(Page::Sub(id,j),None);
+                    c.subcommands.swap(i,j);
+                    let still=if down{j+1<c.subcommands.len()}else{j>0};
+                    self.go(Page::Sub(id,j),Some(MoveSub(id,j,if still{down}else{!down})));
                 }
             }
             RemoveSub(id,i)=>{
-                if let Some(c)=self.command_mut(id) && i<c.subcommands.len(){c.subcommands.remove(i);}
-                self.go(Page::Main(id),Some(AddSub(id)));
+                let mut neighbor=None;
+                if let Some(c)=self.command_mut(id) && i<c.subcommands.len(){
+                    c.subcommands.remove(i);
+                    if !c.subcommands.is_empty(){neighbor=Some(OpenSub(id,i.min(c.subcommands.len()-1)));}
+                }
+                self.go(Page::Main(id),neighbor.or(Some(AddSub(id))));
             }
         }
         Decision::Continue
@@ -328,7 +387,8 @@ mod tests {
                 let owner=Id::new(("synthetic-command-editor",draft.revision()));
                 let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui|{
                     focus.begin(ui,None,confirm);
-                    let allow=draft.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard());
+                    let (neutral,repeat)=raw_neutral(ui,true);
+                    let allow=draft.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,repeat);
                     if !allow { focus.take_press(); }
                     let outcome=sp_dropdown_overlay_owned(ui,&mut focus,screen,title,&labels,selected,scale,owner,Id::new("native-row"),false);
                     let hit=focus.current.and_then(|id|ui.ctx().read_response(id)).map(|r|r.interact_rect);
@@ -370,6 +430,80 @@ mod tests {
             assert!(controller.1);
             assert!(matches!(controller.0,SpDropdownOutcome::Selected(_)));
         }
+    }
+
+    #[test]
+    fn w52_native_command_real_keyboard_hold_drains_across_b_and_fresh_edge_rearms(){
+        use egui::{Context,Event,Key,Modifiers,RawInput,Rect,Pos2,vec2};
+        let ctx=Context::default();
+        let mut draft=Draft::new(Some(NativeTarget::X),None).unwrap();
+        draft.choose(Row::Main(1));
+        draft.choose(Row::EditTarget(Slot::Main(1)));
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,500.0));
+        let mut now=1.0;
+        let mut frame=|d:&mut Draft,events:Vec<Event>,pad_neutral:bool|{
+            now+=0.05;
+            let mut armed=false;
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui|{
+                let (neutral,repeat)=raw_neutral(ui,pad_neutral);
+                armed=d.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,repeat);
+            });
+            out.textures_delta.clear();armed
+        };
+        let key=|pressed,repeat|Event::Key{key:Key::Enter,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
+        assert!(!frame(&mut draft,vec![key(true,false)],false));
+        assert!(draft.back());
+        assert!(!frame(&mut draft,vec![key(true,true)],false));
+        assert!(!frame(&mut draft,vec![key(false,false)],false),"keyboard up alone is not native face neutral");
+        assert!(!frame(&mut draft,vec![],true),"actual combined neutral frame drains");
+        assert!(frame(&mut draft,vec![key(true,false)],true),"fresh independent press");
+        let (_,rows,selected)=draft.options();
+        assert_eq!(rows[selected].0,Row::EditTarget(Slot::Main(1)));
+        assert!(!draft.changed());
+    }
+
+    #[test]
+    fn w52_native_command_nested_return_selects_surviving_exact_target_and_drains_hold(){
+        use Row::*;
+        let mut d=Draft::new(Some(NativeTarget::X),None).unwrap();
+        let selected=|d:&Draft|{let (_,rows,i)=d.options();rows[i].0};
+        assert!(!d.allow_pass(true,false,false));
+        assert!(!d.allow_pass(true,false,true));
+        assert!(!d.allow_pass(false,true,false));
+        assert!(!d.allow_pass(true,true,false),"real neutral frame is drained");
+        assert!(d.allow_pass(true,false,false));
+        assert_eq!(d.choose(AddMain),Decision::Continue);
+        assert!(!d.allow_pass(true,false,false),"held cannot activate next page");
+        assert!(!d.allow_pass(true,false,true));
+        assert!(!d.allow_pass(true,true,false));
+        assert!(!d.allow_pass(true,false,true),"repeated keyboard edge rejected");
+        assert!(d.allow_pass(true,false,false));
+        assert_eq!(d.choose(ChooseTarget(NativeTarget::B)),Decision::Continue);
+        assert_eq!(d.choose(AddSub(2)),Decision::Continue);
+        assert_eq!(d.choose(ChooseTarget(NativeTarget::Y)),Decision::Continue);
+        assert_eq!(selected(&d),OpenSub(2,0));
+        assert_eq!(d.choose(AddSub(2)),Decision::Continue);
+        assert_eq!(d.choose(ChooseTarget(NativeTarget::X)),Decision::Continue);
+        assert_eq!(selected(&d),OpenSub(2,1));
+        assert_eq!(d.choose(OpenSub(2,1)),Decision::Continue);
+        assert_eq!(d.choose(MoveSub(2,1,false)),Decision::Continue);
+        assert_eq!(selected(&d),MoveSub(2,0,true));
+        assert!(d.back());assert_eq!(selected(&d),OpenSub(2,0));
+        assert_eq!(d.choose(OpenSub(2,1)),Decision::Continue);
+        assert_eq!(d.choose(RemoveSub(2,1)),Decision::Continue);
+        assert_eq!(selected(&d),OpenSub(2,0));
+        assert_eq!(d.choose(OpenSub(2,0)),Decision::Continue);
+        assert_eq!(d.choose(RemoveSub(2,0)),Decision::Continue);
+        assert_eq!(selected(&d),AddSub(2));
+        assert_eq!(d.choose(RemoveMain(2)),Decision::Continue);
+        assert_eq!(selected(&d),Main(1));
+        assert_eq!(d.choose(Main(1)),Decision::Continue);
+        assert_eq!(d.choose(RemoveMain(1)),Decision::Continue);
+        assert_eq!(selected(&d),AddMain);
+        assert_eq!(d.choose(Cancel),Decision::Cancel);
+        assert!(face_neutral([(0,0),(0x4000,0)]));
+        assert!(!face_neutral([(0x1000,0),(0,0)]));
+        assert!(!face_neutral([(0,0x2000)]));
     }
 
     #[test]

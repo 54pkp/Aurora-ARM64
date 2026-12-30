@@ -396,6 +396,109 @@
         }
     }
 
+    // Only the public rows/review controls use this wrapper. The common
+    // gesture already binds exact scope/geometry, but Focus::item may
+    // assign a pointer click before the gesture rejects a stale release.
+    // Keep passive rows in the controller graph without an interactive hit,
+    // and never let a rejected release transfer the selected focus.
+    fn beta_guarded_public_row(ui:&mut Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,
+        scope:Option<Id>,draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool
+    {
+        let prior=(focus.current,focus.by_pointer,focus.moved);
+        let scope=scope.filter(|_|ui.is_enabled()&&ui.is_visible()
+            &&complete_row_clip(rect,clip)&&complete_row_clip(rect,ui.clip_rect()));
+        let armed=scope.is_some();
+        let accepted=guarded_complete_property_row(ui,focus,id,rect,clip,scope,|ui,focus|{
+            if armed {draw(ui,focus)}
+            else {
+                let mut passive=ui.new_child(egui::UiBuilder::new().id_salt(id.with("beta-passive")).max_rect(rect));
+                passive.set_clip_rect(clip.intersect(ui.clip_rect()));
+                passive.disable();
+                let _=draw(&mut passive,focus);
+                false
+            }
+        });
+        if !accepted&&focus.current==Some(id)&&ui.ctx().read_response(id)
+            .is_some_and(|r|r.clicked_by(egui::PointerButton::Primary))
+        {
+            (focus.current,focus.by_pointer,focus.moved)=prior;
+            if prior.0!=Some(id){focus.hide_ring();}
+            ui.ctx().request_repaint();
+        }
+        accepted
+    }
+
+    type BetaChoiceVisit=(Option<model::SteamId>,u64,(u64,u64));
+
+    #[derive(Clone)]
+    struct BetaChoiceRows {
+        visit:BetaChoiceVisit,
+        ids:Vec<Id>,
+    }
+
+    fn beta_retired_row(old:Option<&BetaChoiceRows>,current:&BetaChoiceRows,known:&[Id],
+        focus:[Option<Id>;3],selected:Option<Id>,rail:Id)->Option<Id>
+    {
+        if old.is_some_and(|old|old.visit!=current.visit
+            &&focus.into_iter().flatten().any(|id|old.ids.contains(&id)))
+        {
+            // A matching name under a different account/epoch/visit is
+            // not permission to adopt the previous selection or gesture.
+            return Some(rail);
+        }
+        let retired=focus.into_iter().flatten().any(|id|
+            (known.contains(&id)||old.is_some_and(|old|old.ids.contains(&id)))
+                &&!current.ids.contains(&id));
+        // Never substitute the first entry of a newly ordered table. The
+        // genuine still-selectable choice is safe; otherwise the rail.
+        retired.then(||selected.filter(|id|current.ids.contains(id)).unwrap_or(rail))
+    }
+
+    #[derive(Clone,Copy)]
+    struct BetaRowPlacement {
+        scope:Id,
+        frame:u64,
+        content:Rect,
+        clip:Rect,
+    }
+
+    fn beta_placement_changed(old:BetaRowPlacement,next:BetaRowPlacement)->bool {
+        if old.scope!=next.scope||old.frame.checked_add(1)!=Some(next.frame){return false;}
+        let moved=|a:Rect,b:Rect| (a.min-b.min).length()>0.25||(a.max-b.max).length()>0.25;
+        moved(old.content,next.content)||moved(old.clip,next.clip)
+    }
+
+    // Track content-relative geometry rather than the scrolling paint
+    // pose. An insertion or changed wrapped row can relocate this exact
+    // controller focus; a user's ordinary scroll must not snap it back.
+    fn beta_reveal_changed_placement(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,
+        scope:Option<Id>,scroll_pos:f32,scrolling:bool,armed:bool)
+    {
+        // Discarded layout passes never publish the placement receipt.
+        if ui.ctx().will_discard(){return;}
+        let key=id.with(("beta-row-placement",ui.ctx().viewport_id()));
+        let actual_clip=clip.intersect(ui.clip_rect());
+        let next=scope.filter(|_|rect.is_finite()&&rect.is_positive()&&actual_clip.is_finite()
+            &&actual_clip.is_positive()&&scroll_pos.is_finite()).map(|scope|BetaRowPlacement{
+                scope,frame:ui.ctx().cumulative_frame_nr(),content:rect.translate(vec2(0.0,scroll_pos)),
+                clip:actual_clip,
+            });
+        let previous=ui.ctx().data_mut(|d|{
+            let old=d.get_temp::<BetaRowPlacement>(key);
+            if let Some(next)=next {d.insert_temp(key,next);}else{d.remove::<BetaRowPlacement>(key);}
+            old
+        });
+        if previous.zip(next).is_some_and(|(old,next)|beta_placement_changed(old,next))
+            &&armed&&ui.ctx().current_pass_index()==0&&!scrolling
+            &&focus.current==Some(id)&&!focus.by_pointer&&!focus.moved
+            &&focus.last_dir.is_none()&&!complete_row_clip(rect,actual_clip)
+        {
+            focus.take_press();
+            focus.redirect_direction(id);
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn beta_focus_only(ui: &mut Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect) {
         guarded_complete_property_row(ui, focus, id, rect, clip, None, |ui, focus| {
             let mut passive = ui.new_child(egui::UiBuilder::new().id_salt(id.with("passive")).max_rect(rect));
@@ -911,6 +1014,113 @@
         static FIXTURES: std::sync::Once = std::sync::Once::new();
         FIXTURES.call_once(|| {
             use client::AppBetaResult as R;
+            // This fixture is called by the actual included Betas screen
+            // in the existing properties multiframe test. No backend or
+            // account/device calls: only synthetic branch ids and egui input.
+            let rail=GamePropertiesTab::Betas.id();
+            let first=Id::new("fixture-beta-default");
+            let selected=Id::new("fixture-beta-selected");
+            let retired=Id::new("fixture-beta-retired");
+            let visit=(Some(77),4,(1,2));
+            let old=BetaChoiceRows{visit,ids:vec![first,selected,retired]};
+            let reordered=BetaChoiceRows{visit,ids:vec![retired,first,selected]};
+            assert_eq!(beta_retired_row(Some(&old),&reordered,&reordered.ids,
+                [Some(retired),None,None],Some(selected),rail),None);
+            let current=BetaChoiceRows{visit,ids:vec![first,selected]};
+            assert_eq!(beta_retired_row(Some(&old),&current,&current.ids,
+                [Some(retired),None,None],Some(selected),rail),Some(selected));
+            assert_eq!(beta_retired_row(Some(&old),&current,&current.ids,
+                [None,Some(retired),None],None,rail),Some(rail),
+                "a withdrawn row must never substitute the arbitrary first option");
+            let other=BetaChoiceRows{visit:(Some(78),4,(1,2)),ids:current.ids.clone()};
+            assert_eq!(beta_retired_row(Some(&current),&other,&other.ids,
+                [Some(selected),None,None],Some(first),rail),Some(rail));
+            let reconnect=BetaChoiceRows{visit:(Some(77),5,(1,2)),ids:current.ids.clone()};
+            assert_eq!(beta_retired_row(Some(&current),&reconnect,&reconnect.ids,
+                [None,None,Some(selected)],Some(selected),rail),Some(rail));
+
+            let surface=Rect::from_min_size(pos2(0.0,0.0),vec2(320.0,240.0));
+            let rect=Rect::from_min_size(pos2(30.0,50.0),vec2(180.0,54.0));
+            let shifted=rect.translate(vec2(0.0,8.0));
+            let proof=Id::new("fixture-beta-release-A");
+            let replacement=proof.with("changed-branch-metadata");
+            let placement=BetaRowPlacement{scope:proof,frame:1,content:rect,clip:surface};
+            assert!(!beta_placement_changed(placement,BetaRowPlacement{frame:2,
+                content:rect.translate(vec2(0.0,-50.0)).translate(vec2(0.0,50.0)),..placement}),
+                "scroll alone is not a reordering");
+            assert!(beta_placement_changed(placement,BetaRowPlacement{frame:2,content:shifted,..placement}));
+            assert!(!beta_placement_changed(placement,BetaRowPlacement{frame:2,scope:replacement,content:shifted,..placement}),
+                "replacement release cannot inherit old focus reveal");
+
+            let ctx=egui::Context::default();
+            let mut focus=Focus::default();
+            let pointer=rect.center();
+            let edge=|pressed|egui::Event::PointerButton{pos:pointer,button:egui::PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE};
+            for (tick,(row,permit,events,press,wanted,raw,accepts)) in [
+                (rect,Some(proof),vec![egui::Event::PointerMoved(pointer)],false,rail,false,false),
+                (rect,Some(proof),vec![edge(true)],false,rail,false,false),
+                // Same row id, moved geometry and changed proof. A real stale
+                // click hits the widget, but cannot inherit focus or select.
+                (shifted,Some(replacement),vec![edge(false)],false,rail,true,false),
+                (shifted,Some(replacement),vec![],false,rail,false,false),
+                (shifted,Some(replacement),vec![edge(true)],false,rail,false,false),
+                (shifted,Some(replacement),vec![edge(false)],false,rail,true,true),
+                (shifted,None,vec![edge(true)],false,rail,false,false),
+                (shifted,None,vec![edge(false)],false,rail,false,false),
+                (shifted,Some(replacement),vec![],false,selected,false,false),
+                (shifted,Some(replacement),vec![],true,selected,true,true),
+            ].into_iter().enumerate(){
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(surface),events,..Default::default()},|u|{
+                    focus.begin(u,None,press);
+                    focus.current=Some(wanted);
+                    focus.by_pointer=false;
+                    let mut activated=false;
+                    let accepted=beta_guarded_public_row(u,&mut focus,selected,row,surface,permit,|u,focus|{
+                        activated=focus.item(u,selected,row,surface,Place::Page).activated;
+                        activated
+                    });
+                    assert_eq!(activated,raw,"actual registered widget activation at {tick}");
+                    assert_eq!(accepted,accepts,"complete gesture acceptance at {tick}");
+                    if tick==2||permit.is_none(){assert_eq!(focus.current,Some(rail),"rejected release cannot steal focus");}
+                    if accepts {assert_eq!(focus.current,Some(selected));}
+                });
+                out.textures_delta.clear();
+            }
+            // Both long labels are real producer text. Preserve the compact
+            // radio target so a viewport-taller name cannot be an impossible
+            // click, and keep the next row below the measured complete ink.
+            for scale in [1.0,1.25,1.5] {
+                let branch=model::Branch{name:"fixture-long-public-branch-".repeat(12),
+                    description:"Synthetic release notes with a long warning. ".repeat(5),build_id:77,..Default::default()};
+                let test_screen=Rect::from_min_size(pos2(0.0,0.0),vec2(650.0,3500.0));
+                let ctx=egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut bounds=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(test_screen),..Default::default()},|u|{
+                    let text=beta_row_text(u.painter(),&branch,Some("Selected"),480.0,54.0*scale,true,scale);
+                    let rect=Rect::from_min_size(pos2(25.0,20.0),vec2(480.0,text.height));
+                    let target=beta_leading_target(rect,54.0*scale);
+                    assert_eq!(target.height(),54.0*scale);
+                    assert!(rect.height()>target.height());
+                    let mut focus=Focus::default();
+                    focus.begin(u,None,false);
+                    assert!(!paint_expanded_beta_row(u,&mut focus,selected,rect,target,test_screen,
+                        &branch,&text,true,0,false,true,scale));
+                    bounds=Some(rect);
+                });
+                out.textures_delta.clear();
+                let rect=bounds.unwrap();
+                for exact in [&branch.name,&branch.description] {
+                    let ink=out.shapes.iter().find_map(|s|match &s.shape{
+                        egui::Shape::Text(t) if t.galley.job.text==*exact=>{
+                            assert!(!t.galley.elided);assert!(t.galley.rows.len()>1);
+                            Some(t.visual_bounding_rect())
+                        },_=>None,
+                    }).expect("complete real branch text");
+                    assert!(rect.expand(0.5).contains_rect(ink));
+                }
+            }
             let mut depot = model::DepotInfo {
                 manifests: vec![("public".to_owned(), 10, 0), ("branch".to_owned(), 0, 20)],
                 ..Default::default()
@@ -1489,8 +1699,7 @@
             bp.manage.cancel_inline_confirm(&mut bp.focus);
         }
         bp.focus.take_press();
-        bp.focus.moved = true;
-        bp.focus.current = Some(focus_return);
+        bp.focus.redirect_direction(focus_return);
         bp.preferred = Some(focus_return);
         pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
         ui.ctx().data_mut(|d| {
@@ -1526,26 +1735,25 @@
     // invalidates the focused branch, quarantine the same edge and return to
     // a current selectable row/section rather than a hidden ordinal.
     let branch_rows_key=review_key.with("selectable-rows");
-    let selectable_rows:Vec<Id>=public_branches.iter().filter(|b|pick_signature(b).is_some())
-        .map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect();
+    let known_rows=public_branches.iter().map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect::<Vec<_>>();
+    let selectable_rows=BetaChoiceRows {visit:note_scope,ids:public_branches.iter()
+        .filter(|b|pick_signature(b).is_some()).map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect()};
     let old_rows=ui.ctx().data_mut(|d|{
-        let old=d.get_temp::<((u64,u64),u64,Vec<Id>)>(branch_rows_key)
-            .filter(|(seen,epoch,_)|*seen==visit&&*epoch==login_epoch).map(|(_,_,ids)|ids).unwrap_or_default();
-        d.insert_temp(branch_rows_key,(visit,login_epoch,selectable_rows.clone()));
+        let old=d.get_temp::<BetaChoiceRows>(branch_rows_key);
+        d.insert_temp(branch_rows_key,selectable_rows.clone());
         old
     });
-    let stale=|row:Option<Id>|row.is_some_and(|key|(old_rows.contains(&key)
-        ||public_branches.iter().any(|b|Id::unique(("bp-manage-beta",id,&b.name))==key))
-        &&!selectable_rows.contains(&key));
-    let row_retired=stale(bp.focus.current)||stale(pending_focus)||stale(bp.preferred);
-    if row_retired{
-        let fallback=same_branch.or_else(||selectable_rows.first().copied()).unwrap_or(GamePropertiesTab::Betas.id());
-        bp.focus.take_press();bp.focus.moved=true;bp.focus.by_pointer=false;
-        bp.focus.current=Some(fallback);bp.preferred=Some(fallback);
+    let retired_target=beta_retired_row(old_rows.as_ref(),&selectable_rows,&known_rows,
+        [bp.focus.current,pending_focus,bp.preferred],same_branch,GamePropertiesTab::Betas.id());
+    if let Some(fallback)=retired_target {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(fallback);
+        bp.preferred=Some(fallback);
         pending_focus=(fallback!=GamePropertiesTab::Betas.id()).then_some(fallback);
         ui.ctx().request_repaint();
     }
-    let no_reuse=no_reuse||row_retired;
+    if touch_cancel||retired_target.is_some(){ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));}
+    let no_reuse=no_reuse||retired_target.is_some();
 
     if public_branches.is_empty() {
         let default_known=chosen=="public" && (installed.is_some() && installed_branch=="public"
@@ -1649,8 +1857,15 @@
         };
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(view));
+        let (scroll_pos,scrolling)={
+            let sc=bp.scroller("page");
+            (sc.pos,sc.pos!=sc.target||f.stick_scroll!=0.0
+                ||ui.input(|i|i.smooth_scroll_delta!=Vec2::ZERO))
+        };
+        beta_reveal_changed_placement(ui,&mut bp.focus,branch_id,target,clip,
+            signature.filter(|_|enabled),scroll_pos,scrolling,permit.is_some());
         beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
-        let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
+        let activated=beta_guarded_public_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = activated;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1743,11 +1958,11 @@
             }
             beta_reveal_clipped_press(ui,&mut bp.focus,cancel_id,cancel_rect,clip,fresh);
             beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,fresh && !picked);
-            let cancel = guarded_complete_property_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
+            let cancel = beta_guarded_public_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
                 fresh.then_some(scope.with(receipt.opened_frame)),
                 |ui, focus| paint_beta_action(ui, focus, cancel_id, clip, &cancel_layout,
                     cancel_label, icons::X, SpButtonKind::Neutral, s, true));
-            let confirmed = guarded_complete_property_row(
+            let confirmed = beta_guarded_public_row(
                 ui, &mut bp.focus, confirm_id, confirm_rect, clip,
                 (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
                 |ui, focus| paint_beta_action(ui, focus, confirm_id, clip, &confirm_layout,
@@ -1765,8 +1980,7 @@
                 );
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
                 bp.focus.take_press();
-                bp.focus.moved = true;
-                bp.focus.current = Some(focus_return);
+                bp.focus.redirect_direction(focus_return);
                 bp.preferred = Some(focus_return);
                 pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1815,7 +2029,7 @@
                 let can_open = !no_reuse && !picked && public_switch_allowed
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
-                let activated = guarded_complete_property_row(
+                let activated = beta_guarded_public_row(
                     ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
                     |ui, focus| paint_beta_action(ui, focus, switch, clip, &layout,
                         action_label, icons::DOWNLOAD, SpButtonKind::InstallBlue, s, true),

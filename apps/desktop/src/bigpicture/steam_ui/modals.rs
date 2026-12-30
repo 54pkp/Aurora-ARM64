@@ -14,7 +14,7 @@ use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Hit, Place, Scroller};
 use super::super::paint::GlyphFamily;
-use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose};
+use super::super::pin_modal::{KeypadCell, PinInputMode, PinModalPurpose, PinPointerAim};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::system::family_pin::{MAX_PIN_LEN, MIN_PIN_LEN, PinInputKey};
 use super::super::system::power::PowerAction;
@@ -2078,23 +2078,23 @@ pub(crate) struct PinHostEntrance {
 }
 
 #[derive(Clone, Copy)]
-struct PinCardLayout {
-    card: Rect,
-    scale: f32,
-    inner_w: f32,
-    pad_y: f32,
-    title_h: f32,
-    prompt_h: f32,
-    dots_h: f32,
-    feedback_h: f32,
-    mode_h: f32,
-    switch_h: f32,
-    cell_h: f32,
-    gap: f32,
+pub(in crate::bigpicture) struct PinCardLayout {
+    pub(in crate::bigpicture) card: Rect,
+    pub(in crate::bigpicture) scale: f32,
+    pub(in crate::bigpicture) inner_w: f32,
+    pub(in crate::bigpicture) pad_y: f32,
+    pub(in crate::bigpicture) title_h: f32,
+    pub(in crate::bigpicture) prompt_h: f32,
+    pub(in crate::bigpicture) dots_h: f32,
+    pub(in crate::bigpicture) feedback_h: f32,
+    pub(in crate::bigpicture) mode_h: f32,
+    pub(in crate::bigpicture) switch_h: f32,
+    pub(in crate::bigpicture) cell_h: f32,
+    pub(in crate::bigpicture) gap: f32,
 }
 
 impl PinCardLayout {
-    fn confirm(self, card: Rect) -> Rect {
+    pub(in crate::bigpicture) fn confirm(self, card: Rect) -> Rect {
         Rect::from_min_size(
             pos2(card.center().x - self.inner_w * 0.5, card.bottom() - self.pad_y - self.cell_h),
             vec2(self.inner_w, self.cell_h),
@@ -2102,7 +2102,7 @@ impl PinCardLayout {
     }
 }
 
-fn pin_card_layout(bounds: Rect, requested: f32, mode: PinInputMode) -> Option<PinCardLayout> {
+pub(in crate::bigpicture) fn pin_card_layout(bounds: Rect, requested: f32, mode: PinInputMode) -> Option<PinCardLayout> {
     if !primitives::rect_is_finite(bounds) || !bounds.is_positive() {
         return None;
     }
@@ -2172,6 +2172,12 @@ fn pin_geometry_key(rect: Rect) -> [u32; 4] {
     [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()]
 }
 
+/// Accessibility text size is independent of how far a short docked card reflows.
+pub(in crate::bigpicture) fn pin_key_text_scale(ui: &Ui, requested: f32) -> f32 {
+    primitives::sanitize_scale(requested) * super::settings_paint::text_scale_factor(
+        super::settings_paint::native_text_scale_pct(ui.ctx()))
+}
+
 fn pin_text_galley(
     p: &Painter, rect: Rect, text: &str, mut font: FontId, color: Color32,
 ) -> std::sync::Arc<egui::Galley> {
@@ -2182,7 +2188,7 @@ fn pin_text_galley(
     };
     let mut galley = make(font.clone());
     for _ in 0..12 {
-        if galley.size().y <= rect.height() || font.size <= 8.0 {
+        if (galley.size().x <= rect.width() && galley.size().y <= rect.height()) || font.size <= 8.0 {
             break;
         }
         font.size = (font.size * 0.88).max(8.0);
@@ -2199,7 +2205,7 @@ pub(crate) fn paint_pin_label(p: &Painter, rect: Rect, text: &str, font: FontId,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
+pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
     let clip = rect.intersect(p.clip_rect());
     if !clip.is_positive() {
         return;
@@ -2243,15 +2249,10 @@ fn paint_pin_cell(
     id: Id,
     focused: bool,
     enabled: bool,
-    armed: bool,
+    aim: PinPointerAim,
     s: f32,
 ) -> (bool, bool) {
-    let resp = (enabled && pin_fully_visible(rect, p.clip_rect()))
-        .then(|| ui.interact(rect, id, Sense::click()));
-    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
-    if let Some(resp) = resp.as_ref().filter(|_| hovered && enabled) {
-        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
+    let (hovered, clicked) = aim.target(ui, p.clip_rect(), rect, id, enabled);
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let fill = if !enabled {
         SpPalette::GREYNEUTRAL_5
@@ -2268,9 +2269,6 @@ fn paint_pin_cell(
         Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8),
         StrokeKind::Inside,
     );
-    let clicked = armed && resp.as_ref().is_some_and(|resp|
-        resp.clicked_by(egui::PointerButton::Primary)
-            && ui.ctx().input(|i| i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))));
     (hovered, clicked)
 }
 
@@ -2300,29 +2298,35 @@ fn pin_modal_prompt(
 /// gated on the opening-frame guard and per-control availability. Cooldown
 /// does not disable Cancel or erase. Hardware B handling stays in the host;
 /// Quick-PIN treats B as an input token, not a generic cancel.
+#[cfg(test)]
 pub(crate) fn draw_pin_modal(
-    ui: &Ui,
-    screen: Rect,
-    scale: f32,
-    armed: bool,
-    spec: &PinModalViewSpec<'_>,
-    host: PinHostEntrance,
+    ui: &Ui, screen: Rect, scale: f32, armed: bool, spec: &PinModalViewSpec<'_>, host: PinHostEntrance,
+) -> (PinModalDrawEvents, bool) {
+    draw_pin_modal_in(ui, screen, screen, scale, armed, spec, host)
+}
+
+// The full modal veil and keyboard-free input surface deliberately differ.
+pub(crate) fn draw_pin_modal_in(
+    ui: &Ui, cover: Rect, screen: Rect, scale: f32, armed: bool,
+    spec: &PinModalViewSpec<'_>, host: PinHostEntrance,
 ) -> (PinModalDrawEvents, bool) {
     let mut events = PinModalDrawEvents::default();
-    if !primitives::rect_is_finite(screen) {
-        return (events, false);
-    }
-    let bounds = screen.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-    if !bounds.is_positive() {
+    let cover = cover.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if !primitives::rect_is_finite(cover) || !cover.is_positive() { return (events, false); }
+    let bounds = screen.intersect(cover);
+    if !primitives::rect_is_finite(bounds) || !bounds.is_positive() {
+        // Fully occluded: paint the same cover, with no card or dismiss strips.
+        let _ = zoo::paint_d01_entrance_in(ui, cover, Rect::ZERO, cover, 1.0, false,
+            Id::new(("pin-covered", host.opened_frame)), false, 1.0);
         return (events, false);
     }
     let Some(layout) = pin_card_layout(bounds, scale, spec.input_mode) else {
         // Keep the cover and negative input even when there is genuinely
         // not enough visible space for a usable keypad.
-        let card = centered_card(screen, confirm_card_width(screen, 1.0), 56.0, 1.0);
-        let cover = Id::new(("pin-small-cover", host.opened_frame, pin_geometry_key(bounds)));
-        let (_, chrome, _) = zoo::paint_d01_entrance_gated(
-            ui, screen, card, 1.0, host.active, cover, false, 1.0,
+        let card = centered_card(bounds, confirm_card_width(bounds, 1.0), 56.0, 1.0);
+        let id = Id::new(("pin-small-cover", host.opened_frame, pin_geometry_key(bounds)));
+        let (_, chrome, _) = zoo::paint_d01_entrance_in(
+            ui, cover, bounds, card, 1.0, host.active, id, false, 1.0,
         );
         paint_pin_label(&ui.painter().with_clip_rect(bounds), card, t!("Unavailable"),
             w::font(14.0), SpPalette::HIGH_EMPHASIS);
@@ -2337,8 +2341,8 @@ pub(crate) fn draw_pin_modal(
         spec.confirm_second_stage, std::mem::discriminant(&spec.input_mode),
         pin_geometry_key(bounds), pin_geometry_key(layout.card), s.to_bits(),
         ui.ctx().pixels_per_point().to_bits()));
-    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
-        ui, screen, layout.card, s, host.active, identity, host.allow_motion, 1.0,
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_in(
+        ui, cover, bounds, layout.card, s, host.active, identity, host.allow_motion, 1.0,
     );
     let confirm_rect = layout.confirm(card);
     let outside_armed = armed;
@@ -2346,6 +2350,8 @@ pub(crate) fn draw_pin_modal(
     let reviewed = entrance.confirmation_allowed() && pin_fully_visible(card, bounds)
         && pin_fully_visible(confirm_rect, clip);
     let armed = armed && reviewed;
+    let aim = PinPointerAim::sample(ui, "bp-pin-steam-contact", identity, armed);
+    let key_text_scale = pin_key_text_scale(ui, scale);
     let key_x = confirm_rect.left();
     let dot_center = card.center().x;
     let p = ui.painter().with_clip_rect(clip);
@@ -2428,7 +2434,7 @@ pub(crate) fn draw_pin_modal(
         identity.with("bp-pin-switch-mode"),
         switch_focused,
         switch_enabled,
-        armed,
+        aim,
         s,
     );
     if hovered {
@@ -2467,29 +2473,7 @@ pub(crate) fn draw_pin_modal(
     match spec.input_mode {
         PinInputMode::Numeric => {
             let cell_w = (inner_w - gap * 2.0) / 3.0;
-            let grid: [[KeypadCell; 3]; 4] = [
-                [
-                    KeypadCell::Digit(1),
-                    KeypadCell::Digit(2),
-                    KeypadCell::Digit(3),
-                ],
-                [
-                    KeypadCell::Digit(4),
-                    KeypadCell::Digit(5),
-                    KeypadCell::Digit(6),
-                ],
-                [
-                    KeypadCell::Digit(7),
-                    KeypadCell::Digit(8),
-                    KeypadCell::Digit(9),
-                ],
-                [
-                    KeypadCell::Backspace,
-                    KeypadCell::Digit(0),
-                    KeypadCell::Cancel,
-                ],
-            ];
-            for (row_idx, row) in grid.iter().enumerate() {
+            for (row_idx, row) in KeypadCell::GRID.iter().enumerate() {
                 for (col_idx, cell) in row.iter().enumerate() {
                     let rect = Rect::from_min_size(
                         pos2(
@@ -2507,7 +2491,7 @@ pub(crate) fn draw_pin_modal(
                         identity.with(("bp-pin-cell", row_idx, col_idx)),
                         focused,
                         enabled,
-                        armed,
+                        aim,
                         s,
                     );
                     if hovered {
@@ -2518,28 +2502,12 @@ pub(crate) fn draw_pin_modal(
                     }
                     let ink = pin_cell_ink(focused, enabled);
                     match cell {
-                        KeypadCell::Digit(d) => {
-                            p.text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                d.to_string(),
-                                w::font_bold(20.0 * s),
-                                ink,
-                            );
-                        }
-                        KeypadCell::Backspace => {
-                            p.text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                icons::ARROW_LEFT,
-                                w::font(18.0 * s),
-                                ink,
-                            );
-                        }
-                        KeypadCell::Cancel => {
-                            paint_pin_label(&p, rect, t!("Cancel"),
-                                w::font_bold((SpTypography::FIELD_LABEL * s).max(10.0)), ink);
-                        }
+                        KeypadCell::Digit(d) => paint_pin_label(&p, rect, &d.to_string(),
+                            w::font_bold(20.0 * key_text_scale), ink),
+                        KeypadCell::Backspace => paint_pin_label(&p, rect, icons::ARROW_LEFT,
+                            w::font(18.0 * key_text_scale), ink),
+                        KeypadCell::Cancel => paint_pin_label(&p, rect, t!("Cancel"),
+                            w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink),
                         KeypadCell::SwitchMode | KeypadCell::Confirm => {}
                     }
                 }
@@ -2577,7 +2545,7 @@ pub(crate) fn draw_pin_modal(
                         identity.with(("bp-pin-quick", row_idx, col_idx)),
                         false,
                         pin_can_enter(spec),
-                        armed,
+                        aim,
                         s,
                     );
                     let _ = hovered;
@@ -2615,7 +2583,7 @@ pub(crate) fn draw_pin_modal(
                     identity.with(("bp-pin-quick-action", idx)),
                     focused,
                     enabled,
-                    armed,
+                    aim,
                     s,
                 );
                 if hovered {
@@ -2629,7 +2597,7 @@ pub(crate) fn draw_pin_modal(
                     KeypadCell::Backspace => icons::ARROW_LEFT,
                     _ => t!("Cancel"),
                 };
-                paint_pin_label(&p, rect, label, w::font_bold((SpTypography::FIELD_LABEL * s).max(10.0)), ink);
+                paint_pin_label(&p, rect, label, w::font_bold((SpTypography::FIELD_LABEL * key_text_scale).max(10.0)), ink);
             }
         }
     }
@@ -2644,7 +2612,7 @@ pub(crate) fn draw_pin_modal(
         identity.with("bp-pin-confirm"),
         confirm_focused,
         confirm_enabled,
-        armed,
+        aim,
         s,
     );
     if hovered {

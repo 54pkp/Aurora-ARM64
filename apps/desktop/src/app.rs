@@ -637,17 +637,47 @@ impl PassiveDeadline {
     }
 }
 
+// The actor still publishes every typed receipt. Only repeated wakeups are
+// folded. A single-peer delta applied twice consecutively is idempotent;
+// any other FIFO event invalidates that proof (particularly roster or login).
+#[derive(Default)]
+struct LibraryFrameWake(Option<(model::SteamId, u64, client::state::LibraryFriendPresenceDelta)>);
+
+impl LibraryFrameWake {
+    fn repeated(&mut self, e: &Event) -> bool {
+        let key = match e {
+            Event::LibraryFriendPresence { owner, epoch, deltas } => match deltas.as_slice() {
+                [delta] => Some((*owner, *epoch, *delta)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let prior = std::mem::replace(&mut self.0, key);
+        key.is_some() && key == prior
+    }
+}
+
+// One outstanding immediate wake drains all already-queued CM batches.
+// Clear before try_recv; after the drain starts a racing send can always wake.
+#[derive(Default)]
+struct LibraryFrameSignal(std::sync::atomic::AtomicBool);
+impl LibraryFrameSignal {
+    fn reserve(&self) -> bool { !self.0.swap(true, std::sync::atomic::Ordering::AcqRel) }
+    fn starting_fifo_drain(&self) { self.0.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 #[derive(Clone)]
 struct ClientWakeRoutes {
     friends_open: Arc<std::sync::atomic::AtomicBool>,
     passive_root: Arc<std::sync::atomic::AtomicBool>,
     deadline: Arc<PassiveDeadline>,
+    library_signal: Arc<LibraryFrameSignal>,
     since: std::time::Instant,
 }
 impl Default for ClientWakeRoutes {
     fn default() -> Self {
         Self { friends_open: Default::default(), passive_root: Default::default(),
-            deadline: Default::default(), since: std::time::Instant::now() }
+            deadline: Default::default(), library_signal: Default::default(), since: std::time::Instant::now() }
     }
 }
 
@@ -688,7 +718,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_) | Event::GroupMessage(_)
         | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
         | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
-        Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
+        Event::Friends(_) | Event::Personas(_) | Event::LibraryFriendPresence { .. }
+            | Event::FamilyRunningApps { .. } => C::Presence,
         Event::Apps(_) | Event::StoreOsCoverage(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
@@ -807,6 +838,33 @@ mod w38a_client_wake_tests {
         );
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), true), Deferred);
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), false), Immediate(C::Presence));
+        let typed = Event::LibraryFriendPresence { owner: 1, epoch: 3, deltas: Vec::new() };
+        assert_eq!(client_wake_tier(&typed, true), Immediate(C::Presence));
+        assert_eq!(client_wake_tier(&typed, false), Immediate(C::Presence));
+    }
+
+    #[test]
+    fn w52_library_frame_wakes_keep_fifo_and_urgent_transitions() {
+        use client::state::{LibraryFriendGameDelta as Game, LibraryFriendPresenceDelta as Delta};
+        let packet = |epoch, game| Event::LibraryFriendPresence { owner: 1, epoch,
+            deltas: vec![Delta { peer: 2, status: Some(Some(model::PersonaState::Online)), game }] };
+        let at = packet(3, Game::Known(Some(7)));
+        let switch = packet(3, Game::Known(Some(8)));
+        let hide = Event::LibraryFriendPresence { owner: 1, epoch: 3,
+            deltas: vec![Delta { peer: 2, status: Some(Some(model::PersonaState::Invisible)), game: Game::Unchanged }] };
+        let mut seen = LibraryFrameWake::default();
+        assert!(!seen.repeated(&at));
+        for _ in 0..512 { assert!(seen.repeated(&at)); }
+        assert!(!seen.repeated(&switch));
+        assert!(!seen.repeated(&hide));
+        assert!(!seen.repeated(&Event::Friends(vec![])));
+        assert!(!seen.repeated(&hide));
+        assert!(!seen.repeated(&packet(4, Game::Known(Some(8)))));
+        let signal = LibraryFrameSignal::default();
+        assert!(signal.reserve());
+        for _ in 0..512 { assert!(!signal.reserve()); }
+        signal.starting_fifo_drain();
+        assert!(signal.reserve());
     }
 
     #[test]
@@ -3040,6 +3098,7 @@ fn new_group_message(
 
 pub struct Toast {
     kind: ToastKind,
+    replay_output: Option<String>,
     pub title: String,
     pub body: String,
     pub until: f64,
@@ -3062,7 +3121,7 @@ impl Toast {
         } else {
             details()
         };
-        Self { kind, title, body, until: Self::deadline(now) }
+        Self { replay_output: None, kind, title, body, until: Self::deadline(now) }
     }
 
     pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
@@ -3105,6 +3164,14 @@ impl Toast {
         }
     }
 
+    // The job key already binds owner, game, instance and login. The source
+    // itself belongs to the verified asset, not the currently painted card.
+    pub(crate) fn replay_source_matches(&self, scope: Option<&crate::bigpicture::system::recording::RecordingScope>) -> bool {
+        self.replay_feedback_key().is_none_or(|key| scope.is_some_and(|scope|
+            key.account == scope.account && key.app_id == scope.app_id && key.session == scope.session
+                && !scope.output.is_empty() && self.replay_output.as_deref() == Some(scope.output.as_str())))
+    }
+
     #[cfg(test)]
     fn refresh_visible(queue: &mut Vec<Self>, policy: PopupPolicy, newly_private: bool, screenshots_allowed: bool) {
         Self::refresh_visible_with(queue, |_| policy, newly_private, screenshots_allowed);
@@ -3133,37 +3200,60 @@ impl Toast {
 
     #[cfg(test)]
     pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn scoped_screenshot_for_test(owner: model::SteamId, epoch: u64,
         login_generation: u64, launch: std::time::Instant, receipt: ScreenshotNoticeReceipt,
         title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
+        Self { replay_output: None, kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
             owner, app: 12, epoch, login_generation, launch, receipt,
         }), title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn download_complete_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn replay_feedback_for_test(key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
+        Self { replay_output: None, kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_replay_queued_card_only_survives_its_verified_output() {
+    use crate::bigpicture::system::recording::RecordingScope as Scope;
+    let source = Scope { account: 11, app_id: 22, session: 33, output: "fixture-A".into() };
+    let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+    let mut card = Toast::replay_feedback_for_test(key, "fixture", "", 10.0);
+    assert!(!card.replay_source_matches(Some(&source))); // missing original proof
+    card.replay_output = Some(source.output.clone());
+    assert!(card.replay_source_matches(Some(&source)));
+    assert!(!card.replay_source_matches(None));
+    let next = Scope { output: "fixture-B".into(), ..source.clone() };
+    for other in [&next, &Scope { session: 34, ..source.clone() },
+        &Scope { app_id: 23, ..source.clone() }, &Scope { account: 12, ..source.clone() }] {
+        assert!(!card.replay_source_matches(Some(other)));
+    }
+    let mut queue = vec![card, Toast::feedback_for_test("unrelated", "", 10.0)];
+    queue.retain(|toast| toast.replay_source_matches(Some(&next)));
+    queue.retain(|toast| toast.replay_source_matches(Some(&source)));
+    assert_eq!(queue.len(), 1); // A -> B -> A cannot revive A's retired card
+    assert_eq!(queue[0].title, "unrelated");
 }
 
 // The event FIFO may cross a login boundary before either renderer paints.
@@ -4402,7 +4492,7 @@ mod popup_policy_tests {
         assert!(!make_policy(account(7)(capture)).allows_sound(capture));
         assert!(make_policy(account(8)(capture)).allows(capture));
 
-        let toast = |kind| Toast { kind, title: String::new(), body: String::new(), until: 5.0 };
+        let toast = |kind| Toast { replay_output: None, kind, title: String::new(), body: String::new(), until: 5.0 };
         let mut shown = vec![toast(replay), toast(capture), toast(ToastKind::Screenshot { saved: true })];
         Toast::refresh_visible_with(&mut shown, |kind| {
             account(7)(kind).map(|key| make_policy(Some(key))).unwrap_or(global)
@@ -6381,13 +6471,27 @@ impl SteamApp {
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             { false }
         };
+        let wake_fifo = std::sync::Mutex::new((tx, LibraryFrameWake::default()));
         let sink: client::Sink = Arc::new(move |e| {
             use std::sync::atomic::Ordering::Acquire;
             let friends_open = worker_wakes.friends_open.load(Acquire);
             // An open secondary chat viewport is interactive even when ROOT is on Home.
             let tier = client_wake_tier(&e, !friends_open && worker_wakes.passive_root.load(Acquire));
             let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
-            if tx.send((e, family_received)).is_err() { return; }
+            let library = matches!(&e, Event::LibraryFriendPresence { .. });
+            let repeated = {
+                // Multiple producers may call the sink. Observe exactly enqueue
+                // order, then release the lock before any timer or UI call.
+                let mut queue = wake_fifo.lock().unwrap_or_else(|p| p.into_inner());
+                let repeated = queue.1.repeated(&e);
+                if queue.0.send((e, family_received)).is_err() { return; }
+                repeated
+            };
+            // Give duplicates a bounded drain even if no other frame arrives.
+            // A new game/hide/scope or batch always requests the next frame.
+            let tier = if repeated { ClientWakeTier::Deferred } else { tier };
+            if library && matches!(tier, ClientWakeTier::Immediate(_))
+                && !worker_wakes.library_signal.reserve() { return; }
             match tier {
                 ClientWakeTier::Silent => return,
                 ClientWakeTier::Deferred => {
@@ -6820,6 +6924,15 @@ impl SteamApp {
             && proof.current(&self.state, self.qam_identity_epochs().0, covered || self.replay_feedback_covered(), false))
     }
 
+    // Status-only: using the existing verified in-memory publication avoids
+    // opening or rehashing clip files from a menu paint.
+    pub(crate) fn verified_hud_replay_ms(&self, scope: &crate::bigpicture::system::recording::RecordingScope, job: u64) -> Option<u64> {
+        let proof = self.replay_navigation.as_ref()?;
+        (proof.asset.job_id == job && &proof.asset.scope == scope
+            && proof.current(&self.state, self.qam_identity_epochs().0, self.replay_feedback_covered(), true))
+            .then_some(proof.asset.duration_ms)
+    }
+
     fn replay_popup_allowed(&self, proof: &ReplayNavigationProof) -> bool {
         let Some(key) = self.notification_app_owner().and_then(|o| AppNotificationKey::new(o, proof.key.app_id))
             else { return false; };
@@ -6864,7 +6977,14 @@ impl SteamApp {
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.bigpicture
             .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
-        self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
+        let replay_output = match kind {
+            ToastKind::ReplayFeedback(key) => {
+                let Some(proof) = self.replay_navigation.as_ref().filter(|proof| proof.key == key) else { return };
+                Some(proof.asset.scope.output.clone())
+            }
+            _ => None,
+        };
+        self.toasts.push(Toast { kind, replay_output, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
     fn chat_notice_common_clear(&self) -> bool {
@@ -6944,8 +7064,11 @@ impl SteamApp {
         let covered = self.replay_feedback_covered();
         let state = &self.state;
         crate::bigpicture::ReplayExitNotice::retire_if_blocked(&mut self.replay_exit_notice, state, covered);
+        let launch = state.playing.map(|id| (state.steam_id, id, state.playing_revision));
+        let target = self.recording_ui.target(launch);
         self.toasts.retain(|toast| {
-            toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered))
+            toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered)
+                && (state.playing.is_none() || toast.replay_source_matches(target)))
         });
         // Do not allow old proof to revive after a private cover, reconnect,
         // re-login or different launch, even when no toast remains visible.
@@ -7312,6 +7435,7 @@ impl SteamApp {
             crate::launch_popup::expire_progress(self, now);
         }
         self.toasts.retain(|t| t.until > now);
+        self.client_wakes.library_signal.starting_fifo_drain();
         self.client_wakes.deadline.starting_fifo_drain();
         // Match the client observer's Probe::prepare session predicate. A
         // GameStarted event on another session/route is not a verified Sway
@@ -7456,6 +7580,9 @@ impl SteamApp {
                 _ => None,
             };
             self.state.apply(admitted);
+            if !self.demo && !self.exiting && !cancelling {
+                self.client.maybe_read_initial_family_running(&mut self.state, admitted);
+            }
             // Local inactive chat bookmarks only: observe the admitted FIFO
             // event and actual post-state, never start a read or navigation.
             if !self.demo && !self.exiting {

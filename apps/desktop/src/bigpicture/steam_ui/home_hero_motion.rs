@@ -163,6 +163,10 @@ struct Scene {
     boundary: Option<MotionBoundary>,
     paused_at: Option<f64>,
     sampled_motion: bool,
+    // A preference change can be observed while the stage is hidden. Retire
+    // the old transition on the next visible pass, even if motion was already
+    // re-enabled before Home regained its surface.
+    snap_on_return: bool,
     direction: i8,
     // These clocks belong to the admitted texture, not the pending selection.
     // A tip back to resident art resumes its current pose instead of resetting
@@ -507,6 +511,13 @@ impl Scene {
         self.active.as_ref().filter(|art| animate || art.app == app)
     }
 
+    fn permits_custom_completion_wake(&self, app: AppId, animate: bool, hold: bool) -> bool {
+        // After lease validation, an old resident from another selection is
+        // not a displayable static surface. Its presence must not suppress the
+        // selected poster's one completion wake while focus is neutral.
+        !hold || self.visible_active(app, animate).is_none()
+    }
+
     fn keeps_uri(&self, uri: &str) -> bool {
         self.active.as_ref().is_some_and(|a| a.uri == uri)
             || self.inactive.as_ref().is_some_and(|a| a.uri == uri)
@@ -840,6 +851,16 @@ pub(super) fn paint(
         return None;
     };
     let app = cards[index].app_id;
+    let resume_motion_after_snap = visible && animate && scene.snap_on_return;
+    if visible {
+        scene.snap_on_return = false;
+    } else if !animate && (scene.sampled_motion || scene.inactive.is_some()) {
+        scene.snap_on_return = true;
+    }
+    // Honor a hidden mode change once on the real surface. The selected old
+    // exit may still be an exact still lease; let the normal snap path validate
+    // it rather than clearing the art while offscreen.
+    let animate = animate && !resume_motion_after_snap;
     // The model can change while Home remains mounted. A removed game is no
     // longer eligible, even as an outgoing image held during a pending load.
     let still_listed = |id: AppId| cards.iter().any(|c| c.app_id != 0 && c.app_id == id);
@@ -858,10 +879,10 @@ pub(super) fn paint(
     }
     let hold = focus.is_none() || !visible || !foreground || boundary_blocked;
     let now = scene.clock_scoped(now, hold || !animate, boundary);
-    // Decoder jobs may warm the bounded cache in the background, but a
-    // covered/offscreen or preparing owner does not spend a completion repaint.
-    custom::set_wake_allowed(ctx, !boundary_blocked && visible && foreground
-        && (!hold || scene.active.is_none()));
+    if !visible || !foreground || boundary_blocked {
+        // Revoke the old completion witness before any hold/lease processing.
+        custom::set_wake_allowed(ctx, false);
+    }
     scene.select(app, index, now);
     if !visible {
         custom::retire_repaint(ctx);
@@ -906,6 +927,13 @@ pub(super) fn paint(
     // Pin the exact visible IDs *before* a ready decode can allocate and
     // trim this pass's cache. Reject invalidated IDs, not just changed URIs.
     scene.retain_visible_layers(ctx, app, animate, now);
+    // Decoder jobs may warm the bounded cache in the background, but a
+    // covered/offscreen or preparing owner does not spend a completion repaint.
+    // A static pending selection still needs its own ready poster; use the
+    // exact displayability after retiring/validating the old leases.
+    if !boundary_blocked && foreground {
+        custom::set_wake_allowed(ctx, scene.permits_custom_completion_wake(app, animate, hold));
+    }
     // Non-card focus freezes the actually painted composition, even if the
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
@@ -1032,6 +1060,12 @@ pub(super) fn paint(
             ui.ctx().request_repaint_after(FRAME);
         }
     }
+    if resume_motion_after_snap && !hold {
+        // One visible snap completes the hidden preference transition. The
+        // next normal focused pass starts a fresh motion anchor; never arm
+        // a periodic timer while reduced, hidden, covered, or neutral.
+        ctx.request_repaint();
+    }
     // Do not let speculative neighbors spend the decoder's free permit
     // while the selected surface is still unavailable.
     let neighbor = (moving && !deferred && active.is_some_and(|a| a.app == app))
@@ -1143,6 +1177,18 @@ mod tests {
         at: f64,
         animate: bool,
     ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
+        paint_stills_with_visibility(ctx, cards, size, focus, at, animate, true)
+    }
+
+    fn paint_stills_with_visibility(
+        ctx: &Context,
+        cards: &[HomeCarouselCard],
+        size: egui::Vec2,
+        focus: Option<usize>,
+        at: f64,
+        animate: bool,
+        visible: bool,
+    ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
         let mut result = (None, Vec::new());
         let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut output = ctx.run_ui(egui::RawInput {
@@ -1150,7 +1196,7 @@ mod tests {
         }, |ui| {
             ui.set_clip_rect(rect);
             let mut shapes = vec![];
-            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, animate, 1, &mut shapes);
+            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, visible, true, animate, 1, &mut shapes);
             result.1 = shapes.into_iter().filter_map(|shape| match shape {
                 egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
                     mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
@@ -1830,6 +1876,68 @@ mod tests {
         let cross = read_scene();
         assert_eq!(cross.inactive.as_ref().unwrap().texture.id, aid);
         assert_eq!(cross.outgoing_zoom(), 1.0);
+    }
+
+    #[test]
+    fn w52_hero_hidden_reduced_motion_retires_old_fade_before_normal_return() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let density = ctx.pixels_per_point();
+        fixture.set(&home_hero_uri(&urls[0], size, density), true);
+        fixture.set(&home_hero_uri(&urls[1], size, density), true);
+        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &cards, size, Some(1), 1.05);
+        let blend = w28_paint_stills(&ctx, &cards, size, Some(1), 1.15).1;
+        assert_eq!(blend.len(), 2);
+        assert_eq!(blend[0].0, aid);
+        let bid = blend[1].0;
+        // The hidden stage observes both preference edges, but paints neither.
+        for (at, animate) in [(1.20, false), (8.0, true)] {
+            assert!(paint_stills_with_visibility(&ctx, &cards, size, None, at, animate, false).1.is_empty());
+            let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            assert!(scene.snap_on_return && scene.warm_probe.is_none());
+        }
+        let shown = w28_paint_stills(&ctx, &cards, size, Some(1), 9.0).1;
+        assert_eq!(shown, vec![(bid,255)], "never revive the pre-preference outgoing blend");
+        let snapped = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(!snapped.sampled_motion && !snapped.snap_on_return && snapped.inactive.is_none());
+        assert_eq!(snapped.active_zoom(snapped.sample_time.unwrap()), 1.0);
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 9.1).1, shown);
+        let resumed = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(resumed.sampled_motion);
+        assert_eq!(resumed.active_elapsed(resumed.sample_time.unwrap()), 0.0);
+        assert_eq!(resumed.active_zoom(resumed.sample_time.unwrap()), 1.0);
+        w28_paint_stills(&ctx, &cards, size, Some(1), 10.1);
+        let advancing = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(advancing.active_zoom(advancing.sample_time.unwrap()) > 1.0);
+    }
+
+    #[test]
+    fn w52_hero_static_neutral_pending_retires_old_completion_target() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let density = ctx.pixels_per_point();
+        let a = home_hero_uri(&urls[0], size, density);
+        let b = home_hero_uri(&urls[1], size, density);
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
+        assert!(paint_stills_with_motion(&ctx, &cards, size, Some(1), 1.1, false).1.is_empty());
+        assert!(paint_stills_with_motion(&ctx, &cards, size, None, 1.2, false).1.is_empty());
+        let pending = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert_eq!(pending.active.as_ref().unwrap().texture.id, aid);
+        assert!(pending.permits_custom_completion_wake(cards[1].app_id, false, true));
+        assert!(!pending.permits_custom_completion_wake(cards[1].app_id, true, true),
+            "ordinary neutral motion still holds the resident composition");
+        fixture.set(&b, true);
+        let shown = paint_stills_with_motion(&ctx, &cards, size, None, 1.3, false).1;
+        assert_eq!(shown.len(), 1);
+        assert_ne!(shown[0].0, aid);
+        assert_eq!(shown[0].1, 255);
+        let settled = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(!settled.permits_custom_completion_wake(cards[1].app_id, false, true));
+        assert_eq!(settled.active_zoom(settled.sample_time.unwrap()), 1.0);
+        assert!(!settled.sampled_motion && settled.inactive.is_none() && settled.warm_probe.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Recording Off summary layout. This module owns only presentation and
+//! Recording status and Off summary layout. This module owns only presentation and
 //! the proof to collapse duplicate passive rows, never recording actions.
 use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use std::sync::Arc;
@@ -6,6 +6,28 @@ use i18n::t;
 use crate::bigpicture::system::recording::{self,RecordingMode,RecordingState,RecordingUsage};
 use crate::bigpicture::RecordingControlSnapshot;
 use super::{RecordingSettingsAuthority,RecordingSettingsButton};
+
+/// A coarse active state can already exist while the approved stream is
+/// starting. Only the same-source backend readback can confirm live capture.
+pub(super) fn session_status(readback: Option<recording::RecordingCapabilityReadback>,
+    fallback: Option<&RecordingState>) -> String {
+    use recording::RecordingReadbackPhase as Phase;
+    match readback.map(|read| read.phase) {
+        Some(Phase::Starting) => t!("Waiting for the approved game stream"),
+        Some(Phase::Healthy { .. }) => t!("Recording"),
+        Some(Phase::Stopping) => t!("Recording is busy"),
+        Some(Phase::Failed { reason }) => i18n::tr(reason),
+        Some(Phase::Idle) => t!("Idle"),
+        None => match fallback {
+            // Exact pending writeback is meaningful even when capture is no
+            // longer live. No terminal success may be inferred from it.
+            Some(RecordingState::Saving) => t!("Saving"),
+            Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
+            None => t!("Recording requires the active game and exclusive output"),
+            _ => t!("Unknown"),
+        },
+    }.to_owned()
+}
 
 pub(super) fn no_session(control:&RecordingControlSnapshot,authority:&RecordingSettingsAuthority,
     review_or_discard:bool)->bool {
@@ -205,6 +227,20 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::app::client_lifecycle::RecentRecordingState;
+
+    #[test]
+    fn w52_settings_recording_phase_follows_the_same_readback_as_the_retained_interval() {
+        use recording::{RecordingCapabilityReadback as R, RecordingReadbackPhase as P};
+        let coarse = RecordingState::Recording { started_unix_secs: 10, app_id: Some(2) };
+        let status = |phase| session_status(Some(R { phase, sealed_replay_ms: Some(29_999) }), Some(&coarse));
+        assert_eq!(status(P::Starting), t!("Waiting for the approved game stream"));
+        assert_eq!(status(P::Healthy { started_unix_secs: 10 }), t!("Recording"));
+        assert_eq!(status(P::Stopping), t!("Recording is busy"));
+        assert_eq!(status(P::Failed { reason: "Recording save cancelled" }), i18n::tr("Recording save cancelled"));
+        assert_eq!(status(P::Idle), t!("Idle"));
+        assert_eq!(session_status(None, Some(&coarse)), t!("Unknown"));
+        assert_eq!(session_status(None, Some(&RecordingState::Saving)), t!("Saving"));
+    }
 
     fn idle_control()->RecordingControlSnapshot {
         RecordingControlSnapshot{mode:RecordingMode::Off,state:None,reviewing:false,awaiting_return:false,
