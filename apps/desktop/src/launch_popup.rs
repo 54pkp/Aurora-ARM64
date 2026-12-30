@@ -69,6 +69,13 @@ impl RetryIdentity {
     fn current(self, owner: model::SteamId, epoch: u64) -> bool {
         self.owner != 0 && self.epoch != 0 && self.owner == owner && self.epoch == epoch
     }
+    fn superseded_by(self, popup: Option<&LaunchPopup>) -> bool {
+        // An old detached retry may finish while a new launch/failure stage
+        // owns the screen. Its receipt is still processed, not projected as
+        // a result of the new attempt or painted over that newer stage.
+        popup.is_some_and(|p| p.instance != self.instance)
+    }
+
     fn owns_turn(self, accepted: client::LaunchScope, actual: &client::LaunchScope) -> bool {
         self.current(actual.owner, actual.login_epoch) && self.app == actual.app_id
             && accepted.same_turn(actual)
@@ -327,9 +334,17 @@ impl LaunchProgress {
             Event::GameLaunching { app_id } => {
                 // Preparation alone emits GameLaunching too. It is not a
                 // window-confirming local route until an explicit mode arrives.
-                self.window_start = self.window_mode.take().filter(|b| b.app_id == *app_id);
+                if self.window_mode.is_some_and(|b|b.app_id==*app_id) {
+                    self.window_start=self.window_mode.take();
+                }else{
+                    self.window_start=self.window_start.filter(|b|b.app_id!=*app_id);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { self.detached_window_start=self.detached_window_mode.take().filter(|(b,_)|b.app_id==*app_id); }
+                if self.detached_window_mode.is_some_and(|(b,_)|b.app_id==*app_id) {
+                    self.detached_window_start=self.detached_window_mode.take();
+                }else{
+                    self.detached_window_start=self.detached_window_start.filter(|(b,_)|b.app_id!=*app_id);
+                }
             }
             Event::GameStarted { app_id } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -371,28 +386,32 @@ impl LaunchProgress {
                 };
             }
             Event::GameStopped { app_id } => {
-                if self.window_start.is_some_and(|b| b.app_id == *app_id) {
-                    self.window_start = None;
+                // A stop for a previous game must not consume an unrelated
+                // launch's explicit mode or verified-window witness.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if state.pending_launch_cancel_scope(*app_id).is_some() {
+                    return StartReceipt::Unmatched;
                 }
-                self.window_mode = None;
+                self.window_start = self.window_start.filter(|b| b.app_id != *app_id);
+                self.window_mode = self.window_mode.filter(|b| b.app_id != *app_id);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    self.detached_window_mode=None;
-                    if self.detached_window_start.is_some_and(|(b,_)|b.app_id==*app_id) {
-                        self.detached_window_start=None;
-                    }
+                    self.detached_window_mode = self.detached_window_mode.filter(|(b,_)| b.app_id != *app_id);
+                    self.detached_window_start = self.detached_window_start.filter(|(b,_)| b.app_id != *app_id);
                 }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::LaunchCancelled { app_id } => {
-                if self.window_start.is_some_and(|b| b.app_id == *app_id) {
-                    self.window_start = None;
+                // The legacy AppID-only acknowledgement cannot retire a newer
+                // live scoped preparation. The exact terminal already owns
+                // retirement in observe_scoped; unrelated targets stay intact.
+                if state.pending_launch_cancel_scope(*app_id).is_some() {
+                    return StartReceipt::Unmatched;
                 }
-                self.window_mode = None;
-                self.detached_window_mode=None;
-                if self.detached_window_start.is_some_and(|(b,_)|b.app_id==*app_id) {
-                    self.detached_window_start=None;
-                }
+                self.window_start = self.window_start.filter(|b| b.app_id != *app_id);
+                self.window_mode = self.window_mode.filter(|b| b.app_id != *app_id);
+                self.detached_window_mode = self.detached_window_mode.filter(|(b,_)| b.app_id != *app_id);
+                self.detached_window_start = self.detached_window_start.filter(|(b,_)| b.app_id != *app_id);
             }
             Event::LoggedIn { steam_id, account }
                 if state.online() && *steam_id == state.steam_id && account == &state.account
@@ -1403,7 +1422,7 @@ struct CancelArm(Option<(client::LaunchScope, u64, u64)>);
 impl CancelArm {
     fn sync(&mut self, scope: Option<client::LaunchScope>, frame: u64) -> Option<client::LaunchScope> {
         if let (Some((original, opened, last)), Some(current)) = (self.0.as_mut(), scope)
-            && original.same_turn(&current) && frame >= *last && frame - *last <= 1
+            && *original == current && frame >= *last && frame - *last <= 1
         {
             *last = frame;
             return (frame > *opened).then_some(*original);
@@ -1528,10 +1547,26 @@ fn native_launch_surface_owned(app: &SteamApp, ctx: &egui::Context) -> bool {
         && crate::bigpicture::handoff::focused(ctx) && !ctx.will_discard()
 }
 
+// A current actor turn may establish the visible popup, but another
+// same-game turn (including an old one during a new copy's admission)
+// cannot supply its stage, cancellation or foreground identity.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn progress_turn_for_popup(progress:&LaunchProgress,state:&client::State,p:&LaunchPopup)
+    -> (Option<client::LaunchScope>,bool) {
+    let bound=progress.scoped_popup.filter(|b|b.instance==p.instance);
+    let current=state.launch_scope.filter(|s|s.owner==state.steam_id
+        && s.login_epoch==state.launch_epoch);
+    let exact=current.filter(|s|bound.is_some_and(|b|
+        b.matches(s.owner,s.login_epoch,s.app_id,s.turn,p.instance)));
+    let superseded=bound.is_some()&&current.is_some()&&exact.is_none();
+    (exact,superseded)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool) -> Option<ProgressOwner> {
     let p = app.launch_popup.as_ref()?;
-    let valid = matches!(p.stage, Stage::Launching) && p.app_id != 0
+    let (launch,superseded)=progress_turn_for_popup(&app.launch_progress,&app.state,p);
+    let valid = matches!(p.stage, Stage::Launching) && p.app_id != 0 && !superseded
         && app.launch_progress.progress_modal_owner == Some(p.instance)
         && app.state.playing.is_none() && app.state.launching.is_none_or(|id| id == p.app_id);
     let higher = app.bigpicture.pin_modal_open() || app.bigpicture.is_lock_screen_active()
@@ -1540,12 +1575,10 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
         higher, valid, crate::bigpicture::handoff::focused(ctx)) {
         return None;
     }
-    let launch = app.state.launch_scope.filter(|s| s.owner == app.state.steam_id
-        && s.login_epoch == app.state.launch_epoch && s.app_id == p.app_id);
     let screen = ctx.content_rect();
     if !screen.is_finite() || !screen.is_positive() { return None; }
     let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
-    let preparation = app.launch_progress.for_app(p.app_id);
+    let preparation = if launch.is_some(){app.launch_progress.for_app(p.app_id)}else{Preparation::Pending};
     let preparation = if steam { steam_launch_preparation(preparation, p.app_id, app.state.playing) }
         else { preparation };
     let cancel_scope = p.native_cancel_scope(&app.launch_progress, &app.state);
@@ -1737,6 +1770,10 @@ pub(crate) fn retire_superseded_native_failure(popup: &mut Option<LaunchPopup>, 
     stale
 }
 
+fn launch_card_is_new(popup: Option<&LaunchPopup>, app_id: AppId, new_copy: bool) -> bool {
+    new_copy || !popup.is_some_and(|p| p.app_id == app_id && matches!(p.stage, Stage::Launching))
+}
+
 /// BP Play already issued the command. Do not launch twice or reset the focus/age
 /// of a pending card; desktop Library retains its old UI.
 pub(crate) fn on_library_launch_sent(
@@ -1745,7 +1782,17 @@ pub(crate) fn on_library_launch_sent(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let ticket = LIBRARY_COPY.with(|pending| pending.borrow_mut().take())
         .filter(|ticket| ticket.app_id() == app_id && !ticket.expired());
-    if big_picture && !popup.as_ref().is_some_and(|p| p.app_id == app_id && matches!(p.stage, Stage::Launching)) {
+    // A different accepted-to-channel selected-copy ticket is a new
+    // attempt even for the same AppId. It starts an unbound waiting card;
+    // only the actor can subsequently grant admission.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let new_copy = ticket.as_ref().is_some_and(|ticket| popup.as_ref().is_none_or(|p|
+        p.copy_pending.as_ref().map(|(old,_)|old)
+            .or_else(||p.copy_origin.as_ref().map(|(old,_)|old))
+            .is_none_or(|old| !old.same_attempt(ticket))));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let new_copy = false;
+    if big_picture && launch_card_is_new(popup.as_ref(), app_id, new_copy) {
         #[allow(unused_mut)]
         let mut new_popup = LaunchPopup::new(app_id, name.to_owned(), now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2620,7 +2667,8 @@ fn settle_copy_admission(app: &mut SteamApp, now: f64, applied: Option<client::L
     app.launch_progress.settle_detached_retries(app.launch_popup.as_ref(),&app.state);
     for n in std::mem::take(&mut app.launch_progress.retry_notices) {
         if !n.key.current(app.state.steam_id,app.state.launch_epoch)
-            || app.state.phase!=client::state::Phase::LoggedIn || app.state.account=="demo" { continue; }
+            || app.state.phase!=client::state::Phase::LoggedIn || app.state.account=="demo"
+            || n.key.superseded_by(app.launch_popup.as_ref()) { continue; }
         let text = match app.state.app_name(n.key.app) {
             Some(name) if n.text.is_empty() => name.to_owned(),
             Some(name) => format!("{name}\n{}",n.text),
@@ -3106,7 +3154,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         body_ui.set_width(body.width());
                         egui::ScrollArea::vertical().id_salt(visit).max_height(body.height())
                             .auto_shrink([false, false]).show(&mut body_ui, |ui| {
-                                if ready && owner && !keys.back && let Some((direction, page)) = keys.scroll {
+                                if ready && owner && continuous && !keys.back && let Some((direction, page)) = keys.scroll {
                                     let step = if page { body.height() * 0.85 } else { 42.0 * s };
                                     ui.scroll_with_delta(vec2(0.0, -f32::from(direction) * step));
                                 }
@@ -3541,9 +3589,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
-            let local = steam_launch_preparation(
-                app.launch_progress.for_app(p.app_id), p.app_id, app.state.playing,
-            ) == Preparation::Local;
+            let (scope,_)=progress_turn_for_popup(&app.launch_progress,&app.state,p);
+            let preparation=if scope.is_some(){app.launch_progress.for_app(p.app_id)}else{Preparation::Pending};
+            let local = steam_launch_preparation(preparation, p.app_id, app.state.playing) == Preparation::Local;
             let cancel_scope = if steam && local {
                 p.native_cancel_scope(&app.launch_progress, &app.state)
             } else { None };
@@ -3627,6 +3675,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let app_id = p.app_id;
     let instance = p.instance;
     let preparation = app.launch_progress.for_app(app_id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let preparation = if progress_turn_for_popup(&app.launch_progress,&app.state,p).0.is_some()
+        {preparation}else{Preparation::Pending};
     let screen = ctx.content_rect();
     let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
     let reduced_motion = crate::bigpicture::is_reduced_motion_ctx(ctx) || app.prefs.bigpicture_instant_menus;
@@ -4147,10 +4198,10 @@ impl SteamAbortClock {
         &self, launching: bool, preparation: Preparation, request: CancelRequest,
         scope: Option<client::LaunchScope>, now: f64,
     ) -> SteamLaunchAbort {
-        if matches!(request, CancelRequest::Sent(_)) {
-            SteamLaunchAbort::Waiting
-        } else if !launching || preparation != Preparation::Local {
+        if !launching || preparation != Preparation::Local {
             SteamLaunchAbort::CloseOnly
+        } else if matches!(request, CancelRequest::Sent(_)) {
+            SteamLaunchAbort::Waiting
         } else if let Some(scope) = scope {
             if self.remaining(scope, now).is_some_and(|remaining| remaining <= 0.0) {
                 SteamLaunchAbort::Enabled
@@ -4167,7 +4218,9 @@ impl SteamAbortClock {
 fn steam_launch_abort_presented(popup: &LaunchPopup, preparation: Preparation, now: f64, cancel_available: bool)
     -> SteamLaunchAbort {
     let probe = steam_launch_abort(popup, preparation, now);
-    if matches!(popup.cancel_request, CancelRequest::Sent(_)) {
+    if probe == SteamLaunchAbort::CloseOnly {
+        probe
+    } else if matches!(popup.cancel_request, CancelRequest::Sent(_)) {
         SteamLaunchAbort::Waiting
     } else if probe == SteamLaunchAbort::Enabled && !cancel_available {
         SteamLaunchAbort::Unavailable
@@ -4321,7 +4374,7 @@ fn steam_progress_feedback_layout(stage: egui::Rect, size: egui::Vec2, css_s: f3
 fn paint_steam_launch_stage(
     ctx: &egui::Context,
     popup: &LaunchPopup,
-    can_cancel: bool,
+    abort: SteamLaunchAbort,
     cancel_scope: Option<client::LaunchScope>,
     focused: bool,
     presentation: ProgressPresentation,
@@ -4350,8 +4403,11 @@ fn paint_steam_launch_stage(
     let abort_glyph = SteamGlyph::from_press(abort_press, family);
     let menu_label = i18n::steam_loc_or("#ActionButtonLabelMenu", t!("Menu"));
     let abort_label = i18n::steam_loc_or("#Button_AbortGame", "Abort Game");
-    let close_only = popup.cancel_unavailable && !can_cancel;
-    let action_label = if close_only { t!("Close") } else { abort_label.as_str() };
+    // One authoritative presentation feeds B, its actual label and pointer
+    // target. A noninterruptible stage offers Close, never Abort Game.
+    let footer_action = abort.back_action();
+    let action_label = if footer_action==Some(ProgressAction::Close) { t!("Close") }
+        else { abort_label.as_str() };
 
     let mut prompts = Vec::with_capacity(2);
     prompts.push(FooterPrompt {
@@ -4361,7 +4417,7 @@ fn paint_steam_launch_stage(
         flashed: false,
         hint_index: 0,
     });
-    if can_cancel || close_only {
+    if footer_action.is_some() {
         prompts.push(FooterPrompt {
             glyph: abort_glyph,
             label: action_label,
@@ -4399,7 +4455,10 @@ fn paint_steam_launch_stage(
                 let evidence = if preparing {
                     popup.shader_detail.as_deref().or(popup.preparation_detail.as_deref())
                 } else { None };
-                if let Some(text) = popup.cancel_request.feedback(popup.cancel_unavailable).or(evidence) {
+                let noninterruptible = (preparing && abort==SteamLaunchAbort::CloseOnly)
+                    .then(|| t!("Return to game details without cancelling the launch."));
+                if let Some(text) = popup.cancel_request.feedback(abort==SteamLaunchAbort::Unavailable)
+                    .or(evidence).or(noninterruptible) {
                     // Show only evidence owned by this card. Cancel feedback
                     // still wins; ordinary unproven stages remain spinner-only.
                     let width = (stage_rect.width() - 32.0 * css_s).max(1.0);
@@ -4415,7 +4474,7 @@ fn paint_steam_launch_stage(
                 // supplied children, which are absent here. Do not invent
                 // a label, phase or percentage without a specific live receipt.
                 let hit_rects = chrome::paint_footer_chrome(&p, footer_rect, &prompts, family, css_s, false);
-                if focused && (can_cancel || close_only) {
+                if focused && footer_action.is_some() {
                     if let Some((_, item_rect)) = hit_rects.iter().find(|(idx, _)| *idx == 1) {
                         let min_target = (44.0 * css_s).max(44.0);
                         let hit = egui::Rect::from_center_size(
@@ -4433,7 +4492,7 @@ fn paint_steam_launch_stage(
                                 )
                                 .clicked_by(Primary)
                         {
-                            action = Some(if close_only { ProgressAction::Close } else { ProgressAction::Cancel });
+                            action = footer_action;
                         }
                     }
                 }
@@ -4506,8 +4565,8 @@ fn progress_card_scaled_with_abort(
     let focused = crate::bigpicture::handoff::focused(ctx);
 
     if let Some(abort) = steam_abort {
-        return paint_steam_launch_stage(ctx, popup, abort.can_cancel() && cancel_allowed,
-            cancel_scope, focused, presentation);
+        let abort=if abort.can_cancel()&&!cancel_allowed{SteamLaunchAbort::Unavailable}else{abort};
+        return paint_steam_launch_stage(ctx, popup, abort, cancel_scope, focused, presentation);
     }
     let can_cancel = cancel_allowed && preparing && preparation == Preparation::Local;
 
@@ -4573,7 +4632,7 @@ fn progress_card_scaled_with_abort(
 fn send_native_popup_cancel(app: &mut SteamApp, instance: u64, original: client::LaunchScope,
     allow_observer_abort: bool, now: f64) -> Option<bool> {
     let popup=app.launch_popup.as_ref().filter(|p|p.instance==instance&&p.app_id==original.app_id)?;
-    if !popup.native_cancel_scope(&app.launch_progress, &app.state).is_some_and(|live| live.same_turn(&original)) {
+    if popup.native_cancel_scope(&app.launch_progress, &app.state) != Some(original) {
         return None;
     }
     let app_id = original.app_id;
@@ -4588,7 +4647,7 @@ fn send_native_popup_cancel(app: &mut SteamApp, instance: u64, original: client:
     }
     let abort = app.launch_progress.abort_ticket.as_ref().filter(|(binding, scope, ticket)|
         allow_observer_abort && app.state.playing.is_none()
-            && scope.same_turn(&original)
+            && *scope == original
             && Some(*binding) == app.launch_progress.window_start
             && binding.matches(&app.state, Some(popup))
             && ticket.matches(app_id, app.state.steam_id))
@@ -5131,7 +5190,7 @@ mod tests {
         let a = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 8, phase: P::Prepare };
         let mut arm = CancelArm::default();
         assert_eq!(arm.sync(Some(a), 40), None);
-        assert_eq!(arm.sync(Some(LaunchScope { phase: P::Cloud, ..a }), 41), Some(a));
+        assert_eq!(arm.sync(Some(LaunchScope { phase: P::Cloud, ..a }), 41), None);
         let b = LaunchScope { turn: 9, ..a };
         assert_eq!(arm.sync(Some(b), 42), None);
         assert_eq!(arm.sync(Some(b), 42), None); // same-frame second pass isn't new input
@@ -5255,6 +5314,37 @@ mod tests {
         assert!(fresh.fresh);
         assert_eq!(owned_progress_action(fresh, true, same_button, None), same_button);
         assert!(!fresh.pointer_release);
+    }
+
+    #[test]
+    fn w52_launch_reentry_ignores_the_old_turn_and_notice() {
+        let mut progress=LaunchProgress::default();
+        let mut state=client::State::default();
+        let old=LaunchPopup::new(42,"Synthetic".into(),1.0);
+        let fresh=LaunchPopup::new(42,"Synthetic".into(),1.0);
+        let first=client::LaunchScope{owner:7,login_epoch:11,app_id:42,turn:8,phase:client::LaunchPhase::Prepare};
+        let second=client::LaunchScope{turn:9,..first};
+        state.steam_id=7;
+        state.launch_epoch=11;
+        state.launch_scope=Some(first);
+        progress.scoped_popup=Some(ScopedPopup{owner:7,epoch:11,app:42,turn:8,instance:old.instance});
+        assert_eq!(progress_turn_for_popup(&progress,&state,&old),(Some(first),false));
+        assert_eq!(progress_turn_for_popup(&progress,&state,&fresh),(None,false));
+        assert!(!launch_card_is_new(Some(&old),42,false));
+        assert!(launch_card_is_new(Some(&old),42,true));
+        let old_notice=RetryIdentity{owner:7,epoch:11,app:42,attempt:1,instance:old.instance};
+        assert!(old_notice.superseded_by(Some(&fresh)));
+        assert!(!old_notice.superseded_by(None));
+        state.launch_scope=Some(second);
+        assert_eq!(progress_turn_for_popup(&progress,&state,&old),(None,true));
+        progress.scoped_popup=Some(ScopedPopup{owner:7,epoch:11,app:42,turn:9,instance:fresh.instance});
+        assert_eq!(progress_turn_for_popup(&progress,&state,&fresh),(Some(second),false));
+
+        let clock=SteamAbortClock::default();
+        let sent=CancelRequest::Sent(1.0);
+        assert_eq!(clock.presented(true,Preparation::Steam,sent,None,2.0),SteamLaunchAbort::CloseOnly);
+        assert_eq!(SteamLaunchAbort::CloseOnly.back_action(),Some(ProgressAction::Close));
+        assert_eq!(SteamLaunchAbort::Waiting.back_action(),None);
     }
 
     #[test]
@@ -6513,6 +6603,40 @@ mod tests {
     }
 
     #[test]
+    fn w52_long_failure_reflow_reentry_has_independent_read_and_return() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let long="Synthetic reason with explicit recovery guidance. ".repeat(30);
+        let mut focus=FailureFocus::default();
+        let detail=egui::Id::new(("synthetic-failure",42,1));
+        let first=focus.steam_read_visit(detail,10);
+        assert!(!focus.steam_read_input_continuous(10,true));
+        assert!(focus.steam_read_input_continuous(11,true));
+        for scale in [1.0,1.38,2.07] {
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(620.0,600.0));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|_|{
+                let width=(screen.width()-64.0*scale).max(1.0).min(540.0*scale);
+                let layout=steam_failure_layout(&ctx,screen,width,scale,scale,true,false,t!("Close"),
+                    "Synthetic",&long,Some(&long),&SteamModalPalette::steam_deck(),true);
+                let inner=layout.card.shrink(layout.pad);
+                let footer=egui::Rect::from_min_max(pos2(inner.left(),inner.bottom()-layout.footer_h),inner.max);
+                assert!(footer.top()>inner.top()+layout.gap);
+                assert!(layout.offers(FailureAction::Close));
+                let keys=failure_keys(&ctx,true,true,(1,true,1),false);
+                assert!(keys.scroll.is_some()&&!keys.accept&&keys.direction==0);
+                assert_eq!(focus.steam_read_visit(detail,12),first);
+                assert_eq!(focus.step_secondary(12,true,None,0,false,true),Some(FailureAction::Close));
+            });
+            out.textures_delta.clear();
+        }
+        let next=focus.steam_read_visit(detail.with("new instance"),13);
+        assert_ne!(next,first);
+        assert!(!focus.steam_read_input_continuous(13,true));
+        assert!(focus.steam_read_input_continuous(14,true));
+        assert_eq!(focus.selected,FailureAction::Close);
+    }
+
+    #[test]
     fn w51_failure_new_read_visit_consumes_first_back_but_next_back_is_immediate() {
         let mut focus = FailureFocus::default();
         let first = egui::Id::new("synthetic-failure");
@@ -6612,6 +6736,48 @@ mod tests {
             assert_eq!(handle_steam_launch_input(&ctx, CloseOnly, true, Some((0, false, true))), Some(ProgressAction::Close));
         });
         early.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_app_running_actual_footer_agrees_with_b_at_auto_and_150() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|data|data.insert_temp(egui::Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let theme=ui::Theme::default();
+        let mut popup=LaunchPopup::new(42,"Synthetic".into(),0.0);
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(1353.5,761.5));
+        let close=t!("Close");
+        let abort_label=i18n::steam_loc_or("#Button_AbortGame","Abort Game");
+        let mut now=0.0;
+        for scale in [1.0,1.38,2.07] {
+            for (abort,action) in [
+                (SteamLaunchAbort::Delayed,None),
+                (SteamLaunchAbort::Enabled,Some(ProgressAction::Cancel)),
+                (SteamLaunchAbort::Waiting,None),
+                (SteamLaunchAbort::Unavailable,Some(ProgressAction::Close)),
+                (SteamLaunchAbort::CloseOnly,Some(ProgressAction::Close)),
+            ] {
+                popup.cancel_request=if abort==SteamLaunchAbort::Waiting{CancelRequest::Sent(now)}else{CancelRequest::Idle};
+                let mut actual=None;
+                for _ in 0..2 {
+                    now+=0.1;
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|_|{
+                        assert_eq!(handle_steam_launch_input(&ctx,abort,true,Some((0,false,true))),action);
+                        assert_eq!(progress_card_scaled_with_abort(&ctx,&theme,&popup,Preparation::Local,
+                            Some(abort),(true,None),ProgressPresentation{scale,reduced_motion:true,
+                                focused_action:Some(ProgressAction::Close),glyph_family:GlyphFamily::SteamDeck,
+                                swap_face_ink:false}),None);
+                    });
+                    out.textures_delta.clear();
+                    actual=Some(out);
+                }
+                let (_,_,_,texts)=collect_shapes_and_texts(&actual.unwrap().shapes);
+                let has=|label:&str|texts.iter().any(|text|text.eq_ignore_ascii_case(label));
+                assert_eq!(has(close),action==Some(ProgressAction::Close));
+                assert_eq!(has(abort_label.as_str()),action==Some(ProgressAction::Cancel));
+            }
+        }
     }
 
     #[test]
