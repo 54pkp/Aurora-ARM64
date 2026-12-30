@@ -289,21 +289,16 @@ pub(crate) fn file_count_label(count: usize) -> String {
 }
 
 pub(crate) fn timestamp_label(unix: u64) -> String {
+    let lang = i18n::language();
+    timestamp_label_with_clock(unix, lang, BigPicture::launcher_clock_uses_24h())
+}
+
+fn timestamp_label_with_clock(unix: u64, lang: i18n::Lang, use_24h: bool) -> String {
     if unix == 0 {
-        "—".to_string()
+        "\u{2014}".to_string()
     } else {
-        // The compared versions can differ by seconds. Both timestamps are
-        // observed Unix/UTC values; do not silently present them as local time
-        // or round distinct versions down to the same minute.
-        let seconds = unix % 86_400;
-        let (h, m, sec) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
-        let time = if i18n::language().code() == "en" {
-            format!("{}:{m:02}:{sec:02} {}", if h % 12 == 0 { 12 } else { h % 12 },
-                if h < 12 { "AM" } else { "PM" })
-        } else {
-            format!("{h:02}:{m:02}:{sec:02}")
-        };
-        format!("{}, {time} UTC", ui::date(unix))
+        // The compared versions can differ by seconds. Don't present UTC as local.
+        ui::utc_timestamp(unix, lang, use_24h)
     }
 }
 
@@ -4307,6 +4302,25 @@ mod tests {
             assert!(!text.galley.elided, "timestamp must fit the measured value column");
             assert!(compare.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
         }
+    }
+
+    #[test]
+    fn m29l_cloud_timestamp_keeps_seconds_and_utc_in_both_clock_styles() {
+        let unix = 1_791_400_643;
+        for lang in i18n::Lang::ALL {
+            for use_24h in [false, true] {
+                assert_eq!(timestamp_label_with_clock(0, lang, use_24h), "\u{2014}");
+                let a = timestamp_label_with_clock(unix, lang, use_24h);
+                let b = timestamp_label_with_clock(unix + 1, lang, use_24h);
+                assert_ne!(a, b);
+                assert!(a.contains(":17:23") && a.ends_with(" UTC"));
+                assert!(b.contains(":17:24") && b.ends_with(" UTC"));
+            }
+        }
+        assert_eq!(
+            timestamp_label_with_clock(unix, i18n::Lang::SimplifiedChinese, false),
+            "2026年10月7日 下午7:17:23 UTC",
+        );
     }
 
     #[test]

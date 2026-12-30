@@ -1659,6 +1659,13 @@ fn steam_clock_preference() -> (SteamClockPreference, bool) {
     *steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl BigPicture {
+    /// Read the launcher hour cycle without changing the host clock or time zone.
+    pub(crate) fn launcher_clock_uses_24h() -> bool {
+        steam_clock_preference().0.use_24h
+    }
+}
+
 fn save_steam_clock_at(path: &std::path::Path, previous: SteamClockPreference, next: SteamClockPreference) -> bool {
     // Do not overwrite an unreadable/invalid file or a changed external value.
     if !steam_clock_storage_writable(path) || load_steam_clock(path).ok() != Some(previous) { return false; }

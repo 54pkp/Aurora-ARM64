@@ -11,27 +11,54 @@ pub mod widgets;
 
 pub use theme::{CustomFonts, Theme, WeightPreset, WidgetStyle, install_fonts, install_fonts_for_theme, install_fonts_with};
 
-use i18n::t;
+use i18n::{Lang, t};
+
+/// Format a display value to one decimal place in the current interface language.
+pub fn decimal_one(value: f64) -> String {
+    decimal_one_for_language(value, i18n::language())
+}
+
+fn decimal_one_for_language(value: f64, lang: Lang) -> String {
+    let text = format!("{value:.1}");
+    match lang {
+        Lang::French | Lang::Spanish | Lang::Russian => text.replace('.', ","),
+        Lang::English | Lang::SimplifiedChinese => text,
+    }
+}
 
 /// Format minutes as "12.5 hrs" / "45 min".
 pub fn playtime(minutes: u64) -> String {
+    playtime_for_language(minutes, i18n::language())
+}
+
+fn playtime_for_language(minutes: u64, lang: Lang) -> String {
     if minutes < 60 {
-        t!("{n} min", n = minutes)
+        i18n::trf_for_language(lang, "{n} min", &[("n", minutes.to_string())])
     } else {
-        t!("{n} hrs", n = format!("{:.1}", minutes as f64 / 60.0))
+        let hours = decimal_one_for_language(minutes as f64 / 60.0, lang);
+        i18n::trf_for_language(lang, "{n} hrs", &[("n", hours)])
     }
 }
 
 /// Format bytes as "12.3 GB".
 pub fn bytes(n: u64) -> String {
-    let units = [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")];
+    bytes_for_language(n, i18n::language())
+}
+
+fn bytes_for_language(n: u64, lang: Lang) -> String {
+    let units = [t!("B", @lang lang), t!("KB", @lang lang), t!("MB", @lang lang), t!("GB", @lang lang), t!("TB", @lang lang)];
     let mut v = n as f64;
     let mut i = 0;
     while v >= 1024.0 && i < units.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{n} {}", units[0]) } else { format!("{v:.1} {}", units[i]) }
+    let unit = units[i];
+    if i == 0 {
+        format!("{n} {unit}")
+    } else {
+        format!("{} {unit}", decimal_one_for_language(v, lang))
+    }
 }
 
 /// "3 days ago" style relative time from a unix timestamp.
@@ -51,17 +78,44 @@ pub fn ago(unix: u64) -> String {
     }
 }
 
-/// A wall-clock time (seconds since 1970 read as UTC) as a date and time,
-/// e.g. "13 Jan 2025, 7:17 AM" in English or "13 янв. 2025, 07:17" in Russian.
+/// A date and time interpreted as UTC, using the language's default hour cycle.
 pub fn date_time(unix: u64) -> String {
+    let lang = i18n::language();
+    date_time_for_language(unix, lang, lang != Lang::English, false)
+}
+
+/// A date and time interpreted as UTC, honoring the caller's clock preference.
+pub fn date_time_with_clock(unix: u64, use_24h: bool) -> String {
+    date_time_for_language(unix, i18n::language(), use_24h, false)
+}
+
+/// A compared version's UTC timestamp. Retain seconds and the explicit UTC label.
+pub fn utc_timestamp(unix: u64, lang: Lang, use_24h: bool) -> String {
+    format!("{} UTC", date_time_for_language(unix, lang, use_24h, true))
+}
+
+fn date_time_for_language(unix: u64, lang: Lang, use_24h: bool, include_seconds: bool) -> String {
     let s = unix % 86_400;
-    let (h, m) = (s / 3600, (s / 60) % 60);
-    let time = if i18n::language().code() == "en" {
-        format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+    let hour = s / 3600;
+    let minute = (s / 60) % 60;
+    let seconds = if include_seconds { format!(":{:02}", s % 60) } else { String::new() };
+    let time = if use_24h {
+        format!("{hour:02}:{minute:02}{seconds}")
     } else {
-        format!("{h:02}:{m:02}")
+        let marker = if hour < 12 { t!("AM", @lang lang) } else { t!("PM", @lang lang) };
+        let hour = (hour + 11) % 12 + 1;
+        if lang == Lang::SimplifiedChinese {
+            format!("{marker}{hour}:{minute:02}{seconds}")
+        } else {
+            format!("{hour}:{minute:02}{seconds} {marker}")
+        }
     };
-    format!("{}, {time}", date(unix))
+    let date = date_for_language(unix, lang);
+    if lang == Lang::SimplifiedChinese {
+        format!("{date} {time}")
+    } else {
+        format!("{date}, {time}")
+    }
 }
 
 /// A Unix timestamp as a Gregorian (year, month, day) in UTC.
@@ -82,16 +136,56 @@ pub fn calendar_date(unix: u64) -> (i64, u32, u32) {
 
 /// A unix time as a short date, e.g. "7 Oct 2026" (UTC, month names translated).
 pub fn date(unix: u64) -> String {
+    date_for_language(unix, i18n::language())
+}
+
+fn date_for_language(unix: u64, lang: Lang) -> String {
     let (y, m, d) = calendar_date(unix);
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
+    if lang == Lang::SimplifiedChinese {
         return format!("{y}年{m}月{d}日");
     }
-    let months = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
+    let months = [
+        t!("Jan", @lang lang), t!("Feb", @lang lang), t!("Mar", @lang lang),
+        t!("Apr", @lang lang), t!("May", @lang lang), t!("Jun", @lang lang),
+        t!("Jul", @lang lang), t!("Aug", @lang lang), t!("Sep", @lang lang),
+        t!("Oct", @lang lang), t!("Nov", @lang lang), t!("Dec", @lang lang),
+    ];
     format!("{d} {} {y}", months[(m - 1) as usize])
 }
 
 #[cfg(test)]
 mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn m29l_locale_clock_and_decimal_units_cover_all_supported_languages() {
+        let unix = 1_791_400_643; // 2026-10-07 19:17:23 UTC
+        let expected = [
+            (Lang::English, "7 Oct 2026, 7:17 PM", "7 Oct 2026, 19:17",
+                "7 Oct 2026, 7:17:23 PM UTC", "7 Oct 2026, 19:17:23 UTC", "1.5 hrs", "1.5 KB"),
+            (Lang::French, "7 oct. 2026, 7:17 PM", "7 oct. 2026, 19:17",
+                "7 oct. 2026, 7:17:23 PM UTC", "7 oct. 2026, 19:17:23 UTC", "1,5 h", "1,5 Ko"),
+            (Lang::Spanish, "7 oct 2026, 7:17 p. m.", "7 oct 2026, 19:17",
+                "7 oct 2026, 7:17:23 p. m. UTC", "7 oct 2026, 19:17:23 UTC", "1,5 h", "1,5 KB"),
+            (Lang::Russian, "7 окт. 2026, 7:17 ПП", "7 окт. 2026, 19:17",
+                "7 окт. 2026, 7:17:23 ПП UTC", "7 окт. 2026, 19:17:23 UTC", "1,5 ч", "1,5 КБ"),
+            (Lang::SimplifiedChinese, "2026年10月7日 下午7:17", "2026年10月7日 19:17",
+                "2026年10月7日 下午7:17:23 UTC", "2026年10月7日 19:17:23 UTC", "1.5 小时", "1.5 KB"),
+        ];
+        assert_eq!(expected.map(|row| row.0), Lang::ALL);
+        for (lang, date_12, date_24, stamp_12, stamp_24, playtime, bytes) in expected {
+            for (use_24h, date, stamp) in [(false, date_12, stamp_12), (true, date_24, stamp_24)] {
+                assert_eq!(date_time_for_language(unix, lang, use_24h, false), date);
+                assert_eq!(utc_timestamp(unix, lang, use_24h), stamp);
+                assert_eq!(playtime_for_language(90, lang), playtime);
+                assert_eq!(bytes_for_language(1536, lang), bytes);
+            }
+        }
+        assert_eq!(utc_timestamp(0, Lang::English, false), "1 Jan 1970, 12:00:00 AM UTC");
+        assert_eq!(utc_timestamp(43_200, Lang::English, false), "1 Jan 1970, 12:00:00 PM UTC");
+        assert_eq!(playtime_for_language(45, Lang::SimplifiedChinese), "45 分钟");
+        assert_eq!(bytes_for_language(1023, Lang::French), "1023 o");
+    }
     #[test]
     fn calendar_handles_epoch_leap_day_and_year_boundary() {
         assert_eq!(super::calendar_date(0), (1970, 1, 1));
