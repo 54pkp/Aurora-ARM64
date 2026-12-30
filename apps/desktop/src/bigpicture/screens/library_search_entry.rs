@@ -4386,7 +4386,9 @@ impl Entry {
                     SearchTab::Store => {
                         if let Some(text) = store_reason {
                             notice(ui, left, s, &mut y, text, false);
-                        } else if !query_empty && let Some(status) = store_rows.as_ref() {
+                        } else if query_empty {
+                            notice(ui, left, s, &mut y, t!("Type a game's name"), false);
+                        } else if let Some(status) = store_rows.as_ref() {
                             match status {
                                 Projection::Error(_) => {
                                     notice(ui, left, s, &mut y, t!("The store didn't load"), true);

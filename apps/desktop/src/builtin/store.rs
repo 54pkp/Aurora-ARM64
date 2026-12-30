@@ -539,6 +539,8 @@ enum FullTarget { App(AppId), Retry }
 
 #[derive(Clone)]
 struct FullPaint {
+    // Reflow invalidates previous-frame activation, not the AppID return anchor.
+    geometry: (u32, u32),
     visit: u64,
     frame: u64,
     targets: Vec<FullTarget>,
@@ -610,6 +612,23 @@ fn full_target_after_move(targets: &[FullTarget], focus: Option<FullTarget>,
         crate::bigpicture::focus::Dir::Down => i.map_or_else(|| targets.first().copied(), |i| targets.get((i+1).min(targets.len().saturating_sub(1))).copied()),
         _ => focus,
     }
+}
+
+// egui already maps logical points through the device scale. Apply the live
+// Big Picture UI preference once, not the physical pixels-per-point again.
+fn native_full_row_scale(native: bool, live_pct: Option<u8>) -> f32 {
+    if native { (f32::from(live_pct.unwrap_or(100)) / 100.0).clamp(1.0, 2.0) } else { 1.0 }
+}
+
+fn native_full_row_height(scale: f32) -> f32 { 84.0 * scale }
+
+#[test]
+fn m29c_embedded_full_row_tracks_logical_scale_once() {
+    for (pct, expected) in [(100, 84.0), (142, 119.28), (150, 126.0), (200, 168.0)] {
+        assert!((native_full_row_height(native_full_row_scale(true, Some(pct))) - expected).abs() < 0.01);
+        assert_eq!(native_full_row_height(native_full_row_scale(false, Some(pct))), 84.0);
+    }
+    assert_eq!(native_full_row_scale(true, None), 1.0);
 }
 
 fn full_confirm_target(previous: Option<&HashSet<FullTarget>>, target: FullTarget,
@@ -1721,6 +1740,15 @@ impl Store {
         self.front_data()
     }
 
+    /// Retry only a failed slot still owned by the current session and locale.
+    /// Dropping its destination cannot change a successful or in-flight read.
+    pub(crate) fn retry_front(&mut self, ctx: &Ctx) {
+        if ctx.state.online() && self.sync_locale(ctx) && matches!(self.front_data(), Some(Err(_))) {
+            self.front = None;
+            let _ = self.front_for(ctx);
+        }
+    }
+
     /// A fresh visit replaces any earlier native generation, even for the
     /// same text. One ranked response supplies both rows and any server total.
     pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
@@ -1873,6 +1901,10 @@ impl Store {
 
     /// AuroraDefault keeps the existing list-only lookup and visibility checks.
     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
+        if !ctx.state.online() {
+            self.tv_search = None;
+            return None;
+        }
         if !self.sync_locale(ctx) {
             return None;
         }
@@ -1885,6 +1917,16 @@ impl Store {
             Load::Loading => None,
             Load::Ready(items) => Some(Ok(items.clone())),
             Load::Failed(error) => Some(Err(error.clone())),
+        }
+    }
+
+    pub(crate) fn retry_search(&mut self, ctx: &Ctx, query: &str) {
+        if query.is_empty() || !ctx.state.online() || !self.sync_locale(ctx) { return; }
+        let failed = self.tv_search.as_ref().is_some_and(|(term, slot)|
+            term == query && matches!(&*slot.lock().unwrap(), Load::Failed(_)));
+        if failed {
+            self.tv_search = None;
+            let _ = self.search_for(ctx, query);
         }
     }
 
@@ -3571,8 +3613,11 @@ impl Store {
         targets.extend(rows.iter().map(|item| FullTarget::App(item.app_id)));
         let active = native.as_ref().is_some_and(|n| n.active && n.owner == key.owner && n.login == key.login)
             && ui.is_enabled() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+        let live_pct = ui.ctx().data(|d| d.get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct")));
+        let row_scale = native_full_row_scale(native.is_some(), live_pct);
+        let geometry = (row_scale.to_bits(), ui.available_width().to_bits());
         let stable = native.as_ref().zip(read.painted.as_ref()).is_some_and(|(n,paint)|
-            n.visit == paint.visit && paint.frame.checked_add(1) == Some(n.frame) && paint.targets == targets);
+            n.visit == paint.visit && paint.frame.checked_add(1) == Some(n.frame) && paint.geometry == geometry && paint.targets == targets);
         if !read.focus.is_some_and(|target| targets.contains(&target)) {
             read.focus = rows.first().map(|item| FullTarget::App(item.app_id)).or_else(|| targets.first().copied());
         }
@@ -3623,7 +3668,7 @@ impl Store {
         }
         for item in &rows {
             let target = FullTarget::App(item.app_id);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),84.0),Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(),native_full_row_height(row_scale)),Sense::hover());
             let id = ui.make_persistent_id(("store-full-search",read.generation,native.as_ref().map(|n|n.visit),item.app_id));
             let resp = ui.interact(rect,id,Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let focused = native.is_some() && read.focus == Some(target);
@@ -3644,7 +3689,7 @@ impl Store {
             ui.add_space(8.0);
         }
         read.painted = native.as_ref().filter(|_| active).map(|n| FullPaint {
-            visit:n.visit,frame:n.frame,targets,visible,
+            visit:n.visit,frame:n.frame,geometry,targets,visible,
         });
         if retry_clicked {
             self.full_search = None;
@@ -3690,14 +3735,20 @@ impl Store {
     fn paint_search_result_row(&self, ui: &mut Ui, t: &Theme, item: &Item, rect: Rect, resp: &egui::Response) {
         let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
         ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
-        let img = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(137.0, 64.0));
+        let scale = rect.height() / 84.0;
+        let image_w = (137.0 * scale).min(rect.width().max(0.0) * 0.36);
+        let image_h = image_w * (64.0 / 137.0);
+        let img = Rect::from_min_size(pos2(rect.left() + 10.0 * scale, rect.center().y - image_h * 0.5), vec2(image_w, image_h));
         w::image_or_skeleton(ui, t, img, &item.header, t.corner_small());
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(img.right() + 16.0, rect.top()), rect.max - vec2(16.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let right = (rect.right() - 16.0 * scale).max(rect.left());
+        let left = (img.right() + 16.0 * scale).min(right);
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()))).layout(Layout::left_to_right(Align::Center)));
+        c.set_clip_rect(ui.clip_rect().intersect(rect));
         c.vertical(|ui| {
-            ui.add_space(18.0);
-            ui.label(w::text_semibold(&item.name, 16.0, t.text));
+            ui.add_space(18.0 * scale);
+            ui.label(w::text_semibold(&item.name, 16.0 * scale, t.text));
             if item.windows {
-                ui.label(w::text(icons::WINDOWS, 13.0, t.text_faint));
+                ui.label(w::text(icons::WINDOWS, 13.0 * scale, t.text_faint));
             }
         });
         c.with_layout(Layout::right_to_left(Align::Center), |ui| {
