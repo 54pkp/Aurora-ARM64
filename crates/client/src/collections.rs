@@ -1336,7 +1336,7 @@ pub mod local {
 
     /// Transient facts from this owner's current, typed catalog. A shortcut
     /// does not inherit Steam metadata or installation proof from its number.
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     pub struct FacetFacts {
         pub categories: Vec<u32>,
         pub languages: Vec<String>,

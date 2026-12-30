@@ -7633,15 +7633,10 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
             f.app.local.installations.len()).hash(&mut h);
         for (account, dc) in &sources.dynamic { (account, &dc.id, &dc.name, &dc.games).hash(&mut h); }
         sources.collection_catalog.is_some().hash(&mut h);
-        if let Some(rows) = &sources.collection_catalog {
-            for row in rows {
-                (row.owner, &row.member, &row.title).hash(&mut h);
-                match row.route {
-                    super::collections::CollectionMemberRoute::Steam(id) => (0u8,id).hash(&mut h),
-                    super::collections::CollectionMemberRoute::Shortcut(id) => (1u8,id).hash(&mut h),
-                }
-            }
-        }
+        // A current rule can change membership without any title, AppID,
+        // length or catalogue revision change (async Deck/SteamOS/install
+        // evidence). Include the exact transient row facts and login.
+        sources.collection_catalog.hash(&mut h);
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
@@ -8003,14 +7998,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         collection_rev: _ } = sources;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
+    let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
     insert_authorized_static_collections(&mut collection_index, owner, steam_collections, &hidden);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
             let key = CollectionKey::LocalGroup { owner, id };
-            if let Some(catalog) = collection_catalog.as_ref() {
-                let Some(current) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog) else { continue; };
+            let current = collection_catalog.as_ref().and_then(|catalog|
+                bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog));
+            if let Some(current) = current {
                 let rows = current.rows;
                 let steam = rows.iter().filter_map(|r| match r.route {
                     super::collections::CollectionMemberRoute::Steam(app) => Some(app),
@@ -8021,6 +8018,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                     card.typed_missing = current.missing;
                 }
                 typed_groups.insert(key, rows);
+            } else if super::identity::viewer(&f.app.state) == Some(owner)
+                && f.app.state.launch_epoch != 0 && bp.steam_library_tab == LibraryTab::Collections
+                && bp.steam_library_collection.as_ref().is_some_and(|(active, _)| active == &key) {
+                // The stable Shelf identity still exists; current member
+                // evidence is not available yet. Keep only the exact drill
+                // header and a safe Back, never its cached members or count.
+                collection_index.insert(key, name, BTreeSet::new(), true);
+                local_drill_pending = true;
             } else if bp.steam_library_tab != LibraryTab::Collections {
                 // Other tab headers count groups, not unresolved members.
                 collection_index.insert(key, name, BTreeSet::new(), true);
@@ -8495,9 +8500,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             .then(super::remote_play::filter_notice_text),
         offline_library_empty: !f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed && active_tab != LibraryTab::NonSteam,
-        loading_library: f.app.state.online() && f.app.state.apps.is_none()
+        loading_library: local_drill_pending || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
-            && active_tab != LibraryTab::NonSteam,
+            && active_tab != LibraryTab::NonSteam),
     }
 }
 
@@ -8994,8 +8999,11 @@ pub(crate) fn apply_library_action(
                 &&f.app.request_store_os_resume(offer){ui.ctx().request_repaint();}
             return;
         }
-        LibraryAction::ScopedFilter{scope,change}=>{
-            if library_filter_scope(bp,f)!=Some(scope){return;}
+        LibraryAction::ScopedFilter{scope,collection,change}=>{
+            if library_filter_scope(bp,f)!=Some(scope)
+                || bp.steam_library_collection.as_ref().map(|(key,_)|key)!=collection.as_ref() {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { match *change {
                 LibraryAction::SaveDynamic { draft } => { dynamic_filter_editor::open(bp,ui,f,scope,draft);return; }
@@ -9054,6 +9062,16 @@ pub(crate) fn apply_library_action(
             let Some(group) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{group}",char::from(0u8)), &catalog) else { return; };
             let Some(row) = resolve_collection_member(owner, &member, &catalog) else { return; };
             if !group.rows.iter().any(|current| current.member == row.member && current.route == row.route) { return; }
+            // The saved rule alone does not prove visibility under the
+            // current Deck/SteamOS/search/hidden filters. Re-read the current
+            // model and immutable typed plan before allowing any detail hop.
+            let current = cached_library_model(bp, ui, f, false);
+            let focus = Id::unique(("bp-lib-mixed-catalog-card", &collection, &row.member));
+            if current.filter_scope.is_none() || current.filter_scope != library_filter_scope(bp,f)
+                || current.drilled_collection.as_ref().map(|(key,_)|key)!=Some(&collection)
+                || !current.typed_members.contains_visible_member(focus, &row.member, owner, row.route, &current.games, &current.shortcuts) {
+                bp.focus.pause_frame(); ui.ctx().request_repaint(); return;
+            }
             match row.route {
                 CollectionMemberRoute::Steam(id) => {
                     bp.steam_detail_tab = super::steam_ui::detail::DetailTab::Activity;
@@ -9132,7 +9150,10 @@ pub(crate) fn apply_library_action(
         LibraryAction::ToggleFilterDrawer => {
             let Some(scope)=library_filter_scope(bp,f) else{return;};
             bp.toggle_library_filter_drawer(f.now);
-            if let Some(drawer)=bp.library_filter_drawer.as_mut(){drawer.bind_scope(scope);}
+            if let Some(drawer)=bp.library_filter_drawer.as_mut(){
+                drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
+            }
         }
         LibraryAction::OpenSort | LibraryAction::LibraryOptions => {
             if bp.page() == Page::Tab(Tab::Library) && bp.should_route_start_to_page(&bp.page()) && !bp.library_search_open {
@@ -9142,6 +9163,7 @@ pub(crate) fn apply_library_action(
                     LibraryFilterDrawerState::sort_menu(f.now)
                 } else { LibraryFilterDrawerState::options_menu(f.now) };
                 drawer.bind_scope(scope);
+                drawer.bind_collection_scope(bp.steam_library_collection.as_ref().map(|(key,_)|key));
                 bp.library_filter_drawer=Some(drawer);
                 bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
             }

@@ -183,6 +183,22 @@ mod native {
         pub(crate) fn get(&self,id:&Id)->Option<&Member>{self.routes.get(id)}
         pub(crate) fn set_plan(&mut self,rows:Vec<Candidate<Member>>) {self.plan=Plan::build(rows);}
         pub(crate) fn len(&self)->usize{self.plan.rows.len()}
+        pub(crate) fn contains_visible_member(&self, focus: Id, member: &Member, owner: u64,
+            route: crate::bigpicture::collections::CollectionMemberRoute,
+            games: &[LibraryCapsuleItem], shortcuts: &[LibraryShortcutItem]) -> bool {
+            use crate::bigpicture::collections::CollectionMemberRoute;
+            let Some(row)=self.plan.by_focus(focus) else { return false; };
+            if row.key != *member || !member.valid(owner) { return false; }
+            match row.source {
+                Source::Steam(i) => games.get(i).is_some_and(|game|
+                    matches!(member, Member::Steam(id) if *id == game.app_id)
+                        && route == CollectionMemberRoute::Steam(game.app_id)),
+                Source::Shortcut(i) => shortcuts.get(i).is_some_and(|shortcut|
+                    matches!(member, Member::Shortcut {..}) && shortcut.owner == owner
+                        && !shortcut.needs_import && row.return_route == Some(shortcut.focus_id)
+                        && route == CollectionMemberRoute::Shortcut(shortcut.focus_id)),
+            }
+        }
         pub(crate) fn steam_target(&self, focus: Id, games: &[LibraryCapsuleItem]) -> Option<AppId> {
             let row = self.plan.by_focus(focus)?;
             let Source::Steam(i) = row.source else { return None; };

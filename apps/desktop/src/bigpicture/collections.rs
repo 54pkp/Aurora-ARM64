@@ -2981,7 +2981,7 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CollectionMemberRoute { Steam(AppId), Shortcut(Id) }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CollectionCatalogRow {
     pub(crate) owner: SteamId,
     pub(crate) member: Member,
@@ -4677,6 +4677,36 @@ mod tests {
         assert!(local.cancel());
         assert!(local.rule_editor.is_none());
         assert_eq!(local.reveal_group, Some(GroupReturn::Group(70)));
+    }
+
+    #[test]
+    fn w52_dynamic_collection_projection_stamp_tracks_same_identity_new_facts() {
+        use std::hash::{Hash, Hasher};
+        let row=|id| CollectionCatalogRow {owner:41,login:4,member:Member::Steam(id),
+            title:"same title".into(),route:CollectionMemberRoute::Steam(id),
+            facts:local::FacetFacts {deck_compat:Some(3),steamos_compat:Some(2),..Default::default()}};
+        let stamp=|rows:&[CollectionCatalogRow]| {
+            let mut h=std::collections::hash_map::DefaultHasher::new();
+            rows.hash(&mut h); h.finish()
+        };
+        let rule=local::FacetRule::new_library_compat(Default::default(),Default::default(),Default::default(),
+            local::FacetCompatibility {deck:local::FacetDeck::Verified,
+                steamos:local::FacetSteamOs::Compatible,..Default::default()}).unwrap();
+        let mut rows=vec![row(7),row(9)];
+        let before=stamp(&rows);
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(7),Member::Steam(9)].into());
+        rows[0].facts.deck_compat=Some(2);
+        assert_ne!(stamp(&rows),before);
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(9)].into());
+        let next=stamp(&rows);
+        rows[1].facts.steamos_compat=None;
+        assert_ne!(stamp(&rows),next);
+        assert!(project_catalog(41,&rule,&rows).unwrap().is_empty());
+        let hidden=stamp(&rows);
+        rows.remove(0); assert_ne!(stamp(&rows),hidden);
+        let login=stamp(&rows); rows[0].login=5; assert_ne!(stamp(&rows),login);
+        let owner=stamp(&rows); rows[0].owner=42; assert_ne!(stamp(&rows),owner);
+        assert_eq!(project_catalog(41,&rule,&rows),Err(Error::Account));
     }
 
     #[test]
