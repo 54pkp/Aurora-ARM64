@@ -400,6 +400,8 @@ pub struct SettingsState {
     section_initialized: bool,
     quick_chat_owned: bool,
     quick_chat_back_pending: bool,
+    // Only a weak cancellation route for the currently painted account-email review.
+    email_review_back: Option<notification_provider::notification_email::Back>,
     download_cap_editor: Option<downloads::DownloadCapEditor>,
     download_cap_back_pending: bool,
     download_cap_fenced_on: Option<(egui::ViewportId, u64)>,
@@ -1033,6 +1035,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         return true;
     }
     if account::consume_signout_review_back(bp) { return true; }
+    if notification_provider::notification_email::consume_back(bp) { return true; }
     if downloads::reserve_cap_back(bp) { return true; }
     if matches!(bp.page(), Page::Settings) {
         if system::cancel_pair_back(bp) { return true; }

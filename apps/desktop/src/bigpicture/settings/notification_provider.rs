@@ -11,6 +11,9 @@ use model::{FamilyRole, SteamId};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
+#[path = "notification_email.rs"]
+pub(in crate::bigpicture::settings) mod notification_email;
+
 const CHANNELS: [Delivery; 3] = [Delivery::Popup, Delivery::Mobile, Delivery::Feed];
 
 fn channel_name(channel: Delivery) -> &'static str {
@@ -468,6 +471,9 @@ fn mask_row(
 
 pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &egui::Context) {
     let title = t!("Account notification preferences");
+    // The account email visit owns its own watch and rows. Ordinary delivery
+    // loading, errors, family membership and its pending write cannot hide it.
+    if bp.is_steam_skin() { notification_email::append(rows,bp,f,ctx); }
     if !bp.is_steam_skin() {
         suspend_matrix_authority(ctx);
         rows.push(info(title, t!("Email, mobile and push notification preferences cannot be edited here.")));
@@ -505,7 +511,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
     let pending = view.pending.as_ref();
     let (current, snapshot) = match (&state, pending) {
         (PrefState::Ready(snap), None) if current_snapshot(snap, lease) => {
-            rows.push(info(title, view.notice.unwrap_or(t!("Email preferences are not edited here."))));
+            rows.push(info(title, view.notice.unwrap_or("")));
             (snap.preferences(), Some(snap))
         }
         (_, Some(pending)) => {
