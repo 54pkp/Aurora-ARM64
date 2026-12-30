@@ -1413,6 +1413,7 @@ mod extension_availability_tests {
                 _ => None,
             });
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(DOWNLOADS, 0.0);
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -1432,7 +1433,7 @@ mod extension_availability_tests {
                 assert_eq!(bp.page(), Page::Settings);
                 assert_eq!(bp.settings.section, DOWNLOADS);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(choice.is_none());
         }
         assert_eq!((settings.schedule_from, settings.schedule_to), (23, 6));
@@ -1677,6 +1678,7 @@ mod extension_availability_tests {
             order.iter().map(|id| (id.to_string(), caption.to_owned())).collect()
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
@@ -1713,7 +1715,7 @@ mod extension_availability_tests {
                     });
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             picked
         };
         let rows = ["41", final_id];
@@ -5346,6 +5348,7 @@ mod eject_view_tests {
             ("Expulsar unidad extraíble", "Mismo volumen", "Una aplicación todavía utiliza esta unidad extraíble. ".repeat(12), ["Cancelar", "Expulsar"]),
         ];
         let context = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&context);
         for (title, label, failure, buttons) in samples {
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -5384,7 +5387,7 @@ mod eject_view_tests {
                             }
                         },
                     );
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                 }
             }
         }
@@ -5425,6 +5428,7 @@ mod eject_view_tests {
         });
         bp.focus.current = Some(Id::unique("bp-set-eject-confirm"));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let ticket_id = Id::unique(EJECT_TICKET);
         ctx.data_mut(|d| {
             d.insert_temp(ticket_id, EjectReview {
@@ -5442,7 +5446,7 @@ mod eject_view_tests {
             }
             assert!(!bp.settings.eject_back_pending);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let exact = Id::unique(("bp-set-row", STORAGE, "fixture-right-eject"));
         assert_eq!(bp.focus.current, Some(exact));
         assert_eq!(bp.settings.last_focus, Some(exact));
@@ -6354,6 +6358,7 @@ mod volume_snapshot_tests {
     #[test]
     fn w38_default_install_drive_stale_menu_disables_confirm_and_returns_to_the_origin() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let row = Id::unique(("bp-set-row", STORAGE, DEFAULT_INSTALL_DRIVE_ROW));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.5);
@@ -6376,7 +6381,7 @@ mod volume_snapshot_tests {
                 let no_pick = bp.settings.listed_dropdown.draw(ui, ui.max_rect(), 1.0, &confirm, None).is_none();
                 result = Some((opened, stayed, closed, input_block, no_pick));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(result, Some((true, true, true, true, true)));
             assert!(!bp.settings.listed_dropdown.is_open());
             assert_eq!(bp.focus.current, Some(row));
@@ -7120,6 +7125,7 @@ mod volume_snapshot_tests {
         let now = Instant::now();
         let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.0);
@@ -7143,7 +7149,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     draw_cached_storage_details(&mut bp, ui, screen, 20.0, v, &roots, now);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let heading = output.shapes.iter().find_map(|entry| match &entry.shape {
                     egui::Shape::Text(text) if text.galley.job.text == t!("Library details") => Some(text),
                     _ => None,
@@ -7295,7 +7301,7 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     };
     // This headless gesture fixture still owns a renderer's texture lifetime
     // across frames (including the warm-up that uploads the font atlas).
-    let mut textures = std::collections::HashMap::<_, std::sync::Arc<egui::ColorImage>>::new();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut draw = |events| {
         let mut motion = 0.0;
         let mut clicked = false;
@@ -7306,32 +7312,17 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
                 clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
             },
         );
-        let sets = std::mem::take(&mut output.textures_delta.set);
-        let frees = std::mem::take(&mut output.textures_delta.free);
-        for (id, patches) in sets {
-            for patch in patches {
-                let egui::ImageData::Color(image) = patch.image;
-                if let Some([x, y]) = patch.pos {
-                    let target = std::sync::Arc::make_mut(textures.get_mut(&id).expect("patch before upload"));
-                    let [w, h] = image.size;
-                    assert!(w > 0 && x + w <= target.size[0] && y + h <= target.size[1]);
-                    for (row, src) in image.pixels.chunks_exact(w).enumerate() {
-                        let offset = (y + row) * target.size[0] + x;
-                        target.pixels[offset..offset + w].copy_from_slice(src);
-                    }
-                } else {
-                    textures.insert(id, image);
+        let frees = output.textures_delta.free.clone();
+        textures.with_frame(&mut output, |frame, output| {
+            for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(frame.image(mesh.texture_id).is_some(), "mesh used an unbound texture");
                 }
             }
-        }
-        for primitive in ctx.tessellate(output.shapes, output.pixels_per_point) {
-            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
-                assert!(textures.contains_key(&mesh.texture_id), "mesh used an unbound texture");
+            for &id in &frees {
+                assert!(frame.image(id).is_some(), "free before upload");
             }
-        }
-        for id in frees {
-            assert!(textures.remove(&id).is_some(), "free before upload");
-        }
+        });
         (motion, clicked)
     };
 
