@@ -18343,7 +18343,7 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
 #[cfg(test)]
 mod m29l_library_facets_tests {
     use super::*;
-    use super::super::shortcuts::{discover_library_imports, ImportOrigin, LibraryImportScope, LibraryImportTicket};
+    use crate::bigpicture::shortcuts::{discover_library_imports, ImportOrigin, LibraryImportScope, LibraryImportTicket};
 
     #[test]
     fn m29l_nonsteam_inline_query_live_cards_zero_hit_clear_reorder_and_fallback() {
