@@ -74,6 +74,19 @@ def require_underscan_workflow_isolated(workflow):
                  "tools/test_odin3_underscan_input.py"):
         require(text in sway.group(1) and text not in outside,
                 "experimental validation must remain dispatch-only: " + text)
+    # Pin the actual FULL Sway patch, not merely a valid historical prefix.
+    # The input suite independently verifies the old OWNER/INPUT/RELEASE
+    # byte prefixes plus the exact new GESTURES layer.
+    patch_hash = hashlib.sha256((PACK / "sway-1.12-underscan.patch").read_bytes()).hexdigest()
+    pin = f'            echo "{patch_hash}  $underscan_patch" | sha256sum -c -\n'
+    verify = '            patch --batch --forward --fuzz=0 --binary -p1 -d "sway-$SWAY_REV" < "$underscan_patch" | tee underscan-apply.log'
+    commands = [pin] + [f"            python3 -B tools/test_odin3_underscan_{name}.py\n"
+                        for name in ("scene", "owner", "input")] + [verify]
+    require(all(sway.group(1).count(cmd) == 1 and cmd not in outside for cmd in commands),
+            "full patch hash and all three actual offline suites must be dispatched once")
+    require([sway.group(1).index(cmd) for cmd in commands] ==
+            sorted(sway.group(1).index(cmd) for cmd in commands),
+            "full pin and offline suites must run before strict Sway apply")
     require("exit 0" in finish.group(1) and "INPUT_NOT_INTEGRATED" in finish.group(1),
             "no experimental Sway install/packaging or claim of integrated input")
     native = finish.group(1)
@@ -312,6 +325,13 @@ class UnderscanPatchTests(unittest.TestCase):
         self.assertIn(WLR_HASH,workflow)
         require_underscan_workflow_isolated(workflow)
         for old,new in (
+            (hashlib.sha256((PACK / "sway-1.12-underscan.patch").read_bytes()).hexdigest(),
+             "1171c0b3bcaa343e0c380517f4f22a4eea0b15c4960a9502a50e466789717174"),
+            ("            python3 -B tools/test_odin3_underscan_input.py\n",
+             "            # python3 -B tools/test_odin3_underscan_input.py\n"),
+            ("            python3 -B tools/test_odin3_underscan_input.py\n",
+             "            python3 -B tools/test_odin3_underscan_input.py\n"
+             "            python3 -B tools/test_odin3_underscan_input.py\n"),
             ("default: false", "default: true"),
             ("github.event_name == 'workflow_dispatch' && inputs.underscan_compile == true",
              "inputs.underscan_compile == true"),
