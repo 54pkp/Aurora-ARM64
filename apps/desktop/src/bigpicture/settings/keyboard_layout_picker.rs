@@ -136,20 +136,36 @@ impl LayoutValues {
         }
         changed
     }
-    fn commit(self, actual: &mut OskPreferences,
+    fn commit(&self, actual: &mut OskPreferences,
         save: impl FnOnce(&OskPreferences,&OskPreferences) -> std::io::Result<()>) -> std::io::Result<bool> {
         if *actual != self.before || self.next == self.before || self.next.enabled_languages.is_empty() {
             return Ok(false);
         }
         save(&self.before,&self.next)?;
-        *actual = self.next;
+        *actual = self.next.clone();
         Ok(true)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SaveNotice { Rejected, Review }
+
+impl SaveNotice {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Rejected => t!("Keyboard setting save could not be confirmed."),
+            Self::Review => t!("Keyboard settings changed. Review the layouts before confirming again."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveDisposition { Keep, Close, Saved }
+
 pub(super) struct LayoutDraft {
     scope: Scope,
     values: LayoutValues,
+    save_notice: Option<SaveNotice>,
     opened: u64,
     painted: Option<u64>,
     back: Option<u64>,
@@ -168,7 +184,7 @@ pub(super) struct LayoutDraft {
 
 impl LayoutDraft {
     fn new(scope: Scope, before: OskPreferences, opened: u64) -> Self {
-        Self { scope, values: LayoutValues::new(before), opened, painted: None, back: None,
+        Self { scope, values: LayoutValues::new(before), save_notice: None, opened, painted: None, back: None,
             focus: Focus::default(), geometry: SettingsPickerGeometry::default(), offset: 0.0,
             root_scroll:(0.0,0.0), last_items:Vec::new(), drag: None,
             presentation:None, snapshot_frame:None, presentation_contact:false,
@@ -186,12 +202,39 @@ impl LayoutDraft {
             && self.scope.visit == osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)
     }
 
+    fn retire_input(&mut self, frame: u64) {
+        self.snapshot_frame = Some(frame);
+        self.painted = None;
+        self.back = None;
+        self.drag = None;
+        self.focus.take_press();
+        self.focus.retire_drawer_pointer_for_repaint();
+    }
+
     fn refresh_snapshot(&mut self, frame: u64, actual: Option<&OskPreferences>) {
-        if actual.is_none_or(|actual| self.values.refresh(actual)) {
-            self.snapshot_frame = Some(frame);
-            self.painted = None;
-            self.back = None;
-            self.drag = None;
+        let Some(actual) = actual else { self.retire_input(frame); return; };
+        if self.values.refresh(actual) {
+            if self.save_notice.is_some() { self.save_notice = Some(SaveNotice::Review); }
+            self.retire_input(frame);
+        }
+    }
+
+    fn keep_with_notice(&mut self, frame: u64, notice: SaveNotice) -> SaveDisposition {
+        self.save_notice = Some(notice);
+        self.retire_input(frame);
+        SaveDisposition::Keep
+    }
+
+    fn finish_back(&mut self, frame: u64, actual: &mut OskPreferences,
+        save: impl FnOnce(&OskPreferences, &OskPreferences) -> std::io::Result<()>) -> SaveDisposition {
+        if *actual != self.values.before {
+            self.values.refresh(actual);
+            return self.keep_with_notice(frame, SaveNotice::Review);
+        }
+        match self.values.commit(actual, save) {
+            Ok(true) => SaveDisposition::Saved,
+            Ok(false) => SaveDisposition::Close,
+            Err(_) => self.keep_with_notice(frame, SaveNotice::Rejected),
         }
     }
 }
@@ -242,11 +285,11 @@ pub(super) fn capture(draft: &mut LayoutDraft, ctx: &egui::Context,
     let escape = ctx.input(|i| i.events.iter().any(|e| matches!(e,
         egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })));
     let back = escape || presses.iter().any(|&(p, repeat)| p == Press::B && !repeat);
+    result.raw_move = presses.iter().any(|&(p,_)| matches!(p, Press::Move(_)));
     if back {
         draft.request_back(ctx.cumulative_frame_nr());
         return result;
     }
-    result.raw_move = presses.iter().any(|&(p,_)| matches!(p, Press::Move(_)));
     for &(p, repeat) in presses {
         match p {
             Press::Move(dir @ (Dir::Up | Dir::Down)) => result.dir = Some(dir),
@@ -276,12 +319,22 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     let check = (26.0*s).min(width * 0.12);
     let font = FontId::proportional(21.0*s);
     let card_max = screen.height() * 0.90;
-    let title_room = (card_max * 0.4).min((card_max - 48.0*s).max(1.0)).max(1.0);
+    // Reserve a status band without stealing the minimum full real row.
+    let notice_room = if draft.save_notice.is_some() { (card_max * 0.22).min(48.0*s) } else { 0.0 };
+    let title_room = (card_max * 0.4).min((card_max - 48.0*s - notice_room).max(1.0)).max(1.0);
     let title = t!("Select Available Keyboards");
     let title_g = option_sheet::fitted_label(p, title, font.clone(), Color32::WHITE,
         (width-2.0*pad).max(1.0), (title_room-2.0*pad).max(1.0));
     let title_h = (title_g.size().y+2.0*pad).max(48.0*s).min(title_room);
-    let body_capacity = (card_max - title_h).max(1.0);
+    let notice = draft.save_notice.map(|notice| {
+        let ink = Color32::from_rgb(255, 211, 138);
+        let g = option_sheet::fitted_label(p, notice.message(), FontId::proportional(17.0*s),
+            ink, (width-2.0*pad).max(1.0), (notice_room-pad).max(1.0));
+        let h = (g.size().y+pad).min(notice_room);
+        (g, h, ink)
+    });
+    let notice_h = notice.as_ref().map_or(0.0, |(_, h, _)| *h);
+    let body_capacity = (card_max - title_h - notice_h).max(1.0);
     // Reserve the real scrollbar lane permanently so a contact on its edge
     // cannot toggle a language. Measure labels in the actual remaining width.
     let gutter = (6.0*s).max(3.0).min(width*0.08);
@@ -297,12 +350,17 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     }).collect();
     let total: f32 = rows.iter().map(|x|x.2).sum();
     let body_h = total.min(body_capacity);
-    let card = Rect::from_center_size(screen.center(), vec2(width,title_h+body_h));
-    let body = Rect::from_min_max(pos2(card.left(),card.top()+title_h),card.max);
+    let card = Rect::from_center_size(screen.center(), vec2(width,title_h+notice_h+body_h));
+    let body = Rect::from_min_max(pos2(card.left(),card.top()+title_h+notice_h),card.max);
     let _shell = primitives::sp_modal_shell(ui, screen, card, 1.0, None, s);
-    let title_band = Rect::from_min_max(card.min, pos2(card.right(),body.top()));
+    let title_bottom = card.top()+title_h;
+    let title_band = Rect::from_min_max(card.min, pos2(card.right(),title_bottom));
     let chrome = p.with_clip_rect(title_band);
     chrome.galley(pos2(card.left()+pad,card.top()+(title_h-title_g.size().y)*0.5),title_g,Color32::WHITE);
+    if let Some((g, h, ink)) = notice {
+        let band = Rect::from_min_max(pos2(card.left(),title_bottom),pos2(card.right(),body.top()));
+        p.with_clip_rect(band).galley(pos2(card.left()+pad,title_bottom+(h-g.size().y)*0.5),g,ink);
+    }
     let (wheel, pos, press_pos, pressed, down, released, contact) = ui.input(|i| {
         let pointer = &i.pointer;
         let wheel = if pointer.hover_pos().is_some_and(|pt|body.contains(pt)) { i.smooth_scroll_delta.y } else { 0.0 };
@@ -325,7 +383,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         primitives::sanitize_scale(scale), Some(s), contact);
     // Same BCP47 row does not imply the same touch surface: localized
     // wrapping can move its boundary without changing viewport or scale.
-    let presentation = rows.iter().fold(Id::new((title, title_h.to_bits())), |id, (item, g, h)|
+    let presentation = rows.iter().fold(Id::new((title, title_h.to_bits(), draft.save_notice, notice_h.to_bits())), |id, (item, g, h)|
         id.with((*item, g.job.text.as_str(), h.to_bits())));
     let changed = draft.presentation.replace(presentation).is_some_and(|old| old != presentation)
         || draft.snapshot_frame == Some(frame);
@@ -507,39 +565,145 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
     let ctx=ui.ctx();
     let valid=Scope::current(bp,f,ctx)==Some(draft.scope) && draft.visit_matches(bp,ctx)
         && ui.is_enabled();
-    let commit=if valid {
+    let frame=ctx.cumulative_frame_nr();
+    if valid {
         let current=published_prefs(bp,ctx);
         if ctx.current_pass_index() == 0 && !ctx.will_discard() {
-            draft.refresh_snapshot(ctx.cumulative_frame_nr(),current);
+            draft.refresh_snapshot(frame,current);
         }
-        // Paint the real rows even while publication is settling; neither
-        // an old input nor a memory-only snapshot may submit a write.
+        // A fresh, coherent, explicitly confirmed frame is the only save path.
+        // The draft stays out of the modal slot during the synchronous CAS;
+        // a failure returns that same draft, not a new sheet or a queued write.
         let close=draw_draft(&mut draft,ui,screen,f.s,input);
-        current.is_some() && close
-    } else { false };
-    if valid && !commit { bp.settings.listed_dropdown.keyboard_layout=Some(draft); return; }
-    // Retire before the save; no repeated B/touch can reach this transaction.
-    bp.settings.listed_dropdown.context=None;
-    bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
-    if valid {
+        if !close || published_prefs(bp,ctx).is_none() {
+            bp.settings.listed_dropdown.keyboard_layout=Some(draft);
+            return;
+        }
+        match draft.finish_back(frame,&mut bp.settings.osk_prefs,OskPreferences::save_layout_set_confirmed) {
+            SaveDisposition::Keep => {
+                bp.settings.listed_dropdown.keyboard_layout=Some(draft);
+                ctx.request_repaint();
+                return;
+            }
+            SaveDisposition::Saved => notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs),
+            SaveDisposition::Close => (),
+        }
         return_to_root(bp,draft.root_scroll);
     }
-    if commit {
-        let before=&draft.values.before;
-        if ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref()==Some(before) {
-            match draft.values.commit(&mut bp.settings.osk_prefs,OskPreferences::save_layout_set_confirmed) {
-                Ok(true)=>notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs),
-                Ok(false)=>(),
-                Err(_)=>f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
-            }
-        }
-    }
+    // Wrong owner/epoch/visit/focus retires without ever entering persistence.
+    bp.settings.listed_dropdown.context=None;
+    bp.settings.listed_dropdown.closed_frame=Some(frame);
     ctx.request_repaint();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m29d_failed_checklist_retains_draft_focus_scroll_and_retries_only_fresh_back() {
+        use OskInputLanguage::*;
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.,360.));
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        let mut actual=OskPreferences::default();
+        let before=actual.clone();
+        let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+        let mut draft=LayoutDraft::new(scope,actual.clone(),ctx.cumulative_frame_nr());
+        let root=opener().with(("keyboard-checklist",draft.opened));
+        draft.root_scroll=(27.,53.);
+        assert!(draft.values.choose(Item::Check(RuRu)));
+        let edited=draft.values.next.clone();
+        let mut now=0.;
+        let mut paint=|draft:&mut LayoutDraft, actual:&OskPreferences, scale:f32, presses:&[(Press,bool)]| {
+            now+=1./120.;
+            let mut close=false;
+            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),
+                ..Default::default()},|ui| {
+                let input=capture(draft,&ctx,presses);
+                draft.refresh_snapshot(ctx.cumulative_frame_nr(),Some(actual));
+                close=draw_draft(draft,ui,screen,scale,&input);
+            });
+            output.textures_delta.clear();
+            close
+        };
+        assert!(!paint(&mut draft,&actual,1.5,&[]));
+        assert!(!paint(&mut draft,&actual,1.5,&[]));
+        for _ in OskInputLanguage::ALL.into_iter().skip(1) {
+            assert!(!paint(&mut draft,&actual,1.5,&[(Press::Move(Dir::Down),false)]));
+            assert!(!paint(&mut draft,&actual,1.5,&[]));
+        }
+        let last=Item::Check(ElGr).id(root);
+        assert_eq!(draft.focus.current,Some(last));
+        let offset=draft.offset;
+        assert!(offset>0.);
+        assert!(!paint(&mut draft,&actual,1.5,&[(Press::B,false),(Press::Move(Dir::Up),false)]));
+        assert!(paint(&mut draft,&actual,1.5,&[(Press::B,false)]));
+        let mut calls=0;
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut actual,|old,next| {
+            calls+=1;
+            assert_eq!(old,&before);
+            assert_eq!(next,&edited);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }),SaveDisposition::Keep);
+        assert_eq!(actual,before);
+        assert_eq!(draft.values.next,edited);
+        assert_eq!(draft.save_notice,Some(SaveNotice::Rejected));
+        assert_eq!(draft.focus.current,Some(last));
+        assert_eq!(draft.offset,offset);
+        assert_eq!(draft.root_scroll,(27.,53.));
+
+        assert!(!paint(&mut draft,&actual,1.5,&[(Press::B,true)]));
+        assert!(!paint(&mut draft,&actual,1.42,&[(Press::B,false)])); // resized geometry can't save
+        assert_eq!(draft.focus.current,Some(last));
+        assert!(draft.offset>0.);
+        assert!(draft.visible_rows.iter().any(|(item,rect)|item.id(root)==last && screen.contains_rect(*rect)));
+        assert!(paint(&mut draft,&actual,1.42,&[(Press::B,false)]));
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut actual,|old,next|{
+            calls+=1;
+            assert_eq!(old,&before);
+            assert_eq!(next,&edited);
+            Ok(())
+        }),SaveDisposition::Saved);
+        assert_eq!(calls,2);
+        assert_eq!(actual,edited);
+        return_to_root(&mut bp,draft.root_scroll);
+        assert_eq!(bp.focus.current,Some(opener()));
+        let scroll=bp.scroller("rows");
+        assert_eq!((scroll.pos,scroll.target),(27.,53.));
+    }
+
+    #[test]
+    fn m29d_rejected_checklist_rebases_publication_without_replaying_back() {
+        use OskInputLanguage::*;
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        let mut actual=OskPreferences::default();
+        let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+        let mut draft=LayoutDraft::new(scope,actual.clone(),0);
+        assert!(draft.values.choose(Item::Check(RuRu)));
+        assert_eq!(draft.finish_back(2,&mut actual,|_,_|Err(std::io::ErrorKind::WouldBlock.into())),
+            SaveDisposition::Keep);
+        draft.painted=Some(2);
+        draft.request_back(3);
+        actual.enabled_languages.insert(0,FrFrAzerty);
+        actual.current_layout=Some(FrFrAzerty);
+        actual.scale_pct=125;
+        draft.refresh_snapshot(3,Some(&actual));
+        assert_eq!(draft.save_notice,Some(SaveNotice::Review));
+        assert!(!safe_back(&mut draft,3,true));
+        assert_eq!(draft.values.before,actual);
+        assert_eq!(draft.values.next.enabled_languages.first(),Some(&FrFrAzerty));
+        assert!(draft.values.next.enabled_languages.contains(&RuRu));
+        assert_eq!(draft.values.next.current_layout,Some(FrFrAzerty));
+        assert_eq!(draft.values.next.scale_pct,125);
+        assert!(draft.visit_matches(&bp,&ctx));
+        bp.open_settings_at(KEYBOARD,1.);
+        assert!(!draft.visit_matches(&bp,&ctx));
+    }
+
     #[test]
     fn w52_layout_checklist_one_save_after_multiple_edits_and_last_guard() {
         use OskInputLanguage::*;
