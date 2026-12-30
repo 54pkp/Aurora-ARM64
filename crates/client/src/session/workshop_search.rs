@@ -13,7 +13,7 @@ use std::sync::Weak;
 
 // The existing desktop native catalog uses the high-bit namespace for
 // WorkshopResults. Origin is the caller enum, not inferred from this number.
-const NATIVE_REQUEST_BIT: u64 = 1 << 63;
+pub(super) const NATIVE_REQUEST_BIT: u64 = 1 << 63;
 
 pub(super) fn selected(caller: WorkshopQueryCaller, query_type: u32, search: &str) -> bool {
     matches!(caller, WorkshopQueryCaller::Native)
