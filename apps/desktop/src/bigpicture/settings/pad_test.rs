@@ -1854,6 +1854,9 @@ fn probe_label(label: String, count: u32, interval_ms: Option<u128>) -> String {
 #[derive(Clone, Default, PartialEq)]
 struct View {
     live: Option<LiveInput>,
+    // Preserve per-axis validity before making the rounded UI snapshot.
+    // This is display-only, not authority for a device or a calibration write.
+    analog: Option<[details::Side; 2]>,
     // A reader may follow only the same proven composite and interface, never a
     // USB/Bluetooth look-alike. Transport, live endpoint and receipts are per epoch.
     bound: Option<Arc<Device>>,
@@ -1953,6 +1956,11 @@ fn probe_ready(read_only: bool, leaving: bool, endpoint: bool, enabled: bool,
 }
 
 impl View {
+    fn clear_input_display(&mut self) {
+        self.live = None;
+        self.analog = None;
+    }
+
     // Called on the UI copy. Never grant a rounded value a new timestamp or
     // alter the callback's watermark just because the screen repainted.
     fn refresh_motion_display(&mut self, now: Instant) -> Option<Duration> {
@@ -2010,7 +2018,7 @@ impl View {
         // A quiet-looking gap is not an observed release. Retain the
         // selected visit and already accepted exit, but no test history or
         // physical hold may cross the gap.
-        self.live = None;
+        self.clear_input_display();
         self.seen = Buttons::default();
         self.opening = None;
         self.armed.clear();
@@ -2034,7 +2042,7 @@ impl View {
     }
 
     fn forget_button_feedback(&mut self) {
-        self.live = None;
+        self.clear_input_display();
         self.seen = Buttons::default();
         self.opening = None;
         self.armed.clear();
@@ -2091,7 +2099,7 @@ impl View {
         self.retire_probe();
         self.details = None;
         self.bound = None;
-        self.live = None;
+        self.clear_input_display();
         self.wizard_input_observed_at = None;
         if self.button_test_root() { self.forget_button_feedback(); }
         self.transport = None;
@@ -2239,6 +2247,7 @@ impl View {
                 self.wizard_input_observed_at = Some(now);
             }
             if button_test { self.button_input_observed_at = Some(now); }
+            self.analog = Some(details::Side::pair_from_live(&pad.live));
             self.live = Some(visible(&pad.live));
             self.stale = false;
         } else if !chosen_id.is_empty()
@@ -2275,7 +2284,7 @@ impl View {
             self.transport = None;
             self.has_rumble = false;
             self.retire_probe();
-            self.live = None;
+            self.clear_input_display();
             if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
             if wizard_attempt_lost { self.motion_capture.retire(MotionFailure::Lost); }
             else { self.motion_capture.stop(); }
@@ -3379,7 +3388,7 @@ fn input_test_at_with_clock(
         } else {
             // Do not invent a neutral sample or retain an illuminated key
             // when the native reader has ceased publishing.
-            view.live = None;
+            view.clear_input_display();
             view.seen = Buttons::default();
             view.opening = None;
         }
@@ -3693,6 +3702,7 @@ fn example() -> Test {
         ..Default::default()
     };
     let view = View {
+        analog: Some(details::Side::pair_from_live(&input)),
         live: Some(input),
         seen: Buttons(0x41001 | 0x4208),
         ..Default::default()

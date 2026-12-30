@@ -333,7 +333,20 @@ impl NativeShelfRead {
 /// provider's literal paid label (ambiguous currency symbols are not guessed),
 /// never turn absent/contradictory pricing into Free or a detached promotion.
 pub(crate) fn native_query_offer(it: &QueryItem) -> Option<(String, u8)> {
+    native_query_offer_at(it, offer_clock())
+}
+
+fn offer_clock() -> Option<std::time::Duration> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+}
+
+fn native_query_offer_at(it: &QueryItem, now: Option<std::time::Duration>) -> Option<(String, u8)> {
     let price = &it.price;
+    // A lapsed quote cannot certify either the old net amount or a regular
+    // price. Even a timed zero-price promotion becomes unknown, not Free.
+    if it.discount_ends != 0 && now.is_none_or(|now| now.as_secs() >= it.discount_ends) {
+        return None;
+    }
     if it.coming_soon || price.discount > 100
         || price.final_.is_some_and(|n| i64::try_from(n).is_err()) { return None; }
     let formatted = it.formatted_price.as_deref().map(str::trim).filter(|text| !text.is_empty());
@@ -373,12 +386,13 @@ pub(crate) fn native_query_offer(it: &QueryItem) -> Option<(String, u8)> {
 
 // Even a source-side surprise must not show a non-discounted "Special" or
 // a paid price that doesn't prove the current currency and ceiling.
-fn native_shelf_item_allowed(item:&QueryItem,kind:NativeShelf,limit:Option<u32>,currency:Option<&str>)->bool {
+fn native_shelf_item_allowed(item:&QueryItem,kind:NativeShelf,limit:Option<u32>,
+    currency:Option<&str>,offer:Option<&(String,u8)>)->bool {
     if item.app_id==0 || (kind==NativeShelf::Specials
-        && !native_query_offer(item).is_some_and(|(_, discount)| discount > 0))
+        && !offer.is_some_and(|(_, discount)| *discount > 0))
         || (kind==NativeShelf::ComingSoon && !item.coming_soon) {return false;}
     let Some(max)=limit else {return true;};
-    if native_query_offer(item).is_none() {return false;}
+    if offer.is_none() {return false;}
     let Some(code)=currency else {return false;};
     if item.coming_soon {return false;}
     if item.is_free {return item.price.final_.is_none_or(|n|n==0);}
@@ -456,6 +470,8 @@ impl Store {
         let previous=page>0;
         let next=read.next_cursor().is_some();
         let result=read.result();
+        let now=offer_clock();
+        let mut next_expiry: Option<std::time::Duration>=None;
         let status=match result {
             None=>NativeShelfStatus::Loading,
             Some(Err(_))=>NativeShelfStatus::Failed,
@@ -464,7 +480,9 @@ impl Store {
                 let mut seen=std::collections::HashSet::new();
                 let mut items=Vec::new();
                 for item in &result.0 {
-                    if !native_shelf_item_allowed(item,kind,limit,currency) || !seen.insert(item.app_id){continue;}
+                    let offer=native_query_offer_at(item,now);
+                    if !native_shelf_item_allowed(item,kind,limit,currency,offer.as_ref())
+                        || !seen.insert(item.app_id) {continue;}
                     let visibility=if allow_start {self.safe(item.app_id)}
                         else if self.allowed.contains(&item.app_id) || self.hidden.is_empty(){Some(true)}
                         else {self.ratings.lock().unwrap().get(&item.app_id)
@@ -472,7 +490,13 @@ impl Store {
                     match visibility {
                         Some(true)=>{
                             let card=super::query_card(item.clone());
-                            let (price_label, discount) = native_query_offer(item).map_or_else(
+                            if offer.is_some() && item.discount_ends != 0
+                                && let Some(delay)=now.and_then(|now|
+                                    std::time::Duration::from_secs(item.discount_ends).checked_sub(now))
+                            {
+                                next_expiry=Some(next_expiry.map_or(delay,|old|old.min(delay)));
+                            }
+                            let (price_label, discount) = offer.map_or_else(
                                 || (item.coming_soon.then(|| t!("Coming soon").to_owned()), None),
                                 |(label, discount)| (Some(label), Some(discount)));
                             items.push(NativeShelfCard {item:card,price_label,discount});
@@ -485,6 +509,11 @@ impl Store {
                 NativeShelfStatus::Ready{items,checking,total:result.1.total}
             }
         };
+        if allow_start && let Some(delay)=next_expiry {
+            // Refresh paint only; the original slot and cursor continue to
+            // own the query. Bound very distant source times for the UI clock.
+            self.egui.request_repaint_after(delay.min(std::time::Duration::from_secs(86_400)));
+        }
         Some(NativeShelfPage {stamp,page,limit,currency,previous,next,status})
     }
 
@@ -496,8 +525,11 @@ impl Store {
         if scope!=stamp.scope || read.stamp()!=*stamp || stamp.request==0 {return false;}
         if let NativeShelfAction::Open(id)=action {
             let currency=read.scope.price.as_ref().map(BrowsePriceScope::code);
+            let now=offer_clock();
             let accepted=read.result().and_then(Result::ok).is_some_and(|r|
-                r.0.iter().any(|item|item.app_id==id && native_shelf_item_allowed(item,read.kind,read.limit,currency)));
+                r.0.iter().filter(|item|item.app_id==id).any(|item|
+                    native_shelf_item_allowed(item,read.kind,read.limit,currency,
+                        native_query_offer_at(item,now).as_ref())));
             return accepted && self.safe(id)==Some(true);
         }
         let read=self.native_shelf.as_mut().expect("validated native shelf");
@@ -2380,13 +2412,44 @@ mod tests {
         assert_eq!(super::native_query_offer(&it),Some((store::Price::format(499,"EUR"),20)));
         it.coming_soon=true;
         assert!(super::native_query_offer(&it).is_none());
-        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,None,None));
+        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,None,None,
+            super::native_query_offer(&it).as_ref()));
         it.coming_soon=false;
-        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("USD")));
+        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("USD"),
+            super::native_query_offer(&it).as_ref()));
         it.package_id=Some(91);
-        assert!(super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("EUR")));
+        assert!(super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("EUR"),
+            super::native_query_offer(&it).as_ref()));
         it.is_free=true;it.price.final_=None;it.price.discount=0;
         assert_eq!(super::native_query_offer(&it),Some((i18n::t!("Free").to_owned(),0)));
+    }
+
+    #[test]
+    fn store_query_sale_deadline_retires_amount_discount_and_specials_together() {
+        use super::{NativeShelf,native_query_offer_at,native_shelf_item_allowed};
+        use std::time::Duration;
+
+        for (net, discount) in [(499, 50), (0, 100)] {
+            let mut item=sample_query_item();
+            item.price=store::Price {initial:Some(999),final_:Some(net),discount,currency:"USD".into()};
+            item.package_id=Some(42);
+            item.discount_ends=120;
+            for (now, eligible) in [(None,false),
+                (Some(Duration::from_millis(119_999)),true),
+                (Some(Duration::from_secs(120)),false),
+                (Some(Duration::from_secs(121)),false)]
+            {
+                let offer=native_query_offer_at(&item,now);
+                assert_eq!(offer.as_ref().map(|(_, d)|*d),eligible.then_some(discount));
+                assert_eq!(native_shelf_item_allowed(&item,NativeShelf::Specials,None,None,offer.as_ref()),eligible);
+                assert_eq!(native_shelf_item_allowed(&item,NativeShelf::TopSellers,Some(500),Some("USD"),offer.as_ref()),eligible);
+                assert!(native_shelf_item_allowed(&item,NativeShelf::TopSellers,None,None,offer.as_ref()),
+                    "an unpriced catalog item still has an ordinary detail route");
+            }
+            item.discount_ends=0;
+            assert_eq!(native_query_offer_at(&item,None).map(|(_,d)|d),Some(discount),
+                "an omitted deadline does not invent one");
+        }
     }
 
     #[test]

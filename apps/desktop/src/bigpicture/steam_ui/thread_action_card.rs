@@ -16,6 +16,8 @@ pub(in crate::bigpicture) struct Editor {
     input: Option<(u64, osk::OskInput)>,
     opened: u64,
     target: Id,
+    // Local to this exact editor. Retained across keyboard reflow, not visits.
+    scroll_y: f32,
 }
 
 #[derive(Default)]
@@ -44,6 +46,26 @@ fn reply_review_allowed(
     unchanged: bool, physical_edit: bool,
 ) -> bool {
     submitted && single && !composing_before && !composing_after && unchanged && !physical_edit
+}
+
+// A hidden or stale field from the other layout cannot own a review edge.
+fn reply_field_painted(detail: bool, home_painted: bool, detail_painted: bool) -> bool {
+    if detail { detail_painted } else { home_painted }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_detail_reply_candidate_review_requires_its_own_later_edge() {
+    for detail in [false, true] {
+        for home in [false, true] {
+            for detail_field in [false, true] {
+                let painted = reply_field_painted(detail, home, detail_field);
+                let active_layout_painted = matches!((detail,home,detail_field), (false,true,_) | (true,_,true));
+                assert_eq!(painted && reply_review_allowed(true,true,false,false,true,false), active_layout_painted);
+                assert!(!(painted && reply_review_allowed(true,true,false,false,true,true)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -106,7 +128,7 @@ impl Actions {
         let target = scope.with(("thread-local-reply", self.revision));
         keyboard.bind_activity_cursor(target, &self.draft, self.cursor);
         keyboard.discard_presses();
-        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target });
+        self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target, scroll_y: 0.0 });
     }
     pub(in crate::bigpicture) fn route_editor(&mut self, ctx: &Context, presses: &mut Vec<(Press, bool)>) {
         let Some(editor) = self.editor.as_mut() else { return; };
@@ -154,7 +176,9 @@ impl Actions {
             return;
         }
         let input = ed.input.take().filter(|(n, _)| *n == frame).map(|(_, e)| e);
-        let owned = stable && frame > ed.opened && input.is_some() && ed.keyboard.accepts_input(ctx);
+        let presented = ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99;
+        let owned = stable && presented && frame > ed.opened && input.is_some()
+            && ed.keyboard.accepts_input(ctx);
         let input = input.unwrap_or_default();
         let before = self.draft.clone();
         let before_edit = ed.keyboard.activity_cursor(ed.target,&self.draft);
@@ -162,8 +186,13 @@ impl Actions {
         // or accept a delayed provider reply. Physical Text/IME uses the local
         // editor only. A Paste event has no current scoped provider proof here.
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
-        if owned && !input.back && !input.toggle {
+        if owned {
+            // Even on Back, let the IME owner see the frame before stripping
+            // text. A coalesced preedit/cancel belongs to the composition,
+            // not the editor below it. The overlay owns that cancellation.
             ed.keyboard.route_activity_ime(ctx,ed.target);
+        }
+        if owned && !input.back && !input.toggle {
             osk::edit_template_search_physical(&mut ed.keyboard, &mut self.draft, ctx,
                 i18n::language() == i18n::Lang::SimplifiedChinese);
         } else {
@@ -171,11 +200,11 @@ impl Actions {
         }
         let p=ui.painter().with_clip_rect(bounds);
         p.rect_filled(bounds, 0.0, Color32::from_rgb(21,28,38));
-        // Preserve Home's real scalar caret and selection; Detail draws the
-        // same selection painter from the actual current keyboard afterward.
+        // Home retains its field geometry. Detail uses the actual painted
+        // keyboard and a wrapped galley after applying this frame's edits.
         if let Some((field,inner)) = home_field {
             p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-            if stable { ed.keyboard.observe_activity_selection(ctx,ed.target); }
+            if stable && presented { ed.keyboard.observe_activity_selection(ctx,ed.target); }
             osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font(18.0*f.s),&f.t,
                 f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
         }
@@ -191,13 +220,8 @@ impl Actions {
         // field that can change the auto-dock decision on the next pass.
         let detail_field = detail.then(|| osk::painted_keyboard_rect(ctx))
             .flatten().and_then(|keyboard| super::activity_compose_rects(bounds, keyboard, f.s, false));
-        if let Some((field, inner, _)) = detail_field {
-            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
-            if stable && ui.is_visible() && ui.is_enabled() && bounds.contains_rect(inner) {
-                ed.keyboard.observe_activity_selection(ctx,ed.target);
-            }
-            osk::paint_single_line_selection(&p,inner,&self.draft,t!("Reply"),w::font((18.0*f.s).min(inner.height()*0.76)),&f.t,
-                f.now,true,ed.keyboard.caret,ed.keyboard.activity_selection_range(&self.draft));
+        if stable && presented && detail_field.is_some_and(|(_, inner, _)| bounds.contains_rect(inner)) {
+            ed.keyboard.observe_activity_selection(ctx,ed.target);
         }
         let single=ops.len()==1;
         let mut close=false;
@@ -206,9 +230,9 @@ impl Actions {
             for op in ops {
                 let out=osk::apply_overlay_action(&mut ed.keyboard,&mut self.draft,op,Some(LIMIT),false);
                 if out.hide { close=true; break; }
-                let review = (!detail || detail_field.is_some())
-                    && reply_review_allowed(out.submitted, single, composing,
-                        ed.keyboard.composing(), before == self.draft, ed.keyboard.physical_draft_frame(ctx));
+                let field_painted = reply_field_painted(detail, home_field.is_some(), detail_field.is_some());
+                let review = field_painted && reply_review_allowed(out.submitted, single, composing,
+                    ed.keyboard.composing(), before == self.draft, ed.keyboard.physical_draft_frame(ctx));
                 if review { apply=true; break; }
                 // Never use out.request_paste/copy/cut: no current provider receipt.
             }
@@ -219,6 +243,17 @@ impl Actions {
             if let Some(saved)=before_edit { ed.keyboard.restore_activity_cursor(&self.draft,saved); }
             ed.keyboard.discard_presses();
             self.feedback=Some("Reply is too long.");
+        }
+        if let Some((field, inner, _)) = detail_field {
+            p.rect_filled(field, 4.0*f.s, Color32::from_rgb(43,53,67));
+            let blink = if paint::is_reduced_motion_ctx(ctx) || ((f.now * 2.0) as u64).is_multiple_of(2) {
+                1.0
+            } else { 0.25 };
+            paint_wrapped_reply(
+                &p, inner, &self.draft, w::font((18.0*f.s).min(inner.height()*0.76)),
+                f.t.text, f.t.text_faint, f.t.accent, blink, ed.keyboard.caret,
+                ed.keyboard.activity_selection_range(&self.draft), &mut ed.scroll_y,
+            );
         }
         // draw_overlay alone decides whether B dismisses a popup, candidate,
         // emoji board or this OSK. An empty action list is not a second Back.
@@ -234,6 +269,123 @@ impl Actions {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
 }
+
+/// Keep the prior visible range when the caret fits. When the actual OSK
+/// panel grows, move just enough to expose the caret's shaped row.
+fn reply_scroll_y(previous: f32, body: f32, view: f32, top: f32, bottom: f32) -> f32 {
+    if !body.is_finite() || !view.is_finite() || view <= 0.0 || !top.is_finite() || !bottom.is_finite() {
+        return 0.0;
+    }
+    let previous = if previous.is_finite() { previous } else { 0.0 };
+    let offset = if top < previous || bottom - top > view {
+        top
+    } else if bottom > previous + view {
+        bottom - view
+    } else {
+        previous
+    };
+    offset.clamp(0.0, (body - view).max(0.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_wrapped_reply(
+    p: &egui::Painter, inner: Rect, text: &str, font: egui::FontId,
+    ink: Color32, faint: Color32, accent: Color32, blink: f32, caret: usize,
+    selection: Option<std::ops::Range<usize>>, scroll_y: &mut f32,
+) {
+    let clip = inner.intersect(p.clip_rect());
+    if !clip.is_finite() || !clip.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clip);
+    let cursor = egui::text::CCursor::new;
+    let stroke_width = 2.0_f32.min(inner.width());
+    let pad = stroke_width * 0.5;
+    let caret = if text.is_empty() {
+        *scroll_y = 0.0;
+        // The placeholder does not become part of the editable galley.
+        p.text(inner.left_center(), egui::Align2::LEFT_CENTER, t!("Reply"), font, faint);
+        Rect::from_center_size(inner.left_center(), vec2(0.0, inner.height().min(20.0) * 0.76))
+    } else {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, (inner.width()-stroke_width).max(1.0));
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        let caret = galley.pos_from_cursor(cursor(caret.min(text.chars().count())));
+        *scroll_y = reply_scroll_y(*scroll_y, galley.size().y.max(caret.bottom()), inner.height(),
+            caret.top(), caret.bottom());
+        let origin = inner.min + vec2(pad, -*scroll_y);
+        if let Some(range) = selection {
+            let mut start = 0;
+            for row in &galley.rows {
+                let end = start + row.glyphs.len();
+                let next = end + row.ends_with_newline as usize;
+                let from = range.start.max(start);
+                let to = range.end.min(next);
+                if from < to {
+                    let x = |index: usize| origin.x + row.pos.x + row.x_offset(cursor(index.min(end) - start).index);
+                    let extra = if to > end { stroke_width * 2.0 } else { 0.0 };
+                    let selected = Rect::from_min_max(
+                        pos2(x(from), origin.y + row.min_y()),
+                        pos2(x(to) + extra, origin.y + row.max_y()),
+                    );
+                    if selected.is_positive() {
+                        p.rect_filled(selected, 0.0, accent.gamma_multiply(0.35));
+                    }
+                }
+                if next >= range.end { break; }
+                start = next;
+            }
+        }
+        p.galley(origin, galley, ink);
+        caret.translate(origin.to_vec2())
+    };
+    let x = caret.left().clamp(inner.left() + pad, (inner.right() - pad).max(inner.left() + pad));
+    let y = caret.top().max(inner.top())..=caret.bottom().min(inner.bottom());
+    if !y.is_empty() {
+        p.vline(x, y, egui::Stroke::new(stroke_width, accent.gamma_multiply(blink)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_wrapped_reply_keeps_its_row_across_candidate_panel_reflow() {
+    let offset = reply_scroll_y(0.0, 240.0, 56.0, 150.0, 168.0);
+    assert_eq!(offset, 112.0);
+    assert_eq!(reply_scroll_y(offset, 240.0, 80.0, 150.0, 168.0), offset);
+    assert_eq!(reply_scroll_y(offset, 240.0, 28.0, 150.0, 168.0), 140.0);
+    assert_eq!(reply_scroll_y(140.0, 240.0, 28.0, 30.0, 48.0), 30.0);
+    assert_eq!(reply_scroll_y(140.0, 20.0, 56.0, 0.0, 20.0), 0.0);
+    assert_eq!(reply_scroll_y(f32::NAN, 50.0, 10.0, 22.0, 38.0), 22.0);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_wrapped_reply_uses_the_current_osk_band_for_mixed_text() {
+    let ctx = Context::default();
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 200.0));
+    let draft = "English zhongwen\n\u{4e2d}\u{6587} & pinyin\n".repeat(7);
+    let mut scroll_y = 0.0;
+    let mut offsets = Vec::new();
+    for (top_dock, height) in [(false, 146.0), (true, 160.0)] {
+        let y = if top_dock { 0.0 } else { view.bottom() - height };
+        let keyboard = Rect::from_min_size(pos2(0.0, y), vec2(view.width(), height));
+        let (field, inner, _) = super::activity_compose_rects(view, keyboard, 1.5, false).unwrap();
+        assert!(!field.intersect(keyboard).is_positive());
+        let mut output = ctx.run_ui(egui::RawInput{screen_rect: Some(view), ..Default::default()}, |ui| {
+            let end = draft.chars().count();
+            paint_wrapped_reply(
+                ui.painter(), inner, &draft, egui::FontId::proportional(20.0),
+                Color32::WHITE, Color32::GRAY, Color32::BLUE, 1.0, end,
+                Some((end - 16)..(end - 2)), &mut scroll_y,
+            );
+        });
+        // This offline geometry fixture has no renderer to apply texture deltas.
+        output.textures_delta.clear();
+        offsets.push(scroll_y);
+    }
+    assert!(offsets[0] > 0.0 && offsets[1] >= offsets[0]);
+}
+
 
 fn editor_field(ctx: &Context, bounds: Rect, scale: f32, keyboard: &osk::OskState) -> Option<(Rect,Rect)> {
     if !bounds.is_finite() || !bounds.is_positive() || !scale.is_finite() || scale<=0.0 {
