@@ -438,6 +438,16 @@ impl WebInput {
         }
     }
 
+    /// Withdraw this exact WebKit field when a native surface takes over.
+    /// An old platform IME or pointer release still belongs to this draft.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn revoke_web_frame(&mut self, ctx: &egui::Context) -> Option<Value> {
+        let id = self.draft.as_ref()?.web_id?;
+        self.cancel();
+        retire_web_frame(ctx);
+        Some(serde_json::json!({"id": id, "cancel": true}))
+    }
+
     /// Send the returned object once via `action: "input"` on this view.
     /// Drain focus-change messages before the frame, including cancellations.
     #[allow(clippy::too_many_arguments)]

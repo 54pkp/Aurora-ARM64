@@ -1688,6 +1688,16 @@ impl Host {
                     // even if it expires before the next canvas paint.
                     self.cancel_touch();
                     self.reviews.push_back(r);
+                    if let Some(cancel) = self.editor.revoke_web_frame(ctx) {
+                        // The permission sheet owns the frame now. Queued
+                        // controller input and IME edges belong to the old field,
+                        // not the sheet or a future WebKit keyboard request.
+                        self.keys.clear();
+                        self.gesture = None;
+                        self.gesture_origin = None;
+                        self.last_web_close = Some(CloseReason::Revoked);
+                        let _ = self.page_best_effort("input", cancel);
+                    }
                 }
                 Notice::Expired(id) => self.reviews.retain(|r| r.id != id),
                 // Show the existing separate-connection boundary without suggesting
@@ -5064,6 +5074,72 @@ mod tests {
         assert!(!h.editing());
         assert!(matches!(h.take_web_close_reason(), Some(CloseReason::Commit)));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_m28w_native_review_retires_preedit_and_back_stays_on_its_layer() {
+        for cover in [false, true] {
+            let (mut h, notices, mut actions) = harness();
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let mut now = 0.0;
+            let mut frame = |h: &mut Host, cover: bool, events: Vec<egui::Event>| {
+                now += 0.32;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+                }, |ui| {
+                    if cover && ui.ctx().current_pass_index() == 0 {
+                        assert!(matches!(h.update(ui.ctx()), Some(Navigation::Focus("decky-deny"))));
+                        assert!(!h.editing() && h.keys.is_empty());
+                    }
+                    h.keyboard(ui, screen, 0.72, &Theme::default(), now, true);
+                    assert!(!ui.ctx().input(|i| i.events.iter().any(|event| matches!(
+                        event, egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Key { .. }
+                    ))));
+                }).textures_delta.clear();
+            };
+            h.gesture = Some(Instant::now());
+            h.keyboard_request(json!({"type":"keyboard","id":41,"secret":false,
+                "value":"original","inputType":"text","domAckVersion":1}));
+            assert!(h.editing());
+            frame(&mut h, false, vec![]);
+            frame(&mut h, false, vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "preedit".into(), active_range_chars: None,
+            })]);
+            assert!(h.editing() && actions.try_recv().is_err());
+            assert!(h.input(Press::Rt));
+            if cover {
+                assert!(notices.try_send(Notice::Ask(Review {
+                    id: 91, method: "fixture".into(), args: "[]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: false, kind: ReviewKind::Request,
+                })).is_ok());
+            } else {
+                // Back while preediting belongs to WebInput, not the QAM.
+                assert!(h.input(Press::B));
+            }
+            frame(&mut h, cover, vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("old-ime".into())),
+                egui::Event::Text("old-key".into()),
+                egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]);
+            assert!(!h.editing() && h.keys.is_empty());
+            assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if
+                v["action"] == "input" && v["data"] == json!({"id":41,"cancel":true})));
+            let reason = h.take_web_close_reason();
+            if cover {
+                assert!(matches!(reason, Some(CloseReason::Revoked)));
+                assert_eq!(h.reviews.front().map(|r| r.id), Some(91));
+                // Only a separate fresh B may deny the review.
+                assert!(h.input(Press::B));
+                assert!(matches!(actions.try_recv(), Ok(Action::Decide(91, false))));
+            } else {
+                assert!(matches!(reason, Some(CloseReason::Cancelled)));
+                assert!(h.reviews.is_empty());
+            }
+            assert!(actions.try_recv().is_err());
+        }
     }
 
     #[test]
