@@ -134,39 +134,50 @@ pub(crate) fn sort_slice<T>(items: &mut [T], mode: SortMode, key_of: impl Fn(&T)
 
 /// Merge recently played games across account history and local manifests.
 ///
-/// - Filters out unplayed entries (`last_played == 0`) and optionally `hidden` apps.
-/// - Deduplicates by `AppId`, keeping the freshest timestamp and preferring the
-///   first non-empty display name.
-/// - Orders strictly descending by `last_played`, breaking ties deterministically
-///   by `AppId`.
+/// Filters out unplayed and hidden entries. The timestamp is the freshest from
+/// either source. The display title comes from the account when available,
+/// then the newest non-empty title in that source, with a stable title tie-break.
+/// This keeps duplicate install and account rows independent of scan order.
 pub(crate) fn select_recently_played(
     account: impl IntoIterator<Item = (AppId, String, u64)>,
     local: impl IntoIterator<Item = (AppId, String, u64)>,
     hidden: Option<&BTreeSet<AppId>>,
 ) -> Vec<(AppId, String, u64)> {
-    let mut by_id: BTreeMap<AppId, (String, u64)> = BTreeMap::new();
-    for (id, name, time) in account.into_iter().chain(local) {
+    #[derive(Default)]
+    struct RecentEntry {
+        last_played: u64,
+        name: Option<RecentName>,
+    }
+    struct RecentName {
+        account: bool,
+        last_played: u64,
+        text: String,
+    }
+
+    let candidates = account.into_iter().map(|row| (true, row))
+        .chain(local.into_iter().map(|row| (false, row)));
+    let mut by_id: BTreeMap<AppId, RecentEntry> = BTreeMap::new();
+    for (account, (id, name, time)) in candidates {
         if id == 0 || time == 0 || hidden.is_some_and(|h| h.contains(&id)) {
             continue;
         }
-        by_id
-            .entry(id)
-            .and_modify(|entry| {
-                if time > entry.1 {
-                    entry.1 = time;
-                }
-                if entry.0.trim().is_empty() && !name.trim().is_empty() {
-                    entry.0 = name.clone();
-                }
-            })
-            .or_insert((name, time));
+        let entry = by_id.entry(id).or_default();
+        entry.last_played = entry.last_played.max(time);
+        if !name.trim().is_empty() && entry.name.as_ref().is_none_or(|current| {
+            account.cmp(&current.account)
+                .then_with(|| time.cmp(&current.last_played))
+                .then_with(|| cmp_title(&current.text, &name))
+                .is_gt()
+        }) {
+            entry.name = Some(RecentName { account, last_played: time, text: name });
+        }
     }
-    let mut list: Vec<(AppId, String, u64)> =
-        by_id.into_iter().map(|(id, (name, time))| (id, name, time)).collect();
-    list.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    let mut list: Vec<_> = by_id.into_iter().map(|(id, entry)| {
+        (id, entry.name.map_or_else(String::new, |name| name.text), entry.last_played)
+    }).collect();
+    // Each AppID appears once, so the tie-break is total and needs no stable
+    // sort scratch allocation.
+    list.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     list
 }
 
@@ -283,5 +294,31 @@ mod tests {
                 (4, "Local Recent".into(), 200),
             ]
         );
+    }
+
+    #[test]
+    fn recently_played_keeps_stable_display_names_through_source_batch_reordering() {
+        let account = [
+            (10, "Account old".to_owned(), 100),
+            (10, "Account Z".to_owned(), 200),
+            (10, "Account A".to_owned(), 200),
+            (20, "Shared".to_owned(), 500),
+            (40, "Unknown".to_owned(), 0),
+        ];
+        let local = [
+            (10, "Local newer".to_owned(), 350),
+            (20, "Local same game".to_owned(), 500),
+            (21, "Shared".to_owned(), 500),
+            (30, "Local old".to_owned(), 120),
+            (30, "Local newer".to_owned(), 200),
+        ];
+        let expected = vec![
+            (20, "Shared".to_owned(), 500),
+            (21, "Shared".to_owned(), 500),
+            (10, "Account A".to_owned(), 350),
+            (30, "Local newer".to_owned(), 200),
+        ];
+        assert_eq!(select_recently_played(account.clone(), local.clone(), None), expected);
+        assert_eq!(select_recently_played(account.into_iter().rev(), local.into_iter().rev(), None), expected);
     }
 }

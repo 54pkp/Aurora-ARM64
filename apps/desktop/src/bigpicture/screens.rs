@@ -8119,17 +8119,17 @@ fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->s
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let all_copies:&[model::InstalledGame]=&[];
         let stamp=library_ready_projection::Stamp {
-            frame:ui.ctx().cumulative_frame_nr(),owner,login,local_rev,apps_rev:f.app.apps_rev,
-            games:games.len(),rows:rows.len(),
+            owner,login,local_rev,apps_rev:f.app.apps_rev,games:games.len(),rows:rows.len(),
         };
-        // The context lock never covers app iteration or another context API.
-        // Only raw, order-preserving data indexes are reused within this frame.
+        // These indexes describe raw local/PICS data only. Owner/login and
+        // inventory/catalog revisions invalidate them even for same-size updates.
+        // Folder, family, worker and launch authorization stay live below.
         let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
         let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
-        let index=cached.filter(|c|c.stamp==stamp).map(|c|c.index).unwrap_or_else(||{
+        let index=cached.and_then(|c|c.into_matching_index(stamp)).unwrap_or_else(||{
             let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
                 f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
-            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached{stamp,index:index.clone()}));
+            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached::new(stamp,index.clone())));
             index
         });
         let mut candidates=Vec::new();
