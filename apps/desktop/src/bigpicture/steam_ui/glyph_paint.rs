@@ -803,6 +803,26 @@ pub(crate) fn paint_glyph(
             p.circle_filled(c, dot_r, ink);
             p.circle_filled(pos2(c.x + dx, c.y), dot_r, ink);
         }
+        SteamGlyph::Menu | SteamGlyph::View if family == GlyphFamily::Nintendo => {
+            // Switch's right/left auxiliary buttons are +/-. Keep the logical
+            // Menu/View values so footer gestures and Guide chords stay distinct.
+            let badge = Rect::from_center_size(c, vec2(1.0, 0.78) * h.min(w));
+            p.rect_filled(badge, corner_radius(badge.height() * 0.5), fill);
+            let weight = badge.height() * 0.12;
+            let span = badge.height() * 0.56;
+            p.rect_filled(
+                Rect::from_center_size(c, vec2(span, weight)),
+                CornerRadius::ZERO,
+                ink,
+            );
+            if glyph == SteamGlyph::Menu {
+                p.rect_filled(
+                    Rect::from_center_size(c, vec2(weight, span)),
+                    CornerRadius::ZERO,
+                    ink,
+                );
+            }
+        }
         SteamGlyph::XboxStart | SteamGlyph::Menu => {
             // Xbox Home's Start is the physical Menu button, not Play.
             // Keep its compact outline and the Deck Options outline across

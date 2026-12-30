@@ -347,6 +347,70 @@ mod tests {
     }
 
     #[test]
+    fn w52_nintendo_aux_glyphs_remain_distinct_in_mixed_chord_ink() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 200.0));
+        let family = GlyphFamily::Nintendo;
+        let presses = [Press::Guide, Press::Lb, Press::Rb, Press::Select, Press::Start];
+        assert_eq!(
+            presses.map(|press| SteamGlyph::from_press(press, family)),
+            [SteamGlyph::Steam, SteamGlyph::Lb, SteamGlyph::Rb, SteamGlyph::View, SteamGlyph::Menu],
+        );
+        for scale in [1.0, 1.5] {
+            for fit in [0.39, 1.0] {
+                for (contrast, style) in [
+                    (false, GlyphStyle::FooterLight),
+                    (false, GlyphStyle::PressedFlash),
+                    (true, GlyphStyle::FooterLight),
+                ] {
+                    let mut cells = Vec::new();
+                    let shapes = run_shapes(screen, |p| {
+                        p.ctx().data_mut(|d| d.insert_temp(
+                            egui::Id::unique("aurora_decky_live_high_contrast"), contrast,
+                        ));
+                        cells.clear();
+                        let mut x = 20.0;
+                        for press in presses {
+                            let glyph = SteamGlyph::from_press(press, family);
+                            let h = SpMetrics::FOOTER_GLYPH_HEIGHT * scale;
+                            let width = measure_glyph(p, glyph, family, h, scale);
+                            let cell = Rect::from_min_size(pos2(x, 40.0), vec2(width, h) * fit);
+                            paint_glyph(p, cell, glyph, family, style, scale);
+                            cells.push(cell);
+                            x = cell.right() + 10.0;
+                        }
+                    });
+                    assert_eq!(cells.len(), 5);
+                    assert!(cells.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+                    let labels = emitted_texts(&shapes);
+                    if fit == 1.0 {
+                        assert_eq!(labels, ["HOME", "L", "R"].map(str::to_owned));
+                    } else {
+                        assert!(labels.iter().all(|label| ["HOME", "L", "R"].contains(&label.as_str())));
+                    }
+                    for (index, glyph, bars) in [(3, SteamGlyph::View, 1), (4, SteamGlyph::Menu, 2)] {
+                        let cell = cells[index];
+                        let (fill, ink) = badge_colors(glyph, family, style, contrast);
+                        let plate = shapes.iter().find_map(|shape| match shape {
+                            Shape::Rect(r) if r.fill == fill && cell.contains_rect(r.rect) => Some(r.rect),
+                            _ => None,
+                        }).expect("current action plate");
+                        let marks: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                            Shape::Rect(r) if r.fill == ink && plate.contains_rect(r.rect) => Some(r.rect),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(marks.len(), bars);
+                        assert!(marks.iter().all(|r| r.center().distance(plate.center()) < 0.05));
+                        assert!(marks[0].width() > marks[0].height());
+                        if bars == 2 {
+                            assert!(marks[1].height() > marks[1].width());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gamepad_families_never_emit_keycaps_or_keyboard_strings() {
         let all_presses = [
             Press::Move(Dir::Up),
