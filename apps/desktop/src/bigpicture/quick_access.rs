@@ -2773,6 +2773,20 @@ fn qam_soundtrack_metadata<'a>(
     } })
 }
 
+// No retained artwork from another card or account. The exact current
+// readback + licensed catalog row select the only managed cover we may query.
+fn qam_soundtrack_cover_for<T>(
+    state: &client::State,
+    scope: Option<QamSoundtrackScope>,
+    snapshot: Option<&super::soundtrack::Snapshot>,
+    lookup: impl FnOnce(AppId) -> Option<T>,
+) -> Option<T> {
+    let scope = scope?;
+    if scope.owner == 0 || scope.login == 0 || scope.owner != state.steam_id { return None; }
+    let metadata = qam_soundtrack_metadata(state, snapshot?)?;
+    lookup(metadata.bookmark.app)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct QamSoundtrackPaintKey {
     scope: QamSoundtrackScope,
@@ -2897,8 +2911,12 @@ fn draw_qam_soundtrack(
     };
     if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
     let armed = gate.observe(visible.then_some(key), frame);
+    let cover = layout.cover_rect(rows.s)
+        .filter(|rect| rect.intersect(clip).is_positive())
+        .and_then(|rect| qam_soundtrack_cover_for(&app.state, Some(scope), Some(&snapshot), |current|
+            qam::activity::soundtrack_cover(rows.ui, app, current, rect)));
     let (intent, pressed) = qam::activity::soundtrack_card(
-        rows, card, layout, &snapshot.title, metadata.as_ref().map(|m| m.album),
+        rows, card, layout, &snapshot.title, metadata.as_ref().map(|m| m.album), cover,
         key.identity(), key.detail_id(), shown.controls(),
         armed && detail_full && detail_admit, armed && transport_full,
     );
@@ -3129,6 +3147,31 @@ fn w52_qam_soundtrack_detail_authorizes_only_exact_catalog_app_and_track() {
     assert!(qam_soundtrack_metadata(&state, &shown).is_none());
     state.apply(&client::Event::Link(client::Link::Offline));
     assert!(qam_soundtrack_metadata(&state, &shown).is_none());
+}
+
+#[test]
+fn w52_qam_soundtrack_cover_never_reuses_previous_album_or_owner() {
+    let mut state = w52_qam_soundtrack_catalog_fixture();
+    let scope = QamSoundtrackScope { owner: 7, login: 2, drawer: 1, visit: 1, page: 1,
+        wake: 1, viewport: egui::ViewportId::ROOT };
+    let first = super::soundtrack::Snapshot {
+        app_id: 10, title: "Synthetic track".into(), paused: false, generation: 9,
+        can_previous: true, can_next: true,
+    };
+    let second = super::soundtrack::Snapshot { app_id: 11, generation: 10, ..first.clone() };
+    let mut requested = Vec::new();
+    let mut paint = |app| { requested.push(app); match app {
+        10 => Some(Color32::RED), 11 => None, _ => panic!("unlicensed cover query"),
+    }};
+    assert_eq!(qam_soundtrack_cover_for(&state, Some(scope), Some(&first), &mut paint), Some(Color32::RED));
+    // Same label, different AppID and missing texture: never reuse red.
+    assert_eq!(qam_soundtrack_cover_for(&state, Some(scope), Some(&second), &mut paint), None);
+    assert_eq!(qam_soundtrack_cover_for(&state, Some(scope), None, &mut paint), None);
+    assert_eq!(qam_soundtrack_cover_for(&state, None, Some(&first), &mut paint), None);
+    assert_eq!(qam_soundtrack_cover_for(&state, Some(QamSoundtrackScope { owner: 8, ..scope }), Some(&first), &mut paint), None);
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(qam_soundtrack_cover_for(&state, Some(scope), Some(&first), &mut paint), None);
+    assert_eq!(requested, vec![10, 11]);
 }
 
 #[test]
