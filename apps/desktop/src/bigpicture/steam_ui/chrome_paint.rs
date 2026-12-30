@@ -2507,11 +2507,13 @@ fn paint_footer_chrome_with_text(
             // Continue PagedSettings' two-column material (#2B2D33 rail | #1A1C21 pane)
             // beneath the translucent rgba(0,0,0,0.5) footer in both desktop and headless
             // so the footer blends cleanly over Settings instead of falling through to #070A0D.
-            let (rail, pane) = settings_paint::columns(
-                bar_rect,
+            let (rail, pane) = settings_paint::settings_chrome_columns(
+                p.ctx(), bar_rect,
                 settings_paint::rail_width(bar_rect.width(), s),
             );
-            settings_paint::paint_columns(&p.with_clip_rect(bar_rect), rail, pane);
+            settings_paint::paint_footer_columns(
+                &p.with_clip_rect(p.clip_rect().intersect(bar_rect)), rail, pane,
+            );
         }
         p.rect_filled(snapped_bar, CornerRadius::ZERO, fill);
     }
@@ -3402,6 +3404,36 @@ mod chrome_footer_material_tests {
             assert!(!eligible_footer_backdrop(false,p,bar));
         });
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_settings_chrome_footer_uses_painted_split_and_tall_real_aperture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let bar = Rect::from_min_max(pos2(0.0, 980.0), screen.max);
+        let body = Rect::from_min_max(pos2(0.0, 85.0), pos2(screen.right(), bar.top()));
+        let (rail, pane) = settings_paint::columns(body, 527.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            settings_paint::paint_settings_body_columns(ui.painter(), rail, pane);
+            let _ = paint_footer_chrome_with_text(ui.painter(), bar, &[], GlyphFamily::Keyboard,
+                2.07, false, false, Some(PageChrome::Settings), None, 1.5);
+        });
+        out.textures_delta.clear();
+        // Previously s alone gave x497 and 100pt > 80 skipped the blur.
+        let (fr, fp) = settings_paint::columns(bar, rail.width());
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_NAV_BG && r.rect == fr)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_CONTENT_BG && r.rect == fp)));
+        let blur = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 50 => Some((m, s.clip_rect)),
+            _ => None,
+        }).expect("real tall footer seam mesh");
+        assert!(blur.0.vertices.iter().any(|v| v.pos.y == bar.top()));
+        assert!(blur.0.vertices.iter().any(|v| v.pos.y == bar.bottom()));
+        assert!(bar.expand(0.01).contains_rect(blur.1));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::BAR_TRANSLUCENT_BG && r.rect == bar)));
     }
 
     #[test]

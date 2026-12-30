@@ -496,44 +496,99 @@ fn erfc_approx(x: f32) -> f32 {
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
-fn is_footer_column_strip(p: &Painter, rail: Rect, pane: Rect) -> bool {
-    let screen = p.ctx().content_rect();
-    rail.is_finite()
-        && pane.is_finite()
-        && screen.is_finite()
-        && rail.is_positive()
-        && pane.is_positive()
-        && rail.top() > screen.top() + 1.0
-        && rail.height() <= 80.0
-        && (rail.bottom() - screen.bottom()).abs() <= 2.0
-        && (rail.right() - pane.left()).abs() <= 1.5
+// The actual body layout owns the split. Chrome may have a different sizing
+// ruler for its glyphs and reserved height, including manual V / independent
+// text scale T. Keep those rulers; only the background reuses this paint proof.
+#[derive(Clone, Copy)]
+struct SettingsBodyColumns {
+    pass: SettingsPaintPass,
+    screen: Rect,
+    ppp: f32,
+    split: f32,
+}
+
+fn settings_body_columns_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("aurora-settings-body-columns", ctx.viewport_id()))
+}
+
+fn adjacent_columns(rail: Rect, pane: Rect) -> bool {
+    rail.is_finite() && pane.is_finite() && rail.is_positive() && pane.is_positive()
+        && rail.right() == pane.left() && rail.top() == pane.top()
+        && rail.bottom() == pane.bottom()
+}
+
+/// Publish only the actual painted Settings columns, never a nominal scale.
+/// Invalid or clipped-away geometry retires any previous proof on this pass.
+pub(crate) fn paint_settings_body_columns(p: &Painter, rail: Rect, pane: Rect) {
+    let ctx = p.ctx();
+    let screen = ctx.content_rect();
+    let ppp = ctx.pixels_per_point();
+    let pass = SettingsPaintPass::current(ctx);
+    let id = settings_body_columns_id(ctx);
+    let visible = adjacent_columns(rail, pane) && screen.is_finite() && screen.is_positive()
+        && ppp.is_finite() && ppp > 0.0
+        && rail.union(pane).intersect(screen).intersect(p.clip_rect()).is_positive();
+    ctx.data_mut(|d| {
+        if visible {
+            d.insert_temp(id, SettingsBodyColumns { pass, screen, ppp, split: rail.right() });
+        } else {
+            d.remove::<SettingsBodyColumns>(id);
+        }
+    });
+    paint_columns(p, rail, pane);
+}
+
+/// Project the current body split into the actual chrome band. An old pass,
+/// another viewport, or changed output/DPR is not a valid paint witness.
+/// The caller retains its existing local fallback for independently painted
+/// chrome (including the fixture renderer), not a previous-frame split.
+pub(crate) fn settings_chrome_columns(
+    ctx: &egui::Context, band: Rect, fallback_width: f32,
+) -> (Rect, Rect) {
+    let pass = SettingsPaintPass::current(ctx);
+    let id = settings_body_columns_id(ctx);
+    let screen = ctx.content_rect();
+    let ppp = ctx.pixels_per_point();
+    let proof = ctx.data(|d| d.get_temp::<SettingsBodyColumns>(id))
+        .filter(|m| !ctx.will_discard() && m.pass == pass && m.screen == screen && m.ppp == ppp);
+    if let Some(m) = proof.filter(|_| band.is_finite() && band.is_positive()) {
+        // Clamp only the material to this painted aperture; never move hits,
+        // labels, focus, layout or the underlying body split.
+        columns(band, (m.split - band.left()).clamp(0.0, band.width()))
+    } else {
+        columns(band, fallback_width)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct FooterCardSpan {
-    frame: u64,
+    pass: SettingsPaintPass,
+    screen: Rect,
+    ppp: f32,
     x0: f32,
     x1: f32,
     bottom: f32,
 }
 
-fn footer_card_span_id() -> egui::Id {
-    egui::Id::unique("sp_settings_footer_card_span")
+fn footer_card_span_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("sp_settings_footer_card_span", ctx.viewport_id()))
 }
 
 fn record_footer_card_span(p: &Painter, row: Rect) {
-    let frame = p.ctx().cumulative_frame_nr();
-    let id = footer_card_span_id();
+    let pass = SettingsPaintPass::current(p.ctx());
+    let screen = p.ctx().content_rect();
+    let ppp = p.ctx().pixels_per_point();
+    let id = footer_card_span_id(p.ctx());
     p.ctx().data_mut(|d| {
         let replace = match d.get_temp::<FooterCardSpan>(id) {
-            Some(prev) if prev.frame == frame => row.bottom() >= prev.bottom,
+            Some(prev) if prev.pass == pass && prev.screen == screen && prev.ppp == ppp => row.bottom() >= prev.bottom,
             _ => true,
         };
         if replace {
             d.insert_temp(
                 id,
                 FooterCardSpan {
-                    frame,
+                    pass, screen, ppp,
                     x0: row.left(),
                     x1: row.right(),
                     bottom: row.bottom(),
@@ -544,9 +599,12 @@ fn record_footer_card_span(p: &Painter, row: Rect) {
 }
 
 fn footer_card_span(p: &Painter, rail: Rect, pane: Rect) -> Option<(f32, f32)> {
-    let frame = p.ctx().cumulative_frame_nr();
-    let span = p.ctx().data(|d| d.get_temp::<FooterCardSpan>(footer_card_span_id()))?;
-    if span.frame == frame
+    let pass = SettingsPaintPass::current(p.ctx());
+    let screen = p.ctx().content_rect();
+    let ppp = p.ctx().pixels_per_point();
+    let id = footer_card_span_id(p.ctx());
+    let span = p.ctx().data(|d| d.get_temp::<FooterCardSpan>(id))?;
+    if !p.ctx().will_discard() && span.pass == pass && span.screen == screen && span.ppp == ppp
         && span.bottom >= rail.top() - 2.0
         && span.x0 >= pane.left()
         && span.x1 > span.x0
@@ -605,10 +663,17 @@ fn paint_footer_seam_blur(p: &Painter, rail: Rect, pane: Rect) {
     p.add(egui::Shape::mesh(mesh));
 }
 
+/// Flat header/body material; its role is explicit, never inferred from height.
 pub(crate) fn paint_columns(p: &Painter, rail: Rect, pane: Rect) {
     p.rect_filled(rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
     p.rect_filled(pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
-    if is_footer_column_strip(p, rail, pane) {
+}
+
+/// Actual footer aperture: the same horizontal blur covers the full reserved
+/// band at any supported scale/text size. Never use a fixed 80pt cutoff.
+pub(crate) fn paint_footer_columns(p: &Painter, rail: Rect, pane: Rect) {
+    paint_columns(p, rail, pane);
+    if adjacent_columns(rail, pane) {
         paint_footer_seam_blur(p, rail, pane);
     }
 }
@@ -699,6 +764,9 @@ pub(crate) fn paint_footer_backdrop(p: &Painter, screen: Rect, rail: Rect, pane:
         return;
     };
     let clipped = p.with_clip_rect(p.clip_rect().intersect(screen));
+    // The body-to-output gap can also include a keyboard/overlay reserve.
+    // Continue its flat material here; only the actual chrome bar painter
+    // owns the footer blur aperture and may apply the full-height gradient.
     paint_columns(&clipped, rail_bottom, pane_bottom);
 }
 
@@ -2489,6 +2557,97 @@ fn section_subheader_and_storage_bar_match_steamos_142_metrics() {
 }
 
 #[test]
+fn w52_settings_body_split_follows_current_scale_and_actual_chrome_bands() {
+    let ctx = egui::Context::default();
+    for (ppp, w, h) in [(1.0, 1920.0, 1080.0), (1.42, 1920.0, 1080.0), (1.0, 1080.0, 1920.0)] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w / ppp, h / ppp));
+        for (auto, v) in [(true, 1.0), (false, 1.0), (false, 1.25), (false, 1.5)] {
+            for t in [1.0, 1.25, 1.5] {
+                let scale = 1.38 * v / ppp;
+                let head_h = 40.0 * scale;
+                let foot_h = (42.0 + 18.0 * (t - 1.0)) * scale;
+                let header = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + head_h));
+                let footer = Rect::from_min_max(pos2(screen.left(), screen.bottom() - foot_h), screen.max);
+                let body = Rect::from_min_max(pos2(screen.left(), header.bottom()), pos2(screen.right(), footer.top()));
+                let rail_scale = if auto && t == 1.0 {
+                    launcher_shell_metrics(screen, body, scale, ppp, v, 1.06).unwrap().rail_scale
+                } else { scale * 1.06 };
+                let (rail, pane) = columns(body, rail_width(body.width(), rail_scale));
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(input, |ui| {
+                    let p = ui.painter();
+                    paint_settings_body_columns(p, rail, pane);
+                    let (hr, hp) = settings_chrome_columns(ui.ctx(), header, rail_width(header.width(), 1.0));
+                    let (fr, fp) = settings_chrome_columns(ui.ctx(), footer, rail_width(footer.width(), scale));
+                    assert!((hr.right() - rail.right()).abs() < 0.01 && (fr.right() - rail.right()).abs() < 0.01);
+                    assert_eq!(hr.right(), hp.left());
+                    assert_eq!(fr.right(), fp.left());
+                    assert_eq!(hr.bottom(), body.top());
+                    assert_eq!(fr.top(), body.bottom());
+                    paint_columns(&p.with_clip_rect(header), hr, hp);
+                    paint_footer_columns(&p.with_clip_rect(footer), fr, fp);
+                });
+                out.textures_delta.clear();
+                let nav: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_NAV_BG => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(nav.len(), 3);
+                assert!(nav.iter().all(|r| (r.right() - rail.right()).abs() < 0.01));
+                let blur: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => Some((s.clip_rect, m)), _ => None,
+                }).collect();
+                assert_eq!(blur.len(), 1, "only the actual footer receives blur {v}/{t}/{ppp}");
+                assert!(blur[0].1.vertices.iter().all(|v| footer.expand(0.01).contains(v.pos)));
+                assert!(blur[0].1.vertices.iter().any(|v| v.pos.y == footer.top()));
+                assert!(blur[0].1.vertices.iter().any(|v| v.pos.y == footer.bottom()));
+                assert!(footer.expand(0.01).contains_rect(blur[0].0));
+            }
+        }
+    }
+}
+
+#[test]
+fn w52_settings_body_columns_discard_resize_and_unpainted_pass_never_reuse_split() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let header = Rect::from_min_max(screen.min, pos2(screen.right(), 85.0));
+    let body = Rect::from_min_max(pos2(0.0, 85.0), pos2(screen.right(), 992.0));
+    let mut passes = 0;
+    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let p = ui.painter();
+        assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), 384.0);
+        let split = if ui.ctx().current_pass_index() == 0 { 527.0 } else { 448.0 };
+        let (rail, pane) = columns(body, split);
+        paint_settings_body_columns(p, rail, pane);
+        assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), split);
+        if ui.ctx().current_pass_index() == 0 {
+            ui.ctx().request_discard("replace actual settings geometry");
+            assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), 384.0);
+        } else {
+            // A retired / wholly clipped body on the same pass cannot leave a
+            // material witness for the chrome drawn after it.
+            let off = Rect::from_min_size(pos2(-1000.0, -1000.0), vec2(4.0, 4.0));
+            let (r, q) = columns(off, 2.0);
+            paint_settings_body_columns(p, r, q);
+            assert_eq!(settings_chrome_columns(ui.ctx(), header, 384.0).0.right(), 384.0);
+        }
+        passes += 1;
+    }).textures_delta.clear();
+    assert_eq!(passes, 2);
+    let rotated = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 1920.0));
+    let rotated_head = Rect::from_min_max(rotated.min, pos2(rotated.right(), 85.0));
+    let rotated_body = Rect::from_min_max(pos2(0.0, 85.0), pos2(rotated.right(), 1818.0));
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rotated), ..Default::default() }, |ui| {
+        assert_eq!(settings_chrome_columns(ui.ctx(), rotated_head, 216.0).0.right(), 216.0);
+        let (rail, pane) = columns(rotated_body, 300.0);
+        paint_settings_body_columns(ui.painter(), rail, pane);
+        assert_eq!(settings_chrome_columns(ui.ctx(), rotated_head, 216.0).0.right(), 300.0);
+    }).textures_delta.clear();
+}
+
+#[test]
 fn footer_seam_blur_applies_only_to_footer_strip_and_rail_divider_snaps_to_physical_px() {
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1352.11, 760.56));
@@ -2502,18 +2661,19 @@ fn footer_seam_blur_applies_only_to_footer_strip_and_rail_divider_snaps_to_physi
         let (hr, hp) = columns(header_bar, rw);
         let (br, bp) = columns(body_bar, rw);
         let (fr, fp) = columns(footer_bar, rw);
-        assert!(!is_footer_column_strip(ui.painter(), hr, hp));
-        assert!(!is_footer_column_strip(ui.painter(), br, bp));
-        assert!(is_footer_column_strip(ui.painter(), fr, fp));
         paint_columns(ui.painter(), hr, hp);
         paint_columns(ui.painter(), br, bp);
-        paint_columns(ui.painter(), fr, fp);
+        paint_footer_columns(ui.painter(), fr, fp);
         paint_rail_divider(ui.painter(), br, 216.5, 30.9, 1.0);
     });
     out.textures_delta.clear();
     // Only the footer strip emits the Gaussian seam blur mesh; body & header stay razor-sharp.
     let blur_meshes: Vec<_> = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).collect();
     assert_eq!(blur_meshes.len(), 1);
+    let egui::Shape::Mesh(blur) = &blur_meshes[0].shape else { unreachable!() };
+    assert!(blur.vertices.iter().all(|v| footer_bar.expand(0.01).contains(v.pos)));
+    assert!(blur.vertices.iter().any(|v| v.pos.y == footer_bar.top()));
+    assert!(blur.vertices.iter().any(|v| v.pos.y == footer_bar.bottom()));
     // Rail divider at 216.5 CSS px * 1.42 = 307.43 snaps cleanly to [307..308] physical px.
     let div = out.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Rect(r) if r.fill == SpPalette::FIELD_SEPARATOR => Some(r.rect),
@@ -2606,7 +2766,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
     let mut out_scroll = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         let (fr, fp) = columns(footer, rw);
         paint_card(ui.painter(), flow.row(682.0, 46.5), false, 1.0);
-        paint_columns(ui.painter(), fr, fp);
+        paint_footer_columns(ui.painter(), fr, fp);
     });
     out_scroll.textures_delta.clear();
     let scroll_mesh = out_scroll.shapes.iter().find_map(|s| match &s.shape {
@@ -2623,7 +2783,7 @@ fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
     let mut out_short = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         let (fr, fp) = columns(footer, rw);
         paint_card(ui.painter(), flow.row(200.0, 46.5), false, 1.0);
-        paint_columns(ui.painter(), fr, fp);
+        paint_footer_columns(ui.painter(), fr, fp);
     });
     out_short.textures_delta.clear();
     let short_mesh = out_short.shapes.iter().find_map(|s| match &s.shape {

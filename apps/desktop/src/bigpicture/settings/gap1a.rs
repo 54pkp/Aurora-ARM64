@@ -931,7 +931,7 @@ pub(super) mod rail {
     }
 
     pub(in crate::bigpicture::settings) fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
-        crate::bigpicture::steam_ui::settings_paint::paint_columns(p, layout.rail, layout.pane);
+        crate::bigpicture::steam_ui::settings_paint::paint_settings_body_columns(p, layout.rail, layout.pane);
     }
 
     pub(in crate::bigpicture::settings) fn paint_unavailable_settings_category(
