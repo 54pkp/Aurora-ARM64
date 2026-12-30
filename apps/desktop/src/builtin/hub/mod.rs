@@ -647,6 +647,7 @@ pub struct HubView {
     pages: HashMap<String, u32>,
     // Only the last explicit topic click, scoped to this view and account.
     thread_origin: Option<(String, View)>,
+    topic_return: Option<forum::TopicReturn>,
     /// Which picture of an item is large.
     media: HashMap<u64, usize>,
     /// Mature items the user chose to see.
@@ -681,8 +682,21 @@ impl HubView {
         self.stack.last()
     }
 
+    fn observe_topic_return(&mut self, view: &View) {
+        let Some(mark) = &mut self.topic_return else { return };
+        let was_returning = mark.returning();
+        if !mark.observe(view) {
+            self.topic_return = None;
+        } else if !was_returning && mark.returning() {
+            // All back routes, including a direct overlay stack pop, need a
+            // new exact list receipt. A prior list attempt cannot restore.
+            self.reader_slots.remove(&3);
+        }
+    }
+
     /// Show a view (replacing the history when `reset`).
     pub fn open(&mut self, v: View, reset: bool) {
+        self.observe_topic_return(&v);
         if !matches!((&v, &self.thread_origin), (View::Thread(url), Some((clicked, _))) if url == clicked) {
             self.thread_origin = None;
         }
@@ -1120,7 +1134,17 @@ impl HubView {
             });
             ui.add_space(2.0);
         }
-        self.reader_scroll_area(ui, &view, io.reader_visit).show(ui, |ui| {
+        self.observe_topic_return(&view);
+        let return_plan = forum::ready_return(self, ui, io, &view);
+        let mut area = self.reader_scroll_area(ui, &view, io.reader_visit);
+        if let Some(plan) = &return_plan {
+            let id = ui.make_persistent_id(egui::IdSalt::new(self.reader_scroll_salt(&view, io.native())));
+            // The temporary loading page can clamp the old offset. Also
+            // discard its inertia; only the confirmed topic page restores.
+            egui::scroll_area::State::default().store(ui.ctx(), id);
+            area = area.vertical_scroll_offset(plan.offset);
+        }
+        area.show_viewport(ui, |ui, viewport| {
             let dy = std::mem::take(&mut io.reader_scroll);
             if dy.is_finite() && dy != 0.0 && ui.is_enabled() && ui.is_visible() {
                 ui.scroll_with_delta(egui::vec2(0.0, dy));
@@ -1129,7 +1153,8 @@ impl HubView {
             match &view {
                 View::Hub { app, tab: HubTab::Discussions } => {
                     self.hub_header(ui, t, io, *app, HubTab::Discussions);
-                    w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, ""));
+                    w::centered(ui, 1240.0, pad, |ui|
+                        forum::forum(self, ui, t, io, *app, "", viewport.top(), return_plan.as_ref()));
                 }
                 View::Hub { app, tab: HubTab::All } if io.native() => {
                     self.hub_header(ui, t, io, *app, HubTab::All);
@@ -1162,7 +1187,8 @@ impl HubView {
                 }),
                 View::Forum { app, forum } => {
                     self.hub_header(ui, t, io, *app, HubTab::Discussions);
-                    w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, forum));
+                    w::centered(ui, 1240.0, pad, |ui|
+                        forum::forum(self, ui, t, io, *app, forum, viewport.top(), return_plan.as_ref()));
                 }
                 View::Thread(url) => {
                     if let Some(app) = view.app() {

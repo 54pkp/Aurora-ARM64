@@ -51,6 +51,136 @@ fn parent(url: &str) -> Option<View> {
     Some(View::Forum { app, forum })
 }
 
+/// The response's ID and the actual routed topic must agree. An ambiguous
+/// row must not provide an actionable focus/return anchor.
+fn topic_identity(app: AppId, topic: &hub::Topic) -> Option<u64> {
+    if topic.id == 0 || parent(&topic.url).and_then(|view| view.app()) != Some(app) {
+        return None;
+    }
+    let (_, number) = topic.url.trim_end_matches('/').rsplit_once('/')?;
+    (number.parse::<u64>().ok()? == topic.id).then_some(topic.id)
+}
+
+fn unique_topics(app: AppId, topics: &[hub::Topic]) -> Vec<&hub::Topic> {
+    let mut observed = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for id in topics.iter().filter_map(|topic| topic_identity(app, topic)) {
+        if !observed.insert(id) {
+            ambiguous.insert(id);
+        }
+    }
+    topics.iter().filter(|topic|
+        topic_identity(app, topic).is_some_and(|id| !ambiguous.contains(&id))
+    ).collect()
+}
+
+// A return exists only for one admitted topic route, one parent page and one
+// authenticated reader visit. Loading/error frames must not spend it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopicReturnPhase { Opening, Reading, Returning }
+
+pub(super) struct TopicReturn {
+    origin: View,
+    id: u64,
+    url: String,
+    page: u32,
+    owner: model::SteamId,
+    generation: u64,
+    language: String,
+    visit: Option<super::ReaderVisit>,
+    scroll: f32,
+    row_y: f32,
+    phase: TopicReturnPhase,
+}
+
+impl TopicReturn {
+    fn capture(origin: View, topic: &hub::Topic, page: u32, io: &Io, scroll: f32, row_y: f32) -> Option<Self> {
+        let (owner, generation) = super::native_reader_owner(io.state)?;
+        if !scroll.is_finite() || !row_y.is_finite() { return None; }
+        Some(Self {
+            origin, id: topic.id, url: topic.url.clone(), page, owner, generation,
+            language: io.lang(), visit: io.reader_visit, scroll: scroll.max(0.0), row_y,
+            phase: TopicReturnPhase::Opening,
+        })
+    }
+
+    pub(super) fn observe(&mut self, view: &View) -> bool {
+        let origin = &self.origin == view;
+        let thread = matches!(view, View::Thread(url) if *url == self.url);
+        match (self.phase, origin, thread) {
+            (TopicReturnPhase::Opening | TopicReturnPhase::Returning, true, _) => true,
+            (TopicReturnPhase::Opening | TopicReturnPhase::Reading, _, true) => {
+                self.phase = TopicReturnPhase::Reading;
+                true
+            }
+            (TopicReturnPhase::Reading, true, _) => {
+                self.phase = TopicReturnPhase::Returning;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn returning(&self) -> bool {
+        self.phase == TopicReturnPhase::Returning
+    }
+
+    fn target(&self) -> Option<ReaderTarget> {
+        let forum = match &self.origin {
+            View::Forum { forum, .. } => forum.clone(),
+            View::Hub { tab: HubTab::Discussions, .. } => String::new(),
+            _ => return None,
+        };
+        Some(ReaderTarget::Topics { forum, page: self.page })
+    }
+
+    fn planned_scroll(&self, app: AppId, topics: &[hub::Topic]) -> TopicScroll {
+        let exact = unique_topics(app, topics).into_iter()
+            .any(|topic| topic.id == self.id && topic.url == self.url);
+        TopicScroll {
+            offset: if exact { self.scroll } else { 0.0 },
+            row: exact.then(|| (self.id, self.url.clone(), self.row_y)),
+        }
+    }
+}
+
+pub(super) struct TopicScroll {
+    pub(super) offset: f32,
+    row: Option<(u64, String, f32)>,
+}
+
+pub(super) fn ready_return(hv: &mut HubView, ui: &Ui, io: &Io, view: &View) -> Option<TopicScroll> {
+    let mark = hv.topic_return.as_ref()?;
+    let app = view.app()?;
+    let page = page_key(view).and_then(|key| hv.pages.get(&key).copied()).unwrap_or(1).max(1);
+    if (mark.phase == TopicReturnPhase::Returning && (mark.origin != *view || mark.page != page))
+        || mark.visit != io.reader_visit || mark.language != io.lang()
+        || super::native_reader_owner(io.state) != Some((mark.owner, mark.generation))
+    {
+        hv.topic_return = None;
+        return None;
+    }
+    if mark.phase != TopicReturnPhase::Returning || !ui.is_visible() || !ui.is_enabled() || ui.ctx().will_discard() {
+        return None;
+    }
+    // Manual scrolling wins over a deferred return. A loading page cannot
+    // restore (or erase) the recorded viewport just by being shorter.
+    if io.reader_scroll != 0.0 || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()) {
+        hv.topic_return = None;
+        return None;
+    }
+    let target = mark.target()?;
+    let (ticket, since, state) = hv.reader_slots.get(&3)?;
+    if ticket.app != app || ticket.app != mark.origin.app()? || ticket.target != target
+        || ticket.owner != mark.owner || ticket.login_generation != mark.generation || ticket.language != mark.language
+        || !{ let mut load = *state; load.accept_at(since.elapsed()) }
+    {
+        return None;
+    }
+    let Ok(ReaderPage::Topics(data)) = io.state.hub.reader(ticket)? else { return None; };
+    hv.topic_return.take().map(|mark| mark.planned_scroll(app, &data.topics))
+}
+
 fn return_view(hv: &HubView, url: &str) -> Option<View> {
     let fallback = parent(url)?;
     if let Some((clicked, origin)) = &hv.thread_origin
@@ -71,7 +201,10 @@ fn previous(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, last: u32) -> Option
     }
 }
 
-pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, forum: &str) {
+pub(super) fn forum(
+    hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, forum: &str,
+    viewport_scroll: f32, restore: Option<&TopicScroll>,
+) {
     let page_key = format!("forum{app}/{forum}");
     let page = hv.pages.get(&page_key).copied().unwrap_or(1).max(1);
     let target = ReaderTarget::Topics { forum: forum.to_owned(), page };
@@ -114,16 +247,38 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
             });
             ui.add_space(6.0);
             let pages = page_count(data.total, data.page_size);
-            if data.topics.is_empty() {
+            let rows = unique_topics(app, &data.topics);
+            if rows.is_empty() {
                 if page == 1 && data.total == 0 {
                     w::empty(ui, t, icons::CHATS, t!("No discussions yet"), t!("Nobody has started a topic here."));
                 } else {
                     ui.label(w::text(t!("No results"), 13.0, t.text_dim));
                 }
+                if super::reader_button(io, ui, t, Some(icons::REFRESH), &t!("Try again")) {
+                    hv.reader_page(io, app, target.clone(), true);
+                }
             }
-            for topic in &data.topics {
-                if parent(&topic.url).and_then(|v| v.app()) == Some(app) && ui.push_id(topic.id, |ui| topic_row(io, ui, t, topic)).inner {
-                    hv.thread_origin = hv.current().cloned().map(|v| (topic.url.clone(), v));
+            let viewport = ui.clip_rect();
+            for topic in rows {
+                let (open, bounds) = ui.push_id(("topic", topic.id, &topic.url), |ui| {
+                    let top = ui.next_widget_position().y;
+                    let open = topic_row(io, ui, t, topic);
+                    (open, (top, ui.next_widget_position().y))
+                }).inner;
+                if let Some((id, url, y)) = restore.and_then(|plan| plan.row.as_ref())
+                    && *id == topic.id && *url == topic.url
+                    // If the native host must reveal a clipped focus row, let
+                    // its existing exact-ID restore own that scroll request.
+                    && (!io.native() || (bounds.0 >= viewport.top() && bounds.1 <= viewport.bottom()))
+                    && let Some(delta) = row_scroll_delta(bounds.0 - viewport.top(), *y)
+                {
+                    ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                }
+                if open && let Some(origin) = hv.current().cloned() {
+                    hv.topic_return = TopicReturn::capture(
+                        origin.clone(), topic, page, io, viewport_scroll, bounds.0 - viewport.top(),
+                    );
+                    hv.thread_origin = Some((topic.url.clone(), origin));
                     io.go(View::Thread(topic.url.clone()));
                 }
             }
@@ -184,6 +339,11 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
             ui.label(w::text(t!("Reading only for now: replying and starting topics happen on Steam."), 11.5, t.text_faint));
         },
     );
+}
+
+fn row_scroll_delta(current_y: f32, saved_y: f32) -> Option<f32> {
+    let delta = saved_y - current_y;
+    (delta.is_finite() && delta.abs() > 0.5).then_some(delta)
 }
 
 fn topic_galley(ui: &Ui, text: String, font: egui::FontId, color: egui::Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
@@ -345,8 +505,11 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     });
     ui.add_space(6.0);
     let first = u64::from(page - 1) * u64::from(data.page_size.max(1));
-    if data.posts.is_empty() && data.total>0 && page<=pages {
-        ui.label(w::text(i18n::tr_dyn("No comments are visible on this page."),13.0,t.text_dim));
+    if data.posts.is_empty() && data.total > 0 && page <= pages {
+        ui.label(w::text(i18n::tr_dyn("No comments are visible on this page."), 13.0, t.text_dim));
+        if super::reader_button(io, ui, t, Some(icons::REFRESH), &t!("Try again")) {
+            hv.reader_page(io, app, target, true);
+        }
     }
     for (i, p) in data.posts.iter().enumerate() {
         post(hv, ui, t, io, p, Some(first + i as u64 + 1), false);
@@ -492,6 +655,60 @@ mod tests {
         assert!(hv.thread_origin.is_none());
         assert_eq!(hv.pages["forum42/"], 3);
         assert_eq!(page_key(&View::Achievements { app: 42, friend: None }), None);
+    }
+
+    #[test]
+    fn paged_topic_return_retires_on_route_change_and_only_matches_exact_row() {
+        let origin = View::Forum { app: 42, forum: "discussions/0/".into() };
+        let make = || TopicReturn {
+            origin: origin.clone(),
+            id: 123,
+            url: TOPIC.to_owned(),
+            page: 5,
+            owner: 7,
+            generation: 11,
+            language: "english".into(),
+            visit: None,
+            scroll: 612.0,
+            row_y: 52.0,
+            phase: TopicReturnPhase::Opening,
+        };
+        let row = |id, url: &str| hub::Topic { id, url: url.into(), title: "Same title".into(), ..Default::default() };
+        let mut mark = make();
+        assert!(mark.observe(&origin));
+        assert!(mark.phase == TopicReturnPhase::Opening);
+        assert!(mark.observe(&View::Thread(TOPIC.into())));
+        assert!(mark.observe(&origin));
+        assert!(mark.phase == TopicReturnPhase::Returning);
+        assert_eq!(mark.target(), Some(ReaderTarget::Topics { forum: "discussions/0/".into(), page: 5 }));
+        let plan = mark.planned_scroll(42, &[row(191, "https://steamcommunity.com/app/42/discussions/0/191/"), row(123, TOPIC)]);
+        assert_eq!(plan.offset, 612.0);
+        assert_eq!(plan.row, Some((123, TOPIC.into(), 52.0)));
+        assert_eq!(mark.planned_scroll(42, &[row(191, "https://steamcommunity.com/app/42/discussions/0/191/")]).offset, 0.0);
+        assert!(mark.planned_scroll(42, &[row(123, TOPIC), row(123, TOPIC)]).row.is_none());
+        assert!(!mark.observe(&View::Forum { app: 7, forum: "discussions/0/".into() }));
+        assert_eq!(row_scroll_delta(92.0, 52.0), Some(-40.0));
+        assert_eq!(row_scroll_delta(52.3, 52.0), None);
+    }
+
+    #[test]
+    fn topic_routes_need_a_unique_confirmed_identity() {
+        let row = |id, url: &str| hub::Topic { id, url: url.to_owned(), title: "Same title".into(), ..Default::default() };
+        let rows = [
+            row(123, TOPIC),
+            row(456, "https://steamcommunity.com/app/42/discussions/0/456/"),
+            row(1, "https://steamcommunity.com/app/7/discussions/0/1/"),
+            row(789, "https://steamcommunity.com/app/42/discussions/0/11/"),
+            row(456, "https://steamcommunity.com/app/42/discussions/9/456/"),
+            row(0, "https://steamcommunity.com/app/42/discussions/0/100/"),
+        ];
+        assert_eq!(topic_identity(42, &rows[0]), Some(123));
+        assert_eq!(topic_identity(42, &rows[1]), Some(456));
+        assert_eq!(topic_identity(42, &rows[2]), None);
+        assert_eq!(topic_identity(42, &rows[3]), None);
+        assert_eq!(topic_identity(42, &rows[5]), None);
+        assert_eq!(unique_topics(42, &rows).iter().map(|topic| topic.id).collect::<Vec<_>>(), [123]);
+        assert!(unique_topics(7, &rows[..2]).is_empty());
     }
 
     #[test]
