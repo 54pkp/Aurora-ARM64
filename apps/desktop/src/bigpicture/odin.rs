@@ -4114,6 +4114,21 @@ fn managed_target_level(overlay: &crate::overlay::Overlay, key: ManagedHudTarget
     }
 }
 
+// An empty, successfully submitted frame can retire a presentation without
+// ending a still-authorized visit. A failed wake/series proof or a changed
+// owner, level, or output is not an ordinary geometry miss.
+fn current_managed_empty_frame(
+    managed: Option<(ManagedHudTarget, PerfOverlayLevel)>,
+    output: Option<u64>,
+    painted: bool,
+    invalidated: bool,
+    selected: impl FnOnce(ManagedHudTarget) -> Option<PerfOverlayLevel>,
+) -> Option<(ManagedHudTarget, PerfOverlayLevel)> {
+    if painted || invalidated { return None; }
+    let (key, level) = managed?;
+    (output == Some(key.output_generation()) && selected(key) == Some(level)).then_some((key, level))
+}
+
 fn managed_shortcut_output_for_publication(
     output: Option<u64>,
     running: (u64, u64, Option<u32>, u64),
@@ -4325,6 +4340,36 @@ fn m26o_passive_hud_wake_retires_all_levels_without_replaying_history() {
         assert_eq!(passive_hud_sample(&mut next, old_deadline, true, cadence.interval()),
             (true, Some(PASSIVE_HUD_SAMPLE)));
     }
+}
+
+#[test]
+fn m28o_empty_native_hud_frame_preserves_only_current_visit_deadline() {
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 7, launch_revision: 19, output_generation: 11,
+    });
+    let level = PerfOverlayLevel::FullVertical;
+    let current = Some((key, level));
+    let now = Instant::now();
+    let mut deadline = None;
+    assert!(passive_hud_sample(&mut deadline, now, true, PASSIVE_HUD_SAMPLE).0);
+    for (output, painted, invalidated, live, expected) in [
+        (Some(11), false, false, Some(level), current),
+        (None, false, false, Some(level), None),
+        (Some(12), false, false, Some(level), None),
+        (Some(11), true, false, Some(level), None),
+        (Some(11), false, true, Some(level), None),
+        (Some(11), false, false, None, None),
+        (Some(11), false, false, Some(PerfOverlayLevel::HorizontalBar), None),
+    ] {
+        assert_eq!(current_managed_empty_frame(current, output, painted, invalidated, |seen| {
+            assert_eq!(seen, key);
+            live
+        }), expected);
+    }
+    // Resizes and ordinary empty clears retain a real monotonic deadline;
+    // a ready callback cannot immediately turn this miss into a new sample.
+    assert_eq!(passive_hud_sample(&mut deadline, now + Duration::from_millis(25), true, PASSIVE_HUD_SAMPLE),
+        (false, Some(Duration::from_millis(225))));
 }
 
 #[test]
@@ -4662,12 +4707,14 @@ impl ToastOverlay {
         vp.focused = Some(false);
         let t = &app.prefs.theme;
         let mut managed_draw=None;
+        let mut managed_painted = false;
         let paint_started = (sample_due && managed.is_some()).then(Instant::now);
         let mut out = self.ctx.run_ui(raw, |ui| {
             super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
             let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             managed_draw = None;
+            managed_painted = false;
             if let Some((key, level)) = managed {
                 // Mesh creation only proposes a draw. Only a matching actual
                 // Presented event can reach note_managed_game_hud_layer_presented.
@@ -4689,6 +4736,7 @@ impl ToastOverlay {
                             key, ui.ctx(), battery, temperatures),
                     },
                 );
+                managed_painted = painted;
                 managed_draw = painted.then(|| odin_layer::ManagedHudDraw { key, level, sequence: next_managed_draw_sequence() })
                     .filter(|draw| draw.sequence != 0);
             }
@@ -4768,7 +4816,21 @@ impl ToastOverlay {
             self.steam_hud_submitted |= steam_draw;
             self.managed_pending_sequence = candidate_sequence;
             if candidate_sequence.is_none() && !retired_series_draw {
-                self.retire_managed_hud(main, app, false);
+                if let Some((key, level)) = current_managed_empty_frame(
+                    managed, self.managed_output, managed_painted,
+                    series_invalidated || wake_invalidated, |key| managed_target_level(&app.overlay, key),
+                ) {
+                    // The current output couldn't paint a complete reading.
+                    // Withdraw only its old presented acknowledgement. Keep
+                    // selection, generation and scheduled cadence so ROOT
+                    // does not repeatedly rebind the same output after clear.
+                    match key {
+                        ManagedHudTarget::Steam(key) => app.overlay.retire_managed_game_hud_layer_presented(key, level),
+                        ManagedHudTarget::Shortcut(key) => app.overlay.retire_managed_shortcut_hud_layer_presented(key, level),
+                    }
+                } else {
+                    self.retire_managed_hud(main, app, false);
+                }
             }
         } else {
             self.retire_managed_hud(main, app, managed_key.is_some());
