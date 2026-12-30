@@ -9258,6 +9258,53 @@ fn rear_overview_origin(record: &Result<Option<GameControllerConfig>, ()>,
     }
 }
 
+// Keep the exact saved primary, trigger, and bounded timing semantics in
+// the quick card. R5 owns a separate subcommand row; the other three keys
+// carry their own subcommand, rather than silently hiding it in the editor.
+fn rear_overview_command(button: R5Button, delay: u16, duration: u16) -> String {
+    if button == R5Button::Unbound { return t!("Not set").to_owned(); }
+    let mut label = preset_action_label(button.label()).to_owned();
+    // Zero main duration is the natural press/hold, not a zero-length
+    // pulse. Show a known nonzero start offset and only a timed duration.
+    if delay != 0 { label.push_str(&format!(" (+{delay} ms)")); }
+    if duration != 0 { label.push_str(&format!(" ({duration} ms)")); }
+    label
+}
+
+fn rear_overview_saved_label(key: RearKey, cfg: &GameControllerConfig) -> String {
+    if !key.program_supported(cfg) { return t!("Unsupported").to_owned(); }
+    if let Some(program) = key.program(cfg) {
+        let mut label = rear_overview_command(program.main, program.main_delay_ms, program.main_duration_ms);
+        if program.press != R5Press::Regular && (program.main != R5Button::Unbound || program.sub != R5Button::Unbound) {
+            label.push_str(&format!(" \u{00b7} {}", key.localized(r5_press_label(program.press))));
+        }
+        if key != RearKey::R5 && program.sub != R5Button::Unbound {
+            label.push_str(&format!(" \u{00b7} {}: {}", t!("Sub"),
+                rear_overview_command(program.sub, program.delay_ms, program.duration_ms)));
+        }
+        return label;
+    }
+    let value = key.mapping(cfg).trim();
+    (if value.eq_ignore_ascii_case("Unbound") { t!("Not set") } else { preset_action_label(value) }).to_owned()
+}
+
+fn rear_overview_sub_label(program: R5Program) -> String {
+    rear_overview_command(program.sub, program.delay_ms, program.duration_ms)
+}
+
+// Only an exact current selected producer can establish absence. This
+// aggregate receipt means no rear input; Supported means at least one, not
+// that all four keys exist. Idle button samples and model names are not proof.
+fn rear_overview_missing(observed: Option<&client::DetectionSnapshot>, endpoint: Option<&NativeEndpoint>) -> bool {
+    let (Some(observed), Some(endpoint)) = (observed, endpoint) else { return false; };
+    let mut matching = observed.controllers.iter().filter(|pad|
+        client::pads::native_edit_endpoint(pad).as_ref() == Some(endpoint));
+    let Some(pad) = matching.next() else { return false; };
+    matching.next().is_none()
+        && client::pads::native_gyro_activation_receipt(pad).is_some_and(|receipt|
+            receipt.capabilities().back_paddle == client::pads::GyroActivationCapability::Missing)
+}
+
 fn rear_overview_labels(record: &Result<Option<GameControllerConfig>, ()>, id:AppId,
     origin:super::super::steam_ui::controller::RearBindingOrigin,
     identity:Option<&serde_json::Value>)->[String;4]{
@@ -9265,10 +9312,7 @@ fn rear_overview_labels(record: &Result<Option<GameControllerConfig>, ()>, id:Ap
     match (origin,record) {
         (O::SavedUnverified | O::EndpointProven,Ok(Some(cfg)))=>{
             let rear=cfg.rear_display(id,identity);
-            RearKey::UI.map(|key| if key.program_supported(&rear) {
-                let value = key.mapping(&rear).trim();
-                (if value.eq_ignore_ascii_case("Unbound") {t!("Not set")} else {preset_action_label(value)}).to_owned()
-            } else {t!("Unsupported").to_owned()})
+            RearKey::UI.map(|key| rear_overview_saved_label(key, &rear))
         },
         (O::Initial,_)=>RearKey::UI.map(|_|t!("Not set").to_owned()),
         (O::ReadUnavailable,_)=>RearKey::UI.map(|_|t!("Readback unavailable").to_owned()),
@@ -9310,7 +9354,7 @@ fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
     let rear_origin=rear_overview_origin(record,false,false);
     let rear_bindings=rear_overview_labels(record,0,rear_origin,None);
     ControllerQuickSummary {
-        extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None,
+        extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None, rear_input_missing:false,
         rear_bindings, gyro_mode: (if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()}).to_owned(),
         gyro_note:None, gyro_proof:None, odin_test:None, odin_overview:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
@@ -9372,6 +9416,52 @@ fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_fai
     assert!(lock.try_lock().is_err());
     drop(held);
     assert!(saved_record_from(&lock.try_lock().unwrap(),42).is_err());
+}
+
+#[test]
+fn m28u_saved_compound_rear_overview_retains_trigger_sub_and_timing_without_false_mapping() {
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    let mut cfg = GameControllerConfig::default();
+    let program = R5Program { main: R5Button::X, press: R5Press::ChordLb, sub: R5Button::B,
+        main_delay_ms: 100, main_duration_ms: 0, delay_ms: 150, duration_ms: 300 };
+    let exact = serde_json::json!({"scope_version": 2, "owner": 76561197960265735u64,
+        "login_epoch": 9, "account": 7, "game": 42, "choice": BindingChoice::Auto,
+        "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+        "device": {"backend":"SDL3", "id":"fixture", "vendor":1, "product":2, "generation":8, "epoch":"fixture"},
+        "set": "Combat", "index": 1});
+    let bank = RearPrograms { l4: Some(program),
+        r4: Some(R5Program { main: R5Button::Unbound, ..program }),
+        l5: Some(R5Program { main: R5Button::Unbound, sub: R5Button::Unbound, ..program }),
+        ..Default::default() };
+    cfg.r5_program = Some(program); // existing explicit legacy R5 inheritance
+    cfg.rear_programs.l4 = Some(R5Program { main: R5Button::A, ..Default::default() }); // old non-authoritative mirror
+    assert!(client::pads::RearProgramGroup::set(42, &mut cfg.rear_program_groups,
+        &exact, RearPrograms::default(), bank));
+    let labels = rear_overview_labels(&Ok(Some(cfg.clone())), 42, O::EndpointProven, Some(&exact));
+    assert!(labels[0].contains("X") && labels[0].contains("B") && labels[0].contains("+100 ms"));
+    assert!(labels[0].contains("+150 ms") && labels[0].contains("300 ms"));
+    assert!(labels[0].contains(RearKey::L4.localized(r5_press_label(program.press)).as_ref()));
+    assert!(!labels[0].contains("(0 ms)"), "natural main hold must not be portrayed as zero-duration");
+    assert!(labels[1].starts_with(t!("Not set")) && labels[1].contains(t!("Sub")));
+    assert_eq!(labels[2], t!("Not set"));
+    assert!(!labels[3].contains(t!("Sub")), "R5 owns its separate subcommand row");
+    assert_eq!(rear_overview_sub_label(program), format!("{} (+150 ms) (300 ms)", preset_action_label(R5Button::B.label())));
+    assert_eq!(rear_overview_labels(&Ok(Some(cfg.clone())), 42, O::ScopeUnavailable, None),
+        RearKey::UI.map(|_| t!("Unavailable").to_owned()));
+    assert_eq!(rear_overview_labels(&Err(()), 42, O::ReadUnavailable, None),
+        RearKey::UI.map(|_| t!("Readback unavailable").to_owned()));
+    let mut other = exact.clone();
+    other["index"] = serde_json::json!(2);
+    let unrelated = rear_overview_labels(&Ok(Some(cfg.clone())), 42, O::SavedUnverified, Some(&other));
+    assert_ne!(unrelated[0], labels[0], "do not borrow another action-set program or old mirror");
+    // Malformed direct program remains unrepresentable (the real bank writer
+    // itself refuses it); never silently normalize to a plausible preview.
+    cfg.rear_programs.l4 = Some(R5Program { main_delay_ms: R5Program::MAX_MS + 1, ..program });
+    assert_eq!(rear_overview_saved_label(RearKey::L4, &cfg), t!("Unsupported"));
+    // No current selected producer cannot prove an absent key.
+    let empty = client::DetectionSnapshot::default();
+    assert!(!rear_overview_missing(Some(&empty), None));
+    assert!(!rear_overview_missing(None, None));
 }
 
 #[test]
@@ -9481,6 +9571,7 @@ pub(super) fn overview_summary_scoped(
                 || display.ready().is_some_and(|ctx| ctx.browse_default));
         let bank_reviewable = rear_identity.is_some() || known_legacy;
         let endpoint=observed.and_then(|snap| selected_endpoint(snap,bp.settings.layout.native_endpoint.as_ref()));
+        out.rear_input_missing = rear_overview_missing(observed, endpoint.as_ref());
         out.rear_origin=rear_overview_origin(&record,bank_reviewable,endpoint.is_some());
         // A default-equivalent explicitly saved row is still real. A missing
         // row is never promoted by equality with the seed or a ready endpoint.
@@ -9504,16 +9595,15 @@ pub(super) fn overview_summary_scoped(
         if bank_reviewable && record.is_ok() && out.rear_origin != Rear::SourcePreview {
             out.rear_scope_proof=Some(Id::unique(("rear-overview-origin",scope.owner,scope.game,scope.opened,
                 catalog_login(f),client::preferences_revision(),client::ActionSetSummary::selection_revision(id),
-                format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin)));
+                format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin,
+                format!("{rear_identity:?}"), serde_json::to_string(&cfg).ok())));
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             if matches!(out.rear_origin, Rear::SavedUnverified | Rear::EndpointProven)
                 && RearKey::R5.program_supported(&rear_cfg)
             {
-                let sub = RearKey::R5.effective(&rear_cfg).sub;
-                out.r5_subcommand = Some((if sub == R5Button::Unbound { t!("Not set") }
-                    else { preset_action_label(sub.label()) }).to_owned());
+                out.r5_subcommand = Some(rear_overview_sub_label(RearKey::R5.effective(&rear_cfg)));
             }
-            if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
+            if !out.rear_input_missing && (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
                 && overview_interactive(bp,ui,f,id)
                 && RearKey::R5.program_supported(&rear_cfg) {
                 let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
@@ -9525,8 +9615,7 @@ pub(super) fn overview_summary_scoped(
                     let program = RearKey::R5.effective(&rear_cfg);
                     out.r5_sub_proof = overview_rear_proof(&editor, program);
                     if out.r5_sub_proof.is_some() {
-                        out.r5_subcommand = Some((if program.sub == R5Button::Unbound { t!("Not set") }
-                            else { preset_action_label(program.sub.label()) }).to_owned());
+                        out.r5_subcommand = Some(rear_overview_sub_label(program));
                     }
                 }
             }
@@ -10171,8 +10260,9 @@ fn save_overview_choice(
     true
 }
 
-fn update_overview_choice(id: AppId, edit: OverviewEdit) -> bool {
+fn update_overview_choice(id: AppId, edit: OverviewEdit, reviewed: &Option<GameControllerConfig>) -> bool {
     let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+    if saved_record_from(&store, id).ok().as_ref() != Some(reviewed) { return false; }
     let expected=store.clone();
     save_overview_choice(&mut store,id,edit,|next|commit_controller_config_at(&controller_config_path(),&expected,next))
 }
@@ -10276,11 +10366,21 @@ pub(super) fn overview_control(
             ui.ctx().request_repaint();
             return;
         },
-        Action::ToggleExtendedButtons(expected) => Some(OverviewEdit::ToggleExtendedButtons(expected)),
+        Action::ToggleExtendedButtons(expected) => {
+            let opener = controller::overview_extended_buttons_id(id);
+            let Some((rect, Place::Page)) = bp.focus.focused() else { return; };
+            if bp.focus.current != Some(opener) || !f.view.contains_rect(rect) { return; }
+            let Ok(record) = overview_config_readback(id) else { return; };
+            let snapshot = client::poll_controllers();
+            let quick = overview_summary_scoped(bp, ui, f, id, Some(&snapshot));
+            if !controller::take_overview_toggle_witness(ui, id, rect, expected, &snapshot, &quick)
+                || overview_config_readback(id).ok().as_ref() != Some(&record) { return; }
+            Some((OverviewEdit::ToggleExtendedButtons(expected), record))
+        },
         _ => None,
     };
-    if let Some(edit) = edit {
-        let save = || update_overview_choice(id, edit);
+    if let Some((edit, reviewed)) = edit {
+        let save = || update_overview_choice(id, edit, &reviewed);
         let ok = match (input.as_ref(), wake) {
             (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
             (None, None) => save(),
@@ -17044,7 +17144,7 @@ mod w25_native_card_tests {
                 can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
                 quick: Some(c::ControllerQuickSummary {
                     extended_buttons_enabled: false, rear_origin:c::RearBindingOrigin::EndpointProven,
-                    rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    rear_scope_proof:None, rear_input_missing:false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
                     gyro_mode: t!("Gyroscope inspection only").to_owned(), gyro_note: None, gyro_proof: None, odin_test: None,
                     odin_overview:Some(c::OdinMotionOverview{status:label,reason:t!("Start this game to configure Odin gyro as mouse."),settings:None}),
