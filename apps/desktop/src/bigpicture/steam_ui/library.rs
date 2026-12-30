@@ -1252,6 +1252,19 @@ impl BatchFilterDraft {
     }
 }
 
+// All overlay variants, including Sort and the shortcut menu, belong to
+// the committed query that was visible when their controls were painted.
+// Preedit is owned by the editor and is deliberately not part of this proof.
+fn library_overlay_query_matches(bound: &mut Option<(bool, String)>, editing: bool, query: &str) -> bool {
+    match bound.as_ref() {
+        Some((was_editing, committed)) => *was_editing == editing && committed == query,
+        None => {
+            *bound = Some((editing, query.to_owned()));
+            true
+        }
+    }
+}
+
 /// State for the exclusive Library overlay slot: `X` opens Filters, `Y` opens Sort and `☰` opens Options.
 /// Each instance has its own focus and scroll; the library grid remains paused.
 pub(crate) struct LibraryFilterDrawerState {
@@ -1277,6 +1290,7 @@ pub(crate) struct LibraryFilterDrawerState {
     filter_scope: Option<FilterScope>,
     // Outer None = not yet bound; Some(None) = explicitly opened at root.
     filter_collection: Option<Option<CollectionKey>>,
+    filter_query: Option<(bool, String)>,
     filter_draft: Option<FilterSession>,
     shortcut_draft: Option<(FilterScope,u64,ShortcutView,ShortcutView)>,
     shortcut_options_anchor: Option<(Id, Option<ShortcutStop>)>,
@@ -1310,6 +1324,7 @@ impl LibraryFilterDrawerState {
             filter_batch: Vec::new(),
             filter_scope: None,
             filter_collection: None,
+            filter_query: None,
             filter_draft: None,
             shortcut_draft: None,
             shortcut_options_anchor: None,
@@ -1397,7 +1412,7 @@ impl LibraryFilterDrawerState {
     }
 
     pub(crate) fn bind_scope(&mut self,scope:FilterScope){
-        self.filter_scope=Some(scope);self.filter_collection=None;
+        self.filter_scope=Some(scope);self.filter_collection=None;self.filter_query=None;
         self.dir=None;self.press=false;self.focus=Focus::default();
         self.sort_cancel_pointer = None;
         self.sort_cancel_painted = None;
@@ -3085,7 +3100,7 @@ fn draw_inner(
 
     // 4. Ultra-thin `.AppGridFilterHeader` hairline separator ONLY (ZERO Aurora 3-button toolbar pills!).
     let filter_header_h = FILTER_HEADER_HEIGHT_PX * s;
-    let filter_header_rect = Rect::from_min_size(
+    let mut filter_header_rect = Rect::from_min_size(
         pos2(content_left, y),
         vec2(content_w, filter_header_h),
     );
@@ -3101,13 +3116,17 @@ fn draw_inner(
     if let Some(label) = local_filter.or_else(|| applied_filter_label(model)) {
         // Only committed, explicit filter state creates a chip. Visiting a
         // drawer, canceling with Esc or browsing Installed is not a change.
-        let p = ui.painter().with_clip_rect(clip.intersect(filter_header_rect));
+        let chip_left = cover_left.clamp(filter_header_rect.left(),
+            (filter_header_rect.right() - 1.0).max(filter_header_rect.left()));
+        let available = (filter_header_rect.right() - chip_left).max(0.0);
         let ink = SpPalette::HIGH_EMPHASIS;
         let font = w::font(SpTypography::FIELD_LABEL * s);
-        let text = p.layout_no_wrap(label, font, ink);
-        let chip = Rect::from_center_size(
-            pos2(cover_left + (text.size().x / 2.0 + 8.0*s),filter_header_rect.center().y),
-            vec2(text.size().x + 16.0*s, filter_header_rect.height()));
+        let text = library_filter_text(ui.painter(), &label, font, ink, 0.0, available - 16.0*s);
+        filter_header_rect.max.y = filter_header_rect.top()
+            + filter_header_rect.height().max(text.size().y + 6.0*s);
+        let chip = Rect::from_min_size(pos2(chip_left, filter_header_rect.top()),
+            vec2((text.size().x + 16.0*s).min(available), filter_header_rect.height()));
+        let p = ui.painter().with_clip_rect(clip.intersect(chip));
         p.rect_filled(chip, primitives::corner_radius(4.0*s), SpPalette::GREYNEUTRAL_6);
         p.galley(chip.center()-text.size()/2.0, text, ink);
     } else if model.active_tab == LibraryTab::Soundtracks {
@@ -3123,19 +3142,21 @@ fn draw_inner(
     } else if model.active_tab == LibraryTab::NonSteam {
         let order=model.shortcut_view.sort.label();
         let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
-        paint_filter_header(ui.painter(),filter_header_rect,&status,model.shortcut_view.active_count()>0,s);
+        filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status, model.shortcut_view.active_count()>0, s);
     } else if let Some(sort) = root_collections.and_then(|cards| cards.plan.sort) {
         if collection_reference.is_none() {
             let mode = sort.label();
             let status = t!("Sorted by {mode}", mode = mode).to_uppercase();
-            paint_filter_header(ui.painter(), filter_header_rect, &status, false, s);
+            filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status, false, s);
         }
     } else if collection_reference.is_none() && uses_steam_facets(model.active_tab)
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
-        paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
+        filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
     }
-    let mut y = shelf.map_or(filter_header_rect.bottom() + 8.0 * s + after_recent, |g| g.top(tab_bar_full.bottom()));
+    let extra_filter_height = filter_header_rect.height() - filter_header_h;
+    let mut y = shelf.map_or(filter_header_rect.bottom() + 8.0 * s + after_recent,
+        |g| g.top(tab_bar_full.bottom()) + extra_filter_height);
 
     // 5. Optional Inline SteamOS Search input ONLY while `search_open || !search_query.is_empty()`.
     if model.search_open || !model.search_query.is_empty() {
@@ -3491,27 +3512,26 @@ fn paint_soundtrack_heading(p:&Painter,band:Rect,label:Option<&str>,contrast:boo
     }
 }
 
-fn paint_filter_header(p: &Painter, rect: Rect, text: &str, has_filters: bool, s: f32) {
-    if !primitives::rect_is_finite(rect) {
-        return;
-    }
-    let text_color = if has_filters {
-        SpPalette::BLUE_8
-    } else {
-        SpPalette::GREYNEUTRAL_11
-    };
+fn library_filter_text(p: &Painter, text: &str, font: egui::FontId,
+    ink: Color32, tracking: f32, width: f32) -> std::sync::Arc<egui::Galley>
+{
     let mut job = LayoutJob::default();
-    job.append(
-        text,
-        0.0,
-        TextFormat {
-            font_id: w::font_bold(SpTypography::FIELD_DESC * s),
-            extra_letter_spacing: 0.6 * s,
-            color: text_color,
-            ..Default::default()
-        },
-    );
-    let galley = p.layout_job(job);
+    job.append(text, 0.0, TextFormat {
+        font_id: font, extra_letter_spacing: tracking, color: ink, ..Default::default()
+    });
+    job.wrap.max_width = width.max(1.0);
+    p.layout_job(job)
+}
+
+fn paint_filter_header(p: &Painter, mut rect: Rect, text: &str, has_filters: bool, s: f32) -> Rect {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() {
+        return rect;
+    }
+    let text_color = if has_filters { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_11 };
+    let galley = library_filter_text(p, text, w::font_bold(SpTypography::FIELD_DESC * s),
+        text_color, 0.6 * s, rect.width() - 8.0*s);
+    rect.max.y = rect.top() + rect.height().max(galley.size().y + 4.0*s);
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let label_w = galley.size().x.min(rect.width());
     let cy = rect.center().y;
     let g_pos = Align2::CENTER_CENTER
@@ -3529,6 +3549,34 @@ fn paint_filter_header(p: &Painter, rect: Rect, text: &str, has_filters: bool, s
     if right_start < rect.right() - 4.0 * s {
         p.line_segment([pos2(right_start, cy), pos2(rect.right(), cy)], line_stroke);
     }
+    rect
+}
+
+/// Keep the established single row where it fits; wrap the controls below
+/// the editor on narrow surfaces instead of clipping their hit rectangles.
+fn inline_search_rects(band: Rect, minimum_field: f32, maximum_field: f32, gap: f32,
+    actions: [Option<f32>; 2]) -> (Rect, [Option<Rect>; 2], f32)
+{
+    let trailing: f32 = actions.iter().flatten().map(|&width| width + gap).sum();
+    let inline = band.width() >= minimum_field + trailing || trailing == 0.0;
+    let field_w = (if inline { band.width() - trailing } else { band.width() }).min(maximum_field);
+    let field = Rect::from_min_size(band.min, vec2(field_w, band.height()));
+    let (mut x, mut y) = if inline { (field.right(), field.top()) }
+        else { (band.left(), field.bottom() + gap) };
+    let mut bottom = field.bottom();
+    let buttons = actions.map(|preferred| preferred.map(|preferred| {
+        let w = preferred.min(band.width());
+        if x > band.left() && x + gap + w > band.right() {
+            x = band.left();
+            y += band.height() + gap;
+        }
+        if x > band.left() { x += gap; }
+        let rect = Rect::from_min_size(pos2(x, y), vec2(w, band.height()));
+        x = rect.right();
+        bottom = bottom.max(rect.bottom());
+        rect
+    }));
+    (field, buttons, bottom)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3550,23 +3598,19 @@ fn draw_inline_search_bar(
 
     let p = ui.painter();
     let band = Rect::from_min_size(pos2(left, top), vec2(width, h));
-    p.with_clip_rect(clip).rect_filled(band, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_3);
-    let btn_font = w::font_semibold(SpTypography::ACTIVITY_META * s);
-    let clear_w = if show_clear {
-        (paint::text_width(p, t!("Clear"), btn_font.clone()) + 36.0 * s).max(88.0 * s)
-    } else {
-        0.0
-    };
-    let close_w = if show_close {
-        (paint::text_width(p, t!("Close"), btn_font) + 36.0 * s).max(88.0 * s)
-    } else {
-        0.0
-    };
-
-    let trailing_w = (if show_clear { clear_w + btn_gap } else { 0.0 })
-        + (if show_close { close_w + btn_gap } else { 0.0 });
-    let field_w = (width - trailing_w).clamp(160.0 * s, SpMetrics::CONTENT_MAX_WIDTH * s);
-    let field_rect = Rect::from_min_size(pos2(left, top), vec2(field_w, h));
+    let btn_font = w::font_bold(SpTypography::FIELD_LABEL * s);
+    let clear_w = show_clear.then(|| {
+        let icon = paint::text_width(p, icons::X, w::font(16.0 * s));
+        (paint::text_width(p, t!("Clear"), btn_font.clone()) + icon + 36.0 * s).max(88.0 * s)
+    });
+    let close_w = show_close.then(|| {
+        (paint::text_width(p, t!("Close"), btn_font) + 28.0 * s).max(88.0 * s)
+    });
+    let (field_rect, [clear_rect, close_rect], bottom) = inline_search_rects(
+        band, 160.0 * s, SpMetrics::CONTENT_MAX_WIDTH * s, btn_gap, [clear_w, close_w]);
+    p.with_clip_rect(clip).rect_filled(
+        Rect::from_min_max(band.min, pos2(band.right(), bottom)),
+        CornerRadius::ZERO, SpPalette::GREYNEUTRAL_3);
     if model.search_open {
         bp.osk.field_rect = Some(field_rect);
     }
@@ -3642,9 +3686,7 @@ fn draw_inline_search_bar(
         action = Some(LibraryAction::OpenSearch);
     }
 
-    let mut bx = field_rect.right() + btn_gap;
-    if show_clear {
-        let clear_rect = Rect::from_min_size(pos2(bx, top), vec2(clear_w, h));
+    if let Some(clear_rect) = clear_rect {
         let clear_hit = primitives::sp_button(
             ui,
             &mut bp.focus,
@@ -3660,11 +3702,9 @@ fn draw_inline_search_bar(
         if clear_hit.activated && action.is_none() {
             action = Some(LibraryAction::UpdateSearchQuery(String::new()));
         }
-        bx = clear_rect.right() + btn_gap;
     }
 
-    if show_close {
-        let close_rect = Rect::from_min_size(pos2(bx, top), vec2(close_w, h));
+    if let Some(close_rect) = close_rect {
         let close_hit = primitives::sp_button(
             ui,
             &mut bp.focus,
@@ -3682,7 +3722,7 @@ fn draw_inline_search_bar(
         }
     }
 
-    (field_rect.bottom() + 14.0 * s, action)
+    (bottom + 14.0 * s, action)
 }
 
 fn paint_remote_play_notice(
@@ -7025,36 +7065,32 @@ fn draw_empty_state(
         (t!("No games here"), t!("Switch to All games to see everything you own."))
     };
 
-    paint::line(
-        p,
-        pos2(cx, icon_y + 48.0 * s),
-        Align2::CENTER_CENTER,
-        title,
-        w::font_bold(SpTypography::PAGE_TITLE * s),
-        SpPalette::HIGH_EMPHASIS,
-        (width - 48.0 * s).max(1.0),
-    );
+    let title = library_filter_text(p, title, w::font_bold(SpTypography::PAGE_TITLE * s),
+        SpPalette::HIGH_EMPHASIS, 0.0, width - 48.0*s);
+    let title_pos = Align2::CENTER_CENTER.anchor_size(
+        pos2(cx, icon_y + 48.0*s), title.size()).min;
+    let mut text_bottom = title_pos.y + title.size().y;
+    let text_p = p.with_clip_rect(clip);
+    text_p.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
     if !subtitle.is_empty() {
-        paint::line(
-            p,
-            pos2(cx, icon_y + 80.0 * s),
-            Align2::CENTER_CENTER,
-            subtitle,
-            w::font(SpTypography::FIELD_LABEL * s),
-            SpPalette::GREYNEUTRAL_11,
-            (width - 64.0 * s).max(1.0),
-        );
+        let line = library_filter_text(p, subtitle, w::font(SpTypography::FIELD_LABEL * s),
+            SpPalette::GREYNEUTRAL_11, 0.0, width - 64.0*s);
+        let line_top = (icon_y + 80.0*s - line.size().y/2.0).max(text_bottom + 6.0*s);
+        let line_pos = pos2(cx - line.size().x/2.0, line_top);
+        text_bottom = line_top + line.size().y;
+        text_p.galley(line_pos, line, SpPalette::GREYNEUTRAL_11);
     }
 
     let mut action = None;
-    let mut bottom = icon_y + 132.0 * s;
+    let mut bottom = (icon_y + 132.0 * s).max(text_bottom + 16.0*s);
     if let Some(selection) = clear_selection {
         let label = t!("Clear filters");
         let btn_w = (paint::text_width(p, label, w::font_semibold(15.0 * s)) + 52.0 * s)
             .max(168.0 * s)
             .min(width);
         let btn_h = paint::row_height(44.0, s);
-        let btn_rect = Rect::from_center_size(pos2(cx, icon_y + 132.0 * s), vec2(btn_w, btn_h));
+        let btn_center = (icon_y + 132.0*s).max(text_bottom + 12.0*s + btn_h/2.0);
+        let btn_rect = Rect::from_center_size(pos2(cx, btn_center), vec2(btn_w, btn_h));
         let id = Id::unique("bp-steam-lib-empty-clear-filters");
         let previous_focus = (bp.focus.current, bp.focus.by_pointer);
         let hit = primitives::sp_button(
@@ -8382,7 +8418,11 @@ pub(crate) fn draw_library_overlay(
         state.bind_scope(scope);
     }
     let collection = model.drilled_collection.as_ref().map(|(key,_)|key);
-    if !state.collection_scope_matches(collection) {
+    if !state.collection_scope_matches(collection)
+        || !library_overlay_query_matches(&mut state.filter_query, model.search_open, &model.search_query)
+    {
+        // Retire any staged A/release before drawing the next projection.
+        // Closing the old overlay doesn't alter the new committed text.
         return state.finish_filter(false);
     }
     state.w08_controls = w08_native_path();
@@ -13055,6 +13095,51 @@ mod tests {
                     assert_ne!(text.galley.text(),t!("Read-only"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m25h_search_bar_keeps_editor_and_both_actions_inside_short_scaled_views() {
+        for scale in [1.0, 1.42, 1.5] {
+            for width in [165.0, 255.0, 980.0] {
+                let band = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, 48.0*scale));
+                let (field, [clear, close], bottom) = inline_search_rects(
+                    band, 160.0*scale, 880.0, 8.0*scale, [Some(118.0*scale), Some(104.0*scale)]);
+                let clear = clear.unwrap();
+                let close = close.unwrap();
+                let result = Rect::from_min_max(band.min, pos2(band.right(), bottom));
+                for control in [field, clear, close] {
+                    assert!(result.expand(0.01).contains_rect(control), "{scale}/{width}: {control:?}");
+                    assert!(control.width() >= 44.0 && control.height() >= 44.0);
+                }
+                assert!(!field.intersect(clear).is_positive() && !field.intersect(close).is_positive());
+                assert!(!clear.intersect(close).is_positive());
+                assert_eq!(field.height() == bottom-field.top(), width >= 980.0);
+            }
+        }
+    }
+
+    #[test]
+    fn m25h_library_overlay_retires_before_sort_accepts_changed_or_cleared_query() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        for next_query in ["中", ""] {
+            let ctx = egui::Context::default();
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            let mut model = sample_model(LibraryTab::AllGames);
+            model.search_query = "中🧑‍🚀".into();
+            let mut frame = |state: &mut LibraryFilterDrawerState, model: &LibraryModel, now| {
+                let mut action = (None, false);
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                    action = draw_library_overlay(state, ui, screen, 1.42, now, model, true);
+                }).textures_delta.clear();
+                action
+            };
+            assert_eq!(frame(&mut state, &model, 1.0), (None, false));
+            assert_eq!(frame(&mut state, &model, 1.1), (None, false));
+            assert!(!state.handle_press(Press::A, 1.2));
+            model.search_query = next_query.to_owned();
+            assert_eq!(frame(&mut state, &model, 1.2), (None, true));
+            assert!(!state.press && state.sort_choice_painted.is_none());
         }
     }
 
