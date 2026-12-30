@@ -1776,6 +1776,23 @@ fn secondary_action_label(status: InviteStatus, decision: InviteDecision) -> &'s
     }
 }
 
+// Read the authoritative room tail even when it is a tombstone. Do not
+// search older rows for a replacement or choose between duplicate ordinals.
+fn current_group_game_message(state: &client::State, group: u64, room: u64) -> Option<&model::GroupMessage> {
+    let stored = state.chat_groups.get(&group)?;
+    if !group_invite_history(stored, group, room, state.steam_id) { return None; }
+    let channel = super::group_voice::unique_channel(stored, room)?;
+    let history = state.group_messages.get(&(group, room))?;
+    let m = super::chat_history::newest_room_message(group, room, history)?;
+    if !super::chat_history::group_history_current(
+        Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
+    ) || history.iter().filter(|row| (row.group_id, row.chat_id, row.time, row.ordinal)
+        == (group, room, m.time, m.ordinal)).take(2).count() != 1 {
+        return None;
+    }
+    Some(m)
+}
+
 fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, u32, &GameInvite)> {
     if state.steam_id == 0 || state.account == "demo" {
         return None;
@@ -1788,18 +1805,8 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
             (m.from, m.time, 0, m.invite.as_ref()?)
         }
         ChatTarget::Group(group, room) => {
-            let stored = state.chat_groups.get(&group)?;
-            if room == 0 || group == 0 || stored.id != group { return None; }
-            if !group_invite_history(stored, group, room, state.steam_id) { return None; }
-            let channel = super::group_voice::unique_channel(stored, room).filter(|c| !c.voice_allowed)?;
-            let m = super::chat_history::newest_room_message(group, room,
-                state.group_messages.get(&(group, room))?)?;
-            if !super::chat_history::group_history_current(
-                Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
-            ) {
-                return None;
-            }
-            if m.deleted || m.server_msg.is_some() || (m.group_id, m.chat_id) != (group, room) { return None; }
+            let m = current_group_game_message(state, group, room)?;
+            if m.deleted || m.server_msg.is_some() { return None; }
             (m.from, m.time, m.ordinal, m.invite.as_ref()?)
         }
     };
@@ -1809,8 +1816,13 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
 
 fn invite_id(state: &client::State, target: ChatTarget) -> Option<Id> {
     let (from, time, ordinal, invite) = raw_tail(state, target)?;
+    Some(invite_event_id(state.steam_id, target, from, time, ordinal, invite))
+}
+
+fn invite_event_id(owner: SteamId, target: ChatTarget, from: SteamId, time: u64,
+                   ordinal: u32, invite: &GameInvite) -> Id {
     let destination = crate::builtin::chat_render::invite_tag(&invite.connect);
-    Some(Id::unique(("bp-invite-id", state.steam_id, target, from, invite.app_id, time, ordinal, destination)))
+    Id::unique(("bp-invite-id", owner, target, from, invite.app_id, time, ordinal, destination))
 }
 
 fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -> Option<Card> {
@@ -1836,6 +1848,77 @@ fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -
     Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
 }
 
+// One timeline head per authenticated account and group room, shared by
+// QAM and both chat surfaces. Only opaque identities and ordering are kept;
+// a missing snapshot cannot erase a terminal decision or rewind a room.
+#[derive(Clone, Copy)]
+struct ObservedGroupGameInvite {
+    login: GroupInviteLogin,
+    position: (u64, u32),
+    id: Option<Id>,
+    retired: bool,
+}
+
+#[derive(Clone, Default)]
+struct GroupGameInviteAvailability {
+    rooms: std::collections::HashMap<Id, ObservedGroupGameInvite>,
+}
+
+impl GroupGameInviteAvailability {
+    fn room_key(owner: SteamId, target: ChatTarget) -> Id {
+        Id::unique(("group-game-invite-room", owner, target))
+    }
+
+    fn allows(&mut self, state: &client::State, login: GroupInviteLogin, target: ChatTarget, now: u64) -> bool {
+        let ChatTarget::Group(group, room) = target else { return false; };
+        if group == 0 || room == 0 || login.owner == 0 || login.login == 0 || login.epoch == 0
+            || login.owner != state.steam_id || login.epoch != state.launch_epoch
+            || !state.online() || state.phase != client::state::Phase::LoggedIn || state.account == "demo" {
+            return false;
+        }
+        let Some(m) = current_group_game_message(state, group, room) else { return false; };
+        let position = (m.time, m.ordinal);
+        if m.time == 0 { return false; }
+        let id = m.invite.as_ref()
+            .filter(|i| m.from != 0 && m.from != login.owner && i.app_id != 0)
+            .map(|i| invite_event_id(login.owner, target, m.from, m.time, m.ordinal, i));
+        let retired = id.is_none() || m.deleted || m.server_msg.is_some()
+            || now.checked_sub(m.time).is_some_and(|age| age > INVITE_MAX_AGE_SECS);
+        let key = Self::room_key(login.owner, target);
+        if let Some(seen) = self.rooms.get_mut(&key) {
+            if position < seen.position { return false; }
+            if position == seen.position {
+                // The same server row cannot change identity or become actionable
+                // again after a relogin, confirmed expiry, delete or local response.
+                seen.retired |= retired || seen.id != id || seen.login != login;
+                return !seen.retired && !is_expired(m.time, now);
+            }
+            *seen = ObservedGroupGameInvite { login, position, id, retired };
+        } else {
+            // Don't allocate for unrelated text-only chats. Under pressure,
+            // withhold a new shortcut rather than evict earlier safety history.
+            const MAX_TRACKED_ROOMS: usize = 1024;
+            if id.is_none() || self.rooms.len() >= MAX_TRACKED_ROOMS { return false; }
+            self.rooms.insert(key, ObservedGroupGameInvite { login, position, id, retired });
+        }
+        !retired && !is_expired(m.time, now)
+    }
+
+    fn respond(&mut self, login: GroupInviteLogin, target: ChatTarget, id: Id) {
+        if let Some(seen) = self.rooms.get_mut(&Self::room_key(login.owner, target))
+            && seen.login == login && seen.id == Some(id)
+        {
+            seen.retired = true;
+        }
+    }
+}
+
+fn with_group_game_invites<T>(ctx: &egui::Context, f: impl FnOnce(&mut GroupGameInviteAvailability) -> T) -> T {
+    ctx.data_mut(|data| f(data.get_temp_mut_or_default::<GroupGameInviteAvailability>(
+        Id::unique("bp-group-game-invite-availability"),
+    )))
+}
+
 /// A QAM row is only a local link to an already managed chat card. Neither
 /// the notification payload nor the chat prose can become a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1858,11 +1941,6 @@ fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTar
 {
     if state.steam_id != login.owner || state.launch_epoch != login.epoch { return None; }
     let card = latest_at(state, target, Some(now))?;
-    if let ChatTarget::Group(group, room) = target {
-        let history = state.group_messages.get(&(group, room))?;
-        if history.iter().filter(|m| (m.group_id, m.chat_id, m.time, m.ordinal)
-            == (group, room, card.time, card.ordinal)).count() != 1 { return None; }
-    }
     let tail = invite_id(state, target)?;
     if guard.account_scope == Some(Id::unique(("bp-chat-invite-owner", state.steam_id)))
         && (guard.retired.contains(&Some(tail))
@@ -1877,6 +1955,13 @@ fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTar
     Some(QamIncomingInvite { target, identity, time: card.time, from: card.from, app: card.app })
 }
 
+fn qam_group_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTarget,
+    now: u64, guard: &InviteGuard, availability: &mut GroupGameInviteAvailability,
+) -> Option<QamIncomingInvite> {
+    if !availability.allows(state, login, target, now) { return None; }
+    qam_invite_at(state, login, target, now, guard)
+}
+
 pub(in crate::bigpicture) fn qam_incoming(
     app: &crate::app::SteamApp, ctx: &egui::Context, in_game: bool,
 ) -> Vec<QamIncomingInvite> {
@@ -1885,8 +1970,15 @@ pub(in crate::bigpicture) fn qam_incoming(
     let now = super::now_unix();
     let guard = ctx.data(|d| d.get_temp::<InviteGuard>(guard_key(in_game))).unwrap_or_default();
     let mut cards: Vec<_> = state.chats.iter().map(|(id, _)| ChatTarget::Friend(*id))
-        .chain(state.group_messages.iter().map(|(&(group, room), _)| ChatTarget::Group(group, room)))
         .filter_map(|target| qam_invite_at(state, login, target, now, &guard)).collect();
+    with_group_game_invites(ctx, |availability| {
+        cards.extend(state.group_messages.iter().filter_map(|(&(group, room), _)| {
+            let target = ChatTarget::Group(group, room);
+            qam_group_invite_at(state, login, target, now, &guard, availability)
+        }));
+    });
+    // Both direct and group candidates still need this login's verified
+    // relationship; the group room/row retirement is an additional gate.
     cards.retain(|card|
         client::chat_delivery::current_peer_relationship(state, login.owner, card.from).is_ok());
     cards.sort_by_key(|c| (std::cmp::Reverse(c.time), c.identity.value()));
@@ -2460,7 +2552,15 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             client::chat_delivery::current_peer_relationship(state, state.steam_id, from).err()
         }).flatten()
     });
-    let card = if relationship_denial.is_none() { latest_at(state, target, Some(now)) } else { None };
+    let group_login = match target {
+        ChatTarget::Group(..) => GroupInviteLogin::from_frame(f),
+        ChatTarget::Friend(_) => None,
+    };
+    let group_allowed = matches!(target, ChatTarget::Friend(_)) || group_login.is_some_and(|login|
+        with_group_game_invites(ui.ctx(), |availability| availability.allows(state, login, target, now)));
+    // Membership/row continuity and relationship admission are independent.
+    let card = (group_allowed && relationship_denial.is_none())
+        .then(|| latest_at(state, target, Some(now))).flatten();
     // Offline/access-loss still retires the cached raw identity; a blocked,
     // expired or uncertain online candidate never replaces a live identity.
     let allowed = guard.allow(online && source_allowed,
@@ -2646,6 +2746,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             InviteDecision::Dismissed
         };
         guard.record(id, next_decision);
+        if let Some(login) = group_login {
+            with_group_game_invites(ui.ctx(), |availability| availability.respond(login, target, id));
+        }
         guard.focus_keys = None;
         guard.reset_input();
         restore_focus_after_invite(bp, area.height() >= 40.0 * s, guard.history_focus);
@@ -2682,6 +2785,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             // Do not publish a false accepted decision or stale return
             // bookmark if PIN/navigation/draft parking denied the route.
             guard.record_navigation(id, status);
+            if status == InviteStatus::Joinable && let Some(login) = group_login {
+                with_group_game_invites(ui.ctx(), |availability| availability.respond(login, target, id));
+            }
             ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         }
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
@@ -2769,6 +2875,80 @@ mod tests {
         state.chats.get_or_default(2)[0].text = "steam://run/42//fake".into();
         assert!(qam_invite_at(&state, login, ChatTarget::Friend(2), 9, &guard).is_none());
         assert_eq!(qam_invite_notice(&state, &n, &[]), QamInviteNotice::Uncertain);
+    }
+
+    #[test]
+    fn m26w_group_game_notice_and_chat_share_terminal_invitation_state() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let room = state.group_messages.get_or_default((3, 4));
+        room.truncate(1);
+        room[0].group_invite = None;
+        room[0].invite = Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() });
+        let first = room[0].clone();
+        let now = first.time;
+        let fixture = model::Notification { id: 7, kind: 13, time: now, from: Some(2), ..Default::default() };
+        let ctx = egui::Context::default();
+        let guard = InviteGuard::default();
+        let project = |state: &client::State, login, now| {
+            with_group_game_invites(&ctx, |available|
+                qam_group_invite_at(state, login, target, now, &guard, available))
+        };
+        let card = project(&state, login, now).expect("first exact invitation");
+        let id = invite_id(&state, target).unwrap();
+        assert_eq!(qam_invite_notice(&state, &fixture, &[card]), QamInviteNotice::Card(card));
+        // Different local surface input guards still consume the same room row.
+        with_group_game_invites(&ctx, |available| available.respond(login, target, id));
+        assert!(project(&state, login, now).is_none());
+        assert_eq!(qam_invite_notice(&state, &fixture, &[]), QamInviteNotice::Uncertain);
+
+        let mut later = first.clone();
+        later.ordinal += 1; // an actually distinct invitation in the same second
+        state.group_messages.get_or_default((3, 4))[0] = later.clone();
+        assert!(project(&state, login, now).is_some());
+        state.apply(&client::Event::GroupMessageDeleted {
+            group_id: 3, chat_id: 4, messages: vec![(u32::try_from(now).unwrap(), later.ordinal)],
+        });
+        assert!(state.group_messages.get(&(3, 4)).unwrap()[0].deleted);
+        assert!(project(&state, login, now).is_none());
+        state.group_messages.get_or_default((3, 4))[0] = later.clone();
+        assert!(project(&state, login, now).is_none(), "cached row cannot undo a known tombstone");
+
+        later.ordinal += 1;
+        state.group_messages.get_or_default((3, 4))[0] = later.clone();
+        assert!(project(&state, login, 0).is_none(), "unknown clock does not grant availability");
+        assert!(project(&state, login, now + INVITE_MAX_AGE_SECS).is_some());
+        assert!(project(&state, login, now + INVITE_MAX_AGE_SECS + 1).is_none());
+        assert!(project(&state, login, now).is_none(), "clock rollback cannot undo confirmed expiry");
+        state.group_messages.get_or_default((3, 4))[0] = first;
+        assert!(project(&state, login, now).is_none(), "history reorder cannot rewind the room head");
+    }
+
+    #[test]
+    fn m26w_group_game_invite_requires_current_owner_and_unique_room_row() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let room = state.group_messages.get_or_default((3, 4));
+        room.truncate(1);
+        room[0].invite = Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() });
+        let first = room[0].clone();
+        let now = first.time;
+        room.push(first.clone());
+        let mut available = GroupGameInviteAvailability::default();
+        assert!(!available.allows(&state, login, target, now));
+        let _ = state.group_messages.get_or_default((3, 4)).pop();
+        assert!(available.allows(&state, login, target, now));
+
+        state.steam_id = 99;
+        assert!(!available.allows(&state, login, target, now), "old owner cannot act");
+        state.steam_id = login.owner;
+        state.launch_epoch += 1;
+        let reconnect = GroupInviteLogin { login: login.login + 1, epoch: state.launch_epoch, ..login };
+        assert!(!available.allows(&state, reconnect, target, now), "cached row cannot move to a new login");
+        let mut later = first;
+        later.ordinal += 1;
+        state.group_messages.get_or_default((3, 4))[0] = later;
+        assert!(available.allows(&state, reconnect, target, now), "new server row has its own identity");
     }
 
     #[test]
