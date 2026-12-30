@@ -8,7 +8,9 @@ use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-use super::download_rate::{qualify_transfer_rates, observed_rate_label};
+use super::download_rate::qualify_transfer_rates;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::download_rate::observed_rate_label;
 
 /// Bounded presentation classification of the existing StorageError wire
 /// text. Nothing here grants review, retry, a live mount or a file operation.
@@ -153,7 +155,7 @@ fn read_snapshot_with_results(
     let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
         SnapshotMode::CatalogPending
     } else { mode };
-    let sampled = current_worker_readback(frame, state.steam_id, state.launch_epoch, mode, fresh_rates);
+    let sampled = current_worker_readback(frame, state.steam_id, state.launch_epoch, mode, state.online(), fresh_rates);
     let worker = frame.worker.map(|(id, _)| WorkerView {
         id,
         sampled_this_job: sampled.is_some(),
@@ -199,9 +201,16 @@ fn current_worker_readback(
     owner: model::SteamId,
     epoch: u64,
     mode: SnapshotMode,
+    online: bool,
     fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
 ) -> Option<TransferReadback> {
-    let sample = exact_worker_readback(frame, owner, epoch)?;
+    let mut sample = exact_worker_readback(frame, owner, epoch)?;
+    // A matching tuple still cannot keep an online phase alive after link
+    // loss. Retain counters, but do not relabel that old tick as local I/O.
+    if !online && matches!(sample.phase, TransferActivity::Downloading | TransferActivity::Waiting) {
+        sample.phase = TransferActivity::Offline;
+        return Some(qualify_transfer_rates(sample, None));
+    }
     let expected = (sample.network_bps, sample.disk_bps);
     // Same-job cached amounts and a pause reason remain useful after the
     // graph's last real tick expires or the worker has not yet republished
@@ -605,7 +614,7 @@ fn format_observation(
         (Some(amount), None) | (None, Some(amount)) => amount,
         (None, None) => t!("Unknown").to_owned(),
     };
-    let network = if ready && observed.network_bps > 0 {
+    let network = if ready && observed.phase == Downloading && observed.network_bps > 0 {
         rate(observed.network_bps)
     } else {
         t!("Unknown").to_owned()
@@ -1294,29 +1303,47 @@ mod tests {
             upcoming: vec![], queue_published: true, catalog_ready: true, last_result: None };
         let ready = SnapshotMode::Ready;
         for witness in [None, Some((123, 76)), Some((0, 0))] {
-            let projected = current_worker_readback(&frame, 7, 12, ready, |_| witness).unwrap();
+            let projected = current_worker_readback(&frame, 7, 12, ready, true, |_| witness).unwrap();
             assert_eq!((projected.network_bps, projected.disk_bps, projected.eta_seconds), (0, 0, None));
             assert_eq!((projected.network, projected.disk), (active.network, active.disk));
             let value = format_observation(&status, projected, ready, &|_| panic!("stale wire rate"));
             assert_eq!(value.lines().next(), Some(t!("Unknown")));
             assert!(value.contains("30%") && value.contains("20%"));
         }
-        assert_eq!(current_worker_readback(&frame, 7, 12, ready, |job| {
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, true, |job| {
             assert_eq!((job.owner, job.login_epoch, job.app, job.job), (7, 12, 41, 9));
             Some((123, 77))
         }), Some(active));
-        let pending = current_worker_readback(&frame, 7, 12, SnapshotMode::CatalogPending,
+        for phase in [TransferActivity::Downloading, TransferActivity::Waiting] {
+            frame.current = Some(NativeTransfer { metrics: TransferReadback { phase, ..active }, ..worker });
+            let offline = current_worker_readback(&frame, 7, 12, ready, false,
+                |_| panic!("old online rate requested offline")).unwrap();
+            assert_eq!(offline.phase, TransferActivity::Offline);
+            assert_eq!((offline.network_bps, offline.disk_bps, offline.eta_seconds), (0, 0, None));
+            assert_eq!((offline.network, offline.disk), (active.network, active.disk));
+            let waiting = current_worker_readback(&frame, 7, 12, ready, true, |_| Some((123, 77))).unwrap();
+            if phase == TransferActivity::Waiting {
+                assert_eq!((waiting.network_bps, waiting.disk_bps, waiting.eta_seconds), (0, 0, None));
+            }
+        }
+        // A fresh independent offline disk tick remains useful.
+        let disk_only = TransferReadback { phase: TransferActivity::Offline, network_bps: 0,
+            eta_seconds: None, ..active };
+        frame.current = Some(NativeTransfer { metrics: disk_only, ..worker });
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, false, |_| Some((0, 77))), Some(disk_only));
+        frame.current = Some(worker);
+        let pending = current_worker_readback(&frame, 7, 12, SnapshotMode::CatalogPending, true,
             |_| panic!("pending catalog rate")).unwrap();
         assert_eq!((pending.network_bps, pending.disk_bps, pending.eta_seconds), (0, 0, None));
         for (owner, epoch) in [(8, 12), (7, 13)] {
-            assert!(current_worker_readback(&frame, owner, epoch, ready, |_| panic!("old login rate")).is_none());
+            assert!(current_worker_readback(&frame, owner, epoch, ready, true, |_| panic!("old login rate")).is_none());
         }
         frame.worker = Some((41, 10));
-        assert!(current_worker_readback(&frame, 7, 12, ready, |_| panic!("old job rate")).is_none());
+        assert!(current_worker_readback(&frame, 7, 12, ready, true, |_| panic!("old job rate")).is_none());
         frame.worker = Some((41, 9));
         let paused = transfer_readback(&status, true, Some(TransferPause::Gameplay));
         frame.current = Some(NativeTransfer { metrics: paused, ..worker });
-        assert_eq!(current_worker_readback(&frame, 7, 12, ready, |_| panic!("paused rate sample")), Some(paused));
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, true, |_| panic!("paused rate sample")), Some(paused));
     }
 
     #[test]
@@ -1337,14 +1364,23 @@ mod tests {
 
     #[test]
     fn w52_settings_positive_slow_wire_never_rounds_to_zero_mbps() {
+        use super::super::download_rate::observed_rate_label_in;
+        use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
         for (bytes, bits, byte_rate) in [(1, "8 bps", "1 B/s"), (124, "992 bps", "124 B/s"),
             (125, "1.0 Kbps", "125 B/s"), (6250, "50.0 Kbps", "6.3 KB/s"),
             (6251, "0.1 Mbps", "6.3 KB/s"), (1_000_000, "8.0 Mbps", "1.0 MB/s")] {
-            assert_eq!(observed_rate_label(bytes, true), bits);
-            assert_eq!(observed_rate_label(bytes, false), byte_rate);
+            for lang in [English, SimplifiedChinese] {
+                assert_eq!(observed_rate_label_in(bytes, true, lang), bits);
+                assert_eq!(observed_rate_label_in(bytes, false, lang), byte_rate);
+            }
+            for lang in [French, Russian, Spanish] {
+                assert_eq!(observed_rate_label_in(bytes, true, lang), bits.replace('.', ","));
+                assert_eq!(observed_rate_label_in(bytes, false, lang), byte_rate.replace('.', ","));
+            }
         }
-        assert!(observed_rate_label(u64::MAX, true).ends_with(" Mbps"));
-        assert_eq!(observed_rate_label(u64::MAX, false), "18446744.1 TB/s");
+        assert_eq!(observed_rate_label_in(31_250, true, French), "0,3 Mbps");
+        assert_eq!(observed_rate_label_in(u64::MAX, true, English), "147573952589676.4 Mbps");
+        assert_eq!(observed_rate_label_in(u64::MAX, false, English), "18446744.1 TB/s");
     }
 
     #[test]

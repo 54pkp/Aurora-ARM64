@@ -8,7 +8,7 @@ use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, autom
 
 #[path = "../download_rate.rs"]
 mod download_rate;
-use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib};
+use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib, rate_decimal_separator};
 pub(super) mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
@@ -451,7 +451,7 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     out.push(toggle_enabled("dl-limit-bw", t!("Limit bandwidth"), why,
         known.is_some_and(|s| s.limit_bandwidth), false, ignored()));
     if let Some(s) = known.filter(|s| s.limit_bandwidth) {
-        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_cap(s.limit_kbps, s.show_bits, scope.is_some(), i18n::language())));
+        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, DownloadRateUnit::for_bits(s.show_bits).display(s.limit_kbps, i18n::language())));
     }
     let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
         else { t!("Only auto-update games between") };
@@ -470,17 +470,6 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
         known.is_some_and(|s| s.show_bits), false, ignored()));
 }
 
-// The engine's historical limit_kbps field is KiB/s, not decimal KB/s
-// or kilobits/s. The bits toggle formats transfer rates, not the stored cap.
-fn download_limit_text(kib: u32, native: bool) -> String {
-    if native { format!("{kib} KiB/s") }
-    else { format!("{:.3} MB/s", (u64::from(kib) * client::download::BYTES_PER_KIB) as f64 / 1_000_000.0) }
-}
-
-fn shown_download_speed(kib: u32) -> String {
-    download_limit_text(kib, client::STANDALONE_ARM)
-}
-
 // The official settings input uses kilo units, not the queue's rounded
 // Mbps/MB/s labels. Every stored KiB/s has an exact value at three decimals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,16 +485,13 @@ impl DownloadRateUnit {
     fn label(self) -> &'static str {
         match self { Self::Kilobits => "Kbps", Self::Kilobytes => "KB/s" }
     }
-    fn uses_decimal_comma(lang: i18n::Lang) -> bool {
-        matches!(lang, i18n::Lang::French | i18n::Lang::Spanish | i18n::Lang::Russian)
-    }
     fn decimal(self, kib: u32, lang: i18n::Lang) -> String {
         let milli = u64::from(kib) * self.milli_per_kib();
         let whole = milli / 1_000;
         let fraction = milli % 1_000;
         if fraction == 0 { return whole.to_string(); }
         let fraction = format!("{fraction:03}");
-        let radix = if Self::uses_decimal_comma(lang) { ',' } else { '.' };
+        let radix = rate_decimal_separator(lang);
         format!("{whole}{radix}{}", fraction.trim_end_matches('0'))
     }
     fn display(self, kib: u32, lang: i18n::Lang) -> String {
@@ -515,7 +501,7 @@ impl DownloadRateUnit {
     // real bounds, round down exactly once into whole KiB/s, never above it.
     fn parse(self, text: &str, lang: i18n::Lang) -> Option<u32> {
         if !cap_input_is_bounded(text) { return None; }
-        let comma = Self::uses_decimal_comma(lang);
+        let comma = rate_decimal_separator(lang) == ',';
         let fullwidth = lang == i18n::Lang::SimplifiedChinese;
         let mut whole = 0_u64;
         let mut fraction = 0_u64;
@@ -891,11 +877,6 @@ fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: R
         });
 }
 
-fn shown_download_cap(kib: u32, bits: bool, steam_launcher: bool, lang: i18n::Lang) -> String {
-    if steam_launcher { DownloadRateUnit::for_bits(bits).display(kib, lang) }
-    else { shown_download_speed(kib) }
-}
-
 // The listed native picker refreshes its origin each frame, but its callback
 // must still authorize the reviewed value at the actual extension write. Keep
 // each edit narrow: a simultaneous region/queue/other preference is not lost.
@@ -1005,15 +986,18 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
         } else { &SPEEDS_KBPS };
         let before = s.limit_kbps;
+        let unit = DownloadRateUnit::for_bits(s.show_bits);
+        let lang = i18n::language();
+        let radix = rate_decimal_separator(lang);
         out.push(choice(
             "dl-speed",
             t!("Speed limit"),
             "",
-            shown_download_cap(before, s.show_bits, scope.is_some(), i18n::language()),
+            unit.display(before, lang),
             before <= speeds[0],
             before >= speeds[speeds.len() - 1],
             keyed_menu_step(speeds.iter().map(|&speed| (
-                view.policy_key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
+                view.policy_key(&format!("limit:{before}:{speed}:{}:{radix}", unit.label())), unit.display(speed, lang))),
             speeds.iter().position(|speed| *speed == before), move |bp, f, ctx, change| {
                 if let Some(after) = bounded_download_pick(speeds, before, change) {
                     commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after, show_bits: s.show_bits });
@@ -1201,10 +1185,9 @@ mod extension_availability_tests {
             assert_eq!(download_hour_pick(0, bad), None);
         }
         assert_eq!(download_hour_pick(24, Pick(0)), None);
-        assert_eq!(download_limit_text(256, true), "256 KiB/s");
-        assert_eq!(download_limit_text(100_000, true), "100000 KiB/s");
-        assert_eq!(download_limit_text(256, false), "0.262 MB/s");
-        assert_eq!(download_limit_text(100_000, false), "102.400 MB/s");
+        let en = i18n::Lang::English;
+        assert_eq!(DownloadRateUnit::Kilobytes.display(256, en), "262.144 KB/s");
+        assert_eq!(DownloadRateUnit::Kilobits.display(100_000, en), "819200 Kbps");
     }
 
     #[test]
@@ -1215,8 +1198,8 @@ mod extension_availability_tests {
                 assert_eq!(unit.parse(&unit.decimal(kib, en), en), Some(kib));
             }
         }
-        assert_eq!(shown_download_cap(712, true, true, en), "5832.704 Kbps");
-        assert_eq!(shown_download_cap(712, false, true, en), "729.088 KB/s");
+        assert_eq!(DownloadRateUnit::Kilobits.display(712, en), "5832.704 Kbps");
+        assert_eq!(DownloadRateUnit::Kilobytes.display(712, en), "729.088 KB/s");
         assert_eq!(DownloadRateUnit::Kilobytes.parse("1001", en), Some(977));
         for invalid in ["", " ", ".5", "1.", "-1", "+1", "NaN", "1e3", "1,2", "1000.0001",
             "262.143", "102400.001"] {
@@ -1242,7 +1225,7 @@ mod extension_availability_tests {
                 let Row::Choice { value, at_start, at_end, step, .. } = speed.next().expect("last-known cap row") else {
                     unreachable!()
                 };
-                assert_eq!(value, &shown_download_cap(712, bits, scope.is_some(), lang));
+                assert_eq!(value, &DownloadRateUnit::for_bits(bits).display(712, lang));
                 let menu = step.menu.as_ref().expect("retained selector shape");
                 assert!(*at_start && *at_end && menu.entries.is_empty() && menu.selected.is_none());
                 assert!(speed.next().is_none());
@@ -1569,8 +1552,23 @@ mod extension_availability_tests {
         assert_ne!(menu(&a, "dl-speed"), menu(&rows(original.clone(), relogin), "dl-speed"));
         let mut changed_rate = original.clone(); changed_rate.limit_kbps = 713;
         assert_ne!(menu(&a, "dl-speed"), menu(&rows(changed_rate, first), "dl-speed"));
-        let mut bits = original; bits.show_bits = !bits.show_bits;
-        assert_eq!(menu(&a, "dl-speed"), menu(&rows(bits, first), "dl-speed"));
+        let mut bits = original.clone(); bits.show_bits = !bits.show_bits;
+        let original_menu = menu(&a, "dl-speed");
+        let switched = rows(bits.clone(), first);
+        let switched_menu = menu(&switched, "dl-speed");
+        assert_eq!(bits.limit_kbps, original.limit_kbps);
+        assert_eq!(switched_menu.selected, original_menu.selected);
+        assert_eq!(switched_menu.entries.len(), original_menu.entries.len());
+        for ((before_key, before_label), (after_key, after_label)) in
+            original_menu.entries.iter().zip(&switched_menu.entries)
+        {
+            assert_ne!(before_key, after_key, "an old unit cannot pick a preset");
+            assert!(before_label.ends_with(DownloadRateUnit::for_bits(original.show_bits).label()));
+            assert!(after_label.ends_with(DownloadRateUnit::for_bits(bits.show_bits).label()));
+        }
+        assert!(switched.iter().any(|row| matches!(row, Row::Choice { key, value, .. }
+            if key == "dl-speed" && value ==
+                &DownloadRateUnit::for_bits(bits.show_bits).display(712, i18n::language()))));
     }
 
     #[test]
