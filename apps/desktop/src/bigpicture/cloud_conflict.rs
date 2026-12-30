@@ -450,6 +450,25 @@ fn same_review_rows(a: &CloudReport, b: &CloudReport) -> bool {
             .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size, f.size_reported)))
 }
 
+// Free blocks can fluctuate while a dialog is open. Treat at least one
+// display step (never below one 4 KiB block) as material unless the exact
+// required bytes, shortage boundary, or measurement provenance changed.
+fn restore_space_changed(a: Option<model::RestoreSpace>, b: Option<model::RestoreSpace>) -> bool {
+    use model::RestoreSpace::Measured;
+    match (a, b) {
+        (Some(Measured { required: old_need, available: old_free }),
+         Some(Measured { required: new_need, available: new_free })) => {
+            let mut unit = 1u64;
+            while unit < (1 << 40) && old_free.max(new_free) / unit >= 1024 {
+                unit *= 1024;
+            }
+            old_need != new_need || (old_free < old_need) != (new_free < new_need)
+                || old_free.abs_diff(new_free) >= (unit / 10).max(4096)
+        }
+        _ => a != b,
+    }
+}
+
 fn report_ready(report: &CloudReport) -> bool {
     if report.app_id == 0 || report.conflicts.is_empty() || !report.errors.is_empty() || report.review.is_none() {
         return false;
@@ -1105,8 +1124,36 @@ impl ReviewSession {
     fn refresh_presented_capacity(&mut self, current: &CloudReport, frame: u64) {
         // The capacity receipt is advisory and may change without changing
         // the compared rows. Do not rotate other readers' review identity.
-        if self.report.restore_space() != current.restore_space() {
+        if restore_space_changed(self.report.restore_space(), current.restore_space()) {
             self.replace_presented_report(current.clone(), frame);
+        }
+    }
+
+    /// A passive read can renew an open manual review only for this exact
+    /// account, installed copy and view. Explicit retry receipts belong to
+    /// their own request, not this passive path.
+    fn refresh_current_manual_report(&mut self, state: &client::State, frame: u64) {
+        if self.owner != state.steam_id || self.login_epoch == 0 || self.login_epoch != state.launch_epoch
+            || self.origin.is_some() || self.held_launch.is_some() || self.resolving.is_some()
+            || self.watch.is_some() || self.manual_retry.is_some()
+        {
+            return;
+        }
+        let Some((source, read, _)) = self.manual_copy.as_mut() else { return; };
+        if source.app_id() != self.app_id || source.install_dir() != self.install_dir.as_path()
+            || !source.still_current()
+        {
+            return;
+        }
+        let next = state.cloud_unrequested_read_after(source, *read).unwrap_or(*read);
+        let Some(report) = state.cloud_report_for(source, next)
+            .filter(|r| verified_origin(state, r) == Some(None))
+        else { return; };
+        let changed = next != *read || !same_live_report(&self.report, report)
+            || restore_space_changed(self.report.restore_space(), report.restore_space());
+        if changed {
+            *read = next;
+            self.replace_presented_report(report.clone(), frame);
         }
     }
 
@@ -1144,9 +1191,8 @@ impl ReviewSession {
         if !live || owner == 0 || owner != self.owner || !self.can_apply(action) { return false }
         action == ConflictAction::CheckAgain || latest.is_some_and(|r| {
             self.same_receipt(owner, self.app_id, r)
-                && (action != ConflictAction::UseCloudWithBackup
-                    || (self.report.restore_space() == r.restore_space()
-                        && action_allowed(action, r, self.held_launch.is_some())))
+                && (!is_source(action) || !restore_space_changed(self.report.restore_space(), r.restore_space()))
+                && action_allowed(action, r, self.held_launch.is_some())
         })
     }
 
@@ -2051,6 +2097,15 @@ pub(crate) fn sync_state(
             } else { bp.cloud_conflict.sync_launch_hold(owner, None, frame); }
         } else { bp.cloud_conflict.sync_launch_hold(owner, None, frame); }
 
+        // Renew only a still-current, scoped manual copy before the old
+        // token is retired. A generic AppID-only report still closes it.
+        if bp.cloud_conflict.session.as_ref().is_some_and(|s| {
+            s.manual_copy.is_some() && manual_copy_current(bp, app, s)
+        }) {
+            if let Some(s) = bp.cloud_conflict.session.as_mut() {
+                s.refresh_current_manual_report(&app.state, frame);
+            }
+        }
         let session_valid = bp.cloud_conflict.session.as_ref().is_none_or(|s|
             s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain)
             || verified_origin(&app.state, &s.report) == Some(s.origin));
@@ -4312,6 +4367,112 @@ mod tests {
         assert_eq!(session.click_control(Continue, 14), None);
         assert_eq!(session.click_control(Continue, 15), Some(UseCloudWithBackup));
         assert!(session.admits_dispatch(UseCloudWithBackup, 1, true, Some(&recovered)));
+    }
+
+    #[test]
+    fn w52_cloud_capacity_change_blocks_either_old_source_at_dispatch() {
+        use model::RestoreSpace::{Measured, Unknown};
+        for new in [
+            Measured { required: 121, available: 121 + 8192 },
+            Measured { required: 121, available: 120 },
+            Unknown,
+        ] {
+            let mut modal = inert_launch_review();
+            let session = modal.session.as_mut().unwrap();
+            session.report.bind_restore_space(Measured { required: 121, available: 121 });
+            let mut current = session.report.clone();
+            current.bind_restore_space(new);
+            for action in [ConflictAction::KeepLocalUpload, ConflictAction::UseCloudWithBackup] {
+                assert!(!session.admits_dispatch(action, 1, true, Some(&current)));
+            }
+            session.refresh_presented_capacity(&current, 12);
+            assert_eq!(session.report.restore_space(), Some(new));
+            assert!(session.admits_dispatch(ConflictAction::KeepLocalUpload, 1, true, Some(&current)));
+            assert_eq!(session.admits_dispatch(ConflictAction::UseCloudWithBackup, 1, true, Some(&current)),
+                !new.insufficient());
+        }
+    }
+
+    #[test]
+    fn w52_cloud_non_material_space_noise_keeps_a_staged_source_not_a_shortage() {
+        use model::RestoreSpace::Measured;
+        let mut modal = inert_launch_review();
+        let s = modal.session.as_mut().unwrap();
+        let capacity = Measured { required: 1 << 20, available: (1 << 20) + 1 };
+        s.report.bind_restore_space(capacity);
+        assert_eq!(s.click_control(ReviewControl::Action(ConflictAction::UseCloudWithBackup), 11), None);
+        let mut newer = s.report.clone();
+        newer.bind_restore_space(Measured { required: 1 << 20, available: (1 << 20) + 2 });
+        s.refresh_presented_capacity(&newer, 12);
+        assert_eq!(s.report.restore_space(), Some(capacity), "compare to last presented capacity");
+        assert_eq!(s.click_control(ReviewControl::Continue, 12), Some(ConflictAction::UseCloudWithBackup));
+        assert!(s.admits_dispatch(ConflictAction::UseCloudWithBackup, 1, true, Some(&newer)));
+        newer.bind_restore_space(Measured { required: 1 << 20, available: (1 << 20) - 1 });
+        assert!(!s.admits_dispatch(ConflictAction::UseCloudWithBackup, 1, true, Some(&newer)));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w52_cloud_open_manual_refresh_requires_a_live_passive_read_of_its_own_copy() {
+        use client::{CloudReportSource, Event};
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        use model::RestoreSpace::{Measured, Unknown};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let a_dir = tmp.path().join("a");
+        let b_dir = tmp.path().join("b");
+        std::fs::create_dir(&a_dir).unwrap();
+        std::fs::create_dir(&b_dir).unwrap();
+        let old_source = CloudReportSource::capture(7, 9, 440, &a_dir).unwrap();
+        let other_source = CloudReportSource::capture(7, 9, 440, &b_dir).unwrap();
+        let mut old = sample_report(true);
+        old.bind_restore_space(Measured { required: 20, available: 22 });
+        let mut fresh = old.clone();
+        fresh.review = Some(Arc::new(()));
+        fresh.conflicts[0].local_time += 1;
+        fresh.bind_restore_space(Unknown);
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let publish = |state: &mut client::State, source: &CloudReportSource, read, request, report: &CloudReport| {
+            state.apply(&Event::CloudSyncing { app_id: 440 });
+            state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: 440, read });
+            state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                report: report.review.clone().unwrap(), origin: None });
+            state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+            state.apply(&Event::CloudSourceRead { source: source.clone(), read, request, report: report.clone() });
+        };
+        publish(&mut state, &old_source, 1, None, &old);
+        let mut session = ReviewSession::open(7, 440, a_dir, old.clone(), None, DriveLocation::Internal, 10);
+        session.manual_copy = Some((old_source.clone(), 1, Some(23)));
+        session.login_epoch = 9;
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+
+        publish(&mut state, &other_source, 2, None, &fresh);
+        session.refresh_current_manual_report(&state, 12);
+        assert!(same_live_report(&session.report, &old), "same AppID on another copy");
+        publish(&mut state, &old_source, 3, Some(42), &fresh);
+        session.refresh_current_manual_report(&state, 13);
+        assert!(same_live_report(&session.report, &old), "never adopt another request's read");
+        assert!(!session.admits_dispatch(KeepLocalUpload, 7, true, Some(&fresh)));
+
+        publish(&mut state, &old_source, 4, None, &fresh);
+        session.refresh_current_manual_report(&state, 14);
+        assert!(same_live_report(&session.report, &fresh));
+        assert_eq!(session.report.restore_space(), Some(Unknown));
+        assert_eq!(session.manual_copy.as_ref().map(|(_, read, visit)| (*read, *visit)), Some((4, Some(23))));
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.selected_source(), None);
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 15), None);
+        assert_eq!(session.click_control(Continue, 15), None);
+        assert_eq!(session.click_control(Continue, 16), Some(KeepLocalUpload));
+        assert!(session.admits_dispatch(KeepLocalUpload, 7, true, Some(&fresh)));
     }
 
     #[test]
