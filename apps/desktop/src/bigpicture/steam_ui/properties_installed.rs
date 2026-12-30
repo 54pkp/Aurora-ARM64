@@ -269,7 +269,7 @@
             copy.with((viewing_picker, locale, game_language))
         }
         fn installed_copy_input_keys(
-            copy: Id, inventory: impl std::hash::Hash, locale: &str, game_language: &str,
+            copy: Id, inventory: impl egui::AsIdSalt, locale: &str, game_language: &str,
         ) -> (Id, Id) {
             (copy.with(inventory), installed_move_input(copy, true, locale, game_language))
         }
@@ -308,6 +308,15 @@
             let (new_action, new_picker) = installed_copy_input_keys(source,
                 (11u64, InstalledScanState::Idle, true), "en", "english");
             assert_ne!(old_action, new_action);
+            assert_eq!(old_action, source.with((10u64, InstalledScanState::Idle, true)));
+            let (requested_action, requested_picker) = installed_copy_input_keys(source,
+                (10u64, InstalledScanState::Requested, true), "en", "english");
+            let (unpaired_action, unpaired_picker) = installed_copy_input_keys(source,
+                (10u64, InstalledScanState::Idle, false), "en", "english");
+            assert_ne!(old_action, requested_action);
+            assert_ne!(old_action, unpaired_action);
+            assert_eq!(old_picker, requested_picker);
+            assert_eq!(old_picker, unpaired_picker);
             assert_eq!(old_picker, new_picker);
             assert_eq!(old_picker, shown);
             let (different_action, different_picker) = installed_copy_input_keys(
