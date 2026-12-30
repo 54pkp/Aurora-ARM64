@@ -686,8 +686,9 @@ impl ColorPassPlan {
             Self::Tier1DrmCtm { .. } => true,
             Self::Tier2ViewportOverlay {
                 tint_rgba: [_, _, _, a],
+                night,
                 ..
-            } => a == 0,
+            } => a == 0 && night.is_none(),
         }
     }
 }
@@ -1054,6 +1055,11 @@ mod tint_guard {
 }
 
 fn live_tier2_alpha(alpha: u8) -> Option<u8> {
+    // Hardware CTM owns SDR color grading whenever enabled; never stack a
+    // Tier-2 viewport tint on top if CTM activated after the plan was built.
+    if live_compositor_supports_ctm() {
+        return None;
+    }
     // A clear latch is not a current readback. The plan can outlive an
     // accepted Sway receipt by even one paint, without a new OUTPUT event
     // publishing a veto. Re-read the same expiring broker as the QAM readout.
@@ -1078,7 +1084,18 @@ fn live_tier2_alpha(alpha: u8) -> Option<u8> {
     if crate::odin_resume::recovery::global_wake_epoch() != wake {
         return None;
     }
-    safe_alpha
+    (!live_compositor_supports_ctm()).then_some(safe_alpha?)
+}
+
+fn claim_tier2_pass_once(ctx: &egui::Context, viewport: egui::ViewportId, pass: u64) -> bool {
+    let key = Id::unique(("bp-tier2-color-pass-finished", viewport));
+    ctx.data_mut(|d| {
+        if d.get_temp::<u64>(key) == Some(pass) {
+            return false;
+        }
+        d.insert_temp(key, pass);
+        true
+    })
 }
 
 /// Paints the Tier 2 universal live viewport color tint on a strictly
@@ -1101,24 +1118,31 @@ fn paint_tier2_color_pass_checked(
         let _ = matrix_s31_32;
         return;
     }
-    if plan.is_noop() {
+    if plan.is_noop() || ctx.will_discard() {
         return;
     }
     let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = *plan else {
         return;
     };
+    if a == 0 {
+        return;
+    }
     let screen = ctx.content_rect();
     if !rect_is_finite(screen) || screen.width() <= 0.0 || screen.height() <= 0.0 {
         return;
     }
 
-    let layer_id = LayerId::new(
-        Order::Foreground,
-        Id::unique(("bp-tier2-color-pass", ctx.viewport_id())),
-    );
     let Some(safe_alpha) = check_alpha(a) else {
         return;
     };
+    let viewport = ctx.viewport_id();
+    if !claim_tier2_pass_once(ctx, viewport, ctx.cumulative_pass_nr()) {
+        return;
+    }
+    let layer_id = LayerId::new(
+        Order::Foreground,
+        Id::unique(("bp-tier2-color-pass", viewport)),
+    );
     let painter = ctx.layer_painter(layer_id);
     painter.rect_filled(
         screen,
@@ -1146,6 +1170,9 @@ pub(super) mod native_drawer {
         wake: u64,
         evidence: Option<tint_guard::ScopedOutput>,
         output: Option<ColorOutputIdentity>,
+        ctm: bool,
+        hdr_latched: bool,
+        direct_latched: bool,
     }
 
     impl PaintOutput {
@@ -1155,7 +1182,14 @@ pub(super) mod native_drawer {
             let sample = scoped_color_feedback_for_wake(wake);
             let evidence = sample.map(|sample| sample.color_observation());
             let output = sample.as_ref().and_then(color_output_identity);
-            Self { wake, evidence, output }
+            Self {
+                wake,
+                evidence,
+                output,
+                ctm: live_compositor_supports_ctm(),
+                hdr_latched: live_output_hdr_active(),
+                direct_latched: live_direct_scanout_active(),
+            }
         }
 
         pub(in crate::bigpicture) fn observe(last: &mut Option<Self>, current: Option<Self>) -> bool {
@@ -1415,13 +1449,17 @@ pub(super) mod native_drawer {
                 plan,
                 current_native_peer,
                 current.evidence,
-                live_compositor_supports_ctm(),
-                live_output_hdr_active(),
-                live_direct_scanout_active(),
+                current.ctm,
+                current.hdr_latched,
+                current.direct_latched,
             ) else {
                 return;
             };
-            if crate::odin_resume::recovery::global_wake_epoch() == before.wake {
+            if crate::odin_resume::recovery::global_wake_epoch() == before.wake
+                && !live_compositor_supports_ctm()
+                && !live_output_hdr_active()
+                && !live_direct_scanout_active()
+            {
                 self.paint_checked(ui, tint);
             } else {
                 ui.ctx().request_repaint();
@@ -1437,14 +1475,7 @@ pub(super) mod native_drawer {
             {
                 return;
             }
-            let key = Id::unique(("native-drawer-tier2-finished", self.viewport));
-            if !ctx.data_mut(|d| {
-                if d.get_temp::<u64>(key) == Some(self.pass) {
-                    return false;
-                }
-                d.insert_temp(key, self.pass);
-                true
-            }) {
+            if !claim_tier2_pass_once(ctx, self.viewport, self.pass) {
                 return;
             }
             // Neither a new focusable widget nor a global foreground layer:
@@ -1493,7 +1524,14 @@ pub(super) mod native_drawer {
         fn w48_retained_drawable_repaints_on_revocation_and_fresh_coverage() {
             let known = known_composited_sdr();
             let output = ColorOutputIdentity { node: 10, activation: 100 };
-            let sdr = PaintOutput { wake: 7, evidence: Some(known), output: Some(output) };
+            let sdr = PaintOutput {
+                wake: 7,
+                evidence: Some(known),
+                output: Some(output),
+                ctm: false,
+                hdr_latched: false,
+                direct_latched: false,
+            };
             let different_output = PaintOutput {
                 output: Some(ColorOutputIdentity { node: 11, activation: 101 }),
                 ..sdr
@@ -1517,11 +1555,19 @@ pub(super) mod native_drawer {
             let native = mapped(OutputColorMapping::NativePq);
             let auto = mapped(OutputColorMapping::Auto);
             let unconfirmed = mapped(OutputColorMapping::Unconfirmed);
+            let ctm_active = PaintOutput { ctm: true, ..sdr };
+            let hdr_latched = PaintOutput { hdr_latched: true, ..sdr };
+            let direct_latched = PaintOutput { direct_latched: true, ..sdr };
             let resumed = PaintOutput { wake: 8, ..sdr };
             let mut last = None;
             for (next, changed) in [
                 (Some(sdr), true),
                 (Some(sdr), false), // equivalent fresh broker evidence
+                (Some(ctm_active), true),
+                (Some(ctm_active), false),
+                (Some(hdr_latched), true),
+                (Some(direct_latched), true),
+                (Some(sdr), true),
                 (Some(native), true), // same output and raw false, mapping changed
                 (Some(native), false),
                 (Some(auto), true),
@@ -1543,6 +1589,62 @@ pub(super) mod native_drawer {
                 assert_eq!(PaintOutput::observe(&mut last, next), changed);
                 assert_eq!(last, next);
             }
+        }
+
+        #[test]
+        fn m29d_native_drawer_and_viewport_pass_share_single_pass_latch_without_double_tint() {
+            let screen = band();
+            let shell = SpPalette::GREYNEUTRAL_2;
+            let warm = DisplayColorParams {
+                temperature_k: 4200,
+                night_mode_enabled: true,
+                night_mode_strength: 0.6,
+                ..Default::default()
+            };
+            let plan = evaluate_color_pipeline_for_scanout(&warm, false, false, false);
+            let tint = placement_alpha(&plan, true, Some(known_composited_sdr()), false, false, false)
+                .expect("valid SDR night tint");
+
+            // Case 1: Native drawer paints first -> viewport tint in the same pass must not stack.
+            let ctx = Context::default();
+            let mut drawer_first = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let start = PaintStart::begin(ui, Side::Guide).unwrap();
+                    ui.painter().rect_filled(strip(0.0, 480.0), CornerRadius::ZERO, shell);
+                    let panel = start.finish(ui, screen).unwrap();
+                    panel.paint_checked(ui, tint);
+                    paint_tier2_color_pass_checked(ui.ctx(), &plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
+                },
+            );
+            drawer_first.textures_delta.clear();
+            let mesh_count = drawer_first.shapes.iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+            let viewport_tints = drawer_first.shapes.iter().filter(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.rect == screen && r.fill != Color32::TRANSPARENT)
+            }).count();
+            assert_eq!(mesh_count, 1);
+            assert_eq!(viewport_tints, 0);
+
+            // Case 2: Next pass, viewport tint paints first -> native drawer in the same pass must not stack.
+            let mut viewport_first = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+                |ui| {
+                    paint_tier2_color_pass_checked(ui.ctx(), &plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
+                    let start = PaintStart::begin(ui, Side::Guide).unwrap();
+                    ui.painter().rect_filled(strip(0.0, 480.0), CornerRadius::ZERO, shell);
+                    let panel = start.finish(ui, screen).unwrap();
+                    panel.paint_checked(ui, tint);
+                },
+            );
+            viewport_first.textures_delta.clear();
+            let mesh_count = viewport_first.shapes.iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+            let viewport_tints = viewport_first.shapes.iter().filter(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.rect == screen && r.fill != Color32::TRANSPARENT)
+            }).count();
+            assert_eq!(viewport_tints, 1);
+            assert_eq!(mesh_count, 0);
         }
 
         #[test]
@@ -2646,5 +2748,105 @@ mod w21_hdr_tests {
             engine.hdr_guard = HdrColorGuard::SDR;
             assert!(!engine.to_pass_params(true, 1.0).is_identity());
         }
+    }
+
+    #[test]
+    fn m29d_color_preset_return_avoids_double_grading_and_state_bleed() {
+        let _guard = super::tests::CTM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_live_output_hdr_active(false);
+        set_live_direct_scanout_active(false);
+        set_live_compositor_supports_ctm(false);
+
+        let mut engine = DisplayColorEngine::default();
+        let baseline_night = engine.to_pass_params(true, 0.65);
+        let baseline_night_ctm = compute_ctm_3x3(&baseline_night);
+        let baseline_night_plan = evaluate_color_pipeline_for_scanout(&baseline_night, false, false, false);
+
+        // User builds Custom preset, cycles through sRGB / Boosted / Native while
+        // Night Mode and game/HDR states overlap, then returns to Custom and resets.
+        engine.settings.set_vibrancy(1.65);
+        engine.settings.set_temperature_k(4200);
+        assert_eq!(engine.settings.preset, ColorPreset::Custom);
+        let custom_saved = engine.settings;
+
+        // sRGB + Night Mode: exact sRGB gamut + night WB once (no 0.85 double-scaling).
+        engine.settings.apply_preset(ColorPreset::Srgb);
+        let srgb_day = engine.to_pass_params(false, 0.0);
+        assert_eq!(srgb_day.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(compute_ctm_3x3(&srgb_day), SRGB_CLAMP_CTM);
+        assert!(evaluate_color_pipeline_for_scanout(&srgb_day, false, false, false).is_noop());
+        let srgb_night = engine.to_pass_params(true, 0.65);
+        assert_eq!(srgb_night.color_profile, ColorGamutProfile::Srgb);
+        assert_eq!(srgb_night.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(srgb_night.temperature_k, TEMPERATURE_DEFAULT_K);
+
+        // Boosted + Night Mode: exact 1.15 boost + night WB once (no 1.15 double-scaling).
+        engine.settings.apply_preset(ColorPreset::Boosted);
+        let boosted_day = engine.to_pass_params(false, 0.0);
+        assert_eq!(boosted_day.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(compute_ctm_3x3(&boosted_day), saturation_matrix(BOOSTED_VIBRANCY));
+        let boosted_night = engine.to_pass_params(true, 0.65);
+        assert_eq!(boosted_night.color_profile, ColorGamutProfile::Boosted);
+        assert_eq!(boosted_night.vibrancy, VIBRANCY_DEFAULT);
+        assert_eq!(boosted_night.temperature_k, TEMPERATURE_DEFAULT_K);
+
+        // Returning to Native restores exact identity when Night Mode is off,
+        // and matches fresh Night Mode with zero bleed from Custom (1.65 / 4200K).
+        engine.settings.apply_preset(ColorPreset::Native);
+        let native_day = engine.to_pass_params(false, 0.0);
+        assert!(native_day.is_identity());
+        assert_eq!(compute_ctm_3x3(&native_day), IDENTITY_CTM);
+        assert_eq!(evaluate_color_pipeline_for_scanout(&native_day, false, false, false), ColorPassPlan::Identity);
+        let native_night = engine.to_pass_params(true, 0.65);
+        assert_eq!(compute_ctm_3x3(&native_night), baseline_night_ctm);
+        assert_eq!(
+            evaluate_color_pipeline_for_scanout(&native_night, false, false, false),
+            baseline_night_plan
+        );
+
+        // Returning to Custom after Native/HDR/direct-scanout restores exact Custom values.
+        engine.hdr_guard = HdrColorGuard::HDR_ACTIVE;
+        assert_eq!(engine.to_pass_params(true, 0.65), DisplayColorParams::default());
+        engine.hdr_guard = HdrColorGuard::SDR;
+        engine.settings.apply_preset(ColorPreset::Custom);
+        assert_eq!(engine.settings, custom_saved);
+        let custom_night = engine.to_pass_params(true, 0.65);
+        assert_eq!(
+            evaluate_color_pipeline_for_scanout(&custom_night, false, false, true),
+            ColorPassPlan::BypassedForDirectScanout
+        );
+
+        // Repeated Tier-2 viewport paints in one pass never double-tint, and late
+        // Tier-1 CTM activation vetoes the stale Tier-2 overlay before painting.
+        let tier2_plan = evaluate_color_pipeline_for_scanout(&custom_night, false, false, false);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                paint_tier2_color_pass_checked(ui.ctx(), &tier2_plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
+                paint_tier2_color_pass_checked(ui.ctx(), &tier2_plan, |a| Some(a.min(MAX_TIER2_TINT_ALPHA)));
+            },
+        );
+        out.textures_delta.clear();
+        let fills = out.shapes.iter().filter(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.rect == screen && r.fill != Color32::TRANSPARENT)
+        }).count();
+        assert_eq!(fills, 1);
+
+        set_live_compositor_supports_ctm(true);
+        assert_eq!(live_tier2_alpha(60), None);
+        let mut ctm_veto = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+            |ui| paint_tier2_color_pass(ui.ctx(), &tier2_plan),
+        );
+        ctm_veto.textures_delta.clear();
+        assert!(ctm_veto.shapes.is_empty());
+        set_live_compositor_supports_ctm(false);
+
+        // Reset clears remembered custom state so re-entering Custom starts from Native defaults.
+        engine.reset_to_default();
+        engine.settings.apply_preset(ColorPreset::Custom);
+        assert_eq!((engine.settings.vibrancy, engine.settings.temperature_k), (VIBRANCY_DEFAULT, TEMPERATURE_DEFAULT_K));
     }
 }

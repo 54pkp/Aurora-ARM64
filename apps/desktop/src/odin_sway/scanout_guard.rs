@@ -248,6 +248,7 @@ impl ScanoutWatchdog {
             return false;
         }
         self.active_transition = None;
+        self.pending_game_edge = None;
         self.transition_deadline_tripped = false;
         self.repaint_attempts = 0;
         true
@@ -284,11 +285,12 @@ impl ScanoutWatchdog {
         let edge_ms = now_ms;
         let now_ms = self.monotonic_now(now_ms);
         if let Some((previous, armed)) = self.active_transition && !new_game_edge {
-            // Layout/focus churn while closing the drawer is not a sampled
-            // physical frame. Keep the close kind and its retry budget: a
-            // later local present must not be able to clear it accidentally.
+            // Layout/focus churn or a duplicate of the same game edge while
+            // closing the drawer is not a sampled physical frame. Keep the
+            // close kind and its retry budget: a later local present must not
+            // be able to clear it accidentally.
             if previous == TransitionKind::OverlayDrawerClose
-                && matches!(kind, TransitionKind::WorkspaceReturn | TransitionKind::DisplayModeChange)
+                && kind != TransitionKind::OverlayDrawerClose
             {
                 return;
             }
@@ -309,9 +311,9 @@ impl ScanoutWatchdog {
                 return;
             }
         }
-        if !pending || new_game_edge {
-            self.pending_game_edge = game_edge.then_some((kind, edge_ms));
-        }
+        // Reaching here always arms a fresh transition window; never carry an
+        // expired window's game-edge owner into a later window.
+        self.pending_game_edge = game_edge.then_some((kind, edge_ms));
         self.active_transition = Some((kind, now_ms));
         self.transition_deadline_tripped = false;
         self.repaint_attempts = 0;
@@ -370,6 +372,7 @@ impl ScanoutWatchdog {
                 if !obsolete && !self.explicit_blank
                     && self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
                     self.active_transition = None;
+                    self.pending_game_edge = None;
                     self.transition_deadline_tripped = false;
                     self.repaint_attempts = 0;
                 }
@@ -388,6 +391,7 @@ impl ScanoutWatchdog {
                 // game surface, plane identity or per-frame presentation feedback.
                 if self.active_transition_kind() != Some(TransitionKind::OverlayDrawerClose) {
                     self.active_transition = None;
+                    self.pending_game_edge = None;
                     self.transition_deadline_tripped = false;
                     self.repaint_attempts = 0;
                 }
@@ -1349,5 +1353,56 @@ mod tests {
         }
         assert_eq!(wd.rolling_present_ms.len(), MAX_PRESENT_WINDOW);
         assert_eq!(wd.health_summary().avg_present_ms, Some(8.0));
+    }
+
+    #[test]
+    fn m29d_duplicate_game_edge_preserves_drawer_close_and_cooldown_clears_stale_owner() {
+        // 1. A duplicate GameLaunch during OverlayDrawerClose must not downgrade
+        //    the close transition so a local present could settle it early.
+        let mut w = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        w.begin_game_launch(100);
+        w.begin_overlay_drawer_close(105);
+        w.begin_game_launch(106);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::OverlayDrawerClose));
+        w.record_present(PresentOutcome::OkForeground, 108);
+        w.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 109);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::OverlayDrawerClose));
+        assert!(w.health_summary().transition_pending);
+        assert!(w.confirm_drawer_window(12, 12));
+        assert!(!w.health_summary().transition_pending);
+
+        // 2. A genuinely new GameExit still supersedes an active OverlayDrawerClose
+        //    that followed a GameLaunch, receiving its own fresh repaint budget.
+        let mut exit_over_close = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        exit_over_close.begin_game_launch(100);
+        exit_over_close.begin_overlay_drawer_close(105);
+        assert_eq!(exit_over_close.poll_deadline(110), SwapchainRecoveryAction::RequestCompositorRepaint);
+        exit_over_close.begin_game_exit(112);
+        assert_eq!(exit_over_close.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(exit_over_close.repaint_wait_ms(112), Some(10));
+
+        // 3. Re-arming a non-game window after cooldown must clear the expired
+        //    game-edge owner so a later genuine launch/exit gets a fresh budget.
+        let mut after_launch = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        after_launch.begin_game_launch(0);
+        for due in [10, 30, 70] {
+            assert_eq!(after_launch.poll_deadline(due), SwapchainRecoveryAction::RequestCompositorRepaint);
+        }
+        after_launch.begin_workspace_return(120);
+        assert_eq!(after_launch.poll_deadline(130), SwapchainRecoveryAction::RequestCompositorRepaint);
+        after_launch.begin_game_launch(135);
+        assert_eq!(after_launch.active_transition_kind(), Some(TransitionKind::GameLaunch));
+        assert_eq!(after_launch.repaint_wait_ms(135), Some(10));
+
+        let mut after_exit = ScanoutWatchdog::new(WatchdogConfig { blank_frame_deadline_ms: 10, ..Default::default() });
+        after_exit.begin_game_exit(0);
+        for due in [10, 30, 70] {
+            assert_eq!(after_exit.poll_deadline(due), SwapchainRecoveryAction::RequestCompositorRepaint);
+        }
+        after_exit.begin_overlay_drawer_close(120);
+        assert_eq!(after_exit.poll_deadline(130), SwapchainRecoveryAction::RequestCompositorRepaint);
+        after_exit.begin_game_exit(135);
+        assert_eq!(after_exit.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(after_exit.repaint_wait_ms(135), Some(10));
     }
 }
