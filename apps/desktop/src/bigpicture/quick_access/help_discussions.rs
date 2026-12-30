@@ -4,6 +4,9 @@
 
 pub(super) const URL: &str = "https://steamcommunity.com/groups/bigpicture/discussions/4/";
 
+// Independent read-only view; host/authorization hookup remains separate.
+pub(super) mod reader;
+
 /// Native scope is not serialized, nor is any of it appended to the URL.
 /// A signed-out/offline visit can copy a public link, but changes in owner,
 /// connection, visibility or visit retire the previous activation proof.
