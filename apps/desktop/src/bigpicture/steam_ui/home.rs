@@ -1228,7 +1228,8 @@ struct FriendReaderSession {
 #[derive(Clone, Copy)]
 struct FriendReaderOrigin {
     session:FriendReaderSession, event:Id, object:Id,
-    visit:u64, frame:u64, gap:f32, child_seen:bool, arrived:bool,
+    visit:u64, frame:u64, gap:f32, scale:f32, child_seen:bool, arrived:bool,
+    first_back:Option<u64>,
 }
 
 fn friend_reader_session_key(ctx:&egui::Context)->Id {
@@ -1257,10 +1258,14 @@ impl FriendReaderOrigin {
         objects.next().is_some_and(|object| matches!(object.target,
             HomeActivityTarget::Post | HomeActivityTarget::StatusThread)) && objects.next().is_none()
     }
-    fn offset(&self,rect:Rect,clip:Rect,old:f32)->Option<f32> {
+    fn offset(&self,rect:Rect,clip:Rect,old:f32,scale:f32)->Option<f32> {
         if !self.gap.is_finite() || !old.is_finite() || !rect.is_finite() || !rect.is_positive()
             || !clip.is_finite() || !clip.is_positive() {return None;}
-        let gap=self.gap.clamp(0.0,(clip.height()-rect.height()).max(0.0));
+        let factor = if self.scale.is_finite() && self.scale > 0.0
+            && scale.is_finite() && scale > 0.0 { scale / self.scale } else { 1.0 };
+        let scaled = self.gap * factor;
+        if !scaled.is_finite() { return None; }
+        let gap=scaled.clamp(0.0,(clip.height()-rect.height()).max(0.0));
         let target=old+rect.top()-clip.top()-gap;
         target.is_finite().then_some(target.max(0.0))
     }
@@ -1304,9 +1309,17 @@ fn begin_home_open_frame(
             let current=data.get_temp::<FriendReaderSession>(session_id);
             let opening=origin.frame==frame && origin.visit==scope.visit
                 && current==Some(origin.session) && scope.tab==HomeTab::Friends;
-            if origin.returning(current,scope) && (origin.arrived || bp.focus.current==Some(origin.object)) {
-                origin.arrived=true;
-                data.insert_temp(origin_id,origin);
+            let focus_ok = origin.arrived
+                || bp.focus.current == Some(origin.object)
+                || (!manual && bp.focus.last_dir.is_none() && bp.focus.current == Some(HomeTab::Friends.id()));
+            if origin.returning(current,scope) && focus_ok {
+                let first = *origin.first_back.get_or_insert(frame);
+                if frame.saturating_sub(first) <= 120 {
+                    origin.arrived=true;
+                    data.insert_temp(origin_id,origin);
+                } else {
+                    data.remove::<FriendReaderOrigin>(origin_id);
+                }
             } else if !opening {
                 data.remove::<FriendReaderOrigin>(origin_id);
             }
@@ -5729,10 +5742,11 @@ fn home_activity_card_text(
 
 fn friend_activity_notice(activity: &HomeFriendActivity, online: bool) -> Option<&'static str> {
     match activity {
+        HomeFriendActivity::Inactive => None,
         // The upstream withholds the feed both offline and without a valid
         // session. Use the actual link, never restore a retained foreign row.
         HomeFriendActivity::Offline if online => Some(t!("Unavailable")),
-        HomeFriendActivity::Offline => Some(t!("Offline")),
+        _ if !online => Some(t!("Offline")),
         HomeFriendActivity::Loading => Some(t!("Loading…")),
         HomeFriendActivity::Unavailable => Some(t!("Could not load activity.")),
         HomeFriendActivity::Ready(rows) if rows.is_empty() => Some(t!("No recent activity")),
@@ -5761,35 +5775,52 @@ fn draw_home_friend_activity(
     if pass && active && let Some(origin)=origin
         && origin.arrived && scope.is_some_and(|scope|origin.returning(session,scope))
     {
-        let (pressed,held_or_release)=ui.input(|i|(i.pointer.primary_pressed(),
-            i.pointer.primary_down()||i.pointer.primary_released()));
+        let (pressed,held_or_release,back_held)=ui.input(|i|(i.pointer.primary_pressed(),
+            i.pointer.primary_down()||i.pointer.primary_released(),
+            i.key_down(egui::Key::Escape)));
         let abandon=manual||bp.focus.last_dir.is_some()||pressed
-            ||(fresh&&bp.focus.current!=Some(origin.object));
-        if abandon || owner!=Some(origin.session.owner) {
+            ||(fresh&&bp.focus.current!=Some(origin.object)&&bp.focus.current!=Some(HomeTab::Friends.id()));
+        if abandon || owner!=Some(origin.session.owner) || !online {
             ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));
-        } else if !held_or_release {
+        } else if !held_or_release && !back_held {
             match activity {
                 HomeFriendActivity::Ready(rows)=>{
                     ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));
+                    // Repositioning or retiring a missing/ambiguous origin
+                    // must never replay a stale press or release on this frame.
+                    bp.focus.take_press();
+                    bp.focus.suppress_drawer_pointer();
+                    ui.ctx().data_mut(|d|{
+                        let state=d.get_temp_mut_or_default::<HomeOpenState>(home_id);
+                        state.manual=true;
+                        state.pointer=None;
+                    });
                     if origin.unique_object(rows) && HomeActivityTarget::Post.openable() {
                         restore=Some(origin);
-                        bp.focus.take_press();
                         bp.focus.current=Some(origin.object);
                         bp.focus.by_pointer=false;
                         bp.focus.moved=false;
                         bp.preferred=Some(origin.object);
-                        // The following same-pass reposition cannot accept
-                        // a stale release/A; require the next settled paint.
-                        ui.ctx().data_mut(|d|{
-                            let state=d.get_temp_mut_or_default::<HomeOpenState>(home_id);
-                            state.manual=true;
-                            state.pointer=None;
-                        });
                     }
                 }
-                HomeFriendActivity::Loading=>{}
-                _=>{ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));}
+                HomeFriendActivity::Loading=>{
+                    // While waiting for a refreshed/reordered list, quarantine
+                    // stale presses so held Back/A cannot fire neighboring rows.
+                    bp.focus.take_press();
+                }
+                _=>{
+                    bp.focus.take_press();
+                    ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));
+                }
             }
+        } else if back_held {
+            // Long-press B / held Escape across return must not trigger old actions.
+            bp.focus.take_press();
+            ui.ctx().data_mut(|d|{
+                let state=d.get_temp_mut_or_default::<HomeOpenState>(home_id);
+                state.manual=true;
+                state.pointer=None;
+            });
         }
     }
     if matches!(activity, HomeFriendActivity::Inactive) {
@@ -5804,7 +5835,7 @@ fn draw_home_friend_activity(
     // Home uses the production frame's authenticated owner/login, not the
     // cached roster owner alone. The shared composer emits a local intent;
     // there is no direct send (or new unhandled HomeAction) in this renderer.
-    if let Some(owner) = owner.filter(|_| !matches!(activity, HomeFriendActivity::Offline | HomeFriendActivity::Inactive)) {
+    if let Some(owner) = owner.filter(|_| online && !matches!(activity, HomeFriendActivity::Offline | HomeFriendActivity::Inactive)) {
         let scope = ui.ctx().data(|d| d.get_temp::<HomeOpenState>(home_id))
             .and_then(|state| state.scope)
             .filter(|scope| scope.tab == HomeTab::Friends && scope.visit == bp.page_focus_epoch)
@@ -5817,13 +5848,13 @@ fn draw_home_friend_activity(
                 t!("Post a status to friends"),s);
             y += height;
         }
-    } else if matches!(activity,HomeFriendActivity::Offline) {
+    } else if !online || matches!(activity,HomeFriendActivity::Offline) {
         let (height, _) = super::detail::draw_status_composer(bp,ui,
             Rect::from_min_size(pos2(left,y),vec2(width,1.0)),hit_clip,None,None,
             t!("Post a status to friends"),s);
         y += height;
     }
-    if let Some(owner) = owner.filter(|_| matches!(activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)) {
+    if let Some(owner) = owner.filter(|_| online && matches!(activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)) {
         let language = i18n::language().steam_name();
         let button = Rect::from_min_size(pos2(left, y), vec2((174.0*s).min(width), 42.0*s));
         let id = Id::unique(("steam-home-refresh-activity", owner, language));
@@ -5885,7 +5916,7 @@ fn draw_home_friend_activity(
                 if let Some(origin)=restore.filter(|origin|origin.event==row.focus_id&&origin.object==object.focus_id) {
                     let viewport=hit_clip.intersect(ui.clip_rect());
                     let old=bp.scroller("page").pos;
-                    if let Some(target)=origin.offset(rect,viewport,old) {
+                    if let Some(target)=origin.offset(rect,viewport,old,s) {
                         let scroll=bp.scroller("page");
                         scroll.pos=target;
                         scroll.target=target;
@@ -5904,7 +5935,8 @@ fn draw_home_friend_activity(
                         let gap=rect.top()-viewport.top();
                         if rect.is_finite()&&rect.is_positive()&&viewport.is_finite()&&viewport.is_positive()&&gap.is_finite() {
                             let origin=FriendReaderOrigin {session,event:row.focus_id,object:object.focus_id,
-                                visit:scope.visit,frame:ui.ctx().cumulative_frame_nr(),gap,child_seen:false,arrived:false};
+                                visit:scope.visit,frame:ui.ctx().cumulative_frame_nr(),gap,scale:s,
+                                child_seen:false,arrived:false,first_back:None};
                             ui.ctx().data_mut(|d|d.insert_temp(origin_id,origin));
                         }
                     }
@@ -7106,7 +7138,8 @@ mod tests {
         let event=Id::new("friend-event");
         let object=event.with("selected-post");
         let viewport=Rect::from_min_size(pos2(0.0,100.0),vec2(640.0,360.0));
-        let mut origin=FriendReaderOrigin {session,event,object,visit:20,frame:8,gap:82.0,child_seen:false,arrived:false};
+        let mut origin=FriendReaderOrigin {session,event,object,visit:20,frame:8,gap:82.0,scale:1.0,
+            child_seen:false,arrived:false,first_back:None};
         let scope=HomeOpenScope {visit:22,account:Some((7,3)),tab:HomeTab::Friends,
             view:viewport,scale:1.5,dpr:1.0};
         assert!(!origin.returning(Some(session),scope));
@@ -7132,12 +7165,182 @@ mod tests {
         assert!(!origin.unique_object(&[selected.clone(),selected]));
         assert!(!origin.unique_object(&[row(event,object,HomeActivityTarget::Game(42))]));
         let rect=Rect::from_min_size(pos2(18.0,332.0),vec2(620.0,38.0));
-        assert_eq!(origin.offset(rect,viewport,200.0),Some(350.0));
+        assert_eq!(origin.offset(rect,viewport,200.0,1.0),Some(350.0));
+        assert_eq!(origin.offset(rect,viewport,200.0,1.5),Some(309.0));
         assert!(!origin.returning(Some(FriendReaderSession{login:5,..session}),scope));
         assert!(!origin.returning(Some(session),HomeOpenScope{visit:23,..scope}));
         assert!(!origin.returning(Some(session),HomeOpenScope{tab:HomeTab::WhatsNew,..scope}));
         observe_friend_reader(&ctx,7,3,4,"english",event,object,21,false);
         assert!(ctx.data(|d|d.get_temp::<FriendReaderOrigin>(id)).is_none());
+    }
+
+    #[test]
+    fn w52_m27y_home_friend_activity_offline_composer_and_notice_withhold_actions() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let owner = 42;
+        let event = Id::unique("w52-m27y-offline-event");
+        let row = HomeFriendActivityRow {
+            focus_id: event,
+            author: 99,
+            date: "12 Sep".into(),
+            name: "FixtureFriend".into(),
+            action: "posted a status".into(),
+            title: String::new(),
+            body: "Offline should withhold stale rows and composer".into(),
+            comments: Some(2),
+            likes: None,
+            objects: vec![HomeActivityObject {
+                focus_id: status_thread_object(event),
+                label: i18n::tr_dyn("Comments"),
+                target: HomeActivityTarget::StatusThread,
+            }],
+        };
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Loading, false), Some(t!("Offline")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Unavailable, false), Some(t!("Offline")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Ready(vec![row.clone()]), false), Some(t!("Offline")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Inactive, false), None);
+
+        for scale in [1.0, 1.42, 1.5] {
+            for activity in [
+                HomeFriendActivity::Offline,
+                HomeFriendActivity::Loading,
+                HomeFriendActivity::Unavailable,
+                HomeFriendActivity::Ready(vec![row.clone()]),
+            ] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.tab = crate::bigpicture::Tab::Home;
+                bp.steam_home_tab = HomeTab::Friends;
+                bp.page_focus_epoch = 7;
+                let refresh_id = Id::unique(("steam-home-refresh-activity", owner, i18n::language().steam_name()));
+                bp.focus.current = Some(refresh_id);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, true);
+                    begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((owner, 3)), scale, false, true);
+                    let (_, action) = draw_home_friend_activity(
+                        &mut bp, ui, 20.0, 20.0, 720.0, view, &activity, Some(owner), scale, view, false,
+                    );
+                    assert_eq!(action, None);
+                    bp.focus.end(&[], HomeTab::Friends.id());
+                });
+                out.textures_delta.clear();
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let has_text = |expected: &str| shapes.iter().any(|shape|
+                    matches!(shape, Shape::Text(text) if text.galley.job.text == expected));
+                assert!(has_text(t!("Sign in or go online to post")), "offline composer notice at scale {scale}");
+                assert!(has_text(t!("Offline")), "offline activity notice at scale {scale}");
+                assert!(!has_text(t!("Refresh")), "refresh must be withheld offline at scale {scale}");
+                assert!(!has_text(t!("Post a status to friends")), "active composer must not appear offline");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m27y_friend_reader_return_handles_reorder_scale_change_and_held_b() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let session = FriendReaderSession { owner: 7, launch: 3, login: 4, language: "english" };
+        let event = Id::new("w52-m27y-status-event");
+        let object = status_thread_object(event);
+        let row = |id, obj, target| HomeFriendActivityRow {
+            focus_id: id, author: 19, date: "12 Sep".into(), name: "Friend".into(),
+            action: "updated status".into(), title: String::new(), body: "synthetic".into(),
+            comments: Some(3), likes: None,
+            objects: vec![HomeActivityObject { focus_id: obj, label: "Comments".into(), target }],
+        };
+        let target_row = row(event, object, HomeActivityTarget::StatusThread);
+        let other_row = row(Id::new("w52-m27y-other"), Id::new("w52-m27y-other-obj"), HomeActivityTarget::StatusThread);
+
+        for (open_scale, return_scale) in [(1.0_f32, 1.42_f32), (1.0, 1.5), (1.5, 1.0)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.tab = crate::bigpicture::Tab::Home;
+            bp.steam_home_tab = HomeTab::Friends;
+            bp.page_focus_epoch = 22; // visit 20 -> child 21 -> return 22
+            bp.focus.current = Some(HomeTab::Friends.id());
+
+            let session_id = friend_reader_session_key(&ctx);
+            let origin_id = friend_reader_origin_key(&ctx);
+            let origin = FriendReaderOrigin {
+                session, event, object, visit: 20, frame: 1, gap: 80.0, scale: open_scale,
+                child_seen: true, arrived: false, first_back: None,
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(session_id, session);
+                d.insert_temp(origin_id, origin);
+            });
+
+            // Frame 1: Escape/B is held on return while focus fell back to Friends tab.
+            // Origin must be kept alive and no action may trigger.
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(1.0),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, true);
+                begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((7, 3)), return_scale, false, true);
+                let (_, action) = draw_home_friend_activity(
+                    &mut bp, ui, 20.0, 20.0, 720.0, view,
+                    &HomeFriendActivity::Ready(vec![other_row.clone(), target_row.clone()]),
+                    Some(7), return_scale, view, true,
+                );
+                assert_eq!(action, None);
+                assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some(),
+                    "held B must retain FriendReaderOrigin instead of triggering old action");
+            });
+            out.textures_delta.clear();
+
+            // Frame 2: Escape released, feed is Loading -> origin still retained.
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(1.1),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((7, 3)), return_scale, false, false);
+                let (_, action) = draw_home_friend_activity(
+                    &mut bp, ui, 20.0, 20.0, 720.0, view,
+                    &HomeFriendActivity::Loading, Some(7), return_scale, view, true,
+                );
+                assert_eq!(action, None);
+                assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some());
+            });
+            out.textures_delta.clear();
+
+            // Frame 3: Reordered Ready feed arrives -> origin consumed, scaled offset verified.
+            let saved = ctx.data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).unwrap();
+            assert!(saved.unique_object(&[other_row.clone(), target_row.clone()]));
+            let rect = Rect::from_min_size(pos2(38.0, 320.0), vec2(700.0, 38.0 * return_scale));
+            let expected_gap = (80.0 * (return_scale / open_scale)).clamp(0.0, (view.height() - rect.height()).max(0.0));
+            assert_eq!(saved.offset(rect, view, 200.0, return_scale), Some((200.0 + 320.0 - expected_gap).max(0.0)));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(1.2), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, true);
+                begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((7, 3)), return_scale, false, true);
+                let (_, action) = draw_home_friend_activity(
+                    &mut bp, ui, 20.0, 20.0, 720.0, view,
+                    &HomeFriendActivity::Ready(vec![other_row.clone(), target_row.clone()]),
+                    Some(7), return_scale, view, true,
+                );
+                assert_eq!(action, None, "reposition frame must never trigger an action");
+                assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_none());
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
