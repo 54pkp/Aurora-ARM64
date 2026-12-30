@@ -23,7 +23,7 @@ const MAX_PCM_BYTES: usize = 48_000 * 4 / 10;
 const PCM_PRIME_NS:u64=20_000_000; // one real input block; only to start FFmpeg's second demuxer
 // One block awaiting the video watermark and one being transferred. This is
 // a bounded edge allowance, not a claim of hardware synchronization.
-const PCM_EDGE_NS:u64=2*PCM_PRIME_NS;
+const PCM_EDGE_NS:u64=super::GAME_PCM_EDGE_NS;
 type Result<T> = io::Result<T>;
 
 pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, Arc<ReplayLedger>) }
@@ -1208,6 +1208,8 @@ struct PcmVideoClock {
     completed: AtomicU64,
     pcm_start: AtomicU64,
     pcm_end: AtomicU64,
+    pcm_generation:AtomicU64,
+    pcm_episode_start:AtomicU64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1238,28 +1240,38 @@ impl PcmVideoClock {
         self.latest.store(pts,Ordering::Release);
         self.completed.store(pts,Ordering::Release);
     }
-    fn validate_pcm_interval(&self, pts:u64, end:u64)->Result<()> {
+    fn validate_pcm_episode(&self,pts:u64,end:u64,generation:u64)->Result<()> {
         let origin=self.origin();
         let prior=self.pcm_end.load(Ordering::Acquire);
+        let previous_generation=self.pcm_generation.load(Ordering::Acquire);
         if origin==0 || pts<origin || end<=pts || end-pts>PCM_PRIME_NS
-            || (prior==0 && pts-origin>PCM_EDGE_NS)
-            || (prior!=0 && pts!=prior)
+            || (prior==0 && (generation!=0 || pts-origin>PCM_EDGE_NS))
+            || (prior!=0 && if generation==previous_generation {pts!=prior}
+                else {previous_generation.checked_add(1)!=Some(generation)
+                    || pts.checked_sub(prior).is_none_or(|gap|gap>recording_audio::AUDIO_REJOIN_LIMIT_NS)})
         {
             return Err(io::Error::other("unproven game PCM coverage"));
         }
         Ok(())
     }
+    #[cfg(test)]
+    fn validate_pcm_interval(&self,pts:u64,end:u64)->Result<()> {self.validate_pcm_episode(pts,end,0)}
     // Only the PCM worker calls this after the complete private packet write.
     // Do not advance the watermark on a partial write, discarded block, or
     // source replacement. The end release also publishes the first interval.
-    fn note_pcm(&self,pts:u64,end:u64)->Result<()> {
-        self.validate_pcm_interval(pts,end)?;
-        if self.pcm_end.load(Ordering::Relaxed)==0 {
-            self.pcm_start.store(pts,Ordering::Relaxed);
+    fn note_pcm_episode(&self,pts:u64,end:u64,generation:u64)->Result<()> {
+        self.validate_pcm_episode(pts,end,generation)?;
+        let first=self.pcm_end.load(Ordering::Relaxed)==0;
+        if first {self.pcm_start.store(pts,Ordering::Relaxed);}
+        if first||generation!=self.pcm_generation.load(Ordering::Relaxed) {
+            self.pcm_episode_start.store(pts,Ordering::Relaxed);
         }
         self.pcm_end.store(end,Ordering::Release);
+        self.pcm_generation.store(generation,Ordering::Release);
         Ok(())
     }
+    #[cfg(test)]
+    fn note_pcm(&self,pts:u64,end:u64)->Result<()> {self.note_pcm_episode(pts,end,0)}
     fn audio_tail_proven(&self)->bool {
         let end=self.pcm_end.load(Ordering::Acquire);
         let start=self.pcm_start.load(Ordering::Relaxed);
@@ -1369,6 +1381,25 @@ fn w52_pcm_failure_reads_observed_reason_only_when_feed_has_failed() {
     );
 }
 
+pub(super) struct ReplayAudioReadback {
+    clock:Arc<PcmVideoClock>,
+    source:recording_audio::PlaybackLossReadback,
+}
+
+impl ReplayAudioReadback {
+    pub(super) fn window(&self,allow_stopped:bool)->Option<super::ReplayAudioWindow> {
+        let generation=self.source.continuity_generation(allow_stopped)?;
+        if self.clock.pcm_generation.load(Ordering::Acquire)!=generation{return None;}
+        let end=self.clock.pcm_end.load(Ordering::Acquire);
+        let start=self.clock.pcm_episode_start.load(Ordering::Acquire);
+        let origin=self.clock.origin();
+        if origin==0||start<origin||end<=start
+            || self.clock.pcm_generation.load(Ordering::Acquire)!=generation
+            || self.source.continuity_generation(allow_stopped)!=Some(generation) {return None;}
+        Some(super::ReplayAudioWindow{generation,origin_ns:origin,start_ns:start,end_ns:end})
+    }
+}
+
 struct PcmFeed {
     stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
     playback_loss: recording_audio::PlaybackLossReadback,
@@ -1387,17 +1418,18 @@ impl PcmFeed {
             let mut partial=false;
             let mut proof_fault=false;
             let result=(||->Result<()>{
-                while current(&source){
+                'feed: while current(&source){
                     if clock.origin()!=0 && last_accepted.elapsed()>=TIMEOUT {
                         return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);
                     }
                     // Receipt revocation itself can stop the private receiver
                     // during an ordinary cover. Do not classify that stop as a
                     // broken source, but latch an error observed while live.
-                    let Some(packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
+                    let Some(mut packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
                         proof_fault |= expected();
                     })? else {continue;};
                     if !current(&source){return Err(cancelled());}
+                    if source.superseded_packet(packet.source_generation){packet.pcm.fill(0);continue;}
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
                     pcm_proof(check_pcm_packet(&packet,epoch,previous),&mut proof_fault)?;
                     pcm_proof(now_monotonic_ns().and_then(|now|check_pcm_age(packet.pts_ns,now)),&mut proof_fault)?;
@@ -1405,6 +1437,7 @@ impl PcmFeed {
                     let end=pcm_proof(packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp")),&mut proof_fault)?;
                     let placement=loop {
                         if !current(&source){ return Err(cancelled()); }
+                        if source.superseded_packet(packet.source_generation){packet.pcm.fill(0);continue 'feed;}
                         // Never wait on a stale or revoked audio packet, and
                         // never compress a short video gap into repeated audio.
                         pcm_proof(now_monotonic_ns().and_then(|now|check_pcm_age(packet.pts_ns,now)),&mut proof_fault)?;
@@ -1414,13 +1447,14 @@ impl PcmFeed {
                         }
                     };
                     let PcmPlacement::Packet(ms)=placement else {continue;};
-                    pcm_proof(clock.validate_pcm_interval(packet.pts_ns,end),&mut proof_fault)?;
+                    pcm_proof(clock.validate_pcm_episode(packet.pts_ns,end,packet.source_generation),&mut proof_fault)?;
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{pcm_proof(packet_header(None),&mut proof_fault)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
                     // All packet bytes are private already. Only finish this
                     // SAME admitted packet on a trusted ordinary menu cover.
-                    write_packet_chunks([header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()], &mut partial, |bytes, accepted| {
+                    let write_result=write_packet_chunks([header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()], &mut partial, |bytes, accepted| {
+                        if source.superseded_packet(packet.source_generation){return Err(cancelled());}
                         if Instant::now()>=until{return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);}
                         // Exactly like video, the bounded ordinary cover
                         // drain is not a wake exception, even for bytes
@@ -1429,13 +1463,13 @@ impl PcmFeed {
                         let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
                         let result=if drain {
                             pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
-                            source.submit_if_source_unbroken(true, ||
+                            source.submit_if_source_unbroken(packet.source_generation,true, ||
                                 write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault,
                                     || pipe_write_once(|| pipe.write(bytes))))
                         } else {
                             grant.submit_if_current(||{
                                 if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
-                                source.submit_if_source_unbroken(false, ||
+                                source.submit_if_source_unbroken(packet.source_generation,false, ||
                                     write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault,
                                         || pipe_write_once(|| pipe.write(bytes))))
                             })
@@ -1448,17 +1482,30 @@ impl PcmFeed {
                                 Ok(PipeWriteAttempt::Retry)
                             },
                             Err(e)=>{
-                                proof_fault |= expected();
+                                if !(e.kind()==io::ErrorKind::Interrupted && !accepted
+                                    && source.superseded_packet(packet.source_generation)) {
+                                    proof_fault |= expected();
+                                }
                                 Err(e)
                             },
                         }
-                    })?;
+                    });
+                    if let Err(error)=write_result {
+                        // Recover only an old episode packet that admitted
+                        // ZERO bytes. A partial mux packet or failed proof
+                        // remains terminal, even if a new episode is ready.
+                        if !partial&&!proof_fault&&error.kind()==io::ErrorKind::Interrupted
+                            && source.superseded_packet(packet.source_generation) {
+                            packet.pcm.fill(0);continue;
+                        }
+                        return Err(error);
+                    }
                     // Do not credit a successfully transferred packet if the
                     // wake/timebase proof failed just after the last write.
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
                     pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
-                    pcm_proof(source.submit_if_source_unbroken(true, ||
-                        clock.note_pcm(packet.pts_ns,end)), &mut proof_fault)?;
+                    pcm_proof(source.submit_if_source_unbroken(packet.source_generation,true, ||
+                        clock.note_pcm_episode(packet.pts_ns,end,packet.source_generation)), &mut proof_fault)?;
                     partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
                     status.store(1,Ordering::Release);
                 }
@@ -1471,7 +1518,13 @@ impl PcmFeed {
             source.revoke();
             // Revocation also joins the route monitor. Preserve any loss it
             // latched before normal shutdown won.
-            if source.source_lost() { status.store(2,Ordering::Release); }
+            if source.source_lost()
+                || source.playback_loss_readback().continuity_generation(true)
+                    !=Some(clock.pcm_generation.load(Ordering::Acquire)) {
+                // A proved new graph episode with zero completed PCM at Stop
+                // cannot silently certify the preceding short tail.
+                status.store(2,Ordering::Release);
+            }
             if let Err(e)=result && e.kind()!=io::ErrorKind::Interrupted {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
@@ -1676,6 +1729,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 actual_encoder.store(if checked.encode == VideoEncoder::V4l2 { 1 } else { 2 }, Ordering::Release);
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
+                    if let Some(ledger)=target.replay(){
+                        ring_stage(ledger.bind_capture_audio(ReplayAudioReadback{clock:clock.clone(),source:source.playback_loss_readback()})
+                            .map_err(io::Error::other),&target,grant,&stop,wake,"Game audio recording failed")?;
+                    }
                     let fd=ring_stage(pcm.ok_or_else(||io::Error::other("PCM transport unavailable")),
                         &target, grant, &stop, wake, "Game audio recording failed")?;
                     audio=Some(ring_stage(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone(),wake),
@@ -2069,6 +2126,31 @@ mod tests{
     }
 
     #[test]
+    fn w52_pcm_verified_rejoin_preserves_video_origin_and_real_timeline_gap() {
+        let clock=PcmVideoClock::default();
+        let origin=9_000_000_000;
+        clock.publish(origin,origin,||{});
+        clock.complete(origin+40_000_000);
+        clock.note_pcm_episode(origin,origin+20_000_000,0).unwrap();
+        let resume=origin+400_000_000;
+        clock.complete(resume+40_000_000);
+        assert!(!clock.audio_tail_proven());
+        assert!(clock.validate_pcm_episode(resume,resume+20_000_000,0).is_err());
+        assert!(clock.validate_pcm_episode(resume,resume+20_000_000,2).is_err());
+        assert!(clock.validate_pcm_episode(origin+19_000_000,origin+39_000_000,1).is_err());
+        assert_eq!(clock.pcm_placement(resume,resume+20_000_000,Some(0),false).unwrap(),PcmPlacement::Packet(400));
+        clock.note_pcm_episode(resume,resume+20_000_000,1).unwrap();
+        assert_eq!(clock.origin(),origin);
+        assert_eq!(clock.pcm_episode_start.load(Ordering::Acquire),resume);
+        assert_eq!(clock.pcm_generation.load(Ordering::Acquire),1);
+        assert_eq!(clock.pcm_end.load(Ordering::Acquire),resume+20_000_000);
+        assert!(clock.audio_tail_proven());
+        assert!(clock.validate_pcm_episode(resume+40_000_000,resume+60_000_000,1).is_err());
+        clock.note_pcm_episode(resume+20_000_000,resume+40_000_000,1).unwrap();
+        assert!(clock.audio_tail_proven());
+    }
+
+    #[test]
     fn w51_pcm_failed_proof_remains_failed_after_ordinary_cover_with_good_prior_tail() {
         let origin=9_000_000_000;
         let clock=PcmVideoClock::default();
@@ -2315,7 +2397,7 @@ mod tests{
         let clock = PcmVideoClock::default();
         let start = 9_000_000_000;
         clock.publish(start,start,||{});
-        let packet = recording_audio::TimestampedPcm { epoch: 7, pts_ns: start, pcm: vec![0; 4] };
+        let packet = recording_audio::TimestampedPcm { epoch: 7, source_generation:0, pts_ns: start, pcm: vec![0; 4] };
         assert!(check_pcm_packet(&packet,7,0).is_ok());
         assert!(check_pcm_packet(&packet,8,0).is_err());
 

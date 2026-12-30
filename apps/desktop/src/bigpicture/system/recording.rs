@@ -1491,11 +1491,45 @@ const REPLAY_SEGMENT_REQUESTED: &str = "This replay segment is already being sav
 struct ClosedReplaySegment {
     seq:u64, start_ms:u64, end_ms:u64, path:PathBuf, stamp:TrimSourceStamp, closed_at:Instant,
 }
+// One completed PCM block awaiting video + one being transferred, exactly
+// the existing mux edge allowance. Interior gaps have no such allowance.
+#[cfg(any(target_os="linux",test))]
+const GAME_PCM_EDGE_NS:u64=40_000_000;
+
+#[cfg(any(target_os="linux",test))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ReplayAudioWindow {
+    generation:u64,
+    origin_ns:u64,
+    start_ns:u64,
+    end_ns:u64,
+}
+
+#[cfg(any(target_os="linux",test))]
+impl ReplayAudioWindow {
+    fn covers(self,origin:u64,begin_ms:u64,end_ms:u64,requested_ms:u64,live_edge:bool)->bool {
+        if origin==0||self.origin_ns!=origin||self.start_ns<origin||self.end_ns<=self.start_ns
+            || end_ms<=begin_ms || (self.generation!=0&&end_ms-begin_ms<requested_ms){return false;}
+        let Some(begin)=begin_ms.checked_mul(1_000_000).and_then(|ms|origin.checked_add(ms))else{return false};
+        let Some(end)=end_ms.checked_mul(1_000_000).and_then(|ms|origin.checked_add(ms))else{return false};
+        let start_ok=if self.generation==0&&begin_ms==0 {
+            self.start_ns-origin<=GAME_PCM_EDGE_NS
+        }else{self.start_ns<=begin};
+        start_ok&&end<=self.end_ns.saturating_add(if live_edge {GAME_PCM_EDGE_NS}else{0})
+    }
+}
+
 #[cfg(any(target_os="linux",test))]
 #[derive(Default)]
 struct ReplayLedgerState{
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     capture_wake: Option<super::recording_audio::WakeFence>,
+    // Optional only for an explicitly game-audio-authorized capture. No
+    // provider is installed for a video-only recording.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    capture_audio:Option<screencopy::ReplayAudioReadback>,
+    #[cfg(test)]
+    fixture_audio:Option<Option<ReplayAudioWindow>>,
     origin:Option<(Instant,SystemTime)>,
     last_frame:Option<Instant>,
     latest_ms:u64,
@@ -1598,6 +1632,30 @@ struct ReplayLedger{
 }
 #[cfg(any(target_os = "linux", test))]
 impl ReplayLedgerState {
+    // Missing proof on an audio-authorized source is an unavailable window,
+    // not equivalent to the explicitly video-only case.
+    fn audio_window(&self,allow_stopped:bool)->Result<Option<ReplayAudioWindow>,&'static str>{
+        #[cfg(test)]
+        if let Some(window)=self.fixture_audio{return window.map(Some).ok_or("Replay is rebuilding continuous game audio");}
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if let Some(audio)=self.capture_audio.as_ref(){
+            return audio.window(allow_stopped).map(Some).ok_or("Replay is rebuilding continuous game audio");
+        }
+        let _=allow_stopped;
+        Ok(None)
+    }
+
+    // A pending audio edge can be frozen only under this exact episode and
+    // must reach the full requested PTS before the video seal is issued.
+    fn audio_admission(&self,begin:u64,end:u64,requested:u64,live_edge:bool,allow_stopped:bool)->Result<Option<u64>,&'static str>{
+        let Some(window)=self.audio_window(allow_stopped)? else{return Ok(None)};
+        let origin=self.source_pts.map(|(first,_)|first).ok_or("Replay audio source clock unavailable")?;
+        if !window.covers(origin,begin,end,requested,live_edge){
+            return Err("Replay is rebuilding continuous game audio");
+        }
+        Ok((!window.covers(origin,begin,end,requested,false)).then_some(window.generation))
+    }
+
     fn capture_wake_current(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.capture_wake.map_or(cfg!(test), |wake| wake.ensure_current().is_ok()) }
@@ -1632,6 +1690,15 @@ impl ReplayLedger{
             return Err("Replay source cannot be reassigned");
         }
         s.capture_wake = Some(wake);
+        Ok(())
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn bind_capture_audio(&self,audio:screencopy::ReplayAudioReadback)->Result<(),&'static str>{
+        let mut s=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
+        if s.ended||s.source_stopped||s.error.is_some()||s.capture_audio.is_some()||s.source_pts.is_some(){
+            return Err("Replay game audio source cannot be reassigned");
+        }
+        s.capture_audio=Some(audio);
         Ok(())
     }
     fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none()&&s.capture_wake_current())}
@@ -1838,6 +1905,7 @@ impl ReplayLedger{
             None => return Err("Replay has not closed a segment"),
         };
         if end <= begin { return Err("Replay has not closed a segment"); }
+        let pending_audio_generation=s.audio_admission(begin,end,requested,true,false)?;
         // Keep the previously sealed/deduplicated tail ownership. If the exact
         // cut still awaits a close, the worker claims its proved segment later.
         if let Some((index, segment)) = s.closed.iter().enumerate().rev()
@@ -1856,6 +1924,7 @@ impl ReplayLedger{
         s.readers+=1;
         let ticket = Arc::new(ReplayReadTicket {
             source: Arc::downgrade(self), begin, end,
+            pending_audio_generation,
             deadline: OnceLock::new(),
             seal: Mutex::new(None),
         });
@@ -1932,7 +2001,10 @@ fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
         next_seq = Some(segment.seq);
         if end.saturating_sub(begin) >= u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 { break; }
     }
-    end.saturating_sub(begin).min(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000)
+    let requested=u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
+    let begin=begin.max(end.saturating_sub(requested));
+    if state.audio_admission(begin,end,requested,false,false).is_err(){return 0;}
+    end.saturating_sub(begin).min(requested)
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -1974,6 +2046,9 @@ struct ReplayReadTicket {
     source: std::sync::Weak<ReplayLedger>,
     begin: u64,
     end: u64,
+    // Only populated for a short, still-in-flight ordinary PCM edge.
+    // Complete admitted audio windows need no mutable sound state later.
+    pending_audio_generation:Option<u64>,
     // The existing read wait owns this absolute deadline. A queued worker
     // that has not started its read cannot establish an exception at cover.
     deadline: OnceLock<Instant>,
@@ -1997,6 +2072,14 @@ impl ReplayReadTicket {
             } else {
                 Err("Replay seal missed its deadline")
             };
+        }
+        if let Some(generation)=self.pending_audio_generation {
+            let Ok(Some(window))=state.audio_window(state.source_stopped) else {
+                return Ok(None); // unknown/paused never certifies an audio edge
+            };
+            if window.generation!=generation{return Err("Replay game audio continuity was interrupted");}
+            let origin=state.source_pts.map(|(first,_)|first).ok_or("Replay audio source clock unavailable")?;
+            if !window.covers(origin,self.begin,self.end,self.end-self.begin,false){return Ok(None);}
         }
         let Some(segments) = select_replay_span(&proved_replay_spans(state), self.begin, self.end)?
         else { return Ok(None); };
@@ -2084,11 +2167,14 @@ impl ReplayLedger {
         }
         if spans.is_empty() {return None;}
         let begin=floor.max(end.saturating_sub(requested));
+        // A cover can freeze previously complete PCM only; never wait for or
+        // authorize a new sample, and never span the previous episode's gap.
+        state.audio_admission(begin,end,requested,false,true).ok()?;
         let segments=spans.into_iter().collect();
         let coverage = replay_source_coverage(state,begin,end)?;
         let seal = ReplayReadSeal { sealed_at:cutoff, segments };
         let ticket = Arc::new(ReplayReadTicket { source:Arc::downgrade(self),begin,end,
-            deadline:OnceLock::from(expires),seal:Mutex::new(Some(seal)) });
+            pending_audio_generation:None,deadline:OnceLock::from(expires),seal:Mutex::new(Some(seal)) });
         state.readers += 1;
         Some(ReplayReadLease { ledger:Arc::clone(self),begin,end,ticket:Some(ticket),
             coverage:Some(coverage),#[cfg(test)] sealed:None })
@@ -2116,7 +2202,7 @@ impl ReplayReadLease {
         drop(seal);
         self.begin=begin;self.coverage=Some(coverage);
         self.ticket=Some(Arc::new(ReplayReadTicket{source:Arc::downgrade(&self.ledger),begin,end:self.end,
-            deadline:OnceLock::from(expires),seal:Mutex::new(Some(ReplayReadSeal{sealed_at,segments}))}));
+            pending_audio_generation:None,deadline:OnceLock::from(expires),seal:Mutex::new(Some(ReplayReadSeal{sealed_at,segments}))}));
         Ok(())
     }
 }
@@ -2269,6 +2355,13 @@ impl RingCapture {
             (RecordingReadbackPhase::Failed { reason: exited_reason() }, 0)
         } else if state.last_frame.is_none() || !children.iter().all(Capture::ready) {
             (RecordingReadbackPhase::Starting, 0)
+        } else if self.expected_audio && match state.audio_window(false) {
+            Ok(Some(window))=>window.generation!=0 && current_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000,
+            _=>true,
+        } {
+            // No healthy/continuous 30s claim during pause or while the
+            // exact new episode is still rebuilding its closed window.
+            (RecordingReadbackPhase::Starting,0)
         } else if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) {
             // A stall may recover but this observation cannot certify health.
             return None;
@@ -6465,6 +6558,14 @@ fn measured_container_duration_while(probe:&Path,path:&Path,current:&impl Fn()->
     let secs=text.trim().parse::<f64>().ok()?;
     (secs.is_finite()&&secs>0.0&&secs<=f64::from(u32::MAX)).then(||(secs*1000.0).round() as u64).filter(|v|*v>0)
 }
+// These workers only publish one explicitly authorized game track or no
+// audio. Use a mandatory map so a lost track cannot silently become a
+// video-only output, and never map unexpected audio for video-only capture.
+#[cfg(any(target_os = "linux", test))]
+fn scoped_clip_audio_map(expected: bool) -> &'static [&'static str] {
+    if expected { &["-map", "0:a:0"] } else { &["-an"] }
+}
+
 #[cfg(target_os="linux")]
 fn encoded_game_audio(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<bool>{
     let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
@@ -7696,7 +7797,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
             // Keep the native millisecond PTS grid, not the TS header's nominal
             // rate, so distinct VFR presentations do not quantize to one tick.
-            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name()])
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0"])
+            .args(scoped_clip_audio_map(expected_audio));
+        if expected_audio { cmd.args(["-c:a","aac"]); }
+        cmd.args(["-c:v",export_encoder.name()])
             .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
         if bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).is_none() {
             // A failed/aborted export must not keep an unusable cached hint.
@@ -7859,7 +7963,8 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     permit.advance_save_job(SaveJobPhase::WritingClip);
     let remux=bounded_media_output_while(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
-        .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
+        .args(["-map","0:v:0"]).args(scoped_clip_audio_map(receipt.audio))
+        .args(["-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
     if !current(){return Err("Recording publication authorization revoked");}
     permit.advance_save_job(SaveJobPhase::VerifyingClip);
@@ -8184,6 +8289,12 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w52_scoped_clip_export_never_defaults_or_accepts_missing_audio() {
+        assert_eq!(super::scoped_clip_audio_map(true), ["-map", "0:a:0"]);
+        assert_eq!(super::scoped_clip_audio_map(false), ["-an"]);
+    }
 
     #[test]
     fn w52_surface_rotation_delayed_claim_cannot_acquire_a_replacement() {
@@ -11004,6 +11115,41 @@ mod ui_w10_rolling_replay_tests{
         assert!(l.admit(30).is_err());
     }
     #[test]
+    fn w52_replay_audio_rejoin_blocks_open_gap_until_full_current_window() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        let origin=9_000_000_000;
+        for ms in [0,33,66,99,132] {
+            l.note_source_frame(now+Duration::from_millis(ms),origin+ms*1_000_000).unwrap();
+        }
+        // Actual admit_window: Video-only is not an unavailable audio stream.
+        assert!(l.admit_at(30,now+Duration::from_millis(132)).is_ok());
+        l.state.lock().unwrap().fixture_audio=Some(None);
+        assert!(l.admit_at(30,now+Duration::from_millis(132)).is_err());
+        let first=ReplayAudioWindow{generation:0,origin_ns:origin,start_ns:origin,end_ns:origin+120_000_000};
+        l.state.lock().unwrap().fixture_audio=Some(Some(first));
+        let pending=l.admit_at(30,now+Duration::from_millis(132)).unwrap();
+        assert_eq!(pending.ticket.as_ref().unwrap().pending_audio_generation,Some(0));
+        drop(pending);
+        let resumed=ReplayAudioWindow{generation:1,origin_ns:origin,start_ns:origin+100_000_000,end_ns:origin+132_000_000};
+        l.state.lock().unwrap().fixture_audio=Some(Some(resumed));
+        assert!(l.admit_at(30,now+Duration::from_millis(132)).is_err());
+        // New episode must contain the complete requested 30s; exact start
+        // and end are on the original timeline, never shortened across gap.
+        let full=ReplayAudioWindow{end_ns:origin+30_100_000_000,..resumed};
+        let mut s=l.state.lock().unwrap();
+        s.fixture_audio=Some(Some(full));
+        assert!(s.audio_admission(0,30_000,30_000,false,false).is_err());
+        assert!(s.audio_admission(100,30_099,30_000,false,false).is_err());
+        assert_eq!(s.audio_admission(100,30_100,30_000,false,false).unwrap(),None);
+        assert!(s.audio_admission(100,30_101,30_000,false,false).is_err());
+        assert_eq!(s.audio_admission(100,30_101,30_000,true,false).unwrap(),Some(1));
+        let wrong_origin=ReplayAudioWindow{origin_ns:origin+1,..full};
+        s.fixture_audio=Some(Some(wrong_origin));
+        assert!(s.audio_admission(100,30_100,30_000,false,true).is_err());
+    }
+
+    #[test]
     fn w46_replay_short_tail_requires_every_actual_admitted_picture() {
         let l=ledger(Path::new("memory-only"));
         let now=Instant::now();
@@ -11627,7 +11773,7 @@ mod w28_prior_window_cover_tests {
         let mut status = AsyncSaveStatus::default();
         status.scoped_pending.insert(JOB, owner);
         status.replay_reads.insert(JOB, Arc::new(ReplayReadTicket {
-            source:Arc::downgrade(ledger), begin:0, end, deadline:OnceLock::from(deadline), seal:Mutex::new(None),
+            source:Arc::downgrade(ledger), begin:0, end, pending_audio_generation:None, deadline:OnceLock::from(deadline), seal:Mutex::new(None),
         }));
         let permit = PublicationPermit::new();
         status.save_permits.insert(JOB, permit.clone());
@@ -11694,7 +11840,7 @@ mod w28_prior_window_cover_tests {
         status.save_permits.insert(JOB+2,foreign.clone());
         status.replay_reads.insert(JOB+2,Arc::new(ReplayReadTicket {
             source:Arc::downgrade(&ledger),begin:1,end:30_001,
-            deadline:OnceLock::from(now+Duration::from_secs(6)),seal:Mutex::new(None)
+            pending_audio_generation:None,deadline:OnceLock::from(now+Duration::from_secs(6)),seal:Mutex::new(None)
         }));
         // A carried replay may survive the ordinary cover edge. A subsequent
         // explicit stop must retire just that exact session's replay permits.
@@ -12376,7 +12522,7 @@ fn w52_covered_replay_retry_requires_exact_retained_source_and_admission_budget(
     let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
     let make_ticket = || Arc::new(ReplayReadTicket {
         source: std::sync::Weak::new(), begin: 0, end: 30_000,
-        deadline: OnceLock::from(expires), seal: Mutex::new(None),
+        pending_audio_generation:None,deadline: OnceLock::from(expires), seal: Mutex::new(None),
     });
     let ticket = make_ticket();
     let replacement = make_ticket();
