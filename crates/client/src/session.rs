@@ -1297,6 +1297,7 @@ pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
 mod chat_policy;
+pub mod group_read_scope;
 mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
@@ -7279,6 +7280,7 @@ struct Online {
     profile_read: Option<login_events::LoginEvents>,
     discovery_reads:crate::discovery::QueueReadLane,
     chat_policy_reads: crate::chat_policy::Lane,
+    group_read_scope: group_read_scope::Lane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     family_launch: crate::family::FamilyLaunchSnapshot,
@@ -9841,6 +9843,7 @@ async fn online(
         profile_read: None,
         discovery_reads:Default::default(),
         chat_policy_reads: Default::default(),
+        group_read_scope: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
         home_thread_family: Default::default(),
@@ -14685,6 +14688,12 @@ impl Online {
                     // Same current authenticated transport; never consume the
                     // push's preferences or automatically requery on a hint.
                     self.chat_policy_reads.changed();
+                } else if self.live_social() && self.account != "demo" && !offline::is_ephemeral(self.me)
+                    && group_read_scope::changed_hint(&p, self.me)
+                {
+                    // Parental notifications only retire the current group
+                    // reading observation. Never inspect the body or requery.
+                    self.group_read_scope.changed();
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);
@@ -14821,6 +14830,14 @@ impl Online {
     fn notification_preferences_scope(&self) -> Option<notifications::Scope> {
         notifications::Scope::new(self.me, self.launch_epoch, self.generation,
             self.live_social() && self.account != "demo")
+    }
+
+    // Dormant, explicit-command-only integration seam. The next lane must
+    // bind a real UI gesture/command; no existing flow invokes this.
+    fn submit_group_read_scope(&self, request: group_read_scope::GroupReadRequest) {
+        group_read_scope::submit(self.conn.clone(), &self.group_read_scope, request,
+            self.me, self.launch_epoch, self.live_social(),
+            self.account != "demo" && !self.account.is_empty() && !offline::is_ephemeral(self.me));
     }
 
     fn live_social(&self) -> bool {
@@ -18419,6 +18436,7 @@ impl Online {
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
                 self.chat_policy_reads.retire();
+                self.group_read_scope.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -18478,6 +18496,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.group_read_scope.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
         self.family_launch = Default::default();
@@ -18569,6 +18588,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.group_read_scope.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
