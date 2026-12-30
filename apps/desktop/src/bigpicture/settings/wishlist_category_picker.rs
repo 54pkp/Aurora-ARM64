@@ -96,6 +96,7 @@ struct Surface {
     presented: Option<(u64,Vec<RowModel>)>,
     blocked_contact: Option<u64>,
     drag: Option<(egui::Pos2,egui::Pos2,bool)>,
+    scroll_settle: bool,
     #[cfg(test)]
     visible_rows: Vec<(Choice,Rect)>,
 }
@@ -238,13 +239,16 @@ fn body_rect(ui: &Ui, screen: Rect) -> Option<Rect> {
 fn message(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, text:&str) {
     let s=primitives::sanitize_scale(scale);
     let width=(620.0*s).min(screen.width()*0.94);
-    let font=FontId::proportional(20.0*s);
-    let g=ui.painter().layout(text.to_owned(),font,Color32::WHITE,(width-32.0*s).max(1.0));
+    let text_pct=crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()) as f32/100.0;
+    let font=FontId::proportional(20.0*s*text_pct);
+    let lines=((screen.height()-32.0*s)/(font.size*1.22)).floor().max(1.0) as usize;
+    let g=visible_label(ui.painter(),text,font,Color32::WHITE,(width-32.0*s).max(1.0),lines);
     let card=Rect::from_center_size(screen.center(),vec2(width,(g.size().y+32.0*s).min(screen.height())));
     let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     ui.painter().with_clip_rect(card).galley(card.center()-g.size()*0.5,g,Color32::WHITE);
     surface.presented=None;
     surface.drag=None;
+    surface.scroll_settle=false;
     // Keep the same real category focus/scroll while a confirmed reply is pending.
     if picker_pointer_active(ui) { surface.blocked_contact=Some(ui.ctx().cumulative_frame_nr()); }
     surface.painted=Some(ui.ctx().cumulative_frame_nr());
@@ -267,9 +271,45 @@ fn visible_label(p:&egui::Painter, text:&str, font:FontId, ink:Color32, width:f3
     p.layout_job(job)
 }
 
-// Geometry is bounded independently of private label length. Only actual
-// visible rows request a galley; long labels wrap with an ellipsis at the
-// finite viewport, and the right-hand item count/check never disappears.
+// Scroll owns its moving viewport, not a stale offscreen selection. Prefer
+// the nearest complete row; if the viewport fits only one row, keep the
+// nearest visible row during motion and reveal it on the neutral settle pass.
+fn visible_focus_index(active:usize,offset:f32,row_h:f32,body_h:f32,len:usize)->usize {
+    if len==0 {return 0;}
+    let first=((offset-0.5).max(0.0)/row_h).ceil() as usize;
+    let end=(((offset+body_h+0.5)/row_h).floor() as usize).min(len);
+    if first<end {active.clamp(first,end-1)}
+    else {(((offset+body_h*0.5)/row_h).floor() as usize).min(len-1)}
+}
+
+fn reveal_row_offset(offset:f32,index:usize,row_h:f32,body_h:f32,total:f32)->f32 {
+    let top=index as f32*row_h;
+    let wanted=if top<offset {top} else if top+row_h>offset+body_h {top+row_h-body_h} else {offset};
+    wanted.clamp(0.0,(total-body_h).max(0.0))
+}
+
+struct RowColumns { label:Rect, count:Rect, check:Rect }
+
+fn row_columns(rect:Rect,pad:f32,check:f32,stacked:bool,count_width:f32)->RowColumns {
+    let square=Rect::from_center_size(pos2(rect.right()-pad-check*0.5,rect.center().y),
+        vec2(check,check.min(rect.height())));
+    let text=Rect::from_min_max(pos2(rect.left()+pad,rect.top()+pad.min(rect.height()*0.2)),
+        pos2((square.left()-pad).max(rect.left()+pad),rect.bottom()-pad.min(rect.height()*0.2)));
+    if stacked {
+        let split=text.top()+text.height()*0.65;
+        let gap=pad.min(text.height()*0.05);
+        RowColumns {label:Rect::from_min_max(text.min,pos2(text.right(),split-gap)),
+            count:Rect::from_min_max(pos2(text.left(),split+gap),text.max),check:square}
+    } else {
+        let count_left=text.right()-count_width.min(text.width()*0.55);
+        RowColumns {label:Rect::from_min_max(text.min,pos2((count_left-pad).max(text.left()),text.bottom())),
+            count:Rect::from_min_max(pos2(count_left,text.top()),text.max),check:square}
+    }
+}
+
+// Geometry is bounded independently of private label length. Only visible
+// rows borrow private labels; the count and actual check occupy independent
+// clipped columns, with a stacked count when the viewport is too narrow.
 fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
     items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame) -> Option<Choice> {
     let ctx=ui.ctx();
@@ -281,12 +321,18 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let font=FontId::proportional(18.0*s*text_pct);
     let width=(720.0*s).min(screen.width()*0.94);
     let pad=(12.0*s).min(width*0.05);
-    let check=(24.0*s).min(width*0.08);
-    let title=ui.painter().layout(t!("Wishlist category notifications").into(),font.clone(),Color32::WHITE,
-        (width-2.0*pad).max(1.0));
-    let title_h=(title.size().y+2.0*pad).max(42.0*s).min(screen.height()*0.25);
+    let check=(24.0*s).min(width*0.12);
+    let title_limit=screen.height()*0.25;
+    let title_lines=((title_limit-2.0*pad)/(font.size*1.22)).floor().max(1.0) as usize;
+    let title=visible_label(ui.painter(),t!("Wishlist category notifications"),font.clone(),
+        Color32::WHITE,(width-2.0*pad).max(1.0),title_lines);
+    let title_h=(title.size().y+2.0*pad).max(42.0*s).min(title_limit);
     let max_body=(screen.height()*0.92-title_h).max(1.0);
-    let row_h=(font.size*2.6+2.0*pad).max(48.0*s).min(max_body);
+    // Measure a bounded numeric width independently of category names.
+    // All rows use the same height, so focus and scroll remain index-stable.
+    let worst_count=ui.painter().layout_no_wrap("8888888888".to_owned(),font.clone(),Color32::WHITE).size().x;
+    let stacked=width-3.0*pad-check < worst_count+font.size*4.0+pad;
+    let row_h=(font.size*(if stacked {3.6} else {2.6})+2.0*pad).max(48.0*s).min(max_body);
     let total=row_h*items.len() as f32;
     let body_h=total.min(max_body);
     if body_h<=0.0 { return None; }
@@ -294,18 +340,25 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let body=Rect::from_min_max(pos2(card.left(),card.top()+title_h),card.max);
     let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     let p=ui.painter();
-    p.with_clip_rect(card).galley(pos2(card.left()+pad,card.top()+(title_h-title.size().y)*0.5),title,Color32::WHITE);
-    let (wheel,pos,pressed,down,released,contact)=ui.input(|i| {
+    let header=Rect::from_min_max(card.min,pos2(card.right(),body.top()));
+    p.with_clip_rect(header).galley(pos2(card.left()+pad,card.top()+(title_h-title.size().y)*0.5),title,Color32::WHITE);
+    let (wheel,pos,pressed,down,released,contact,cancelled)=ui.input(|i| {
         let pointer=&i.pointer;
         let wheel=if pointer.hover_pos().is_some_and(|pt|body.contains(pt)){i.smooth_scroll_delta.y}else{0.0};
         let pressed=pointer.primary_pressed();let down=pointer.primary_down();let released=pointer.primary_released();
         (wheel,pointer.interact_pos(),pressed,down,released,
-            pressed||down||released||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})))
+            pressed||down||released||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})),
+            i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..})))
     });
-    let (geom_changed,retired)=surface.geometry.observe_surface(ctx,screen,s,None,contact);
+    let (geom_changed,retired)=surface.geometry.observe_surface(ctx,body,s,Some(row_h),contact);
     let changed=surface.presented.as_ref().is_none_or(|(old_version,old)|*old_version!=version||old!=&items);
     if changed||geom_changed {
         if contact {surface.blocked_contact=Some(frame);}
+        surface.drag=None;
+        surface.scroll_settle=false;
+    }
+    if cancelled||(contact&&wheel.abs()>0.01) {
+        surface.blocked_contact=Some(frame);
         surface.drag=None;
     }
     if surface.blocked_contact.is_some() {
@@ -319,31 +372,41 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         if pressed {surface.drag=pos.filter(|pt|body.contains(*pt)).map(|pt|(pt,pt,false));}
         if let Some((start,last,dragging))=surface.drag.as_mut() {
             if let Some(pos)=pos {
-                if down && (pos-*start).length()>8.0*s {*dragging=true;}
+                // A coalesced touch can first cross the drag threshold in
+                // its release frame. That contact is still a scroll, not A.
+                if (down||released) && (pos-*start).length()>8.0*s {*dragging=true;}
                 if *dragging {drag_delta=pos.y-last.y;*last=pos;scrolling=true;}
             }
         }
         if released||!down {surface.drag=None;}
     } else {surface.drag=None;}
-    // Let the same drag continue scrolling; Focus retires that whole contact before any row activation.
+    let scroll_motion=allowed&&(scrolling||wheel.abs()>0.01);
+    let settling=allowed&&surface.scroll_settle&&!scroll_motion;
+    if allowed {surface.scroll_settle=scroll_motion;}
+    if settling&&contact {surface.blocked_contact=Some(frame);surface.drag=None;}
+    // No action can cross a moving or newly settled geometry. Retain real
+    // row registration so the following independent touch may hit it.
+    let actionable=allowed&&!scroll_motion&&!settling;
     let root=opener().with(("wishlist-checklist",opened));
     let previous=surface.focus.current;
-    surface.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact),
-        allowed&&!contact&&input.confirm&&!input.raw_move, |_|false,false);
+    surface.focus.begin_drawer(ui,input.dir.filter(|_|actionable&&!contact),
+        actionable&&!contact&&input.confirm&&!input.raw_move, |_|false,false);
     if !items.iter().any(|row|Some(row.choice.id(root))==surface.focus.current) {
         surface.focus.current=items.iter().find(|row|matches!(row.choice,Choice::Category(_)))
             .or_else(||items.first()).map(|row|row.choice.id(root));
     }
-    if !allowed||scrolling||input.raw_move||wheel.abs()>0.01 {
+    if !actionable||input.raw_move {
         surface.focus.take_press();
         surface.focus.retire_drawer_pointer_for_repaint();
     }
     let active=items.iter().position(|row|Some(row.choice.id(root))==surface.focus.current).unwrap_or(0);
-    let top=active as f32*row_h;
-    if allowed {surface.offset=(surface.offset-wheel-drag_delta).clamp(0.0,(total-body_h).max(0.0));}
-    if previous!=surface.focus.current||geom_changed||changed||surface.focus.moved {
-        if top<surface.offset {surface.offset=top;}
-        else if top+row_h>surface.offset+body_h {surface.offset=top+row_h-body_h;}
+    if scroll_motion {
+        surface.offset=(surface.offset-wheel-drag_delta).clamp(0.0,(total-body_h).max(0.0));
+        let visible=visible_focus_index(active,surface.offset,row_h,body_h,items.len());
+        surface.focus.current=Some(items[visible].choice.id(root));
+        surface.focus.by_pointer=false;
+    } else if settling||previous!=surface.focus.current||geom_changed||changed||surface.focus.moved {
+        surface.offset=reveal_row_offset(surface.offset,active,row_h,body_h,total);
     }
     surface.offset=surface.offset.clamp(0.0,(total-body_h).max(0.0));
     #[cfg(test)]
@@ -355,12 +418,12 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         let full=visible.is_positive()&&visible.height()+0.5>=rect.height()&&visible.width()+0.5>=rect.width();
         #[cfg(test)]
         if full {surface.visible_rows.push((row.choice,rect));}
-        let hit=surface.focus.item(ui,row.choice.id(root),rect,if full&&!scrolling{body}else{Rect::NOTHING},Place::Page);
+        let hit=surface.focus.item(ui,row.choice.id(root),rect,if full{body}else{Rect::NOTHING},Place::Page);
         if let Some(response)=&hit.response {
             // Deliberately static class label and checked bit only.
             response.widget_info(||category_widget_info(*row,ui.is_enabled()));
         }
-        if allowed&&!scrolling&&wheel.abs()<=0.01&&!input.raw_move&&hit.activated {
+        if actionable&&!input.raw_move&&hit.activated {
             if full && picked.is_none() {picked=Some(row.choice);}
             else if !full {
                 let top=i as f32*row_h;
@@ -373,25 +436,62 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         let ink=if focus{Color32::from_rgb(35,38,46)}else{Color32::from_rgb(220,222,223)};
         let painter=p.with_clip_rect(visible);
         if focus {painter.rect_filled(rect,0,Color32::WHITE);}
-        let count=match row.choice {
-            Choice::Category(_)=>painter.layout_no_wrap(format!("{}",row.count),font.clone(),ink),
-            Choice::DisableAll=>painter.layout_no_wrap(String::new(),font.clone(),ink),
+        let category=matches!(row.choice,Choice::Category(_));
+        let count=category.then(||painter.layout_no_wrap(row.count.to_string(),font.clone(),ink));
+        let cols=row_columns(rect,pad,check,stacked,count.as_ref().map_or(0.0,|g|g.size().x));
+        let label_rect=if category{cols.label}else{
+            Rect::from_min_max(rect.min+vec2(pad,0.0),rect.max-vec2(pad,0.0))
         };
-        let right=rect.right()-pad-check-pad;
-        let label_right=if matches!(row.choice,Choice::Category(_)){right-count.size().x-pad}else{rect.right()-pad};
-        let lines=((row_h-2.0*pad)/(font.size*1.22)).floor().max(1.0) as usize;
-        let label=match row.choice {
-            Choice::Category(id)=>name(id).unwrap_or(""),
-            Choice::DisableAll=>t!("Disable all category notifications"),
-        };
-        let g=visible_label(&painter,label,font.clone(),ink,(label_right-rect.left()-pad).max(1.0),lines);
-        let label_clip=Rect::from_min_max(pos2(rect.left()+pad,rect.top()),pos2(label_right.max(rect.left()+pad),rect.bottom()));
-        painter.with_clip_rect(label_clip.intersect(visible)).galley(pos2(rect.left()+pad,rect.center().y-g.size().y*0.5),g,ink);
-        if matches!(row.choice,Choice::Category(_)) {
-            painter.galley(pos2(right-count.size().x,rect.center().y-count.size().y*0.5),count,ink);
-            let square=Rect::from_center_size(pos2(rect.right()-pad-check*0.5,rect.center().y),vec2(check,check));
-            painter.rect_stroke(square,2,Stroke::new(1.5*s,ink),StrokeKind::Inside);
-            if row.checked {painter.text(square.center(),Align2::CENTER_CENTER,"✓",font.clone(),ink);}
+        if label_rect.is_positive() {
+            let lines=(label_rect.height()/(font.size*1.22)).floor().max(1.0) as usize;
+            let label=match row.choice {
+                Choice::Category(id)=>name(id).unwrap_or(""),
+                Choice::DisableAll=>t!("Disable all category notifications"),
+            };
+            let g=visible_label(&painter,label,font.clone(),ink,label_rect.width(),lines);
+            painter.with_clip_rect(label_rect.intersect(visible)).galley(
+                pos2(label_rect.left(),label_rect.center().y-g.size().y*0.5),g,ink);
+        }
+        if let Some(mut count)=count {
+            if cols.count.is_positive() {
+                // Preserve the actual complete count at narrow widths; fit
+                // its own secondary column, never the user's label/check.
+                let mut count_size=font.size;
+                // Font layout quantizes glyphs. Re-measure the formatted
+                // number after fitting, with one physical pixel of slack
+                // only when its measured dimensions do not already fit.
+                let pixel=1.0/ctx.pixels_per_point();
+                for _ in 0..3 {
+                    if count.size().x<=cols.count.width()&&count.size().y<=cols.count.height(){break;}
+                    let factor=((cols.count.width()-pixel).max(1.0)/count.size().x.max(1.0))
+                        .min((cols.count.height()-pixel).max(1.0)/count.size().y.max(1.0)).min(1.0);
+                    count_size=(count_size*factor).max(1.0);
+                    count=painter.layout_no_wrap(row.count.to_string(),FontId::proportional(count_size),ink);
+                }
+                if count.size().x>cols.count.width()||count.size().y>cols.count.height() {
+                    // On a physically impossible surface, an ellipsis is
+                    // honest; a clipped prefix/suffix is a different count.
+                    count=painter.layout_no_wrap("…".to_owned(),FontId::proportional(count_size),ink);
+                }
+                if count.size().x<=cols.count.width()&&count.size().y<=cols.count.height() {
+                    painter.with_clip_rect(cols.count.intersect(visible)).galley(
+                        pos2(cols.count.right()-count.size().x,cols.count.center().y-count.size().y*0.5),count,ink);
+                }
+            }
+            let square=cols.check;
+            let cp=painter.with_clip_rect(square.intersect(visible));
+            let check_extent=square.width().min(square.height());
+            cp.rect_stroke(square,2,Stroke::new((1.5*s).min(check_extent*0.15),ink),StrokeKind::Inside);
+            if row.checked {
+                // The mark belongs to the actual check rectangle even at
+                // large accessibility fonts, not a full-size text glyph.
+                let stroke=Stroke::new((2.0*s).min(check_extent*0.15),ink);
+                let a=pos2(square.left()+square.width()*0.2,square.top()+square.height()*0.5);
+                let b=pos2(square.left()+square.width()*0.42,square.top()+square.height()*0.72);
+                let c=pos2(square.left()+square.width()*0.8,square.top()+square.height()*0.25);
+                cp.line_segment([a,b],stroke);
+                cp.line_segment([b,c],stroke);
+            }
         }
     }
     if total>body_h+0.5 {
@@ -416,9 +516,11 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
     let body=body_rect(ui,screen.intersect(f.view));
     if !valid || body.is_none() {
         // No retained watch / rows when the actual private surface cannot paint.
+        let scroll=picker.root_scroll;
         drop(picker);
         bp.settings.listed_dropdown.context=None;
         bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
+        if valid {return_to_root(bp,scroll);}
         ctx.request_repaint();
         return;
     }
@@ -426,10 +528,12 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
     let mut readout=picker.watch.readout(&f.app.state);
     use WishlistCategoryReadout::*;
     if matches!(&readout,Unavailable(client::WishlistCategoryError::NotCurrent)) {
+        let restore=Scope::current(bp,f,ctx)==Some(picker.scope);
+        let scroll=picker.root_scroll;
         drop(picker);
         bp.settings.listed_dropdown.context=None;
         bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
-        restore_listed_choice(bp,NOTIFICATIONS,opener());
+        if restore {return_to_root(bp,scroll);}
         ctx.request_repaint();
         return;
     }
@@ -553,6 +657,105 @@ mod tests {
         let info=format!("{widget:?}");
         assert!(info.contains(t!("Wishlist category")));
         assert!(!info.contains("PRIVATE-SYNTHETIC-CATEGORY")&&!info.contains("123"));
+    }
+
+    #[test]
+    fn w52_wish_category_picker_narrow_large_label_count_check_paint_separate() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(240.0,360.0));
+        let opened=ctx.cumulative_frame_nr();
+        let row=RowModel{choice:Choice::Category(7),checked:true,count:u32::MAX};
+        let items=vec![row];
+        let mut surface=Surface::default();
+        let synthetic="PRIVATE-SYNTHETIC-CATEGORY ".repeat(12);
+        let (_,input)=input_batch(&[],false);
+        let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+            assert_eq!(draw_list(&mut surface,ui,screen,1.5,opened,1,items.clone(),
+                |_|Some(synthetic.as_str()),&input),None);
+        });
+        // Actual visible row, text and vector check shapes (no fabricated
+        // pointer geometry, and none of the label text exported in metadata).
+        out.textures_delta.clear();
+        assert!(!format!("{:?}",out.platform_output.events).contains("PRIVATE-SYNTHETIC-CATEGORY"));
+        let actual=surface.visible_rows.iter().find(|(choice,_)|*choice==row.choice).unwrap().1;
+        let mut label=None;
+        let mut count=None;
+        let mut check=None;
+        let mut mark=0;
+        for shape in &out.shapes {
+            match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with("PRIVATE-SYNTHETIC-CATEGORY") => {
+                    label=Some(shape.clip_rect);
+                }
+                egui::Shape::Text(text) if text.galley.job.text=="4294967295" => {
+                    let layout=Rect::from_min_size(text.pos,text.galley.size());
+                    assert!(shape.clip_rect.expand(0.5).contains_rect(layout));
+                    count=Some(shape.clip_rect);
+                }
+                egui::Shape::Rect(r) if r.stroke.width>0.0&&actual.contains_rect(r.rect)
+                    && (r.rect.width()-r.rect.height()).abs()<0.5 => {check=Some(r.rect);}
+                egui::Shape::LineSegment{points,stroke} if actual.contains(points[0])&&actual.contains(points[1]) => {
+                    let ink=Rect::from_two_pos(points[0],points[1]).expand(stroke.width*0.5);
+                    assert!(shape.clip_rect.expand(0.5).contains_rect(ink));
+                    mark+=1;
+                }
+                _=>{}
+            }
+        }
+        let (label,count,check)=(label.unwrap(),count.unwrap(),check.unwrap());
+        assert!(label.is_positive()&&count.is_positive()&&check.is_positive());
+        assert!(actual.contains_rect(label)&&actual.contains_rect(count)&&actual.contains_rect(check));
+        assert!(label.bottom()<=count.top(), "narrow count must stack, not crowd the label");
+        assert!(label.right()<=check.left()&&count.right()<=check.left());
+        assert_eq!(mark,2);
+    }
+
+    #[test]
+    fn w52_wish_category_picker_coalesced_release_scroll_settles_visible_focus() {
+        // Include a short surface on which only one whole row fits.
+        for size in [vec2(360.0,360.0),vec2(240.0,180.0)] {
+            let ctx=egui::Context::default();
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,size);
+            let opened=ctx.cumulative_frame_nr();
+            let root_id=opener().with(("wishlist-checklist",opened));
+            let items=project_values((1..=32).map(|id|(id,1,false))).unwrap();
+            let mut surface=Surface::default();
+            let mut now=0.0;
+            let mut pass=|surface:&mut Surface, presses:&[(Press,bool)],events:Vec<egui::Event>| {
+                now+=1.0/120.0;
+                let (_,input)=input_batch(presses,false);
+                let mut picked=None;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                    time:Some(now),events,..Default::default()},|ui|{
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                    picked=draw_list(surface,ui,screen,1.5,opened,1,items.clone(),
+                        |_|Some("Anonymous synthetic category"),&input);
+                });
+                out.textures_delta.clear();
+                picked
+            };
+            assert_eq!(pass(&mut surface,&[],vec![]),None);
+            assert_eq!(pass(&mut surface,&[],vec![]),None);
+            let row=surface.visible_rows.iter().find(|(c,_)|*c==Choice::Category(1)).unwrap().1;
+            let edge=|pos,pressed|vec![egui::Event::Touch{device_id:egui::TouchDeviceId(1),
+                id:egui::TouchId(1),phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},
+                pos,force:None},egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                    pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+            let start=row.center();
+            let end=start-vec2(0.0,row.height()*0.8);
+            assert_eq!(pass(&mut surface,&[],edge(start,true)),None);
+            // No intermediate moving frame: the release crosses the threshold,
+            // and same-batch controller A cannot target a row underneath it.
+            assert_eq!(pass(&mut surface,&[(Press::A,false)],edge(end,false)),None);
+            assert!(surface.offset>0.0&&surface.scroll_settle);
+            assert_eq!(pass(&mut surface,&[],vec![]),None);
+            assert!(!surface.scroll_settle);
+            let selected=surface.visible_rows.iter().find(|(c,_)|
+                Some(c.id(root_id))==surface.focus.current).unwrap().0;
+            assert_ne!(selected,Choice::Category(1));
+            assert_eq!(pass(&mut surface,&[(Press::A,false)],vec![]),Some(selected));
+        }
     }
 
     #[test]
