@@ -507,10 +507,401 @@ impl RecordingPropertyInput {
     }
 }
 
+
+/// The Properties discard review is a separate, visit-bound intent.  The
+/// first row can never produce a destructive root action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) enum PropertyManualAction {
+    Save(u64),
+    AskDiscard(u64),
+    Revoke,
+}
+
+impl PropertyManualAction {
+    pub(in crate::bigpicture) fn root(self) -> Option<crate::bigpicture::RecordingUiAction> {
+        use crate::bigpicture::RecordingUiAction as Root;
+        match self {
+            Self::Save(ticket) => Some(Root::SaveManual(ticket)),
+            Self::AskDiscard(_) => None,
+            Self::Revoke => Some(Root::Revoke),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) struct PropertyDiscardKey {
+    pub owner: u64,
+    pub login: u64,
+    pub launch: crate::app::client_lifecycle::RecordingIdentity,
+    pub visit: u64,
+    pub focus_epoch: u64,
+    pub viewport: egui::ViewportId,
+    pub authority: Id,
+    pub ticket: u64,
+}
+
+impl PropertyDiscardKey {
+    pub(in crate::bigpicture) fn app(self) -> AppId { self.launch.1 }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::bigpicture) struct PropertyDiscardReview {
+    pub key: PropertyDiscardKey,
+    pub opened: u64,
+    pub last: u64,
+    pub origin_scroll: f32,
+    pub parent_extent: f32,
+    presented: Option<(u64, Id)>,
+    deadline: f64,
+}
+
+impl PropertyDiscardReview {
+    pub(in crate::bigpicture) fn new(key: PropertyDiscardKey, frame: u64, now: f64,
+        origin_scroll: f32, parent_extent: f32) -> Option<Self> {
+        (key.owner != 0 && key.login != 0 && key.launch.0 == key.owner
+            && key.launch.1 != 0 && key.launch.2 != 0 && key.ticket != 0
+            && now.is_finite() && origin_scroll.is_finite() && origin_scroll >= 0.0
+            && parent_extent.is_finite() && parent_extent > 0.0)
+            .then_some(Self { key, opened: frame, last: frame, origin_scroll, parent_extent,
+                presented: None, deadline: now + 10.0 })
+    }
+    pub(in crate::bigpicture) fn current(self, key: Option<PropertyDiscardKey>,
+        frame: u64, now: f64) -> bool {
+        key == Some(self.key) && now.is_finite() && now < self.deadline
+            && frame.checked_sub(self.last).is_some_and(|gap| gap <= 1)
+    }
+    pub(in crate::bigpicture) fn row(self, confirm: bool) -> Id {
+        self.key.authority.with(("property-manual-discard-review", self.opened, confirm))
+    }
+    pub(in crate::bigpicture) fn owns(self, focus: Option<Id>) -> bool {
+        focus == Some(self.row(false)) || focus == Some(self.row(true))
+    }
+    pub(in crate::bigpicture) fn ready(self, frame: u64, geometry: Id) -> bool {
+        self.presented.is_some_and(|(seen, shown)| frame > seen && shown == geometry)
+    }
+    pub(in crate::bigpicture) fn observe(&mut self, frame: u64, full: bool,
+        neutral: bool, geometry: Id) {
+        self.last = frame;
+        if !full || self.presented.is_some_and(|(_, shown)| shown != geometry) {
+            self.presented = None;
+        }
+        if full && neutral && frame > self.opened && self.presented.is_none() {
+            self.presented = Some((frame, geometry));
+        }
+    }
+    pub(in crate::bigpicture) fn cancel(slot: &mut Option<Self>, key: Option<PropertyDiscardKey>,
+        frame: u64, now: f64) -> Option<PropertyDiscardReturn> {
+        let review = slot.take()?;
+        review.current(key, frame, now).then_some(PropertyDiscardReturn { review, frame })
+    }
+    pub(in crate::bigpicture) fn confirm(slot: &mut Option<Self>,
+        key: Option<PropertyDiscardKey>, frame: u64, now: f64, geometry: Id,
+        deliberate: bool) -> Option<crate::bigpicture::RecordingUiAction> {
+        let review = (*slot)?;
+        if !review.current(key, frame, now) {
+            *slot = None;
+            return None;
+        }
+        if !deliberate || !review.ready(frame, geometry) { return None; }
+        let ticket = slot.take()?.key.ticket;
+        Some(crate::bigpicture::RecordingUiAction::DiscardManual(ticket))
+    }
+}
+pub(in crate::bigpicture) fn property_discard_review_key(ctx: &egui::Context) -> Id {
+    Id::unique(("property-manual-discard-review", ctx.viewport_id()))
+}
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct PropertyDiscardReturn {
+    pub review: PropertyDiscardReview,
+    pub frame: u64,
+}
+impl PropertyDiscardReturn {
+    pub(in crate::bigpicture) fn current(self, key: Option<PropertyDiscardKey>, frame: u64) -> bool {
+        key == Some(self.review.key) && frame.checked_sub(self.frame).is_some_and(|gap| gap <= 1)
+    }
+}
+
+
+pub(in crate::bigpicture) struct PropertyDiscardLayout {
+    pub panel: egui::Rect,
+    pub warning_rect: egui::Rect,
+    pub cancel_rect: egui::Rect,
+    pub confirm_rect: egui::Rect,
+    pub warning: std::sync::Arc<egui::Galley>,
+    pub cancel: std::sync::Arc<egui::Galley>,
+    pub confirm: std::sync::Arc<egui::Galley>,
+}
+impl PropertyDiscardLayout {
+    pub(in crate::bigpicture) fn whole(&self, clip: egui::Rect, ui_clip: egui::Rect) -> bool {
+        self.panel.is_finite() && self.panel.is_positive()
+            && clip.contains_rect(self.panel) && ui_clip.contains_rect(self.panel)
+            && [(&self.warning, self.warning_rect), (&self.cancel, self.cancel_rect),
+                (&self.confirm, self.confirm_rect)].into_iter().all(|(galley, rect)|
+                !galley.elided && galley.size().x <= rect.width()+0.5
+                    && galley.size().y <= rect.height()+0.5)
+    }
+    pub(in crate::bigpicture) fn geometry(&self) -> Id {
+        let bits = |r: egui::Rect| (r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits());
+        Id::new((bits(self.panel), bits(self.warning_rect), bits(self.cancel_rect), bits(self.confirm_rect)))
+    }
+}
+pub(in crate::bigpicture) fn property_discard_layout(painter: &egui::Painter,
+    view: egui::Rect, scale: f32, font: egui::FontId, warning: &str,
+    cancel: &str, confirm: &str) -> PropertyDiscardLayout {
+    use super::property_input::recording_wrapped_galley;
+    let width = (560.0 * scale).min(view.width() - 8.0 * scale).max(1.0);
+    let pad = (16.0 * scale).min(width * 0.09);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let gap = 8.0 * scale;
+    let warning = recording_wrapped_galley(painter, warning, font.clone(), inner);
+    let cancel = recording_wrapped_galley(painter, cancel, font.clone(), (inner - 2.0*pad).max(1.0));
+    let confirm = recording_wrapped_galley(painter, confirm, font, (inner - 2.0*pad).max(1.0));
+    let cancel_h = (48.0 * scale).max(cancel.size().y + 2.0*pad);
+    let confirm_h = (48.0 * scale).max(confirm.size().y + 2.0*pad);
+    let height = 2.0*pad + warning.size().y + 2.0*gap + cancel_h + confirm_h;
+    let panel = egui::Rect::from_center_size(view.center(), egui::vec2(width, height));
+    let left = panel.left() + pad;
+    let warning_rect = egui::Rect::from_min_size(egui::pos2(left, panel.top()+pad),
+        egui::vec2(inner, warning.size().y));
+    let cancel_rect = egui::Rect::from_min_size(egui::pos2(left, warning_rect.bottom()+gap),
+        egui::vec2(inner, cancel_h));
+    let confirm_rect = egui::Rect::from_min_size(egui::pos2(left, cancel_rect.bottom()+gap),
+        egui::vec2(inner, confirm_h));
+    PropertyDiscardLayout { panel, warning_rect, cancel_rect, confirm_rect, warning, cancel, confirm }
+}
+
+pub(in crate::bigpicture) fn property_discard_key(app: &SteamApp,
+    authority: Option<Id>, ticket: Option<u64>, visit: u64, focus_epoch: u64,
+    viewport: egui::ViewportId) -> Option<PropertyDiscardKey> {
+    let authority = authority?;
+    let launch = crate::bigpicture::recording_identity(app)?;
+    let ticket = ticket?;
+    let (seal, actual) = app.recording_ui.sealed_manual(Some(launch), Instant::now())?;
+    if actual != ticket || !seal.valid() || (seal.account, seal.app_id, seal.session) != launch {
+        return None;
+    }
+    Some(PropertyDiscardKey { owner: launch.0, login: app.state.launch_epoch,
+        launch, visit, focus_epoch, viewport, ticket,
+        authority: authority.with((seal.account, seal.app_id, seal.session, seal.output.as_str(),
+            app.qam_identity_epochs().0)) })
+}
+
+
+/// Called only by ROOT's existing B chain. This consumes a current review
+/// without executing a recording action. The body must recheck the full
+/// policy/actor/ticket key again before it restores the exact old row.
+pub(in crate::bigpicture) fn consume_property_discard_back(
+    bp: &mut crate::bigpicture::BigPicture, ctx: &egui::Context, app: &SteamApp, now: f64,
+) -> bool {
+    use crate::bigpicture::{Page, steam_ui::game_menus::GamePropertiesTab};
+    let key = property_discard_review_key(ctx);
+    let Some(review) = ctx.data(|d| d.get_temp::<PropertyDiscardReview>(key)) else { return false; };
+    let frame = ctx.cumulative_frame_nr();
+    let binding = review.key;
+    let current = review.current(Some(binding), frame, now)
+        && bp.active && bp.is_steam_skin()
+        && bp.page() == Page::GameManage(binding.app())
+        && bp.manage.property_tab == GamePropertiesTab::GameRecording
+        && bp.page_since.to_bits() == binding.visit && bp.page_focus_epoch == binding.focus_epoch
+        && ctx.viewport_id() == binding.viewport && crate::bigpicture::handoff::focused(ctx)
+        && crate::bigpicture::signed_recording_owner(app) == Some(binding.owner)
+        && app.state.launch_epoch == binding.login
+        && crate::bigpicture::recording_identity(app) == Some(binding.launch)
+        && app.recording_ui.sealed_manual(Some(binding.launch), Instant::now())
+            .is_some_and(|(_, ticket)| ticket == binding.ticket)
+        && (review.last == review.opened || review.owns(bp.focus.current))
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.launch_dialog && !bp.osk_open();
+    let mut slot = Some(review);
+    let receipt = current.then(|| PropertyDiscardReview::cancel(&mut slot, Some(binding), frame, now)).flatten();
+    ctx.data_mut(|d| {
+        d.remove::<PropertyDiscardReview>(key);
+        if let Some(receipt) = receipt { d.insert_temp(key.with("return"), receipt); }
+    });
+    if receipt.is_none() { return false; }
+    bp.focus.take_press();
+    bp.focus.set_first_page_entry(false);
+    // Do not publish a focus/scroll receipt before the body revalidates.
+    ctx.request_repaint();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RecordingPropertyInput as Input, RecordingPropertyRow as Row, RecordingPropertyRows as Rows};
     use egui::Id;
+
+
+    fn discard_key() -> super::PropertyDiscardKey {
+        super::PropertyDiscardKey {
+            owner: 7, login: 3, launch: (7, 42, 5), visit: 17, focus_epoch: 19,
+            viewport: egui::ViewportId::ROOT, authority: Id::new((3, 42, 5, "Manual", 8)),
+            ticket: 8,
+        }
+    }
+
+    #[test]
+    fn w52_property_discard_review_first_zero_cancel_retains_and_second_consumes_once() {
+        use super::{PropertyDiscardReview as Review, PropertyManualAction as Action};
+        use crate::bigpicture::RecordingUiAction as Root;
+        assert_eq!(Action::Save(8).root(), Some(Root::SaveManual(8)));
+        assert_eq!(Action::Revoke.root(), Some(Root::Revoke));
+        assert_eq!(Action::AskDiscard(8).root(), None);
+        let key = discard_key();
+        let geometry = Id::new("whole");
+        let initial = Review::new(key, 10, 1.0, 84.0, 1050.0).unwrap();
+        assert_ne!(initial.row(false), initial.row(true));
+        let mut slot = Some(initial);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 10, 1.0, geometry, true), None);
+        // B/Cancel consumes review, not the sealed ticket, and returns the
+        // exact parent row/offset only while the same projected key survives.
+        let returned = Review::cancel(&mut slot, Some(key), 11, 1.1).unwrap();
+        assert!(slot.is_none());
+        assert_eq!(returned.review.origin_scroll, 84.0);
+        assert_eq!(returned.review.parent_extent, 1050.0);
+        assert_eq!(returned.review.key.ticket, 8);
+        assert!(returned.current(Some(key), 11));
+        assert!(returned.current(Some(key), 12));
+        assert!(!returned.current(Some(key), 13));
+        assert!(!returned.current(Some(super::PropertyDiscardKey { ticket: 9, ..key }), 11));
+        assert!(Review::cancel(&mut slot, Some(key), 11, 1.1).is_none());
+        let mut reopened = Review::new(key, 12, 1.2, 84.0, 1050.0).unwrap();
+        assert_ne!(initial.row(true), reopened.row(true));
+        reopened.observe(13, true, true, geometry);
+        let mut active = Some(reopened);
+        assert_eq!(Review::confirm(&mut active, Some(key), 13, 1.3, geometry, true), None);
+        assert_eq!(Review::confirm(&mut active, Some(key), 14, 1.4, geometry, false), None);
+        assert_eq!(Review::confirm(&mut active, Some(key), 14, 1.4, geometry, true),
+            Some(Root::DiscardManual(8)));
+        assert!(active.is_none());
+        assert_eq!(Review::confirm(&mut active, Some(key), 14, 1.4, geometry, true), None);
+    }
+
+    #[test]
+    fn w52_property_discard_review_does_not_cross_policy_login_relaunch_or_old_input() {
+        use super::{PropertyDiscardKey as Key, PropertyDiscardReview as Review};
+        let key = discard_key();
+        let geometry = Id::new("full");
+        let other_geometry = geometry.with("resized");
+        let mut review = Review::new(key, 20, 1.0, 0.0, 600.0).unwrap();
+        // Held/duplicate A and pointer release on reveal do not count as
+        // an independent neutral complete presentation.
+        review.observe(21, true, false, geometry);
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 22, 1.2, geometry, true), None);
+        review.observe(22, true, true, geometry);
+        // Even a later paint cannot follow a relayout or a different contact.
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 23, 1.3, other_geometry, true), None);
+        review.observe(23, false, true, geometry);
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 24, 1.4, geometry, true), None);
+        review.observe(24, true, true, geometry);
+        for stale in [None,
+            Some(Key { owner: 99, ..key }), Some(Key { login: 4, ..key }),
+            Some(Key { launch: (7, 42, 6), ..key }), Some(Key { visit: 18, ..key }),
+            Some(Key { focus_epoch: 20, ..key }), Some(Key { ticket: 9, ..key }),
+            Some(Key { authority: key.authority.with("other policy/output"), ..key }),
+            Some(Key { viewport: egui::ViewportId::from_hash_of("other"), ..key })] {
+            let mut slot = Some(review);
+            assert_eq!(Review::confirm(&mut slot, stale, 25, 1.5, geometry, true), None);
+            assert!(slot.is_none(), "stale review is retired, not retained for a later tap");
+        }
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 26, 1.5, geometry, true), None);
+        assert!(slot.is_none(), "missed paint retires");
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(key), 25, 11.0, geometry, true), None);
+        assert!(slot.is_none(), "expired review retires");
+        assert!(review.owns(Some(review.row(false))) && review.owns(Some(review.row(true))));
+        assert!(!review.owns(Some(Row::Discard.id(key.app()))));
+    }
+
+
+    #[test]
+    fn w52_property_discard_review_actual_pointer_gate_no_cross_pass_or_old_contact() {
+        use crate::bigpicture::{focus::{Focus, Place}, RecordingUiAction as Root,
+            steam_ui::game_menus::begin_complete_property_row};
+        use super::{PropertyDiscardReview as Review, recording_property_input_pass};
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0,540.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(300.0,220.0),egui::vec2(260.0,60.0));
+        let at = rect.center();
+        let pointer = |pressed| egui::Event::PointerButton { pos:at,
+            button:egui::PointerButton::Primary, pressed, modifiers:egui::Modifiers::NONE };
+        let key = discard_key();
+        let geom = Id::new("whole actual press row");
+        let mut focus = Focus::default();
+        let mut slot = Some(Review::new(key,ctx.cumulative_frame_nr(),0.0,30.0,900.0).unwrap());
+        let row = slot.unwrap().row(true);
+        let mut draw = |events: Vec<egui::Event>, neutral: bool| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), events,
+                ..Default::default() },|ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let Some(mut review) = slot else { return; };
+                let now = frame as f64 * 0.01;
+                assert!(review.current(Some(key),frame,now));
+                focus.begin(ui,None,false);
+                let ready = review.ready(frame,geom);
+                let witness = begin_complete_property_row(ui,&mut focus,row,rect,screen,Some(row));
+                let hit = focus.item(ui,row,rect,screen,Place::Page);
+                let deliberate = witness.accept(ui,row,hit.activated)
+                    && recording_property_input_pass(ui.ctx()) && ready;
+                review.observe(frame,true,neutral && !hit.activated,geom);
+                slot=Some(review);
+                result=Review::confirm(&mut slot,Some(key),frame,now,geom,deliberate);
+                focus.end(&[row],row);
+            });
+            output.textures_delta.clear();
+            result
+        };
+        // The new row did not own the contact when it began; its release
+        // over the row cannot be mistaken for a new deliberate confirm.
+        assert_eq!(draw(vec![egui::Event::PointerMoved(at),pointer(true)],false),None);
+        assert_eq!(draw(vec![pointer(false)],false),None);
+        assert_eq!(draw(vec![],true),None);
+        assert_eq!(draw(vec![],true),None);
+        // Actual independent down/release on the already painted same row.
+        assert_eq!(draw(vec![pointer(true)],false),None);
+        assert_eq!(draw(vec![pointer(false)],false),Some(Root::DiscardManual(8)));
+        assert_eq!(draw(vec![],true),None);
+        assert_eq!(slot.map(|r| r.key.ticket),None);
+    }
+
+    #[test]
+    fn w52_property_discard_review_warning_and_two_complete_targets_at_zoom() {
+        use super::property_discard_layout as layout;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for warning in [
+                    "Discard this recording? This cannot be undone.",
+                    "¿Descartar esta grabación? No se puede deshacer.",
+                    "Supprimer cet enregistrement ? Cette action est irréversible.",
+                    "Удалить эту запись? Это действие нельзя отменить.",
+                    "要丢弃这段录制吗？此操作无法撤销。",
+                ] {
+                    let view = egui::Rect::from_min_size(egui::pos2(20.0, 50.0), egui::vec2(310.0, 530.0));
+                    let g = layout(ui.painter(), view, scale, egui::FontId::proportional(16.0*scale),
+                        warning, "Cancel", "Discard recording");
+                    assert_eq!(g.warning.job.text, warning);
+                    assert!(!g.warning.elided);
+                    assert!(g.warning_rect.bottom() < g.cancel_rect.top());
+                    assert!(g.cancel_rect.bottom() < g.confirm_rect.top());
+                    assert!(g.whole(view, view), "complete warning and both genuine row targets");
+                    let clip = egui::Rect::from_min_max(view.min,
+                        egui::pos2(view.right(), g.confirm_rect.bottom()-1.0));
+                    assert!(!g.whole(view, clip), "clipped confirmation cannot arm");
+                    let warning_clip = egui::Rect::from_min_max(
+                        egui::pos2(view.left(), g.warning_rect.top()+1.0), view.max);
+                    assert!(!g.whole(warning_clip, view), "clipped warning cannot arm");
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn w52_recording_property_passive_snapshot_never_initializes_and_never_waits() {

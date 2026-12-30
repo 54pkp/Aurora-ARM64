@@ -10,14 +10,16 @@
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
-                start_recording_policy_warm,
+                start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
+                PropertyDiscardReturn, property_discard_review_key, property_discard_key,
+                property_discard_layout,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
                 recording_wrapped_galley,
             };
             use super::super::system::recording::{RecordingMode, RecordingState};
-            use super::super::{PropertyRecordingAction, RecordingUiAction};
+            use super::super::PropertyRecordingAction;
             use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
             let owner = super::super::signed_recording_owner(f.app);
             let warm_key = |owner, return_visit, depth| RecordingPolicyWarmKey{
@@ -249,11 +251,164 @@
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
-            let clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
+            let mut clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
             let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
             let fallback = if policy_ready { policy_id } else { settings_id };
             if !policy_ready && bp.focus.current == Some(policy_id) {
                 reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
+            }
+            // The sealed manual actor, exact projected ticket and current
+            // policy/launch/visit all have to agree, including the current
+            // output identity. The independent review is never a mode picker.
+            let discard_review_id = property_discard_review_key(ui.ctx());
+            let return_id = discard_review_id.with("return");
+            let discard_view = view_clear && bp.active && bp.is_steam_skin()
+                && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                && ui.is_visible() && ui.opacity() >= 0.99;
+            let discard_binding = (discard_view && runtime_current && mode == RecordingMode::Manual
+                && !saving && !ctl.awaiting_return && !ctl.reviewing && !ctl.review_elsewhere)
+                .then(|| property_discard_key(f.app, runtime_scope, ctl.manual_ticket,
+                    bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id())).flatten();
+            let mut discard_opening = None;
+            let return_receipt = ui.ctx().data(|d| d.get_temp::<PropertyDiscardReturn>(return_id));
+            let mut discard_restoring = false;
+            if let Some(receipt) = return_receipt {
+                ui.ctx().data_mut(|d| d.remove::<PropertyDiscardReturn>(return_id));
+                if receipt.current(discard_binding, frame) {
+                    restore_properties_scroll(bp, receipt.review.origin_scroll);
+                    reset_recording_focus(&mut bp.focus, Some(Row::Discard.id(id)));
+                    discard_restoring = true;
+                }
+                clean_input = false;
+                retire_recording_input(ui.ctx());
+            }
+            if let Some(mut review) = ui.ctx().data(|d| d.get_temp::<PropertyDiscardReview>(discard_review_id)) {
+                let first = review.last == review.opened;
+                let current_review = review.current(discard_binding, frame, f.now)
+                    && (first || review.owns(bp.focus.current));
+                if current_review {
+                    let cancel_id = review.row(false);
+                    let confirm_id = review.row(true);
+                    if first { reset_recording_focus(&mut bp.focus, Some(cancel_id)); }
+                    bp.preferred = Some(cancel_id);
+                    // Do not register the underlying policy, Save/Discard or
+                    // media actions while the review owns this body.
+                    let visible = orig_view.intersect(clip).intersect(ui.clip_rect());
+                    if !visible.is_finite() || !visible.is_positive() || !s.is_finite() || s<=0.0 {
+                        ui.ctx().data_mut(|d| d.remove::<PropertyDiscardReview>(discard_review_id));
+                        retire_recording_input(ui.ctx());
+                        bp.focus.take_press();
+                        ui.ctx().request_repaint();
+                        return review.parent_extent.max(orig_view.height());
+                    }
+                    let warning = t!("Discard this recording? This cannot be undone.");
+                    let labels = [t!("Cancel"), t!("Discard recording")];
+                    let layout = property_discard_layout(ui.painter(), visible, s,
+                        w::font(SpTypography::FIELD_LABEL * s), warning, labels[0], labels[1]);
+                    let geometry = layout.geometry();
+                    let full = layout.whole(clip, ui.clip_rect());
+                    let ready = review.ready(frame, geometry);
+                    let pressed = bp.focus.controller_press_on(cancel_id) || bp.focus.controller_press_on(confirm_id);
+                    let keyboard_active = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+                    let scope = runtime_scope.filter(|_| full && clean_input && capture_input_ready)
+                        .map(|scope| scope.with((Rows::ManualTicket(review.key.ticket), review.key.authority,
+                            review.opened, geometry)));
+                    // The actual painted warning and both row rectangles share
+                    // one finite clip. A clipped warning never arms consent.
+                    let painter = ui.painter().with_clip_rect(visible);
+                    painter.rect_filled(layout.panel, primitives::corner_radius(4.0*s), SpPalette::GREYNEUTRAL_6);
+                    paint::line_galley(&painter, layout.warning_rect.left_top(), Align2::LEFT_TOP,
+                        warning, layout.warning.clone(), SpPalette::HIGH_EMPHASIS);
+                    let mut draw_review = |row_id, rect, label: &str, galley: std::sync::Arc<egui::Galley>| {
+                        guarded_complete_property_row(ui, &mut bp.focus, row_id, rect, visible,
+                            scope.map(|scope| scope.with(row_id)), |ui, focus| {
+                                let hit = focus.item(ui, row_id, rect, visible, Place::Page);
+                                record_qa_focus_label(row_id, rect, visible, hit.focused, label);
+                                if hit.focused { focus.hide_ring(); }
+                                if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
+                                let p = ui.painter().with_clip_rect(visible);
+                                let fill = if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_6 };
+                                let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+                                p.rect_filled(rect, primitives::corner_radius(2.0*s), fill);
+                                p.rect_stroke(rect, primitives::corner_radius(2.0*s),
+                                    Stroke::new(1.0*s, SpPalette::FIELD_SEPARATOR), egui::StrokeKind::Inside);
+                                paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, label, galley, ink);
+                                hit.activated
+                            })
+                    };
+                    let cancel = draw_review(cancel_id, layout.cancel_rect, labels[0], layout.cancel.clone());
+                    let confirm = draw_review(confirm_id, layout.confirm_rect, labels[1], layout.confirm.clone());
+                    drop(draw_review);
+                    let neutral = !pointer_active && !keyboard_active && !pressed && !cancel && !confirm
+                        && bp.focus.last_dir.is_none() && !bp.focus.moved;
+                    let pass = recording_property_input_pass(ui.ctx());
+                    review.observe(frame, full && pass && discard_view && scope.is_some(), neutral, geometry);
+                    if pass && ((cancel && !confirm) || (confirm && !cancel && ready)) {
+                        // Close and consume before the original endpoint, even
+                        // on backend failure. A failed attempt needs a new Ask.
+                        let do_confirm = confirm && !cancel;
+                        let actual = try_recording_property_snapshot(f.app);
+                        let live_owner=super::super::signed_recording_owner(f.app);
+                        let live_policy=try_recording_property_policy(live_owner,id);
+                        let live_scope = property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm);
+                        let same = discard_view && live_owner==owner && live_policy==Some(policy)
+                            && recording_property_presentation_is_current(preference_scope, live_scope,
+                                i18n::language().code(), &snap.language)
+                            && super::super::recording_identity(f.app)==launch
+                            && actual.as_ref().is_some_and(|(master,_,live,_)| *master==global_mode
+                                && *master!=RecordingMode::Off && live.mode==RecordingMode::Manual
+                                && live.app_id==Some(id) && live.manual_ticket==Some(review.key.ticket)
+                                && !live.awaiting_return && !live.reviewing && !live.review_elsewhere
+                                && !matches!(live.state.as_ref(), Some(RecordingState::Saving))
+                                && !matches!(live.recent, Some(RecentRecordingState::Saving)));
+                        let now_key= same.then(|| property_discard_key(f.app, runtime_scope,
+                            Some(review.key.ticket), bp.page_since.to_bits(), bp.page_focus_epoch,
+                            ui.ctx().viewport_id())).flatten();
+                        let mut slot = Some(review);
+                        let action = if do_confirm { PropertyDiscardReview::confirm(&mut slot, now_key,
+                            frame, f.now, geometry, ready) } else { None };
+                        let receipt = if !do_confirm { PropertyDiscardReview::cancel(&mut slot, now_key,
+                            frame, f.now) } else { None };
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<PropertyDiscardReview>(discard_review_id);
+                            d.remove::<CompleteRowInput>(cancel_id.with("complete-row-input"));
+                            d.remove::<CompleteRowInput>(confirm_id.with("complete-row-input"));
+                            if let Some(receipt)=receipt { d.insert_temp(return_id,receipt); }
+                        });
+                        retire_recording_input(ui.ctx());
+                        bp.focus.take_press();
+                        if let Some(action) = action {
+                            if let Err(reason) = super::super::request_recording_control(f.app, RecordingSurface::Settings, action) {
+                                f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
+                            }
+                        } else if do_confirm {
+                            f.actions.push(extensions::Action::Toast(t!("Recording state changed").into()));
+                        }
+                        ui.ctx().request_repaint();
+                    } else {
+                        ui.ctx().data_mut(|d| d.insert_temp(discard_review_id, review));
+                        ui.ctx().request_repaint();
+                    }
+                    // Keep the exact parent extent while only the independent
+                    // review has controls. B/Cancel can restore its old scroll.
+                    return review.parent_extent.max(orig_view.height());
+                }
+                // No review follows a new account, page, ticket, policy,
+                // focus owner, visibility or missed frame. No action leaks
+                // into the underlying rows on the frame that retires it.
+                ui.ctx().data_mut(|d| {
+                    d.remove::<PropertyDiscardReview>(discard_review_id);
+                    d.remove::<CompleteRowInput>(review.row(false).with("complete-row-input"));
+                    d.remove::<CompleteRowInput>(review.row(true).with("complete-row-input"));
+                });
+                if review.owns(bp.focus.current) && discard_binding == Some(review.key) {
+                    restore_properties_scroll(bp, review.origin_scroll);
+                    reset_recording_focus(&mut bp.focus, Some(Row::Discard.id(id)));
+                    discard_restoring = true;
+                }
+                clean_input = false;
+                retire_recording_input(ui.ctx());
             }
             // Global Off remains a master ceiling, not a write of per-game Off.
             let mode_label = if master_off { t!("Off") }
@@ -267,7 +422,7 @@
                 primitives::sp_section_header(ui.painter(), hdr, t!("Game Recording"), s);
                 y = hdr.bottom() + 4.0 * s;
             }
-            bp.preferred = Some(fallback);
+            bp.preferred = Some(if discard_restoring { Row::Discard.id(id) } else { fallback });
             // Navigation is still available when the master is Off; it does
             // not grant capture. Require the same complete visible row.
             let settings_scope = (view_clear && clean_input).then(|| Id::new((
@@ -653,7 +808,7 @@
             let previous_scope = ui.ctx().data(|d| d.get_temp::<(u64, Id)>(focus_key))
                 .filter(|(at, _)| frame.checked_sub(*at).is_some_and(|gap| gap <= 1))
                 .map(|(_, scope)| scope);
-            if rows.should_retire(bp.focus.current, id, previous_scope, focus_scope) {
+            if !discard_restoring && rows.should_retire(bp.focus.current, id, previous_scope, focus_scope) {
                 reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
                 ui.ctx().request_repaint();
             }
@@ -759,15 +914,15 @@
                             let save = runtime_row(Row::Save, t!("Save recording"));
                             let discard = runtime_row(Row::Discard, t!("Discard"));
                             match (save, discard) {
-                                (true, false) => Some(RecordingUiAction::SaveManual(ticket)),
-                                (false, true) => Some(RecordingUiAction::DiscardManual(ticket)),
+                                (true, false) => Some(PropertyManualAction::Save(ticket)),
+                                (false, true) => Some(PropertyManualAction::AskDiscard(ticket)),
                                 _ => None,
                             }
                         }
                         Rows::Revoke => {
                             let label = if mode == RecordingMode::Manual { t!("Stop and save recording") }
                                 else if active { t!("Stop recording") } else { t!("Revoke recording permission") };
-                            runtime_row(Row::Revoke, label).then_some(RecordingUiAction::Revoke)
+                            runtime_row(Row::Revoke, label).then_some(PropertyManualAction::Revoke)
                         }
                         _ => None,
                     };
@@ -785,18 +940,39 @@
                             && live_owner==owner && current.as_ref().is_some_and(|(_,_,live,_)|live.mode==mode && live.app_id==Some(id))
                             && live_policy==Some(policy);
                         let same_action=current.as_ref().is_some_and(|(_,_,live,_)|match action{
-                            RecordingUiAction::SaveManual(ticket)|RecordingUiAction::DiscardManual(ticket)=>
+                            PropertyManualAction::Save(ticket)|PropertyManualAction::AskDiscard(ticket)=>
                                 mode==RecordingMode::Manual&&live.manual_ticket==Some(ticket),
-                            RecordingUiAction::Revoke=>live.can_revoke&&live.manual_ticket.is_none()
+                            PropertyManualAction::Revoke=>live.can_revoke&&live.manual_ticket.is_none()
                                 && active==matches!(live.state.as_ref(),
                                     Some(RecordingState::Recording { app_id: Some(game), .. }) if *game == id),
-                            _=>false,
                         });
                         let result=if current.is_none() || live_policy.is_none(){
                             retire_recording_input(ui.ctx());
                             Err("Capture settings unavailable")
                         }else if same_launch&&same_action{
-                            super::super::request_recording_control(f.app,RecordingSurface::Settings,action)
+                            match action {
+                                PropertyManualAction::AskDiscard(ticket) => {
+                                    // The original destructive row is now only
+                                    // a review opener. Its exact actor scope,
+                                    // prior body extent and original scroll
+                                    // are captured, not inferred from a label.
+                                    let current_binding=property_discard_key(f.app,runtime_scope, Some(ticket),
+                                        bp.page_since.to_bits(),bp.page_focus_epoch,ui.ctx().viewport_id());
+                                    match (discard_binding,current_binding) {
+                                        (Some(shown),Some(current)) if shown==current => {
+                                            discard_opening = Some((current,bp.scroller("page").pos));
+                                            clean_input = false;
+                                            retire_recording_input(ui.ctx());
+                                            Ok(())
+                                        }
+                                        _ => Err("Recording state changed"),
+                                    }
+                                }
+                                other => match other.root() {
+                                    Some(root) => super::super::request_recording_control(f.app,RecordingSurface::Settings,root),
+                                    None => Err("Recording state changed"),
+                                },
+                            }
                         }else{Err("Recording state changed")};
                         if let Err(reason)=result{f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));}
                         bp.focus.take_press();
@@ -857,18 +1033,33 @@
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, layout.height));
                     y += layout.height + card_gap;
                     let row_id=Id::unique(("bp-game-recording-media",id));
-                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope,|ui,focus|
+                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
                         paint_action(ui,focus,row_id,r,label,value,&layout))
                 } else {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     y += row_h;
                     let row_id=Id::unique(("bp-game-recording-media",id));
-                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope,|ui,focus|
+                    guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope.filter(|_|clean_input),|ui,focus|
                         primitives::sp_row_action(ui,focus,row_id,r,clip,t!("Screenshots and game clips"),
                             None,None,false,s).activated)
                 };
                 if media_act {
                     bp.open(Page::Media(id), f.now);
                 }
+            }
+            if let Some((binding, origin_scroll)) = discard_opening {
+                // Capture the body's real final extent (the ordinary
+                // Properties return expression below the include). The
+                // existing dropdown ink cache is not an ordinary body
+                // receipt and cannot supply this value.
+                let extent = (y - top + 36.0 * s).max(orig_view.height());
+                if let Some(review) = PropertyDiscardReview::new(binding,frame,f.now,origin_scroll,extent) {
+                    ui.ctx().data_mut(|d| d.insert_temp(discard_review_id,review));
+                    reset_recording_focus(&mut bp.focus,Some(review.row(false)));
+                    bp.preferred = Some(review.row(false));
+                } else {
+                    f.actions.push(extensions::Action::Toast(t!("Recording state changed").into()));
+                }
+                ui.ctx().request_repaint();
             }
         }
