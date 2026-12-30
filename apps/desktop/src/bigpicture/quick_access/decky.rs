@@ -534,6 +534,141 @@ fn collection_start(
     }
 }
 
+enum HostPrelude {
+    Return(Option<Navigation>),
+    PaintFailed,
+    PaintLive,
+}
+
+struct HostFrameParts<'a> {
+    host: &'a mut host::Host,
+    native_modals: &'a native_modal::NativeModalHub,
+    status_toast: &'a mut Option<(&'static str, Instant)>,
+    wine_versions: &'a mut wine_versions::Picker,
+    tech_review: &'a mut Option<TechPanel>,
+    lock_screen_active: bool,
+}
+
+struct HostFrameOwner {
+    owner: model::SteamId,
+    logged_in: bool,
+    isolated: bool,
+    steam_picker: bool,
+    live_lock_screen: bool,
+}
+
+fn prepare_host_frame<S: host::UiActionSink>(
+    parts: HostFrameParts<'_>,
+    rows: &mut DrawerRows<'_>,
+    plugin: &Plugin,
+    owner: HostFrameOwner,
+    sink: &mut S,
+    drain_host_ui_actions: impl FnOnce(&mut host::Host, &mut S),
+) -> HostPrelude {
+    let HostFrameParts {
+        host,
+        native_modals,
+        status_toast,
+        wine_versions,
+        tech_review,
+        lock_screen_active,
+    } = parts;
+    // Consume any terminal or identity-mismatched lifecycle transition before
+    // native modals can return early and before queued UI actions can fire.
+    if let Some(terminal_nav) = host.take_terminal_navigation(plugin) {
+        wine_versions.reset();
+        native_modals.retire();
+        *status_toast = None;
+        if let Some(t) = tech_review.as_mut() {
+            t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+        return match terminal_nav {
+            Some(nav) => HostPrelude::Return(Some(nav)),
+            None => HostPrelude::PaintFailed,
+        };
+    }
+    if rows.active && !owner.live_lock_screen && !lock_screen_active {
+        native_modals.resume();
+    }
+    if let Some(msg) = native_modals.take_status_toast()
+        && should_surface_status_toast(msg)
+    {
+        if owner.steam_picker {
+            sink.push_action(extensions::Action::Toast(msg.into()));
+        } else {
+            *status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        }
+    }
+    if tech_review.as_ref().is_some_and(|t| {
+        owner.live_lock_screen || !context::p08_local_surface()
+            || !needs_collection_disclosure(plugin, owner.owner, owner.logged_in, owner.isolated)
+            || !services::tech::is_plugin(&plugin.name) || t.source.owner != owner.owner
+            || plugin.version.as_deref() != Some(t.source.version.as_str())
+            || !t.live()
+    }) {
+        *tech_review = None;
+    }
+    if native_modals.has_active() {
+        wine_versions.reset();
+        if let Some(t) = tech_review.as_mut() {
+            t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+        let nav = native_modals.show(rows, || host.cancel_touch());
+        if host.is_terminated() {
+            native_modals.retire();
+            *status_toast = None;
+            if let Some(terminal_nav) = host.take_terminal_navigation(plugin).flatten() {
+                return HostPrelude::Return(Some(terminal_nav));
+            }
+        }
+        return HostPrelude::Return(nav);
+    }
+    if rows.active {
+        host.resume();
+    }
+    // Drain notices even if the native collection review is
+    // already open. A newly arrived consent/editor owns input.
+    if let Some(nav) = host.prepare_show(rows.ui.ctx(), plugin) {
+        wine_versions.reset();
+        if host.is_terminated() {
+            native_modals.retire();
+            *status_toast = None;
+        }
+        if let Some(t) = tech_review.as_mut() {
+            t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+        return HostPrelude::Return(Some(nav));
+    }
+    if host.is_terminated() {
+        wine_versions.reset();
+        native_modals.retire();
+        *status_toast = None;
+        if let Some(t) = tech_review.as_mut() {
+            t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+        return HostPrelude::PaintFailed;
+    }
+    drain_host_ui_actions(&mut *host, sink);
+    if let Some(terminal_nav) = host.take_terminal_navigation(plugin) {
+        wine_versions.reset();
+        native_modals.retire();
+        *status_toast = None;
+        if let Some(t) = tech_review.as_mut() {
+            t.entry = P08Entry::default();
+            t.text_edit = None;
+        }
+        return match terminal_nav {
+            Some(nav) => HostPrelude::Return(Some(nav)),
+            None => HostPrelude::PaintFailed,
+        };
+    }
+    HostPrelude::PaintLive
+}
+
 impl Drop for Panel {
     fn drop(&mut self) {
         self.cancel();
@@ -1125,76 +1260,64 @@ impl Panel {
                         disclosure, self.native_modals.clone()));
                 }
                 if let Some(h) = self.host.as_mut() {
-                    if rows.active {
-                        if !live_lock_screen && !self.lock_screen_active { self.native_modals.resume(); }
-                        h.resume();
-                    }
-                    h.drain_ui_actions(f, live);
-                    if let Some(msg) = self.native_modals.take_status_toast()
-                        && should_surface_status_toast(msg)
-                    {
-                        if steam_picker {
-                            f.actions.push(extensions::Action::Toast(msg.into()));
-                        } else {
-                            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
-                        }
-                    }
-                    if self.tech_review.as_ref().is_some_and(|t| {
-                        live_lock_screen || !context::p08_local_surface()
-                            || !needs_collection_disclosure(plugin, current.2, current.3, self.fixture || f.app.demo)
-                            || !services::tech::is_plugin(&plugin.name) || t.source.owner != current.2
-                            || plugin.version.as_deref() != Some(t.source.version.as_str())
-                            || !t.live()
-                    }) { self.tech_review = None; }
-                    if self.native_modals.has_active() {
-                        self.wine_versions.reset();
+                    let paint_live = match prepare_host_frame(
+                        HostFrameParts {
+                            host: &mut *h,
+                            native_modals: &self.native_modals,
+                            status_toast: &mut self.status_toast,
+                            wine_versions: &mut self.wine_versions,
+                            tech_review: &mut self.tech_review,
+                            lock_screen_active: self.lock_screen_active,
+                        },
+                        rows,
+                        plugin,
+                        HostFrameOwner {
+                            owner: current.2,
+                            logged_in: current.3,
+                            isolated: self.fixture || f.app.demo,
+                            steam_picker,
+                            live_lock_screen,
+                        },
+                        &mut *f,
+                        |h, f| h.drain_ui_actions(f, live),
+                    ) {
+                        HostPrelude::Return(nav) => return nav,
+                        HostPrelude::PaintFailed => false,
+                        HostPrelude::PaintLive => true,
+                    };
+                    if paint_live {
                         if let Some(t) = self.tech_review.as_mut() {
-                            t.entry = P08Entry::default();
-                            t.text_edit = None;
+                            // An active local OSK disables the background rows but
+                            // still mirrors its draft in the authorized editor.
+                            if (rows.active || t.text_edit.is_some()) && h.allows_collection_entry() {
+                                if t.show(rows, f, plugin) {
+                                    h.cancel_touch();
+                                    return None;
+                                }
+                            } else {
+                                t.entry = P08Entry::default();
+                                t.text_edit = None;
+                            }
                         }
-                        return self.native_modals.show(rows, || h.cancel_touch());
-                    }
-                    // Drain notices even if the native collection review is
-                    // already open. A newly arrived consent/editor owns input.
-                    if let Some(nav) = h.prepare_show(rows.ui.ctx(), plugin) {
-                        self.wine_versions.reset();
-                        if let Some(t) = self.tech_review.as_mut() {
-                            t.entry = P08Entry::default();
-                            t.text_edit = None;
-                        }
-                        return Some(nav);
-                    }
-                    if let Some(t) = self.tech_review.as_mut() {
-                        // An active local OSK disables the background rows but
-                        // still mirrors its draft in the authorized editor.
-                        if (rows.active || t.text_edit.is_some()) && h.allows_collection_entry() {
-                            if t.show(rows, f, plugin) {
+                        // Native subpage only in the verified Wine Cellar view. The plugin
+                        // websocket never receives this API or selects a Wine version.
+                        if rows.active && !live_lock_screen && !self.fixture && !f.app.demo
+                            && wine_versions::is_dashboard(plugin) && context::p08_local_surface()
+                            && !grants::ConsentMode::native().strict_consent() && h.allows_wine_version_entry()
+                        {
+                            if self.wine_versions.show(rows, f, target, detail_game) {
                                 h.cancel_touch();
                                 return None;
                             }
                         } else {
-                            t.entry = P08Entry::default();
-                            t.text_edit = None;
+                            self.wine_versions.reset();
                         }
-                    }
-                    // Native subpage only in the verified Wine Cellar view. The plugin
-                    // websocket never receives this API or selects a Wine version.
-                    if rows.active && !live_lock_screen && !self.fixture && !f.app.demo
-                        && wine_versions::is_dashboard(plugin) && context::p08_local_surface()
-                        && !grants::ConsentMode::native().strict_consent() && h.allows_wine_version_entry()
-                    {
-                        if self.wine_versions.show(rows, f, target, detail_game) {
-                            h.cancel_touch();
-                            return None;
+                        if !steam_picker
+                            && let Some((toast, _)) = self.status_toast
+                            && should_surface_status_toast(toast)
+                        {
+                            rows.note(toast);
                         }
-                    } else {
-                        self.wine_versions.reset();
-                    }
-                    if !steam_picker
-                        && let Some((toast, _)) = self.status_toast
-                        && should_surface_status_toast(toast)
-                    {
-                        rows.note(toast);
                     }
                     // The scope is native inventory identity, never plugin-supplied UI
                     // text. It changes only the guide shown in the native review.
@@ -1619,6 +1742,42 @@ impl Panel {
         } else {
             None
         }
+    }
+
+    #[cfg(test)]
+    fn prepare_host_frame_for_test<S: host::UiActionSink>(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        plugin: &Plugin,
+        steam_picker: bool,
+        live_lock_screen: bool,
+        sink: &mut S,
+        drain_host_ui_actions: impl FnOnce(&mut host::Host, &mut S),
+    ) -> HostPrelude {
+        let Some(h) = self.host.as_mut() else {
+            return HostPrelude::Return(None);
+        };
+        prepare_host_frame(
+            HostFrameParts {
+                host: h,
+                native_modals: &self.native_modals,
+                status_toast: &mut self.status_toast,
+                wine_versions: &mut self.wine_versions,
+                tech_review: &mut self.tech_review,
+                lock_screen_active: self.lock_screen_active,
+            },
+            rows,
+            plugin,
+            HostFrameOwner {
+                owner: 0,
+                logged_in: false,
+                isolated: self.fixture,
+                steam_picker,
+                live_lock_screen,
+            },
+            sink,
+            drain_host_ui_actions,
+        )
     }
 
     #[cfg(test)]
