@@ -63,6 +63,8 @@ pub(crate) struct NotificationRowItem {
     pub preview_text: String,
     /// Host-provided chat classification, identical to the existing shell projector.
     pub is_chat: bool,
+    /// Opaque typed history witness supplied by the host, never derived from preview text.
+    pub invite_identity: Option<Id>,
     pub age_label: String,
     pub read: bool,
 }
@@ -236,6 +238,7 @@ struct NoticeRowStamp {
     day: Option<u64>,
     read: bool,
     is_chat: bool,
+    invite_identity: Option<Id>,
     selectable: bool,
 }
 
@@ -260,6 +263,7 @@ impl NoticeRoster {
         Self {
             items: ordered.iter().map(|(day, n)| NoticeRowStamp {
                 id: n.id, index: n.index, time: n.time, day: *day, read: n.read, is_chat: n.is_chat,
+                invite_identity: n.invite_identity,
                 selectable: notice_slot_selectable(model, &slots, n),
             }).collect(),
             owner_epoch: model.owner_epoch,
@@ -284,7 +288,8 @@ impl NoticeRoster {
     }
 
     fn same_event(&self, old: &NoticeRowStamp) -> Option<&NoticeRowStamp> {
-        self.unique_row(old.id).filter(|row| row.time == old.time && row.is_chat == old.is_chat)
+        self.unique_row(old.id).filter(|row| row.time == old.time && row.is_chat == old.is_chat
+            && row.invite_identity == old.invite_identity)
     }
 
     fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
@@ -366,7 +371,7 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
         // A new server refresh invalidates read gestures even if all painted
         // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat, n.selectable);
+        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity);
         let reflow = previous.as_ref().is_some_and(|p|
             p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
                 || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
@@ -1582,6 +1587,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w52_qam_invite_identity_change_retires_previous_notice_even_if_service_id_same() {
+        let mut model = w52_long_notice_fixture(1);
+        model.items[0].is_chat = true;
+        model.items[0].invite_identity = Some(Id::unique("typed invite 1"));
+        let previous = NoticeRoster::from_model(&model, &order_notice_rows(&model.items, |_| None));
+        model.items[0].invite_identity = Some(Id::unique("typed invite 2"));
+        let current = NoticeRoster::from_model(&model, &order_notice_rows(&model.items, |_| None));
+        assert_ne!(current, previous);
+        assert!(current.same_event(&previous.items[0]).is_none());
+        assert_eq!(current.resolve_focus(&previous, notice_id(model.items[0].id, 0)),
+            Some(qa_id("notification-preferences")));
+    }
+
     fn w52_long_notice_fixture(count: usize) -> NotificationsModel {
         let mut model = w27_live_notice_fixture();
         model.items = (0..count).map(|index| NotificationRowItem {
@@ -1590,6 +1609,7 @@ mod tests {
             time: 1_767_270_000 - index as u64,
             preview_text: "A long synthetic notification title with no private data — ".repeat(12),
             is_chat: false,
+            invite_identity: None,
             age_label: "fixture".into(),
             read: false,
         }).collect();
@@ -2072,6 +2092,7 @@ mod tests {
                 time: 0, // existing no-date fixtures preserve original layout
                 preview_text: REDACTED.into(),
                 is_chat: true,
+                invite_identity: None,
                 age_label: "2m".into(),
                 read: false,
             }],

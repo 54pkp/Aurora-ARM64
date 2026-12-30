@@ -78,6 +78,7 @@ impl PreviewKind {
 
 struct Active {
     origin: Origin,
+    panel_id: Id,
     screen: Screen,
     phase_frame: u64,
     context: Context,
@@ -99,16 +100,23 @@ fn opener_id(game: AppId) -> Id {
     Id::unique(("bp-controller-template-overview", game))
 }
 
-fn back_id(game: AppId, screen: Screen) -> Id {
+fn back_id(panel: Id, screen: Screen) -> Id {
     let phase = match screen {
         Screen::List => "list",
         Screen::Preview(template) => template.as_str(),
     };
-    Id::unique(("bp-controller-template-back", game, phase))
+    panel.with(("back", phase))
 }
 
-fn template_id(game: AppId, template: ControllerTemplateId) -> Id {
-    Id::unique(("bp-controller-template-choice", game, template.as_str()))
+fn template_id(panel: Id, template: ControllerTemplateId) -> Id {
+    panel.with(("choice", template.as_str()))
+}
+
+fn panel_id(origin: &Origin, opened_frame: u64) -> Id {
+    // Even the same app/card reopened in the same visit is a new input owner.
+    // Origin equality additionally fences the full wake stamp.
+    Id::unique(("bp-controller-template-panel", origin.owner, origin.ui_login,
+        origin.actor_login, origin.game, origin.opened, &origin.root, origin.online, opened_frame))
 }
 
 fn owner_in_front(bp: &BigPicture) -> bool {
@@ -160,11 +168,12 @@ fn open_from_hit(bp: &mut BigPicture, ui: &Ui, origin: Origin, rect: Rect, activ
     if bp.settings.layout.is_open() {
         return false;
     }
-    let back = back_id(game, Screen::List);
+    let panel = panel_id(&origin, ctx.cumulative_frame_nr());
+    let back = back_id(panel, Screen::List);
     let old_scroll = get_scroll(bp);
     bp.settings.controller_templates = State {
         active: Some(Active {
-            origin, screen: Screen::List, phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(),
+            origin, panel_id: panel, screen: Screen::List, phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(),
             old_scroll, list_scroll: (0.0, 0.0), list_return_pending: false, preferred: back,
         }),
         ..State::default()
@@ -180,21 +189,21 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
         Some(value) => value,
         None => return false,
     };
-    let game = state.origin.game;
+    let panel = state.panel_id;
     let now = state.context.cumulative_frame_nr();
     match (state.screen, intent) {
         (Screen::List, Intent::Preview(template)) if ControllerTemplateId::ALL.contains(&template) => {
             state.list_scroll = get_scroll(bp);
             state.screen = Screen::Preview(template);
             state.phase_frame = now;
-            state.preferred = back_id(game, state.screen);
+            state.preferred = back_id(panel, state.screen);
             set_scroll(bp, (0.0, 0.0));
             focus_row(bp, state.preferred);
         }
         (Screen::Preview(template), Intent::Back) => {
             state.screen = Screen::List;
             state.phase_frame = now;
-            state.preferred = template_id(game, template);
+            state.preferred = template_id(panel, template);
             // Input capture precedes identity checks in draw. Preserve the card
             // and position, but do not write them into an unverified visit.
             state.list_return_pending = true;
@@ -489,8 +498,8 @@ fn draw(
         invalidate(bp);
         return Some(0.0);
     }
-    let (screen, game, preferred, phase_frame) =
-        (active.screen, active.origin.game, active.preferred, active.phase_frame);
+    let (screen, game, panel, preferred, phase_frame) =
+        (active.screen, active.origin.game, active.panel_id, active.preferred, active.phase_frame);
     let returning = restore_list(bp, origin);
     if returning { ui.ctx().request_repaint(); }
     bp.preferred = Some(preferred);
@@ -520,7 +529,7 @@ fn draw(
     put(t!("Preview only. No layout is read or changed."), w::font(18.0 * s));
     let back_y = if fixed_back { clip.bottom() - back_h - 6.0 * s } else { y };
     let back_row = Rect::from_min_size(pos2(left, back_y), vec2(width, back_h));
-    let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), back_row,
+    let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(panel, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
     if !fixed_back { y += back_h + 6.0 * s; }
     let mut picked = (armed && !bp.focus.moved && back.activated && hit_clip.contains_rect(back_row))
@@ -529,7 +538,7 @@ fn draw(
         Screen::List => for option in ControllerTemplateId::ALL {
             let title = i18n::tr(option.name_en());
             let badge = PreviewKind::of(option).badge();
-            let (rect, activated) = template_option(bp,ui,template_id(game,option),left,y,width,
+            let (rect, activated) = template_option(bp,ui,template_id(panel,option),left,y,width,
                 hit_clip,title,Some(badge),s);
             y = rect.bottom() + 6.0*s;
             if armed && !bp.focus.moved && activated && hit_clip.contains_rect(rect) && picked.is_none() {
@@ -573,13 +582,31 @@ mod tests {
     use egui::{Pos2, RawInput, Shape};
 
     #[test]
+    fn w52_template_panel_reentry_never_reuses_a_previous_card_or_back_hit_id() {
+        let first=origin(42);
+        let template=ControllerTemplateId::NintendoFaceLayout;
+        let old=panel_id(&first,10);
+        assert_ne!(template_id(old,template),back_id(old,Screen::Preview(template)));
+        assert_ne!(template_id(old,template),template_id(old,ControllerTemplateId::OfficialGameDefault));
+        for new in [panel_id(&first,11),
+            panel_id(&Origin {opened:first.opened+1,..first.clone()},10),
+            panel_id(&Origin {actor_login:first.actor_login+1,..first.clone()},10),
+            panel_id(&Origin {root:"other-root".into(),..first.clone()},10)]
+        {
+            assert_ne!(template_id(old,template),template_id(new,template));
+            assert_ne!(back_id(old,Screen::List),back_id(new,Screen::List));
+        }
+        assert_eq!(template_id(old,template),template_id(old,template));
+    }
+
+    #[test]
     fn w50_template_long_name_wraps_full_card_at_150_percent_without_rebinding() {
         let ctx = Context::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx,current.game);
         let title = format!("{} last", "Fixture 界 controller name ".repeat(6));
-        let row_id = template_id(current.game,ControllerTemplateId::NintendoFaceLayout);
-        let next_id = template_id(current.game,ControllerTemplateId::OfficialGameDefault);
+        let row_id = template_id(panel_id(&current,0),ControllerTemplateId::NintendoFaceLayout);
+        let next_id = template_id(panel_id(&current,0),ControllerTemplateId::OfficialGameDefault);
         let mut first=Rect::NOTHING;
         let mut second=Rect::NOTHING;
         let shapes = frame(&ctx,|ui| {
@@ -743,12 +770,12 @@ mod tests {
             assert!(hit.activated, "the visible opener must accept a new controller press");
             assert!(open_from_hit(&mut bp, ui, current.clone(), rect, hit.activated));
         });
-        assert_eq!(bp.focus.current, Some(back_id(current.game, Screen::List)));
+        assert_eq!(bp.focus.current, Some(back_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, Screen::List)));
         let option = ControllerTemplateId::NintendoFaceLayout;
         set_scroll(&mut bp, (13., 37.));
         // The newly opened list needs its own visible frame; only then is
         // the real template option eligible to consume a subsequent A.
-        bp.focus.current = Some(template_id(current.game, option));
+        bp.focus.current = Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, option));
         frame_input(&ctx, vec![enter_edge(false)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, false));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
@@ -786,7 +813,7 @@ mod tests {
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
-        assert_eq!(bp.focus.current, Some(template_id(current.game, option)));
+        assert_eq!(bp.focus.current, Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, option)));
         assert_eq!(get_scroll(&mut bp), (13., 37.));
 
         frame(&ctx, |ui| {
@@ -813,7 +840,7 @@ mod tests {
             assert!(update(&mut bp, Intent::Preview(template)));
         });
         let small = Rect::from_min_size(pos2(10., 10.), vec2(405., 330.));
-        let back = back_id(current.game, Screen::Preview(template));
+        let back = back_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, Screen::Preview(template));
         frame(&ctx, |ui| {
             let mut direction = vec![(Press::Move(Dir::Down), false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut direction, true));
@@ -835,7 +862,7 @@ mod tests {
             assert!(handle_direct_back(&mut bp), "same-frame Back cannot leave this returned list");
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
         });
-        assert_eq!(bp.focus.current, Some(template_id(current.game, template)));
+        assert_eq!(bp.focus.current, Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template)));
         assert_eq!(get_scroll(&mut bp), (13., 37.));
     }
 
@@ -851,7 +878,7 @@ mod tests {
             bp.focus.begin(ui, None, false);
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
                 egui::Color32::WHITE).is_some());
-            assert!(bp.focus.exists(back_id(current.game, Screen::Preview(template))));
+            assert!(bp.focus.exists(back_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, Screen::Preview(template))));
         });
         assert!(has_text(&shapes, t!("Unavailable")) && has_text(&shapes, t!("Back")));
         assert!(!has_text(&shapes, "Apply") && !has_text(&shapes, "Nintendo ABXY"));
@@ -863,7 +890,7 @@ mod tests {
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
                 egui::Color32::WHITE).is_some());
         });
-        assert_eq!(bp.focus.current, Some(template_id(current.game, template)));
+        assert_eq!(bp.focus.current, Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template)));
     }
 
     #[test]

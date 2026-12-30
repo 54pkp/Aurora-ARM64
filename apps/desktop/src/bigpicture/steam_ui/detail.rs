@@ -962,6 +962,8 @@ pub(crate) struct GameDetailModel {
     pub favorite: bool,
     pub active_tab: DetailTab,
     pub primary_cta: PrimaryCtaKind,
+    /// Current instance's observed refusal/failure, independent of Resume.
+    pub exit_problem: Option<String>,
     pub cloud_status: String,
     /// Live per-AppID CloudSyncing event only, not historical report counts.
     pub cloud_syncing: bool,
@@ -1188,7 +1190,7 @@ fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintS
         PrimaryCtaKind::SoundtrackBrowse { downloaded } => downloaded.hash(&mut h),
         _ => {}
     }
-    (&model.cloud_status, &model.last_played, model.last_played_unix, &model.play_time,
+    (&model.exit_problem, &model.cloud_status, &model.last_played, model.last_played_unix, &model.play_time,
         &model.developer_publisher, model.achievements_unlocked, model.achievements_total,
         model.friends_playing.len(), model.activities.is_empty()).hash(&mut h);
     // The same converted snapshot is used for the label and the cache. Local
@@ -3381,8 +3383,9 @@ fn draw_inner_observed(
     bp.preferred = Some(if enabled || waiting_focus { play_id }
         else if usable(slots[3].1) { gear_id }
         else { model.active_tab.id() });
-    if !gear_owns_input && bp.focus.current.is_some_and(|focus|
-        slots.iter().any(|&(id, rect)| focus == id && (!usable(rect) || (id == play_id && !enabled && !waiting_focus))))
+    if !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some())
+        && bp.focus.current.is_some_and(|focus|
+            slots.iter().any(|&(id, rect)| focus == id && (!usable(rect) || (id == play_id && !enabled && !waiting_focus))))
     {
         bp.focus.take_press();
         bp.focus.current = bp.preferred;
@@ -4908,6 +4911,11 @@ fn detail_metadata_entries_with_date(
             None,
         ));
     } else {
+        // A failed exit does not turn a real Resume button into a status
+        // button. The current readback leads the status strip instead.
+        if let Some(problem) = &model.exit_problem {
+            entries.push(FactPaint::new(t!("Status").to_uppercase(), problem.clone(), None));
+        }
         if model.cloud_syncing || (!model.cloud_status.is_empty() && (!native_rail || model.cloud_requires_attention)) {
             let label = if native_rail {
                 i18n::steam_loc_or("#AppDetails_SectionTitle_CloudStatus", t!("Steam Cloud"))
@@ -11552,6 +11560,7 @@ mod tests {
             favorite: false,
             active_tab,
             primary_cta: PrimaryCtaKind::Play,
+            exit_problem: None,
             cloud_status: "Up to date".into(),
             cloud_syncing: false,
             cloud_requires_attention: false,
@@ -11605,6 +11614,7 @@ mod tests {
             favorite: true,
             active_tab,
             primary_cta: PrimaryCtaKind::SoundtrackBrowse { downloaded },
+            exit_problem: None,
             cloud_status: String::new(),
             cloud_syncing: false,
             cloud_requires_attention: false,
@@ -13292,6 +13302,7 @@ mod tests {
                 let mut model = sample_game_model(DetailTab::Activity);
                 model.app_id = id;
                 model.primary_cta = cta;
+                model.exit_problem = (stage == 8).then(|| "Exit failed (current instance)".into());
                 model.cloud_syncing = stage == 3 && online;
                 model.cloud_requires_attention = model.cloud_syncing || !online;
                 model.cloud_status = if !online { t!("Offline") } else { "" }.into();
@@ -13309,6 +13320,10 @@ mod tests {
                     let prepared = detail_paint_model(ui, &model, view, style, true, bp.focus.current, false, None);
                     assert_eq!(prepared.cta.3, measured);
                     assert!(!prepared.facts.iter().any(|fact| fact.cloud && fact.progress.is_some()));
+                    assert_eq!(prepared.facts.iter().any(|fact| fact.value == "Exit failed (current instance)"), stage == 8);
+                    if stage == 8 {
+                        assert_eq!(prepared.cta.1, t!("Resume").to_uppercase());
+                    }
                     let (_, actual) = draw_inner(&mut bp, ui, DetailDrawInput {
                         view, top: 0.0, scale, lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None, interface_high_contrast: Some(false),
@@ -13320,6 +13335,14 @@ mod tests {
                     assert_eq!(bp.focus.exists(stop), expect_stop);
                     assert_eq!(bp.focus.exists(play), actionable);
                     if !actionable { assert_ne!(bp.focus.current, Some(play)); }
+                    if matches!(stage, 6 | 10 | 13) {
+                        assert_ne!(bp.focus.current, Some(stop));
+                        assert!(bp.focus.current.is_some_and(|focus| bp.focus.exists(focus)));
+                        assert_eq!(action_row_footer_select(&bp, ui.ctx(), id), Some(true),
+                            "Select belongs to the visible fallback, not the retired Stop");
+                        bp.focus.current = Some(stop);
+                        assert_eq!(action_row_footer_select(&bp, ui.ctx(), id), Some(false));
+                    }
                     if id == other {
                         assert!(!bp.focus.exists(detail_play_id(app)) && !bp.focus.exists(detail_stop_id(app)));
                     }
@@ -13346,6 +13369,20 @@ mod tests {
                 false, None, stop, true, false), None, "retired Stop must not turn into another command");
             assert_eq!(frame(other, 7, false, PrimaryCtaKind::Play, true, None, detail_play_id(other), true, false),
                 None, "first paint after a game change cannot launch");
+            assert_eq!(frame(app, 8, true, PrimaryCtaKind::Running { can_resume: true },
+                true, None, play, true, true), None, "current failure restores Resume but cannot spend an old press");
+            assert_eq!(frame(app, 9, true, PrimaryCtaKind::Running { can_resume: true },
+                true, None, play, true, true), None, "new same-AppID instance must repaint before accepting Resume");
+            assert_eq!(frame(app, 9, true, PrimaryCtaKind::Running { can_resume: true },
+                true, None, play, true, true), Some(GameDetailAction::PrimaryCta), "fresh input after repaint resumes once");
+            assert_eq!(frame(app, 10, true, PrimaryCtaKind::Exiting { label: t!("Exiting game...").into() },
+                false, None, stop, true, false), None, "second Closing has no Stop or Resume");
+            assert_eq!(frame(app, 11, true, PrimaryCtaKind::Status { label: "Verification fixture".into(), icon: icons::INFO },
+                false, None, play, true, false), None, "ended instance reveals inert Verify, not a control");
+            assert_eq!(frame(app, 12, true, PrimaryCtaKind::Play,
+                true, None, play, true, false), None, "first idle frame may not launch");
+            assert_eq!(frame(app, 13, true, PrimaryCtaKind::Play,
+                true, None, stop, true, false), None, "a stale Stop focus cannot trigger Play");
         }
     }
 

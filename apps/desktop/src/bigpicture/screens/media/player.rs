@@ -707,8 +707,8 @@ impl PlaybackAction {
 struct RailFocusRecovery(Option<Id>);
 
 impl RailFocusRecovery {
-    fn observe(
-        &mut self, current: Option<Id>, back: Id, rails: [(Id, bool); 2],
+    fn observe<const N: usize>(
+        &mut self, current: Option<Id>, back: Id, rails: [(Id, bool); N],
         waiting: bool, defer: bool, navigated: bool,
     ) -> Option<Id> {
         if navigated || current.is_some_and(|id| id != back && !rails.iter().any(|(rail, _)| *rail == id)) {
@@ -765,7 +765,7 @@ fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: b
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionStep {
     Continue,
-    RewindPaused,
+    HoldEnd,
     Close,
 }
 
@@ -786,7 +786,7 @@ fn selection_step(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
         if played && (at_end || selection_contains(range,clock))
             && current_picture.is_some_and(|(_,pts)| clock >= pts)
         {
-            return SelectionStep::RewindPaused;
+            return SelectionStep::HoldEnd;
         }
         return SelectionStep::Close;
     }
@@ -801,14 +801,39 @@ fn selection_step(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
     }
 }
 
-fn selection_readback(range: ClipTrimRangeMs, pts: f64) -> Option<String> {
-    if !selection_contains(range,pts) { return None; }
-    // Use actual picture PTS, not the nominal container duration or audio
-    // clock. Only the displayed rounding is clamped to the half-open range.
-    let ms = (((pts*1_000_000.0).round() as u64)/1000)
-        .clamp(range.start_ms,range.end_ms-1);
-    Some(if range.duration_ms()<1000 || ms%1000!=0 { format_trim_ms(ms) }
-        else { playback_whole_seconds(ms/1000) })
+fn selection_timeline(range: ClipTrimRangeMs, pts: f64) -> Option<RailRange> {
+    if !selection_contains(range, pts) { return None; }
+    let start = range.start_ms.checked_mul(1_000)?;
+    let end = range.end_ms.checked_mul(1_000)?;
+    // Input is the submitted bounded picture, never the interpreter's seek
+    // draft, nominal source clock or exclusive EOF. Keep microsecond precision.
+    let picture = ((pts * 1e6).round() as u64).clamp(start, end - 1);
+    RailRange::from_readback((picture - start) as f64 / 1e6, (end - start) as f64 / 1e6)
+}
+
+// Translating controls stays independent of player/decoder time. A skip
+// while playing may resume muted; an EOF seek is positioning, not Replay.
+fn selection_position_request(action: PlaybackAction, transport: ButtonIntent, rail: RailRange)
+    -> Option<(f64, bool)>
+{
+    let resume = transport == ButtonIntent::Pause;
+    match action {
+        PlaybackAction::Seek(target) if target.is_finite() => Some((target, resume)),
+        PlaybackAction::Button(ButtonIntent::SkipBack) => Some((rail.shifted(rail.position, -5.0), resume)),
+        PlaybackAction::Button(ButtonIntent::SkipForward) => Some((rail.shifted(rail.position, 5.0), resume)),
+        PlaybackAction::Button(ButtonIntent::Pause) if resume => Some((rail.position, false)),
+        PlaybackAction::Button(ButtonIntent::Replay) if transport == ButtonIntent::Replay => Some((0.0, true)),
+        _ => None,
+    }
+}
+
+fn selection_seek_target(range: ClipTrimRangeMs, relative: f64) -> Option<f64> {
+    if !relative.is_finite() || range.start_ms >= range.end_ms { return None; }
+    let start = range.start_ms.checked_mul(1_000)?;
+    let end = range.end_ms.checked_mul(1_000)?;
+    let offset = ((relative.max(0.0) * 1e6).round() as u64).min(end - start - 1);
+    let target = (start + offset) as f64 / 1e6;
+    selection_contains(range, target).then_some(target)
 }
 
 impl SelectionPreview {
@@ -1196,10 +1221,10 @@ impl Session {
             }
             // Retain only the already-proved legal EOF obligation. This is
             // not permission to display the old endpoint or borrow sound.
-            if previous.is_none() && phase == ProofTransport::Ended
+            if previous.is_none() && phase == ProofTransport::Ended && !self.held_eof
                 && selection_step(preview.key.range, self.lease.ticket(), self.player.position(), true,
                     self.player.local_decoded_frame().map(|f| (f.ticket, f.pts_seconds)),
-                    self.verified.is_some(), self.selection_played) != SelectionStep::RewindPaused
+                    self.verified.is_some(), self.selection_played) != SelectionStep::HoldEnd
             {
                 return Err(PlaybackNotice::SourceChanged);
             }
@@ -1456,17 +1481,25 @@ impl Session {
         }
     }
 
-    fn selection_rewind(&mut self) {
-        if let Some(preview) = &self.selection {
-            self.player.pause();
-            self.player.set_muted(true);
-            self.player.set_volume(0.0);
-            self.resume_anchor = preview.key.range.start_ms as f64/1000.0;
-            self.player.seek(self.resume_anchor); // fresh epoch; no audio permit
-            self.play_on_frame = false;
-            self.selection_played = false;
-            self.button_gestures = Default::default();
+    fn selection_position(&mut self, relative: f64, resume_muted: bool) -> bool {
+        let Some(target) = self.selection.as_ref()
+            .and_then(|p| selection_seek_target(p.key.range, relative))
+        else { return false; };
+        // Every ordinary positioning action retires the previous PCM grant.
+        // Resume only after a newly authorized picture has really been painted.
+        self.player.pause();
+        self.player.set_muted(true);
+        self.player.set_volume(0.0);
+        self.positioned_after_eof = self.held_eof || self.player.status() == video::Status::Ended;
+        self.held_eof = false;
+        self.resume_anchor = target;
+        self.play_on_frame = resume_muted;
+        self.selection_played = resume_muted;
+        self.player.seek(target);
+        if self.player.local_decoded_frame().is_some() {
+            self.stop(Some(PlaybackNotice::CheckUnavailable));
         }
+        true
     }
 
     fn is_quiescent(&mut self) -> bool {
@@ -1744,8 +1777,7 @@ impl PlayerLayout {
         let area = visible_gallery_area(area, clip)?;
         if !scale.is_finite() || scale <= 0.0 { return None; }
         let scale = scale.max(0.1);
-        let bar = (if selection { (64.0 * scale).max(52.0) }
-            else { (108.0 * scale).max(88.0) }).min(area.height() * 0.42);
+        let bar = (108.0 * scale).max(88.0).min(area.height() * 0.42);
         let header = if selection { (40.0 * scale).min(area.height() * 0.15) } else { 0.0 };
         let stage = Rect::from_min_max(pos2(area.left(), area.top() + header), pos2(area.right(), area.bottom() - bar));
         stage.is_positive().then_some(Self { area, stage, scale, bar, header })
@@ -1816,20 +1848,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // seek target or playback clock. The native worker can clip a proved
     // source picture spanning the selection start; no outside picture may
     // be presented merely because that packet was a decode predecessor.
-    let mut frame = authorized.then(|| s.authorized_frame()).flatten();
+    let frame = authorized.then(|| s.authorized_frame()).flatten();
     if let Some(preview) = &s.selection && s.closing.is_none() {
         if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
             s.stop(Some(PlaybackNotice::SourceChanged));
-        } else if s.reproof.is_none() {
+        } else if s.reproof.is_none() && !s.held_eof {
             let range = preview.key.range;
             let clock = s.player.position();
             let ended = s.player.status() == video::Status::Ended;
             match selection_step(range,s.lease.ticket(),clock,ended,
                 frame.as_ref().map(|f| (f.ticket,f.pts_seconds)),authorized,s.selection_played)
             {
-                SelectionStep::RewindPaused => {
-                    s.selection_rewind();
-                    frame = None;
+                SelectionStep::HoldEnd => {
+                    // Keep the authorized last picture and its actual PTS.
+                    // Only a fresh Play or Sound activation can start again.
+                    s.player.pause();
+                    s.player.set_muted(true);
+                    s.player.set_volume(0.0);
+                    s.held_eof = true;
+                    s.play_on_frame = false;
+                    s.retire_picture_intents();
                 }
                 SelectionStep::Close => s.close(),
                 SelectionStep::Continue => {}
@@ -1950,17 +1988,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                     s.positioned_after_eof = false;
                     s.resume_anchor = frame.pts_seconds;
                     if let Some(retired) = s.reproof.take() {
-                        s.held_eof = retired.transport == ProofTransport::Ended && s.selection.is_none();
+                        s.held_eof = retired.transport == ProofTransport::Ended;
                         s.play_on_frame = retired.transport == ProofTransport::Playing;
-                        if retired.transport == ProofTransport::Ended && s.selection.is_some() {
-                            // Restore the bounded preview's normal EOF rewind,
-                            // but only after a new proof and actual decoded frame.
-                            s.selection_rewind();
-                            proof = None;
-                            presented_pts = None;
-                            presentable_end = None;
-                            painter.rect_filled(stage, 0.0, Color32::BLACK);
-                        }
                     }
                     // The explicit/previous play obligation is retained until
                     // the last authorization check succeeds for this picture.
@@ -1992,14 +2021,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     }
 
     if s.selection.is_some() {
-        let paint_header = |s: &Session, presented_pts: Option<f64>| {
-            let range = s.selection.as_ref().expect("selection header").key.range;
-            let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
+        let range = s.selection.as_ref().expect("selection header").key.range;
+        let paint_header = |s: &Session| {
+            let mode = if !s.held_eof && s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
                 else { t!("Preview selection (muted)") };
-            let current = presented_pts.and_then(|pts| selection_readback(range,pts))
-                .unwrap_or_else(|| "–:–".into());
-            let times = format!("{} · {} – {}", current,
-                format_trim_ms(range.start_ms),format_trim_ms(range.end_ms));
+            let times = format!("{} – {}", format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
             let font = w::font_bold(16.0*scale);
             let full = format!("{mode} · {times}");
             let label = if paint::text_width(&painter,&full,font.clone()) <= area.width() { &full } else { &times };
@@ -2008,7 +2034,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             paint::line(&painter,pos2(area.center().x,area.top()+header*0.5),Align2::CENTER_CENTER,
                 label,font,f.t.text,area.width());
         };
-        paint_header(&s,presented_pts);
+        paint_header(&s);
         // Deliberate, separate local playback choices: default entry is
         // muted and paused on the verified first picture. A sound action
         // restarts the same bounded selection, never the entire movie.
@@ -2020,20 +2046,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
         let sound = s.player.local_selection_audio_active();
         let sound_available = s.player.local_selection_audio_available();
-        let current_picture = proof.is_some() && s.closing.is_none();
-        let sound_label = if sound { t!("Preview selection (with sound)") }
+        let timeline = presented_pts.and_then(|pts| selection_timeline(range, pts));
+        let current_picture = proof.is_some() && timeline.is_some() && s.closing.is_none();
+        let sound_label = if sound && !s.held_eof { t!("Preview selection (with sound)") }
             else if current_picture && !sound_available { t!("Selection audio unavailable") }
             else { t!("Play selection with sound") };
-        let paused = s.player.is_paused();
+        let transport = ButtonIntent::transport(s.player.is_paused(), s.held_eof);
+        let window = SeekWindow::new(transport, range.duration_ms() as f64 / 1000.0, timeline);
+        let top = layout.ordinary_buttons_top();
+        let rail = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), top))
+            .shrink2(vec2(10.0 * scale, 2.0 * scale));
+        let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, scale).track;
+        let seek_id = s.control(7);
         let controls = [
-            (9, if paused { t!("Play selection (muted)") } else { t!("Pause") },
-                current_picture && (!paused || !sound),
-                Some(if paused { ButtonIntent::SelectionMuted } else { ButtonIntent::Pause })),
+            (9, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play selection (muted)") },
+                current_picture && (transport != ButtonIntent::Play || !sound),
+                Some(if transport == ButtonIntent::Play { ButtonIntent::SelectionMuted } else { transport })),
+            (1, "−5 s", current_picture, Some(ButtonIntent::SkipBack)),
+            (2, "+5 s", current_picture, Some(ButtonIntent::SkipForward)),
             (10, sound_label, current_picture && sound_available && !sound, Some(ButtonIntent::SelectionSound)),
             (3, t!("Back to trim"), true, None),
         ];
         let count = controls.len();
-        let mut chosen = None;
         let frame_nr = ui.ctx().cumulative_frame_nr();
         let (pointer_busy, pointer_context_live) = ui.input(|input| {
             let pressed = input.pointer.primary_pressed();
@@ -2042,9 +2076,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             (pressed || input.pointer.primary_down() || input.pointer.primary_released(),
                 input.raw.focused && !cancelled)
         });
+        let rail_ready = current_picture && visible_rail_geometry(ui, rail, axis, clip, scale).is_some();
+        let navigated = bp.focus.moved || bp.focus.direction_source_id().is_some()
+            || bp.focus.current == Some(back) && (bp.focus.by_pointer || bp.focus.controller_press_on(back));
+        if let Some(target) = s.rail_focus.observe(bp.focus.current, back, [(seek_id, rail_ready)],
+            proof.is_none(), pointer_busy || !pointer_context_live, navigated)
+        {
+            bp.focus.take_press();
+            restore_focus(&mut bp.focus, target);
+        }
+        let (seek_focus, seek_pointer, seek) = edit_rail(
+            &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id,
+            rail, axis, clip, scale, proof, timeline, Some(window),
+        );
+        let readback = timeline.map_or_else(|| "–:– / –:–".into(), |timeline|
+            ordinary_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
+        draw_rail(&painter, rail, rail, scale, &readback, timeline, s.seek_draft, seek_focus, f.t.text);
+        let mut chosen = seek.map(PlaybackAction::Seek);
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
-            let rect = layout.button_rect(stage.bottom(), count, i, 4.0 * scale);
-            let active=enabled && media_d01_visible(ui,rect,clip);
+            let rect = layout.button_rect(top, count, i, 2.0 * scale);
+            let active=enabled && media_d01_visible(ui,rect,clip)
+                && (slot == 3 || !seek_pointer && s.seek_draft.is_none());
             let id = s.control(slot);
             let focus_before = bp.focus.current;
             let focused_press = bp.focus.controller_press_on(id);
@@ -2053,7 +2105,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let sample = TimelinePointerSample::read(ui, rect, clip, hit.response.as_ref());
                 let eligible = active && !bp.focus.moved && pointer_context_live && sample.live && !ui.ctx().will_discard();
                 let view = proof.filter(|_| eligible && hit.response.is_some())
-                    .map(|proof| ButtonView { proof, intent, rect, seek_window: None });
+                    .map(|proof| ButtonView { proof, intent, rect, seek_window: Some(window) });
                 let continuous = s.button_gestures[i].continues(frame_nr, view);
                 let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
                 let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
@@ -2061,13 +2113,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let pointer_action = s.button_gestures[i].observe(frame_nr, view, sample, observed, focus_before, bp.focus.current);
                 let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
-                if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) { chosen=Some((slot,Some(intent))); }
+                if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) {
+                    chosen = Some(PlaybackAction::Button(intent));
+                }
             } else {
                 let eligible = active && !bp.focus.moved && pointer_context_live;
                 let controller = focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
-                    true,eligible,controller,hit.response.as_ref()) { chosen=Some((slot,None)); }
+                    true,eligible,controller,hit.response.as_ref()) { chosen = Some(PlaybackAction::Back); }
             }
             if rect.is_positive() {
                 paint::pill(ui,&f.t,rect,None,label,if active {Kind::Secondary} else {Kind::Muted},&hit,scale,None);
@@ -2075,46 +2129,46 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
         // System B follows Gallery::cancel_playback, exactly like Back.
         let mut retired_picture = false;
-        if chosen == Some((3,None)) {
+        if matches!(chosen, Some(PlaybackAction::Back)) {
             s.close();
             retired_picture = true;
-        } else if let Some((slot @ (9 | 10),Some(intent))) = chosen {
+        } else if let Some(action) = chosen {
             if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
                 s.close();
                 retired_picture = true;
             } else {
                 match s.check_publication(ui.ctx(),Instant::now()) {
                     Authorization::Ready => {
-                        if let Some((frame,version))=s.authorized_frame().zip(s.verified)
-                            && proof==Some(FrameProof::from_frame(&frame,version))
+                        if let Some((frame, version)) = s.authorized_frame().zip(s.verified)
+                            && proof == Some(FrameProof::from_frame(&frame, version))
+                            && let Some(readback) = selection_timeline(range, frame.pts_seconds)
+                            && window == SeekWindow::new(
+                                ButtonIntent::transport(s.player.is_paused(), s.held_eof),
+                                range.duration_ms() as f64 / 1000.0, Some(readback))
                         {
-                            if slot==10 && intent==ButtonIntent::SelectionSound {
-                                // Native validates exact lease + submitted
-                                // frame again and grants a NEW decode epoch.
-                                if s.player.enable_local_selection_audio(&s.lease,&frame) {
-                                    s.resume_anchor=s.selection.as_ref().unwrap().key.range.start_ms as f64/1000.0;
-                                    s.selection_played=true;
-                                    s.play_on_frame=true;
-                                    retired_picture=true;
-                                }
-                            } else if intent==ButtonIntent::Pause && !s.player.is_paused() {
-                                // Freeze actual submitted picture. A new epoch
-                                // retires any audio grant; resuming is silent
-                                // unless the separate sound action is chosen.
-                                s.player.pause();
+                            if let Some((relative, resume)) = selection_position_request(action, transport, readback) {
+                                retired_picture = s.selection_position(relative, resume);
+                            } else if matches!(action, PlaybackAction::Button(ButtonIntent::SelectionMuted))
+                                && transport == ButtonIntent::Play && !s.player.local_selection_audio_active()
+                            {
                                 s.player.set_muted(true);
                                 s.player.set_volume(0.0);
-                                s.resume_anchor=frame.pts_seconds;
-                                s.player.seek(s.resume_anchor);
-                                s.play_on_frame=false;
-                                retired_picture=true;
-                            } else if intent==ButtonIntent::SelectionMuted && s.player.is_paused()
-                                && !s.player.local_selection_audio_active() {
-                                s.player.set_muted(true);
-                                s.player.set_volume(0.0);
-                                s.selection_played=true;
+                                s.selection_played = true;
                                 s.player.play();
+                            } else if matches!(action, PlaybackAction::Button(ButtonIntent::SelectionSound))
+                                // Native validates the same submitted frame and only
+                                // explicitly grants a new decode epoch at range start.
+                                && s.player.enable_local_selection_audio(&s.lease, &frame)
+                            {
+                                s.positioned_after_eof = s.held_eof;
+                                s.held_eof = false;
+                                s.resume_anchor = range.start_ms as f64 / 1000.0;
+                                s.selection_played = true;
+                                s.play_on_frame = true;
+                                retired_picture = true;
                             }
+                        } else {
+                            retired_picture = true;
                         }
                     }
                     Authorization::Pending => { retired_picture=true; }
@@ -2132,8 +2186,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
         if retired_picture || s.closing.is_some() {
             painter.rect_filled(stage,0.0,Color32::BLACK);
-            paint_header(&s,None);
-            s.button_gestures=Default::default();
+            paint_header(&s);
+            painter.rect_filled(rail, 0.0, Color32::BLACK);
+            draw_rail(&painter, rail, rail, scale, "–:– / –:–", None, None, false, f.t.text);
+            s.retire_picture_intents();
         }
         bp.media.local_player = Some(s);
         ui.ctx().request_repaint_after(SETTLE);
@@ -2937,8 +2993,7 @@ mod tests{
                 let layout = PlayerLayout::new(area,clip,scale,selection).unwrap();
                 assert_eq!(layout.area, clip);
                 assert!(clip.contains_rect(layout.stage));
-                let (top,count,inset) = if selection { (layout.stage.bottom(),3,4.0*scale) }
-                    else { (layout.ordinary_buttons_top(),5,2.0*scale) };
+                let (top,count,inset) = (layout.ordinary_buttons_top(),5,2.0*scale);
                 let mut previous = None;
                 for i in 0..count {
                     let button = layout.button_rect(top,count,i,inset);
@@ -2948,19 +3003,20 @@ mod tests{
                     if let Some(prev) = previous { assert!(button.left() > prev); }
                     previous = Some(button.right());
                 }
-                if !selection {
-                    let rails = Rect::from_min_max(pos2(layout.area.left(),layout.stage.bottom()),
-                        pos2(layout.area.right(),top)).shrink2(vec2(10.0*scale,2.0*scale));
-                    let split=rails.left()+rails.width()*0.72;
-                    let gap=(12.0*scale).min(rails.width()*0.05);
-                    for rail in [Rect::from_min_max(rails.min,pos2(split-gap,rails.bottom())),
-                        Rect::from_min_max(pos2(split+gap,rails.top()),rails.max)] {
-                        assert!(clip.contains_rect(rail) && rail.is_positive());
-                        let axis=compute_sp_slider_geometry(rail_art(rail),0.0,scale).track;
-                        assert!(rail.contains_rect(axis) && axis.is_positive());
-                        assert_eq!(timeline_fraction(axis,axis.left()),Some(0.0));
-                        assert_eq!(timeline_fraction(axis,axis.right()),Some(1.0));
-                    }
+                let rails = Rect::from_min_max(pos2(layout.area.left(),layout.stage.bottom()),
+                    pos2(layout.area.right(),top)).shrink2(vec2(10.0*scale,2.0*scale));
+                let split=rails.left()+rails.width()*0.72;
+                let gap=(12.0*scale).min(rails.width()*0.05);
+                let rail_rects = if selection { [Some(rails), None] } else {
+                    [Some(Rect::from_min_max(rails.min,pos2(split-gap,rails.bottom()))),
+                        Some(Rect::from_min_max(pos2(split+gap,rails.top()),rails.max))]
+                };
+                for rail in rail_rects.into_iter().flatten() {
+                    assert!(clip.contains_rect(rail) && rail.is_positive());
+                    let axis=compute_sp_slider_geometry(rail_art(rail),0.0,scale).track;
+                    assert!(rail.contains_rect(axis) && axis.is_positive());
+                    assert_eq!(timeline_fraction(axis,axis.left()),Some(0.0));
+                    assert_eq!(timeline_fraction(axis,axis.right()),Some(1.0));
                 }
             }
             assert!(PlayerLayout::new(area,Rect::NOTHING,scale,true).is_none());
@@ -3001,7 +3057,7 @@ mod tests{
     }
 
     #[test]
-    fn w52_short_selection_actual_eof_rewinds_only_current_picture_and_readback_stays_inside() {
+    fn w52_short_selection_actual_eof_holds_only_current_picture_and_readback_stays_inside() {
         use SelectionStep::*;
         for (range, pts, end) in [
             (ClipTrimRangeMs{start_ms:17,end_ms:421}, 0.388,0.405),
@@ -3011,8 +3067,8 @@ mod tests{
             let exclusive=range.end_ms as f64/1000.0;
             let step=|clock,ended,frame,authorized,played|
                 selection_step(range,9,clock,ended,frame,authorized,played);
-            assert_eq!(step(end,true,Some((9,pts)),true,true),RewindPaused);
-            assert_eq!(step(exclusive,true,Some((9,pts)),true,true),RewindPaused);
+            assert_eq!(step(end,true,Some((9,pts)),true,true),HoldEnd);
+            assert_eq!(step(exclusive,true,Some((9,pts)),true,true),HoldEnd);
             assert_eq!(step(exclusive,false,Some((9,pts)),true,true),Continue);
             assert_eq!(step(end,true,Some((8,pts)),true,true),Close);
             assert_eq!(step(end,true,Some((9,pts)),false,true),Close);
@@ -3022,10 +3078,76 @@ mod tests{
             assert_eq!(step(pts-0.000_001,true,Some((9,pts)),true,true),Close);
             assert_eq!(step(exclusive+0.000_001,true,Some((9,pts)),true,true),Close);
             assert_eq!(step(f64::NAN,true,Some((9,pts)),true,true),Close);
-            assert!(selection_readback(range,exclusive).is_none());
-            assert!(selection_readback(range,range.start_ms as f64/1000.0-0.000_001).is_none());
-            assert_eq!(selection_readback(range,exclusive-0.000_000_1),
-                Some(format_trim_ms(range.end_ms-1)));
+            assert!(selection_timeline(range, exclusive).is_none());
+            assert!(selection_timeline(range, range.start_ms as f64 / 1000.0 - 0.000_001).is_none());
+            let rail = selection_timeline(range, exclusive - 0.000_000_1).unwrap();
+            assert_eq!((rail.position * 1e6).round() as u64, range.duration_ms() * 1000 - 1);
+        }
+    }
+
+    #[test]
+    fn w52_trim_preview_transport_uses_relative_picture_and_half_open_targets() {
+        let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 20.0));
+        for (start, end) in [(17, 421), (29_850, 30_000), (29_999, 30_000), (3_000, 15_000)] {
+            let range = ClipTrimRangeMs { start_ms: start, end_ms: end };
+            let start_us = start * 1000;
+            let end_us = end * 1000;
+            let as_us = |seconds: f64| (seconds * 1e6).round() as u64;
+            let at = |us: u64| us as f64 / 1e6;
+            let middle = start_us + (end_us - start_us) / 2;
+            let rail = selection_timeline(range, at(middle)).unwrap();
+            assert_eq!(as_us(rail.position), middle - start_us);
+            assert_eq!(as_us(rail.duration), end_us - start_us);
+            assert_eq!(as_us(selection_seek_target(range, rail.pointer_target(axis, axis.center().x).unwrap()).unwrap()), middle);
+            for (x, expected) in [(axis.left(), start_us), (axis.right(), end_us - 1)] {
+                let target = rail.pointer_target(axis, x).unwrap();
+                let seek = selection_position_request(PlaybackAction::Seek(target), ButtonIntent::Replay, rail).unwrap();
+                assert!(!seek.1, "a touch seek from EOF positions without replay");
+                assert_eq!(as_us(selection_seek_target(range, seek.0).unwrap()), expected);
+            }
+            let skip = |intent, phase| selection_position_request(PlaybackAction::Button(intent), phase, rail).unwrap();
+            let (back, resume) = skip(ButtonIntent::SkipBack, ButtonIntent::Pause);
+            assert!(resume);
+            assert_eq!(as_us(selection_seek_target(range, back).unwrap()), middle.saturating_sub(5_000_000).max(start_us));
+            let (forward, resume) = skip(ButtonIntent::SkipForward, ButtonIntent::Play);
+            assert!(!resume);
+            assert_eq!(as_us(selection_seek_target(range, forward).unwrap()), (middle + 5_000_000).min(end_us - 1));
+            let (pause, resume) = skip(ButtonIntent::Pause, ButtonIntent::Pause);
+            assert!(!resume);
+            assert_eq!(as_us(selection_seek_target(range, pause).unwrap()), middle);
+            let (replay, resume) = skip(ButtonIntent::Replay, ButtonIntent::Replay);
+            assert!(resume);
+            assert_eq!(as_us(selection_seek_target(range, replay).unwrap()), start_us);
+            assert!(selection_position_request(PlaybackAction::Button(ButtonIntent::Replay), ButtonIntent::Play, rail).is_none());
+            assert!(selection_seek_target(range, f64::NAN).is_none());
+            assert!(selection_timeline(range, at(end_us)).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_trim_preview_rail_epoch_and_terminal_phase_retire_held_touch() {
+        let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 20.0));
+        let range = ClipTrimRangeMs { start_ms: 29_999, end_ms: 30_000 };
+        let timeline = selection_timeline(range, 29.999).unwrap();
+        let witness = |epoch, phase| RailView {
+            proof: button_view(7, epoch, 29.999, 1, phase).proof,
+            geometry: TimelineGeometry::new(axis, axis, 1.5, 1.5).unwrap(),
+            duration_bits: timeline.duration.to_bits(),
+            seek_window: Some(SeekWindow::new(phase, timeline.duration, Some(timeline))),
+        };
+        let (playing, ended, next) = (witness(9, ButtonIntent::Pause), witness(9, ButtonIntent::Replay),
+            witness(10, ButtonIntent::Pause));
+        let contact = Some((egui::TouchDeviceId(5), egui::TouchId(4)));
+        let neutral = TimelinePointerSample { live: true, ..Default::default() };
+        let press = TimelinePointerSample { pressed: true, down: true, captured_press: true,
+            drag_x: Some(10.0), touch: contact, touch_start: true, ..neutral };
+        let release = TimelinePointerSample { released_x: Some(110.0), touch: contact,
+            touch_end: true, ..neutral };
+        for (phase, expected) in [(playing, Some(110.0)), (ended, None), (next, None)] {
+            let mut pointer = TimelinePointer::default();
+            pointer.observe(1, Some(playing), neutral);
+            assert!(pointer.observe(2, Some(playing), press).started);
+            assert_eq!(pointer.observe(3, Some(phase), release).committed_x, expected);
         }
     }
 

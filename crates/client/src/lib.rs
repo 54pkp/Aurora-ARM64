@@ -1998,7 +1998,7 @@ impl std::fmt::Debug for Command {
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
             Command::WishlistCategoryNotifications(_) => f.write_str("WishlistCategoryNotifications(<private>)"),
             Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
-            Command::ReadChatPolicy(_) => f.write_str("ReadChatPolicy(<scoped read>)"),
+            Command::ReadChatPolicy(_) => f.write_str("ChatPolicy(<scoped preference>)"),
             Command::ReadBigPictureGroup(_) => f.write_str("ReadBigPictureGroup(<scoped read>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
@@ -4650,6 +4650,20 @@ impl Client {
     pub fn try_read_chat_policy(&self, state: &State, visit: &mut chat_policy::ChatPolicyVisit,
         wake: impl Fn() + Send + Sync + 'static) -> bool {
         let Some(request) = visit.begin(state, Arc::new(wake)) else { return false; };
+        let ClientTx::Engine(tx, inbox) = &self.tx else {
+            request.reject(chat_policy::ChatPolicyStatus::Restricted);
+            return false;
+        };
+        tx.send(session::Queued::new(Command::ReadChatPolicy(request), inbox)).is_ok()
+    }
+
+    /// Explicit second confirmation of a current chat-filter review. This
+    /// reuses the same private scoped preference lane; generic send still
+    /// cannot admit either reads or edits.
+    pub fn try_edit_chat_policy(&self, state: &State, visit: &mut chat_policy::ChatPolicyVisit,
+        review: chat_policy::ChatPolicyReview, edit: chat_policy::ChatPolicyEdit,
+        wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(request) = visit.begin_edit(state, review, edit, Arc::new(wake)) else { return false; };
         let ClientTx::Engine(tx, inbox) = &self.tx else {
             request.reject(chat_policy::ChatPolicyStatus::Restricted);
             return false;

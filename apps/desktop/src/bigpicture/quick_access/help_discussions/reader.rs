@@ -219,12 +219,22 @@ impl View {
         Id::unique(("qam-group-reader-post", visit, self.revision, ordinal))
     }
     fn home_position(&self) -> Position { Position::new(self.action_id(Action::Back), 0.0, false) }
+    fn failure_position(&self, problem: Problem) -> Position {
+        if problem.retryable() {
+            Position::new(self.action_id(Action::Retry), 0.0, false)
+        } else {
+            self.home_position()
+        }
+    }
     pub(super) fn focus(&self) -> Id { self.home_position().focus }
     pub(super) fn discard_page(&mut self, problem: Problem) -> Option<Position> {
         if !matches!(self.status, Status::Ready(_)) { return None; }
-        self.bookmark = None; self.returning = None;
+        // A transient failure invalidates all borrowed content, not the
+        // same-authority typed navigation anchor. A revoked authorization
+        // must still retire both anchors immediately.
+        if problem.revoke() { self.bookmark = None; self.returning = None; }
         self.status = Status::Failed(problem);
-        self.bump().then(|| self.home_position())
+        self.bump().then(|| self.failure_position(problem))
     }
 
     fn begin(&mut self, read: Read) -> Option<Intent> {
@@ -261,13 +271,24 @@ impl View {
             // The old page was revoked by the next request. Only the new,
             // validated receipt can restore the old topic (or its nearest
             // stable ordinal when that topic no longer exists).
-            if let Some(row) = page.rows.iter().find(|row| row.id == bookmark.topic)
-                .or_else(|| page.rows.get(bookmark.ordinal.min(page.rows.len().saturating_sub(1)))) {
+            let exact = page.rows.iter().position(|row| row.id == bookmark.topic);
+            if let Some(index) = exact.or_else(|| {
+                (!page.rows.is_empty()).then(|| bookmark.ordinal.min(page.rows.len() - 1))
+            }) {
+                let row = &page.rows[index];
+                // Preserve the returned scroll against the host's automatic
+                // focus reveal only when the original topic is still at its
+                // original ordinal. For reordered or missing topics, reveal
+                // the actual new row instead of retaining an unrelated offset.
+                let manual = exact == Some(bookmark.ordinal) && bookmark.position.manual;
                 return Some(Position::new(self.action_id(Action::Topic(row.id)),
-                    bookmark.position.scroll, false));
+                    bookmark.position.scroll, manual));
             }
         }
-        Some(self.home_position())
+        Some(match self.status {
+            Status::Failed(problem) => self.failure_position(problem),
+            _ => self.home_position(),
+        })
     }
 
     pub(super) fn back(&mut self) -> Option<Intent> {
@@ -473,6 +494,13 @@ fn action(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, key: Action, 
     (witness,accepted && witness.is_some())
 }
 
+// Show the exact outstanding typed page, not a fabricated page receipt.
+fn pending_page_label(view: &View, rows: &mut DrawerRows<'_>) {
+    if let Some(read) = view.read.filter(|r| r.page() > 1) {
+        paragraph(rows, &format!("{} {}", t!("Page"), read.page()), false);
+    }
+}
+
 fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Option<&Page>)->(Vec<Painted>,Option<Action>) {
     let mut painted=Vec::new();
     let mut hits=Vec::new();
@@ -497,10 +525,15 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
         match (&view.status, page) {
             (Status::Idle,_)=>{
                 if view.returning.is_some() { paragraph(rows,t!("Open discussions to reload the list."),false); }
+                pending_page_label(view, rows);
                 button(rows,Action::Load,t!("Open discussions"),true);
             },
-            (Status::Waiting(_),_)=>paragraph(rows,t!("Waiting for discussion response"),false),
+            (Status::Waiting(_),_)=>{
+                pending_page_label(view, rows);
+                paragraph(rows,t!("Waiting for discussion response"),false);
+            },
             (Status::Failed(problem),_)=>{
+                pending_page_label(view, rows);
                 paragraph(rows,problem.label(),false);
                 if problem.retryable() {button(rows,Action::Retry,t!("Try again"),true);}
             }
@@ -661,12 +694,153 @@ mod tests {
         let reread=load(&mut v);
         assert_eq!(reread.read(),r.read());
         let pos=v.complete(reread,Ok(&list)).expect("fresh list receipt");
-        assert!(pos.focus==v.action_id(key) && pos.scroll==138.5 && !pos.manual);
+        assert!(pos.focus==v.action_id(key) && pos.scroll==138.5 && pos.manual,
+            "same ordinal return must suppress automatic focus reveal");
         assert!(matches!(v.status,Status::Ready(read) if read==r.read()));
         let Some(Intent::Exit(pos))=v.back() else {panic!("exit");};
         assert!(pos==origin());
         assert!(v.scope.is_none() && v.bookmark.is_none());
         assert!(v.complete(topic,Ok(&thread(topic.read()))).is_none());
+    }
+
+    fn paged_list(read: Read, total: u32, ids: &[u64]) -> Page {
+        let start = (read.page() - 1) * 15 + 1;
+        let end = start + ids.len() as u32 - 1;
+        let rows: String = ids.iter().map(|id| format!(r#"<div class="forum_topic" data-gidforumtopic="{id}">
+            <a class="forum_topic_overlay" href="{ROOT_URL}{id}/"></a>
+            <div class="forum_topic_name">Same synthetic long topic</div>
+            <div class="forum_topic_op">Anonymous sample</div><div class="forum_topic_reply_count">0</div></div>"#)).collect();
+        let html = format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="forum_paging_summary"><span id="p_pagestart">{start}</span><span id="p_pageend">{end}</span><span id="p_pagetotal">{total}</span></div>
+            <div class="forum_topics">{rows}</div>"#);
+        parse_response(read, ResponseEvidence{status:200,final_url:&read.url(),redirected:false},&html).unwrap()
+    }
+
+    fn paged_thread(read: Read, total: u32) -> Page {
+        let id = read.topic().unwrap().get();
+        let start = (read.page() - 1) * 15 + 1;
+        let end = (start + 14).min(total);
+        let long_body = "Synthetic long read-only reply. ".repeat(80);
+        let replies: String = (start..=end).map(|i| {
+            let reply = 1000 + i;
+            format!(r#"<div class="commentthread_comment" id="comment_{reply}">
+                <a class="commentthread_author_link">Sample author</a>
+                <div class="commentthread_comment_text" id="comment_content_{reply}">{long_body}</div></div>"#)
+        }).collect();
+        let html = format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="forum_op" id="forum_op_{id}"><a class="forum_op_author">Sample author</a>
+            <div class="topic" id="forum_op_topic_{id}">Synthetic thread</div>
+            <div class="content" id="forum_op_content_{id}">{long_body}</div></div>
+            <div class="commentthread_paging"><span id="p_pagestart">{start}</span><span id="p_pageend">{end}</span><span id="p_pagetotal">{total}</span></div>
+            <div class="commentthread_comments" id="sample_posts">{replies}</div>"#);
+        parse_response(read, ResponseEvidence{status:200,final_url:&read.url(),redirected:false},&html).unwrap()
+    }
+
+    fn read_intent(intent: Option<Intent>) -> Ticket {
+        let Some(Intent::Read{ticket,..})=intent else {panic!("explicit typed read");};
+        ticket
+    }
+
+    #[test]
+    fn w52_qam_discussion_page_anchor_nonfirst_long_thread_retry_and_back() {
+        let mut v=View::default();
+        let s=scope(1);
+        v.observe(Some(s),Access::Ready,origin());
+        let first=load(&mut v);
+        let first_ids: Vec<_>=(1..=15).collect();
+        let first_page=paged_list(first.read(),30,&first_ids);
+        v.complete(first,Ok(&first_page));
+        let list2=Read::list(2,s.language).unwrap();
+        let second=read_intent(v.accept(Action::Page(list2),150.0,Some(&first_page)));
+        let second_ids: Vec<_>=(16..=30).collect();
+        let second_page=paged_list(second.read(),30,&second_ids);
+        assert!(v.complete(second,Ok(&second_page)).is_some());
+        // The validated last page may not invent a third page.
+        assert!(v.accept(Action::Page(Read::list(3,s.language).unwrap()),0.0,Some(&second_page)).is_none());
+        let id=TopicId::new(29).unwrap();
+        let action=Action::Topic(id);
+        let old_focus=v.action_id(action);
+        let opening=read_intent(v.accept(action,1234.5,Some(&second_page)));
+        let thread1=paged_thread(opening.read(),17);
+        assert!(v.complete(opening,Ok(&thread1)).is_some());
+        let thread2=Read::thread(id,2,s.language).unwrap();
+        let loading=read_intent(v.accept(Action::Page(thread2),2310.0,Some(&thread1)));
+        assert_eq!(v.complete(loading,Err(Problem::TimedOut)).unwrap().focus,v.action_id(Action::Retry));
+        let retry=read_intent(v.accept(Action::Retry,0.0,None));
+        assert_eq!(retry.read(),thread2);
+        assert_ne!(retry.attempt(),loading.attempt());
+        assert!(v.complete(loading,Ok(&paged_thread(thread2,17))).is_none());
+        assert!(v.complete(retry,Ok(&paged_thread(thread2,17))).is_some());
+        // A transient loss after delivery still preserves only the anchor.
+        assert!(v.discard_page(Problem::TimedOut).is_some());
+        let Some(Intent::Restore(pos))=v.back() else {panic!("local Back from interrupted topic");};
+        assert_eq!(pos.focus,v.action_id(Action::Load));
+        assert!(matches!(v.status,Status::Idle));
+        assert_eq!(v.read,Some(list2));
+        let returned=load(&mut v);
+        assert_eq!(returned.read(),list2);
+        assert!(v.complete(retry,Ok(&paged_thread(thread2,17))).is_none());
+        assert!(v.complete(returned,Err(Problem::TimedOut)).is_some());
+        let final_retry=read_intent(v.accept(Action::Retry,0.0,None));
+        assert_eq!(final_retry.read(),list2);
+        let pos=v.complete(final_retry,Ok(&second_page)).unwrap();
+        assert_eq!(pos.focus,v.action_id(action));
+        assert_ne!(pos.focus,old_focus,"fresh action identity");
+        assert_eq!(pos.scroll,1234.5);
+        assert!(pos.manual);
+        let mut section=SectionState::default();
+        pos.apply(&mut section);
+        assert_eq!(section.steam_manual_row,Some(pos.focus));
+        assert_eq!(section.scroll.pos,1234.5);
+        assert_eq!(section.scroll.target,1234.5);
+    }
+
+    #[test]
+    fn w52_qam_discussion_page_anchor_reordered_or_removed_reveals_actual_row() {
+        let mut v=View::default();
+        v.observe(Some(scope(1)),Access::Ready,origin());
+        let first=load(&mut v);
+        let list=paged_list(first.read(),3,&[40,42,43]);
+        v.complete(first,Ok(&list));
+        let key=Action::Topic(TopicId::new(42).unwrap());
+        let _=read_intent(v.accept(key,444.0,Some(&list)));
+        assert!(matches!(v.back(),Some(Intent::Restore(_)))); // B while loading
+        let reread=load(&mut v);
+        let reordered=paged_list(reread.read(),3,&[42,40,43]);
+        let pos=v.complete(reread,Ok(&reordered)).unwrap();
+        assert_eq!(pos.focus,v.action_id(key));
+        assert!(!pos.manual,"moved row must reveal its actual new geometry");
+        let _=read_intent(v.accept(key,444.0,Some(&reordered)));
+        assert!(matches!(v.back(),Some(Intent::Restore(_))));
+        let reread=load(&mut v);
+        let removed=paged_list(reread.read(),2,&[55,56]);
+        let pos=v.complete(reread,Ok(&removed)).unwrap();
+        assert_eq!(pos.focus,v.action_id(Action::Topic(TopicId::new(55).unwrap())));
+        assert!(!pos.manual);
+    }
+
+    #[test]
+    fn w52_qam_discussion_page_anchor_source_cap_and_revoke() {
+        let s=scope(1);
+        let last=Read::list(client::hub::big_picture_topics::MAX_PAGE,s.language).unwrap();
+        let ids: Vec<_>=(1486..=1500).collect();
+        let cap=paged_list(last,1501,&ids);
+        assert!(valid_page(last,&cap));
+        assert!(next_read(last).is_none());
+        let Page::Topics(cap)=cap else {panic!("bounded list");};
+        assert!(cap.has_more && cap.next.is_none());
+        let mut v=View::default();
+        v.observe(Some(s),Access::Ready,origin());
+        let first=load(&mut v);
+        let list=page(first.read(),"Synthetic");
+        v.complete(first,Ok(&list));
+        let key=Action::Topic(TopicId::new(42).unwrap());
+        let opening=read_intent(v.accept(key,500.0,Some(&list)));
+        v.complete(opening,Ok(&thread(opening.read())));
+        assert!(v.discard_page(Problem::Denied).is_some());
+        assert!(v.bookmark.is_none() && v.returning.is_none());
+        assert!(v.accept(Action::Retry,0.0,None).is_none());
+        assert!(matches!(v.back(),Some(Intent::Exit(_))));
     }
 
     #[test]

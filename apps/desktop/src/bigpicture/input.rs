@@ -814,9 +814,11 @@ pub enum PadEvent {
     Press(Press),
     /// Independent physical Guide+View on the previously presented public ROOT Accessibility page.
     ReaderViewChord(ReaderViewTicket),
-    /// Horizontal SDL navigation still becomes the ordinary Move at routing,
-    /// but ROOT FPS editing gets only the proof carried by this exact event.
-    QamFpsMove(Dir, QamFpsMoveReceipt),
+    /// The ordinary Move plus this producer's fresh/repeat evidence. ROOT crop
+    /// uses it only for a focused edit; horizontal FPS proof keeps its scope.
+    NavigationMove {
+        dir: Dir, source: u32, repeated: bool, fps: Option<QamFpsMoveReceipt>,
+    },
     /// Native replay chord stamped at the actual physical reader's enqueue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Replay(super::ReplayQueueStamp),
@@ -1724,7 +1726,7 @@ fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
     raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
     let old = inbox.packet(raw.tick);
     let (tx, rx) = mpsc::channel();
-    tx.send(PadEvent::QamFpsMove(Dir::Right, old)).unwrap();
+    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(old) }).unwrap();
 
     // The old Move is still queued. New scope receives a real fresh edge
     // *after* the UI's collection of the old event. Sending it cannot make
@@ -1736,9 +1738,9 @@ fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
     raw.observe(&sample(0), &mut generation, true, inbox.scope);
     raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
     let fresh = inbox.packet(raw.tick);
-    tx.send(PadEvent::QamFpsMove(Dir::Right, fresh)).unwrap();
+    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(fresh) }).unwrap();
     assert!(inbox.take((rail, 11), Dir::Right).is_none());
-    let PadEvent::QamFpsMove(Dir::Right, old) = drained else { panic!() };
+    let PadEvent::NavigationMove { dir: Dir::Right, fps: Some(old), .. } = drained else { panic!() };
     inbox.receive(Some(old));
     assert!(inbox.take((rail, 11), Dir::Right).is_none());
 
@@ -1748,7 +1750,7 @@ fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
     // fresh event, rather than require another physical release.
     inbox.paint(Some((rail, 12)));
     inbox.begin_drain(false);
-    let PadEvent::QamFpsMove(Dir::Right, fresh) = rx.try_recv().unwrap() else { panic!() };
+    let PadEvent::NavigationMove { dir: Dir::Right, fps: Some(fresh), .. } = rx.try_recv().unwrap() else { panic!() };
     inbox.receive(Some(fresh));
     let first = inbox.take((rail, 12), Dir::Right).unwrap();
     assert!(first.fresh);
@@ -2974,7 +2976,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
             }
         }
-        let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>| {
+        let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>, movement: Option<(u32, bool)>| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let e = match e {
                 PadEvent::Press(Press::SaveClip) => {
@@ -2987,14 +2989,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ReaderViewChord(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
-                let e = if let PadEvent::Press(Press::Move(dir @ (Dir::Left | Dir::Right))) = &e
-                    && let Some(input) = &fps_pad_input
-                {
-                    // The sender must NOT write the consumable proof. A later
-                    // edge can be sent after ROOT has drained an old Move.
-                    // Carry exactly this event's ticket through the channel.
-                    let receipt = input.lock().packet(fps_tick);
-                    PadEvent::QamFpsMove(*dir, receipt)
+                let e = if let (PadEvent::Press(Press::Move(dir)), Some((source, repeated))) = (&e, movement) {
+                    // A later edge may arrive before ROOT consumes this one.
+                    // Carry the exact event's evidence through the channel.
+                    let fps = fps_pad_input.as_ref()
+                        .filter(|_| matches!(dir, Dir::Left | Dir::Right))
+                        .map(|input| input.lock().packet(fps_tick));
+                    PadEvent::NavigationMove { dir: *dir, source, repeated, fps }
                 } else { e };
                 let e = if let Some((epoch, _, _)) = &quicktest_batch
                     && !matches!(e, PadEvent::Connected(_))
@@ -3035,7 +3036,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             ok
         };
-        let send = |e| send_event(e, None);
+        let send = |e| send_event(e, None, None);
         if std::mem::take(&mut revoked_osk_x) && !send(PadEvent::CancelOskXHold) { return; }
         if let Some(revoked) = revoked_force_quit.take() {
             if !send(PadEvent::ForceQuitWitness(revoked)) { return; }
@@ -3297,9 +3298,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         for (&source, state) in held.iter_mut() {
             let physical_tick = state.fps_raw.tick;
             if let Some(tick) = &mut state.fps_raw.tick { tick.fresh = false; }
+            let scheduled = state.next;
             for dir in state.due(now, first, repeat) {
                 let fps_tick = physical_tick.filter(|tick| exclusive_fps_source && tick.hold.dir == dir);
-                if !send_event(PadEvent::Press(Press::Move(dir)), fps_tick) {
+                let index = match dir { Dir::Up => 0, Dir::Down => 1, Dir::Left => 2, Dir::Right => 3 };
+                if !send_event(PadEvent::Press(Press::Move(dir)), fps_tick,
+                    Some((source, scheduled[index].is_some()))) {
                     return;
                 }
             }
