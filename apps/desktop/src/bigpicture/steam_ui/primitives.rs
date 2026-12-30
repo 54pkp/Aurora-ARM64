@@ -5404,6 +5404,7 @@ mod tests {
 
         struct PhaseLoader {
             phase: AtomicU8,
+            texture: SizedTexture,
             calls: Mutex<Vec<String>>,
         }
         impl TextureLoader for PhaseLoader {
@@ -5413,7 +5414,7 @@ mod tests {
                 match self.phase.load(Ordering::Relaxed) {
                     PENDING => Ok(TexturePoll::Pending { size: None }),
                     READY => Ok(TexturePoll::Ready {
-                        texture: SizedTexture::new(egui::TextureId::User(501), vec2(300.0, 450.0)),
+                        texture: self.texture,
                     }),
                     _ => Err(LoadError::Loading("HTTP 404 Not Found".into())),
                 }
@@ -5425,7 +5426,17 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut textures = FrameTextures::default();
+        // Keep real synthetic pixels resident even in the cold and Missing frames:
+        // a cache hit alone then cannot satisfy an assertion about visible paint.
+        let size = [30, 45];
+        let cover_color = Color32::from_rgb(211, 73, 19);
+        let handle = ctx.load_texture(
+            "re8-synthetic-cover", egui::ColorImage::filled(size, cover_color),
+            egui::TextureOptions::LINEAR,
+        );
+        let cover_id = handle.id();
         let loader = Arc::new(PhaseLoader {
+            texture: SizedTexture::new(cover_id, vec2(size[0] as f32, size[1] as f32)),
             phase: AtomicU8::new(PENDING),
             calls: Mutex::new(Vec::new()),
         });
@@ -5440,18 +5451,25 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == title_marker))
         };
-        let has_tex = |shapes: &[egui::epaint::ClippedShape], id: egui::TextureId| {
-            flatten_clipped_shapes(shapes).iter().any(|s| match s {
-                egui::Shape::Mesh(m) => m.texture_id == id,
-                egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id),
-                _ => false,
-            })
+        let cover_alpha = |shapes: &[egui::epaint::ClippedShape]| {
+            flatten_clipped_shapes(shapes).into_iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == cover_id) => Some(r.fill.a()),
+                egui::Shape::Mesh(m) if m.texture_id == cover_id => m.vertices.iter().map(|v| v.color.a()).max(),
+                _ => None,
+            }).max()
         };
+        let has_matte = |shapes: &[egui::epaint::ClippedShape]| {
+            flatten_clipped_shapes(shapes).into_iter().any(|shape| matches!(shape,
+                egui::Shape::Rect(r) if r.brush.is_none() && r.fill == SpPalette::GREYNEUTRAL_6
+                    && r.rect.contains(resting.center())))
+        };
+        let has_tex = |shapes: &[egui::epaint::ClippedShape]| cover_alpha(shapes).is_some();
 
         let root_a = std::env::temp_dir().join("w112-steam-a");
         let root_b = std::env::temp_dir().join("w112-steam-b");
         let source = super::super::library::gap15::card_art_source;
         let english_a = source(Some(&root_a), "english");
+        let clock = std::cell::Cell::new(0.0);
         let run_scoped = |textures: &mut FrameTextures, account: u32, glow: f32, urls: &[&str], pending: bool, origin: Id, kind| {
             let hit = Hit { focused: glow > 0.5, glow, activated: false, response: None };
             let meta = CapsuleCoverMeta {
@@ -5461,7 +5479,9 @@ mod tests {
                 request_size: resting.size(),
                 upstream_pending: if pending { CardArtProbe::Pending(origin) } else { CardArtProbe::Checked(origin) },
             };
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let time = clock.get();
+            clock.set(time + 1.0 / 60.0);
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() }, |ui| {
                 sp_capsule_card_with_meta(
                     ui,
                     resting,
@@ -5483,7 +5503,22 @@ mod tests {
                     },
                 );
             });
-            textures.finish(&mut out);
+            textures.with_frame(&mut out, |frame, output| {
+                let image = frame.image(cover_id).expect("managed cover uploaded to this renderer");
+                assert_eq!(image.size, size);
+                assert_eq!(image.pixels[(size[1] / 2) * size[0] + size[0] / 2], cover_color);
+                // Rounded Image::paint_at supplies a Rect brush. Check the submitted
+                // geometry too: the correct ID must draw actual ink at this card.
+                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                let submitted = meshes.iter().filter_map(|prim| match &prim.primitive {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == cover_id
+                        && !m.indices.is_empty() && prim.clip_rect.contains(resting.center())
+                        && m.calc_bounds().contains(resting.center()) => m.vertices.iter().map(|v| v.color.a()).max(),
+                    _ => None,
+                }).max();
+                assert_eq!(cover_alpha(&output.shapes), submitted, "cover paint must reach the clipped mesh");
+                assert_ne!(submitted, Some(0), "transparent geometry is not a resident cover");
+            });
             out.shapes
         };
 
@@ -5494,19 +5529,21 @@ mod tests {
         // Frame 1: Cold Pending -> dark matte ONLY (0 title glyphs, 0 texture).
         let f1 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(!has_title(&f1), "cold Pending must paint 0 title glyphs");
-        assert!(!has_tex(&f1, egui::TextureId::User(501)));
+        assert!(has_matte(&f1) && !has_tex(&f1));
 
         // Frame 2: Cold upstream Lookup::Pending (empty urls + upstream_pending=true) -> 0 title glyphs.
         let f2 = run_card(&mut textures, 7, 0.0, &[], true);
         assert!(!has_title(&f2), "cold upstream Lookup::Pending must paint 0 title glyphs");
+
+        assert!(has_matte(&f2) && !has_tex(&f2));
 
         // Frame 3: Ready unfocused (glow=0.0) & Frame 4: Ready focused (glow=1.0) -> SAME #sir-fit= URI!
         loader.phase.store(READY, Ordering::Relaxed);
         loader.calls.lock().unwrap().clear();
         let f3 = run_card(&mut textures, 7, 0.0, &[url], false);
         let f4 = run_card(&mut textures, 7, 1.0, &[url], false);
-        assert!(!has_tex(&f3, egui::TextureId::User(501)) && !has_title(&f3), "cold Ready starts on the already-painted matte");
-        assert!(has_tex(&f4, egui::TextureId::User(501)) && !has_title(&f4));
+        assert!(!has_tex(&f3) && !has_title(&f3), "cold Ready starts on the already-painted matte");
+        assert!(has_tex(&f4) && !has_title(&f4));
         {
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.len(), 2);
@@ -5514,23 +5551,40 @@ mod tests {
             assert_eq!(w::parse_sized(&calls[0]), Some((url, true, 256, 384)));
         }
 
-        // Frame 5: Transient return to Pending (or upstream Lookup::Pending) RETAINS resident User(501)!
+        // One 60 Hz frame into the 150 ms cold fade, the matte still dominates.
+        // Seeing a little ink is not enough to promote this cover to full opacity.
+        assert!(matches!(cover_alpha(&f4), Some(1..=127)));
+        loader.phase.store(PENDING, Ordering::Relaxed);
+        let early = run_card(&mut textures, 7, 1.0, &[url], false);
+        assert!(has_matte(&early) && !has_tex(&early) && !has_title(&early));
+
+        // Restart on the matte and actually paint a settled Ready frame before
+        // testing resident retention. Advancing the clock alone is not a paint.
+        loader.phase.store(READY, Ordering::Relaxed);
+        let restart = run_card(&mut textures, 7, 1.0, &[url], false);
+        assert!(has_matte(&restart) && !has_tex(&restart) && !has_title(&restart));
+        clock.set(clock.get() + 0.2);
+        let settled = run_card(&mut textures, 7, 1.0, &[url], false);
+        assert_eq!(cover_alpha(&settled), Some(255));
+        assert!(!has_title(&settled));
+
+        // Frame 5: both texture and upstream Pending must keep that settled image.
         loader.phase.store(PENDING, Ordering::Relaxed);
         let f5a = run_card(&mut textures, 7, 1.0, &[url], false);
         let f5b = run_card(&mut textures, 7, 1.0, &[], true);
-        assert!(has_tex(&f5a, egui::TextureId::User(501)) && !has_title(&f5a), "TexturePoll::Pending must retain resident cover");
-        assert!(has_tex(&f5b, egui::TextureId::User(501)) && !has_title(&f5b), "Lookup::Pending must retain resident cover");
+        assert!(cover_alpha(&f5a) == Some(255) && !has_title(&f5a), "TexturePoll::Pending must retain resident cover");
+        assert!(cover_alpha(&f5b) == Some(255) && !has_title(&f5b), "Lookup::Pending must retain resident cover");
 
         // Same-source Header may retain the Portrait during a dual-aspect switch.
         let header = run_scoped(&mut textures, 7, 1.0, &[], true, english_a, CapsuleCoverKind::Header);
-        assert!(has_tex(&header, egui::TextureId::User(501)) && !has_title(&header));
+        assert!(has_tex(&header) && !has_title(&header));
         // An empty upstream lookup cannot be identified by URL. Isolate both the
         // exact Portrait and fallback Header paths, for both pending stages.
         for origin in [source(Some(&root_a), "schinese"), source(Some(&root_b), "english"), source(None, "english")] {
             for kind in [CapsuleCoverKind::Portrait, CapsuleCoverKind::Header] {
                 for (urls, pending) in [(&[][..], true), (&[url][..], false)] {
                     let cold = run_scoped(&mut textures, 7, 1.0, urls, pending, origin, kind);
-                    assert!(!has_tex(&cold, egui::TextureId::User(501)), "another source's resident art leaked");
+                    assert!(!has_tex(&cold), "another source's resident art leaked");
                     assert!(!has_title(&cold), "cold Loading must stay matte, even after a source switch");
                 }
             }
@@ -5540,30 +5594,37 @@ mod tests {
         let missing_b = run_scoped(&mut textures, 7, 1.0, &[url], false, source(Some(&root_b), "english"), CapsuleCoverKind::Portrait);
         assert!(has_title(&missing_b));
         loader.phase.store(PENDING, Ordering::Relaxed);
-        assert!(has_tex(&run_card(&mut textures, 7, 1.0, &[], true), egui::TextureId::User(501)));
+        assert!(has_tex(&run_card(&mut textures, 7, 1.0, &[], true)));
 
         // Frame 6: Different account (account=8) MUST NOT inherit account 7's resident cover!
         let f6 = run_card(&mut textures, 8, 0.0, &[url], false);
-        assert!(!has_tex(&f6, egui::TextureId::User(501)), "resident retention must be account-scoped");
+        assert!(!has_tex(&f6), "resident retention must be account-scoped");
         assert!(!has_title(&f6), "account 8 cold Pending still paints dark matte only");
 
         // Frame 7: Permanent HTTP 404 (CoverStatus::Missing) paints title fallback cleanly!
         loader.phase.store(MISSING, Ordering::Relaxed);
         let pending_missing=run_card(&mut textures, 7,0.0,&[url],true);
-        assert!(has_tex(&pending_missing,egui::TextureId::User(501))&&!has_title(&pending_missing),
+        assert!(has_tex(&pending_missing)&&!has_title(&pending_missing),
             "a failed first candidate cannot retire the live thumbnail while the app probe is pending");
         let f7 = run_card(&mut textures, 7, 0.0, &[url], false);
         assert!(has_title(&f7), "CoverStatus::Missing must paint title-text fallback");
-        assert!(!has_tex(&f7, egui::TextureId::User(501)));
+        assert!(!has_tex(&f7));
 
         // Frame 8: forget_all_images() invalidates resident cache cleanly.
         loader.phase.store(READY, Ordering::Relaxed);
-        let _ = run_card(&mut textures, 7, 0.0, &[url], false);
+        let before_forget = run_card(&mut textures, 7, 0.0, &[url], false);
+        assert!(has_tex(&before_forget) && !has_title(&before_forget));
         ctx.forget_all_images();
         loader.phase.store(PENDING, Ordering::Relaxed);
         let f8 = run_card(&mut textures, 7, 0.0, &[url], false);
-        assert!(!has_tex(&f8, egui::TextureId::User(501)), "forget_all_images must clear resident cover cache");
+        assert!(!has_tex(&f8), "forget_all_images must clear resident cover cache");
         assert!(!has_title(&f8));
+        assert!(has_matte(&f8));
+
+        drop(handle);
+        let mut released = ctx.run_ui(egui::RawInput { time: Some(clock.get()), ..Default::default() }, |_| {});
+        textures.finish(&mut released);
+        assert!(textures.image(cover_id).is_none(), "renderer must consume the managed cover free");
     }
 
     #[test]
