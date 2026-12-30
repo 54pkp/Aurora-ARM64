@@ -1833,7 +1833,10 @@ fn draw_overview_quick(
                 // No edit/enable action here. Distinguish this exact CTA
                 // from all ordinary global Settings navigation.
                 let witness=GyroOverviewWitness{frame:ui.ctx().cumulative_frame_nr(),choice:row,proof};
-                ui.ctx().data_mut(|d|d.insert_temp(id.with(ui.ctx().viewport_id()),witness));
+                // Context::data_mut already holds the Context write lock.
+                // Snapshot the viewport key before taking it, as with the test CTA.
+                let key=id.with(ui.ctx().viewport_id());
+                ui.ctx().data_mut(|d|d.insert_temp(key,witness));
                 intent.get_or_insert(Action::OpenOdinGameSettings(proof));
             }
         }
@@ -2733,6 +2736,12 @@ mod tests {
                     let hit=ui.ctx().read_response(target).unwrap();
                     assert!(view.contains_rect(hit.rect));
                     pos=Some(hit.rect.center());
+                    if actual==Some(A::OpenOdinGameSettings(fresh)) {
+                        // The real current touch release must publish the
+                        // same viewport/frame/rect witness exactly once.
+                        assert!(take_odin_game_settings_witness(ui,id,hit.rect,fresh));
+                        assert!(!take_odin_game_settings_witness(ui,id,hit.rect,fresh));
+                    }
                 }
             });
             out.textures_delta.clear();
