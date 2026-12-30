@@ -2937,12 +2937,13 @@ mod tests {
     #[test]
     fn w43_refresh_fallback_reveals_without_retargeting_old_a() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
         let mut bp = BigPicture::default();
         let gone = post_row_id(7, 42, 20);
         let target = resolve_post_focus(7, 42, &[30, 10], Some((7, 42, 20, Some(30)))).unwrap();
         let row = Rect::from_min_size(pos2(16.0, 30.0), vec2(288.0, 52.0));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.current = Some(gone);
             bp.focus.begin(ui, None, true);
             reveal_news_anchor(&mut bp, target);
@@ -2954,6 +2955,7 @@ mod tests {
             assert!(!news_row_fully_visible(row, clipped));
             assert!(!news_row_fully_visible(Rect::NOTHING, screen));
         });
+        textures.finish(&mut out);
     }
 
     #[test]
