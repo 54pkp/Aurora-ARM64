@@ -549,9 +549,6 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
             rows.push(info(&t!("Check pending saves: App {id}", id = id), reason));
         }
     }
-    let game = |id, action| {
-        game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action, None))
-    };
     for (&id, &turn) in &receipts.conflicts {
         let has_unique_install = local.is_none_or(|local|
             crate::offline_ui::cloud_review_install(state, local, id).is_some());
@@ -568,7 +565,9 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     let mut browse = s.backup_apps;
     browse.extend(receipts.conflicts.keys().copied());
     if let Some((id, _, _, _)) = receipts.last { browse.insert(id); }
-    for id in browse { rows.push(game(id, GameAction::Browse)); }
+    for id in browse {
+        rows.push(browse_row(state, local, id, || game_action(&visit, id, GameAction::Browse, None)));
+    }
     rows
 }
 
@@ -753,6 +752,83 @@ fn game_row(online: bool, busy: bool, id: model::AppId, action: GameAction, make
         GameAction::Browse => format!("cloud-{key}-{id}"),
     };
     action_row(&key, icon, &label, make_action())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowseEntryBlock {
+    NotInstalled,
+    MultipleCopies,
+    Unverified,
+    Unavailable,
+}
+
+impl BrowseEntryBlock {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotInstalled => t!("Not installed"),
+            Self::MultipleCopies => t!("Multiple installations"),
+            Self::Unverified => t!("Not yet verified"),
+            Self::Unavailable => t!("Cloud action unavailable"),
+        }
+    }
+}
+
+/// Shared read-only entry predicate for both Browse row painting and activation.
+/// Only a unique, fully scanned installed copy of an owned Cloud game may open
+/// per-game properties from the account-wide overview.
+fn browse_install_entry(
+    state: &State,
+    local: Option<&local::LocalState>,
+    id: AppId,
+) -> Result<std::path::PathBuf, BrowseEntryBlock> {
+    if id == 0 || crate::offline_ui::session_owner(state).is_none() {
+        return Err(BrowseEntryBlock::Unavailable);
+    }
+    let Some(apps) = state.apps.as_ref() else {
+        return Err(BrowseEntryBlock::Unverified);
+    };
+    if !apps.get(&id).is_some_and(|a| a.app_id == id && a.cloud.is_some()) {
+        return Err(BrowseEntryBlock::Unavailable);
+    }
+    let Some(local) = local else {
+        return Err(BrowseEntryBlock::Unverified);
+    };
+    if let Some(dir) = crate::offline_ui::cloud_review_install(state, local, id) {
+        return Ok(dir);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let games = {
+        if !local.incomplete_scans.is_empty() {
+            return Err(BrowseEntryBlock::Unverified);
+        }
+        &local.installations
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let games = &local.games;
+    let mut copies = games.iter().filter(|g| g.app_id == id);
+    let Some(game) = copies.next() else {
+        return Err(BrowseEntryBlock::NotInstalled);
+    };
+    if copies.next().is_some() {
+        return Err(BrowseEntryBlock::MultipleCopies);
+    }
+    if game.state != model::InstallState::Installed || game.install_dir.as_os_str().is_empty() {
+        return Err(BrowseEntryBlock::Unverified);
+    }
+    Err(BrowseEntryBlock::Unavailable)
+}
+
+fn browse_row(
+    state: &State,
+    local: Option<&local::LocalState>,
+    id: AppId,
+    make_action: impl FnOnce() -> Act,
+) -> Row {
+    let label = t!("Cloud files and backups: App {id}", id = id);
+    match browse_install_entry(state, local, id) {
+        Ok(_) => game_row(true, false, id, GameAction::Browse, make_action),
+        Err(block) => info(&label, block.reason()),
+    }
 }
 
 #[derive(Clone)]
@@ -1060,17 +1136,25 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction, check: Option<Check
         if matches!(action, GameAction::Check(_)) && !check.is_some_and(|shown| shown.page.current(bp, f, ctx)) {
             unavailable(f); return;
         }
-        let Some(dir) = crate::offline_ui::cloud_review_install(&f.app.state, &f.app.local, id)
-            else { unavailable(f); return };
         // Browse delegates to the existing per-game UI. It never means "restore"
         // or "sync now"; changes still use the existing game's explicit controls.
         if let GameAction::Browse = action {
-            // Library's props:ID route opens General > Steam Cloud, where
-            // the native file list and verified per-game rollback UI live.
-            bp.embedded = None; // A previously closed properties window must reopen.
-            bp.open(Page::Embedded("library".into(), Some(format!("props:{id}"))), f.now);
+            match browse_install_entry(&f.app.state, Some(&f.app.local), id) {
+                Ok(_) => {
+                    // Library's props:ID route opens General > Steam Cloud, where
+                    // the native file list and verified per-game rollback UI live.
+                    bp.embedded = None; // A previously closed properties window must reopen.
+                    bp.open(Page::Embedded("library".into(), Some(format!("props:{id}"))), f.now);
+                }
+                Err(block) => {
+                    f.actions.push(extensions::Action::Toast(block.reason().into()));
+                    ctx.request_repaint();
+                }
+            }
             return
         }
+        let Some(dir) = crate::offline_ui::cloud_review_install(&f.app.state, &f.app.local, id)
+            else { unavailable(f); return };
         // The actor may have disconnected since the row was painted. Local
         // backup browsing above does not require an online transfer permit.
         if !visit.view.snapshot().is_some_and(|s| s.owner == visit.owner.id && s.online && !s.active.contains(&id))
@@ -1510,6 +1594,165 @@ mod tests {
         }
         assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
         assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
+    }
+
+    #[test]
+    fn w53_cloud_browse_only_targets_verified_installed_copy() {
+        let id = 41;
+        let mut state = online_state(7, 8);
+        let mut app = model::OwnedApp { app_id: id, name: "Synthetic Cloud Title".into(), ..Default::default() };
+        app.cloud = Some(Default::default());
+        state.apps = Some([(id, app)].into());
+        let mut page = Receipts::default();
+
+        // Form a valid recent receipt for game A in the current login so A enters the browse set.
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: id });
+        apply(&mut page, &mut state, Event::CloudReport {
+            held_launch: None,
+            report: model::CloudReport { app_id: id, finished: 100, uploaded: 1, ..Default::default() },
+        });
+        assert_eq!(page.last.map(|(app_id, _, _, _)| app_id), Some(id));
+
+        let label = t!("Cloud files and backups: App {id}", id = id);
+        let make_copy = |library: &str, dir: &str, install_state| model::InstalledGame {
+            app_id: id,
+            name: "Synthetic Cloud Title".into(),
+            install_dir: dir.into(),
+            library: library.into(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: install_state,
+        };
+
+        // 1. Uninstalled / missing from local list: non-interactive info row, no action built.
+        let mut local = local::LocalState::default();
+        assert_eq!(browse_install_entry(&state, Some(&local), id), Err(BrowseEntryBlock::NotInstalled));
+        assert_eq!(crate::offline_ui::cloud_review_install(&state, &local, id), None);
+        assert!(matches!(
+            browse_row(&state, Some(&local), id, || panic!("uninstalled browse must not construct an action")),
+            Row::Info { label: row_label, value } if row_label == label && value == t!("Not installed")
+        ));
+
+        // 2. Unverified local state (None, incomplete scan on Linux ARM64, or non-installed/empty path).
+        assert_eq!(browse_install_entry(&state, None, id), Err(BrowseEntryBlock::Unverified));
+        assert!(matches!(
+            browse_row(&state, None, id, || panic!("missing local state must not construct an action")),
+            Row::Info { label: row_label, value } if row_label == label && value == t!("Not yet verified")
+        ));
+        let partial = make_copy("fixture/vol-a", "fixture/vol-a/game", model::InstallState::Downloading);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        local.installations.push(partial.clone());
+        local.games.push(partial);
+        assert_eq!(browse_install_entry(&state, Some(&local), id), Err(BrowseEntryBlock::Unverified));
+        assert_eq!(crate::offline_ui::cloud_review_install(&state, &local, id), None);
+        assert!(matches!(
+            browse_row(&state, Some(&local), id, || panic!("non-installed state must not construct an action")),
+            Row::Info { label: row_label, value } if row_label == label && value == t!("Not yet verified")
+        ));
+
+        // Linux ARM64: incomplete library scan blocks Browse even if one copy is present.
+        let copy_a = make_copy("fixture/vol-a", "fixture/vol-a/game", model::InstallState::Installed);
+        local.games = vec![copy_a.clone()];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            local.installations = vec![copy_a.clone()];
+            local.incomplete_scans.push("fixture/vol-sd".into());
+            assert_eq!(browse_install_entry(&state, Some(&local), id), Err(BrowseEntryBlock::Unverified));
+            assert_eq!(crate::offline_ui::cloud_review_install(&state, &local, id), None);
+            assert!(matches!(
+                browse_row(&state, Some(&local), id, || panic!("incomplete scan must not construct an action")),
+                Row::Info { label: row_label, value } if row_label == label && value == t!("Not yet verified")
+            ));
+            local.incomplete_scans.clear();
+        }
+
+        // 3. Two installed copies (e.g. Internal + SD card): non-interactive info row, no action built.
+        let copy_b = make_copy("fixture/vol-b", "fixture/vol-b/game", model::InstallState::Installed);
+        local.games = vec![copy_a.clone(), copy_b.clone()];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            local.installations = vec![copy_a.clone(), copy_b.clone()];
+        }
+        assert_eq!(browse_install_entry(&state, Some(&local), id), Err(BrowseEntryBlock::MultipleCopies));
+        assert_eq!(crate::offline_ui::cloud_review_install(&state, &local, id), None);
+        assert!(matches!(
+            browse_row(&state, Some(&local), id, || panic!("multiple copies must not construct an action")),
+            Row::Info { label: row_label, value } if row_label == label && value == t!("Multiple installations")
+        ));
+
+        // 4. Single unique verified installed copy: interactive folder row, also preserved offline.
+        local.games = vec![copy_a.clone()];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            local.installations = vec![copy_a.clone()];
+        }
+        assert_eq!(browse_install_entry(&state, Some(&local), id), Ok(copy_a.install_dir.clone()));
+        assert_eq!(crate::offline_ui::cloud_review_install(&state, &local, id), Some(copy_a.install_dir.clone()));
+        assert!(matches!(
+            browse_row(&state, Some(&local), id, || act(|_, _, _| {})),
+            Row::Button { key, icon, label: row_label, .. }
+                if key == "cloud-browse-41" && icon == ui::icons::FOLDER && row_label == label
+        ));
+
+        // Offline local backup navigation stays available for a verified installed copy.
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(browse_install_entry(&state, Some(&local), id), Ok(copy_a.install_dir.clone()));
+        assert!(matches!(
+            browse_row(&state, Some(&local), id, || act(|_, _, _| {})),
+            Row::Button { key, icon, .. } if key == "cloud-browse-41" && icon == ui::icons::FOLDER
+        ));
+
+        // Invalid app / unowned app remains unavailable.
+        assert_eq!(browse_install_entry(&state, Some(&local), 0), Err(BrowseEntryBlock::Unavailable));
+        assert_eq!(browse_install_entry(&state, Some(&local), 99), Err(BrowseEntryBlock::Unavailable));
+
+        // Localized non-interactive reason check (zh-CN and fr).
+        let empty_local = local::LocalState::default();
+        let mut dup_local = local::LocalState::default();
+        dup_local.games = vec![copy_a.clone(), copy_b.clone()];
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            dup_local.installations = vec![copy_a, copy_b];
+        }
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert!(matches!(
+                browse_row(&state, Some(&empty_local), id, || panic!("no action")),
+                Row::Info { value, .. } if value == "未安装"
+            ));
+            assert!(matches!(
+                browse_row(&state, Some(&dup_local), id, || panic!("no action")),
+                Row::Info { value, .. } if value == "检测到多个安装副本"
+            ));
+            assert!(matches!(
+                browse_row(&state, None, id, || panic!("no action")),
+                Row::Info { value, .. } if value == "尚未验证"
+            ));
+            assert!(matches!(
+                browse_row(&state, Some(&empty_local), 99, || panic!("no action")),
+                Row::Info { value, .. } if value == "云存档操作不可用"
+            ));
+        });
+        crate::builtin::with_language(i18n::Lang::French, || {
+            assert!(matches!(
+                browse_row(&state, Some(&empty_local), id, || panic!("no action")),
+                Row::Info { value, .. } if value == "Non installé"
+            ));
+            assert!(matches!(
+                browse_row(&state, Some(&dup_local), id, || panic!("no action")),
+                Row::Info { value, .. } if value == "Plusieurs installations détectées"
+            ));
+            assert!(matches!(
+                browse_row(&state, None, id, || panic!("no action")),
+                Row::Info { value, .. } if value == "Pas encore vérifié"
+            ));
+            assert!(matches!(
+                browse_row(&state, Some(&empty_local), 99, || panic!("no action")),
+                Row::Info { value, .. } if value == "Action Steam Cloud indisponible"
+            ));
+        });
     }
 
     #[test]
