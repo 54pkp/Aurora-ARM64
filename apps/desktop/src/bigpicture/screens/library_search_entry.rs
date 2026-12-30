@@ -1904,9 +1904,16 @@ struct SearchCardPaint {
 }
 
 impl SearchCardPaint {
+    fn same_next_visit(&self,next:&Self)->bool {
+        self.frame.checked_add(1)==Some(next.frame)&&self.visit==next.visit&&self.tab==next.tab
+    }
+
+    fn viewport_changed(&self,next:&Self)->bool {
+        self.same_next_visit(next)&&(self.clip!=next.clip||self.scale!=next.scale)
+    }
+
     fn continuous_with(&self, next: &Self) -> bool {
-        self.frame.checked_add(1) == Some(next.frame) && self.visit == next.visit
-            && self.tab == next.tab && self.clip == next.clip && self.scale == next.scale
+        self.same_next_visit(next)&&self.clip==next.clip&&self.scale==next.scale
     }
 
     fn shown(&self, anchor: impl Into<SearchActionAnchor>, rect: Rect) -> Option<PaintedCard> {
@@ -1920,6 +1927,7 @@ struct SearchCardActivation {
     current: SearchCardPaint,
     active: bool,
     settled: bool,
+    viewport_changed: bool,
     controller_owner: Option<Id>,
     repeated_confirm: bool,
     pad_release: Option<std::time::Instant>,
@@ -1947,6 +1955,7 @@ impl SearchCardActivation {
         };
         let old = ctx.data(|d| d.get_temp::<SearchCardPaint>(cache));
         let pad_release = current.pad_tap.filter(|tap| old.as_ref().and_then(|p| p.pad_tap) != Some(*tap));
+        let viewport_changed=old.as_ref().is_some_and(|prev|prev.viewport_changed(&current));
         let previous = old.filter(|prev| prev.continuous_with(&current));
         let (wheel, repeated_confirm) = ui.input(|i| (
             i.smooth_scroll_delta.y,
@@ -1962,7 +1971,7 @@ impl SearchCardActivation {
             ctx.request_repaint();
         }
         Self {
-            previous, current, active: active && search_has_foreground(ui), settled, controller_owner: bp.focus.current,
+            previous, current, active: active && search_has_foreground(ui), settled, viewport_changed, controller_owner: bp.focus.current,
             repeated_confirm, pad_release, sampled_at: std::time::Instant::now(),
         }
     }
@@ -1988,6 +1997,14 @@ impl SearchCardActivation {
         let full = self.settled && rect.is_finite() && rect.is_positive()
             && clip.is_finite() && clip.contains_rect(rect)
             && response.is_some_and(|r| r.enabled() && r.interact_rect == rect);
+        // Scale or a returning editor can change the usable height while
+        // retaining this exact selected identity. Reveal it without claiming
+        // a press or moving a current pointer/user-controlled scroller.
+        if self.viewport_changed&&self.settled&&controller&&!bp.focus.by_pointer&&!hit.activated
+            && !clip.contains_rect(rect)&&ui.ctx().current_pass_index()==0
+        {
+            self.reveal(bp,ui,rect);
+        }
         let prior = self.previous.as_ref().and_then(|p| p.shown(anchor, rect)).filter(|_| full);
         let (contact, released) = prior.map_or((None, false), |old|
             ui.input(|i| card_contact(&i.events, rect, old.contact)));
@@ -2191,6 +2208,111 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w52_search_keyboard_clip_retires_press_then_reveals_exact_focused_row_after_resize() {
+        let ctx=egui::Context::default();
+        ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1353.5,761.5));
+        let host=Rect::from_min_max(pos2(0.0,90.0),pos2(1353.5,700.0));
+        let mut bp=BigPicture::default();
+        bp.open(Page::Search,1.0);
+        let mut visit=visit();
+        let anchor=FocusAnchor::Row(visit.key(Source::Library,42));
+        let neighbour=FocusAnchor::Row(visit.key(Source::Library,43));
+        visit.remember_focus(anchor);
+        let id=focus_id(anchor);
+        let mut ext=SearchTabExt::default();
+        // Synthetic context prefs only, no filesystem or OS input. The
+        // dedicated OSK test checks the actual candidate strip and both docks.
+        let prefs=crate::bigpicture::osk_prefs::OskPreferences {
+            position:crate::bigpicture::osk_prefs::OskPositionMode::DockBottom,..Default::default()
+        };
+        bp.osk.apply_preferences(prefs.clone());
+        ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_osk_prefs"),prefs));
+        let header=Rect::from_min_max(screen.min,pos2(screen.right(),host.top()));
+        let closed=search_result_clip(screen,host,screen,None);
+        let band=bp.osk.search_results_band(&ctx,screen,1.5,header).expect("actual bottom dock body");
+        let keyboard=search_result_clip(screen,host,screen,Some(band));
+        assert!(keyboard.is_positive()&&keyboard.bottom()<closed.bottom());
+        // A synthetic larger candidate strip contracts the available body
+        // again; actual composing geometry is exercised by the OSK fixture.
+        let expanded=search_result_clip(screen,host,screen,
+            Some(Rect::from_min_max(band.min,pos2(band.right(),band.bottom()-24.0))));
+        assert!(expanded.bottom()<keyboard.bottom()&&expanded.top()==host.top());
+        assert_eq!(closed,host);
+        let row=Rect::from_min_size(pos2(100.0,closed.bottom()-85.0),vec2(150.0,70.0));
+        assert!(closed.contains_rect(row)&&!keyboard.contains_rect(row));
+        let smaller=search_result_clip(screen,
+            Rect::from_min_max(host.min,pos2(host.right(),closed.bottom()-45.0)),screen,None);
+        assert!(!smaller.contains_rect(row)&&row.intersects(smaller));
+        let mut previous:Option<SearchCardPaint>=None;
+        let now=std::time::Instant::now();
+        bp.focus.current=Some(id);
+        for (tick,(tab,clip,open,press,rect,expected,scope_id)) in [
+            (SearchTab::All,closed,false,false,row,false,id),
+            (SearchTab::All,keyboard,true,true,row,false,id),
+            (SearchTab::All,expanded,true,true,row,false,id),
+            (SearchTab::All,closed,false,true,row,false,id), // close fence
+            (SearchTab::All,closed,false,false,row,false,id),
+            (SearchTab::All,smaller,false,false,row,false,id), // passive resize; exact row reveal
+            (SearchTab::All,smaller,false,true,row.translate(vec2(0.0,-45.0)),false,id),
+            (SearchTab::All,smaller,false,true,row.translate(vec2(0.0,-45.0)),true,id),
+            (SearchTab::Library,smaller,false,true,row.translate(vec2(0.0,-45.0)),false,tab_focus_id(SearchTab::Library)),
+        ].into_iter().enumerate() {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                ui.set_clip_rect(clip);
+                bp.search_osk_open=open;
+                if open {
+                    bp.focus.current=Some(top_search_id());
+                }else if tick==3 {
+                    assert!(ext.observe_keyboard(false,true,false));
+                    restore_search_after_keyboard(&mut bp,&visit,tab);
+                    assert_eq!(bp.focus.current,Some(id));
+                }else if tick==8{
+                    let next=selected_search_tab(SearchTab::All,Some(tab),None);
+                    settle_switched_tab_focus(&mut bp,next,true);
+                    visit.clear_focus();
+                }else{
+                    bp.focus.current=Some(scope_id);
+                }
+                if open {assert!(!ext.observe_keyboard(true,false,false));}
+                // After the explicit close frame, no stale A is accepted
+                // until one actual newly settled paint. On resize reveal the
+                // same controller-focused row, not its neighbouring slot.
+                if tick==6 {
+                    bp.scroller("page").pos=45.0;
+                    bp.scroller("page").target=45.0;
+                }
+                bp.focus.begin(ui,None,press);
+                let current=SearchCardPaint{frame:tick as u64,visit:1,tab,clip,
+                    scale:1.5f32.to_bits(),pad_tap:None,cards:Vec::new()};
+                let viewport_changed=previous.as_ref().is_some_and(|p|p.viewport_changed(&current));
+                let mut gate=SearchCardActivation {
+                    previous:previous.take().filter(|p|p.continuous_with(&current)),
+                    current,active:!open&&tick!=3,settled:true,viewport_changed,
+                    controller_owner:bp.focus.current,repeated_confirm:false,pad_release:None,
+                    sampled_at:now+std::time::Duration::from_millis(tick as u64),
+                };
+                let hit=shelf_hit(!open,||bp.focus.item(ui,id,rect,clip,Place::Page));
+                assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),expected,"tick {tick}");
+                if open||tick==3{assert!(gate.current.cards.is_empty());}
+                if tick==5{
+                    assert!(viewport_changed&&bp.scroller("page").target>bp.scroller("page").pos);
+                    assert_eq!(bp.focus.current,Some(id));
+                }
+                if tick==8 {
+                    assert!(!viewport_changed&&gate.previous.is_none());
+                    assert_eq!(bp.focus.current,Some(scope_id));
+                    assert!(visit.focus_anchor().is_none());
+                }
+                assert!(gate.current.shown(neighbour,rect).is_none());
+                previous=Some(gate.current);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w25_a_reveals_clipped_card_without_replaying_hold_or_release() {
         let anchor = FocusAnchor::Row(visit().key(Source::Library, 42));
         let id = focus_id(anchor);
@@ -2222,7 +2344,7 @@ mod card_activation_tests {
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|p| p.continuous_with(&current)),
-                    current, active: true, settled, controller_owner: Some(id),
+                    current, active: true, settled, viewport_changed:false, controller_owner: Some(id),
                     repeated_confirm: false, pad_release: release, sampled_at: at(tick as u64),
                 };
                 assert_eq!(gate.accept(&mut bp, ui, anchor, rect, &hit), opens, "tick {tick}");
@@ -2262,7 +2384,7 @@ mod card_activation_tests {
                 let current=SearchCardPaint {frame:tick as u64,visit:1,tab:SearchTab::Friends,clip,
                     scale:1.0f32.to_bits(),pad_tap:None,cards:Vec::new()};
                 let mut gate=SearchCardActivation {previous:previous.take().filter(|p|p.continuous_with(&current)),
-                    current,active:true,settled:true,controller_owner:Some(id),repeated_confirm:false,
+                    current,active:true,settled:true, viewport_changed:false,controller_owner:Some(id),repeated_confirm:false,
                     pad_release:None,sampled_at:now+std::time::Duration::from_millis(tick as u64)};
                 assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),profile,"profile tick {tick}");
                 assert_eq!(gate.focused_shortcut_ready(anchor,rect,&hit),chat,"Y tick {tick}");
@@ -2298,7 +2420,7 @@ mod card_activation_tests {
                 // card input; no old admitted paint survives focus loss.
                 let mut gate=SearchCardActivation {
                     previous:previous.take().filter(|p| p.continuous_with(&current)),
-                    current,active:search_has_foreground(ui),settled:true,controller_owner:Some(id),
+                    current,active:search_has_foreground(ui),settled:true, viewport_changed:false,controller_owner:Some(id),
                     repeated_confirm:false,pad_release:None,sampled_at:now,
                 };
                 assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),expected,"frame {tick}");
@@ -2363,7 +2485,7 @@ mod card_activation_tests {
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|old| old.continuous_with(&current)),
-                    current, active: true, settled: true, controller_owner: Some(id),
+                    current, active: true, settled: true, viewport_changed:false, controller_owner: Some(id),
                     repeated_confirm: false, pad_release: None, sampled_at: now,
                 };
                 assert_eq!(gate.accept(&mut bp, ui, anchor, rect, &hit), expected, "frame {frame}");
@@ -2394,32 +2516,42 @@ mod card_activation_tests {
         // delivers a click to this ID. A new, stable click should work.
         // Then hold across 100% -> 150% with the same logical rectangle:
         // even its otherwise identical contact/rect is a retired gesture.
-        for (tick, (current_rect, scale, events, clicks, opens)) in [
-            (rect, 1.0f32, vec![Event::PointerMoved(ptr)], false, false),
-            (rect, 1.0, vec![button(true)], false, false),
-            (shifted, 1.0, vec![button(false)], true, false),
-            (shifted, 1.0, vec![button(true)], false, false),
-            (shifted, 1.0, vec![button(false)], true, true),
-            (shifted, 1.0, vec![button(true)], false, false),
-            (shifted, 1.5, vec![button(false)], true, false),
-            (shifted, 1.5, vec![button(true)], false, false),
-            (shifted, 1.5, vec![button(false)], true, true),
+        let short_clip=search_result_clip(clip,Rect::from_min_max(clip.min,pos2(clip.right(),150.0)),clip,None);
+        assert!(short_clip.contains_rect(shifted)&&short_clip!=clip);
+        for (tick, (current_rect, scale, view_clip, events, clicks, opens)) in [
+            (rect, 1.0f32, clip, vec![Event::PointerMoved(ptr)], false, false),
+            (rect, 1.0, clip, vec![button(true)], false, false),
+            (shifted, 1.0, clip, vec![button(false)], true, false),
+            (shifted, 1.0, clip, vec![button(true)], false, false),
+            (shifted, 1.0, clip, vec![button(false)], true, true),
+            (shifted, 1.0, clip, vec![button(true)], false, false),
+            (shifted, 1.5, clip, vec![button(false)], true, false),
+            (shifted, 1.5, clip, vec![button(true)], false, false),
+            (shifted, 1.5, clip, vec![button(false)], true, true),
+            // A keyboard/footer viewport change retires contact even when
+            // the same result remains fully visible at the same coordinates.
+            (shifted, 1.5, clip, vec![button(true)], false, false),
+            (shifted, 1.5, short_clip, vec![button(false)], true, false),
+            (shifted, 1.5, short_clip, vec![button(true)], false, false),
+            (shifted, 1.5, short_clip, vec![button(false)], true, true),
         ].into_iter().enumerate() {
             ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view_clip);
                 bp.focus.begin(ui, None, false);
                 bp.focus.current = Some(prior_focus);
                 bp.focus.by_pointer = false;
                 let current = SearchCardPaint {
                     frame: tick as u64, visit: 1, tab: SearchTab::All,
-                    clip, scale: scale.to_bits(), pad_tap: None, cards: Vec::new(),
+                    clip:view_clip, scale: scale.to_bits(), pad_tap: None, cards: Vec::new(),
                 };
+                let viewport_changed=previous.as_ref().is_some_and(|p|p.viewport_changed(&current));
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|old| old.continuous_with(&current)),
-                    current, active: true, settled: true, controller_owner: Some(prior_focus),
+                    current, active: true, settled: true, viewport_changed, controller_owner: Some(prior_focus),
                     repeated_confirm: false, pad_release: None, sampled_at: now,
                 };
                 let (hit, accepted) = gate.focus_hit(&mut bp, ui, anchor, current_rect, |bp| {
-                    bp.focus.item(ui, id, current_rect, clip, Place::Page)
+                    bp.focus.item(ui, id, current_rect, view_clip, Place::Page)
                 });
                 assert_eq!(hit.response.as_ref().is_some_and(egui::Response::clicked), clicks, "tick {tick}");
                 assert_eq!(accepted, opens, "tick {tick}");
@@ -2466,7 +2598,7 @@ mod card_activation_tests {
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|p| p.continuous_with(&current)),
-                    current, active: true, settled: true, controller_owner: Some(selected),
+                    current, active: true, settled: true, viewport_changed:false, controller_owner: Some(selected),
                     repeated_confirm: false, pad_release: None,
                     sampled_at: now + std::time::Duration::from_millis(frame as u64),
                 };
@@ -2542,7 +2674,7 @@ mod card_activation_tests {
                 let current=SearchCardPaint{frame:tick as u64,visit:1,tab:SearchTab::All,
                     clip,scale:1.0f32.to_bits(),pad_tap:None,cards:Vec::new()};
                 let mut gate=SearchCardActivation{previous:previous.take().filter(|old|old.continuous_with(&current)),
-                    current,active:true,settled:true,controller_owner:Some(prior),repeated_confirm:false,pad_release:None,sampled_at:now};
+                    current,active:true,settled:true, viewport_changed:false,controller_owner:Some(prior),repeated_confirm:false,pad_release:None,sampled_at:now};
                 let (hit,accepted)=gate.focus_hit(&mut bp,ui,SearchActionAnchor::StoreContinue(key,ticket),rect,|bp|
                     bp.focus.item(ui,id,rect,clip,Place::Page));
                 assert_eq!(hit.response.as_ref().is_some_and(egui::Response::clicked),click,"tick {tick}");
@@ -2843,7 +2975,7 @@ impl Entry {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::bigpicture::screens) fn draw(
-        mut self,
+        self,
         bp: &mut BigPicture,
         ui: &mut Ui,
         f: &mut Frame,
@@ -2853,12 +2985,43 @@ impl Entry {
         search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
             -> Option<Result<store::query::SearchPage, String>>,
     ) -> f32 {
+        // The host intentionally keeps the body painter available below the
+        // OSK in Search, unlike Library's page_view shrink. The keyboard's
+        // actual scale/raised candidate strip is known before it paints.
+        // Use that same geometry for this body only; never arm content under
+        // the editor and never change the host's stored page scroll extent.
+        let original_clip=ui.clip_rect();
+        let screen=ui.max_rect();
+        let keyboard_band=bp.search_osk_open.then(|| {
+            let header=Rect::from_min_max(screen.min,pos2(screen.right(),f.view.top()));
+            bp.osk.search_results_band(ui.ctx(),screen,f.s,header)
+                .unwrap_or(Rect::from_min_max(screen.min,screen.min))
+        });
+        let clip=search_result_clip(original_clip.intersect(ui.ctx().content_rect()),f.view,screen,keyboard_band);
+        ui.set_clip_rect(clip);
+        let height=self.draw_visible(bp,ui,f,top,browse&&clip.is_positive()&&keyboard_band.is_none(),search_store);
+        // Also restore the host clip on the early result/navigation returns.
+        ui.set_clip_rect(original_clip);
+        height
+    }
+
+    fn draw_visible(
+        mut self,
+        bp: &mut BigPicture,
+        ui: &mut Ui,
+        f: &mut Frame,
+        top: f32,
+        browse: bool,
+        search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
+            -> Option<Result<store::query::SearchPage, String>>,
+    ) -> f32 {
         // SteamOS design coordinates: 1353.5 CSS-wide viewport, independent
         // of accessibility floors / legacy native frame scale.
         let viewport = ui.ctx().content_rect();
         let s = viewport.width() / 1353.5;
         if !s.is_finite() || s <= 0.0 { return 0.0; }
-        let origin_y = re5_search_origin_y(viewport, f.view, top, s);
+        let origin_y = re5_search_origin_y(viewport, f.view, top, s)
+            + if bp.search_osk_open {(ui.clip_rect().top()-f.view.top()).max(0.0)} else {0.0};
         let left = viewport.left() + 38.0 * s;
         let content = (viewport.width() - 76.0 * s).max(1.0);
         let query = bp.query.trim().to_owned();
@@ -3059,7 +3222,8 @@ impl Entry {
         let pill_bounds = Rect::from_min_size(
             pos2(left, origin_y + 52.0 * s), vec2(content, 34.0 * s),
         );
-        let pill_rects = re5_pill_layout(pill_bounds, pill_widths, s);
+        let (pill_bounds,pill_rects)=re5_measured_pills(&p,pill_bounds,pill_widths,
+            &labels,&count_text,s);
         if self.editor_fenced {
             bp.preferred = Some(top_search_id());
         } else if !bp.search_osk_open {
@@ -3186,7 +3350,10 @@ impl Entry {
         let activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
-        let mut y = origin_y + 104.0 * s;
+        // Standard pill bottom is y86 CSS. If a long localized label
+        // actually needs a second line, start exactly eighteen CSS below
+        // the measured shared band instead of covering the first results.
+        let mut y = pill_bounds.bottom() + 18.0 * s;
 
         {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -3943,6 +4110,21 @@ fn re5_count_text(counts: [Option<usize>; 5]) -> [String; 5] {
     })
 }
 
+/// The identical clip is used for paint, focus registration and the
+/// consecutive-frame activation witness. It excludes actual stationary
+/// header/footer and the measured local keyboard/IME candidate band.
+fn search_result_clip(clip:Rect,view:Rect,screen:Rect,keyboard_band:Option<Rect>)->Rect {
+    let mut result=clip.intersect(view).intersect(screen);
+    if let Some(band)=keyboard_band {
+        if !band.is_finite(){return Rect::from_min_max(screen.min,screen.min);}
+        result=result.intersect(band);
+    }
+    if !result.is_finite() || !result.is_positive() {
+        return Rect::from_min_max(screen.min,screen.min);
+    }
+    result
+}
+
 fn re5_search_origin_y(viewport: Rect, view: Rect, top: f32, s: f32) -> f32 {
     // Standard Search keeps its reference 52 px top. The launcher can
     // reserve a larger header at accessibility scale; lay out below that
@@ -3969,6 +4151,39 @@ fn re5_pill_layout(bounds: Rect, widths: impl AsRef<[f32]>, s: f32) -> Vec<Rect>
     }).collect()
 }
 
+// Only a genuinely compressed pill uses a stacked label/count. Measure
+// exactly the full galleys that will be painted, at the same font size as
+// the ordinary official single-line tabs.
+fn re5_pill_wrap(p:&egui::Painter,rect:Rect,label:&str,count:&str,s:f32,ink:Color32)
+    ->Option<(Arc<egui::Galley>,Arc<egui::Galley>)>
+{
+    let font=w::font_bold(12.0*s);
+    let inner=rect.width()-2.0*(12.0*s).min(rect.width()*0.25);
+    if paint::text_width(p,label,font.clone())+paint::text_width(p,count,font.clone())+6.0*s<=inner+0.001 {
+        return None;
+    }
+    let layout=|text:&str,color| {
+        let mut job=egui::text::LayoutJob::simple(text.to_owned(),font.clone(),color,(inner-1.0).max(1.0));
+        job.wrap.break_anywhere=true;
+        job.wrap.overflow_character=None;
+        p.layout_job(job)
+    };
+    Some((layout(label,ink),layout(count,RE5_STATUS_INK)))
+}
+
+fn re5_measured_pills(p:&egui::Painter,mut bounds:Rect,widths:impl AsRef<[f32]>,
+    labels:&[String],counts:&[String],s:f32)->(Rect,Vec<Rect>)
+{
+    let mut rects=re5_pill_layout(bounds,widths,s);
+    let height=rects.iter().zip(labels.iter().zip(counts)).filter_map(|(r,(label,count))|
+        re5_pill_wrap(p,*r,label,count,s,ssv::STEAM_TEXT_PRIMARY)
+            .map(|(label,count)|label.size().y+count.size().y+12.0*s))
+        .fold(bounds.height(),f32::max);
+    bounds.max.y=bounds.top()+height;
+    for rect in &mut rects {rect.max.y=bounds.bottom();}
+    (bounds,rects)
+}
+
 fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, active: bool, focused: bool, s: f32) {
     if !rect.is_finite() || !rect.is_positive() { return; }
     let pill = p.with_clip_rect(p.clip_rect().intersect(rect));
@@ -3981,6 +4196,15 @@ fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, activ
         (Color32::TRANSPARENT, ssv::STEAM_TEXT_MUTED)
     };
     p.rect_filled(rect, paint::radius(17.0 * s), bg);
+    if let Some((label_text,count_text))=re5_pill_wrap(p,rect,label,count,s,ink) {
+        let gap=4.0*s;
+        let start=rect.center().y-(label_text.size().y+gap+count_text.size().y)*0.5;
+        let label_bottom=start+label_text.size().y;
+        paint::line_galley(p,pos2(rect.center().x,start),Align2::CENTER_TOP,label,label_text,ink);
+        paint::line_galley(p,pos2(rect.center().x,label_bottom+gap),Align2::CENTER_TOP,
+            count,count_text,RE5_STATUS_INK);
+        return;
+    }
     let font = w::font_bold(12.0 * s);
     let padding = (12.0 * s).min(rect.width() * 0.25);
     let inner = rect.width() - 2.0 * padding;
@@ -5712,6 +5936,58 @@ mod re5_search_geometry_tests {
             let footer_top = 702.0 * s;
             let clip = Rect::from_min_max(bounds.left_top(), pos2(bounds.right(), footer_top));
             assert!(clip.contains_rect(last));
+        }
+    }
+
+    #[test]
+    fn w52_search_scaled_long_tab_ink_wraps_and_moves_actual_first_row_below_shared_band() {
+        for scale in [1.0,1.25,1.5] {
+            let ctx=search_paint_context();
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(680.0*scale,900.0*scale));
+            let bounds=Rect::from_min_size(pos2(20.0*scale,52.0*scale),vec2(640.0*scale,34.0*scale));
+            let labels=["All matching categories in this search","Library applications installed or available",
+                "Friends with an exceptionally long display category","Store applications and product pages",
+                "Tools and utilities in this collection"].map(str::to_owned);
+            let counts=(1..=5).map(|n|(10000+n).to_string()).collect::<Vec<_>>();
+            let mut band=None;
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
+                let p=ui.painter();
+                let widths=|labels:&[String]|labels.iter().zip(&counts).map(|(label,count)|
+                    paint::text_width(p,label,w::font_bold(12.0*scale))
+                    +paint::text_width(p,count,w::font_bold(12.0*scale))+30.0*scale).collect::<Vec<_>>();
+                let ordinary=["All","Library","Friends","Store","Tools"].map(str::to_owned);
+                // Ordinary official layout at the same viewport width is
+                // still the original 34 CSS tab band if the labels fit.
+                let normal=Rect::from_min_size(bounds.min,vec2(1277.5*scale,34.0*scale));
+                assert_eq!(re5_measured_pills(p,normal,widths(&ordinary),&ordinary,&counts,scale).0,normal);
+                let (measured,rects)=re5_measured_pills(p,bounds,widths(&labels),&labels,&counts,scale);
+                assert!(measured.height()>34.0*scale);
+                assert!(rects.iter().all(|r|r.is_positive()&&measured.contains_rect(*r)));
+                assert!(rects.windows(2).all(|r|r[0].right()<r[1].left()));
+                let grid=re5_grid_layout(measured.left(),measured.bottom()+18.0*scale,7,scale);
+                assert!(grid.cards[0].container.top()>measured.bottom());
+                for(i,r)in rects.iter().copied().enumerate(){
+                    re5_paint_pill(p,r,&labels[i],&counts[i],i==1,i==3,scale);
+                }
+                band=Some(rects);
+            });
+            output.textures_delta.clear();
+            let rects=band.unwrap();
+            for (i,rect) in rects.into_iter().enumerate(){
+                let ink=|wanted:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text==wanted=>{
+                        assert!(!t.galley.elided,"full label or count, not a clipped ellipsis");
+                        let ink=t.visual_bounding_rect();
+                        assert!(rect.expand(0.5).contains_rect(ink));
+                        assert!(shape.clip_rect.expand(0.5).contains_rect(ink));
+                        Some(ink)
+                    },_=>None
+                }).expect("actual tab text painted");
+                let label_ink=ink(&labels[i]);
+                let count_ink=ink(&counts[i]);
+                assert!(label_ink.bottom()<count_ink.top()||label_ink.right()<count_ink.left(),
+                    "label and true count cannot overlap");
+            }
         }
     }
 
