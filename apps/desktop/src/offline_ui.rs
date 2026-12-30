@@ -847,6 +847,7 @@ fn retire_link_feedback_for(toasts: &mut Vec<crate::app::Toast>, notices: &[Link
 pub(crate) enum SignInNotice {
     Expired,
     SignInAgain,
+    OfflineUnavailable,
     Interrupted,
     Restored,
     Failed,
@@ -857,6 +858,7 @@ impl SignInNotice {
         match self {
             Self::Expired => "The login session expired, try again",
             Self::SignInAgain => "Sign in again to go online.",
+            Self::OfflineUnavailable => "Offline sign-in is no longer available.",
             Self::Interrupted => "Aurora can't reach the Steam servers right now.",
             Self::Restored => "Back online",
             Self::Failed => "Could not start sign-in. Try again.",
@@ -871,9 +873,12 @@ impl SignInNotice {
 fn terminal_sign_in_notice(message: &str) -> SignInNotice {
     use crate::login::QrFailure;
     let reason = message.split_once(" (").map_or(message, |(reason, _)| reason);
-    if reason == SignInNotice::Expired.key() {
+    if client::offline::OfflineUnavailable::is_startup_reason(message) {
+        SignInNotice::OfflineUnavailable
+    } else if reason == SignInNotice::Expired.key() {
         SignInNotice::Expired
     } else if reason == "Steam could not confirm the selected account. Sign in again."
+        || message.strip_prefix("No saved login for ").is_some_and(|account| !account.trim().is_empty())
         || message.strip_prefix("The saved sign-in for ").is_some_and(|account|
             account.ends_with(" isn't available. Sign in with your password."))
     {
@@ -899,6 +904,9 @@ fn sign_in_notice_after(state: &client::State, login: &LoginForm, event: &Event)
         Event::ConnectionError { .. } if !signed_in => Some(Interrupted),
         Event::LoginFailed(message) if !signed_in && !login.cancelling && selected =>
             Some(terminal_sign_in_notice(message)),
+        // Only the admitted authenticated session can retire stale sign-in
+        // guidance. A raw Link while signed out cannot admit a login action.
+        Event::Link(Link::Online) if signed_in && !login.cancelling => None,
         Event::Link(link) if !signed_in && !login.cancelling => match (previous, link) {
             (Some(Interrupted), Link::Online) => Some(Restored),
             (Some(Restored), Link::Reconnecting { .. } | Link::Offline) => Some(Interrupted),
@@ -955,12 +963,71 @@ fn w52_picker_session_notice_distinguishes_expiry_network_and_offline() {
 
 #[cfg(test)]
 #[test]
+fn w52_m26s_offline_denial_expiry_and_recovery_use_admitted_events_only() {
+    use SignInNotice::*;
+    use crate::login::OfflineOnce;
+    use client::state::Phase;
+    let mut form = LoginForm::default();
+    form.toggle_offline();
+    assert!(matches!(form.begin_saved("fixture".into(), 42, None, false),
+        Some(Command::StartOffline { .. })));
+    let mut state = client::State::default();
+    let failed = Event::LoginFailed(client::offline::OfflineUnavailable::NoCachedAccount.reason().into());
+    assert!(form.admit_event(&Event::Connecting));
+    assert!(form.admit_event(&failed));
+    form.sign_in_notice = sign_in_notice_after(&state, &form, &failed);
+    assert_eq!(form.sign_in_notice, Some(OfflineUnavailable));
+    assert_eq!(offline_preference_for_event(&state, &form, &failed), None);
+    form.on_failed(client::offline::OfflineUnavailable::NoCachedAccount.reason(), true);
+    assert!(form.offline_picker());
+    assert_eq!(form.saved_focus, Some(42));
+    assert_eq!(form.recovery_notice, Some(RecoveryNotice::CacheUnavailable));
+    assert!(form.password_error.is_none());
+    assert!(!form.admit_event(&Event::Link(Link::Online)), "manual picker is not an authenticated session");
+    assert_eq!(form.sign_in_notice, Some(OfflineUnavailable));
+
+    // A new explicit online choice, never a bare Link, owns the new attempt.
+    form.toggle_offline();
+    assert!(matches!(form.begin_saved("fixture".into(), 42, None, false),
+        Some(Command::LoginSaved { .. })));
+    assert_eq!(form.sign_in_notice, None);
+    let expiry = Event::LoginFailed("The login session expired, try again".into());
+    assert!(form.admit_event(&expiry));
+    assert_eq!(sign_in_notice_after(&state, &form, &expiry), Some(Expired));
+    let network = Event::ConnectionError { account: "fixture".into(), message: "io: fixture".into(), offline_ready: false };
+    assert_eq!(sign_in_notice_after(&state, &form, &network), Some(Interrupted));
+    form.sign_in_notice = Some(SignInAgain);
+    assert_eq!(sign_in_notice_after(&state, &form, &Event::Link(Link::Online)), Some(SignInAgain));
+    // A genuine later selection and authenticated receipt retire the old
+    // notice; a subsequent manual Offline session keeps its own preference.
+    form.on_failed("The login session expired, try again", true);
+    assert!(matches!(form.begin_saved("fixture".into(), 42, None, false),
+        Some(Command::LoginSaved { .. })));
+    let logged_in = Event::LoggedIn { steam_id: 42, account: "fixture".into() };
+    assert!(form.admit_event(&logged_in));
+    assert_eq!(sign_in_notice_after(&state, &form, &logged_in), None);
+    state.apply(&logged_in);
+    assert_eq!(state.phase, Phase::LoggedIn);
+    state.apply(&Event::Link(Link::Offline));
+    form.offline_once = OfflineOnce::Active;
+    assert_eq!(offline_preference_for_event(&state, &form, &Event::Link(Link::Online)), None);
+    assert_eq!(sign_in_notice_after(&state, &form, &Event::Link(Link::Online)), None);
+    // The reducer is presentation only: it did not mutate state or issue GoOnline.
+    assert_eq!(state.link, Link::Offline);
+}
+
+#[cfg(test)]
+#[test]
 fn w52_picker_session_notice_only_uses_fixed_terminal_copy() {
     use SignInNotice::*;
     let cases = [
         ("The login session expired, try again (private fixture)", Expired),
         ("The saved sign-in for private-account-fixture isn't available. Sign in with your password.", SignInAgain),
         ("websocket: private fixture", Interrupted),
+        ("No offline data for this account", OfflineUnavailable),
+        ("This account hasn't signed in online on this PC yet, so it can't start in offline mode.", OfflineUnavailable),
+        ("No saved login for private-account-fixture", SignInAgain),
+        ("No offline data for this account (private fixture)", Failed),
         ("The login session expired, try again later private fixture", Failed),
         ("private fixture", Failed),
     ];

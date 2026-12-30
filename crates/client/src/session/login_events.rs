@@ -231,7 +231,11 @@ fn account_event(event: &Event) -> bool {
         LoggedIn { .. }
             | LoggedOut { .. }
             | LoginFailed(_)
+            | Connecting
+            | ConnectingScoped { .. }
+            | LoginCancelled
             | ConnectionError { .. }
+            | ConnectionErrorScoped { .. }
             | Link(_)
             | OfflinePlaytime(_)
             | AccountInfo { .. }
@@ -355,6 +359,34 @@ fn account_event(event: &Event) -> bool {
             | PropertiesQuotaResult { .. }
             | PropertiesQuotaTypedResult { .. }
     )
+}
+
+#[cfg(test)]
+#[test]
+fn w52_retired_login_sink_cannot_restore_startup_failure_or_link() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let old = LoginEvents::new(&output).events.clone();
+    let live = LoginEvents::new(&output);
+    let events = || [
+        Event::Connecting, Event::ConnectingScoped { attempt: 8 },
+        Event::ConnectionError { account: "fixture".into(), message: "io: fixture".into(), offline_ready: false },
+        Event::ConnectionErrorScoped { attempt: 8, account: "fixture".into(),
+            message: "io: fixture".into(), offline_ready: false },
+        Event::LoginFailed(crate::offline::OfflineUnavailable::NoCachedAccount.reason().into()),
+        Event::Link(crate::Link::Online), Event::LoginCancelled,
+    ];
+    for event in events() { old(event); }
+    assert!(rx.try_recv().is_err());
+    for event in events() { (live.events)(event); }
+    assert!(matches!(rx.try_recv(), Ok(Event::Connecting)));
+    assert!(matches!(rx.try_recv(), Ok(Event::ConnectingScoped { attempt: 8 })));
+    assert!(matches!(rx.try_recv(), Ok(Event::ConnectionError { offline_ready: false, .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::ConnectionErrorScoped { attempt: 8, .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::LoginFailed(_))));
+    assert!(matches!(rx.try_recv(), Ok(Event::Link(crate::Link::Online))));
+    assert!(matches!(rx.try_recv(), Ok(Event::LoginCancelled)));
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]
