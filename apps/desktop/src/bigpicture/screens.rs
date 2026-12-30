@@ -15189,12 +15189,27 @@ enum DiscoveryQueuePublication {
     FirstCard(Id),
 }
 
+#[derive(Clone, Copy)]
+struct DiscoveryDetailsReturn {
+    opener: Id,
+    origin_visit: u64,
+    return_visit: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryReturnFrame {
+    Loading,
+    Card(Id),
+    Other,
+}
+
 #[derive(Clone)]
 struct DiscoveryQueueAnchor {
     visit: u64,
     scope: Option<DiscoveryQueueScope>,
     publication: Option<DiscoveryQueuePublication>,
     reset_pending: bool,
+    details_return: Option<DiscoveryDetailsReturn>,
 }
 
 impl DiscoveryQueueAnchor {
@@ -15203,7 +15218,7 @@ impl DiscoveryQueueAnchor {
         scope: Option<DiscoveryQueueScope>,
         publication: Option<DiscoveryQueuePublication>,
     ) -> Self {
-        Self { visit, scope, publication, reset_pending: false }
+        Self { visit, scope, publication, reset_pending: false, details_return: None }
     }
 
     fn observe(
@@ -15221,8 +15236,10 @@ impl DiscoveryQueueAnchor {
         self.visit = visit;
         self.reset_pending |= self.publication.is_some() && self.scope != scope;
         self.scope = scope;
+        if self.reset_pending { self.details_return = None; }
         if let Some(publication) = publication {
             self.reset_pending |= self.publication.is_some_and(|old| old != publication);
+            if self.reset_pending { self.details_return = None; }
             self.publication = Some(publication);
             return std::mem::take(&mut self.reset_pending);
         }
@@ -15309,14 +15326,88 @@ fn discovery_queue_view(
     }
 }
 
+fn discovery_return_interacted(bp: &BigPicture, ui: &Ui) -> bool {
+    bp.focus.last_dir.is_some()
+        || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+        || ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed()
+            || i.pointer.any_released() || i.smooth_scroll_delta != Vec2::ZERO
+            || i.events.iter().any(|event| matches!(event,
+                egui::Event::PointerMoved(_) | egui::Event::Touch { .. }
+                | egui::Event::Key { pressed: true, key:
+                    egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight | egui::Key::W | egui::Key::A | egui::Key::S
+                    | egui::Key::D | egui::Key::Enter | egui::Key::Space, .. })))
+}
+
+fn reconcile_discovery_details_return(
+    bp: &mut BigPicture, ctx: &egui::Context, entered: bool,
+    frame: DiscoveryReturnFrame, interacted: bool,
+) {
+    let key = discovery_queue_anchor_key(ctx);
+    let depth = bp.stack.len() - 1;
+    let visit = bp.page_focus_epoch;
+    let current = bp.focus.current;
+    let loading_back = Id::unique("bp-dq-loading-back");
+    let restored = ctx.data_mut(|data| {
+        let mut anchors = data.get_temp::<DiscoveryQueueAnchors>(key).unwrap_or_default();
+        let mut restored = None;
+        if let Some(anchor) = anchors.get_mut(&depth)
+            && let Some(mut receipt) = anchor.details_return.take()
+        {
+            // Only an actual return from the explicitly opened detail may
+            // arm the witness. A later arrival (even same card) cannot renew it.
+            if receipt.return_visit.is_none() && entered && receipt.origin_visit != visit
+                && current == Some(receipt.opener)
+            {
+                receipt.return_visit = Some(visit);
+            }
+            let allowed = receipt.return_visit == Some(visit) && !interacted
+                && (current == Some(receipt.opener) || current == Some(loading_back));
+            if allowed {
+                match frame {
+                    DiscoveryReturnFrame::Loading => anchor.details_return = Some(receipt),
+                    DiscoveryReturnFrame::Card(id) if id == receipt.opener => restored = Some(id),
+                    _ => {}
+                }
+            }
+        }
+        data.insert_temp(key, anchors);
+        restored
+    });
+    if let Some(id) = restored {
+        // Neutral return only: no input is consumed or redirected. The
+        // original card's actual focus id has been independently revalidated.
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        // The Loading fallback may have moved the scroller. Reveal the
+        // restored real control if necessary; direct Back keeps its scroll.
+        bp.focus.moved = current == Some(loading_back);
+    }
+}
+
 fn open_discovery_store_app(
     bp: &mut BigPicture,
+    ctx: &egui::Context,
     id: AppId,
     opener: Id,
     now: f64,
     revoke_step: impl FnOnce(),
 ) {
     revoke_step();
+    // Record only the explicitly activated control on this queue visit.
+    // The parent anchor independently retires it on queue/scope changes.
+    let key = discovery_queue_anchor_key(ctx);
+    let depth = bp.stack.len() - 1;
+    ctx.data_mut(|data| {
+        if let Some(mut anchors) = data.get_temp::<DiscoveryQueueAnchors>(key) {
+            if let Some(anchor) = anchors.get_mut(&depth) {
+                anchor.details_return = Some(DiscoveryDetailsReturn {
+                    opener, origin_visit: bp.page_focus_epoch, return_visit: None,
+                });
+            }
+            data.insert_temp(key, anchors);
+        }
+    });
     // Remember the activated opener even on touch; the parent owns its scroll.
     bp.focus.current = Some(opener);
     bp.open(Page::StoreApp(id), now);
@@ -15354,9 +15445,13 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         ui.ctx().request_repaint();
         return y - top + 120.0 * s;
     }
+    let interacted = discovery_return_interacted(bp, ui) || f.x || f.y || f.lt || f.rt
+        || f.lb || f.rb || f.start || f.stick_scroll != 0.0
+        || !ui.is_enabled() || !ui.is_visible();
     let (id, total) = match discovery_queue_view(state, pos) {
         DiscoveryQueueView::Item { id, total } => (id, total),
         DiscoveryQueueView::Error(err) => {
+            reconcile_discovery_details_return(bp, ui.ctx(), entered, DiscoveryReturnFrame::Other, interacted);
             heading(ui, f, &mut y, t!("Your discovery queue"));
             y = paint::wrapped(ui.painter(), pos2(left, y), &i18n::tr_dyn(&err), w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 24.0 * s;
             let retry_id = Id::unique("bp-dq-retry");
@@ -15373,6 +15468,10 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             return y - top + 120.0 * s;
         }
         view @ (DiscoveryQueueView::Loading | DiscoveryQueueView::Unavailable) => {
+            let frame = if view == DiscoveryQueueView::Loading {
+                DiscoveryReturnFrame::Loading
+            } else { DiscoveryReturnFrame::Other };
+            reconcile_discovery_details_return(bp, ui.ctx(), entered, frame, interacted);
             heading(ui, f, &mut y, t!("Your discovery queue"));
             let message = if view == DiscoveryQueueView::Loading {
                 t!("Loading your discovery queue…")
@@ -15390,6 +15489,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             return y - top + 120.0 * s;
         }
         view @ (DiscoveryQueueView::Empty | DiscoveryQueueView::Completed) => {
+            reconcile_discovery_details_return(bp, ui.ctx(), entered, DiscoveryReturnFrame::Other, interacted);
             let title = if view == DiscoveryQueueView::Empty {
                 t!("Your discovery queue is empty")
             } else {
@@ -15428,6 +15528,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     };
 
     let Some(card) = card else {
+        reconcile_discovery_details_return(bp, ui.ctx(), entered, DiscoveryReturnFrame::Other, interacted);
         return y - top + 120.0 * s;
     };
     let det_id = card.focus_id("bp-dq-details");
@@ -15454,6 +15555,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
 
     let access = with_store(f.app, f.actions, |st, cx| st.big_picture_access(cx, id)).flatten();
     if matches!(access, Some(Ok(false))) {
+        reconcile_discovery_details_return(bp, ui.ctx(), entered, DiscoveryReturnFrame::Other, interacted);
         y = paint::wrapped(
             ui.painter(),
             pos2(left, y),
@@ -15486,6 +15588,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         return y - top + 120.0 * s;
     }
 
+    reconcile_discovery_details_return(bp, ui.ctx(), entered, DiscoveryReturnFrame::Card(det_id), interacted);
     bp.bg_want = Some(id);
     let details = with_store(f.app, f.actions, |st, cx| st.details_for(cx, id)).flatten();
     let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
@@ -15654,7 +15757,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
                     }
                 }
                 ssse::DiscoveryAction::ViewStorePage => {
-                    open_discovery_store_app(bp, id, det_id, f.now, || {
+                    open_discovery_store_app(bp, ui.ctx(), id, det_id, f.now, || {
                         with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
                     });
                     return extra_y - top + 24.0 * s;
@@ -15746,7 +15849,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     }
     let (r_det, hit_det) = button(bp, ui, f, det_id, pos2(x, y), 0.0, Some(icons::STORE), details_label, Kind::Secondary, None);
     if hit_det.activated {
-        open_discovery_store_app(bp, id, det_id, f.now, || {
+        open_discovery_store_app(bp, ui.ctx(), id, det_id, f.now, || {
             with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
         });
         return y - top + 120.0 * s;
@@ -31228,14 +31331,14 @@ mod store_and_market_bp_tests {
         bp.scroller("page").pos = 250.0;
         bp.scroller("page").target = 265.0;
 
-        open_discovery_store_app(&mut bp, 42, details, 4.0, || {});
+        open_discovery_store_app(&mut bp, &ctx, 42, details, 4.0, || {});
         bp.back(5.0);
         assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), before));
         assert_eq!(bp.page(), Page::DiscoveryQueue(2));
         assert_eq!(bp.focus.current, Some(details));
         assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (250.0, 265.0));
 
-        open_discovery_store_app(&mut bp, 42, details, 6.0, || {});
+        open_discovery_store_app(&mut bp, &ctx, 42, details, 6.0, || {});
         bp.back(7.0);
         assert!(observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), after));
         reset_discovery_queue_page(&mut bp, 7.0);
@@ -31252,6 +31355,101 @@ mod store_and_market_bp_tests {
         bp.back(8.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Store));
         assert_eq!(bp.focus.current, Some(home));
+    }
+
+    #[test]
+    fn w52_m27f_discovery_return_survives_loading_only_without_new_input_or_reorder() {
+        use super::{DiscoveryQueuePublication, DiscoveryQueueScope, DiscoveryReturnFrame,
+            discovery_return_interacted, observe_discovery_queue_anchor, open_discovery_store_app,
+            reconcile_discovery_details_return, reset_discovery_queue_page};
+        use crate::bigpicture::focus::{Dir, Place};
+
+        let opener = Id::unique(("bp-dq-details", 7, 2, 42));
+        let reordered = Id::unique(("bp-dq-details", 7, 2, 43));
+        let loading = Id::unique("bp-dq-loading-back");
+        let next = Id::unique("fixture-next");
+        let scope = Some(DiscoveryQueueScope::Demo);
+        let original = Some(DiscoveryQueuePublication::FirstCard(Id::new(("fixture", 7, 10))));
+        let replacement = Some(DiscoveryQueuePublication::FirstCard(Id::new(("fixture", 8, 10))));
+        for mode in ["neutral", "direction", "confirm", "pointer", "reordered", "replacement", "error", "visit"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.switch_tab(Tab::Store, 1.0, true);
+            bp.open(Page::DiscoveryQueue(2), 2.0);
+            assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), original));
+            bp.scroller("page").pos = 150.0;
+            bp.scroller("page").target = 155.0;
+            open_discovery_store_app(&mut bp, &ctx, 42, opener, 3.0, || {});
+            bp.back(4.0);
+            assert_eq!(bp.focus.current, Some(opener));
+            let return_visit = bp.page_focus_epoch;
+
+            // Drive actual Focus::begin/item/end on distinct egui frames,
+            // rather than assigning the fallback in a state-only fixture.
+            let draw_loading = |bp: &mut BigPicture, time: f64, entered: bool,
+                                dir: Option<Dir>, frame: DiscoveryReturnFrame| {
+                assert!(!observe_discovery_queue_anchor(bp, &ctx, scope.clone(), None));
+                let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        bp.focus.begin(ui, dir, false);
+                        let interacted = discovery_return_interacted(bp, ui);
+                        reconcile_discovery_details_return(bp, ctx, entered, frame, interacted);
+                        let rect = egui::Rect::from_min_size(ui.min_rect().min + egui::vec2(12.0, 12.0),
+                            egui::vec2(100.0, 40.0));
+                        bp.focus.item(ui, loading, rect, ui.clip_rect(), Place::Page);
+                        bp.focus.end(&[loading], loading);
+                    });
+                });
+            };
+            draw_loading(&mut bp, 4.1, true, None, DiscoveryReturnFrame::Loading);
+            assert_eq!(bp.focus.current, Some(loading), "real fallback must occur");
+            draw_loading(&mut bp, 4.2, false, None, DiscoveryReturnFrame::Loading);
+            if mode == "direction" {
+                draw_loading(&mut bp, 4.3, false, Some(Dir::Down), DiscoveryReturnFrame::Loading);
+            } else if mode == "error" {
+                draw_loading(&mut bp, 4.3, false, None, DiscoveryReturnFrame::Other);
+            } else if mode == "visit" {
+                bp.replace_top(Page::DiscoveryQueue(2), 4.3);
+                assert_ne!(bp.page_focus_epoch, return_visit);
+            }
+
+            let final_publication = if mode == "replacement" { replacement } else { original };
+            let reset = observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), final_publication);
+            if mode == "replacement" {
+                assert!(reset);
+                reset_discovery_queue_page(&mut bp, 4.4);
+                assert_eq!(bp.page(), Page::DiscoveryQueue(0));
+                assert_eq!(bp.focus.current, None);
+                continue;
+            }
+            assert!(!reset);
+            let card = if mode == "reordered" { reordered } else { opener };
+            let events = if mode == "pointer" {
+                vec![egui::Event::PointerMoved(egui::pos2(500.0, 500.0))]
+            } else { vec![] };
+            let _ = ctx.run(egui::RawInput { time: Some(4.5), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    bp.focus.begin(ui, None, mode == "confirm");
+                    let interacted = discovery_return_interacted(&bp, ui);
+                    reconcile_discovery_details_return(&mut bp, ctx, false, DiscoveryReturnFrame::Card(card), interacted);
+                    let rect = egui::Rect::from_min_size(ui.min_rect().min + egui::vec2(12.0, 12.0),
+                        egui::vec2(100.0, 40.0));
+                    let clip = ui.clip_rect();
+                    let first = bp.focus.item(ui, next, rect, clip, Place::Page);
+                    let detail = bp.focus.item(ui, card, rect.translate(egui::vec2(120.0, 0.0)), clip, Place::Page);
+                    assert!(!first.activated && !detail.activated, "no replay onto new rows");
+                    bp.focus.end(&[next], next);
+                });
+            });
+            if mode == "neutral" {
+                assert_eq!(bp.focus.current, Some(opener));
+                assert_eq!(bp.page_focus_epoch, return_visit);
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (150.0, 155.0));
+            } else {
+                assert_ne!(bp.focus.current, Some(opener), "{mode} must not restore stale opener");
+            }
+        }
     }
 
     #[test]
@@ -31280,7 +31478,7 @@ mod store_and_market_bp_tests {
         bp.scroller("page").target = 265.0;
         let origin = bp.page_focus_epoch;
         let mut revoked = false;
-        super::open_discovery_store_app(&mut bp, 1145360, opener, 5.0, || revoked = true);
+        super::open_discovery_store_app(&mut bp, &egui::Context::default(), 1145360, opener, 5.0, || revoked = true);
         assert!(revoked);
         assert_eq!(bp.page(), Page::StoreApp(1145360));
         bp.scroller("page").pos = 18.0;
