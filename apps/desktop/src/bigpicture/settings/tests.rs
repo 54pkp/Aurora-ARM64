@@ -3415,50 +3415,62 @@ fn w25_keyboard_theme_swatch_uses_real_preset_colors_and_respects_clip() {
     let clip = rect.shrink2(vec2(0.0, 3.0));
     let actual = OskPreferences::default();
     notifications::publish_osk_prefs(&ctx, &actual);
-    let mut backgrounds = Vec::new();
-    for preset in OskThemePreset::ALL {
-        let colors = OskSkinColors::for_preset(preset);
-        let prefs = OskPreferences { theme:preset, ..OskPreferences::default() };
-        let mut panel = Rect::NOTHING;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            child.set_clip_rect(clip);
-            panel = osk::paint_theme_preview(&mut child, &ui::Theme::default(), rect, 1.9, &prefs)
-                .expect("real native preview");
-            assert_eq!(child.ctx().data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
-                Some(actual.clone()), "preview must not publish its local theme");
-            // Default Steam Enter is intentionally neutral when not composing.
-            // Preserve the original accent-color coverage through the same
-            // native active-cap painter, without fabricating an active key in
-            // the real settings preview.
-            let active = Rect::from_min_size(rect.min+vec2(10.,10.),vec2(60.,40.));
-            use crate::bigpicture::steam_ui::osk::{self as native, SteamOskHostKey, SteamOskKeyKind};
-            native::paint_host_cap(child.painter(),active,SteamOskHostKey {
-                label:"",secondary_label:None,badge:None,kind:SteamOskKeyKind::ToggleOn,
-                compact_ime_face:false
-            },&colors,false,false,None,false,1.0);
-        });
-        out.textures_delta.clear();
-        let shapes = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if rect.intersects(r.rect) => {
-                assert!(clip.contains_rect(s.clip_rect));
-                assert!(rect.contains_rect(r.rect));
-                Some(r)
+    // The native preview intentionally honors the supplied opacity. Exercise
+    // inheriting the current default (92%), the translucent floor, and the
+    // opaque Steam shell path instead of assuming that every shell is opaque.
+    for opacity_pct in [actual.opacity_pct, 60, 100] {
+        let mut backgrounds = Vec::new();
+        for preset in OskThemePreset::ALL {
+            let colors = OskSkinColors::for_preset(preset);
+            let prefs = OskPreferences { theme:preset, opacity_pct, ..OskPreferences::default() };
+            let expected_shell = colors.shell_bg.gamma_multiply(f32::from(opacity_pct) / 100.0);
+            let mut panel = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                child.set_clip_rect(clip);
+                panel = osk::paint_theme_preview(&mut child, &ui::Theme::default(), rect, 1.9, &prefs)
+                    .expect("real native preview");
+                assert_eq!(child.ctx().data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
+                    Some(actual.clone()), "preview must not publish its local theme or opacity");
+                // Default Steam Enter is intentionally neutral when not composing.
+                // Preserve the original accent-color coverage through the same
+                // native active-cap painter, without fabricating an active key in
+                // the real settings preview.
+                let active = Rect::from_min_size(rect.min+vec2(10.,10.),vec2(60.,40.));
+                use crate::bigpicture::steam_ui::osk::{self as native, SteamOskHostKey, SteamOskKeyKind};
+                native::paint_host_cap(child.painter(),active,SteamOskHostKey {
+                    label:"",secondary_label:None,badge:None,kind:SteamOskKeyKind::ToggleOn,
+                    compact_ime_face:false
+                },&colors,false,false,None,false,1.0);
+            });
+            out.textures_delta.clear();
+            let shapes = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if rect.intersects(r.rect) => {
+                    assert!(clip.contains_rect(s.clip_rect));
+                    assert!(rect.contains_rect(r.rect));
+                    Some(r)
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(panel.is_positive() && rect.contains_rect(panel));
+            assert_eq!(shapes.iter().filter(|r| r.fill == expected_shell && r.rect == panel).count(), 1,
+                "preset {preset:?}, opacity {opacity_pct}: exactly one native shell at {panel:?} with {expected_shell:?}");
+            if opacity_pct < 100 {
+                assert!(!shapes.iter().any(|r| r.fill == colors.shell_bg && r.rect == panel),
+                    "translucent preview must not be covered by an opaque shell");
             }
-            _ => None,
-        }).collect::<Vec<_>>();
-        assert!(rect.contains_rect(panel));
-        assert!(shapes.iter().any(|r| r.fill == colors.shell_bg && r.rect == panel));
-        assert!(shapes.iter().filter(|r| r.fill == colors.key_idle).count() >= 10);
-        assert!(shapes.iter().any(|r| r.fill == colors.key_accent));
-        if preset == OskThemePreset::SteamDeckDefault {
-            assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_modifier));
-        } else {
-            assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_accent));
+            assert!(shapes.iter().filter(|r| r.fill == colors.key_idle).count() >= 10);
+            assert!(shapes.iter().any(|r| r.fill == colors.key_accent));
+            if preset == OskThemePreset::SteamDeckDefault {
+                assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_modifier));
+            } else {
+                assert!(shapes.iter().any(|r| panel.contains_rect(r.rect) && r.fill == colors.key_accent));
+            }
+            assert!(!backgrounds.contains(&expected_shell));
+            backgrounds.push(expected_shell);
         }
-        assert!(!backgrounds.contains(&colors.shell_bg));
-        backgrounds.push(colors.shell_bg);
     }
+    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(actual));
 }
 
 #[test]
