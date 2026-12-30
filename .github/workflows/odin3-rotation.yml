@@ -189,7 +189,28 @@ jobs:
             if grep 'not found' underscan-dependencies.log; then exit 1; fi
             grep -aFq 'aurora_output_viewport_v1' "$experimental_sway"
             sha256sum "$experimental_sway" "$prefix/lib64/libwlroots-0.20.so"
-            echo "UNDERSCAN_COMPILE_ONLY: scanner and ARM64 C build complete; INPUT_NOT_INTEGRATED; runtime NOT_RUN"
+            # Execute the pure geometry contract against this exact built
+            # private shared library, not an extracted/duplicated implementation.
+            test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
+            test "$(pkg-config --variable=libdir wlroots-0.20)" = "$prefix/lib64"
+            native_test="$PWD/test-underscan-native"
+            cc -std=gnu11 -Wall -Wextra -Werror -O2 -fno-fast-math -Wl,-z,now \
+              $(pkg-config --cflags wlroots-0.20 wayland-server) tools/test-odin3-underscan.c \
+              -o "$native_test" "$prefix/lib64/libwlroots-0.20.so" -lm
+            test -x "$native_test"
+            readelf -h "$native_test" | grep -E 'Machine: +AArch64$'
+            readelf -d "$native_test" | grep -F 'Shared library: [libwlroots-0.20.so]'
+            readelf --dyn-syms --wide "$native_test" > underscan-native-symbols.log
+            for symbol in wlr_scene_underscan_validate wlr_scene_underscan_forward wlr_scene_underscan_inverse wlr_box_transform wlr_fbox_transform wlr_output_transform_invert; do
+              grep -E " UND[[:space:]]+${symbol}(@[^[:space:]]+)?([[:space:]]+[(][0-9]+[)])?[[:space:]]*$" underscan-native-symbols.log
+            done
+            LD_LIBRARY_PATH="$prefix/lib64" ldd "$native_test" > underscan-native-dependencies.log
+            grep -F "libwlroots-0.20.so => $prefix/lib64/libwlroots-0.20.so " underscan-native-dependencies.log
+            if grep 'not found' underscan-native-dependencies.log; then exit 1; fi
+            sha256sum tools/test-odin3-underscan.c "$native_test" "$prefix/lib64/libwlroots-0.20.so"
+            LD_LIBRARY_PATH="$prefix/lib64" "$native_test" | tee underscan-native-result.log
+            grep -Ex '^UNDERSCAN_NATIVE_C_PASS checks=[1-9][0-9]*$' underscan-native-result.log
+            echo "UNDERSCAN_NATIVE_C: ARM64 private helper runtime PASS; INPUT_NOT_INTEGRATED; compositor/device runtime NOT_RUN"
             # No experimental Sway install, package, or output artifact.
             exit 0
           fi
