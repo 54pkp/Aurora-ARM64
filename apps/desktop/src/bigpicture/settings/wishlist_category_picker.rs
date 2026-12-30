@@ -107,6 +107,10 @@ struct Surface {
     offset: f32,
     painted: Option<u64>,
     readback: actions::ReadbackMemory,
+    // Once a Ready list removes the focused choice, only a fresh intentional
+    // navigation or a fresh click can select another row in this visit.
+    choice_retired: bool,
+    reselection_frame: Option<u64>,
     blocked_contact: Option<u64>,
     mixed_frame: Option<u64>,
     drag: Option<(egui::Pos2,egui::Pos2,bool)>,
@@ -121,6 +125,11 @@ impl Surface {
         self.drag = None;
         self.focus.take_press();
         self.focus.retire_drawer_pointer_for_repaint();
+    }
+
+    fn observe_reselection(&mut self, frame: u64, presses: &[(Press,bool)]) {
+        self.reselection_frame=presses.iter().any(|&(press,repeat)|
+            !repeat&&matches!(press,Press::Move(Dir::Up|Dir::Down))).then_some(frame);
     }
 
     fn continuous(&self, frame: u64) -> bool {
@@ -261,12 +270,13 @@ pub(super) fn capture(bp:&mut BigPicture,ctx:&egui::Context,
         // Include repeated/duplicate A: input_batch intentionally strips them
         // from confirm, but they still contest a simultaneous pointer gesture.
         let pad_edge = presses.iter().any(|(press, _)| matches!(press, Press::A | Press::Move(_)));
-        if actions::mixed_contact(contact, pad_edge) {
-            if let Some(picker) = bp.settings.listed_dropdown.wishlist_categories.as_mut() {
-                picker.surface.mixed_frame=Some(ctx.cumulative_frame_nr());
-            }
-            return SettingsDropdownFrame { blocks_background: true, ..Default::default() };
+        let mixed=actions::mixed_contact(contact,pad_edge);
+        if let Some(picker)=bp.settings.listed_dropdown.wishlist_categories.as_mut() {
+            let frame=ctx.cumulative_frame_nr();
+            picker.surface.observe_reselection(frame,presses);
+            if mixed {picker.surface.mixed_frame=Some(frame);}
         }
+        if mixed {return SettingsDropdownFrame { blocks_background: true, ..Default::default() };}
         out
     }
 }
@@ -453,16 +463,36 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let root=if recovery { opener().with(("wishlist-read-again",opened)) }
         else { opener().with(("wishlist-checklist",opened)) };
     let previous=surface.focus.current;
-    // A suspended paint can return only to the exact ID still published in
-    // this current Ready model. Otherwise use the existing safe category fallback.
-    if let Some(choice)=surface.readback.returning(&items) {
+    // A Ready reload may preserve the exact ID, never a name or ordinal.
+    // Do not let the shared drawer's default focus turn a removed choice
+    // into a different write target, even after the reload frame settles.
+    if changed && !recovery && previous.is_some()
+        && !items.iter().any(|row|Some(row.choice.id(root))==previous)
+    {
+        surface.choice_retired=true;
+    }
+    if !surface.choice_retired
+        && let Some(choice)=surface.readback.returning(&items)
+    {
         surface.focus.current=Some(choice.id(root));
     }
-    surface.focus.begin_drawer(ui,input.dir.filter(|_|actionable&&!contact),
-        actionable&&!contact&&input.confirm&&!input.raw_move, |_|false,false);
-    if !items.iter().any(|row|Some(row.choice.id(root))==surface.focus.current) {
+    let navigating=actionable&&!contact&&input.dir.is_some();
+    let retired=surface.choice_retired;
+    surface.focus.begin_drawer(ui,input.dir.filter(|_|navigating&&!retired),
+        actionable&&!contact&&!retired&&input.confirm&&!input.raw_move, |_|false,false);
+    if retired {
+        // No logical focus on idle, A, or hover. A direction starts a new
+        // selection, never a write; an independent pointer click can also
+        // choose one exact row through the existing pointer/geometry guard.
+        surface.focus.current=None;
+        if navigating&&surface.reselection_frame==Some(frame) {surface.choice_retired=false;}
+    }
+    if !surface.choice_retired
+        && !items.iter().any(|row|Some(row.choice.id(root))==surface.focus.current)
+    {
         surface.focus.current=items.iter().find(|row|matches!(row.choice,Choice::Category(_)))
             .or_else(||items.first()).map(|row|row.choice.id(root));
+        surface.focus.by_pointer=false;
     }
     if !actionable||input.raw_move {
         surface.focus.take_press();
@@ -472,9 +502,13 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     if scroll_motion {
         surface.offset=(surface.offset-wheel-drag_delta).clamp(0.0,(total-body_h).max(0.0));
         let visible=visible_focus_index(active,surface.offset,row_h,body_h,items.len());
-        surface.focus.current=Some(items[visible].choice.id(root));
-        surface.focus.by_pointer=false;
-    } else if settling||previous!=surface.focus.current||geom_changed||changed||surface.focus.moved {
+        if !surface.choice_retired {
+            surface.focus.current=Some(items[visible].choice.id(root));
+            surface.focus.by_pointer=false;
+        }
+    } else if !surface.choice_retired
+        && (settling||previous!=surface.focus.current||geom_changed||changed||surface.focus.moved)
+    {
         surface.offset=reveal_row_offset(surface.offset,active,row_h,body_h,total);
     }
     surface.offset=surface.offset.clamp(0.0,(total-body_h).max(0.0));
@@ -493,7 +527,13 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             response.widget_info(||category_widget_info(*row,ui.is_enabled()));
         }
         if actionable&&!input.raw_move&&hit.activated {
-            if full && picked.is_none() {picked=Some(row.choice);}
+            if full && picked.is_none() {
+                picked=Some(row.choice);
+                if surface.choice_retired {
+                    surface.choice_retired=false;
+                    surface.focus.current=Some(row.choice.id(root));
+                }
+            }
             else if !full {
                 let top=i as f32*row_h;
                 surface.offset=if top<surface.offset{top}else{top+row_h-body_h};
@@ -501,7 +541,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             }
         }
         if !visible.is_positive() {continue;}
-        let focus=surface.focus.current==Some(row.choice.id(root));
+        let focus=!surface.choice_retired&&surface.focus.current==Some(row.choice.id(root));
         let ink=if focus{Color32::from_rgb(35,38,46)}else{Color32::from_rgb(220,222,223)};
         let painter=p.with_clip_rect(visible);
         if focus {painter.rect_filled(rect,0,Color32::WHITE);}
@@ -570,6 +610,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         p.with_clip_rect(body).rect_filled(Rect::from_min_size(pos2(body.right()-3.0,top),vec2(3.0,thumb)),1,Color32::GRAY);
     }
     surface.focus.hide_ring();
+    if surface.choice_retired {surface.focus.current=None;}
     let selected=items.iter().find(|row|Some(row.choice.id(root))==surface.focus.current)
         .map(|row|row.choice);
     surface.readback.record(version,items,selected);
@@ -989,6 +1030,67 @@ mod tests {
         assert_eq!(bp.page(),Page::Settings);
         assert_eq!(bp.settings.section,NOTIFICATIONS);
         assert_eq!(bp.focus.current,Some(opener()));
+    }
+
+    #[test]
+    fn m26w_removed_wishlist_choice_waits_for_new_selection() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
+        let opened=ctx.cumulative_frame_nr();
+        let root=opener().with(("wishlist-checklist",opened));
+        let mut surface=Surface::default();
+        let duplicate="合成测试同名愿望单分类长标签".repeat(20);
+        let first_visible=std::cell::Cell::new(None);
+        let mut time=0.0;
+        let mut pass=|version:u64, ids:&[u64], presses:&[(Press,bool)], events:Vec<egui::Event>| {
+            time+=1.0/120.0;
+            let (back,input)=input_batch(presses,false);
+            let mut edit=None;
+            let out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                time:Some(time),events,..Default::default()},|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                if !back {
+                    surface.observe_reselection(ctx.cumulative_frame_nr(),presses);
+                    let rows=project_values(ids.iter().copied().map(|id|(id,42,false))).unwrap();
+                    edit=draw_list(&mut surface,ui,screen,1.5,opened,version,rows,
+                        |_|Some(duplicate.as_str()),&input).and_then(Choice::edit);
+                    first_visible.set(surface.visible_rows.first().map(|(_,rect)|rect.center()));
+                }
+            });
+            assert!(!format!("{:?}",out.platform_output.events).contains(duplicate.as_str()));
+            (edit,surface.focus.current)
+        };
+        let confirm=[(Press::A,false)];
+        let down=[(Press::Move(Dir::Down),false)];
+        let back_and_confirm=[(Press::B,false),(Press::A,false)];
+        let id=|key|Some(Choice::Category(key).id(root));
+        assert_eq!(pass(1,&[7,9],&[],vec![]),(None,id(7)));
+        assert_eq!(pass(1,&[7,9],&[],vec![]),(None,id(7)));
+        // Same real identity survives reordered Ready even when every
+        // display name and item count is indistinguishable.
+        assert_eq!(pass(2,&[9,7],&confirm,vec![]),(None,id(7)));
+        assert_eq!(pass(2,&[9,7],&confirm,vec![]),(Some(WishlistCategoryEdit::Flip(7)),id(7)));
+        // Delete the selection and put a visually identical different ID
+        // at its ordinal. Neither the arrival nor later A may edit it.
+        assert_eq!(pass(3,&[9,70],&confirm,vec![]),(None,None));
+        assert_eq!(pass(3,&[9,70],&[],vec![]),(None,None));
+        assert_eq!(pass(3,&[9,70],&confirm,vec![]),(None,None));
+        // An additional Ready must not autonomously reselect; a fresh
+        // directional input does, without writing on that same event.
+        assert_eq!(pass(4,&[70,9],&confirm,vec![]),(None,None));
+        assert_eq!(pass(4,&[70,9],&[(Press::Move(Dir::Down),true)],vec![]),(None,None));
+        assert_eq!(pass(4,&[70,9],&down,vec![]),(None,id(70)));
+        assert_eq!(pass(4,&[70,9],&confirm,vec![]),(Some(WishlistCategoryEdit::Flip(70)),id(70)));
+        assert_eq!(pass(4,&[70,9],&back_and_confirm,vec![]),(None,id(70)));
+        // In a new transition, hover over a replacement is not a choice.
+        // A distinct down/up on its current paint is the only pointer write.
+        assert_eq!(pass(5,&[9],&[],vec![]),(None,None));
+        let pos=first_visible.get().unwrap();
+        assert_eq!(pass(5,&[9],&[],vec![egui::Event::PointerMoved(pos)]),(None,None));
+        let edge=|pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert_eq!(pass(5,&[9],&[],edge(true)),(None,None));
+        assert_eq!(pass(5,&[9],&[],edge(false)),(Some(WishlistCategoryEdit::Flip(9)),id(9)));
     }
 
     #[test]
