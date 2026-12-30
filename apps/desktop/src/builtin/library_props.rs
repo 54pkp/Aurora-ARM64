@@ -2250,13 +2250,14 @@ mod m29g_art_picker_tests {
         let (rt, ctx, mut p, release) = setup();
         let mut frames = vec![];
         for _ in 0..4 {
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 frames.push(frame);
                 assert!(p.poll_with(Some(SCOPE), frame, Instant::now, true,
                     |_, _, _| true, no_import).is_none());
                 ui.label("ordinary property frame");
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert!(frames.last() > frames.first());
         assert_eq!(p.start_with(&ctx, rt.handle(), SCOPE, "logo", None,

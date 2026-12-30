@@ -525,7 +525,7 @@ mod article_return_tests {
                     assert_eq!(bp.scroller("page").pos, before);
                     assert!(ui.ctx().data(|d| d.get_temp::<ArticleReturn>(article_return_id(ui.ctx())).is_some()));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
             }
             let events = if old_release {
                 vec![egui::Event::PointerButton { pos: pos2(80.0, 205.0),

@@ -1132,13 +1132,14 @@
                 focus.current = Some(row);
                 let mut tick = |press: bool, scope: Option<Id>, clip: Rect| {
                     let mut fired = false;
-                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         focus.by_pointer = false;
                         focus.begin(ui, None, press);
                         fired = installed_review_button(ui, &mut focus, row, rect, clip,
                             icons::TRASH, "Confirm", SpButtonKind::Danger, None, scope, scale);
                         focus.end(&[row], row);
-                    }).textures_delta.clear();
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     fired
                 };
                 assert!(!tick(true, Some(scope_a), screen), "first-frame held press must not activate");
