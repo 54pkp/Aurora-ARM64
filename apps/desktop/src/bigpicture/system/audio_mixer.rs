@@ -2676,6 +2676,55 @@ pub(in crate::bigpicture) struct SettingsAudioRequest {
     pub(in crate::bigpicture) edit: SettingsAudioEdit,
 }
 
+// One output write owns one continuous observation interval. A later
+// matching sample cannot revive a receipt after contrary target or mute evidence.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(in crate::bigpicture) struct SettingsOutputReceiptFence {
+    revoked: bool,
+    selected: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SettingsOutputReceiptFence {
+    pub(in crate::bigpicture) fn observe(
+        &mut self, request: &SettingsAudioRequest,
+        before: &SettingsAudioSnapshot, after: &SettingsAudioSnapshot,
+    ) -> bool {
+        if self.revoked { return false; }
+        if request.target.kind != SettingsAudioKind::Output { return true; }
+        use SettingsAudioEdit::*;
+        let compatible = match &request.edit {
+            Gain { muted, .. } => after.matching(&request.target).is_some_and(|row|
+                after.matches_level_target(&request.target) && row.volume.is_some()
+                    && row.mute == Some(*muted)),
+            Route { previous } | Pin { previous, .. } => {
+                let same_mute = before.matching(&request.target).and_then(|row| row.mute)
+                    .is_some_and(|mute| after.matching(&request.target)
+                        .is_some_and(|row| row.mute == Some(mute)));
+                let current = after.current(SettingsAudioKind::Output);
+                let requested = current.is_some_and(|node| node.target == request.target);
+                let still_previous = match previous {
+                    Some(target) => current.is_some_and(|node| &node.target == target)
+                        && after.matching(target).is_some(),
+                    // Only a genuinely absent prior default may stay absent;
+                    // ambiguous defaults must never be treated as absence.
+                    None => !after.nodes.iter().any(|row|
+                        row.target.kind == SettingsAudioKind::Output && row.is_default),
+                };
+                let compatible = same_mute && (requested || !self.selected && still_previous);
+                if compatible && requested { self.selected = true; }
+                compatible
+            }
+            // Auto intentionally permits a policy-selected candidate.
+            // Other edits retain their existing confirmation contracts.
+            _ => true,
+        };
+        self.revoked = !compatible;
+        compatible
+    }
+}
+
 impl SettingsAudioRequest {
     // Reset lets WirePlumber choose a candidate (rather than setting a
     // predicted endpoint). Admit only a complete inventory of safe candidates.
@@ -2894,6 +2943,89 @@ mod w13_settings_audio_receipts {
             "Settings\n └─ Default Configured Devices:\n 0.  Audio/Sink sink_a\n 1. Audio/Source mic_a",
             (2,3,100,1,2,3,4));
         result
+    }
+
+    #[test]
+    fn w52_m26s_gain_receipt_cannot_revive_after_disconnect_or_mute_change() {
+        let origin = clear_fixture(); // muted sink_a (headset), sink_b (speaker)
+        let request = SettingsAudioRequest {
+            target: origin.nodes[0].target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 25, to: 40, muted: true },
+        };
+        let mut applied = origin.clone();
+        applied.nodes[0].volume = Some(40);
+        assert_eq!(request.command_if_fresh(&origin).unwrap(), ["set-sink-volume", "41", "40%"]);
+        assert!(request.confirmed(&applied));
+        let mut speaker = origin.clone();
+        speaker.nodes[0].is_default = false;
+        speaker.nodes[1].is_default = true;
+        let mut absent = origin.clone();
+        absent.nodes.remove(0);
+        let mut replaced = applied.clone();
+        replaced.nodes[0].target.serial += 100;
+        let mut unmuted = applied.clone();
+        unmuted.nodes[0].mute = Some(false);
+        for incompatible in [speaker.clone(), absent, replaced, unmuted] {
+            let mut fence = SettingsOutputReceiptFence::default();
+            assert!(fence.observe(&request, &origin, &origin));
+            assert!(!fence.observe(&request, &origin, &incompatible));
+            assert!(!fence.observe(&request, &origin, &applied));
+        }
+        let retry = SettingsAudioRequest {
+            target: speaker.nodes[1].target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 25, to: 40, muted: true },
+        };
+        assert_eq!(retry.command_if_fresh(&speaker).unwrap(), ["set-sink-volume", "42", "40%"]);
+        let mut recovered = speaker.clone();
+        recovered.nodes[1].volume = Some(40);
+        let mut fresh = SettingsOutputReceiptFence::default();
+        assert!(fresh.observe(&retry, &speaker, &speaker));
+        assert!(fresh.observe(&retry, &speaker, &recovered) && retry.confirmed(&recovered));
+        assert_eq!(recovered.nodes[1].mute, Some(true));
+    }
+
+    #[test]
+    fn w52_m26s_selection_only_continuous_previous_to_requested_target() {
+        let origin = clear_fixture();
+        let request = SettingsAudioRequest {
+            target: origin.nodes[1].target.clone(),
+            edit: SettingsAudioEdit::Route { previous: Some(origin.nodes[0].target.clone()) },
+        };
+        assert_eq!(request.command_if_fresh(&origin).unwrap(), ["set-default-sink", "sink_b"]);
+        let mut speaker = origin.clone();
+        speaker.nodes[0].is_default = false;
+        speaker.nodes[1].is_default = true;
+        let mut normal = SettingsOutputReceiptFence::default();
+        assert!(normal.observe(&request, &origin, &origin));
+        assert!(normal.observe(&request, &origin, &speaker) && request.confirmed(&speaker));
+        assert!(!normal.observe(&request, &origin, &origin));
+        assert!(!normal.observe(&request, &origin, &speaker));
+        let mut missing = origin.clone();
+        missing.nodes[0].is_default = false;
+        let mut third = origin.clone();
+        third.nodes[0].is_default = false;
+        let mut other = origin.nodes[0].clone();
+        other.target.index = 99;
+        other.target.serial = 99;
+        other.target.name = "third_sink".into();
+        third.nodes.push(other);
+        let mut changed_mute = speaker.clone();
+        changed_mute.nodes[1].mute = Some(false);
+        for incompatible in [missing, third, changed_mute] {
+            let mut fence = SettingsOutputReceiptFence::default();
+            assert!(fence.observe(&request, &origin, &origin));
+            assert!(!fence.observe(&request, &origin, &incompatible));
+            assert!(!fence.observe(&request, &origin, &speaker));
+        }
+        let retry = SettingsAudioRequest {
+            target: origin.nodes[0].target.clone(),
+            edit: SettingsAudioEdit::Route { previous: Some(speaker.nodes[1].target.clone()) },
+        };
+        assert_eq!(retry.command_if_fresh(&speaker).unwrap(), ["set-default-sink", "sink_a"]);
+        let mut fresh = SettingsOutputReceiptFence::default();
+        assert!(fresh.observe(&retry, &speaker, &speaker));
+        assert!(fresh.observe(&retry, &speaker, &origin) && retry.confirmed(&origin));
+        assert_eq!(origin.nodes[0].mute, Some(true));
     }
 
     #[test]
