@@ -97,13 +97,11 @@ fn point_reward_readback(state: &client::State, item: &RewardItem) -> PointRewar
 }
 
 fn card_ownership(state: &client::State, item: &RewardItem) -> Option<&'static str> {
-    if !point_reward_preview::is_customization_reward(item) {
-        return None;
-    }
+    // The profile readback itself validates exact app/class/item type.
+    // No artwork class allowlist, negative inference or redemption claim.
     match point_reward_readback(state, item) {
-        PointRewardReadback::Owned | PointRewardReadback::Equipped => {
-            Some(t!("Owned. Eligibility is not verified here"))
-        }
+        PointRewardReadback::Owned => Some(t!("Owned")),
+        PointRewardReadback::Equipped => Some(t!("Equipped")),
         PointRewardReadback::Unknown => None,
     }
 }
@@ -117,6 +115,15 @@ fn canonical_apps(mut apps: Vec<AppId>) -> Vec<AppId> {
 }
 
 type Page = Option<Result<std::sync::Arc<RewardPage>, String>>;
+
+/// A single keyboard/controller footer handoff; the public request is
+/// already bound to this catalog generation and page slot.
+struct PageReveal {
+    generation: u64,
+    index: usize,
+    cursor: String,
+    prior: HashSet<RewardKey>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Footer<'a> {
@@ -356,11 +363,42 @@ pub(super) struct Points {
     contact:Option<Contact>,
     last_frame:Option<(egui::ViewportId,u64)>,
     theme_visit: Option<(NativeScope, u64)>,
+    page_reveal: Option<PageReveal>,
+    page_restoring: bool,
+    page_confirm_guard: bool,
 }
 impl Points {
     fn retire_view(&mut self){
         self.preview=None;self.focus=None;self.restore=None;self.painted=None;self.contact=None;
         self.restoring_preview=false;
+        self.page_reveal=None;self.page_restoring=false;self.page_confirm_guard=false;
+    }
+
+    fn cancel_page_reveal(&mut self) {
+        self.page_reveal=None;
+        if self.page_restoring {self.restore=None;self.page_restoring=false;}
+        self.page_confirm_guard=false;
+    }
+
+    fn finish_page_reveal(&mut self, pages:&[Page], keys:&[RewardKey], allowed:bool) {
+        let Some(ticket)=self.page_reveal.as_ref() else {return;};
+        if !allowed || self.focus!=Some(Target::More) || ticket.generation!=self.generation
+            || ticket.index.checked_add(1)!=Some(pages.len())
+            || ticket.index.checked_sub(1).and_then(|i|pages.get(i)).and_then(|p|p.as_ref())
+                .and_then(|p|p.as_ref().ok()).and_then(|p|p.next.as_deref())!=Some(ticket.cursor.as_str()) {
+            self.cancel_page_reveal();return;
+        }
+        let Some(result)=pages[ticket.index].as_ref() else {return;};
+        let target = if result.is_ok() {
+            keys.iter().copied().find(|key|!ticket.prior.contains(key)).map(Target::Item)
+                .or_else(||matches!(page_footer(pages),Footer::More(_)).then_some(Target::More))
+                .or_else(||keys.last().copied().map(Target::Item))
+                .unwrap_or(Target::Shelf(self.shelf))
+        } else {Target::More};
+        self.page_reveal=None;
+        self.page_restoring=true;self.page_confirm_guard=true;
+        self.focus=Some(target);self.restore=Some(target);
+        self.painted=None;self.contact=None;
     }
 
     fn return_from_preview(&mut self, opener: RewardKey, items: &[&RewardItem]) {
@@ -579,11 +617,13 @@ impl Store {
         let key=catalog_key(self.points.shelf);
         let empty=matches!(key.shelf,Shelf::Game(0))||key.shelf==Shelf::YourGames&&key.apps.is_empty();
         if self.points.reconcile(key)&&!empty{self.points_more(None);}
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_secs());
         let pointer=Pointer::read(ui);
         let manual_scroll=ui.input(|i|i.smooth_scroll_delta.y!=0.0 ||
             i.pointer.primary_down()&&i.pointer.press_origin().zip(i.pointer.interact_pos())
                 .is_some_and(|(from,to)|from.distance(to)>6.0));
         if manual_scroll{
+            self.points.cancel_page_reveal();
             if !self.points.restoring_preview { self.points.restore=None; }
             self.points.contact=None;
         }
@@ -599,10 +639,17 @@ impl Store {
         }else{None};
         let dir=native.and_then(|n|n.dir).or(desktop_dir);
         let confirm=active&&native.map_or(raw_confirm&&desktop_card_focused,|n|n.confirm);
+        if dir.is_some() || pointer.pressed.is_some() || !active || !ctx.state.online() {
+            self.points.cancel_page_reveal();
+        }
         let pages=self.points.pages.iter().map(|p|match &*p.lock().unwrap(){
             Load::Loading=>None,Load::Ready(r)=>Some(Ok(r.clone())),Load::Failed(e)=>Some(Err(e.clone()))
         }).collect::<Vec<Page>>();
         let items=current_items(&pages);
+        if active && let Some(now)=now
+            && let Some(next)=items.iter().filter_map(|i|i.next_window_boundary(now)).min() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(next-now));
+        }
         let retired = self.points.preview.as_ref()
             .filter(|p| !p.current(self.points.generation, &items)).map(Preview::key);
         if let Some(key) = retired {
@@ -623,7 +670,7 @@ impl Store {
                 &&!ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space));
             let key=preview.key();
             let readback = point_reward_readback(ctx.state, &preview.item);
-            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral,readback);
+            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral,readback,now);
             match choice{
                 Choice::Back=>{
                     self.points.return_from_preview(key, &items);
@@ -665,10 +712,9 @@ impl Store {
         let footer=page_footer(&pages);
         let first_failed=matches!(pages.first(),Some(Some(Err(_))));
         let more=first_failed||matches!(footer,Footer::More(_)|Footer::Retry(_));
-        if self.points.focus==Some(Target::More) && !more && footer!=Footer::Loading {
-            self.points.restore=keys.last().copied().map(Target::Item);
-            self.points.focus=self.points.restore;
-        }
+        self.points.finish_page_reveal(&pages,&keys,active&&!manual_scroll&&ctx.state.online());
+        // A pointer request (or a cancelled keyboard handoff) never scrolls
+        // to an arbitrary last item on completion. Up from More remains valid.
         let sidebar=210.0_f32.min((ui.available_width()*0.35).max(1.0));
         let column_gap=18.0_f32.min((ui.available_width()*0.04).max(0.0));
         let width=(ui.available_width()-sidebar-column_gap).max(1.0);
@@ -678,14 +724,14 @@ impl Store {
                 .or_else(||more.then_some(Target::More)).or(Some(Target::Shelf(self.points.shelf)));
             self.points.focus=self.points.restore;
         }
-        if !self.points.restoring_preview && let Some(focus)=self.points.focus && let Some(dir)=dir
+        if !self.points.restoring_preview && !self.points.page_restoring && let Some(focus)=self.points.focus && let Some(dir)=dir
             && let Some(target)=move_target(focus,dir,&keys,per,self.points.shelf,more){
             self.points.focus=Some(target);self.points.restore=Some(target);self.points.contact=None;
         }
         let generation=self.points.generation;
         let mut turn=Turn{active:active&&!manual_scroll,confirm,dir,pointer,old:self.points.painted.clone(),
             next:Painted{frame,generation,cells:Vec::new()},spent:false,
-            restoring_preview:self.points.restoring_preview};
+            restoring_preview:self.points.restoring_preview||self.points.page_restoring||self.points.page_confirm_guard};
         if !active||(!pointer.held&&!pointer.released&&pointer.pressed.is_none()){self.points.contact=None;}
         let mut shelf_pick=None;let mut detail_pick=None;let mut footer_pick=None;let mut retry_first=false;
         ui.horizontal_top(|ui|{
@@ -728,7 +774,7 @@ impl Store {
                         ui.spacing_mut().item_spacing.x=gap;
                         for item in row{
                             let Some(key)=item.key()else{continue;};let target=Target::Item(key);
-                            let response=reward_card(ui,t,ctx.state,item,cw,target_id(ui,generation,target),self.points.focus==Some(target));
+                            let response=reward_card(ui,t,ctx.state,item,cw,target_id(ui,generation,target),self.points.focus==Some(target),now);
                             if turn.visit(ui,&response,target,Some(*item),&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation)
                             {detail_pick=Some((**item).clone());}
                         }
@@ -752,7 +798,13 @@ impl Store {
                 }
             });
         });
-        if self.points.restore.is_none() { self.points.restoring_preview=false; }
+        if self.points.restore.is_none() {
+            self.points.restoring_preview=false;self.points.page_restoring=false;
+            if !raw_confirm && !confirm && !pointer.held && !pointer.released && pointer.pressed.is_none()
+                && !ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space)) {
+                self.points.page_confirm_guard=false;
+            }
+        }
         if let Some(shelf)=shelf_pick{
             self.points.shelf=shelf;self.points.key=None;self.points.retire_view();ui.ctx().request_repaint();
         }else if retry_first{
@@ -762,7 +814,13 @@ impl Store {
             self.points.contact=None;self.points.painted=None;ui.ctx().request_repaint();
         }else{
             if let Some((cursor,retry))=footer_pick{
-                if retry{self.points.pages.pop();}self.points_more(Some(cursor));
+                if retry{self.points.pages.pop();}
+                if confirm && !pointer.held && !pointer.released && pointer.pressed.is_none()
+                    && active && ctx.state.online() {
+                    self.points.page_reveal=Some(PageReveal{generation,index:self.points.pages.len(),cursor:cursor.clone(),
+                        prior:keys.iter().copied().collect()});
+                }
+                self.points_more(Some(cursor));
             }
             if pointer.released {self.points.contact=None;}
             if active{self.points.painted=Some(turn.next);}
@@ -791,9 +849,9 @@ fn list_row(ui: &mut Ui, t: &Theme, label: &str, selected: bool,id:egui::Id) -> 
 fn card_metrics(width:f32)->(f32,f32,f32){
     let pad=10.0_f32.min(width*0.15);
     let img=(width-2.0*pad).max(1.0);
-    (pad,img,pad*2.0+img+76.0)
+    (pad,img,pad*2.0+img+96.0)
 }
-fn reward_card(ui: &mut Ui, t: &Theme, state: &client::State, it: &RewardItem, width: f32,id:egui::Id,focused:bool) -> egui::Response {
+fn reward_card(ui: &mut Ui, t: &Theme, state: &client::State, it: &RewardItem, width: f32,id:egui::Id,focused:bool,now:Option<u64>) -> egui::Response {
     let (pad,img,h)=card_metrics(width);
     let (_,rect)=ui.allocate_space(vec2(width,h));
     let resp=ui.interact(rect,id,Sense::click());
@@ -819,6 +877,9 @@ fn reward_card(ui: &mut Ui, t: &Theme, state: &client::State, it: &RewardItem, w
         ui.label(w::text_semibold(point_reward_preview::price(it), 13.0, t.text));
     });
 
+    if let Some(status)=point_reward_preview::sale_window_label(it,now) {
+        b.add(egui::Label::new(w::text(status,11.5,t.text_dim)).truncate().selectable(false)).on_hover_text(status);
+    }
     if let Some(status) = card_ownership(state, it) {
         b.add(egui::Label::new(w::text(status, 11.5, t.text_dim)).truncate().selectable(false));
     }
@@ -895,6 +956,7 @@ mod tests {
             ticket, result: Ok(StartupMovieInventory::from_entries(vec![entry], 1).unwrap()),
         });
         assert!(state.owned_startup_movies().is_some());
+        assert!(!state.profile_owned_items_current());
         assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Unknown);
         state.apply(&client::Event::ProfileEdit(Ok(ProfileEdit {
             startup_movies_owner: 7, startup_movies_epoch: 31,
@@ -909,8 +971,10 @@ mod tests {
             ticket, result: Err(StartupMovieFailure::Timeout),
         });
         assert!(state.owned_startup_movies().is_none());
+        assert!(state.profile_owned_items_current());
         assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Owned);
         state.apply(&client::Event::ProfileEdit(Err("synthetic web failure".into())));
+        assert!(!state.profile_owned_items_current());
         assert_eq!(point_reward_readback(&state, &item), PointRewardReadback::Unknown);
     }
 
@@ -921,7 +985,7 @@ mod tests {
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 31 });
         state.apply(&client::Event::Link(client::Link::Online));
-        let items = [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR].map(|class| RewardItem {
+        let items = [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR, class::BACKGROUND, class::MINI_BACKGROUND, class::AVATAR_FRAME, class::PROFILE].map(|class| RewardItem {
             defid: 81, app_id: 440, class, community_item_type: 7, ..Default::default()
         });
         assert!(items.iter().all(|item| card_ownership(&state, item).is_none()));
@@ -930,12 +994,13 @@ mod tests {
             startup_movies_epoch: 31,
             point_reward_inventory: items.iter().map(|item| PointRewardInventoryEntry {
                 key: item.community_key().unwrap(),
-                equipped: item.class == class::AVATAR,
+                equipped: matches!(item.class,class::AVATAR|class::BACKGROUND|class::AVATAR_FRAME),
             }).collect(),
             ..Default::default()
         })));
         for item in &items {
-            assert!(card_ownership(&state, item).is_some());
+            assert_eq!(card_ownership(&state,item),Some(if matches!(item.class,class::AVATAR|class::BACKGROUND|class::AVATAR_FRAME){t!("Equipped")}else{t!("Owned")}));
+            assert_eq!(card_ownership(&state,&RewardItem{app_id:441,..(*item).clone()}),None);
             let other = RewardItem { community_item_type: 81, ..(*item).clone() };
             assert!(card_ownership(&state, &other).is_none(), "defid is not the community item type");
         }
@@ -1233,6 +1298,104 @@ mod tests {
         assert_eq!(page_footer(&pages), Footer::Done);
         assert_eq!(page_footer(&[page("  ")]), Footer::Done);
         assert_eq!(page_footer(&[Some(Err("first".into()))]), Footer::Done);
+    }
+
+    #[test]
+    fn w53_more_handoff_reveals_first_new_card_once_and_requires_fresh_confirm() {
+        let item=|defid|RewardItem{defid,app_id:440,class:class::BACKGROUND,
+            name:format!("Synthetic long reward {defid} with a readable caption"),..Default::default()};
+        let make_page=|items:Vec<RewardItem>, next:Option<&str>| Some(Ok(std::sync::Arc::new(
+            RewardPage{items,next:next.map(str::to_owned),..Default::default()})));
+        let first=(1..=24).map(item).collect::<Vec<_>>();
+        let old_keys=first.iter().filter_map(RewardItem::key).collect::<HashSet<_>>();
+        let start=|points:&mut Points,index,cursor:&str,prior:HashSet<RewardKey>| {
+            points.focus=Some(Target::More);
+            points.page_reveal=Some(PageReveal{generation:points.generation,index,cursor:cursor.into(),prior});
+        };
+        let mut points=Points::default(); points.generation=5;
+        start(&mut points,1,"second",old_keys.clone());
+        let mut pages=vec![make_page(first.clone(),Some("second")),None];
+        points.finish_page_reveal(&pages,&first.iter().filter_map(RewardItem::key).collect::<Vec<_>>(),true);
+        assert!(points.page_reveal.is_some()&&points.restore.is_none());
+        pages[1]=make_page(vec![item(24),item(25),item(26)],Some("third"));
+        let keys=current_items(&pages).iter().filter_map(|item|item.key()).collect::<Vec<_>>();
+        points.finish_page_reveal(&pages,&keys,true);
+        let new=item(25);
+        let target=Target::Item(new.key().unwrap());
+        assert_eq!(points.focus,Some(target));assert_eq!(points.restore,Some(target));
+        assert!(points.page_reveal.is_none()&&points.page_confirm_guard&&points.page_restoring);
+        points.finish_page_reveal(&pages,&keys,true);
+        assert_eq!(points.restore,Some(target),"same receipt only hands off once");
+
+        // Actual reward card, scroll request and stable painted-cell guard.
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let theme=Theme::default();
+        let state=client::State::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(480.0,420.0));
+        let mut neutral_painted=false;
+        let mut fresh_open=false;
+        for n in 0..40 {
+            let old_confirm=n<2 || neutral_painted;
+            let mut clicked=false;
+            let mut visible=false;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(n as f64*0.2),..Default::default()},|ui|{
+                let generation=points.generation;
+                let mut turn=Turn{active:true,confirm:old_confirm,dir:None,pointer:Pointer{pressed:None,pos:None,held:false,released:false},
+                    old:points.painted.clone(),next:Painted{frame:ui.ctx().cumulative_frame_nr(),generation,cells:vec![]},
+                    spent:false,restoring_preview:points.page_restoring||points.page_confirm_guard};
+                egui::ScrollArea::vertical().id_salt("w53-points-more").max_height(360.0).show(ui,|ui|{
+                    ui.add_space(900.0);
+                    let r=reward_card(ui,&theme,&state,&new,160.0,target_id(ui,generation,target),true,Some(200));
+                    visible=ui.clip_rect().contains_rect(r.rect);
+                    clicked=turn.visit(ui,&r,target,Some(&new),&mut points.focus,&mut points.restore,&mut points.contact,generation);
+                });
+                points.painted=Some(turn.next);
+                if points.restore.is_none(){
+                    points.page_restoring=false;
+                    if !old_confirm{points.page_confirm_guard=false;}
+                }
+            });
+            textures.finish(&mut out);
+            if visible {
+                fn label(s:&egui::Shape,text:&str)->bool { match s {
+                    egui::Shape::Text(t)=>t.galley.text()==text,
+                    egui::Shape::Vec(shapes)=>shapes.iter().any(|s|label(s,text)),
+                    _=>false,
+                }}
+                assert!(out.shapes.iter().any(|s|s.clip_rect.intersect(screen).is_positive()&&label(&s.shape,&new.name)));
+            }
+            if !neutral_painted {
+                assert!(!clicked,"old confirmation must not open even when new card appears");
+                neutral_painted=visible&&!old_confirm;
+            } else if clicked {fresh_open=true;break;}
+        }
+        assert!(neutral_painted&&fresh_open,"real reveal and later fresh press");
+
+        // Overlap-only page: continue at new legal More, then retry same cursor.
+        start(&mut points,2,"third",keys.iter().copied().collect());
+        pages.push(make_page(vec![item(26)],Some("fourth")));
+        points.finish_page_reveal(&pages,&keys,true);
+        assert_eq!(points.restore,Some(Target::More));
+        start(&mut points,3,"fourth",keys.iter().copied().collect());
+        pages.push(Some(Err("synthetic page failure".into())));
+        points.finish_page_reveal(&pages,&keys,true);
+        assert_eq!(points.restore,Some(Target::More));
+        assert_eq!(page_footer(&pages),Footer::Retry("fourth"));
+
+        // Scroll/changed generation/wrong cursor: no asynchronous focus takeover.
+        points.cancel_page_reveal();
+        start(&mut points,3,"wrong",keys.iter().copied().collect());
+        points.finish_page_reveal(&pages,&keys,true);
+        assert!(points.page_reveal.is_none()&&points.restore.is_none());
+        start(&mut points,3,"fourth",keys.iter().copied().collect());
+        points.finish_page_reveal(&pages,&keys,false);
+        assert!(points.page_reveal.is_none()&&points.restore.is_none());
+        start(&mut points,3,"fourth",keys.iter().copied().collect());
+        points.generation+=1;
+        points.finish_page_reveal(&pages,&keys,true);
+        assert!(points.page_reveal.is_none()&&points.restore.is_none());
     }
 
     #[test]

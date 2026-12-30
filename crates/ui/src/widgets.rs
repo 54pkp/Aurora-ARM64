@@ -1192,7 +1192,7 @@ pub fn paint_contain(ui: &Ui, rect: Rect, url: &str, align: Align2) -> bool {
     paint_contain_state(ui, rect, url, align) == ImageState::Ready
 }
 
-/// Paint a contained image and report the state of that same sized lookup.
+/// Paint a contained image and report the state of that same sized lookup (retaining Loading vs Missing).
 pub fn paint_contain_state(ui: &Ui, rect: Rect, url: &str, align: Align2) -> ImageState {
     let (state, texture) = load(ui, url, rect.size(), false);
     if let Some(texture) = texture {
