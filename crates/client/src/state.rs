@@ -424,6 +424,9 @@ pub struct State {
     /// Oldest server-page boundary, distinct from the oldest live row.
     #[doc(hidden)]
     pub group_history_frontiers: HashMap<(GroupChatId, ChatRoomId), (u64, u32)>,
+    #[doc(hidden)]
+    pub group_history_reads: HashMap<(GroupChatId, ChatRoomId, Option<(u32, u32)>),
+        (crate::GroupHistoryReadTicket, crate::GroupHistoryStatus)>,
     /// Resolved group invite previews keyed by `GroupInviteRef::key()`.
     pub group_invite_previews: HashMap<String, Result<GroupInviteInfo, String>>,
     /// Active invite links per group.
@@ -569,6 +572,42 @@ impl State {
         self.group_messages.retain(|key, _| keep(key));
         self.group_more_history.retain(|key, _| keep(key));
         self.group_history_frontiers.retain(|key, _| keep(key));
+        self.group_history_reads.retain(|(group, room, _), _| keep(&(*group, *room)));
+    }
+
+    fn group_history_allowed(&self, group: GroupChatId, room: ChatRoomId) -> bool {
+        self.group_text_roster.get(&group).is_some_and(|raw| raw.contains(&room))
+            && self.chat_groups.get(&group).is_some_and(|g| crate::chat_groups::confirmed_room_history(g, room))
+    }
+
+    pub fn group_history_status(&self, group: GroupChatId, room: ChatRoomId, before: Option<(u32, u32)>)
+        -> Option<(u64, crate::GroupHistoryStatus)>
+    {
+        if !self.online() || self.phase != Phase::LoggedIn || !self.group_history_allowed(group, room) { return None; }
+        let &(ticket, status) = self.group_history_reads.get(&(group, room, before))?;
+        (ticket.owner == self.steam_id && ticket.epoch == self.launch_epoch && ticket.current())
+            .then_some((ticket.order, status))
+    }
+
+    pub fn group_history_cursor(&self, group: GroupChatId, room: ChatRoomId) -> Option<(u32, u32)> {
+        let key = (group, room);
+        let &(time, ordinal) = self.group_history_frontiers.get(&key)?;
+        if time == 0 { return None; }
+        let cursor = (u32::try_from(time).ok()?, ordinal);
+        (self.group_messages.get(&key)?.iter().filter(|m|
+            (m.group_id, m.chat_id, m.time, m.ordinal) == (group, room, time, ordinal)).count() == 1)
+            .then_some(cursor)
+    }
+
+    pub fn older_group_history(&self, group: GroupChatId, room: ChatRoomId, before: (u32, u32)) -> Option<crate::Command> {
+        use crate::GroupHistoryStatus::Loading;
+        if !self.online() || self.phase != Phase::LoggedIn || self.steam_id == 0 || self.launch_epoch == 0
+            || !self.group_history_allowed(group, room) || self.group_history_cursor(group, room) != Some(before)
+            || self.group_more_history.get(&(group, room)) != Some(&true)
+            || [None, Some(before)].into_iter().any(|cursor|
+                self.group_history_status(group, room, cursor).is_some_and(|(_, status)| status == Loading))
+        { return None; }
+        Some(crate::Command::LoadGroupHistory { group_id: group, chat_id: room, before: Some(before) })
     }
 
     fn prune_group_pages(&mut self, group: GroupChatId) {
@@ -819,6 +858,7 @@ impl State {
         self.group_messages.clear();
         self.group_more_history.clear();
         self.group_history_frontiers.clear();
+        self.group_history_reads.clear();
         self.group_invite_previews.clear();
         self.group_invite_links.clear();
         self.group_bans.clear();
@@ -1361,6 +1401,7 @@ impl State {
             self.friend_groups.retire();
             self.direct_history=Default::default();
             self.direct_history_rows.clear();
+            self.group_history_reads.clear();
             self.retire_avatar_motion();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
@@ -2231,8 +2272,42 @@ impl State {
                 self.group_messages.retain(|(gid, _), _| gid != id);
                 self.group_more_history.retain(|(gid, _), _| gid != id);
                 self.group_history_frontiers.retain(|(gid, _), _| gid != id);
+                self.group_history_reads.retain(|(gid, _, _), _| gid != id);
             }
             Event::GroupJoined(_) => {}
+            Event::GroupHistoryReadback { ticket, outcome } => {
+                use crate::{GroupHistoryOutcome as Outcome, GroupHistoryStatus as Status};
+                if self.phase != Phase::LoggedIn || !self.online() || self.steam_id == 0
+                    || ticket.owner != self.steam_id || ticket.epoch == 0 || ticket.epoch != self.launch_epoch
+                    || !ticket.current() || !self.group_history_allowed(ticket.group, ticket.room) { return; }
+                let key = (ticket.group, ticket.room, ticket.before);
+                if matches!(outcome, Outcome::Loading) {
+                    // Retire old view/role readbacks, while keeping transcript
+                    // rows and each independent cursor of the current visit.
+                    self.group_history_reads.retain(|_, (old, _)| old.current());
+                    if self.group_history_reads.get(&key).is_some_and(|(old, _)| old.order >= ticket.order) { return; }
+                    if !self.group_history_reads.contains_key(&key) && self.group_history_reads.len() >= 128 {
+                        if let Some(oldest) = self.group_history_reads.iter().min_by_key(|(_, (t, _))| t.order).map(|(k, _)| *k) {
+                            self.group_history_reads.remove(&oldest);
+                        }
+                    }
+                    self.group_history_reads.insert(key, (*ticket, Status::Loading));
+                } else {
+                    // The real transport allows only one terminal per read.
+                    // A different ticket (or duplicate terminal) is not evidence.
+                    if self.group_history_reads.get(&key) != Some(&(*ticket, Status::Loading)) { return; }
+                    match outcome {
+                        Outcome::Failed => { self.group_history_reads.insert(key, (*ticket, Status::Failed)); }
+                        Outcome::Page { more, messages } => {
+                            if messages.iter().any(|m| (m.group_id, m.chat_id) != (ticket.group, ticket.room)) { return; }
+                            self.apply_projected(&Event::GroupHistory { group_id: ticket.group, chat_id: ticket.room,
+                                prepend: ticket.before.is_some(), more: *more, messages: messages.clone() });
+                            self.group_history_reads.insert(key, (*ticket, Status::Ready));
+                        }
+                        Outcome::Loading => unreachable!(),
+                    }
+                }
+            }
             Event::GroupHistory { group_id, chat_id, prepend, more, messages } => {
                 let room = (*group_id, *chat_id);
                 if !self.group_text_roster.get(group_id).is_some_and(|raw| raw.contains(chat_id))
@@ -2479,6 +2554,7 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.group_history_reads.clear();
                     self.friend_groups.retire();
                     self.retire_avatar_motion();
                     if *owner != 0 && self.account != "demo" && *epoch > self.avatar_motion_epoch_floor {

@@ -540,6 +540,8 @@ struct History {
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
     handled_direct_failure: Option<u64>,
+    group_initial_seen: Option<(u64, client::GroupHistoryStatus)>,
+    group_older_seen: Option<(u64, client::GroupHistoryStatus)>,
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
     interrupted_reading: bool,
@@ -653,13 +655,7 @@ fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Curso
 // successful history page advances this frontier; a delayed live row
 // before the first page must neither consume a request nor skip that gap.
 fn page_cursor(state: &client::State, group: u64, room: u64) -> Option<Cursor> {
-    let key = (group, room);
-    let &(time, ordinal) = state.group_history_frontiers.get(&key)?;
-    let expected = (u32::try_from(time).ok()?, ordinal);
-    // Keep a deleted boundary row eligible but not an evicted room's stale
-    // frontier. The retained row still belongs to the exact current room.
-    state.group_messages.get(&key)?.iter()
-        .any(|m| oldest_cursor(group, room, m) == Some(expected)).then_some(expected)
+    state.group_history_cursor(group, room)
 }
 
 // A prepend or overlapping reply need not leave the newest room row last.
@@ -852,6 +848,53 @@ impl History {
 
     // Opening/reloading replaces the current page. Do not race a prepend
     // against it when we still see the same cached first message.
+    fn apply_group_read(&mut self, now: Instant, fresh_view: bool, step: &mut Step,
+        first: Option<(u64, client::GroupHistoryStatus)>,
+        older: Option<(u64, client::GroupHistoryStatus)>, cursor: Option<Cursor>) {
+        use client::GroupHistoryStatus as GroupRead;
+        if let Some(first) = first {
+            match first.1 {
+                GroupRead::Loading => {
+                    *step = Step::Wait(std::time::Duration::from_millis(250));
+                    self.group_initial_seen = Some(first);
+                }
+                GroupRead::Ready | GroupRead::Failed if self.group_initial_seen != Some(first) => {
+                    self.group_initial_seen = Some(first);
+                    if !fresh_view {
+                        self.requested = now.checked_sub(RETRY_AFTER);
+                        *step = Step::Ready;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((before, _)) = self.older && let Some(receipt) = older {
+            match receipt.1 {
+                GroupRead::Loading => {
+                    // Actual admitted read keeps the existing prepend anchor
+                    // alive until success, failure or scope revocation.
+                    self.older = Some((before, now));
+                    self.group_older_seen = Some(receipt);
+                }
+                GroupRead::Failed if self.group_older_seen != Some(receipt) => {
+                    self.group_older_seen = Some(receipt);
+                    self.older = None;
+                    self.prepend = None;
+                }
+                GroupRead::Ready if self.group_older_seen != Some(receipt) => {
+                    self.group_older_seen = Some(receipt);
+                    if older_cursor_advanced(before, cursor) {
+                        self.older = Some((before, now));
+                    } else {
+                        self.older = None;
+                        self.prepend = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn earlier(&mut self, now: Instant, step: &Step, cursor: Option<Cursor>, more: bool) -> Earlier {
         if matches!(step, Step::Offline | Step::Load) {
             self.initial = cursor;
@@ -902,7 +945,7 @@ impl History {
 fn older_request(state: &client::State,target: super::ChatTarget,before:Cursor)->Option<client::Command> {
     match target {
         super::ChatTarget::Friend(friend) => state.older_friend_history(friend,before),
-        super::ChatTarget::Group(group_id,chat_id) => Some(client::Command::LoadGroupHistory {group_id,chat_id,before:Some(before)}),
+        super::ChatTarget::Group(group_id,chat_id) => state.older_group_history(group_id,chat_id,before),
     }
 }
 
@@ -1425,6 +1468,7 @@ pub(super) fn header(
     let send_guard = evaluate_send_guard(online, &bp.drafts.text);
     preserve_blocked_composer(bp, target, send_guard);
     let mut direct_failure = None;
+    let mut group_first = None;
     let (cached, cursor, more) = match target {
         ChatTarget::Friend(id) => {
             let (cursor,more,failed)=state.friend_history_page(id);
@@ -1437,8 +1481,10 @@ pub(super) fn header(
             let current = messages.zip(channel).is_some_and(|(messages, ch)| {
                 group_history_current(room_tail(group, room, messages), ch.time_last_message, ch.accountid_last_message)
             });
+            group_first = state.group_history_status(group, room, None);
+            let known = state.group_more_history.contains_key(&(group, room));
             let more = online && state.group_more_history.get(&(group, room)) == Some(&true);
-            (current, page_cursor(state, group, room), more)
+            (current && known, page_cursor(state, group, room), more)
         }
     };
     let key = history_key(bp, ui.ctx());
@@ -1489,9 +1535,23 @@ pub(super) fn header(
         history.requested=now.checked_sub(RETRY_AFTER);
         step=Step::Ready;
     }
+    use client::GroupHistoryStatus as GroupRead;
+    let mut group_older_failed = false;
+    if online && let ChatTarget::Group(group, room) = target {
+        history.apply_group_read(now, fresh_view, &mut step, group_first,
+            history.older.and_then(|(before, _)| state.group_history_status(group, room, Some(before))), cursor);
+        group_older_failed = history.older.is_none() && cursor.is_some_and(|before|
+            state.group_history_status(group, room, Some(before)).is_some_and(|(_, s)| s == GroupRead::Failed));
+    }
+    let group_first_failed = online && matches!(step, Step::Ready)
+        && group_first.is_some_and(|(_, s)| s == GroupRead::Failed);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
-    let earlier = history.earlier(now, &step, cursor, more);
+    let mut earlier = history.earlier(now, &step, cursor, more);
+    if online && let ChatTarget::Group(group, room) = target
+        && cursor.is_some_and(|before| state.group_history_status(group, room, Some(before))
+            .is_some_and(|(_, status)| status == GroupRead::Loading))
+    { earlier = Earlier::Pending(std::time::Duration::from_millis(250)); }
     let overlay_open = bp.chat_keys || bp.chat_emoticon_picker;
     history.reconcile_prepend(
         !fresh_view && online && !matches!(step, Step::Load | Step::Offline)
@@ -1564,7 +1624,8 @@ pub(super) fn header(
             right = rect.left() - 16.0 * s;
         }
     }
-    let show_link = show_connection_notice(online, has_visible_messages(state, target));
+    let show_link = group_first_failed || group_older_failed
+        || show_connection_notice(online, has_visible_messages(state, target));
     let (notice_size, notice_offset) = notice_layout(warning.is_some(), show_link, s);
     let reserved = warning.map(|text| paint::text_width(ui.painter(), text, super::w::font_semibold(notice_size)))
         .unwrap_or(0.0);
@@ -1594,10 +1655,10 @@ pub(super) fn header(
                 continue;
             }
             let (label, icon) = if older {
-                (t!("Load older messages"), icons::CARET_UP)
+                (if group_older_failed { t!("Retry") } else { t!("Load older messages") }, icons::CARET_UP)
             } else {
                 // Make it clear that retrying history cannot resend a draft.
-                let label = if rejected { t!("Refresh chat history") } else if cached { t!("Refresh") } else { t!("Retry") };
+                let label = if rejected { t!("Refresh chat history") } else if group_first_failed || !cached { t!("Retry") } else { t!("Refresh") };
                 (label, icons::REFRESH)
             };
             let preferred = if steam_skin {
@@ -1613,10 +1674,13 @@ pub(super) fn header(
                 continue;
             }
             let id = if older {
-                let ticket=match target { ChatTarget::Friend(peer)=>f.app.state.friend_history_revision(peer), _=>None };
+                let ticket=match target {
+                    ChatTarget::Friend(peer)=>f.app.state.friend_history_revision(peer),
+                    ChatTarget::Group(group,room)=>cursor.and_then(|c|f.app.state.group_history_status(group,room,Some(c)).map(|(revision,_)|revision)),
+                };
                 Id::unique(("bp-chat-older", scope, bp.page_focus_epoch, cursor, ticket))
             } else {
-                Id::unique(("bp-chat-refresh", scope, bp.page_focus_epoch, cached, rejected))
+                Id::unique(("bp-chat-refresh", scope, bp.page_focus_epoch, cached, rejected, group_first.map(|(r,_)|r)))
             };
             let (at, hit) = if steam_skin {
                 let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
@@ -1665,6 +1729,9 @@ pub(super) fn header(
                         && let Some(command)=older_request(&f.app.state,target,before)
                     {
                         history.begin_prepend(before, now);
+                        if let ChatTarget::Group(group, room) = target {
+                            history.group_older_seen = state.group_history_status(group, room, Some(before));
+                        }
                         if matches!(target,ChatTarget::Friend(_)) {
                             bp.chat_follow=false;
                             history.bookmark_read_hold=true;
@@ -1693,7 +1760,8 @@ pub(super) fn header(
         }
         Step::Offline | Step::Ready => {}
     }
-    let empty = empty_history_label(&step, cached, state.link, signed_in);
+    let empty = if group_first_failed || group_older_failed { t!("Failed") }
+        else { empty_history_label(&step, cached, state.link, signed_in) };
     if warning.is_some() || show_link {
         let painter = ui.painter();
         let font = super::w::font_semibold(notice_size);
@@ -2504,12 +2572,40 @@ mod tests {
     }
 
     #[test]
+    fn m29l_group_failure_immediate_retry_keeps_new_prepend_anchor() {
+        use client::GroupHistoryStatus as S;
+        let now = Instant::now();
+        let before = (20, 4);
+        let earlier = (19, 4);
+        let mut history = History::default();
+        let mut step = Step::Wait(RETRY_AFTER);
+        history.apply_group_read(now, false, &mut step, Some((1, S::Failed)), None, Some(before));
+        assert_eq!(step, Step::Ready);
+        assert_eq!(history.step(now, false, true, true), Step::Load);
+        step = Step::Wait(RETRY_AFTER);
+        history.apply_group_read(now, false, &mut step, Some((1, S::Failed)), None, Some(before));
+        assert!(matches!(step, Step::Wait(_))); // previous failure cannot cancel retry
+
+        history.begin_prepend(before, now);
+        history.group_older_seen = Some((2, S::Loading));
+        history.apply_group_read(now, false, &mut step, None, Some((2, S::Failed)), Some(before));
+        assert!(history.older.is_none() && history.prepend.is_none());
+        history.begin_prepend(before, now);
+        history.apply_group_read(now, false, &mut step, None, Some((2, S::Failed)), Some(before));
+        assert_eq!(history.older.map(|p|p.0), Some(before));
+        assert!(matches!(history.prepend, Some(PrependPosition::Waiting(_))));
+        history.apply_group_read(now, false, &mut step, None, Some((3, S::Ready)), Some(earlier));
+        assert_eq!(history.older.map(|p|p.0), Some(before));
+        // Existing reconciliation owns the actual anchor restoration.
+        assert!(matches!(history.prepend, Some(PrependPosition::Waiting(_))));
+    }
+
+    #[test]
     fn m27b_dm_older_needs_a_server_ticket_and_an_actual_head_paint() {
         use super::super::ChatTarget;
         let s=client::State::default();
         assert!(older_request(&s,ChatTarget::Friend(7),(20,4)).is_none());
-        assert!(matches!(older_request(&s,ChatTarget::Group(3,4),(20,4)),
-            Some(client::Command::LoadGroupHistory {group_id:3,chat_id:4,before:Some((20,4))})));
+        assert!(older_request(&s,ChatTarget::Group(3,4),(20,4)).is_none()); // no authorized server frontier
         let mut h=History::default();
         assert!(!h.head_painted(1));
         h.record_head(1,true);

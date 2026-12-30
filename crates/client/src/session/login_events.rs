@@ -132,22 +132,32 @@ impl LoginEvents {
         &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
         room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64,
     ) -> Option<Sink> {
-        self.group_history_turn(owner, epoch, group, room, before, order, None)
+        let page = self.group_history_turn(owner, epoch, group, room, before, order, None)?;
+        Some(Arc::new(move |event| {
+            let Event::GroupHistory { group_id, chat_id, prepend, more, messages } = event else { return };
+            if (group_id, chat_id, prepend) == (group, room, before.is_some()) {
+                page(crate::GroupHistoryOutcome::Page { more, messages });
+            }
+        }))
     }
 
     pub(super) fn scoped_group_history(
         &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
         room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64, visit: HistoryVisit,
-    ) -> Option<Sink> {
+    ) -> Option<crate::chat_groups::HistorySink> {
         self.group_history_turn(owner, epoch, group, room, before, order, Some(visit))
     }
 
     fn group_history_turn(
         &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
         room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64, visit: Option<HistoryVisit>,
-    ) -> Option<Sink> {
+    ) -> Option<crate::chat_groups::HistorySink> {
+        use crate::GroupHistoryOutcome as Outcome;
         let scope = (owner, epoch);
         let key = (group, room, before);
+        let ticket = visit.map(|(_, _, membership, view)| crate::GroupHistoryReadTicket {
+            owner, epoch, group, room, before, membership, visit: view, order,
+        });
         {
             let mut turns = self.history.lock().ok()?;
             if turns.owner_epoch.is_some_and(|old| old != scope)
@@ -160,30 +170,47 @@ impl LoginEvents {
                 turns.cursors.clear();
                 turns.visit = visit;
             }
+            // A live typed request already has a bounded RPC deadline. Keep
+            // one request per exact cursor until it settles or the visit retires.
+            if visit.is_some() && turns.cursors.get(&key).is_some_and(|t| t.latest > t.delivered) {
+                return None;
+            }
             if !turns.issue(scope, key, order) { return None; }
         }
         let history = self.history.clone();
         let sink = self.chat.clone();
         let consumed = std::sync::atomic::AtomicBool::new(false);
-        Some(Arc::new(move |event| {
-            let Event::GroupHistory { group_id, chat_id, prepend, messages, .. } = &event else { return };
-            if (*group_id, *chat_id, *prepend) != (group, room, before.is_some())
-                || messages.iter().any(|m| (m.group_id, m.chat_id) != (group, room))
-                || consumed.swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
+        let started = std::sync::atomic::AtomicBool::new(false);
+        Some(Arc::new(move |outcome| {
+            let Ok(mut turns) = history.lock() else { return };
+            if turns.visit != visit || turns.owner_epoch != Some(scope) { return; }
+            let latest = turns.cursors.get(&key).is_some_and(|t| t.latest == order);
+            if matches!(&outcome, Outcome::Loading) {
+                if let Some(ticket) = ticket && latest
+                    && !consumed.load(std::sync::atomic::Ordering::Relaxed)
+                    && !started.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    sink(Event::GroupHistoryReadback { ticket, outcome });
+                }
                 return;
             }
-            // The existing I/O parser gives a sorted, bounded real request
-            // result. Carry its actual interval, not the receiving UI page.
-            let span = messages.first().zip(messages.last())
-                .map(|(first, last)| ((first.time, first.ordinal), (last.time, last.ordinal)));
-            let Ok(mut turns) = history.lock() else { return };
-            // Retry pending does not starve the original. After a newer reply
-            // landed, admit only an older reply provably outside its coverage.
-            // Older-page cursors are independent of recent refreshes.
-            if turns.visit == visit && turns.deliver(scope, key, order, span) {
-                // Synchronous scoped enqueue under both gates; no await/I/O.
-                sink(event);
+            let span = match &outcome {
+                Outcome::Page { messages, .. } => {
+                    if messages.iter().any(|m| (m.group_id, m.chat_id) != (group, room)) { return; }
+                    messages.first().zip(messages.last())
+                        .map(|(first, last)| ((first.time, first.ordinal), (last.time, last.ordinal)))
+                }
+                Outcome::Failed if latest => None,
+                _ => return, // failure from a superseded request cannot retire a retry
+            };
+            if consumed.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+            // Preserve the original cursor overlap/disjoint-page gate.
+            if turns.deliver(scope, key, order, span) {
+                if let Some(ticket) = ticket {
+                    sink(Event::GroupHistoryReadback { ticket, outcome });
+                } else if let Outcome::Page { more, messages } = outcome {
+                    sink(Event::GroupHistory { group_id: group, chat_id: room,
+                        prepend: before.is_some(), more, messages });
+                }
             }
         }))
     }
@@ -330,7 +357,7 @@ fn account_event(event: &Event) -> bool {
             | GroupHeaderUpdated(_)
             | GroupMembersUpdated { .. }
             | GroupJoined(_)
-            | GroupHistory { .. }
+            | GroupHistory { .. } | GroupHistoryReadback { .. }
             | GroupMessage(_)
             | GroupMessageDeleted { .. }
             | GroupMessageReaction { .. }
@@ -490,7 +517,7 @@ mod tests {
     fn w52_old_page_sink_cannot_consume_a_same_id_new_visit() {
         let (output, rx) = recorder();
         let transport = LoginEvents::new(&output);
-        let page = |more| Event::GroupHistory { group_id: 8, chat_id: 9, prepend: false, more, messages: vec![] };
+        let page = |more| crate::GroupHistoryOutcome::Page { more, messages: vec![] };
         let first = (8, 9, 2, 3);
         let second = (8, 9, 5, 7);
         let old = transport.scoped_group_history(11, 1, 8, 9, None, 4, first).unwrap();
@@ -500,7 +527,39 @@ mod tests {
         old(page(false));
         assert!(rx.try_recv().is_err());
         valid(page(true));
-        assert!(matches!(rx.try_recv(), Ok(Event::GroupHistory { more: true, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupHistoryReadback {
+            outcome: crate::GroupHistoryOutcome::Page { more: true, .. }, .. })));
+    }
+
+    #[test]
+    fn m29l_group_history_failure_settles_one_cursor_and_allows_retry_only() {
+        use crate::GroupHistoryOutcome as O;
+        let (output, rx) = recorder();
+        let transport = LoginEvents::new(&output);
+        let visit = (8, 9, 2, 3);
+        let first = transport.scoped_group_history(11, 1, 8, 9, None, 4, visit).unwrap();
+        first(O::Loading);
+        assert!(transport.scoped_group_history(11, 1, 8, 9, None, 5, visit).is_none());
+        first(O::Failed);
+        first(O::Page { more: false, messages: vec![] });
+        let retry = transport.scoped_group_history(11, 1, 8, 9, None, 6, visit).unwrap();
+        retry(O::Loading);
+        first(O::Failed);
+        retry(O::Page { more: true, messages: vec![] });
+        let older = transport.scoped_group_history(11, 1, 8, 9, Some((40, 3)), 7, visit).unwrap();
+        older(O::Loading);
+        let next_visit = (8, 9, 4, 8);
+        let current = transport.scoped_group_history(11, 1, 8, 9, None, 9, next_visit).unwrap();
+        older(O::Failed);
+        current(O::Loading);
+        drop(transport);
+        current(O::Failed);
+        let seen: Vec<_> = rx.try_iter().map(|event| {
+            let Event::GroupHistoryReadback { ticket, outcome } = event else { panic!("unscoped result") };
+            let status = match outcome { O::Loading=>0, O::Failed=>1, O::Page { more: true,.. }=>2, _=>3 };
+            (ticket.order, ticket.before, status)
+        }).collect();
+        assert_eq!(seen, vec![(4,None,0),(4,None,1),(6,None,0),(6,None,2),(7,Some((40,3)),0),(9,None,0)]);
     }
 
     #[test]

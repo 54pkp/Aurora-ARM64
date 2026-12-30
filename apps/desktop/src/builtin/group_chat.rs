@@ -232,6 +232,21 @@ impl GroupAttachments {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DesktopPrependAnchor {
+    before: (u32, u32),
+    previous: Option<u64>,
+    row: (u64, u32, SteamId),
+    inset: f32,
+    requested: std::time::Instant,
+}
+impl DesktopPrependAnchor {
+    fn delta(self, row: (u64, u32, SteamId), next_inset: f32) -> Option<f32> {
+        (self.row == row && self.inset.is_finite() && next_inset.is_finite())
+            .then_some(self.inset - next_inset)
+    }
+}
+
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
     notice_receipt: Option<crate::app::VisibleChatReceipt>,
@@ -245,6 +260,9 @@ pub struct GroupUiState {
     pub member_filter: String,
     loaded_groups: HashMap<GroupChatId, std::time::Instant>,
     pub loaded_channels: HashMap<(GroupChatId, ChatRoomId), std::time::Instant>,
+    // Immediate input latch until an actor receipt for the same cursor arrives.
+    history_dispatches: HashMap<Option<(u32, u32)>, (std::time::Instant, Option<u64>)>,
+    history_prepend: Option<DesktopPrependAnchor>,
     pub modal: Option<GroupModal>,
     member_scope: Option<(SteamId, GroupChatId)>,
     last_search: Option<String>,
@@ -265,6 +283,8 @@ impl Default for GroupUiState {
             member_filter: String::new(),
             loaded_groups: HashMap::new(),
             loaded_channels: HashMap::new(),
+            history_dispatches: HashMap::new(),
+            history_prepend: None,
             modal: None,
             member_scope: None,
             last_search: None,
@@ -315,6 +335,8 @@ impl GroupUiState {
 
     fn observe_history_view(&mut self, state: &State, room: Option<(GroupChatId, ChatRoomId)>, frame: u64) {
         if let Some(revisit) = self.history_transition(room, frame) {
+            self.history_dispatches.clear();
+            self.history_prepend = None;
             client::chat_groups::observe_history_navigation(state.steam_id, state.launch_epoch, room, revisit);
         }
     }
@@ -323,6 +345,41 @@ impl GroupUiState {
         let prior = self.history_visit.replace((room, frame));
         let gap = prior.is_some_and(|(_, last)| last != frame && last.checked_add(1) != Some(frame));
         (gap || prior.map(|(target, _)| target) != Some(room)).then_some(gap)
+    }
+
+    fn history_pending(&mut self, state: &State, channel: (GroupChatId, ChatRoomId),
+        before: Option<(u32, u32)>) -> bool {
+        use client::GroupHistoryStatus::Loading;
+        let status = state.group_history_status(channel.0, channel.1, before);
+        let revision = status.map(|(revision, _)| revision);
+        if let Some((at, previous)) = self.history_dispatches.get(&before).copied() {
+            if revision != previous || at.elapsed() >= std::time::Duration::from_secs(15) {
+                self.history_dispatches.remove(&before);
+            } else if group_online(state) {
+                return true;
+            }
+        }
+        status.is_some_and(|(_, stage)| stage == Loading)
+    }
+
+    fn request_history(&mut self, state: &State, client: &impl Sender,
+        channel: (GroupChatId, ChatRoomId), before: Option<(u32, u32)>) -> bool {
+        if !group_online(state) || self.chat_id != Some(channel.1)
+            || self.history_pending(state, channel, before) { return false; }
+        let command = if let Some(before) = before {
+            state.older_group_history(channel.0, channel.1, before)
+        } else {
+            Some(Command::LoadGroupHistory { group_id: channel.0, chat_id: channel.1, before: None })
+        };
+        if let Some(command) = command {
+            let now = std::time::Instant::now();
+            let revision = state.group_history_status(channel.0, channel.1, before).map(|(r, _)| r);
+            self.history_dispatches.insert(before, (now, revision));
+            if before.is_none() { self.loaded_channels.insert(channel, now); }
+            client.send(command);
+            return true;
+        }
+        false
     }
 
     fn bind_member_filter(&mut self, owner: SteamId, group: GroupChatId) {
@@ -696,12 +753,14 @@ pub fn group_view(
     ui_state.attachments.observe(scope, frame);
     let channel = (group_id, active_chat_id);
     if group_online(state) && perms.can_view_history && active_chat_id != 0
+        && state.group_history_status(group_id, active_chat_id, None).is_none()
         && (ui_state.loaded_channels.get(&channel).is_none_or(|at| {
-            state.group_messages.get(&channel).is_none() && at.elapsed() > std::time::Duration::from_secs(15)
+            // A missing actor receipt is unknown. Do not retry a real failure
+            // automatically; explicit Retry is offered in the message feed.
+            !state.group_more_history.contains_key(&channel) && at.elapsed() > std::time::Duration::from_secs(15)
         }))
     {
-        ui_state.loaded_channels.insert(channel, std::time::Instant::now());
-        client.send(Command::LoadGroupHistory { group_id, chat_id: active_chat_id, before: None });
+        ui_state.request_history(state, client, channel, None);
     } else if !perms.can_view_history {
         ui_state.loaded_channels.remove(&channel);
     }
@@ -827,6 +886,32 @@ fn message_feed(
     let spacing = ui.spacing().item_spacing.y;
     let list_h = (height - composer_h - gap - spacing).floor().max(40.0);
 
+    // Keep a desktop prepend's existing reading position as well as
+    // the native page's separate prepend-anchor machinery. Only a real
+    // matching successful page can apply the one-shot offset correction.
+    if !group_online(state) || !perms.can_view_history
+        || ui.input(|i| i.smooth_scroll_delta.y != 0.0
+            || (i.pointer.primary_down() && i.pointer.delta().y != 0.0))
+    { ui_state.history_prepend = None; }
+    let mut restore = None;
+    if let Some(anchor) = ui_state.history_prepend {
+        let result = state.group_history_status(g.id, chat_id, Some(anchor.before));
+        if let Some((revision, status)) = result && Some(revision) != anchor.previous {
+            match status {
+                client::GroupHistoryStatus::Failed => { ui_state.history_prepend = None; }
+                client::GroupHistoryStatus::Ready => {
+                    if state.group_history_cursor(g.id,chat_id).is_some_and(|c|c < anchor.before) {
+                        restore = Some(anchor);
+                    } else { ui_state.history_prepend = None; }
+                }
+                client::GroupHistoryStatus::Loading => {}
+            }
+        }
+        if restore.is_none() && anchor.requested.elapsed() > std::time::Duration::from_secs(20) {
+            ui_state.history_prepend = None;
+        }
+    }
+
     ui.allocate_ui_with_layout(vec2(ui.available_width(), list_h), Layout::top_down(Align::Min), |ui| {
         ui.set_min_height(list_h);
         ui.set_max_height(list_h);
@@ -835,30 +920,67 @@ fn message_feed(
             .max_height(list_h)
             .min_scrolled_height(list_h)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(ui_state.history_prepend.is_none())
             .show(ui, |ui| {
-                if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
-                    && state.group_more_history.get(&(g.id, chat_id)) == Some(&true)
-                {
-                    if let Some(oldest) = msgs.iter().find(|m|
-                        m.ordinal != 0 && m.time <= u64::from(u32::MAX)
-                            && counts.get(&(m.time, m.ordinal)) == Some(&1)) {
+                use client::GroupHistoryStatus as ReadStatus;
+                let mut capture = None;
+                let channel = (g.id, chat_id);
+                let frontier = state.group_history_cursor(g.id, chat_id);
+                ui_state.history_dispatches.retain(|before, (at, previous)| {
+                    (before.is_none() || *before == frontier)
+                        && at.elapsed() < std::time::Duration::from_secs(15)
+                        && state.group_history_status(g.id,chat_id,*before).map(|(r,_)|r) == *previous
+                });
+                let first = state.group_history_status(g.id, chat_id, None);
+                let first_pending = ui_state.history_pending(state, channel, None);
+                let first_failed = first.is_some_and(|(_, status)| status == ReadStatus::Failed) && !first_pending;
+                if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id) {
+                    if first_pending {
+                        ui.label(w::text(t!("Loading…"), 12.5, t.text_dim));
+                    } else if first_failed {
                         ui.horizontal(|ui| {
-                            if ui.link(w::text(t!("Load older messages"), 12.5, t.accent)).clicked() {
-                                client.send(Command::LoadGroupHistory {
-                                    group_id: g.id,
-                                    chat_id,
-                                    before: Some((oldest.time as u32, oldest.ordinal)),
-                                });
+                            ui.label(w::text(t!("Failed"), 12.5, t.text_dim));
+                            if ui.link(w::text(t!("Retry"), 12.5, t.accent)).clicked() {
+                                ui_state.request_history(state, client, channel, None);
+                            }
+                        });
+                    } else if state.group_more_history.get(&channel) == Some(&true)
+                        && let Some(before) = state.group_history_cursor(g.id, chat_id)
+                    {
+                        let pending = ui_state.history_pending(state, channel, Some(before));
+                        let failed = state.group_history_status(g.id, chat_id, Some(before))
+                            .is_some_and(|(_, status)| status == ReadStatus::Failed);
+                        ui.horizontal(|ui| {
+                            if pending {
+                                ui.label(w::text(t!("Loading…"), 12.5, t.text_dim));
+                            } else {
+                                if failed { ui.label(w::text(t!("Failed"), 12.5, t.text_dim)); }
+                                let label = if failed { t!("Retry") } else { t!("Load older messages") };
+                                if ui.link(w::text(label, 12.5, t.accent)).clicked()
+                                    && ui_state.request_history(state, client, channel, Some(before)) {
+                                    capture = Some((before, state.group_history_status(g.id,chat_id,Some(before)).map(|(r,_)|r)));
+                                }
                             }
                         });
                         ui.add_space(4.0);
+                    }
+                    if first_pending || !ui_state.history_dispatches.is_empty() {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                     }
                 }
                 if !perms.can_view_history {
                     ui.label(w::text(t!("Chat unavailable"), 13.0, t.text_dim));
                 } else if msgs.is_empty() {
-                    let (title, hint) = empty_feed_labels(state.link, history.is_some());
+                    // Live inserts and failed/unfinished reads do not prove
+                    // an empty history. Retain the existing cached transcript.
+                    let known = state.group_more_history.contains_key(&channel);
+                    let (title, hint) = if group_online(state) && first_failed {
+                        (t!("Failed"), "")
+                    } else if group_online(state) && first_pending {
+                        (t!("Loading…"), "")
+                    } else {
+                        empty_feed_labels(state.link, known && history.is_some())
+                    };
                     w::empty(ui, t, icons::CHAT, title, hint);
                 }
                 let mut last: Option<(SteamId, u64)> = None;
@@ -868,6 +990,22 @@ fn message_feed(
                     if m.ordinal != 0 && counts.get(&(m.time, m.ordinal)) != Some(&1) {
                         last = None;
                         continue;
+                    }
+                    if m.ordinal != 0 {
+                        let row = (m.time, m.ordinal, m.from);
+                        let y = ui.cursor().top() - ui.clip_rect().top();
+                        if let Some(anchor) = restore && let Some(delta) = anchor.delta(row, y)
+                            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                            ui.scroll_with_delta(vec2(0.0, delta));
+                            restore = None;
+                            ui_state.history_prepend = None;
+                        }
+                        if y >= 0.0 && y < ui.clip_rect().height()
+                            && let Some((before, previous)) = capture.take() {
+                            ui_state.history_prepend = Some(DesktopPrependAnchor {
+                                before, previous, row, inset: y, requested: std::time::Instant::now(),
+                            });
+                        }
                     }
                     if m.deleted {
                         ui.add_space(4.0);
@@ -915,6 +1053,11 @@ fn message_feed(
                     last = Some((m.from, m.time));
                 }
             });
+        // A successful page without the original row cannot grant a later
+        // frame authority to move this reader.
+        if restore.is_some() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+            ui_state.history_prepend = None;
+        }
         // mark_group_read acknowledges the channel summary as well as the local tail.
         let visible = feed.inner_rect.intersect(ui.clip_rect());
         if !in_overlay && history.is_some() && perms.can_view_history
@@ -2274,6 +2417,35 @@ mod tests {
             assert_eq!(ui.member_filter, "玩家");
             assert_eq!(ui.last_search.as_deref(), Some("玩家"));
         }
+    }
+
+    #[test]
+    fn m29l_desktop_prepend_offset_targets_only_the_exact_row() {
+        let anchor = DesktopPrependAnchor { before: (30, 2), previous: Some(1),
+            row: (30, 2, 5), inset: 12.5, requested: std::time::Instant::now() };
+        assert_eq!(anchor.delta((30,2,5),112.5),Some(-100.0));
+        assert_eq!(anchor.delta((30,2,8),112.5),None);
+        assert_eq!(anchor.delta((30,2,5),f32::NAN),None);
+    }
+
+    #[test]
+    fn m29l_local_history_click_wait_latches_until_receipt_or_visit_changes() {
+        let mut view = GroupUiState::default();
+        let mut state = State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        view.chat_id = Some(9);
+        let channel = (8, 9);
+        view.history_dispatches.insert(None, (std::time::Instant::now(), None));
+        assert!(view.history_pending(&state, channel, None));
+        // A different painted visit retires pending UI input, not the
+        // authenticated transcript or unsent draft.
+        view.observe_history_view(&state, Some(channel), 1);
+        assert!(!view.history_pending(&state, channel, None));
+        state.link = client::Link::Offline;
+        view.history_dispatches.insert(None, (std::time::Instant::now(), None));
+        assert!(!view.history_pending(&state, channel, None));
     }
 
     #[test]

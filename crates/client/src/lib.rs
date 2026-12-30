@@ -2705,6 +2705,29 @@ pub struct OskInventory {
     ready: Option<Arc<OwnedOskAssets>>,
 }
 
+/// Exact actor-owned read identity; a room id alone cannot authorize a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupHistoryReadTicket {
+    pub(crate) owner: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) group: GroupChatId,
+    pub(crate) room: ChatRoomId,
+    pub(crate) before: Option<(u32, u32)>,
+    pub(crate) membership: u64,
+    pub(crate) visit: u64,
+    pub(crate) order: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum GroupHistoryOutcome {
+    Loading,
+    Failed,
+    Page { more: bool, messages: Vec<GroupMessage> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupHistoryStatus { Loading, Failed, Ready }
+
 #[derive(Debug, Clone)]
 pub enum Event {
     OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
@@ -2887,6 +2910,7 @@ pub enum Event {
     ChatGroupRemoved(GroupChatId),
     GroupJoined(GroupChatId),
     GroupHistory { group_id: GroupChatId, chat_id: ChatRoomId, prepend: bool, more: bool, messages: Vec<GroupMessage> },
+    GroupHistoryReadback { ticket: GroupHistoryReadTicket, outcome: GroupHistoryOutcome },
     GroupMessage(GroupMessage),
     GroupMessageDeleted { group_id: GroupChatId, chat_id: ChatRoomId, messages: Vec<(u32, u32)> },
     GroupMessageReaction { group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32, ordinal: u32, reaction_type: i32, reaction: String, reactor: SteamId, is_add: bool },
