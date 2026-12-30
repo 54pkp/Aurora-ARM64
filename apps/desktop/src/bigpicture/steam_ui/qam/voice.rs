@@ -141,13 +141,7 @@ fn leave_label(status: LeaveStatus, since: f64, now: f64) -> LeaveFeedback {
         },
         // The actor delivered the request locally; the exact call may still be
         // published. Never claim a remote hangup or enable a second request.
-        LeaveStatus::ProcessedLocally => LeaveFeedback { pending: true, label: match i18n::language() {
-            i18n::Lang::English => "Leave request processed locally. Remote departure not confirmed.",
-            i18n::Lang::French => "Départ traité sur cet appareil. Départ distant non confirmé.",
-            i18n::Lang::Spanish => "Salida procesada en este dispositivo. Salida remota sin confirmar.",
-            i18n::Lang::Russian => "Запрос на выход обработан на этом устройстве. Выход на сервере не подтверждён.",
-            i18n::Lang::SimplifiedChinese => "退出请求已在本机处理，远端退出尚未确认。",
-        } },
+        LeaveStatus::ProcessedLocally => LeaveFeedback { pending: true, label: t!("Leave request processed locally. Remote departure not confirmed.") },
         LeaveStatus::Queued | LeaveStatus::Processing
             if now.is_finite() && since.is_finite() && (0.0..4.0).contains(&(now - since)) =>
         {

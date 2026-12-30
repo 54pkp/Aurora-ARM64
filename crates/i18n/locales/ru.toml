@@ -7680,3 +7680,4 @@
 "Online Steam session required" = "Требуется сеанс Steam в сети"
 "Available only in the active launcher" = "Доступно только в активной оболочке запуска"
 "Display control unavailable in this test session" = "Управление экраном недоступно в этом тестовом сеансе"
+"Leave request processed locally. Remote departure not confirmed." = "Запрос на выход обработан на этом устройстве. Выход на сервере не подтверждён."

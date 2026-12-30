@@ -590,6 +590,21 @@ mod tests {
     }
 
     #[test]
+    fn w52_qam_local_leave_receipt_is_translated_and_distinct_from_waiting() {
+        const LOCAL: &str = "Leave request processed locally. Remote departure not confirmed.";
+        for lang in Lang::ALL {
+            let text = tr_for_language(lang, LOCAL);
+            if lang != Lang::English {
+                assert!(!text.trim().is_empty() && text != LOCAL, "missing local receipt in {lang:?}");
+            } else {
+                assert_eq!(text, LOCAL);
+            }
+            assert_ne!(text, tr_for_language(lang, "Waiting for confirmation"), "{lang:?}");
+            assert_ne!(text, tr_for_language(lang, "Not confirmed"), "{lang:?}");
+        }
+    }
+
+    #[test]
     fn w08_voice_terminal_toasts_are_localized() {
         // J5 maps real call outcomes to these fixed application strings.
         for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::English) {
