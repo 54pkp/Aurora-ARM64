@@ -2185,9 +2185,8 @@ fn format_download_failure_with(error: &str, otherwise: impl FnOnce(&str) -> Str
             || message.starts_with("http status client error (")
             || message.starts_with("http status server error (")
         {
-            let storage = super::library::install_storage::failure(trimmed);
-            if storage != trimmed {
-                return i18n::tr_dyn(&storage);
+            if let Some(storage) = super::library::install_storage::failure(trimmed) {
+                return storage;
             }
         }
     }

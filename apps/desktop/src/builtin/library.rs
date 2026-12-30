@@ -4327,6 +4327,12 @@ pub struct Library {
     /// "Change Preferred Copy" open for a family game, with the picked lender.
     preferred_copy: Option<(AppId, Option<SteamId>)>,
     pending_preferred_copy: Option<u64>,
+    preferred_copy_sent_at: Option<std::time::Instant>,
+    preferred_copy_target: Option<(SteamId, u64, AppId, SteamId)>,
+    preferred_copy_scope: Option<client::family::ScopedValue<()>>,
+    /// Unknown write outcome: a readback (or explicit read retry) is safe; resubmission is not.
+    preferred_copy_readback: Option<(SteamId, u64, std::time::Instant)>,
+    family_request_access: Option<std::sync::Weak<()>>,
     preferred_copy_request_id: u64,
     /// A Family load initiated by the game page is still pending.
     family_loading: bool,
@@ -4424,6 +4430,18 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        match event {
+            client::Event::LaunchEpoch { owner, .. } if *owner == ctx.state.steam_id => self.retire_family_requests(),
+            client::Event::InventoryAccess { owner, key }
+                if *owner == ctx.state.steam_id
+                    && ctx.state.inventory_access.as_ref().is_some_and(|live| std::sync::Arc::ptr_eq(live, key))
+                    && self.family_request_access.as_ref().is_none_or(|old| !old.ptr_eq(&std::sync::Arc::downgrade(key))) =>
+                self.retire_family_requests(),
+            client::Event::FamilyAction(Ok(_)) | client::Event::LoginCancelled => self.retire_family_requests(),
+            _ => {}
+        }
+        // A late backend response is not an on-time confirmation even if the page was hidden.
+        self.expire_preferred_copy(ctx, std::time::Instant::now());
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
             | client::Event::Connecting | client::Event::ConnectingScoped { .. }
@@ -4632,8 +4650,7 @@ impl Extension for Library {
                         tracing::warn!(app_id = *app_id, error = %e, "Move finished with error");
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
-                            let msg = install_storage::failure(e);
-                            let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            let shown = install_storage::failure(e).unwrap_or_else(|| format_generic_io_error(e));
                             ctx.toast(shown);
                             ctx.act(extensions::Action::ReloadLocal);
                         }
@@ -4655,8 +4672,7 @@ impl Extension for Library {
                         tracing::warn!(app_id = *app_id, error = %e, "Backup finished with error");
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
-                            let msg = install_storage::failure(e);
-                            let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            let shown = install_storage::failure(e).unwrap_or_else(|| format_generic_io_error(e));
                             ctx.toast(shown);
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4673,8 +4689,7 @@ impl Extension for Library {
                     tracing::warn!(error = %e, "Restore finished with error");
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
-                        let msg = install_storage::failure(e);
-                        let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                        let shown = install_storage::failure(e).unwrap_or_else(|| format_generic_io_error(e));
                         ctx.toast(shown);
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4762,17 +4777,35 @@ impl Extension for Library {
                 }
                 self.retire_family_requests();
             }
-            client::Event::Family { steam_id, .. } if ctx.state.steam_id == *steam_id => {
+            client::Event::Family { steam_id, result } if ctx.state.steam_id == *steam_id => {
                 self.family_loading = false;
+                if result.is_ok() {
+                    // A successful current family read either confirms the scope or
+                    // replaces it; no old pending write may survive a family switch.
+                    if let Some((viewer, group, _, _)) = self.preferred_copy_target
+                        && !client::family::verified_family(ctx.state).is_some_and(|(me, f)| (me, f.id) == (viewer, group)) {
+                        self.retire_family_requests();
+                    }
+                    self.preferred_copy_readback = None;
+                }
             }
-            client::Event::PreferredCopyChanged { request_id, steam_id, result, .. }
-                if ctx.state.steam_id == *steam_id && self.pending_preferred_copy == Some(*request_id) =>
+            client::Event::PreferredCopyChanged { request_id, steam_id, family_id, app_id, lender, result }
+                if ctx.state.steam_id == *steam_id && self.pending_preferred_copy == Some(*request_id)
+                    && self.preferred_copy_target == Some((*steam_id, *family_id, *app_id, *lender)) =>
             {
                 self.pending_preferred_copy = None;
+                self.preferred_copy_sent_at = None;
+                self.preferred_copy_target = None;
                 match result {
                     Ok(()) => {
                         self.preferred_copy = None;
-                        ctx.toast(t!("Preferred copy updated."));
+                        // State applied the scoped actor reply before the page sees it.
+                        if DesktopFamilyCopies::read(ctx.state, *app_id)
+                            .is_some_and(|b| b.me == *steam_id && b.group.id == *family_id && b.current == Some(*lender)) {
+                            ctx.toast(t!("Preferred copy updated."));
+                        } else {
+                            ctx.toast(t!("Could not verify the change. Refresh family copies to check your preference."));
+                        }
                     }
                     Err(error) => ctx.toast(t!("Steam didn't accept that: {error}", error = error)),
                 }
@@ -4951,6 +4984,7 @@ impl Extension for Library {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
+        self.poll_preferred_copy(ui, ctx);
         self.finish_uninstalls(ctx);
         self.sync_plugin_shortcuts_for_ctx(ctx, false);
         if (!self.uninstalling.is_empty()
@@ -7662,8 +7696,7 @@ impl Library {
         self.install_dialog = None;
         self.storage_dialog = None;
         self.props = None;
-        self.preferred_copy = None;
-        self.pending_preferred_copy = None;
+        self.retire_family_requests();
         self.cancel_shortcut_dialogs();
         self.custom_selected = None;
         self.plugin_selected = None;
@@ -11301,53 +11334,98 @@ pub(crate) mod install_storage {
     use std::sync::OnceLock;
 
     pub(crate) fn message(error: StorageError) -> &'static str {
+        message_for(error, i18n::language())
+    }
+
+    fn message_for(error: StorageError, lang: i18n::Lang) -> &'static str {
         use StorageError::*;
         match error {
-            DownloadBusy => t!("A download is in progress"),
-            Unavailable => t!("This library is offline"),
-            LibraryChanged | ConfirmationRequired => t!("Storage changed. Select the library again."),
-            ReadOnly => t!("This drive is read-only"),
-            PermissionDenied => t!("No permission to write to this library"),
-            SpaceUnknown => t!("Free space is unknown"),
-            Full => t!("This drive is full"),
-            Occupied => t!("The installation folder already exists"),
-            GameMissing => t!("The original game folder is unavailable"),
-            UnsafeDirectory => t!("The library folder is unsafe"),
-            IdentityUnknown => t!("Could not identify this drive"),
-            Insufficient { .. } | SizeOverflow => t!("Not enough space for this installation"),
-            SizeUnknown => t!("Unknown"),
+            DownloadBusy => t!("A download is in progress", @lang lang),
+            Unavailable => t!("This library is offline", @lang lang),
+            LibraryChanged | ConfirmationRequired => t!("Storage changed. Select the library again.", @lang lang),
+            ReadOnly => t!("This drive is read-only", @lang lang),
+            PermissionDenied => t!("No permission to write to this library", @lang lang),
+            SpaceUnknown => t!("Free space is unknown", @lang lang),
+            Full => t!("This drive is full", @lang lang),
+            Occupied => t!("The installation folder already exists", @lang lang),
+            GameMissing => t!("The original game folder is unavailable", @lang lang),
+            UnsafeDirectory => t!("The library folder is unsafe", @lang lang),
+            IdentityUnknown => t!("Could not identify this drive", @lang lang),
+            SizeOverflow => t!("The required space is too large", @lang lang),
+            Insufficient { .. } => t!("Not enough space for this installation", @lang lang),
+            SizeUnknown => t!("The required space is unknown", @lang lang),
         }
     }
 
-    // Client errors arrive as strings. Leave unrelated service messages intact.
-    pub(crate) fn failure(reason: &str) -> String {
+    /// Never display the same rounded number for a required peak and a smaller
+    /// available amount. Round the required value up and the free value down,
+    /// carrying a rounded-up 1024.0 into the next unit without floating point.
+    pub(crate) fn capacity_bound_for(bytes: u64, upward: bool, lang: i18n::Lang) -> String {
+        let units = [t!("B", @lang lang), t!("KB", @lang lang), t!("MB", @lang lang), t!("GB", @lang lang), t!("TB", @lang lang)];
+        let mut unit = 1_u128;
+        let mut index = 0;
+        let bytes = u128::from(bytes);
+        while index + 1 < units.len() && bytes >= unit * 1024 {
+            unit *= 1024;
+            index += 1;
+        }
+        if index == 0 {
+            return format!("{bytes} {}", units[0]);
+        }
+        let mut tenths = if upward {
+            (bytes * 10).div_ceil(unit)
+        } else {
+            bytes * 10 / unit
+        };
+        if tenths == 10240 && index + 1 < units.len() {
+            tenths = 10;
+            index += 1;
+        }
+        format!("{}.{} {}", tenths / 10, tenths % 10, units[index])
+    }
+
+    /// Only a measured shortfall supplies two labelled, conservative bounds.
+    pub(crate) fn diagnostic(error: StorageError, lang: i18n::Lang) -> String {
+        if let StorageError::Insufficient { required, available } = error {
+            return i18n::trf_for_language(lang, "Not enough space: need {need}, {free} free", &[
+                ("need", capacity_bound_for(required, true, lang)),
+                ("free", capacity_bound_for(available, false, lang)),
+            ]);
+        }
+        message_for(error, lang).to_owned()
+    }
+
+    // Recognize the transport's exact storage receipt, not whether translating it
+    // happened to change its spelling (notably English Occupied, also some units).
+    pub(crate) fn failure(reason: &str) -> Option<String> {
+        failure_for(reason, i18n::language())
+    }
+
+    fn failure_for(reason: &str, lang: i18n::Lang) -> Option<String> {
         use StorageError::*;
         let raw = reason.strip_prefix("disk error: ").unwrap_or(reason);
         if let Some(tail) = raw.strip_prefix("Insufficient space: need ") {
-            if let Some((need, free)) = tail.strip_suffix(" available").and_then(|s| s.split_once(" bytes, ")) {
-                if let (Ok(need), Ok(free)) = (need.parse::<u64>(), free.parse::<u64>()) {
-                    return format!("{}   {} / {}", t!("Not enough space for this installation"), ui::bytes(need), ui::bytes(free));
-                }
-            }
+            let (need, free) = tail.strip_suffix(" available")?.split_once(" bytes, ")?;
+            let (required, available) = (need.parse::<u64>().ok()?, free.parse::<u64>().ok()?);
+            let error = Insufficient { required, available };
+            return (required > available && raw == error.to_string()).then(|| diagnostic(error, lang));
         }
         for error in [DownloadBusy, Unavailable, GameMissing, Occupied, UnsafeDirectory, ConfirmationRequired, IdentityUnknown, LibraryChanged,
             ReadOnly, PermissionDenied, SpaceUnknown, Full, SizeUnknown, SizeOverflow]
         {
             if error.to_string() == raw {
-                return message(error).into();
+                return Some(diagnostic(error, lang));
             }
         }
-        // CDN status errors carry the full manifest URL. Show a short,
-        // translated reason instead of raw request details.
-        if let Some(code) = http_status(raw) {
-            return match code {
-                401 | 403 => t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = code),
-                404 => t!("The download content was not found (HTTP {code}). Check for an update and retry.", code = code),
-                429 | 500..=599 => t!("The download server is busy (HTTP {code}). Retry later from Downloads.", code = code),
-                _ => t!("The download server returned an error (HTTP {code}).", code = code),
-            };
-        }
-        reason.to_owned()
+        // CDN status errors may contain a private URL; only the status is projected.
+        let code = http_status(raw)?;
+        let template = match code {
+            401 | 403 => "The download server refused access (HTTP {code}). Retry later from Downloads.",
+            404 => "The download content was not found (HTTP {code}). Check for an update and retry.",
+            429 | 500..=599 => "The download server is busy (HTTP {code}). Retry later from Downloads.",
+            _ => "The download server returned an error (HTTP {code}).",
+        };
+        Some(i18n::trf_for_language(lang, template, &[("code", code.to_string())]))
     }
 
     fn http_status(raw: &str) -> Option<u16> {
@@ -11359,45 +11437,55 @@ pub(crate) mod install_storage {
 
     #[cfg(test)]
     mod failure_tests {
-        use super::{failure, message};
+        use super::{diagnostic, failure, failure_for};
         use local::odin_storage::StorageError;
 
         #[test]
         fn cdn_status_errors_hide_urls_and_keep_the_code() {
             let raw = "download failed: HTTP status client error (403 Forbidden) for url (https://cdn.example/depot/1/manifest/2/5/3)";
-            let shown = failure(raw);
+            let shown = failure(raw).expect("recognized HTTP receipt");
             assert!(shown.contains("403"));
             assert!(!shown.contains("https://"));
             assert!(!shown.contains("manifest"));
-            let busy = failure("download failed: HTTP status server error (503 Service Unavailable) for url (https://x/y)");
+            let busy = failure("download failed: HTTP status server error (503 Service Unavailable) for url (https://x/y)").expect("recognized HTTP receipt");
             assert!(busy.contains("503") && !busy.contains("https://"));
-            assert_eq!(failure("some other service message"), "some other service message");
+            assert!(failure("some other service message").is_none());
         }
 
         #[test]
         fn storage_errors_surface_clear_space_and_unmounted_diagnostics() {
-            let low = StorageError::Insufficient {
-                required: 4 * 1024 * 1024 * 1024,
-                available: 1024 * 1024 * 1024,
-            };
-            let direct = failure(&low.to_string());
-            assert!(direct.contains(message(low)));
-            assert!(direct.contains("GB"));
-            let prefixed = failure(&format!("disk error: {low}"));
-            assert_eq!(prefixed, direct);
-
-            for err in [
-                StorageError::Unavailable,
-                StorageError::Full,
-                StorageError::ReadOnly,
-                StorageError::PermissionDenied,
-                StorageError::Occupied,
-                StorageError::LibraryChanged,
-                StorageError::SpaceUnknown,
+            use i18n::Lang::{English, SimplifiedChinese};
+            use local::odin_storage::Space;
+            let free = 4_u64 << 30;
+            let measured = Space::measured(free, 4096).unwrap();
+            let shortage = measured.require_peak(Some(free + 1)).unwrap_err();
+            let unknown = Space::measured(free, 0).unwrap_err();
+            for (lang, shortage_text, unknown_text, overflow_text, occupied_text) in [
+                (English, "Not enough space: need 4.1 GB, 4.0 GB free", "Free space is unknown",
+                    "The required space is too large", "The installation folder already exists"),
+                (SimplifiedChinese, "空间不足：需要 4.1 GB，可用 4.0 GB", "可用空间未知",
+                    "所需空间过大", "安装目录已存在"),
             ] {
-                assert_eq!(failure(&err.to_string()), message(err));
-                assert_eq!(failure(&format!("disk error: {err}")), message(err));
+                for (cause, expected) in [(shortage, shortage_text), (unknown, unknown_text),
+                    (StorageError::SizeOverflow, overflow_text), (StorageError::Occupied, occupied_text)] {
+                    assert_eq!(diagnostic(cause, lang), expected);
+                    for raw in [cause.to_string(), format!("disk error: {cause}")] {
+                        assert_eq!(failure_for(&raw, lang).as_deref(), Some(expected));
+                    }
+                }
+                for err in [StorageError::Unavailable, StorageError::Full, StorageError::ReadOnly,
+                    StorageError::PermissionDenied, StorageError::LibraryChanged, StorageError::SizeUnknown] {
+                    assert_eq!(failure_for(&err.to_string(), lang), Some(diagnostic(err, lang)));
+                }
+                for raw in ["The installation folder already exists: /private", "Insufficient space: need 7 bytes, 7 available",
+                    "disk error: Insufficient space: need 8 bytes, 7 available /private"] {
+                    assert_eq!(failure_for(raw, lang), None);
+                }
             }
+            let actual = crate::builtin::downloads::format_download_error(&StorageError::Occupied.to_string());
+            assert_eq!(actual, diagnostic(StorageError::Occupied, i18n::language()));
+            let redacted = crate::builtin::downloads::format_download_error("unrecognized receipt /private");
+            assert!(!redacted.contains("/private"));
         }
     }
 
@@ -12281,33 +12369,36 @@ impl Library {
     /// with "Change preferred copy" when more than one member owns the game.
     /// Drawn from theme tokens only, so it fits every theme.
     fn family_line(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
-        if !ctx.state.online() {
+        use client::family::{self, Ownership};
+        self.poll_preferred_copy(ui, ctx);
+        let state = ctx.state;
+        if family::viewer(state).is_none() {
+            self.retire_family_requests();
             return;
         }
-        let Some(status) = ctx.state.family.as_ref() else {
-            self.load_family(ctx);
-            return;
-        };
-        let family = match status {
-            Ok(status) => match status.family.as_ref() {
-                Some(family) if family.shared_available => family,
-                None => return,
-                _ => {
-                    self.family_retry(ui, t, ctx);
-                    return;
-                }
-            },
-            Err(_) => {
-                self.family_retry(ui, t, ctx);
-                return;
-            }
-        };
-        let me = ctx.state.steam_id;
-        let copy = family.active_copy(id);
-        let copies = family.copies(id, me).len();
-        if copies == 0 || (copy == Some(me) && copies == 1) {
+        let status = family::inspect(state, id);
+        if matches!(status.ownership, Ownership::Offline) {
+            self.retire_family_requests();
+            ui.label(w::text(format!("{} · {}", t!("Steam Family"), t!("Offline")), 14.0, t.text_dim));
             return;
         }
+        if matches!(status.ownership, Ownership::NoFamily | Ownership::Excluded { .. }) {
+            self.preferred_copy = None;
+            return;
+        }
+        let Some(book) = DesktopFamilyCopies::read(state, id) else {
+            self.preferred_copy = None;
+            // Do not attribute ordinary games to a family with no catalogue row.
+            if family::verified_family(state).is_some_and(|(_, group)| !group.shared.iter().any(|a| a.app_id == id)) { return; }
+            ui.label(w::text(t!("Copy use not verified"), 14.0, t.text_dim));
+            if state.family.is_none() { self.load_family(ctx); }
+            else if family::verified_family(state).is_none() { self.family_retry(ui, t, ctx); }
+            return;
+        };
+        book.arm(ui);
+        let me = book.me;
+        let copy = book.required;
+        let copies = book.owners.len();
         let mut open = false;
         egui::Frame::new().outer_margin(Margin { left: 24, right: 24, top: 0, bottom: 10 }).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -12348,7 +12439,13 @@ impl Library {
                 } else {
                     ui.label(w::text(t!("Steam Family"), 14.0, t.text_dim));
                 }
-                if copies > 1 && self.pending_preferred_copy.is_none() {
+                if self.preferred_copy_readback.is_some() {
+                    ui.label(w::text(t!("Could not verify the change. Refresh family copies to check your preference."), 13.0, t.text_dim));
+                    if self.family_loading { ui.spinner(); }
+                    else if w::button(ui, t, None, t!("Refresh family copies"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.load_family(ctx);
+                    }
+                } else if copies > 1 && self.pending_preferred_copy.is_none() {
                     ui.add_space(24.0);
                     let r = ui.add(egui::Label::new(w::text(t!("Change preferred copy"), 13.5, t.accent)).sense(Sense::click()));
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -12357,8 +12454,24 @@ impl Library {
                 }
             });
         });
+        ui.indent(("desktop-family-status", id), |ui| {
+            ui.label(w::text(book.counts(), 13.0, t.text_dim));
+            if let Some(owner) = copy {
+                ui.label(w::text(book.detail(state, owner), 13.0, t.text_dim));
+            } else if book.report.is_some() {
+                if book.owners.iter().any(|owner| book.usage(*owner) == client::family::CopyUse::Unknown) {
+                    ui.label(w::text(t!("Copy use not verified"), 13.0, t.text_dim));
+                }
+                // With no preferred copy, only exact reported owner/holder pairs may name a player.
+                for &owner in &book.owners {
+                    if book.holder(owner).is_some() { ui.label(w::text(book.detail(state, owner), 13.0, t.text_dim)); }
+                }
+            }
+        });
         if open {
-            self.preferred_copy = Some((id, copy));
+            self.family_request_access = state.inventory_access.as_ref().map(std::sync::Arc::downgrade);
+            self.preferred_copy_scope = client::family::ScopedValue::new(state, ());
+            self.preferred_copy = Some((id, book.current));
         }
         if self.preferred_copy.is_some_and(|(app_id, _)| app_id == id) {
             self.preferred_copy_dialog(ui, t, ctx);
@@ -12370,18 +12483,24 @@ impl Library {
     /// Steam's "Change Preferred Copy": every family copy of the game with its DLC.
     fn preferred_copy_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some((app_id, mut pick)) = self.preferred_copy else { return };
-        let Some(family) = ctx.state.family.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.family.as_ref()) else {
+        if self.preferred_copy_scope.as_ref().is_some_and(|scope| scope.get(ctx.state).is_none()) {
+            self.preferred_copy = None;
+            self.preferred_copy_scope = None;
+            return;
+        }
+        let Some(book) = DesktopFamilyCopies::read(ctx.state, app_id) else {
             self.preferred_copy = None;
             return;
         };
-        let me = ctx.state.steam_id;
-        let current = family.preferred_copy(app_id);
-        let owners = family.copies(app_id, me);
+        book.arm(ui);
+        let family = book.group;
+        let current = book.current;
+        let owners = &book.owners;
         if owners.len() < 2 {
             self.preferred_copy = None;
             return;
         }
-        pick = pick.filter(|owner| owners.contains(owner));
+        pick = pick.filter(|owner| book.selectable(*owner));
         let pending = self.pending_preferred_copy.is_some();
         // DLC every copy has, which doesn't decide anything.
         let common = family.shared_dlc.iter().filter(|d| d.parent == app_id && owners.iter().all(|o| d.owners.contains(o))).count();
@@ -12404,7 +12523,7 @@ impl Library {
             ui.add_space(10.0);
             egui::ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                for &owner in &owners {
+                for &owner in owners {
                     let p = ctx.state.persona(owner);
                     let dlc = family.dlc_of(app_id, owner);
                     let selected = pick == Some(owner);
@@ -12426,6 +12545,7 @@ impl Library {
                                         profile = Some(owner);
                                     }
                                     ui.label(w::text(crate::shell::status_text(ctx.state, &p), 12.0, crate::shell::status_color(t, &p)));
+                                    ui.label(w::text(book.detail(ctx.state, owner), 12.0, t.text_dim));
                                 });
                                 if current == Some(owner) {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -12454,8 +12574,8 @@ impl Library {
                             });
                         })
                         .response
-                        .interact(Sense::click());
-                    if !pending && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        .interact(if !pending && book.selectable(owner) { Sense::click() } else { Sense::hover() });
+                    if !pending && book.selectable(owner) && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         pick = Some(owner);
                     }
                 }
@@ -12474,7 +12594,7 @@ impl Library {
             }
             ui.add_space(12.0);
             ui.columns(2, |cols| {
-                cols[0].add_enabled_ui(pick.is_some() && !pending, |ui| {
+                cols[0].add_enabled_ui(pick.is_some_and(|owner| book.selectable(owner) && Some(owner) != current) && !pending, |ui| {
                     if w::button(ui, t, None, t!("Confirm"), w::Kind::Primary, w::Size::Md).clicked() {
                         done = Some(true);
                     }
@@ -12491,13 +12611,9 @@ impl Library {
         }
         match done {
             Some(true) => {
-                if let Some(lender) = pick.filter(|_| pick != current && !pending) {
-                    let request_id = self.next_preferred_copy_id();
-                    self.pending_preferred_copy = Some(request_id);
-                    self.preferred_copy = Some((app_id, pick));
-                    ctx.send(Command::SetPreferredLender { request_id, family_id, app_id, lender });
-                } else if !pending {
-                    self.preferred_copy = None;
+                // Re-read at the write boundary: an observation may expire during a paint.
+                if let Some(lender) = pick {
+                    self.submit_preferred_copy(ctx, app_id, family_id, lender, std::time::Instant::now());
                 }
             }
             Some(false) => self.preferred_copy = None,
@@ -12505,10 +12621,56 @@ impl Library {
         }
     }
 
+    fn submit_preferred_copy(&mut self, ctx: &Ctx, app_id: AppId, family_id: u64, lender: SteamId, now: std::time::Instant) -> bool {
+        if self.pending_preferred_copy.is_some() || self.preferred_copy_readback.is_some()
+            || self.preferred_copy_scope.as_ref().is_some_and(|scope| scope.get(ctx.state).is_none()) { return false; }
+        let Some(book) = DesktopFamilyCopies::read(ctx.state, app_id) else { return false };
+        if book.group.id != family_id || book.owners.len() < 2 || Some(lender) == book.current || !book.selectable(lender) { return false; }
+        let request_id = self.next_preferred_copy_id();
+        self.pending_preferred_copy = Some(request_id);
+        self.preferred_copy_target = Some((book.me, family_id, app_id, lender));
+        self.preferred_copy_sent_at = Some(now);
+        self.family_request_access = ctx.state.inventory_access.as_ref().map(std::sync::Arc::downgrade);
+        self.preferred_copy = Some((app_id, Some(lender)));
+        ctx.send(Command::SetPreferredLender { request_id, family_id, app_id, lender });
+        true
+    }
+
+    fn expire_preferred_copy(&mut self, ctx: &mut Ctx, now: std::time::Instant) {
+        if self.preferred_copy_sent_at.is_some_and(|at| now.saturating_duration_since(at) >= DESKTOP_FAMILY_REPLY_TIMEOUT) {
+            let target = self.preferred_copy_target;
+            self.retire_family_requests();
+            ctx.toast(t!("Could not verify the change. Refresh family copies to check your preference."));
+            // Read back current authority; never resend the lost write.
+            if let Some((viewer, group, _, _)) = target
+                && client::family::verified_family(ctx.state).is_some_and(|(me, f)| (me, f.id) == (viewer, group)) {
+                self.load_family(ctx);
+                self.preferred_copy_readback = Some((viewer, group, now));
+            }
+        }
+        if self.preferred_copy_readback.is_some_and(|(_, _, at)| now.saturating_duration_since(at) >= DESKTOP_FAMILY_REPLY_TIMEOUT) {
+            self.family_loading = false; // A lost read must leave an explicit retry, never an automatic write.
+        }
+    }
+
+    fn poll_preferred_copy(&mut self, ui: &Ui, ctx: &mut Ctx) {
+        let now = std::time::Instant::now();
+        self.expire_preferred_copy(ctx, now);
+        let read = self.preferred_copy_readback.filter(|_| self.family_loading).map(|(_, _, at)| at);
+        if let Some(at) = self.preferred_copy_sent_at.or(read) {
+            ui.ctx().request_repaint_after(DESKTOP_FAMILY_REPLY_TIMEOUT.saturating_sub(now.saturating_duration_since(at)));
+        }
+    }
+
     fn retire_family_requests(&mut self) {
         self.family_loading = false;
         self.preferred_copy = None;
         self.pending_preferred_copy = None;
+        self.preferred_copy_sent_at = None;
+        self.preferred_copy_target = None;
+        self.preferred_copy_scope = None;
+        self.preferred_copy_readback = None;
+        self.family_request_access = None;
     }
 
     // Big Picture reserves the high bit. Never reset on a link change.
@@ -12520,6 +12682,8 @@ impl Library {
     fn load_family(&mut self, ctx: &Ctx) {
         if !self.family_loading {
             self.family_loading = true;
+            if let Some((_, _, sent)) = &mut self.preferred_copy_readback { *sent = std::time::Instant::now(); }
+            self.family_request_access = ctx.state.inventory_access.as_ref().map(std::sync::Arc::downgrade);
             ctx.send(Command::LoadFamily { language: i18n::language().steam_name().to_string() });
         }
     }
@@ -12535,6 +12699,244 @@ impl Library {
                 }
             });
         });
+    }
+}
+
+const DESKTOP_FAMILY_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An exact catalogue row plus a separately expiring occupancy report. Never a launch grant.
+struct DesktopFamilyCopies<'a> {
+    me: SteamId,
+    group: &'a model::Family,
+    owners: Vec<SteamId>,
+    current: Option<SteamId>,
+    required: Option<SteamId>,
+    personal: bool,
+    report: Option<(client::family::CopyOccupancy, std::time::Duration)>,
+}
+
+impl<'a> DesktopFamilyCopies<'a> {
+    fn read(state: &'a client::State, app: AppId) -> Option<Self> {
+        use client::family::{self, Ownership};
+        let (me, group) = family::verified_family(state)?;
+        let status = family::inspect(state, app);
+        let personal = match &status.ownership {
+            Ownership::Owned { .. } => true,
+            Ownership::Borrowed { .. } => false,
+            _ => return None,
+        };
+        let mut owners = group.copies(app, me);
+        owners.sort_unstable();
+        let report = family::copy_occupancy_with_lifetime(state, app)
+            .filter(|(pool, _)| pool.matches_owners(&owners));
+        owners.sort_by_key(|owner| *owner != me);
+        let current = group.preferred_copy(app);
+        let required = if personal { Some(me) } else { status.active_lender() };
+        Some(Self { me, group, owners, current, required, personal, report })
+    }
+
+    fn arm(&self, ui: &Ui) {
+        if let Some((_, after)) = &self.report { ui.ctx().request_repaint_after(*after); }
+    }
+
+    fn usage(&self, owner: SteamId) -> client::family::CopyUse {
+        self.report.as_ref().map_or(client::family::CopyUse::Unknown, |(pool, _)| pool.copy_use(owner))
+    }
+
+    fn holder(&self, owner: SteamId) -> Option<SteamId> {
+        self.report.as_ref()?.0.reported_holder(owner)
+    }
+
+    fn selectable(&self, owner: SteamId) -> bool {
+        use client::family::CopyUse::NotInUseByOther;
+        self.owners.contains(&owner) && self.usage(owner) == NotInUseByOther
+            && (!self.personal || self.usage(self.me) == NotInUseByOther)
+    }
+
+    fn counts(&self) -> String {
+        let Some((pool, _)) = &self.report else { return t!("Copy use not verified").to_owned() };
+        let total = self.owners.len();
+        let used = pool.in_use_by_others();
+        format!("{} · {}", t!("{used} of {total} copies in use by other family members", used = used, total = total),
+            t!("Copies not in use by other family members: {available} of {total}", available = total.saturating_sub(used), total = total))
+    }
+
+    fn detail(&self, state: &client::State, owner: SteamId) -> String {
+        use client::family::CopyUse;
+        let status = match self.usage(owner) {
+            CopyUse::InUse => t!("In use by another family member"),
+            CopyUse::NotInUseByOther => t!("Not in use by another family member"),
+            CopyUse::Unknown => t!("Copy use not verified"),
+        };
+        if let Some(id) = self.holder(owner) {
+            let name = state.persona(id).name;
+            let person = if name.is_empty() { id.to_string() } else { name };
+            return format!("{status} · {}", t!("{member} is currently playing this game.", member = person));
+        }
+        status.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // This base predates crate::test_textures. A real, context-local CPU atlas
+    // consumes each upload (including partials) and release in renderer order.
+    #[derive(Default)]
+    pub(super) struct FamilyFrameTextures {
+        images: std::collections::HashMap<egui::TextureId, (std::sync::Arc<egui::ColorImage>, egui::TextureOptions)>,
+    }
+
+    impl FamilyFrameTextures {
+        pub(super) fn finish(&mut self, frame: &mut egui::FullOutput) {
+            let set = std::mem::take(&mut frame.textures_delta.set);
+            let free = std::mem::take(&mut frame.textures_delta.free);
+            for (id, changes) in set {
+                for change in changes {
+                    let egui::ImageData::Color(image) = change.image;
+                    let [w, h] = image.size;
+                    assert_eq!(w.checked_mul(h), Some(image.pixels.len()));
+                    if let Some([x, y]) = change.pos {
+                        let (dst, options) = self.images.get_mut(&id).expect("patch needs a resident image");
+                        let dst = std::sync::Arc::make_mut(dst);
+                        let [stride, height] = dst.size;
+                        assert!(x.checked_add(w).is_some_and(|end| end <= stride));
+                        assert!(y.checked_add(h).is_some_and(|end| end <= height));
+                        for row in 0..h {
+                            let begin = (y + row) * stride + x;
+                            dst.pixels[begin..begin + w].copy_from_slice(&image.pixels[row*w..(row+1)*w]);
+                        }
+                        *options = change.options;
+                    } else {
+                        self.images.insert(id, (image, change.options));
+                    }
+                }
+            }
+            for id in free { self.images.remove(&id).expect("free needs a resident image"); }
+        }
+    }
+
+    fn context<R>(state: &client::State, client: &client::Client, actions: &mut Vec<extensions::Action>,
+        draw: impl FnOnce(&mut Ctx) -> R) -> R {
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        draw(&mut Ctx::new(state, &local, &theme, 1.0, client, &mut registry, actions))
+    }
+
+    fn painted(shape: &egui::epaint::Shape, text: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(row) => text.push(row.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(rows) => rows.iter().for_each(|row| painted(row, text)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn w53_m29p_desktop_preferred_copy_occupancy_offline_and_retirement() {
+        use client::family::CopyUse;
+        use std::time::{Duration, Instant};
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        let mut library = Library::default();
+        let mut state = w24_family_test_state_at_epoch(Some(1));
+        let gui = egui::Context::default();
+        let mut textures = FamilyFrameTextures::default();
+        let mut paint = |lib: &mut Library, state: &client::State, app, width, actions: &mut Vec<extensions::Action>| {
+            let theme = Theme::default();
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+            let mut frame = context(state, &client, actions, |ctx| gui.run_ui(
+                egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| lib.family_line(ui, &theme, ctx, app)));
+            textures.finish(&mut frame);
+            let mut text = Vec::new();
+            for s in &frame.shapes { painted(&s.shape, &mut text); }
+            text.join("\n")
+        };
+        library.preferred_copy = Some((201, Some(9)));
+        let _first = paint(&mut library, &state, 201, 960.0, &mut actions);
+        let unknown = paint(&mut library, &state, 201, 960.0, &mut actions);
+        assert!(unknown.contains(t!("Copy use not verified")));
+        assert_eq!(library.preferred_copy, Some((201, None)));
+        let now = Instant::now();
+        assert!(!context(&state, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 201, 42, 9, now)));
+        assert!(commands.try_recv().is_err());
+
+        w24_family_report(&mut state, 201, &[(10, 0)]);
+        let ambiguous = DesktopFamilyCopies::read(&state, 201).unwrap();
+        assert_eq!(ambiguous.usage(9), CopyUse::Unknown);
+        assert!(!ambiguous.selectable(8) && !ambiguous.selectable(9));
+        assert!(ambiguous.holder(8).is_none() && ambiguous.holder(9).is_none());
+
+        w24_family_report(&mut state, 201, &[(10, 8)]);
+        let member = t!("{member} is currently playing this game.", member = "10");
+        let occupied = paint(&mut library, &state, 201, 760.0, &mut actions);
+        assert!(occupied.contains(&member));
+        assert!(occupied.contains(&t!("Copies not in use by other family members: {available} of {total}", available = 1, total = 2)));
+        let book = DesktopFamilyCopies::read(&state, 201).unwrap();
+        assert_eq!((book.usage(8), book.usage(9)), (CopyUse::InUse, CopyUse::NotInUseByOther));
+        assert!(!book.selectable(8) && book.selectable(9));
+
+        w24_family_report(&mut state, 202, &[(10, 7)]);
+        let own = DesktopFamilyCopies::read(&state, 202).unwrap();
+        assert_eq!(own.required, Some(7));
+        assert_eq!(own.usage(8), CopyUse::NotInUseByOther);
+        assert!(!own.selectable(8) && !own.selectable(7));
+        assert!(!context(&state, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 202, 42, 8, now)));
+        assert!(commands.try_recv().is_err());
+
+        w24_family_report(&mut state, 201, &[(10, 8)]);
+        assert!(context(&state, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 201, 42, 9, now)));
+        let Ok(Command::SetPreferredLender { request_id, family_id: 42, app_id: 201, lender: 9 }) = commands.try_recv()
+            else { panic!("the only permitted write must target the verified free copy") };
+        context(&state, &client, &mut actions, |ctx| library.expire_preferred_copy(ctx, now + Duration::from_secs(29)));
+        assert_eq!(library.pending_preferred_copy, Some(request_id));
+        context(&state, &client, &mut actions, |ctx| library.expire_preferred_copy(ctx, now + Duration::from_secs(30)));
+        assert!(library.pending_preferred_copy.is_none() && library.preferred_copy.is_none());
+        assert!(matches!(actions.last(), Some(extensions::Action::Toast(s)) if s == t!("Could not verify the change. Refresh family copies to check your preference.")));
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadFamily { .. })));
+        assert!(!context(&state, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 201, 42, 9, now)));
+        context(&state, &client, &mut actions, |ctx| library.expire_preferred_copy(ctx, now + Duration::from_secs(60)));
+        assert!(!library.family_loading, "a lost read can be explicitly retried");
+        assert!(commands.try_recv().is_err());
+        let count = actions.len();
+        let late = client::Event::PreferredCopyChanged { request_id, steam_id: 7, family_id: 42, app_id: 201, lender: 9, result: Ok(()) };
+        context(&state, &client, &mut actions, |ctx| library.on_event(&late, ctx));
+        assert_eq!(actions.len(), count, "a late success is not a second toast");
+        let refresh = client::Event::Family { steam_id: 7, result: state.family.clone().unwrap() };
+        state.apply(&refresh);
+        context(&state, &client, &mut actions, |ctx| library.on_event(&refresh, ctx));
+        assert!(library.preferred_copy_readback.is_none());
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        let offline = paint(&mut library, &state, 201, 960.0, &mut actions);
+        assert!(offline.contains(t!("Offline")) && !offline.contains(&member) && !offline.contains(t!("Copy use not verified")));
+        assert!(DesktopFamilyCopies::read(&state, 201).is_none());
+        assert!(!context(&state, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 201, 42, 9, now)));
+        assert!(commands.try_recv().is_err());
+
+        for event in [client::Event::LaunchEpoch { owner: 7, epoch: 2 },
+            client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) },
+            client::Event::FamilyAction(Ok(model::FamilyActionDone::Left)), client::Event::LoginCancelled] {
+            let mut live = w24_family_test_state_at_epoch(Some(1));
+            w24_family_report(&mut live, 201, &[(10, 8)]);
+            assert!(context(&live, &client, &mut actions, |ctx| library.submit_preferred_copy(ctx, 201, 42, 9, now)));
+            assert!(matches!(commands.try_recv(), Ok(Command::SetPreferredLender { .. })));
+            let unchanged = client::Event::InventoryAccess { owner: 7, key: live.inventory_access.clone().unwrap() };
+            live.apply(&unchanged);
+            context(&live, &client, &mut actions, |ctx| library.on_event(&unchanged, ctx));
+            assert!(library.pending_preferred_copy.is_some(), "same credential is not a rotation");
+            live.apply(&event);
+            context(&live, &client, &mut actions, |ctx| library.on_event(&event, ctx));
+            assert!(library.pending_preferred_copy.is_none() && library.preferred_copy.is_none() && !library.family_loading);
+            assert!(commands.try_recv().is_err());
+        }
+        let mut demo = w24_family_test_state_at_epoch(Some(1));
+        demo.account = "demo".into();
+        assert!(DesktopFamilyCopies::read(&demo, 201).is_none());
+        assert!(!paint(&mut library, &demo, 201, 760.0, &mut actions).contains(&member));
+        assert!(commands.try_recv().is_err());
     }
 }
 
@@ -14926,6 +15328,7 @@ mod themed_library_tests {
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
         let egui = egui::Context::default();
+        let mut textures = super::tests::FamilyFrameTextures::default();
 
         for steam_id in [20, 30] {
             let mut state = client::State::default();
@@ -14947,7 +15350,7 @@ mod themed_library_tests {
                 && library.menu_request.is_none() && library.importing.is_none());
             for _ in 0..2 {
                 let mut frame = egui.run_ui(egui::RawInput::default(), |ui| library.family_line(ui, &theme, &mut ctx, 620));
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
             }
             let mut loads = 0;
             while let Ok(command) = commands.try_recv() {
@@ -14987,6 +15390,7 @@ mod themed_library_tests {
             let fresh = library.next_preferred_copy_id();
             assert_ne!(stale, fresh);
             library.pending_preferred_copy = Some(fresh);
+            library.preferred_copy_target = Some((20, 5, 620, 30));
             for request_id in [stale, fresh | (1_u64 << 63)] {
                 library.on_event(&client::Event::PreferredCopyChanged {
                     request_id, steam_id: 20, family_id: 5, app_id: 620, lender: 30, result: Ok(()),
@@ -15004,6 +15408,7 @@ mod themed_library_tests {
         let mut library = Library {
             preferred_copy: Some((620, Some(30))),
             pending_preferred_copy: Some(1),
+            preferred_copy_target: Some((20, 5, 620, 30)),
             ..Default::default()
         };
         let mut state = client::State::default();

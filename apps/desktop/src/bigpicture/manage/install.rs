@@ -34,31 +34,8 @@ fn preflight_space(space: Space, estimated_bytes: u64) -> Result<u64, StorageErr
     Ok(space.available)
 }
 
-/// Never display the same rounded number for a required peak and a smaller
-/// available amount. Round the required value up and the free value down,
-/// carrying a rounded-up 1024.0 into the next unit without floating point.
 pub(in crate::bigpicture) fn capacity_bound(bytes: u64, upward: bool) -> String {
-    let units = [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")];
-    let mut unit = 1_u128;
-    let mut index = 0;
-    let bytes = u128::from(bytes);
-    while index + 1 < units.len() && bytes >= unit * 1024 {
-        unit *= 1024;
-        index += 1;
-    }
-    if index == 0 {
-        return format!("{bytes} {}", units[0]);
-    }
-    let mut tenths = if upward {
-        (bytes * 10).div_ceil(unit)
-    } else {
-        bytes * 10 / unit
-    };
-    if tenths == 10240 && index + 1 < units.len() {
-        tenths = 10;
-        index += 1;
-    }
-    format!("{}.{} {}", tenths / 10, tenths % 10, units[index])
+    install_storage::capacity_bound_for(bytes, upward, i18n::language())
 }
 
 fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64) -> (bool, String) {
@@ -67,21 +44,10 @@ fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64
     }
     match probe {
         Err(StorageError::Unavailable) => (false, t!("Target unavailable").to_string()),
-        Err(error) => (false, install_storage::message(*error).to_string()),
+        Err(error) => (false, install_storage::diagnostic(*error, i18n::language())),
         Ok((_, space)) => match preflight_space(*space, estimated_bytes) {
             Ok(free) => (true, t!("{free} free", free = capacity_bound(free, false))),
-            Err(StorageError::Insufficient {
-                required,
-                available,
-            }) => (
-                false,
-                t!(
-                    "Not enough space: need {need}, {free} free",
-                    need = capacity_bound(required, true),
-                    free = capacity_bound(available, false)
-                ),
-            ),
-            Err(error) => (false, install_storage::message(error).to_string()),
+            Err(error) => (false, install_storage::diagnostic(error, i18n::language())),
         },
     }
 }
@@ -4369,6 +4335,26 @@ fn w53_m28w_install_same_volume_multi_library_insufficient_and_removal() {
             Space { available, allocation_unit: 4096 },
         ))
     };
+
+    // No mount or disk I/O: the same measured root must explain its denial
+    // identically in the picker and in the delayed, path-redacted receipt.
+    let free = 4_u64 << 30;
+    let estimated = 4_090_445_045;
+    assert_eq!(install_required_bytes(estimated), Ok(free + 1));
+    let real_measurement = probe(lib_a, 2, Path::new("/fixture/shared"), 10, free);
+    let (device, _) = real_measurement.as_ref().unwrap();
+    let unknown_unit = Ok((device.clone(), Space { available: free, allocation_unit: 0 }));
+    for (target, estimate, cause) in [
+        (real_measurement.clone(), estimated, StorageError::Insufficient { required: free + 1, available: free }),
+        (unknown_unit, estimated, StorageError::SpaceUnknown),
+        (real_measurement, u64::MAX, StorageError::SizeOverflow),
+        (Err(StorageError::Occupied), estimated, StorageError::Occupied),
+    ] {
+        let (allowed, reason) = preflight_target_status(false, &target, estimate);
+        assert!(!allowed);
+        let receipt = crate::builtin::downloads::format_download_error(&format!("disk error: {cause}"));
+        assert_eq!(reason, receipt);
+    }
 
     let mut app = model::OwnedApp::default();
     app.depots.push(model::DepotInfo {
