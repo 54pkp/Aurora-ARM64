@@ -13,20 +13,37 @@ fn valid_currency(code: &str) -> bool {
     code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic())
 }
 
-pub(super) fn from_app_details_row(row: &RawSub, regional_currency: &str) -> Option<EditionPrice> {
-    if !valid_currency(regional_currency)
-        || (!row.currency.is_null()
-            && !row
-                .currency
-                .as_str()
-                .is_some_and(|code| code.trim().eq_ignore_ascii_case(regional_currency)))
-    {
-        return None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RowOffer {
+    Quoted(EditionPrice),
+    MissingPrice,
+    CurrencyMismatch,
+}
+
+pub(super) fn classify_app_details_row(row: &RawSub, regional_currency: &str) -> RowOffer {
+    if !valid_currency(regional_currency) {
+        return RowOffer::MissingPrice;
     }
-    Some(EditionPrice {
-        final_in_minor_units: explicit_minor_units(&row.price_in_cents_with_discount)?,
-        currency: regional_currency.to_owned(),
-    })
+    if !row.currency.is_null() {
+        let Some(code) = row
+            .currency
+            .as_str()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+        else {
+            return RowOffer::MissingPrice;
+        };
+        if !code.eq_ignore_ascii_case(regional_currency) {
+            return RowOffer::CurrencyMismatch;
+        }
+    }
+    match explicit_minor_units(&row.price_in_cents_with_discount) {
+        Some(final_in_minor_units) => RowOffer::Quoted(EditionPrice {
+            final_in_minor_units,
+            currency: regional_currency.to_owned(),
+        }),
+        None => RowOffer::MissingPrice,
+    }
 }
 
 fn explicit_minor_units(value: &Value) -> Option<u64> {
@@ -93,5 +110,59 @@ mod tests {
             ..price
         };
         assert_eq!(overflow.amount_for_currency("USD"), None);
+    }
+
+    #[test]
+    fn w53_offer_classifies_currency_mismatch_separately_from_missing_price() {
+        let parse = |value: Value| serde_json::from_value::<RawSub>(value).unwrap();
+        assert_eq!(
+            classify_app_details_row(
+                &parse(json!({"packageid": 1, "price_in_cents_with_discount": 1500})),
+                "USD",
+            ),
+            RowOffer::Quoted(EditionPrice {
+                final_in_minor_units: 1500,
+                currency: "USD".into(),
+            })
+        );
+        assert_eq!(
+            classify_app_details_row(
+                &parse(json!({"packageid": 2, "price_in_cents_with_discount": 0, "currency": " usd "})),
+                "USD",
+            ),
+            RowOffer::Quoted(EditionPrice {
+                final_in_minor_units: 0,
+                currency: "USD".into(),
+            })
+        );
+        for mismatch in [
+            json!({"packageid": 3, "price_in_cents_with_discount": 1999, "currency": "EUR"}),
+            json!({"packageid": 4, "currency": "EUR"}),
+            json!({"packageid": 5, "price_in_cents_with_discount": 500, "currency": " gbp "}),
+        ] {
+            assert_eq!(
+                classify_app_details_row(&parse(mismatch), "USD"),
+                RowOffer::CurrencyMismatch
+            );
+        }
+        for missing in [
+            json!({"packageid": 6}),
+            json!({"packageid": 7, "price_in_cents_with_discount": null, "currency": "USD"}),
+            json!({"packageid": 8, "price_in_cents_with_discount": -1, "currency": "USD"}),
+            json!({"packageid": 9, "price_in_cents_with_discount": 1200, "currency": ""}),
+            json!({"packageid": 10, "price_in_cents_with_discount": 1200, "currency": 123}),
+        ] {
+            assert_eq!(
+                classify_app_details_row(&parse(missing), "USD"),
+                RowOffer::MissingPrice
+            );
+        }
+        assert_eq!(
+            classify_app_details_row(
+                &parse(json!({"packageid": 11, "price_in_cents_with_discount": 1500})),
+                "",
+            ),
+            RowOffer::MissingPrice
+        );
     }
 }
