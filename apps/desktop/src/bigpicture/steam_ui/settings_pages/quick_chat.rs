@@ -415,25 +415,25 @@ mod tests {
         // focus. Empty input during that loss is not a fresh release.
         for frame in 3..=4 {
             guard.observe(frame, false);
-            let _ = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
                 assert!(!neutral(ui.ctx(), &[]));
                 assert!(!guard.accept_local(frame, neutral(ui.ctx(), &[])));
-            });
+            }).textures_delta.clear();
             assert!(guard.draining && guard.blocked(frame));
         }
 
         // The first foreground batch still belongs to the retired editor.
         guard.observe(5, false);
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             assert!(!guard.accept_local(5, neutral(ui.ctx(), &[(Press::A, false)])));
-        });
+        }).textures_delta.clear();
         assert!(guard.draining && guard.blocked(5));
 
         guard.observe(6, false);
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             assert!(neutral(ui.ctx(), &[]));
             assert!(!guard.accept_local(6, neutral(ui.ctx(), &[])));
-        });
+        }).textures_delta.clear();
         assert!(!guard.draining && guard.blocked(6));
         guard.observe(7, false);
         assert!(!guard.blocked(7));
