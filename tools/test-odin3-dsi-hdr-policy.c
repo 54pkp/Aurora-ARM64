@@ -140,17 +140,18 @@ static void native_policy_cases(void) {
     assert(sizeof(fake)==82720);
     for(int k=ODIN_NATIVE_UNIFORM;k<ODIN_NATIVE_COUNT;k++) {
         assert(strlen(odin_native_digest(k))==64);
-        assert(odin_native_file(k));
+        assert((odin_native_file(k) == NULL) == (k == ODIN_NATIVE_G22_SOFT));
         assert(!odin_native_tables(fake,ODIN_ENTRIES,k));
         assert(!odin_native_tables(fake,ODIN_ENTRIES-1,k));
         fake[0].reserved=1;
         assert(!odin_native_tables(fake,ODIN_ENTRIES,k));
         fake[0].reserved=0;
         for(int other=k+1;other<ODIN_NATIVE_COUNT;other++) {
-            assert(strcmp(odin_native_file(k),odin_native_file(other)));
+            if (other != ODIN_NATIVE_G22_SOFT) assert(strcmp(odin_native_file(k),odin_native_file(other)));
             assert(strcmp(odin_native_digest(k),odin_native_digest(other)));
         }
     }
+    assert(!odin_native_file(ODIN_NATIVE_G22_SOFT)); /* no external override for the managed preset */
     assert(!odin_native_file(ODIN_NATIVE_NONE));
     assert(!odin_native_digest(ODIN_NATIVE_NONE));
 }

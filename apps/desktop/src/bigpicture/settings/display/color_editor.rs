@@ -628,6 +628,114 @@ impl HdrDraft {
     }
 }
 
+// The narrow native G22 managed preset has its own visit/wake proof. It does
+// not make the ordinary color editor writable in a game or HDR session.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod managed_hdr {
+    use super::*;
+    use crate::odin_sway::feedback::{read_or_select_managed_hdr, ManagedHdrProfile};
+    use std::time::{Duration, Instant};
+
+    const REFRESH: Duration = Duration::from_millis(550);
+    const TTL: Duration = Duration::from_millis(1300);
+    #[derive(Clone)]
+    struct Slot {
+        visit: Visit,
+        wake: u64,
+        next: Instant,
+        busy: bool,
+        state: Option<(ManagedHdrProfile, Instant)>,
+    }
+
+    fn visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Visit> {
+        (bp.page() == Page::Settings && bp.is_steam_skin() && bp.settings.section == DISPLAY
+            && ctx.viewport_id() == egui::ViewportId::ROOT && !f.app.demo && !f.app.exiting)
+            .then(|| Visit { owner: f.app.state.steam_id, launch: f.app.state.launch_epoch,
+                connection: f.app.state.connection_attempt, epochs: f.app.qam_identity_epochs(),
+                page: bp.page_focus_epoch, page_since: bp.page_since.to_bits(), viewport: ctx.viewport_id() })
+    }
+
+    fn id(ctx: &egui::Context) -> Id { Id::unique(("managed-g22-profile-v1", ctx.viewport_id())) }
+
+    fn schedule(f: &Frame, ctx: &egui::Context, stamp: Visit, wake: u64, edit: Option<(ManagedHdrProfile, u8)>) {
+        let id = id(ctx);
+        let now = Instant::now();
+        let allowed = ctx.data_mut(|d| {
+            let mut s = d.get_temp::<Slot>(id).filter(|s| s.visit == stamp && s.wake == wake)
+                .unwrap_or(Slot { visit: stamp, wake, next: now, busy: false, state: None });
+            if s.busy || (edit.is_none() && now < s.next) { return false; }
+            if let Some((painted, _)) = edit {
+                if !s.state.is_some_and(|(fresh, ts)| fresh == painted && now.duration_since(ts) < TTL) { return false; }
+                // Never keep painting the old Applied while SET is in flight.
+                s.state = Some((painted.unconfirmed(), now));
+            }
+            s.busy = true;
+            s.next = now + REFRESH;
+            d.insert_temp(id, s);
+            true
+        });
+        if !allowed { return; }
+        let ctx = ctx.clone();
+        f.app._rt.spawn(async move {
+            let state = read_or_select_managed_hdr(wake, edit).await;
+            let now = Instant::now();
+            ctx.data_mut(|d| {
+                let Some(mut s) = d.get_temp::<Slot>(id).filter(|s| s.visit == stamp && s.wake == wake) else { return; };
+                s.busy = false;
+                s.state = state.map(|s| (s, now));
+                d.insert_temp(id, s);
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn rows(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+        let Some(stamp) = visit(bp, f, ctx) else { return false; };
+        if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") { return false; }
+        let wake = current_wake_epoch();
+        schedule(f, ctx, stamp, wake, None);
+        ctx.request_repaint_after(REFRESH);
+        let state = ctx.data_mut(|d| d.get_temp::<Slot>(id(ctx))).filter(|s| s.visit == stamp && s.wake == wake);
+        let Some(s) = state else { return false; };
+        let Some((painted, _)) = s.state.filter(|(_, ts)| ts.elapsed() < TTL) else { return false; };
+        let label = if painted.selected == 1 { t!("Soft highlights") } else { t!("Standard") };
+        let status = if painted.applied == Some(painted.selected) {
+            t!("Confirmed on the current output")
+        } else if painted.confirmed == Some(painted.selected) {
+            t!("Confirmed on the last eligible game frame")
+        } else {
+            t!("Pending")
+        };
+        rows.push(choice("disp-managed-hdr-preset", t!("Managed G22 HDR preset"), status,
+            label.into(), s.busy || painted.selected == 0, s.busy || painted.selected == 1,
+            StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+                if visit(bp, f, ctx) != Some(stamp) || current_wake_epoch() != wake ||
+                    !listed_dropdown_root(bp) || settings_dropdown_open(bp) ||
+                    settings_dropdown_closed_this_frame(bp, ctx) || ctx.current_pass_index() != 0 ||
+                    !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
+                    return;
+                }
+                let requested = match change {
+                    ChoiceChange::Step(n) if n < 0 => 0,
+                    ChoiceChange::Step(n) if n > 0 => 1,
+                    ChoiceChange::Pick(i @ 0..=1) => i as u8,
+                    _ => return,
+                };
+                if requested != painted.selected {
+                    schedule(f, ctx, stamp, wake, Some((painted, requested)));
+                }
+            }) }));
+        true
+    }
+}
+
+pub(super) fn add_managed_hdr(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_hdr::rows(rows, bp, f, ctx) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (rows, bp, f, ctx); false }
+}
+
 fn hdr_draft_id(ctx: &egui::Context) -> Id {
     Id::unique(("native-g22-preview-only", ctx.viewport_id()))
 }
@@ -667,10 +775,17 @@ fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
     Row::StorageBar { label: label.into(), detail: note.into(), segments }
 }
 
-pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context) {
+pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, managed: bool) {
     let Some(visit) = scope(bp, f, ctx) else { return; };
     let shown = hdr_draft(ctx, visit, current_wake_epoch());
+    let first = rows.len();
     hdr_rows(rows, shown, !f.app.demo && !f.app.exiting);
+    if managed {
+        if let Some(index) = rows[first..].iter().position(|row| matches!(row, Row::Info { label, .. }
+            if label.as_str() == t!("Output status"))) {
+            rows.remove(first + index);
+        }
+    }
 }
 
 fn hdr_rows(rows: &mut Vec<Row>, shown: HdrDraft, controls_enabled: bool) {

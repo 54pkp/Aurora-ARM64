@@ -555,8 +555,24 @@ class AppliedDsiPatch(unittest.TestCase):
         event = drm[drm.index("present_event.odin_native_transition ="):]
         self.assertLess(event.index("drm_odin_native_complete("), event.index("present_event.odin_dsi_mapping ="))
         scene = "".join(fs["types/scene/wlr_scene.c"])
-        self.assertIn("data->odin_scanout_source == ODIN_NATIVE_G22_709 &&\n"
-                      "\t\tdata->odin_native_flag == OUTPUT_ODIN_NATIVE_UNIFORM", scene)
+        self.assertIn("data->odin_scanout_source == ODIN_NATIVE_G22_709 &&", scene)
+        self.assertIn("data->odin_native_flag == OUTPUT_ODIN_NATIVE_UNIFORM || "
+                      "data->odin_native_flag == OUTPUT_ODIN_NATIVE_G22_SOFT", scene)
+        # A submitted token alone is not applied evidence; it takes the
+        # validated source, a successful real flip, and actual table identity.
+        self.assertIn("pending.odin_dsi_auto_source ? data->odin_dsi_tuning_request : 0", scene)
+        self.assertIn("state->base->odin_dsi_auto_source && state->base->odin_dsi_tuning_request", submit)
+        self.assertIn("present_event.odin_dsi_tuning_request = native.dsi.tuning_request", event)
+        self.assertLess(event.index("present_event.odin_dsi_mapping ="), event.index("present_event.odin_dsi_tuning_request ="))
+        native = "".join(fs["backend/drm/odin_dsi_native.h"])
+        self.assertIn("odin_native_tables(lut, ODIN_ENTRIES, original)", native)
+        self.assertIn("if (kind == ODIN_NATIVE_G22_SOFT) return false;", native)
+        self.assertLess(native.index("if (kind == ODIN_NATIVE_G22_SOFT) return false;"),
+                        native.index("int fd=odin_native_open(kind);"))
+        self.assertIn("odin_native_readback_tables(drm->fd, data, e->kind, hash)", native)
+        policy = "".join(fs["backend/drm/odin_native_policy.h"])
+        self.assertIn("odin_native_tables(lut, count, ODIN_NATIVE_UNIFORM)", policy)
+        self.assertIn("odin_native_tables(lut, count, ODIN_NATIVE_G22_SOFT)", policy)
         state = "".join(fs["types/output/state.c"])
         self.assertIn("state->odin_dsi_auto_source = false", state)
         self.assertIn("copy.odin_dsi_auto_source = src->odin_dsi_auto_source", state)
@@ -588,6 +604,18 @@ class AppliedDsiPatch(unittest.TestCase):
             self.assertIn("ns > output->odin_map_epoch", native)
             self.assertIn('"aurora_drm_output_flip", sample', native)
             out = "".join(fs["sway/desktop/output.c"])
+            ipc = "".join(fs["sway/ipc-server.c"])
+            readback = ipc.split("void ipc_odin_profile_present", 1)[1].split("static bool odin_profile_reply", 1)[0]
+            for key in ("out != odin_profile_target()", "e->odin_dsi_tuning_request != odin_profile.revision",
+                        "!e->odin_dsi_tuning_v1", "odin_profile_expired()"):
+                self.assertIn(key, readback)
+            profile = ipc.split("static bool odin_profile_reply", 1)[1].split("static void odin_tear_count_views", 1)[0]
+            for key in ("peer.pid == odin_color.owner", "peer.uid == geteuid()", "out->odin_tuning_v1",
+                        "v[1] == odin_profile.output", "v[2] == odin_profile.activation",
+                        "v[3] == odin_profile.binding", "v[4] == odin_profile.revision", "v[5] >= 1 && v[5] <= 2"):
+                self.assertIn(key, profile)
+            self.assertNotIn("ipc_get_output", profile)
+            self.assertIn("ipc_odin_profile_failed(output, opts.odin_dsi_tuning_request)", out)
             for key in ("server->session->events.active", "server->session->events.destroy",
                         "output->odin_map = WLR_ODIN_DSI_UNKNOWN", "wlr_output->events.commit",
                         "WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION"):
@@ -604,6 +632,72 @@ class AppliedDsiPatch(unittest.TestCase):
         identity = "".join(n + " " + manifest[n] + "\n" for n in sorted(manifest)).encode()
         self.assertEqual(hashlib.sha256(identity).hexdigest(),
                          "79419770a0f3ff753a7b0e4bf2028f6a5bf265ae70e2bea441baa1d71a363335")
+
+
+class ManagedG22Tables(unittest.TestCase):
+    """Independent closed-form model of the two permitted table identities."""
+
+    def test_exact_stock_and_soft_from_stock_shaper_and_rgb_cube(self):
+        import math
+        def word(x):
+            return math.floor(max(0., min(1., x)) * 65535. + .5) * 65537
+        def stock_peak(x):
+            if x in (0., 1.):
+                return x
+            white, peak = (32. * (n / 10000.) ** (1. / 2.4) for n in (100., 650.))
+            c = math.log1p(white * (x ** 2.2) ** (1. / 2.4)) / math.log1p(white)
+            if c <= 1.077 * .7399:
+                k = c / 1.077
+            elif c >= .5 * (1. + .9909):
+                k = 2. * c - 1.
+            else:
+                d = 2.7811 ** 2 - 4. * 1.151 * (.6302 + c)
+                k = min(.9909, max(.7399, 2. * (.6302 + c) / (2.7811 + math.sqrt(d))))
+            return (math.expm1(k * math.log1p(peak)) / peak) ** (2.4 / 2.2)
+        def soft(pixel):
+            linear = [(v / 4294967295.) ** 2.2 for v in pixel]
+            peak = max(linear)
+            if not peak:
+                return (0, 0, 0)
+            gain = 2. ** -.5
+            top = (peak * gain) / (1. + (gain - 1.) * peak)
+            if linear[0] == linear[1] == linear[2]:
+                return (word(top ** (1. / 2.2)),) * 3
+            r, g, b = [v / peak * top for v in linear]
+            y = .22897456406974875*r + .6917385218365064*g + .079286914093745*b
+            delta = [v - y for v in (r, g, b)]
+            wall = max(v / (1. - y) if v > 0. else -v / y if v < 0. else 0. for v in delta)
+            width, knee = .175, 1. - .175
+            d = wall - knee
+            scale = 1. if wall <= knee else (knee + width*d/(width+d))/wall
+            return tuple(word(max(0., min(1., y+scale*v)) ** (1. / 2.2)) for v in delta)
+        shaper = b"".join(struct.pack("<4I", *([word(i/256.)]*3), 0) for i in range(257))
+        base, tuned = bytearray(shaper), bytearray(shaper)
+        greys = []
+        for b in range(17):
+            for g in range(17):
+                for r in range(17):
+                    m = max(r, g, b)
+                    rgb = tuple(word(v / m * stock_peak(m/16.)) for v in (r, g, b)) if m else (0, 0, 0)
+                    base.extend(struct.pack("<4I", *rgb, 0))
+                    val = soft(rgb)
+                    tuned.extend(struct.pack("<4I", *val, 0))
+                    if r == g == b:
+                        self.assertEqual(val, (val[0],) * 3)
+                        greys.append(val[0])
+        self.assertEqual(len(base), 82720)
+        self.assertEqual(len(tuned), len(base))
+        self.assertEqual(base[:4112], tuned[:4112])
+        self.assertEqual(greys, sorted(greys))
+        self.assertEqual((greys[0], greys[-1]), (0, 4294967295))
+        digests = tuple(hashlib.sha256(blob).hexdigest() for blob in (base, tuned))
+        self.assertEqual(digests, (
+            "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1",
+            "9896fc19819afeffce55660b6ae3b11d9ac3b2638752d9b75f3d677d42b4b619",
+        ))
+        patch = (AppliedDsiPatch.root / "wlroots-0.20.2-dsi-hdr.patch").read_text(encoding="utf8")
+        self.assertIn('case ODIN_NATIVE_UNIFORM: return "' + digests[0] + '";', patch)
+        self.assertIn('case ODIN_NATIVE_G22_SOFT: return "' + digests[1] + '";', patch)
 
 
 class InputSafety(unittest.TestCase):

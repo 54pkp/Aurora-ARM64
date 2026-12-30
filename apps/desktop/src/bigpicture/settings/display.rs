@@ -700,7 +700,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         }
         let overview = steam_display_rows(out, settings_brightness_row(bp, ctx, f.app.demo));
         if bp.in_game() {
-            // In-game settings keep their pre-existing controls and order.
+            // Keep all existing controls in order; only the separate, exact
+            // managed Auto-G22 capability can add the bounded native preset.
+            let mut overview = overview;
+            color_editor::add_managed_hdr(&mut overview, bp, f, ctx);
             overview
         } else {
             // This slider owns text/accessibility, not the host's Interface
@@ -723,7 +726,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
             }
-            color_editor::add_hdr_preview(&mut rows, bp, f, ctx);
+            // The preview sliders are independent; an admitted runtime
+            // preset never makes a modeled swatch or a draft an output receipt.
+            let managed = color_editor::add_managed_hdr(&mut rows, bp, f, ctx);
+            color_editor::add_hdr_preview(&mut rows, bp, f, ctx, managed);
             reader_panel::publish_display_scale_labels(bp, ctx, &rows, f.app.prefs.bigpicture_scale);
             rows
         }
