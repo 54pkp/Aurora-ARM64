@@ -19465,27 +19465,36 @@ fn visible_search_rows<T>(rows: &[T], shown: impl Fn(&T) -> Option<bool>) -> Vec
 
 type GlobalSearchHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 
+#[derive(Clone)]
+struct GlobalSearchProjection {
+    hits: GlobalSearchHits,
+    aliases: library_search_entry::LibraryRankAliases,
+}
+
 /// Retain only the last search, including empty results. Typing must not depend
 /// on Store connectivity, and idle frames must not rescan a large library.
 fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -> GlobalSearchHits {
     // AuroraDefault retains its existing fallback and cache.
-    global_library_hits_impl(bp, ui, f, raw, None).unwrap_or_default()
+    global_library_hits_impl(bp, ui, f, raw, None).map(|projection| projection.hits).unwrap_or_default()
 }
 
 fn global_library_hits_verified(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
-    raw: &str, visibility: library_search_entry::LibraryVisibility,
-) -> Option<GlobalSearchHits> {
-    if visibility.owner != f.app.state.steam_id {
+    raw: &str, visibility: library_search_entry::LibraryVisibility, session: (u64, u64),
+) -> Option<GlobalSearchProjection> {
+    if visibility.owner != f.app.state.steam_id
+        || session != (f.app.state.launch_epoch, f.app.qam_identity_epochs().0)
+    {
         return None;
     }
-    global_library_hits_impl(bp, ui, f, raw, Some(visibility))
+    global_library_hits_impl(bp, ui, f, raw, Some((visibility, session)))
 }
 
 fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str,
-    visibility: Option<library_search_entry::LibraryVisibility>,
-) -> Option<GlobalSearchHits> {
-    type NativeProof = (String, library_search_entry::LibraryVisibility);
-    let collections_rev = if let Some(proof) = &visibility {
+    native: Option<(library_search_entry::LibraryVisibility, (u64, u64))>,
+) -> Option<GlobalSearchProjection> {
+    type NativeProof = (String, library_search_entry::LibraryVisibility, (u64, u64));
+    let visibility = native.as_ref().map(|(proof, _)| proof);
+    let collections_rev = if let Some(proof) = visibility {
         proof.revision
     } else {
         with_library(f.app, f.actions, |lib, _| lib.collections_rev())?
@@ -19494,15 +19503,15 @@ fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &s
     let signature = Id::unique((raw, f.app.state.steam_id, f.app.apps_rev, f.app.local_rev,
         f.app.player_games_rev, collections_rev, prefer_han, f.app.demo));
     // A replaced provider can repeat its revision. Only an exact owner,
-    // query and hidden snapshot comparison may validate a native cache hit.
-    let proof = visibility.as_ref().map(|v| (raw.to_owned(), v.clone()));
+    // query, same-session and hidden snapshot comparison may validate a native cache hit.
+    let proof = native.as_ref().map(|(v, session)| (raw.to_owned(), v.clone(), *session));
     let key = Id::unique(if visibility.is_some() {
         "bp-native-global-library-hits"
     } else {
         "bp-global-library-hits"
     });
     if let Some((old, old_proof, hits)) =
-        ui.ctx().data(|d| d.get_temp::<(Id, Option<NativeProof>, GlobalSearchHits)>(key))
+        ui.ctx().data(|d| d.get_temp::<(Id, Option<NativeProof>, GlobalSearchProjection)>(key))
         && old == signature && old_proof == proof
     {
         return Some(hits);
@@ -19513,7 +19522,7 @@ fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &s
         *bp.scroller("global-library-hits") = Default::default();
         *bp.scroller("global-store-hits") = Default::default();
     }
-    let hidden = if let Some(proof) = &visibility {
+    let hidden = if let Some(proof) = visibility {
         proof.hidden.clone()
     } else {
         std::sync::Arc::new(with_library(f.app, f.actions, |lib, _| lib.hidden_set())?)
@@ -19526,8 +19535,8 @@ fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &s
     let history: std::collections::HashMap<_, _> = f.app.state.player_games.get(&f.app.state.steam_id)
         .and_then(|r| r.as_ref().ok()).into_iter().flatten().map(|g| (g.app_id, g.name.as_str())).collect();
     // Keep the admitted native row's names only until ranking, and only under
-    // its own AppID. The cached row still contains just the chosen display
-    // title; neither hidden names nor other accounts enter this rank map.
+    // its own AppID. Retain only alternate names of admitted native rows
+    // for the current All projection; never carry hidden or other-user names.
     let mut rank_aliases = std::collections::HashMap::<AppId, Vec<&str>>::new();
     let mut rows: Vec<_> = crate::builtin::entries(&f.app.state, &f.app.local).iter().filter_map(|e| {
         let names = [e.name, e.installed.map_or("", |g| g.name.as_str()), history.get(&e.app_id).copied().unwrap_or("")];
@@ -19547,9 +19556,13 @@ fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &s
     library_search::rank_filtered_entries_with_aliases(raw, &mut rows,
         |(id, title, installed)| (*id, title.as_str(), *installed, 0),
         |id| rank_aliases.get(&id).map_or(&[], Vec::as_slice));
-    let hits = std::sync::Arc::new(rows);
-    ui.ctx().data_mut(|d| d.insert_temp(key, (signature, proof, hits.clone())));
-    Some(hits)
+    let projection = GlobalSearchProjection {
+        hits: std::sync::Arc::new(rows),
+        aliases: std::sync::Arc::new(rank_aliases.into_iter().map(|(id, names)|
+            (id, names.into_iter().map(str::to_owned).collect())).collect()),
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(key, (signature, proof, projection.clone())));
+    Some(projection)
 }
 
 #[cfg(test)]

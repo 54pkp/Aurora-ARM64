@@ -1712,3 +1712,148 @@ fn ui_w15_global_empty_requires_every_requested_source_to_complete_empty() {
     }
     assert_eq!(AllSourceState::from_projection(&Projection::Partial((), PartialStatus::Offline)), Unknown);
 }
+
+/// Same-AppID native Library aliases witnessed while admitting the current
+/// row. Only differing titles for admitted, visible apps are kept.
+pub(in crate::bigpicture::screens) type LibraryRankAliases = std::sync::Arc<std::collections::HashMap<AppId, Vec<String>>>;
+
+/// The rank memo can never authorize a row: callers first build the live
+/// projection, then apply this order to those exact rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AdmittedRankId {
+    Library(AppId),
+    Store(AppId),
+    Shortcut(egui::Id),
+    Friend(u64),
+}
+
+pub(super) type AdmittedRankInput<'a> = (&'a str, Vec<&'a str>, bool);
+
+#[derive(Clone)]
+struct AdmittedRankMemo {
+    query: String,
+    rows: Vec<(AdmittedRankId, String, Vec<String>, bool)>,
+    order: std::sync::Arc<[usize]>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct AdmittedRankCache(Option<std::sync::Arc<AdmittedRankMemo>>);
+
+impl AdmittedRankCache {
+    const MAX_ROWS: usize = 16_384;
+    const MAX_TEXT: usize = 2 * 1024 * 1024;
+
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(super) fn order(
+        &mut self,
+        query: &str,
+        ids: &[AdmittedRankId],
+        rows: &[AdmittedRankInput<'_>],
+        rank: impl FnOnce() -> Vec<usize>,
+    ) -> std::sync::Arc<[usize]> {
+        debug_assert_eq!(ids.len(), rows.len());
+        if let Some(old) = &self.0
+            && old.query == query
+            && old.rows.len() == rows.len()
+            && old.rows.iter().zip(ids.iter().zip(rows)).all(
+                |((id, title, aliases, installed), (next_id, (next_title, next_aliases, next_installed)))|
+                    id == next_id && title.as_str() == *next_title && installed == next_installed
+                    && aliases.iter().map(String::as_str).eq(next_aliases.iter().copied()),
+            )
+        {
+            return std::sync::Arc::clone(&old.order);
+        }
+
+        let order: std::sync::Arc<[usize]> = rank().into();
+        // A one-projection memo with a finite lifetime and size; never keep
+        // an unbounded catalog or accumulate queries, titles or alias rows.
+        let mut bytes = query.len();
+        let fits = rows.len() <= Self::MAX_ROWS && rows.iter().all(|(title, aliases, _)| {
+            bytes = bytes.saturating_add(title.len());
+            for alias in aliases {
+                // Charge at least one String descriptor per alias, even
+                // when a provider returns empty or very short names.
+                bytes = bytes.saturating_add(alias.len()).saturating_add(std::mem::size_of::<String>());
+            }
+            bytes <= Self::MAX_TEXT
+        });
+        self.0 = fits.then(|| std::sync::Arc::new(AdmittedRankMemo {
+            query: query.to_owned(),
+            rows: ids.iter().copied().zip(rows).map(|(id, (title, aliases, installed))|
+                (id, (*title).to_owned(), aliases.iter().map(|s| (*s).to_owned()).collect(), *installed)
+            ).collect(),
+            order: std::sync::Arc::clone(&order),
+        }));
+        order
+    }
+}
+
+#[cfg(test)]
+mod admitted_rank_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn search_rank_memo_reuses_live_equal_rows_but_not_equal_titles_with_new_identity() {
+        use AdmittedRankId::*;
+        let mut memo = AdmittedRankCache::default();
+        let names: Vec<_> = (0..4096).map(|index| format!("星海 Station {index:05}")).collect();
+        let mut rows: Vec<_> = names.iter().map(|s| (s.as_str(), vec![], false)).collect();
+        rows[0] = ("同名", vec!["Blue"], false);
+        rows[1] = ("同名", vec!["Blue"], false);
+        rows[2] = ("同名", vec!["Blue"], false);
+        rows[3] = ("同名", vec!["Blue"], false);
+        let mut ids: Vec<_> = (1..=4096).map(Library).collect();
+        ids[0] = Library(7);
+        ids[1] = Store(7);
+        ids[2] = Friend(7);
+        ids[3] = Shortcut(egui::Id::new(7));
+        ids[6] = Library(9000);
+        let passes = Cell::new(0);
+        let run = |memo: &mut AdmittedRankCache, query, ids: &[AdmittedRankId], rows: &[AdmittedRankInput<'_>]| {
+            memo.order(query, ids, rows, || {
+                passes.set(passes.get() + 1);
+                (0..rows.len()).collect()
+            })
+        };
+        let first = run(&mut memo, "Blue", &ids, &rows);
+        for _ in 0..64 {
+            let live_rows = rows.clone();
+            let order = run(&mut memo, "Blue", &ids, &live_rows);
+            assert!(std::sync::Arc::ptr_eq(&first, &order));
+        }
+        assert_eq!(passes.get(), 1);
+        // Reorder same display text across identity domains, then change
+        // installed status and actual alias. None may reuse the old ordinal.
+        ids.swap(0, 1);
+        let _ = run(&mut memo, "Blue", &ids, &rows);
+        rows[1].2 = true;
+        let _ = run(&mut memo, "Blue", &ids, &rows);
+        rows[1].1 = vec!["蓝", "Blue"];
+        let _ = run(&mut memo, "Blue", &ids, &rows);
+        let _ = run(&mut memo, "蓝", &ids, &rows);
+        let _ = run(&mut memo, "蓝", &ids[..4095], &rows[..4095]);
+        memo.clear();
+        let _ = run(&mut memo, "蓝", &ids[..4095], &rows[..4095]);
+        assert_eq!(passes.get(), 7);
+    }
+
+    #[test]
+    fn rank_cache_refuses_over_budget_without_hiding_live_rows() {
+        let large = "x".repeat(AdmittedRankCache::MAX_TEXT + 1);
+        let mut memo = AdmittedRankCache::default();
+        let passes = Cell::new(0);
+        for _ in 0..2 {
+            let order = memo.order("x", &[AdmittedRankId::Library(1)], &[(large.as_str(), vec![], true)], || {
+                passes.set(passes.get() + 1);
+                vec![0]
+            });
+            assert_eq!(order.as_ref(), &[0]);
+        }
+        assert_eq!(passes.get(), 2);
+        assert!(memo.0.is_none());
+    }
+}

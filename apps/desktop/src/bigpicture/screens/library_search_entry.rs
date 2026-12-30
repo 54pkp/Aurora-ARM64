@@ -6,9 +6,10 @@ mod projection;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "library_search_qa_tools.rs"]
 mod qa_tools;
-pub(super) use projection::LibraryVisibility;
+pub(super) use projection::{LibraryRankAliases, LibraryVisibility};
 use projection::{
-    AppId, EditorResult, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
+    AdmittedRankCache, AdmittedRankId, AppId, EditorResult, FocusAnchor, Owner, PartialStatus,
+    Projection, Scope, Source, Visit,
     library_projection, store_projection, store_source,
 };
 
@@ -426,6 +427,7 @@ fn fence_search_submission(
 #[derive(Clone, Default)]
 struct SearchTabExt {
     library_partition: Option<Arc<LibraryPartition>>,
+    all_rank: AdmittedRankCache,
     library_paint_generation: u64,
     submitted_scope: Option<SearchImeScope>,
     tab: SearchTab,
@@ -503,6 +505,7 @@ impl SearchTabExt {
 
     fn clear_counts(&mut self) {
         self.library_partition = None;
+        self.all_rank.clear();
         self.grid_focus = None;
         self.continuation_focus = None;
         self.library_games_count = None;
@@ -704,37 +707,71 @@ impl<'a> AllProjection<'a> {
         (total > 0 || (complete_sources && store_total == Some(0))).then_some(total)
     }
 
+    #[cfg(test)]
     fn rank(&mut self, query: &str, library: Option<&LibraryPartition>, store: &[store::Item]) {
-        if query.trim().is_empty() || self.cards.len() < 2 { return; }
+        self.rank_current(query, library, None, store, &mut AdmittedRankCache::default());
+    }
+
+    fn rank_current(&mut self, query: &str, library: Option<&LibraryPartition>,
+        library_aliases: Option<&LibraryRankAliases>, store: &[store::Item],
+        cache: &mut AdmittedRankCache,
+    ) {
+        if query.trim().is_empty() || self.cards.len() < 2 {
+            cache.clear();
+            return;
+        }
         let installed: HashSet<_> = library.into_iter().flat_map(|p| p.hits.iter())
             .filter_map(|(id, _, installed)| installed.then_some(*id)).collect();
-        // A visible same-AppID Store title is a proven alias of the retained
-        // local app; no alias crosses source types or a hidden/unseen row.
-        let store_aliases: BTreeMap<_, _> = store.iter()
-            .map(|item| (item.app_id, item.name.as_str())).collect();
+        // Only the currently admitted same AppID may provide a Store alias.
+        // Local catalog/copy/history aliases have already been proved by
+        // this Library query and cannot spill into another card's identity.
+        let mut store_aliases = std::collections::HashMap::<AppId, Vec<&str>>::new();
+        for item in store {
+            store_aliases.entry(item.app_id).or_default().push(item.name.as_str());
+        }
         let order = {
-            let rows: Vec<_> = self.cards.iter().map(|card| match card {
-                UnifiedCard::Library { id, title, .. } =>
-                    (*title, store_aliases.get(id).copied().into_iter().collect(),
-                     installed.contains(id)),
-                UnifiedCard::Shortcut(row) => (row.name.as_str(), Vec::new(), false),
-                UnifiedCard::Friend(fr) => (fr.name.as_str(),
-                    fr.rank_aliases.iter().map(String::as_str).collect(), false),
-                UnifiedCard::Store(item) => (item.name.as_str(), Vec::new(), false),
-                // More/Next are appended only after relevance ranking.
-                UnifiedCard::GoToStore(_) | UnifiedCard::ContinueStore(_, _) =>
-                    ("", Vec::new(), false),
-            }).collect();
-            crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows)
+            let mut ids = Vec::with_capacity(self.cards.len());
+            let mut rows = Vec::with_capacity(self.cards.len());
+            for card in &self.cards {
+                let (id, title, aliases, installed) = match card {
+                    UnifiedCard::Library { id, title, .. } => {
+                        let local = library_aliases.and_then(|aliases| aliases.get(id))
+                            .into_iter().flatten().map(String::as_str);
+                        let current_store = store_aliases.get(id).into_iter().flatten().copied();
+                        (AdmittedRankId::Library(*id), *title,
+                            local.chain(current_store).collect(), installed.contains(id))
+                    }
+                    UnifiedCard::Shortcut(row) => (AdmittedRankId::Shortcut(row.key),
+                        row.name.as_str(), Vec::new(), false),
+                    UnifiedCard::Friend(fr) => (AdmittedRankId::Friend(fr.steam_id), fr.name.as_str(),
+                        fr.rank_aliases.iter().map(String::as_str).collect(), false),
+                    UnifiedCard::Store(item) => (AdmittedRankId::Store(item.app_id),
+                        item.name.as_str(), Vec::new(), false),
+                    // More/Next are appended only after relevance ranking.
+                    UnifiedCard::GoToStore(_) | UnifiedCard::ContinueStore(_, _) => {
+                        cache.clear();
+                        return;
+                    }
+                };
+                ids.push(id);
+                rows.push((title, aliases, installed));
+            }
+            cache.order(query, &ids, &rows,
+                || crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows))
         };
-        reorder_admitted(&mut self.cards, order);
+        reorder_admitted(&mut self.cards, order.iter().copied());
     }
 }
 
-fn reorder_admitted<T>(rows: &mut Vec<T>, order: Vec<usize>) {
+fn reorder_admitted<T, I>(rows: &mut Vec<T>, order: I)
+where
+    I: IntoIterator<Item = usize>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let order = order.into_iter();
     let mut indexed: Vec<_> = std::mem::take(rows).into_iter().map(Some).collect();
     debug_assert_eq!(indexed.len(), order.len());
-    rows.extend(order.into_iter().map(|i| indexed[i].take().expect("unique admitted rank ordinal")));
+    rows.extend(order.map(|i| indexed[i].take().expect("unique admitted rank ordinal")));
 }
 
 #[derive(Clone)]
@@ -3374,13 +3411,19 @@ impl Entry {
             && self.owner == live_owner && self.visit.session_current(session))
             .then_some((bp.page_focus_epoch, epoch));
         let steam_names = idle_steam_names(ui.ctx(), sort_identity, sort_visit);
+        let mut library_aliases = None;
         let lib_rows: Projection<LibraryHits> = library_projection(
             visibility_ready,
             catalog_complete,
             self.owner.online,
             || visibility.clone().and_then(|proof| if query_empty {
                 cached_idle_rows(&self.owner, ui, f, proof, sort_owner, Arc::clone(&steam_names))
-            } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
+            } else {
+                global_library_hits_verified(bp, ui, f, &query, proof, session).map(|current| {
+                    library_aliases = Some(current.aliases);
+                    current.hits
+                })
+            }),
             |hits| hits.is_empty(),
         );
         let lib_partial = lib_rows.partial_status();
@@ -3686,12 +3729,16 @@ impl Entry {
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
             let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
+            if self.ext.tab != SearchTab::All || query_empty {
+                self.ext.all_rank.clear();
+            }
             match self.ext.tab {
                 SearchTab::All => {
                     let mut all = typed_all.take().unwrap_or_else(||
                         AllProjection::collect_without_friends(lib_partition.as_deref(), shortcuts, store_items))
                         .with_friends(&friend_hits);
-                    all.rank(&query, lib_partition.as_deref(), store_items);
+                    all.rank_current(&query, lib_partition.as_deref(), library_aliases.as_ref(),
+                        store_items, &mut self.ext.all_rank);
                     cards = all.cards;
                 }
                 SearchTab::Library => {
@@ -5237,6 +5284,61 @@ mod tests {
         assert_eq!(empty.display_count(Some(0), false), None);
         assert_eq!(empty.display_count(Some(0), true), Some(0));
         assert_eq!(empty.display_count(Some(19), false), Some(19));
+    }
+
+    #[test]
+    fn w52_all_keeps_admitted_bilingual_library_rank_through_incremental_sources() {
+        let key = LibraryPartitionKey { account: 42, login_epoch: 1, generation: 1,
+            apps_revision: 1, catalog_complete: true };
+        let project = |installed| {
+            let hits = Projection::Ready(Arc::new(vec![
+                (21, "星海".into(), false),
+                (22, "星海".into(), false),
+                (23, "星海".into(), installed),
+            ]));
+            LibraryPartition::current(&mut None, key, &hits, |_, _| false).unwrap()
+        };
+        let lib = project(false);
+        let aliases: LibraryRankAliases = Arc::new([
+            (22, vec!["Blue".into()]),
+            (23, vec!["Blue".into()]),
+        ].into_iter().collect());
+        let item = |id, name: &str| store::Item { app_id: id, name: name.into(),
+            header: String::new(), large: None, price: Default::default(), windows: false };
+        let shortcuts = [ShortcutRow { key: Id::new(22u32), name: "星海".into(),
+            running: false, custom_cover: None }];
+        let mut friend = w19_friend(22);
+        friend.name = "星海".into();
+        let friends = [friend];
+        let query = "星海 blue";
+        let mut cache = AdmittedRankCache::default();
+        let cross_source = [item(22, "Unrelated Store Copy"), item(50, "星海 Blue")];
+        let mut current = AllProjection::collect(Some(&lib), &shortcuts, &friends, &cross_source);
+        let mut red = AllProjection::collect(Some(&lib), &shortcuts, &friends, &cross_source);
+        red.rank(query, Some(&lib), &cross_source);
+        assert!(matches!(red.cards[1], UnifiedCard::Library { id: 21, .. }),
+            "old All projection sorted split-alias local hits as an unscored group");
+        current.rank_current(query, Some(&lib), Some(&aliases), &cross_source, &mut cache);
+        assert!(matches!(current.cards[0], UnifiedCard::Store(item) if item.app_id == 50));
+        assert!(matches!(current.cards[1], UnifiedCard::Library { id: 22, .. }));
+        assert!(matches!(current.cards[2], UnifiedCard::Library { id: 23, .. }));
+        assert_eq!(current.display_count(Some(2), true), Some(6));
+        assert_eq!(current.cards.iter().filter(|card| matches!(card,
+            UnifiedCard::Shortcut(_) | UnifiedCard::Friend(_))).count(), 2);
+
+        // Same query, new install fact, no current Store rows. Dynamic
+        // readiness changes never erase a witnessed Library result or
+        // give the equally named shortcut/friend a Library-only alias.
+        let refreshed = project(true);
+        let mut next = AllProjection::collect(Some(&refreshed), &shortcuts, &friends, &[]);
+        next.rank_current(query, Some(&refreshed), Some(&aliases), &[], &mut cache);
+        assert!(matches!(next.cards[0], UnifiedCard::Library { id: 23, .. }));
+        assert!(matches!(next.cards[1], UnifiedCard::Library { id: 22, .. }));
+        assert_eq!(next.display_count(None, false), Some(5));
+        next = AllProjection::collect(Some(&refreshed), &shortcuts, &friends, &[]);
+        next.rank_current("blue", Some(&refreshed), Some(&aliases), &[], &mut cache);
+        assert!(matches!(next.cards[0], UnifiedCard::Library { id: 23, .. }));
+        assert!(matches!(next.cards[1], UnifiedCard::Library { id: 22, .. }));
     }
 
     #[test]
