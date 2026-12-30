@@ -863,6 +863,7 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     use OverlayAction::*;
     use serde_json::json;
@@ -1017,7 +1018,7 @@ mod tests {
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
             });
-            pad.ctx.run_ui(
+            let mut frame_output = pad.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(pad.now + 0.3),
@@ -1043,7 +1044,8 @@ mod tests {
                         ))));
                     }
                 },
-            ).textures_delta.clear();
+            );
+            pad.textures.finish(&mut frame_output);
             pad.now += 0.3;
             let draft = pad.editor.draft.as_ref().unwrap();
             assert_eq!(draft.web_id, Some(32));
@@ -1060,6 +1062,7 @@ mod tests {
     #[test]
     fn webkit_reply_distinguishes_empty_replacement_from_cancel() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut editor = WebInput::default();
         let mut msg = json!({"type":"keyboard","id":7,"secret":false,"value":"😀","selectAll":true});
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
@@ -1068,13 +1071,12 @@ mod tests {
             now += 0.32;
             let mut reply = None;
             let mut keys = Some(vec![key]);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 if let Some(mut keys) = keys.take() {
                     reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), now, &mut keys, true);
                 }
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut frame_output);
             reply
         };
         assert!(editor.message(&msg).is_none());
@@ -1268,6 +1270,7 @@ mod tests {
     #[derive(Default)]
     struct Pad {
         ctx: egui::Context,
+        textures: FrameTextures,
         editor: WebInput,
         now: f64,
         repaint: Duration,
@@ -1291,7 +1294,7 @@ mod tests {
                     assert!(keys.is_empty());
                 }
             });
-            out.textures_delta.clear();
+            self.textures.finish(&mut out);
             self.repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             done
         }
@@ -1557,7 +1560,7 @@ mod tests {
         };
         let mut batch = Some(vec![Press::Rt, Press::A]);
         let mut reply = None;
-        pad.ctx.run_ui(raw, |ui| {
+        let mut frame_output = pad.ctx.run_ui(raw, |ui| {
             if let Some(mut keys) = batch.take() {
                 reply = pad.editor.web_frame(ui, screen, 0.72, &Theme::default(), pad.now, &mut keys, true);
                 assert!(keys.is_empty());
@@ -1565,7 +1568,8 @@ mod tests {
                     matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })
                 )));
             }
-        }).textures_delta.clear();
+        });
+        pad.textures.finish(&mut frame_output);
         assert_eq!(reply, Some(json!({"id":41,"cancel":true})));
         assert!(pad.editor.message_with_ui_language(&old, EN).is_none());
         assert!(!pad.editor.is_open(), "retired request cannot reopen");
@@ -1599,6 +1603,7 @@ mod tests {
     #[test]
     fn w40_terminal_web_focus_loss_drains_old_raw_release_and_seals_cues() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut editor = WebInput::default();
         let policy = nav_sound::PlaybackPolicy { ui_nav_sounds: true,
@@ -1613,7 +1618,7 @@ mod tests {
             ], ..Default::default()
         };
         let (_, cues) = nav_sound::record_test_cues(|| {
-            ctx.run_ui(raw(), |ui| {
+            let mut frame_output = ctx.run_ui(raw(), |ui| {
                 let _frame = nav_sound::input_frame(ui.ctx());
                 let snapshot = nav_sound::set_input_policy(ui.ctx(), policy);
                 let mut keys = vec![Press::B, Press::A, Press::Move(super::super::Dir::Down)];
@@ -1627,9 +1632,10 @@ mod tests {
                     egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::PointerButton { .. }
                 ))));
                 assert!(!nav_sound::play_with_policy(nav_sound::Cue::Confirm, snapshot));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
             assert!(editor.open(2, &request()));
-            ctx.run_ui(raw(), |ui| {
+            let mut frame_output = ctx.run_ui(raw(), |ui| {
                 let _frame = nav_sound::input_frame(ui.ctx());
                 nav_sound::set_input_policy(ui.ctx(), policy);
                 let mut keys = vec![Press::B];
@@ -1639,7 +1645,8 @@ mod tests {
                 assert!(editor.is_open());
                 assert!(keys.is_empty());
                 assert!(nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::Back, true));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut frame_output);
         });
         assert_eq!(cues, [nav_sound::Cue::Back]);
     }
@@ -1790,6 +1797,7 @@ mod tests {
     #[test]
     fn s23_store_search_osk_enter_done_chinese_english_backspace_and_b_cancel() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut editor = WebInput::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut now = 1.0_f64;
@@ -1797,7 +1805,7 @@ mod tests {
             now += 0.25;
             let mut reply = None;
             let mut keys = Some(pressed.to_vec());
-            ctx.run_ui(
+            let mut frame_output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     time: Some(now),
@@ -1810,9 +1818,8 @@ mod tests {
                         reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), now, &mut keys, true);
                     }
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+            textures.finish(&mut frame_output);
             reply
         };
         fn choose_web_key(
