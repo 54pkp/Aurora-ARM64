@@ -376,13 +376,18 @@ pub(crate) fn draw_action(
     );
     let accepted = can_activate && hit.as_ref().is_some_and(|hit| hit.activated)
         && (!clicked || pointer_ok);
-    let rejected_refocus = clicked && !accepted && previous_focus.0 != Some(id);
-    if rejected_refocus {
+    let rejected_click = clicked && !accepted;
+    let focused = if rejected_click {
+        // Focus::item clears by_pointer on any click, even if the row
+        // was already focused. A stale release must not change either
+        // the logical row or its input modality and trigger pad scrolling.
         rows.focus.current = previous_focus.0;
         rows.focus.by_pointer = previous_focus.1;
         rows.ui.ctx().request_repaint();
-    }
-    let focused = hit.as_ref().is_some_and(|hit| hit.focused) && !rejected_refocus;
+        previous_focus.0 == Some(id)
+    } else {
+        hit.as_ref().is_some_and(|hit| hit.focused)
+    };
     if focused {
         rows.focus.hide_ring();
     }
@@ -812,6 +817,19 @@ mod tests {
             assert_eq!(focus.current, Some(back), "old release cannot steal focus");
             assert_eq!(frame(&mut focus, y + 12.0, true, None, false, vec![edge(true)]).0, (false, true));
             assert_eq!(frame(&mut focus, y + 12.0, true, None, false, vec![edge(false)]).0, (true, true));
+            assert_eq!(
+                frame(&mut focus, y + 12.0, true, None, false, vec![edge(true)]).0,
+                (false, true)
+            );
+            // The same ID was previously focused by pointer. The rejected
+            // overlapping release must not make it a controller focus.
+            focus.by_pointer = true;
+            assert_eq!(
+                frame(&mut focus, y, true, None, false, vec![edge(false)]).0,
+                (false, true)
+            );
+            assert_eq!(focus.current, Some(id));
+            assert!(focus.by_pointer, "stale release must preserve pointer focus");
             let (inactive, _) = frame(&mut focus, y + 12.0, false, Some(id), true, vec![]);
             assert_eq!(inactive, (false, false), "disabled paint is not report review evidence");
             assert_eq!(frame(&mut focus, y + 12.0, true, Some(id), true, vec![]).0, (true, true));

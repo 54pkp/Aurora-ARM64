@@ -10,9 +10,8 @@ pub(super) struct StickGate {
     // Source-specific release witnesses, not a timeout or the zeroed output.
     armed: [bool; 2],
     retired: [bool; 2],
-    // Last active neutral radius, tightened across unacknowledged route changes.
-    // A wider replacement cannot manufacture a release of the physical source.
-    release_radius: [Option<f32>; 2],
+    // Reacquisition cannot widen the release zone of the retired route.
+    release_limit: [Option<f32>; 2],
 }
 impl StickGate {
     pub(super) fn has_boundary(&self) -> bool {
@@ -23,6 +22,12 @@ impl StickGate {
         self.armed=[false;2];
     }
 
+    fn carry_release_limit(&mut self, side: usize, current: f32) -> f32 {
+        let limit = self.release_limit[side].map_or(current, |previous| previous.min(current));
+        self.release_limit[side] = Some(limit);
+        limit
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(&mut self, route: Option<Route>, raw: [i16;4],
         calibration: &PadCalibration, ergonomics: &haptics::ControllerErgonomicsProfile,
@@ -30,22 +35,18 @@ impl StickGate {
         let route=route.filter(|(_,t)|t.valid() && t.stick_adjusted());
         let original_pairs=[[original.lx,original.ly],[original.rx,original.ry]];
         let cal=calibration.clamped();
-        let geometry=core::array::from_fn::<_,2,_>(|i| {
+        let deadzone=core::array::from_fn::<_,2,_>(|i| {
             let (dead,curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
                 else {(cal.right_deadzone,ergonomics.right_stick)};
             let base=game_deadzone.unwrap_or_else(||dead.max(curve.clamped().inner_deadzone));
             // A newly smaller explicit deadzone cannot make an old held
             // deflection look centered merely because the old curve zeroed it.
             let side=if i==0{NativeStickSide::Left}else{NativeStickSide::Right};
-            let selected=route.and_then(|(_,t)|t.stick(side).deadzone_pct)
-                .map_or(base,|pct|base.min(f32::from(pct)/100.0));
-            let magnitude=(f32::from(raw[2*i])/32767.0).hypot(f32::from(raw[2*i+1])/32767.0);
-            (selected.clamp(0.0,0.5), magnitude)
+            route.and_then(|(_,t)|t.stick(side).deadzone_pct)
+                .map_or(base,|pct|base.min(f32::from(pct)/100.0)).clamp(0.0,0.5)
         });
-        let centered=|i:usize, radius:&mut Option<f32>| {
-            let (selected,magnitude)=geometry[i];
-            let limit=radius.map_or(selected,|old|old.min(selected));
-            *radius=Some(limit);
+        let centered = |i: usize, limit: f32| {
+            let magnitude=(f32::from(raw[2*i])/32767.0).hypot(f32::from(raw[2*i+1])/32767.0);
             original_pairs[i]==[0,0] && magnitude<=limit
         };
         let mut out=[[output.lx,output.ly],[output.rx,output.ry]];
@@ -54,8 +55,11 @@ impl StickGate {
             for i in 0..2 {
                 if self.retired[i] {
                     out[i]=[0,0];
-                    self.retired[i]=!centered(i,&mut self.release_radius[i]) || menu&(1<<i)!=0;
-                    if !self.retired[i] { self.release_radius[i]=None; }
+                    let limit = self.carry_release_limit(i, deadzone[i]);
+                    self.retired[i]=!centered(i, limit) || menu&(1<<i)!=0;
+                }
+                if !self.retired[i] {
+                    self.release_limit[i] = None;
                 }
             }
             put(output,out);
@@ -69,6 +73,7 @@ impl StickGate {
         for side in [NativeStickSide::Left,NativeStickSide::Right] {
             let i=side.index();
             let config=tuning.stick(side);
+            let limit = self.carry_release_limit(i, deadzone[i]);
             let Some(target)=config.mode.target(side) else { self.armed[i]=false; continue; };
             // Menu captures the physical source and reserves its own output
             // axis: swapping cannot leak either into/out of the menu.
@@ -76,11 +81,14 @@ impl StickGate {
                 self.armed[i]=false;continue;
             }
             if !self.armed[i] {
-                self.armed[i]=centered(i,&mut self.release_radius[i]);
-                if self.armed[i] { self.release_radius[i]=Some(geometry[i].0); }
+                self.armed[i]=centered(i, limit);
+                if self.armed[i] {
+                    // Keep the admitted route's own threshold for its next retirement.
+                    self.release_limit[i] = Some(deadzone[i]);
+                }
                 continue;
             }
-            self.release_radius[i]=Some(geometry[i].0);
+            self.release_limit[i] = Some(deadzone[i]);
             let (dead,mut curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
                 else {(cal.right_deadzone,ergonomics.right_stick)};
             if let Some(c)=config.curve { curve.curve=c; }
@@ -225,5 +233,42 @@ mod tests {
         gate.project(lease,raw,&cal,&ergo,None,0,&old,&mut out);
         assert_eq!([out.lx,out.ly],[0,0]); // radial 0.431 < 0.50
         assert_eq!([out.rx,out.ry],[32767,32767]);
+    }
+
+    #[test]
+    fn w52_stick_retirement_keeps_narrower_old_release_zone_across_wider_layers() {
+        let mut narrow = ScopedAxisTuning::default();
+        narrow.left_stick.deadzone_pct = Some(0);
+        let mut wide = narrow;
+        wide.left_stick.deadzone_pct = Some(30);
+        let narrow = Some(((1, 2, 3, 4), narrow));
+        let wide = Some(((1, 2, 3, 5), wide));
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        let neutral = VirtualPadState::default();
+        let held = VirtualPadState { lx: 20000, rx: 20000, ..neutral };
+        for intermediate in [None, wide] {
+            let mut gate = StickGate::default();
+            let mut sample = |route, raw, original: VirtualPadState| {
+                let mut out = original;
+                gate.project(route, raw, &cal, &ergo, Some(0.10), 0, &original, &mut out);
+                [out.lx, out.rx]
+            };
+            assert_eq!(sample(narrow, [0; 4], neutral), [0, 0]);
+            assert!(sample(narrow, [24000, 0, 24000, 0], held)[0] > 0);
+
+            // Global calibration reports left zero at raw 200, but the
+            // previous explicit 0% deadzone has not seen physical center.
+            let apparent_center = VirtualPadState { rx: held.rx, ..neutral };
+            assert_eq!(sample(intermediate, [200, 0, 24000, 0], apparent_center)[0], 0);
+            assert_eq!(sample(intermediate, [24000, 0, 24000, 0], held)[0], 0);
+            // Preserve the narrower limit even across another layer change.
+            assert_eq!(sample(wide, [200, 0, 0, 0], neutral), [0, 0]);
+            let [left, right] = sample(wide, [24000, 0, 24000, 0], held);
+            assert_eq!(left, 0);
+            assert_eq!(right, held.rx); // each physical source has its own witness
+            assert_eq!(sample(wide, [0, 0, 24000, 0], apparent_center), [0, held.rx]);
+            assert!(sample(wide, [24000, 0, 24000, 0], held)[0] > 0);
+        }
     }
 }

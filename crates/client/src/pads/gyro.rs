@@ -1328,7 +1328,14 @@ impl AimStream {
         let delta = std::time::Duration::from_nanos(delta_ns);
         // A fresh receipt is not proof that adjacent source timestamps are
         // contiguous: SDL can drain both events in the same poll.
-        if delta >= super::GYRO_REPORT_MAX_AGE
+        // Odin forwards unchanged control packets between real rate changes. Two
+        // drains can complete close together even when the changed reports are
+        // a whole host window apart. Never integrate that unobserved interval.
+        let max_age = match sample.clock {
+            MotionClock::OdinHost(_) => super::odin_gyro::HOST_REPORT_WINDOW,
+            _ => super::GYRO_REPORT_MAX_AGE,
+        };
+        if delta >= max_age
             || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS)
         {
             self.remainder = [0.0; 2];

@@ -25,10 +25,23 @@ impl Site {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AccountVisit {
+    owner: u64,
+    epoch: u64,
+    connection: Option<u64>,
+}
+
+impl AccountVisit {
+    fn valid(self) -> bool {
+        self.owner != 0 && self.epoch != 0 && self.connection != Some(0)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Prompt {
     site: Site,
-    owner: u64,
+    visit: AccountVisit,
     first: u64,
     last: u64,
     online: bool,
@@ -50,20 +63,20 @@ impl Handoff {
         self.pending = None;
     }
 
-    fn begin(&mut self, site: Site, owner: u64, frame: u64, online: bool) {
-        if owner != 0 && self.pending.is_none() {
+    fn begin(&mut self, site: Site, visit: Option<AccountVisit>, frame: u64, online: bool) {
+        if let Some(visit) = visit.filter(|visit| visit.valid() && self.pending.is_none()) {
             self.pending = Some(Prompt {
                 site,
-                owner,
+                visit,
                 first: frame,
                 last: frame,
                 online,
             });
         }
     }
-    fn current(&mut self, owner: u64, frame: u64, online: bool) -> Option<Prompt> {
+    fn current(&mut self, visit: Option<AccountVisit>, frame: u64, online: bool) -> Option<Prompt> {
         let mut p = self.pending.take()?;
-        if owner != p.owner || online != p.online || frame.checked_sub(p.last)? > 1 {
+        if visit != Some(p.visit) || online != p.online || frame.checked_sub(p.last)? > 1 {
             return None;
         }
         p.last = frame;
@@ -94,7 +107,7 @@ use extensions::Ctx;
 use i18n::t;
 use ui::{Theme, widgets as w};
 
-fn owner(ui: &Ui, ctx: &Ctx) -> u64 {
+fn visit(ui: &Ui, ctx: &Ctx) -> Option<AccountVisit> {
     let live = ui.ctx().input(|i| {
         i.viewport().focused.unwrap_or(i.raw.focused)
             && i.viewport().minimized != Some(true)
@@ -103,11 +116,13 @@ fn owner(ui: &Ui, ctx: &Ctx) -> u64 {
                 .iter()
                 .any(|e| matches!(e, egui::Event::WindowFocused(false)))
     });
-    if live && ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.account != "demo" {
-        ctx.state.steam_id
-    } else {
-        0
-    }
+    let visit = AccountVisit {
+        owner: ctx.state.steam_id,
+        epoch: ctx.state.launch_epoch,
+        connection: ctx.state.connection_attempt,
+    };
+    (live && ctx.state.phase == client::state::Phase::LoggedIn
+        && ctx.state.account != "demo" && visit.valid()).then_some(visit)
 }
 
 impl Handoff {
@@ -115,7 +130,7 @@ impl Handoff {
         if client::STANDALONE_ARM {
             self.begin(
                 site,
-                owner(ui, ctx),
+                visit(ui, ctx),
                 ui.ctx().cumulative_frame_nr(),
                 ctx.state.online(),
             );
@@ -129,7 +144,7 @@ impl Handoff {
             return;
         }
         let Some(p) = self.current(
-            owner(ui, ctx),
+            visit(ui, ctx),
             ui.ctx().cumulative_frame_nr(),
             ctx.state.online(),
         ) else {
@@ -179,9 +194,13 @@ impl Handoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn visit(owner: u64) -> Option<AccountVisit> {
+        Some(AccountVisit { owner, epoch: 9, connection: Some(4) })
+    }
+
     fn prepared() -> Handoff {
         let mut h = Handoff::default();
-        h.begin(Site::Guard, 7, 10, true);
+        h.begin(Site::Guard, visit(7), 10, true);
         h
     }
     #[test]
@@ -208,8 +227,8 @@ mod tests {
     fn single_consent() {
         let mut h = prepared();
         assert_eq!(h.choose(false, false, true), None);
-        h.begin(Site::Email, 7, 10, true);
-        h.current(7, 11, true).unwrap();
+        h.begin(Site::Email, visit(7), 10, true);
+        h.current(visit(7), 11, true).unwrap();
         assert_eq!(
             h.choose(false, false, true),
             Some(Intent::Open(Site::Guard))
@@ -224,7 +243,7 @@ mod tests {
             (false, true, true),
         ] {
             let mut h = prepared();
-            h.current(7, 11, true).unwrap();
+            h.current(visit(7), 11, true).unwrap();
             assert_eq!(h.choose(buttons.0, buttons.1, buttons.2), None);
             assert!(h.pending.is_none());
         }
@@ -239,19 +258,49 @@ mod tests {
             (7, 11, false),
         ] {
             let mut h = prepared();
-            assert!(h.current(id, n, on).is_none());
-            assert!(h.current(7, 11, true).is_none());
+            assert!(h.current(visit(id), n, on).is_none());
+            assert!(h.current(visit(7), 11, true).is_none());
             assert_eq!(h.choose(false, false, true), None);
         }
     }
     #[test]
+    fn a_new_login_or_connection_cannot_reuse_fixed_link_consent() {
+        let original = visit(7).unwrap();
+        for stale in [
+            None,
+            Some(AccountVisit { epoch: 10, ..original }),
+            Some(AccountVisit { connection: Some(5), ..original }),
+            Some(AccountVisit { connection: None, ..original }),
+        ] {
+            let mut h = prepared();
+            assert!(h.current(stale, 11, true).is_none());
+            assert_eq!(h.choose(false, true, false), None);
+            assert!(h.current(Some(original), 11, true).is_none());
+        }
+        for invalid in [
+            AccountVisit { epoch: 0, ..original },
+            AccountVisit { connection: Some(0), ..original },
+        ] {
+            let mut h = Handoff::default();
+            h.begin(Site::Guard, Some(invalid), 11, true);
+            assert!(h.pending.is_none());
+        }
+        let mut h = Handoff::default();
+        let fresh = Some(AccountVisit { epoch: 10, ..original });
+        h.begin(Site::Guard, fresh, 20, true);
+        assert_eq!(h.choose(false, false, true), None);
+        assert!(h.current(fresh, 21, true).is_some());
+        assert_eq!(h.choose(false, false, true), Some(Intent::Open(Site::Guard)));
+    }
+
+    #[test]
     fn offline_copy_only() {
         for copy in [false, true] {
             let mut h = Handoff::default();
-            h.begin(Site::Email, 0, 10, false);
+            h.begin(Site::Email, visit(0), 10, false);
             assert!(h.pending.is_none());
-            h.begin(Site::Email, 7, 10, false);
-            h.current(7, 11, false).unwrap();
+            h.begin(Site::Email, visit(7), 10, false);
+            h.current(visit(7), 11, false).unwrap();
             assert_eq!(
                 h.choose(false, copy, !copy),
                 copy.then_some(Intent::Copy(Site::Email))
@@ -262,7 +311,7 @@ mod tests {
     #[test]
     fn failure_needs_fresh_action() {
         let mut h = prepared();
-        h.current(7, 11, true).unwrap();
+        h.current(visit(7), 11, true).unwrap();
         let mut attempts = 0;
         for _ in 0..50 {
             if let Some(Intent::Open(_)) = h.choose(false, false, true) {
@@ -270,14 +319,14 @@ mod tests {
             }
         }
         assert_eq!(attempts, 1);
-        h.begin(Site::Guard, 7, 80, true);
-        h.current(7, 81, true).unwrap();
+        h.begin(Site::Guard, visit(7), 80, true);
+        h.current(visit(7), 81, true).unwrap();
         assert_eq!(
             h.choose(false, true, false),
             Some(Intent::Copy(Site::Guard))
         );
-        h.begin(Site::Guard, 7, 82, true);
+        h.begin(Site::Guard, visit(7), 82, true);
         h.clear();
-        assert!(h.current(7, 83, true).is_none());
+        assert!(h.current(visit(7), 83, true).is_none());
     }
 }

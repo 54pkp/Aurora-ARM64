@@ -298,3 +298,62 @@ fn m25l_paged_candidate_replaces_one_mixed_selection() {
         assert_eq!(text, format!("前{}TAIL后", &word[..last]));
     }
 }
+
+#[test]
+fn m26j_held_triggers_retire_across_layout_candidate_emoji_and_reopen() {
+    use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+
+    let held = client::TouchpadFinger { down: true, x: 0.25, y: 0.75, click: false };
+    let live = [held; 2];
+    let neutral = [client::TouchpadFinger::default(); 2];
+    let frame = |n| (egui::ViewportId::ROOT, n);
+
+    for boundary in 0..4 {
+        let mut state = w41_steam_fixture();
+        state.allow_pinyin(true);
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![Zh, En],
+            current_layout: Some(Zh),
+            ..Default::default()
+        });
+        let target = Id::unique(("m26j-trigger-owner", boundary));
+        state.sync_target(target, "existing draft");
+        preedit(&mut state, "ni");
+
+        state.update_touchpads(live, true);
+        assert_eq!(state.trigger_click.plan(frame(1), true, [true; 2], live),
+            ([true; 2], [true; 2]), "both fresh sides can select");
+        let mut edits = Vec::new();
+        match boundary {
+            0 => state.switch_layout(),
+            1 => commit_candidate(&mut state, 0, &mut edits),
+            2 => {
+                state.cancel_preedit();
+                state.set_steam_extra_page(SteamExtraPage::Emoji);
+            }
+            3 => {
+                state.reset_focus();
+                state.sync_target(target, "existing draft");
+            }
+            _ => unreachable!(),
+        }
+        if boundary == 1 {
+            assert!(!edits.is_empty() && edits.iter().all(|action| matches!(action, OverlayAction::Char(_))));
+        } else {
+            assert!(edits.is_empty(), "changing the cap map cannot commit preedit");
+            assert!(!state.composing(), "only unsubmitted spelling is cancelled");
+        }
+
+        state.update_touchpads(live, true);
+        assert_eq!(state.trigger_click.plan(frame(2), true, [true; 2], live),
+            ([false; 2], [true; 2]), "old cap map still owned by both held contacts");
+        state.update_touchpads(neutral, true);
+        state.update_touchpads(live, true);
+        assert_eq!(state.trigger_click.plan(frame(3), true, [true; 2], live),
+            ([false; 2], [true; 2]), "neutral and reacquire in the same batch cannot retarget");
+        assert_eq!(state.trigger_click.plan(frame(3), false, [true; 2], live),
+            ([false; 2], [true; 2]), "no egui re-pass replay");
+        assert_eq!(state.trigger_click.plan(frame(4), true, [false, true], live),
+            ([false, true], [false, true]), "a later distinct trigger is accepted");
+    }
+}
