@@ -2257,7 +2257,7 @@ mod tests {
             state:model::InstallState::Installed, volume };
         let mut view = IntegrityView { copy:copy.clone(), title:"Synthetic".into(),
             status:"Ready".into(), fraction:None, ticket:None, can_start:true, can_cancel:false,
-            has_job:false };
+            has_job:false, activity:crate::builtin::downloads::IntegrityActivity::Idle };
         let first = properties_integrity_intent(&view, true, true).expect("actual typed Start");
         assert_eq!(first, PropertiesIntegrityIntent::Start(copy, None));
         assert!(properties_integrity_intent(&view, false, true).is_none());

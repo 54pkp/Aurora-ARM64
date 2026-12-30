@@ -6534,6 +6534,7 @@
 "Preview selection (with sound)" = "预览选段（有声）"
 "Selection audio unavailable" = "所选片段的音频不可用"
 "Cancellation requested. Waiting for confirmation." = "已请求取消，正在等待确认。"
+"Another installation copy is being verified." = "正在验证另一个安装副本。"
 "Cancelling verification" = "正在取消验证"
 "Checking" = "正在检查"
 "File integrity verification" = "文件完整性验证"

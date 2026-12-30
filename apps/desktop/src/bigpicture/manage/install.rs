@@ -2676,6 +2676,26 @@ pub(in crate::bigpicture) fn properties_integrity_view(bp: &BigPicture, f: &mut 
     exact.next().is_none().then_some(row)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn properties_integrity_other_copy_active(bp: &BigPicture, f: &mut Frame,
+    expected: &model::InstalledGame) -> bool
+{
+    if !bp.installation(f.app, expected.app_id).is_some_and(|g| integrity_selected_copy_matches(g, expected)) {
+        return false;
+    }
+    let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
+    if !f.app.state.integrity_verifies.get(&expected.app_id).is_some_and(|snap|
+        snap.ticket.matches_context(owner, epoch) && snap.phase.active()) {
+        return false;
+    }
+    // Require a different current path with its own exact, visible scan and
+    // active worker proof. A vanished or replaced selected mount is not
+    // evidence of a second copy. Never return the other row or its controls.
+    with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))
+        .is_some_and(|rows| rows.into_iter().any(|row| row.activity.worker_active()
+            && (row.copy.library != expected.library || row.copy.install_dir != expected.install_dir)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum PropertiesIntegrityIntent<T = client::IntegrityVerifyTicket> {
     Start(IntegrityCopy, Option<T>),
@@ -2941,7 +2961,8 @@ mod tests {
         let (copy, _) = w30_verify_fixture(3);
         let mut row = IntegrityView { copy: copy.clone(), title: "synthetic".into(),
             status: "rejected".into(), fraction: None, ticket: None,
-            can_start: true, can_cancel: false, has_job: true };
+            can_start: true, can_cancel: false, has_job: true,
+            activity: crate::builtin::downloads::IntegrityActivity::Idle };
         assert_eq!(properties_integrity_intent(&row, true, true),
             Some(PropertiesIntegrityIntent::Start(copy, None)));
         assert_eq!(row.status, "rejected");
