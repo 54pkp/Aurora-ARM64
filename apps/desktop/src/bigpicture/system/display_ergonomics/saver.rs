@@ -144,6 +144,13 @@ impl Snapshot {
 struct Ticket {
     id: u64,
     saving: bool,
+    requested: Instant,
+}
+
+impl Ticket {
+    fn fresh(self, now: Instant) -> bool {
+        now.checked_duration_since(self.requested).is_some_and(|age| age < MAX_AGE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,38 +159,50 @@ struct Cache {
     sampled: Option<Instant>,
     last_attempt: Option<Instant>,
     pending: Option<Ticket>,
+    // A retired read has no authority but may still be blocked in the OS.
+    // Bound recovery to one replacement rather than spawning on every expiry.
+    retired_read: Option<Ticket>,
     revision: u64,
     failed: bool,
 }
 
-fn new_ticket(saving: bool) -> Ticket {
+fn new_ticket(saving: bool, requested: Instant) -> Ticket {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    Ticket { id: SEQ.fetch_add(1, Ordering::Relaxed), saving }
+    Ticket { id: SEQ.fetch_add(1, Ordering::Relaxed), saving, requested }
 }
 
 impl Cache {
     fn snapshot(self, now: Instant) -> Snapshot {
         let fresh = self.sampled.is_some_and(|at| now.saturating_duration_since(at) < MAX_AGE);
+        let active = self.pending.filter(|ticket| ticket.fresh(now));
+        let overdue = self.pending.is_some() && active.is_none();
         Snapshot {
             policy: self.observed.filter(|_| fresh),
-            busy: self.pending.is_some(),
-            saving: self.pending.is_some_and(|p| p.saving),
-            failed: self.failed,
+            busy: active.is_some(),
+            saving: active.is_some_and(|p| p.saving),
+            failed: self.failed || overdue,
             revision: self.revision,
         }
     }
 
     fn begin_read(&mut self, now: Instant) -> Option<Ticket> {
-        if self.pending.is_some()
-            || self.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < POLL)
-        { return None; }
-        let ticket = new_ticket(false);
+        if self.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < POLL) {
+            return None;
+        }
+        if let Some(pending) = self.pending {
+            if pending.saving || pending.fresh(now) || self.retired_read.is_some() { return None; }
+            self.retired_read = Some(pending);
+        }
+        let ticket = new_ticket(false, now);
         self.pending = Some(ticket);
         self.last_attempt = Some(now);
         Some(ticket)
     }
 
     fn begin_edit(&mut self, expected: Snapshot, on_ac: bool, mins: u16, now: Instant) -> Option<(Ticket, Work)> {
+        if self.pending.is_some_and(|pending| pending.saving)
+            || (self.pending.is_some() && self.retired_read.is_some())
+        { return None; }
         let current = self.snapshot(now);
         let before = current.editable_policy()?;
         if current.revision != expected.revision || expected.editable_policy() != Some(before) {
@@ -193,19 +212,34 @@ impl Cache {
         // A fresh, still-reviewed policy can supersede a passive read.
         // The save worker compares against disk; the old read ticket cannot
         // publish after this explicit edit claims the slot.
-        let ticket = new_ticket(true);
+        self.retired_read = self.pending.take().or(self.retired_read);
+        let ticket = new_ticket(true, now);
         self.pending = Some(ticket);
         self.last_attempt = Some(now);
         Some((ticket, Work::Save { before, after }))
     }
 
     fn finish(&mut self, ticket: Ticket, receipt: Receipt, now: Instant) -> bool {
+        if self.retired_read == Some(ticket) {
+            self.retired_read = None;
+            return true; // Release capacity only; never publish this receipt.
+        }
         if self.pending != Some(ticket) { return false; }
+        self.pending = None;
+        if !ticket.fresh(now) {
+            // Especially for a timed-out save, completion says only that I/O
+            // ended. A new passive read must establish any disk authority.
+            self.observed = None;
+            self.sampled = None;
+            self.failed = true;
+            self.revision = ticket.id;
+            self.last_attempt = None;
+            return true;
+        }
         let unchanged_read = !ticket.saving && !self.failed && !receipt.failed
             && self.snapshot(now).policy.is_some_and(|policy| receipt.observed == Some(policy));
-        self.pending = None;
         self.observed = receipt.observed;
-        self.sampled = receipt.observed.map(|_| now);
+        self.sampled = receipt.observed.map(|_| ticket.requested);
         self.failed = receipt.failed;
         self.last_attempt = Some(now);
         if !unchanged_read {
@@ -352,7 +386,9 @@ mod tests {
         let (ticket, work) = cache.begin_edit(reviewed, false, 15, next).unwrap();
         assert!(cache.snapshot(next).saving);
         assert_eq!(cache.snapshot(next).editable_policy(), None);
-        assert!(!cache.finish(pending_read, unchanged, next));
+        assert!(cache.finish(pending_read, unchanged, next));
+        assert!(cache.snapshot(next).saving);
+        assert_eq!(cache.snapshot(next).policy, Some(saved));
         let Work::Save { before, after } = work else { unreachable!() };
         assert_eq!(before, saved);
         assert_eq!((after.minutes(true), after.minutes(false)), (saved.minutes(true), 15));
@@ -390,6 +426,48 @@ mod tests {
         assert_eq!(cache.snapshot(restored_at).policy, refreshed.policy);
         assert_ne!(cache.snapshot(restored_at).revision, refreshed.revision);
         assert!(cache.begin_edit(refreshed, false, 15, restored_at).is_none());
+    }
+
+    #[test]
+    fn w53_saver_pending_window_cannot_renew_authority_from_late_completion() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let initial = Policy::default().edited(true, 5).unwrap();
+        let receipt = |policy| Receipt { observed: Some(policy), failed: false };
+        let first = cache.begin_read(at).unwrap();
+        assert!(cache.finish(first, receipt(initial), at));
+
+        let start = at + POLL;
+        let blocked = cache.begin_read(start).unwrap();
+        assert_eq!(cache.snapshot(at + MAX_AGE - Duration::from_millis(1)).policy, Some(initial));
+        assert_eq!(cache.snapshot(at + MAX_AGE).policy, None);
+        let timeout = start + MAX_AGE;
+        let view = cache.snapshot(timeout);
+        assert!(!view.busy && !view.saving && view.failed);
+        let replacement = cache.begin_read(timeout).unwrap();
+        assert!(cache.begin_read(timeout + MAX_AGE).is_none());
+        let fresh = initial.edited(false, 15).unwrap();
+        assert!(cache.finish(replacement, receipt(fresh), timeout + POLL));
+        assert!(cache.finish(blocked, receipt(initial), timeout + POLL));
+        assert_eq!(cache.snapshot(timeout + POLL).policy, Some(fresh));
+
+        let now = timeout + POLL;
+        let review = cache.snapshot(now);
+        let (edit, _) = cache.begin_edit(review, true, 30, now).unwrap();
+        let late = now + MAX_AGE + POLL;
+        let overdue = cache.snapshot(late);
+        assert_eq!(overdue.policy, None);
+        assert!(!overdue.busy && !overdue.saving && overdue.failed);
+        assert!(cache.begin_read(late).is_none());
+        assert!(cache.begin_edit(review, false, 60, late).is_none());
+        let on_disk = fresh.edited(true, 30).unwrap();
+        assert!(cache.finish(edit, receipt(on_disk), late));
+        assert_eq!(cache.snapshot(late).policy, None);
+        let readback = cache.begin_read(late).unwrap();
+        assert!(cache.finish(readback, receipt(on_disk), late + POLL));
+        assert_eq!(cache.snapshot(late + POLL).policy, Some(on_disk));
+        assert_eq!(cache.snapshot(late + MAX_AGE).policy, None);
+        assert!(cache.begin_edit(review, false, 60, late + POLL).is_none());
     }
 
     #[test]
