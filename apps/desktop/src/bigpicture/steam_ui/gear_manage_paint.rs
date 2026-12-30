@@ -4,6 +4,8 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, pos2, vec2};
 
 use super::{SpPalette, SpTypography, paint, w};
+#[cfg(test)]
+use crate::test_textures::FrameTextures;
 
 #[derive(Clone, Copy)]
 pub(super) struct SideMetrics {
@@ -284,6 +286,7 @@ fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
     const PARENT: &str = "Configure controller mappings for this installed game";
     const SCOPE: &str = "Only on this device";
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1365.0, 800.0));
     let mut frame = ctx.run_ui(
         egui::RawInput { screen_rect: Some(bounds), ..Default::default() },
@@ -310,7 +313,7 @@ fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
     // Consume this synthetic frame's atlas delta before assertions: if an
     // assertion fails, unwinding must report it rather than panic again in
     // TexturesDelta::drop and abort the entire shared harness.
-    frame.textures_delta.clear();
+    textures.finish(&mut frame);
     for label in [PARENT, SCOPE] {
         let mut seen = 0;
         for item in &frame.shapes {
@@ -335,6 +338,7 @@ fn w52_gear_local_scope_uses_legible_ink_in_actual_idle_hover_and_focus_faces() 
     use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
     use crate::bigpicture::steam_skin::wcag_contrast_ratio;
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 800.0));
     let mut frames = Vec::new();
     for s in [1.0, 1.25, 1.5] {
@@ -346,7 +350,7 @@ fn w52_gear_local_scope_uses_legible_ink_in_actual_idle_hover_and_focus_faces() 
                 let reserved = paint_private_scope(p,rect,s,"Local only",w::font(12.0*s),focused,ink);
                 assert!(reserved > 10.0*s && reserved < rect.width()*0.5);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             frames.push((focused,glow,frame.shapes));
         }
     }
