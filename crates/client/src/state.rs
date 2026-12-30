@@ -80,7 +80,7 @@ pub enum LibraryFriendGameDelta {
     Known(Option<AppId>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LibraryFriendPresenceDelta {
     pub peer: SteamId,
     /// Outer None: omitted field; inner None: invalid/unknown status.
@@ -92,6 +92,17 @@ pub struct LibraryFriendPresenceDelta {
 struct LibraryFriendPresence {
     status: Option<PersonaState>,
     game: Option<Option<AppId>>,
+}
+
+impl LibraryFriendPresence {
+    // Outer None: unknown; Some(None): known not playing. Visible status
+    // variants have the same Library projection, unlike the Friends UI.
+    fn projected_game(self) -> Option<Option<AppId>> {
+        match self.status? {
+            PersonaState::Offline | PersonaState::Invisible => Some(None),
+            _ => self.game,
+        }
+    }
 }
 
 /// Counts of observed visible players. A missing app is known zero only
@@ -304,6 +315,8 @@ pub struct State {
     // Only the current authenticated CM persona-state packet can populate
     // this projection; chat-search/nickname/raw cached Personas cannot.
     library_friend_presence: HashMap<SteamId, LibraryFriendPresence>,
+    // Candidate IDs only, never an authority or a persistent friend cache.
+    library_friend_apps: HashMap<AppId, std::collections::HashSet<SteamId>>,
     library_friend_presence_revision: u64,
     pub personas: HashMap<SteamId, Persona>,
     /// Conversations by friend, oldest message first.
@@ -1487,8 +1500,8 @@ impl State {
                 self.servers.insert(addr.clone(), result.clone());
             }
             Event::Blocked { steam_id, result: Ok(true) } => {
-                self.friends.remove(steam_id);
-                if self.library_friend_presence.remove(steam_id).is_some() {
+                let removed_friend = self.friends.remove(steam_id) == Some(Relationship::Friend);
+                if self.forget_library_friend(*steam_id) || removed_friend {
                     self.bump_library_friend_presence();
                 }
                 self.hub.invalidate_home_activity();
@@ -1814,9 +1827,15 @@ impl State {
                     next.get(id) == Some(&Relationship::Friend)
                     && (first || prior.get(id) == Some(&Relationship::Friend)));
                 if before != self.library_friend_presence.len() {
-                    self.bump_library_friend_presence();
+                    let kept = &self.library_friend_presence;
+                    self.library_friend_apps.retain(|_, peers| {
+                        peers.retain(|id| kept.contains_key(id));
+                        !peers.is_empty()
+                    });
                 }
                 if self.friends!=next {
+                    // Even an unobserved new friend changes known zero to unknown.
+                    self.bump_library_friend_presence();
                     // A feed fetched under the old friend relationship may
                     // not outlive withdrawal/block/removal of that roster.
                     self.hub.invalidate_home_activity();
@@ -1835,8 +1854,16 @@ impl State {
                         && self.library_friend_presence.get(&p.steam_id).is_some_and(|old|
                             old.status.is_some_and(|status| !matches!(status, PersonaState::Offline | PersonaState::Invisible)))
                     {
-                        self.library_friend_presence.remove(&p.steam_id);
+                        self.forget_library_friend(p.steam_id);
                         self.bump_library_friend_presence();
+                    } else if self.library_friend_presence.get(&p.steam_id)
+                        .and_then(|row| row.projected_game().flatten()).is_some()
+                    {
+                        let was_named = self.personas.get(&p.steam_id)
+                            .is_some_and(|old| old.steam_id == p.steam_id && !old.name.trim().is_empty());
+                        if was_named != !p.name.trim().is_empty() {
+                            self.bump_library_friend_presence();
+                        }
                     }
                     let mut p = p.clone();
                     if p.steam_id == self.steam_id {
@@ -3732,9 +3759,27 @@ impl State {
         self.library_friend_presence_revision = self.library_friend_presence_revision.wrapping_add(1);
     }
 
+    fn move_library_friend(&mut self, peer: SteamId, old: Option<AppId>, new: Option<AppId>) {
+        if old == new { return; }
+        if let Some(app) = old {
+            if let Some(peers) = self.library_friend_apps.get_mut(&app) {
+                peers.remove(&peer);
+                if peers.is_empty() { self.library_friend_apps.remove(&app); }
+            }
+        }
+        if let Some(app) = new { self.library_friend_apps.entry(app).or_default().insert(peer); }
+    }
+
+    fn forget_library_friend(&mut self, peer: SteamId) -> bool {
+        let Some(old) = self.library_friend_presence.remove(&peer) else { return false; };
+        self.move_library_friend(peer, old.projected_game().flatten(), None);
+        true
+    }
+
     fn retire_library_friend_presence(&mut self) {
         if !self.library_friend_presence.is_empty() {
             self.library_friend_presence.clear();
+            self.library_friend_apps.clear();
             self.bump_library_friend_presence();
         }
     }
@@ -3775,7 +3820,12 @@ impl State {
                         observation.game = Some(app.filter(|id| *id != 0)),
                 }
             }
-            changed |= *observation != before;
+            let old = before.projected_game();
+            let new = observation.projected_game();
+            if old != new {
+                self.move_library_friend(delta.peer, old.flatten(), new.flatten());
+                changed = true;
+            }
         }
         if changed { self.bump_library_friend_presence(); }
     }
@@ -3792,12 +3842,7 @@ impl State {
             return Unknown;
         }
         let Some(observation) = self.library_friend_presence.get(&peer) else { return Unknown; };
-        match observation.status {
-            None => return Unknown,
-            Some(PersonaState::Offline | PersonaState::Invisible) => return NotPlaying,
-            Some(_) => {}
-        }
-        match observation.game {
+        match observation.projected_game() {
             None => Unknown,
             Some(None) => NotPlaying,
             Some(Some(app)) => {
@@ -3832,7 +3877,9 @@ impl State {
     /// Same actor-attested public playing facts as the Library sort.
     pub fn friends_playing(&self, app_id: AppId) -> Vec<&Persona> {
         if app_id == 0 || !self.friend_request_roster_ready() { return Vec::new(); }
-        let mut out: Vec<_> = self.friends.keys().filter_map(|&peer| match self.library_friend_fact(peer) {
+        let Some(peers) = self.library_friend_apps.get(&app_id) else { return Vec::new(); };
+        // Validate membership, display metadata and typed CM proof at read time.
+        let mut out: Vec<_> = peers.iter().filter_map(|&peer| match self.library_friend_fact(peer) {
             LibraryFriendFact::Playing(app, p) if app == app_id => Some(p),
             _ => None,
         }).collect();
@@ -5680,6 +5727,54 @@ mod group_tests {
             assert_eq!(state.friends_playing(9).len(), usize::from(expected));
             assert_eq!(state.online_friend_count(), usize::from(expected));
         }
+    }
+
+    #[test]
+    fn w52_library_presence_frame_batch_retires_old_app_without_leaking_members() {
+        use LibraryFriendGameDelta as G;
+        use PersonaState::{Online, Away, Invisible};
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 1, epoch: 10 });
+        s.apply(&Event::Link(crate::Link::Online));
+        let roster: Vec<_> = (2..=513).map(|id| (id, Relationship::Friend)).collect();
+        s.apply(&Event::Friends(roster));
+        s.apply(&Event::FriendRequestRoster(crate::session::fixture_library_friend_roster(1,10,1,&s.friends)));
+        let names = |id, name: &str| Persona { steam_id: id, name: name.into(), state: Online, ..Default::default() };
+        s.apply(&Event::Personas((2..=513).map(|id| names(id, "Fixture")).collect()));
+        let packet = |deltas| Event::LibraryFriendPresence { owner: 1, epoch: 10, deltas };
+        let row = |peer, status, game| LibraryFriendPresenceDelta { peer, status: Some(Some(status)), game };
+        let batch = packet((2..=513).map(|peer| row(peer, Online,
+            G::Known((peer <= 4).then_some(9)))).collect());
+        s.apply(&batch);
+        let stamp = s.library_friend_playing_stamp();
+        s.apply(&batch);
+        s.apply(&packet(vec![row(2, Away, G::Unchanged)]));
+        assert_eq!(stamp, s.library_friend_playing_stamp());
+        assert_eq!(s.library_friend_apps[&9].len(), 3); // 3 candidates, not 512 peers per detail query.
+        assert_eq!(s.friends_playing(9).len(), 3);
+        let tally = s.library_friend_playing_counts().unwrap();
+        for app in 1..=8192 { assert_eq!(tally.count(app), Some(if app == 9 { 3 } else { 0 })); }
+        // Same FIFO frame: A -> B -> C for one peer, hide another, keep the third.
+        s.apply(&packet(vec![row(2, Online, G::Known(Some(10))), row(3, Invisible, G::Known(Some(9))),
+            row(2, Online, G::Known(Some(11)))]));
+        assert_eq!(s.friends_playing(9)[0].steam_id, 4);
+        assert!(!s.library_friend_apps.contains_key(&10));
+        assert_eq!(s.friends_playing(11)[0].steam_id, 2);
+        assert_eq!(s.library_friend_playing_counts().unwrap().count(9), Some(1));
+        // Name validity gates counts, while a nonblank rename is display data only.
+        let before_name = s.library_friend_playing_stamp();
+        s.apply(&Event::Personas(vec![names(2, "Renamed")]));
+        assert_eq!(before_name, s.library_friend_playing_stamp());
+        assert_eq!(s.friends_playing(11)[0].name, "Renamed");
+        s.apply(&Event::Personas(vec![names(2, "")]));
+        assert_ne!(before_name, s.library_friend_playing_stamp());
+        assert!(s.friends_playing(11).is_empty());
+        assert_eq!(s.library_friend_playing_counts().unwrap().count(11), None);
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.library_friend_apps.is_empty());
+        assert!(s.friends_playing(9).is_empty());
+        assert!(s.library_friend_playing_counts().is_none());
     }
 
     #[test]

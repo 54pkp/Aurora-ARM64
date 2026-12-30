@@ -637,17 +637,47 @@ impl PassiveDeadline {
     }
 }
 
+// The actor still publishes every typed receipt. Only repeated wakeups are
+// folded. A single-peer delta applied twice consecutively is idempotent;
+// any other FIFO event invalidates that proof (particularly roster or login).
+#[derive(Default)]
+struct LibraryFrameWake(Option<(model::SteamId, u64, client::state::LibraryFriendPresenceDelta)>);
+
+impl LibraryFrameWake {
+    fn repeated(&mut self, e: &Event) -> bool {
+        let key = match e {
+            Event::LibraryFriendPresence { owner, epoch, deltas } => match deltas.as_slice() {
+                [delta] => Some((*owner, *epoch, *delta)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let prior = std::mem::replace(&mut self.0, key);
+        key.is_some() && key == prior
+    }
+}
+
+// One outstanding immediate wake drains all already-queued CM batches.
+// Clear before try_recv; after the drain starts a racing send can always wake.
+#[derive(Default)]
+struct LibraryFrameSignal(std::sync::atomic::AtomicBool);
+impl LibraryFrameSignal {
+    fn reserve(&self) -> bool { !self.0.swap(true, std::sync::atomic::Ordering::AcqRel) }
+    fn starting_fifo_drain(&self) { self.0.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 #[derive(Clone)]
 struct ClientWakeRoutes {
     friends_open: Arc<std::sync::atomic::AtomicBool>,
     passive_root: Arc<std::sync::atomic::AtomicBool>,
     deadline: Arc<PassiveDeadline>,
+    library_signal: Arc<LibraryFrameSignal>,
     since: std::time::Instant,
 }
 impl Default for ClientWakeRoutes {
     fn default() -> Self {
         Self { friends_open: Default::default(), passive_root: Default::default(),
-            deadline: Default::default(), since: std::time::Instant::now() }
+            deadline: Default::default(), library_signal: Default::default(), since: std::time::Instant::now() }
     }
 }
 
@@ -688,7 +718,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_) | Event::GroupMessage(_)
         | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
         | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
-        Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
+        Event::Friends(_) | Event::Personas(_) | Event::LibraryFriendPresence { .. }
+            | Event::FamilyRunningApps { .. } => C::Presence,
         Event::Apps(_) | Event::StoreOsCoverage(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
@@ -807,6 +838,33 @@ mod w38a_client_wake_tests {
         );
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), true), Deferred);
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), false), Immediate(C::Presence));
+        let typed = Event::LibraryFriendPresence { owner: 1, epoch: 3, deltas: Vec::new() };
+        assert_eq!(client_wake_tier(&typed, true), Immediate(C::Presence));
+        assert_eq!(client_wake_tier(&typed, false), Immediate(C::Presence));
+    }
+
+    #[test]
+    fn w52_library_frame_wakes_keep_fifo_and_urgent_transitions() {
+        use client::state::{LibraryFriendGameDelta as Game, LibraryFriendPresenceDelta as Delta};
+        let packet = |epoch, game| Event::LibraryFriendPresence { owner: 1, epoch,
+            deltas: vec![Delta { peer: 2, status: Some(Some(model::PersonaState::Online)), game }] };
+        let at = packet(3, Game::Known(Some(7)));
+        let switch = packet(3, Game::Known(Some(8)));
+        let hide = Event::LibraryFriendPresence { owner: 1, epoch: 3,
+            deltas: vec![Delta { peer: 2, status: Some(Some(model::PersonaState::Invisible)), game: Game::Unchanged }] };
+        let mut seen = LibraryFrameWake::default();
+        assert!(!seen.repeated(&at));
+        for _ in 0..512 { assert!(seen.repeated(&at)); }
+        assert!(!seen.repeated(&switch));
+        assert!(!seen.repeated(&hide));
+        assert!(!seen.repeated(&Event::Friends(vec![])));
+        assert!(!seen.repeated(&hide));
+        assert!(!seen.repeated(&packet(4, Game::Known(Some(8)))));
+        let signal = LibraryFrameSignal::default();
+        assert!(signal.reserve());
+        for _ in 0..512 { assert!(!signal.reserve()); }
+        signal.starting_fifo_drain();
+        assert!(signal.reserve());
     }
 
     #[test]
@@ -6362,13 +6420,27 @@ impl SteamApp {
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             { false }
         };
+        let wake_fifo = std::sync::Mutex::new((tx, LibraryFrameWake::default()));
         let sink: client::Sink = Arc::new(move |e| {
             use std::sync::atomic::Ordering::Acquire;
             let friends_open = worker_wakes.friends_open.load(Acquire);
             // An open secondary chat viewport is interactive even when ROOT is on Home.
             let tier = client_wake_tier(&e, !friends_open && worker_wakes.passive_root.load(Acquire));
             let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
-            if tx.send((e, family_received)).is_err() { return; }
+            let library = matches!(&e, Event::LibraryFriendPresence { .. });
+            let repeated = {
+                // Multiple producers may call the sink. Observe exactly enqueue
+                // order, then release the lock before any timer or UI call.
+                let mut queue = wake_fifo.lock().unwrap_or_else(|p| p.into_inner());
+                let repeated = queue.1.repeated(&e);
+                if queue.0.send((e, family_received)).is_err() { return; }
+                repeated
+            };
+            // Give duplicates a bounded drain even if no other frame arrives.
+            // A new game/hide/scope or batch always requests the next frame.
+            let tier = if repeated { ClientWakeTier::Deferred } else { tier };
+            if library && matches!(tier, ClientWakeTier::Immediate(_))
+                && !worker_wakes.library_signal.reserve() { return; }
             match tier {
                 ClientWakeTier::Silent => return,
                 ClientWakeTier::Deferred => {
@@ -7293,6 +7365,7 @@ impl SteamApp {
             crate::launch_popup::expire_progress(self, now);
         }
         self.toasts.retain(|t| t.until > now);
+        self.client_wakes.library_signal.starting_fifo_drain();
         self.client_wakes.deadline.starting_fifo_drain();
         // Match the client observer's Probe::prepare session predicate. A
         // GameStarted event on another session/route is not a verified Sway
