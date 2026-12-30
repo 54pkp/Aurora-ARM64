@@ -229,26 +229,10 @@ pub(crate) struct LibrarySortKey<'a> {
     pub achievements: Option<(u32,u32)>,
 }
 
-/// The SteamOS compatibility facet uses the catalog's SteamOS rating only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum SteamOsFilter {
-    Compatible,
-    CompatibleOrUntested,
-    #[default]
-    All,
-}
-
-impl SteamOsFilter {
-    pub(crate) const MODES: [Self; 3] = [Self::Compatible, Self::CompatibleOrUntested, Self::All];
-
-    pub(crate) fn includes(self, category: Option<u8>) -> bool {
-        match self {
-            Self::Compatible => category == Some(2),
-            Self::CompatibleOrUntested => matches!(category, None | Some(0 | 2)),
-            Self::All => true,
-        }
-    }
-}
+/// Library and persisted dynamic collections evaluate the exact same
+/// provider ratings. SteamOS is independent of the Steam Deck category.
+pub(crate) use client::collections::local::FacetSteamOs as SteamOsFilter;
+use client::collections::local::{FacetCompatibility,FacetDeck};
 
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -266,6 +250,13 @@ pub(crate) struct LibraryFilterState {
 
 impl LibraryFilterState {
     pub(crate) fn allows_ready(&self,ready:bool)->bool{!self.ready_only||ready}
+    pub(crate) fn compatibility(&self)->FacetCompatibility {
+        // Both Deck flags means the intersection, i.e. Verified only.
+        FacetCompatibility{controller_full:self.controller_full,steamos:self.steamos,
+            deck:if self.deck_verified_only{FacetDeck::Verified}
+                else if self.deck_playable_or_verified{FacetDeck::PlayableOrVerified}
+                else{FacetDeck::All}}
+    }
     /// Number of active filter facets (excluding `sort_mode`).
     pub(crate) fn active_filter_count(&self) -> usize {
         self.extra.count() + usize::from(self.deck_verified_only)
@@ -291,16 +282,7 @@ impl LibraryFilterState {
 
     /// Pure multi-facet predicate checking whether `entry` satisfies all active filters.
     pub(crate) fn matches(&self, entry: &LibraryFacetEntry<'_>) -> bool {
-        if !self.steamos.includes(entry.steamos_compat) {
-            return false;
-        }
-        if self.deck_verified_only && entry.deck_compat != Some(3) {
-            return false;
-        }
-        if self.deck_playable_or_verified && !matches!(entry.deck_compat, Some(2 | 3)) {
-            return false;
-        }
-        if self.controller_full && !entry.controller_full {
+        if !self.compatibility().matches(entry.controller_full,entry.deck_compat,entry.steamos_compat) {
             return false;
         }
         match self.install_scope {

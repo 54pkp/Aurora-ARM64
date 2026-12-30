@@ -1823,11 +1823,11 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
 
 // OwnedApp can also come from saved snapshots, not just the validated PICS decoder.
 // enums.proto: Steam Deck is 0..=3; SteamOS is 0..=2. Unrecognized is untested.
-fn library_deck_rating(category: u8) -> Option<u8> {
+pub(super) fn library_deck_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=3).then_some(category)
 }
 
-fn library_steamos_rating(category: u8) -> Option<u8> {
+pub(super) fn library_steamos_rating(category: u8) -> Option<u8> {
     matches!(category, 0..=2).then_some(category)
 }
 
@@ -1891,7 +1891,7 @@ fn matches_steam_library_filter(
     let entry = library_search::LibraryFacetEntry {
         deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
         steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
-        controller_full: app.is_some_and(|o| o.categories.contains(&28)),
+        controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::local::FULL_CONTROLLER_CATEGORY)),
         installed_local,
         installed_remote,
         genres_and_tags: &tags,
@@ -8936,12 +8936,28 @@ mod dynamic_filter_editor {
             }
         }
         #[test]
-        fn w35_dynamic_missing_facet_support_rejects_the_whole_draft() {
+        fn w52_dynamic_compat_facets_save_without_dropping_unsupported_draft_conditions() {
             let mut d=FilterDraft::default();
             d.gap16_facets.categories=vec![1];d.controller_full_only=true;
+            d.deck_filter=DeckFilter::PlayableOrVerified;
+            d.steamos_filter=library_search::SteamOsFilter::CompatibleOrUntested;
             let actual=filter(d);
             assert_eq!(actual.extra.categories,vec![1]);assert!(actual.controller_full);
-            assert!(groups::dynamic_rule(&actual).is_err());
+            assert!(actual.deck_playable_or_verified);
+            assert_eq!(actual.steamos,library_search::SteamOsFilter::CompatibleOrUntested);
+            assert!(groups::dynamic_rule(&actual).is_ok());
+            let mut unsupported=actual.clone();
+            unsupported.ready_only=true;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.ready_only=false;
+            unsupported.genre_tag=Some("Action".into());
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.genre_tag=None;
+            unsupported.extra.played=Some(true);
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.extra.played=None;
+            unsupported.install_scope=library_search::LibraryInstallScope::InstalledRemote;
+            assert!(groups::dynamic_rule(&unsupported).is_err());
         }
         #[test]
         fn w35_dynamic_confirm_requires_a_later_neutral_foreground_edge() {
@@ -30482,6 +30498,45 @@ mod steam_skin_screens_tests {
         assert!(!matches(&deck_playable, None));
     }
 
+    #[test]
+    fn w52_saved_compat_rule_matches_live_library_for_each_rating_category_and_install() {
+        use library_search::{LibraryFilterState,LibraryInstallScope,SteamOsFilter};
+        use client::collections::local::Member;
+        use crate::bigpicture::collections::{dynamic_rule,catalog_facet_facts};
+        let member=Member::Steam(7);
+        for verified in [false,true] {
+            for playable in [false,true] {
+                for steamos in SteamOsFilter::MODES {
+                    for controller in [false,true] {
+                        for install in [LibraryInstallScope::All,LibraryInstallScope::InstalledLocal,LibraryInstallScope::NotInstalled] {
+                            let mut filter=LibraryFilterState{deck_verified_only:verified,deck_playable_or_verified:playable,
+                                steamos,controller_full:controller,install_scope:install,..Default::default()};
+                            filter.extra.categories=vec![2,29];
+                            filter.extra.language=Some("schinese".into());
+                            let rule=dynamic_rule(&filter).unwrap();
+                            for deck in [0,1,2,3,255] {
+                                for os in [0,1,2,255] {
+                                    for cats in [vec![2],vec![2,29],vec![2,29,28]] {
+                                        let app=model::OwnedApp{app_id:7,categories:cats,deck,steamos_compat:os,
+                                            supported_languages:vec![" SCHINESE ".into()],..Default::default()};
+                                        for local in [false,true] {
+                                            for remote in [false,true] {
+                                                let mut facts=catalog_facet_facts(&app);
+                                                facts.installed_local=Some(local);facts.installed_remote=Some(remote);
+                                                let saved=rule.project(41,[(&member,&facts)]).unwrap().contains(&member);
+                                                let live=matches_steam_library_filter(&filter,false,Some(&app),local,remote);
+                                                assert_eq!(saved,live,"deck={deck} os={os} local={local} remote={remote} filter={filter:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn w52_library_compat_same_app_updates_and_same_title_collection_counts() {
         use library_search::{LibraryFilterState, SteamOsFilter};
