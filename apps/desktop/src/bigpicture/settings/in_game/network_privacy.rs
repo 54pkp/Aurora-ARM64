@@ -7,7 +7,8 @@ const KEY: &str = "ov-network-share-ip";
 const CONFIRM: &str = "ov-network-share-confirm";
 const CANCEL: &str = "ov-network-share-cancel";
 const RETRY: &str = "ov-network-share-retry";
-const MODES: [u8;4] = [0,1,2,3];
+const MODES: [u8; 4] = [0, 1, 2, 3];
+const NEVER: u8 = 1;
 
 fn mode_label(mode: u8) -> &'static str {
     match mode {
@@ -19,9 +20,24 @@ fn mode_label(mode: u8) -> &'static str {
     }
 }
 
-fn mode_pick(change: ChoiceChange) -> Option<u8> {
+fn offered_modes(view: NetworkShareView) -> &'static [u8] {
+    // An unpublished cached preference is not proof of the live permission.
+    // Only Never can safely be selected without that baseline.
+    if selected_mode(view).is_some() { &MODES } else { &[NEVER] }
+}
+
+fn mode_pick(view: NetworkShareView, change: ChoiceChange) -> Option<u8> {
     let ChoiceChange::Pick(index) = change else { return None };
-    MODES.get(index).copied()
+    offered_modes(view).get(index).copied()
+}
+
+fn offer_entries(shown: Shown) -> impl Iterator<Item = (String, String)> {
+    offered_modes(shown.view).iter().copied().map(move |mode| {
+        // The listed picker refreshes its callback by comparing these keys.
+        // Exclude account data; the process-local offer changes on any scope
+        // or readback discontinuity, even when the two labels are identical.
+        (format!("network-privacy:{}:{mode}", shown.offer), mode_label(mode).to_owned())
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +68,7 @@ struct Shown {
     visit: Visit,
     frame: u64,
     view: NetworkShareView,
+    offer: u64,
     blocked: bool,
 }
 
@@ -69,6 +86,7 @@ struct Confirmation {
 #[derive(Clone, Copy, Default)]
 struct Gate {
     shown: Option<Shown>,
+    offer: u64,
     retired_pointer: bool,
     accepted: Option<(Visit,u64)>,
     confirmation: Option<Confirmation>,
@@ -85,11 +103,19 @@ impl Gate {
         };
         let stable = self.shown.is_some_and(|old| old.visit == visit && old.view == view
             && frame >= old.frame && frame <= old.frame.saturating_add(1));
+        if !stable {
+            let Some(offer) = self.offer.checked_add(1) else {
+                self.shown = None;
+                self.confirmation = None;
+                return None;
+            };
+            self.offer = offer;
+        }
         self.retired_pointer |= !stable && (down || edge);
         let blocked = !stable || (self.retired_pointer && (down || edge))
             || self.shown.is_some_and(|old| old.frame == frame && old.blocked);
         if !down && !edge { self.retired_pointer = false; }
-        let shown = Shown { visit, frame, view, blocked };
+        let shown = Shown { visit, frame, view, offer: self.offer, blocked };
         self.shown = Some(shown);
         self.confirmation = self.confirmation.filter(|c| body && !escape
             && c.visit == visit && c.before == view
@@ -177,7 +203,8 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     let relaxation = network_share_requires_confirmation(shown.view.mode, desired);
     let (review, apply) = ctx.data_mut(|data| {
         let mut gate = data.get_temp::<Gate>(id).unwrap_or_default();
-        let accepted = gate.accept(shown, actual, allowed);
+        let offered = key != KEY || (gate.confirmation.is_none() && offered_modes(shown.view).contains(&desired));
+        let accepted = gate.accept(shown, actual, allowed && offered);
         let review = accepted && relaxation && gate.stage(shown, desired);
         let apply = accepted && !relaxation;
         if apply { gate.confirmation = None; }
@@ -234,6 +261,10 @@ fn pending_action(view: NetworkShareView) -> Option<&'static str> {
     }
 }
 
+fn retry_target(view: NetworkShareView) -> u8 {
+    if selected_mode(view).is_some() { view.failed.unwrap_or(view.mode) } else { view.mode }
+}
+
 fn retired_pending_action(previous: Option<Shown>, current: Option<Shown>) -> Option<&'static str> {
     let (old, new) = (previous?, current?);
     if old.visit != new.visit || new.frame.checked_sub(old.frame)? != 1 {
@@ -279,18 +310,24 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
 
     rows.push(Row::Info { label: t!("More").into(), value: String::new() });
     let Some(shown) = shown else {
+        bp.settings.listed_dropdown.retire_row(OVERLAY, row_id(KEY));
         rows.push(unavailable_row());
         return;
     };
-    let selected = selected_mode(view);
-    let options = MODES.into_iter().map(|mode| (mode.to_string(), mode_label(mode).to_owned()));
-    rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), observed_mode(view).into(),
-        selected == Some(0), selected == Some(MODES.len() - 1),
-        keyed_menu_step(options, selected, move |bp, f, ctx, change| {
-            if let Some(desired) = mode_pick(change) {
-                accept_choice(bp, f, ctx, shown, KEY, desired);
-            }
-        })));
+    if confirmation.is_some() {
+        // The explicit review owns Cancel/Back; do not let a second picker
+        // open behind it and compete for the same Back edge.
+        rows.push(Row::Info { label: t!("Steam Networking").into(), value: note(Some(view)) });
+    } else {
+        let selected = selected_mode(view);
+        rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), observed_mode(view).into(),
+            selected == Some(0), selected == Some(MODES.len() - 1),
+            keyed_menu_step(offer_entries(shown), selected, move |bp, f, ctx, change| {
+                if let Some(desired) = mode_pick(shown.view, change) {
+                    accept_choice(bp, f, ctx, shown, KEY, desired);
+                }
+            })));
+    }
     if shown.blocked && !down { ctx.request_repaint(); }
     if view.pending.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
 
@@ -346,7 +383,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         })));
     } else if pending_action(view) == Some(RETRY) {
         rows.push(action_row(RETRY, "", t!("Try again"), act(move |bp, f, ctx| {
-            accept_choice(bp, f, ctx, shown, RETRY, shown.view.failed.unwrap_or(shown.view.mode));
+            accept_choice(bp, f, ctx, shown, RETRY, retry_target(shown.view));
         })));
     }
 }
@@ -401,7 +438,7 @@ mod tests {
         let live = NetworkShareView { mode: 1, published: true, ..Default::default() };
         let old = Shown { visit: visit(7, 8), frame: 10, view: NetworkShareView {
             pending: Some(3), ..live
-        }, blocked: false };
+        }, offer: 1, blocked: false };
         let fail = Shown { frame: 11, view: NetworkShareView { failed: Some(3), ..live }, ..old };
         let ready = Shown { frame: 12, view: live, ..old };
         assert_eq!(retired_pending_action(Some(old), Some(fail)), Some(CANCEL));
@@ -455,13 +492,89 @@ mod tests {
     }
 
     #[test]
-    fn w50_network_share_dropdown_rejects_movement_and_stale_confirmation() {
-        for (index, mode) in MODES.into_iter().enumerate() {
-            assert_eq!(mode_pick(ChoiceChange::Pick(index)), Some(mode));
+    fn m26l_network_privacy_real_picker_retires_when_the_offer_changes() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let v = visit(7, 8);
+            let live = NetworkShareView { mode: 1, published: true, ..Default::default() };
+            let mut gate = Gate::default();
+            let frame = ctx.cumulative_frame_nr();
+            let initial = gate.present(Some(v), frame, live, false, false, true, false).unwrap();
+            let mut dropdown = ListedDropdown::default();
+            let mut route = |shown: Shown, open| {
+                let step = keyed_menu_step(offer_entries(shown), selected_mode(shown.view), |_, _, _, _| {});
+                let origin = ListedChoiceOrigin { section: OVERLAY, row: row_id(KEY),
+                    title: t!("Steam Networking").into(), value: observed_mode(shown.view).into(),
+                    options: step.menu.clone().unwrap() };
+                dropdown.route_row(ctx, origin, step, open);
+                dropdown.fresh.is_some()
+            };
+            assert!(route(initial, true));
+            let identical = gate.present(Some(v), frame, live, false, false, true, false).unwrap();
+            assert!(route(identical, false));
+            // A changed attempt with the same owner, epoch and visible value.
+            let same_owner_reconnected = Visit { owner: ScreenshotUiScope::synthetic(7, 8, Some(4)), ..v };
+            let reconnected = gate.present(Some(same_owner_reconnected), frame, live,
+                false, false, true, false).unwrap();
+            assert!(!route(reconnected, false));
+            // Returning to the identical visible value in the same frame may
+            // not revive the original menu or its callback (ABA).
+            let returned = gate.present(Some(v), frame, live, false, false, true, false).unwrap();
+            assert!(!route(returned, false));
+            assert!(!gate.accept(initial, live, true));
+            assert_eq!(dropdown.close(ctx), Some((OVERLAY, row_id(KEY))));
+            assert!(dropdown.fresh.is_none());
+        });
+    }
+
+    #[test]
+    fn m26l_network_privacy_offline_or_readback_change_cannot_reuse_offer() {
+        let v = visit(7, 8);
+        let live = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        let mut gate = Gate::default();
+        let first = gate.present(Some(v), 10, live, false, false, true, false).unwrap();
+        let stable = gate.present(Some(v), 11, live, false, false, true, false).unwrap();
+        assert_eq!(first.offer, stable.offer);
+        let failed = NetworkShareView { failed: Some(3), ..live };
+        let failure = gate.present(Some(v), 12, failed, false, false, true, false).unwrap();
+        assert_ne!(stable.offer, failure.offer);
+        assert_eq!(observed_mode(failed), observed_mode(live));
+        assert!(!gate.accept(stable, failed, true));
+        assert!(gate.present(None, 13, NetworkShareView::default(), true, false, false, false).is_none());
+        let switched = gate.present(Some(visit(9, 8)), 14, live, false, true, true, false).unwrap();
+        assert_ne!(failure.offer, switched.offer);
+        assert!(!gate.accept(switched, live, true));
+        let returned = gate.present(Some(v), 15, live, false, false, true, false).unwrap();
+        assert_ne!(first.offer, returned.offer);
+        assert!(!gate.accept(first, live, true));
+    }
+
+    #[test]
+    fn m26l_network_privacy_unpublished_recovery_never_selects_cached_broader_intent() {
+        for mode in MODES {
+            let unavailable = NetworkShareView { mode, failed: Some(3), ..Default::default() };
+            assert_eq!(offered_modes(unavailable), &[NEVER]);
+            assert_eq!(selected_mode(unavailable), None);
+            assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(0)), Some(NEVER));
+            assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(1)), None);
+            assert_eq!(mode_pick(unavailable, ChoiceChange::Step(1)), None);
+            assert_eq!(retry_target(unavailable), mode);
+            assert!(note(Some(unavailable)).ends_with(t!("Failed")));
         }
-        assert_eq!(mode_pick(ChoiceChange::Pick(4)), None);
-        assert_eq!(mode_pick(ChoiceChange::Step(1)), None);
+        let reopened = NetworkShareView { mode: NEVER, published: true, failed: Some(3), ..Default::default() };
+        assert_eq!(offered_modes(reopened), &MODES);
+        assert_eq!(retry_target(reopened), 3);
+        assert!(network_share_requires_confirmation(reopened.mode, retry_target(reopened)));
+    }
+
+    #[test]
+    fn w50_network_share_dropdown_rejects_movement_and_stale_confirmation() {
         let view = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        for (index, mode) in MODES.into_iter().enumerate() {
+            assert_eq!(mode_pick(view, ChoiceChange::Pick(index)), Some(mode));
+        }
+        assert_eq!(mode_pick(view, ChoiceChange::Pick(4)), None);
+        assert_eq!(mode_pick(view, ChoiceChange::Step(1)), None);
         let mut gate = Gate::default();
         let v = visit(7,8);
         let initial = gate.present(Some(v), 1, view, false, false, true, false).unwrap();

@@ -1216,8 +1216,11 @@ fn live_property_language_access(
 fn property_language_tokens(app: &model::OwnedApp, saved: &str) -> (Vec<String>, usize) {
     let mut codes = vec![String::new()]; // clear the per-game override
     codes.extend(client::game_language::choices(app));
-    let current = client::game_language::canonical_token(saved).unwrap_or_else(|| saved.to_owned());
-    let selected = codes.iter().position(|code| code.eq_ignore_ascii_case(&current)).unwrap_or(usize::MAX);
+    let selected = if saved.is_empty() { 0 } else {
+        client::game_language::canonical_token(saved)
+            .and_then(|current| codes.iter().position(|code| code == &current))
+            .unwrap_or(usize::MAX)
+    };
     (codes, selected)
 }
 
@@ -1229,46 +1232,123 @@ fn property_language_label(saved: &str) -> String {
     game_language::label(canonical.as_deref().unwrap_or(saved)).to_owned()
 }
 
-/// A preference alone never witnesses the language installed in the selected copy.
-fn property_language_readout(access: PropertyLanguageAccess, saved: &str, installed: Option<&str>, available: Option<bool>) -> String {
-    let installed = installed.and_then(client::game_language::canonical_token);
-    if matches!(access, PropertyLanguageAccess::Hidden | PropertyLanguageAccess::ReadOnly) {
-        return installed.as_deref().map(game_language::label)
-            .unwrap_or_else(|| t!("Unavailable")).to_owned();
+// Keep the visible label distinct from token identity. A translated collision
+// or a custom observed token with the same name never conflates two choices.
+fn property_language_distinct_labels(codes: &[String], label: impl Fn(&str) -> String) -> Vec<String> {
+    let labels: Vec<_> = codes.iter().map(|code| label(code)).collect();
+    labels.iter().enumerate().map(|(i, name)| {
+        if !codes[i].is_empty() && labels.iter().enumerate().any(|(j, other)|
+            codes[j] != codes[i] && other.to_lowercase() == name.to_lowercase())
+        {
+            format!("{name} ({})", codes[i])
+        } else { name.clone() }
+    }).collect()
+}
+
+fn property_language_display_label(code: &str, catalog: Option<&[String]>, peers: &[&str]) -> String {
+    let Some(code) = client::game_language::canonical_token(code) else {
+        return property_language_label(code);
+    };
+    let mut codes = vec![code];
+    for raw in catalog.unwrap_or_default().iter().map(String::as_str).chain(peers.iter().copied()) {
+        if let Some(peer) = client::game_language::canonical_token(raw) && !codes.contains(&peer) {
+            codes.push(peer);
+        }
     }
-    if saved.trim().is_empty() {
-        return match installed.as_deref() {
-            Some(code) => format!("{} / {}", t!("Keep game language"), game_language::label(code)),
-            None => t!("Keep game language").to_owned(),
-        };
+    property_language_distinct_labels(&codes, property_language_label).remove(0)
+}
+
+// The scoped manifest can report a mounted name even when the current catalog
+// no longer offers it. This is an observation, not a selectable option or a
+// confirmed content target.
+fn property_language_observation_label(observed: Option<&str>, installed: Option<&str>,
+    catalog: Option<&[String]>) -> Option<String>
+{
+    let observed = client::game_language::canonical_token(observed?)?;
+    if installed.and_then(client::game_language::canonical_token).as_ref() == Some(&observed) { return None; }
+    let label = property_language_display_label(&observed, catalog, &[]);
+    let status = if catalog.is_some_and(|codes| !codes.contains(&observed)) {
+        t!("Read only")
+    } else { t!("Not confirmed") };
+    Some(format!("{label} / {} / {status}", t!("Observed")))
+}
+
+fn property_language_current_caption(installed: Option<&str>, observed: Option<&str>,
+    catalog: Option<&[String]>) -> Option<String>
+{
+    if let Some(code) = installed.and_then(client::game_language::canonical_token) {
+        return Some(property_language_display_label(&code, catalog, &[]));
+    }
+    property_language_observation_label(observed, installed, catalog)
+}
+
+/// A preference alone never witnesses the language installed in the selected copy.
+fn property_language_readout(access: PropertyLanguageAccess, saved: &str, installed: Option<&str>,
+    observed: Option<&str>, catalog: Option<&[String]>, available: Option<bool>) -> String
+{
+    let current = property_language_current_caption(installed, observed, catalog);
+    let unknown = if catalog.is_none() { t!("Pending") } else { t!("Not confirmed") };
+    if matches!(access, PropertyLanguageAccess::Hidden | PropertyLanguageAccess::ReadOnly) {
+        return current.unwrap_or_else(|| unknown.to_owned());
+    }
+    if saved.is_empty() {
+        return format!("{} / {}", t!("Keep game language"), current.as_deref().unwrap_or(unknown));
     }
     let selected = client::game_language::canonical_token(saved);
-    let state = if selected.is_some() && installed == selected { t!("Installed") } else if available == Some(false) { t!("Unavailable") } else { t!("Pending") };
-    format!("{} / {state}", property_language_label(saved))
+    let installed_code = installed.and_then(client::game_language::canonical_token);
+    let offered = catalog.map(|codes| selected.as_ref().is_some_and(|code| codes.contains(code)));
+    let state = if selected.is_none() || offered == Some(false) || available == Some(false) {
+        t!("Unavailable")
+    } else if installed_code == selected { t!("Installed") } else { t!("Pending") };
+    let label = property_language_display_label(saved, catalog, &[
+        installed.unwrap_or_default(), observed.unwrap_or_default(),
+    ]);
+    let mut caption = format!("{label} / {state}");
+    if let Some(observation) = property_language_observation_label(observed, installed, catalog) {
+        caption.push_str(" / ");
+        caption.push_str(&observation);
+    }
+    caption
 }
 
 fn property_language_compact_caption(
-    access: PropertyLanguageAccess, saved: &str, installed: Option<&str>, available: Option<bool>,
+    access: PropertyLanguageAccess, saved: &str, installed: Option<&str>, observed: Option<&str>,
+    catalog: Option<&[String]>, available: Option<bool>,
 ) -> String {
     if matches!(access, PropertyLanguageAccess::Select | PropertyLanguageAccess::Deferred(_))
-        && saved.trim().is_empty() && let Some(code) = installed.and_then(client::game_language::canonical_token)
+        && saved.is_empty() && let Some(label) = property_language_current_caption(installed, observed, catalog)
     {
-        return game_language::label(&code).to_owned();
+        return label;
     }
-    property_language_readout(access, saved, installed, available)
+    property_language_readout(access, saved, installed, observed, catalog, available)
+}
+
+fn property_language_change_allowed(code: &str, state: game_language::ChoiceReadback) -> bool {
+    state.selectable() && (code.is_empty() || client::game_language::platform_key(code))
+}
+
+// Only actual choice tokens may enter either stage of the write review.
+// Informational and navigation indices are deliberately outside this vector.
+fn property_language_writable_choice<'a>(codes: &'a [String], options: &[(game_language::ChoiceReadback, Option<Id>)],
+    choice: usize, selected: usize) -> Option<(&'a str, game_language::ChoiceReadback)>
+{
+    if choice == selected { return None; }
+    let (code, (state, _)) = codes.get(choice).zip(options.get(choice))?;
+    property_language_change_allowed(code, *state).then_some((code.as_str(), *state))
 }
 
 #[test]
 fn w50_property_language_compact_caption_does_not_invent_a_policy_or_effective_language() {
     let select = PropertyLanguageAccess::Select;
     let installed = Some("schinese");
-    assert_eq!(property_language_compact_caption(select, "", installed, None), game_language::label("schinese"));
-    let detailed = property_language_readout(select, "", installed, None);
+    assert_eq!(property_language_compact_caption(select, "", installed, None, None, None), game_language::label("schinese"));
+    let detailed = property_language_readout(select, "", installed, None, None, None);
     assert!(detailed.contains(t!("Keep game language")) && detailed.contains(game_language::label("schinese")));
-    assert_eq!(property_language_compact_caption(select, "", None, None), t!("Keep game language"));
-    assert!(property_language_compact_caption(select, "english", installed, Some(true)).contains(t!("Pending")));
-    assert!(property_language_compact_caption(select, "french", installed, Some(false)).contains(t!("Unavailable")));
-    assert_eq!(property_language_compact_caption(PropertyLanguageAccess::ReadOnly, "", installed, None),
+    assert_eq!(property_language_compact_caption(select, "", None, None, Some(&[]), None),
+        format!("{} / {}", t!("Keep game language"), t!("Not confirmed")));
+    assert!(property_language_compact_caption(select, "english", installed, None, None, Some(true)).contains(t!("Pending")));
+    assert!(property_language_compact_caption(select, "french", installed, None, None, Some(false)).contains(t!("Unavailable")));
+    assert_eq!(property_language_compact_caption(PropertyLanguageAccess::ReadOnly, "", installed, None, None, None),
         game_language::label("schinese"));
 }
 
@@ -1276,16 +1356,16 @@ fn w50_property_language_compact_caption_does_not_invent_a_policy_or_effective_l
 #[test]
 fn w11_property_language_separates_follow_pending_and_install_receipt() {
     let access = PropertyLanguageAccess::Select;
-    let pending = property_language_readout(access, "schinese", Some("english"), Some(true));
+    let pending = property_language_readout(access, "schinese", Some("english"), None, None, Some(true));
     assert!(pending.contains(t!("Pending")));
     assert!(!pending.contains(t!("Installed")));
-    assert!(property_language_readout(access, "zh-CN", Some("schinese"), Some(true)).contains(t!("Installed")));
-    assert!(property_language_readout(access, "english", None, None).contains(t!("Pending")));
-    assert!(property_language_readout(access, "french", Some("english"), Some(false)).contains(t!("Unavailable")));
-    assert!(!property_language_readout(access, "french", Some("english"), Some(false)).contains(t!("Installed")));
-    let follow = property_language_readout(access, "", Some("english"), None);
+    assert!(property_language_readout(access, "zh-CN", Some("schinese"), None, None, Some(true)).contains(t!("Installed")));
+    assert!(property_language_readout(access, "english", None, None, None, None).contains(t!("Pending")));
+    assert!(property_language_readout(access, "french", Some("english"), None, None, Some(false)).contains(t!("Unavailable")));
+    assert!(!property_language_readout(access, "french", Some("english"), None, None, Some(false)).contains(t!("Installed")));
+    let follow = property_language_readout(access, "", Some("english"), None, None, None);
     assert!(follow.contains(t!("Keep game language")) && follow.contains(game_language::label("english")));
-    assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english"), None),
+    assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english"), None, None, None),
         game_language::label("english"));
 }
 
@@ -1300,7 +1380,7 @@ fn w52_property_language_busy_readout_keeps_only_the_current_saved_choice() {
         let scoped = property_preference_epoch(Some(11), 11, 21).is_some();
         let access = live_property_language_access(Select, scoped, false, Some(hold));
         assert_eq!(access, Deferred(hold));
-        let pending = property_language_readout(access, saved, mounted, Some(true));
+        let pending = property_language_readout(access, saved, mounted, None, None, Some(true));
         assert!(pending.contains(game_language::label(saved)) && pending.contains(t!("Pending")));
         assert!(!pending.contains(t!("Installed")));
     }
@@ -1308,13 +1388,58 @@ fn w52_property_language_busy_readout_keeps_only_the_current_saved_choice() {
         let scoped = property_preference_epoch(owner, live, epoch).is_some();
         let access = live_property_language_access(Select, scoped, false, Some(Playing));
         assert_eq!(access, ReadOnly);
-        assert_eq!(property_language_readout(access, saved, mounted, Some(true)), game_language::label("english"));
+        assert_eq!(property_language_readout(access, saved, mounted, None, None, Some(true)), game_language::label("english"));
     }
 
     let resumed = live_property_language_access(Select, true, true, None);
     assert_eq!(resumed, Select);
-    assert!(property_language_readout(resumed, saved, mounted, Some(true)).contains(t!("Pending")));
-    assert!(property_language_readout(resumed, saved, Some(saved), Some(true)).contains(t!("Installed")));
+    assert!(property_language_readout(resumed, saved, mounted, None, None, Some(true)).contains(t!("Pending")));
+    assert!(property_language_readout(resumed, saved, Some(saved), None, None, Some(true)).contains(t!("Installed")));
+}
+
+#[test]
+fn m26n_language_observation_and_same_label_never_become_write_choices() {
+    use game_language::ChoiceReadback::{Available, Installed, Keep, Pending, Unavailable};
+    use PropertyLanguageAccess::{ReadOnly, Select};
+    let app = model::OwnedApp {
+        app_id: 42, supported_languages: vec!["portuguese".into(), "brazilian".into()],
+        ..Default::default()
+    };
+    let (codes, selected) = property_language_tokens(&app, "french");
+    assert_eq!(codes, ["", "portuguese", "brazilian"]);
+    assert_eq!(selected, usize::MAX);
+    assert_eq!(property_language_distinct_labels(&codes, |code|
+        if code.is_empty() { "Keep".into() } else { "Same language".into() }),
+        ["Keep", "Same language (portuguese)", "Same language (brazilian)"]);
+    let catalog = client::game_language::choices(&app);
+    let observed = property_language_observation_label(Some("french"), None, Some(&catalog)).unwrap();
+    assert!(observed.contains(game_language::label("french")));
+    assert!(observed.contains(t!("Observed")) && observed.contains(t!("Read only")));
+    assert!(!observed.contains(t!("Installed")));
+    assert_eq!(property_language_readout(ReadOnly, "", None, Some("french"), Some(&catalog), None), observed);
+    let saved = property_language_readout(Select, "french", None, Some("french"), Some(&catalog), None);
+    assert!(saved.contains(t!("Unavailable")) && saved.contains(t!("Observed")));
+    assert!(!saved.contains(t!("Installed")));
+    let pending = property_language_readout(Select, "brazilian", None, Some("brazilian"), Some(&catalog), None);
+    assert!(pending.contains(t!("Pending")) && pending.contains(t!("Not confirmed")));
+    assert!(!pending.contains(t!("Installed")));
+    assert_eq!(property_language_readout(ReadOnly, "", None, None, None, None), t!("Pending"));
+    assert_eq!(property_language_readout(ReadOnly, "", None, None, Some(&catalog), None), t!("Not confirmed"));
+
+    let options = [(Keep,None), (Available,None), (Unavailable,None)];
+    assert_eq!(property_language_writable_choice(&codes, &options, 0, selected), Some(("",Keep)));
+    assert_eq!(property_language_writable_choice(&codes, &options, 1, selected), Some(("portuguese",Available)));
+    assert!(property_language_writable_choice(&codes, &options, 1, 1).is_none());
+    assert!(property_language_writable_choice(&codes, &options, 2, selected).is_none());
+    assert!(property_language_writable_choice(&codes, &options, codes.len(), selected).is_none());
+    assert!(property_language_writable_choice(&codes, &options, codes.len()+1, selected).is_none());
+    let bogus = vec!["custom_pack".to_owned()];
+    for readback in [Available, Installed, Pending] {
+        assert!(property_language_writable_choice(&bogus, &[(readback,None)], 0, selected).is_none());
+    }
+    let (clear, no_current) = property_language_tokens(&app, "bad,value");
+    assert_eq!(clear, codes);
+    assert_eq!(no_current, usize::MAX);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7300,9 +7425,17 @@ fn properties_language_band(form: general_fold::Fold, access: PropertyLanguageAc
     (Some(rect), general_fold::Fold { top: form.top + rect.height() + gap, ..form })
 }
 
-fn property_language_height(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
+// Same official 250..290 CSS value well as the Properties resolution card;
+// preserve the half-row cap and grow/wrap the measured language value.
+fn property_language_well_width(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
     let pad = (12.0 * s).min(width * 0.08);
-    let well = (250.0 * s).min((width - 2.0 * pad).max(1.0) * 0.5);
+    let inner_w = (width - 2.0 * pad).max(1.0);
+    let need = paint::text_width(p, value, w::font(SpTypography::FIELD_LABEL * s)) + 48.0 * s;
+    need.clamp(250.0 * s, 290.0 * s).min(inner_w * 0.5)
+}
+
+fn property_language_height(p: &egui::Painter, width: f32, s: f32, value: &str) -> f32 {
+    let well = property_language_well_width(p, width, s, value);
     let inner = (16.0 * s).min(well * 0.13);
     let glyph = (6.0 * s).min(well * 0.08);
     let text_width = (well - 2.0 * inner - 3.0 * glyph).max(1.0);
@@ -7395,10 +7528,9 @@ fn paint_property_language_face(
         Rect::from_min_max(rect.min, pos2(rect.right(), note_top - 2.0 * s))
     } else { rect };
     if !rect.is_positive() { return; }
-    let value_max = (rect.width() - 2.0 * pad).max(1.0);
-    // Prefer the calibrated 250 CSS-px well. A narrow form always keeps
-    // at least half of the padded row available to the label.
-    let value_w = (250.0 * s).min(value_max * 0.5);
+    // Match the other Properties value controls, including the native
+    // resolution cell. Narrow forms reserve half the row for the label.
+    let value_w = property_language_well_width(&p, rect.width(), s, value);
     // In the narrow half-row case value_w is exactly half of the inner row:
     // the well meets the row centre. The two f32 subtractions below can round
     // a few ULPs left of centre, so clamp the centre to the right half.
@@ -8845,7 +8977,12 @@ fn draw_properties_inner(
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     let language_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed_language = bp.manage.proven_language(owned.as_ref(),installed.as_ref(),language_owner);
+    let observed_language = owned.as_ref().zip(installed.as_ref()).and_then(|(app, copy)|
+        bp.manage.language_scope(app, copy, language_owner))
+        .and_then(|(receipt, _)| receipt.mounted.as_deref())
+        .and_then(client::game_language::canonical_token);
     let language_catalog_current = f.app.state.has_current_catalog_license(id);
+    let language_catalog = language_catalog_current.then(|| owned.as_ref().map(client::game_language::choices)).flatten();
     let language_available = if language_catalog_current && !snap.language.is_empty()
         && let Some(app) = owned.as_ref()
         && client::game_language::canonical_token(&snap.language)
@@ -9413,7 +9550,7 @@ fn draw_properties_inner(
             if language_write_ready && language_catalog_current
                 && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
-                    installed_language.is_some()) == PropertyLanguageAccess::Select
+                    installed_language.is_some() || observed_language.is_some()) == PropertyLanguageAccess::Select
             {
                 property_language_tokens(app, &snap.language)
             } else {
@@ -9426,8 +9563,23 @@ fn draw_properties_inner(
         } else { (Vec::new(), usize::MAX) };
         let language_options: Vec<_> = language_codes.iter().map(|code|
             game_language::choice_readback(bp, f, id, code, installed_language.as_deref())).collect();
+        if dd_kind == PropertiesDropdownKind::Language &&
+            !(0..language_codes.len()).any(|index| property_language_writable_choice(
+                &language_codes, &language_options, index, language_selected).is_some())
+        {
+            retire_properties_dropdown(ui.ctx());
+            bp.focus.current = Some(GamePropertiesTab::General.id());
+            bp.focus.take_press();
+            ui.ctx().request_repaint();
+            return parent_extent;
+        }
+        let language_observation = (dd_kind == PropertiesDropdownKind::Language).then(|| {
+            property_language_observation_label(observed_language.as_deref(), installed_language.as_deref(),
+                language_catalog.as_deref())
+        }).flatten();
         let language_signature = Id::new(("properties-language-offer", sheet.scope, sheet.preference_key,
-            sheet.opened_frame, language_epoch, snap.language.as_str(), &language_codes, &language_options))
+            sheet.opened_frame, language_epoch, snap.language.as_str(), &language_codes, &language_options,
+            &language_observation))
             .with((orig_view.width().to_bits(), orig_view.height().to_bits(), s.to_bits(),
                 super::settings_paint::native_text_scale_pct(ui.ctx())));
         let language_confirmation = sheet.language_review.and_then(|review| review.index(language_signature));
@@ -9436,8 +9588,8 @@ fn draw_properties_inner(
             sheet.input = PropertiesDropdownInput::default();
             bp.focus.take_press();
         }
-        let language_labels: Vec<_> = language_codes.iter().zip(&language_options).map(|(code, (readback, _))| {
-            let label = property_language_label(code);
+        let language_labels: Vec<_> = property_language_distinct_labels(&language_codes, property_language_label)
+            .into_iter().zip(&language_options).map(|(label, (readback, _))| {
             if readback.label().is_empty() { label } else { format!("{label} / {}", readback.label()) }
         }).collect();
         let language_apply = language_confirmation.and_then(|idx| language_labels.get(idx))
@@ -9452,6 +9604,8 @@ fn draw_properties_inner(
                     (t!("Confirm"), vec![t!("Back"), apply], usize::MAX)
                 } else {
                     let mut labels: Vec<&str> = language_labels.iter().map(String::as_str).collect();
+                    // A named observation is informational and can never be a write index.
+                    if let Some(observation) = language_observation.as_deref() { labels.push(observation); }
                     // Existing page supplies the actual scoped download review and in-game-only notes.
                     labels.push(t!("Language options"));
                     (t!("Language"), labels, language_selected)
@@ -9591,22 +9745,26 @@ fn draw_properties_inner(
                                 keep_open = true;
                             } else if idx == 1 && !ui.ctx().will_discard()
                                 && let Some(choice) = review.confirmed(language_signature, frame)
-                                && let Some((code, (readback, _))) =
-                                    language_codes.get(choice).zip(language_options.get(choice))
-                                && readback.selectable() && choice != language_selected
+                                && let Some((code, readback)) = property_language_writable_choice(
+                                    &language_codes, &language_options, choice, language_selected)
                                 && language_epoch == Some(game_language::choice_epoch(bp, f, id))
                                 && let Some(scope) = game_language::preference_scope(f, id)
                                 && game_language::save_preference(f, scope, &snap.language, code, installed.as_ref())
                             {
                                 // Saving the preference does not request content.
                                 // Only the existing native reviewer can do that.
-                                open_language_review = *readback == game_language::ChoiceReadback::Update;
+                                open_language_review = readback == game_language::ChoiceReadback::Update;
                             }
-                        } else if idx == language_codes.len() {
+                        } else if idx == language_codes.len() + usize::from(language_observation.is_some()) {
                             open_language_review = true;
-                        } else if idx != language_selected
-                            && language_options.get(idx).is_some_and(|(state, _)| state.selectable())
-                            && !ui.ctx().will_discard()
+                        } else if idx == language_codes.len() && language_observation.is_some() {
+                            // Information only; do not dismiss, stage, or submit the observed token.
+                            sheet.input = PropertiesDropdownInput::default();
+                            bp.focus.take_press();
+                            ui.ctx().request_repaint();
+                            keep_open = true;
+                        } else if property_language_writable_choice(&language_codes, &language_options,
+                            idx, language_selected).is_some() && !ui.ctx().will_discard()
                         {
                             sheet.language_review = Some(game_language::PreferenceReview::stage(language_signature, idx, frame));
                             sheet.input = PropertiesDropdownInput::default();
@@ -9724,8 +9882,9 @@ fn draw_properties_inner(
     let language_scope_current = property_preference_epoch(
         properties_owner, f.app.state.steam_id, f.app.state.launch_epoch,
     ).is_some();
-    let language_base = property_language_access(language_app, has_manage_snapshot, &snap.language, installed_language.is_some());
-    let language_access = live_property_language_access(
+    let language_base = property_language_access(language_app, has_manage_snapshot, &snap.language,
+        installed_language.is_some() || observed_language.is_some());
+    let mut language_access = live_property_language_access(
         language_base,
         language_scope_current,
         language_write_ready && language_catalog_current && property_preference_key(
@@ -9733,6 +9892,15 @@ fn draw_properties_inner(
         ).is_some(),
         game_language::language_hold(&f.app.state, id, op_busy, launch_pending),
     );
+    let language_has_change = language_access != PropertyLanguageAccess::Select || language_app.is_some_and(|app| {
+        let (codes, selected) = property_language_tokens(app, &snap.language);
+        // Stop at the first real change. Rendering the ordinary row must
+        // not plan every possible language depot on every frame.
+        codes.iter().enumerate().any(|(index, code)| index != selected &&
+            property_language_change_allowed(code,
+                game_language::choice_readback(bp, f, id, code, installed_language.as_deref()).0))
+    });
+    if !language_has_change { language_access = PropertyLanguageAccess::ReadOnly; }
     let language_block_reason = match language_access {
         PropertyLanguageAccess::Deferred(hold) => Some(hold.notice()),
         PropertyLanguageAccess::ReadOnly => Some(if !has_manage_snapshot {
@@ -9741,7 +9909,7 @@ fn draw_properties_inner(
             t!("The current account could not be verified.")
         } else if !language_catalog_current {
             t!("Language options could not be verified for this account.")
-        } else if language_base == PropertyLanguageAccess::ReadOnly {
+        } else if language_base == PropertyLanguageAccess::ReadOnly || !language_has_change {
             t!("No supported language choices are available.")
         } else {
             t!("Return to Properties to change the language.")
@@ -9893,7 +10061,7 @@ fn draw_properties_inner(
         // Reauthentication, the shell view or changed choices require a
         // new presentation, even when their labels and AppID look identical.
         Some(key.with(("properties-language-entrance", snap.language.as_str(),
-            installed_language.as_deref(), snap.branch.as_str(), language_epoch,
+            installed_language.as_deref(), observed_language.as_deref(), snap.branch.as_str(), language_epoch,
             client::game_language::choices(app))))
     } else {
         None
@@ -9969,12 +10137,23 @@ fn draw_properties_inner(
         .is_some_and(|code| game_language::choice_readback(bp, f, id, &code,
             installed_language.as_deref()).0 == game_language::ChoiceReadback::Update);
     let status = if pending_download && matches!(language_access, PropertyLanguageAccess::Select | PropertyLanguageAccess::Deferred(_)) {
-        format!("{} / {}", property_language_label(&snap.language), game_language::ChoiceReadback::Update.label())
+        let mut caption = format!("{} / {}", property_language_display_label(&snap.language, language_catalog.as_deref(),
+            &[installed_language.as_deref().unwrap_or_default(), observed_language.as_deref().unwrap_or_default()]),
+            game_language::ChoiceReadback::Update.label());
+        if let Some(observation) = property_language_observation_label(observed_language.as_deref(),
+            installed_language.as_deref(), language_catalog.as_deref())
+        {
+            caption.push_str(" / ");
+            caption.push_str(&observation);
+        }
+        caption
     } else {
-        property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available)
+        property_language_readout(language_access, &snap.language, installed_language.as_deref(),
+            observed_language.as_deref(), language_catalog.as_deref(), language_available)
     };
     let language_caption = if compact && snap.language.is_empty() {
-        property_language_compact_caption(language_access, &snap.language, installed_language.as_deref(), language_available)
+        property_language_compact_caption(language_access, &snap.language, installed_language.as_deref(),
+            observed_language.as_deref(), language_catalog.as_deref(), language_available)
     } else { status.clone() };
     let (fold_language, form_below_language) =
         sized_properties_language_band(form, language_access, ui.painter(), &language_caption, language_block_reason);
@@ -10847,19 +11026,24 @@ fn draw_properties_inner(
                 }
             }
 
-            if !compact && let Some(inst_lang) = installed_language.as_deref() {
+            if !compact && let Some((readback_title, readback_label)) = installed_language.as_deref()
+                .map(|code| (t!("Installed"), property_language_display_label(code, language_catalog.as_deref(), &[])))
+                .or_else(|| property_language_observation_label(observed_language.as_deref(),
+                    installed_language.as_deref(), language_catalog.as_deref())
+                    .map(|label| (t!("Language"), label)))
+            {
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("Installed"), game_language::label(inst_lang), s,
+                        clip, readback_title, &readback_label, s,
                     );
                     y += card_single_h + card_gap;
                 } else {
                     primitives::sp_row_info(
                         ui.painter(),
                         Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Installed"),
-                        game_language::label(inst_lang),
+                        readback_title,
+                        &readback_label,
                         s,
                     );
                     y += row_h;
@@ -15971,6 +16155,57 @@ mod tests {
     }
 
     #[test]
+    fn m26n_language_and_resolution_use_equal_native_wells_and_only_authorized_target() {
+        for (s, width) in [(1.0_f32, 880.0), (1.42, 880.0), (1.5, 360.0)] {
+            for access in [PropertyLanguageAccess::Select, PropertyLanguageAccess::ReadOnly,
+                PropertyLanguageAccess::Deferred(game_language::LanguageHold::Downloading)]
+            {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+                let mut focus = Focus::default();
+                let language = Id::new(("synthetic-language", s.to_bits()));
+                let resolution = Id::new(("synthetic-resolution", s.to_bits()));
+                let mut lang_rect = Rect::NOTHING;
+                let mut res_rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let reason = match access {
+                        PropertyLanguageAccess::Deferred(hold) => Some(hold.notice()),
+                        PropertyLanguageAccess::ReadOnly => Some(t!("Not confirmed")),
+                        _ => None,
+                    };
+                    let height = property_language_entry_height(ui.painter(), width, s, "English", reason);
+                    lang_rect = Rect::from_min_size(pos2(70.0, 70.0), vec2(width, height));
+                    res_rect = Rect::from_min_size(pos2(70.0, lang_rect.bottom()+24.0*s), vec2(width, 64.0*s));
+                    focus.begin(ui, None, false);
+                    assert!(!paint_property_language_entry(ui, &mut focus, language, lang_rect, screen,
+                        "English", reason, s, access, true));
+                    assert_eq!(focus.exists(language), access == PropertyLanguageAccess::Select);
+                    if access == PropertyLanguageAccess::Select {
+                        assert_eq!(ctx.read_response(language).unwrap().interact_rect, lang_rect);
+                    } else {
+                        assert!(ctx.read_response(language).is_none());
+                    }
+                    assert!(!paint_properties_card_dropdown_mode(ui, &mut focus, resolution, res_rect, screen,
+                        "Resolution", None, "Default", false, s));
+                });
+                output.textures_delta.clear();
+                let well = |owner: Rect| output.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Rect(r) if (r.fill == Color32::from_rgb(0x44,0x46,0x4d)
+                        || r.fill == SpPalette::FOCUS_BG) && owner.contains_rect(r.rect)
+                        && r.rect.left() >= owner.center().x && r.rect.width() < owner.width() => Some(r.rect),
+                    _ => None,
+                }).expect("actual filled native value well");
+                let (a,b) = (well(lang_rect), well(res_rect));
+                assert!((a.width()-b.width()).abs()<0.05 && (a.right()-b.right()).abs()<0.05,
+                    "language and resolution wells share the native width for short values at {s}");
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+                    if path.closed && path.points.len()==3 && path.points.iter().all(|point|a.contains(*point)))));
+            }
+        }
+    }
+
+    #[test]
     fn w15_property_language_well_is_a_single_real_click_target() {
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let id = Id::unique(("bp-manage-language", 440_u32));
@@ -18654,7 +18889,7 @@ mod tests {
             (PropertyLanguageAccess::Deferred(game_language::LanguageHold::Downloading),
                 game_language::LanguageHold::Downloading.notice()),
         ] {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let value = game_language::label("schinese");
                 let height = property_language_entry_height(ui.painter(), 275.0, size, value, Some(reason));
@@ -18664,6 +18899,7 @@ mod tests {
                 assert!(!focus.exists(id));
                 assert!(ui.ctx().read_response(id).is_none());
             });
+            out.textures_delta.clear();
             assert!(collect_text_strings(&out.shapes).iter().any(|text| text == reason));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d))));
