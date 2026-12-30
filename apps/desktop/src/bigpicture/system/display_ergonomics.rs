@@ -26,6 +26,7 @@ pub(super) mod ambient_light;
 pub(crate) enum AmbientIssue {
     NoSensor,
     Ambiguous,
+    PermissionDenied,
     ReadFailed,
     Stale,
 }
@@ -47,6 +48,58 @@ pub(crate) enum AmbientLightView {
     Pending,
     Observed(AmbientSnapshot),
     Unavailable(AmbientIssue),
+}
+
+/// Only a real OS permission error is a permission denial. Keep missing,
+/// malformed, replaced and arbitrary failed reads distinguishable.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn ambient_io_issue(error: std::io::Error) -> AmbientIssue {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        AmbientIssue::PermissionDenied
+    } else {
+        AmbientIssue::ReadFailed
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AmbientOwnerIssue {
+    OnlineSessionRequired,
+    ForegroundRequired,
+    Resuming,
+    TestSession,
+}
+
+/// Presentation only; a label or a pending reason can never grant a write.
+/// Ready is derived from the existing joint broker proof, under its lock.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AmbientOutputView {
+    Ready(u64),
+    Checking,
+    NoManagedChannel,
+    Incompatible,
+    Unconfirmed,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl AmbientOutputView {
+    pub(crate) fn generation(self) -> Option<u64> {
+        match self {
+            Self::Ready(generation) => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_ambient_permission_reason_requires_real_permission_error() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(ambient_io_issue(Error::from(ErrorKind::PermissionDenied)), AmbientIssue::PermissionDenied);
+    for kind in [ErrorKind::NotFound, ErrorKind::TimedOut, ErrorKind::InvalidData, ErrorKind::Other] {
+        assert_eq!(ambient_io_issue(Error::from(kind)), AmbientIssue::ReadFailed);
+    }
 }
 
 // Advisory interpolation on a log-lux axis, independent of display nits,
