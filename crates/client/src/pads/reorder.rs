@@ -1608,12 +1608,12 @@ mod tests {
         ];
         let mut manager = ControllerSlotManager::with_saved_order(preferred.clone());
         let streams = |result: ReconcileResult| {
-            result.slots.into_iter().map(|slot| slot.stream_id).collect::<Vec<_>>()
+            result.slots.into_iter().map(|slot| slot.stream_id).collect::<Vec<u32>>()
         };
 
         // The absent preferred pad neither reserves a seat nor gets discarded
         // merely because the two visible entries are already in their order.
-        assert_eq!(streams(manager.reconcile(&[])), []);
+        assert_eq!(streams(manager.reconcile(&[])), Vec::<u32>::new());
         assert_eq!(streams(manager.reconcile(&[first_twin.clone(), built_in.clone()])), [10, 20]);
         assert_eq!(manager.preferred_order(), preferred);
         let stale = manager.capture_reorder(1, 0).unwrap();
