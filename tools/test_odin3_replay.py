@@ -37,6 +37,9 @@ if "--list" in args:
     sys.exit(0)
 assert "--exact" in args and "--test-threads" in args
 names = args[:args.index("--exact")]
+if "--include-ignored" in args:
+    assert spec["suite"] == "aurora" and len(names) == 1
+    assert names[0] in spec.get("synthetic_media", [])
 if spec.get("force_empty"):
     names = []
 print(f"\nrunning {len(names)} tests", flush=True)
@@ -44,6 +47,8 @@ counts = {"ok": 0, "FAILED": 0, "ignored": 0}
 failed_names = []
 for name in names:
     outcome = spec["cases"][name]
+    if outcome == "ignored" and "--include-ignored" in args:
+        outcome = spec.get("media_result", "ok")
     if outcome == "timeout":
         print(f"test {name} ... ", end="", flush=True)
         print("owned synthetic child entered slow assertion", file=sys.stderr, flush=True)
@@ -296,6 +301,38 @@ class Fixtures(unittest.TestCase):
         self.assertEqual((bad["state"], good["state"]), ("timeout", "passed"))
         self.assertIn("first uncompleted: z::stuck", " ".join(bad["issues"]))
         self.assertIn("slow assertion", Path(bad["stderr"]).read_text(encoding="utf-8"))
+
+    def test_lock_timeout_is_isolated_without_swallowing_siblings(self):
+        lock = "builtin::chat_image_picker::tests::same_pass_group_visit_retires_direct_review_but_keeps_local_draft"
+        cases = {replay.HANG_TEST: "ok", "first": "ok", lock: "timeout", "later": "ok"}
+        result = self.execute({"aurora": self.suite("aurora", cases)}, {"aurora": list(cases)})
+        self.assertFalse(result["success"])
+        self.assertEqual((result["selected"], result["passed"], result["timeouts"], result["not_run"]),
+                         (4, 3, 1, 1))
+        bad = [e for e in self.events if e["event"] == "group_result" and e["state"] == "timeout"]
+        self.assertEqual([e["selected"] for e in bad], [1])
+        self.assertIn(replay.display_name(lock), " ".join(bad[0]["issues"]))
+
+    def test_only_selected_synthetic_media_receive_the_opt_in_flag(self):
+        trim = "bigpicture::screens::media::tests::w09_trim_real_seek_red_then_blue_fixture"
+        sibling = trim + "_private"
+        cases = {replay.HANG_TEST: "ok", trim: "ignored", sibling: "ignored", "after": "ok"}
+        suites = {"aurora": self.suite("aurora", cases, synthetic_media=[trim]),
+                  "client": self.suite("client", {trim: "ignored"})}
+        result = self.execute(suites, {"aurora": list(cases), "client": [trim]})
+        self.assertFalse(result["success"])
+        self.assertEqual((result["selected"], result["passed"], result["ignored"], result["not_run"]),
+                         (5, 3, 2, 0))
+
+    def test_synthetic_media_failure_counts_even_when_ordinary_cases_pass(self):
+        ring = ("bigpicture::system::recording::screencopy::tests::"
+                "w52_software_ring_keeps_first_aac_priming_and_source_receipts")
+        cases = {replay.HANG_TEST: "ok", ring: "ignored", "sibling": "ok"}
+        suite = self.suite("aurora", cases, synthetic_media=[ring], media_result="FAILED")
+        result = self.execute({"aurora": suite}, {"aurora": list(cases)})
+        self.assertFalse(result["success"])
+        self.assertEqual((result["passed"], result["failed"], result["ignored"], result["not_run"]),
+                         (2, 1, 0, 0))
 
     def test_oversized_singleton_is_not_launched_or_silently_dropped(self):
         huge = "secret value?token=" + "x" * 34000

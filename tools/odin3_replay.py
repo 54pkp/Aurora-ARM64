@@ -37,6 +37,27 @@ PACKAGES = {"aurora", "local", "net", "client", "depot", "steamclient",
 ISOLATED_CHILD = "ipc::right_transport::tests::linux_native_right_isolated_guest"
 HANG_TEST = ("bigpicture::steam_ui::controller::tests::"
              "ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro")
+# ARM replay 163633920327 lost 304 outcomes to three lock hangs and a
+# stack abort. Keep the exact regressions in the plan, one process each.
+_PAD = "bigpicture::steam_ui::controller::tests::"
+ISOLATE_DESKTOP = frozenset({
+    _PAD + "m27i_rear_overview_initial_saved_and_preview_use_values_with_only_qualified_actions",
+    _PAD + "controller_overview_pointer_routes_visible_controls_without_legacy_list",
+    _PAD + "rear15_extended_toggle_and_off_grid_use_actual_focus_targets",
+    _PAD + "w52_overview_bank_and_toggle_retire_replaced_projection_touch",
+    "builtin::chat_image_picker::tests::same_pass_group_visit_retires_direct_review_but_keeps_local_draft",
+    "bigpicture::steam_ui::compat_feedback::tests::w53_detail_feedback_async_retry_keeps_close_focus_without_replay",
+})
+# The ARM runner supplies FFmpeg and FFprobe. Only these self-contained
+# fixtures generate inputs locally and need no device, desktop or account.
+_CAPTURE = "bigpicture::system::recording::screencopy::tests::"
+SYNTHETIC_MEDIA = frozenset({
+    "bigpicture::screens::media::tests::w09_trim_real_seek_red_then_blue_fixture",
+    _CAPTURE + "ui_w22_iris_synthetic_ts_bridge_and_failed_peers",
+    _CAPTURE + "ui_w22_iris_ring_synthetic_transport_closes_while_input_is_open",
+    _CAPTURE + "ui_w22_iris_audio_ring_preserves_source_csv_origin",
+    _CAPTURE + "w52_software_ring_keeps_first_aac_priming_and_source_receipts",
+})
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -413,6 +434,12 @@ def case_chunks(suite, names, run_dir, libraries):
     space = budget.capacity - sum(budget.cost(a) for a in (*suite.argv, *EXACT_ARGS))
     chunk, used = [], 0
     for name in names:
+        if suite.name == "aurora" and (name in ISOLATE_DESKTOP or name in SYNTHETIC_MEDIA):
+            if chunk:
+                yield chunk
+                chunk, used = [], 0
+            yield [name]
+            continue
         size = budget.cost(name)
         if chunk and (len(chunk) >= MAX_SHARD_CASES or used + size > space):
             yield chunk
@@ -646,6 +673,10 @@ def audit(lines, names, rc, state, review_ignored=None):
 
 def run_group(suite, names, run_dir, label, timeout, libraries, review_ignored=None):
     args = [*names, *EXACT_ARGS]
+    if suite.name == "aurora" and len(names) == 1 and names[0] in SYNTHETIC_MEDIA:
+        # With --exact and one listed case, this cannot start any sibling.
+        # A nonzero exit, timeout or missing result still fails the group.
+        args.append("--include-ignored")
     rc, state, problem, seconds, out, err = invoke(suite, args, run_dir, label, timeout, libraries)
     outcome, passed, failed, ignored, lost, issues = audit(text_log(out), names, rc, state, review_ignored)
     if problem:
@@ -785,7 +816,9 @@ def replay(root, base, head, build, run_dir, selector,
             for index, chunk in plans[name]:
                 # Keep the original first (and ordinary small-suite) label.
                 label = f"tests-{name}" if index == 1 else f"tests-{name}-{index:04d}"
-                tasks[executor.submit(execute, name, chunk, label, group_timeout)] = name
+                isolated = name == "aurora" and len(chunk) == 1 and chunk[0] in ISOLATE_DESKTOP
+                timeout = min(isolate_timeout, group_timeout) if isolated else group_timeout
+                tasks[executor.submit(execute, name, chunk, label, timeout)] = name
                 break
 
         # Preserve both the global jobs cap and the original per-suite
