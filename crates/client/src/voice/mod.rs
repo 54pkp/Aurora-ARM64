@@ -236,7 +236,7 @@ enum Msg {
     CallOp(VoiceCallScope, VoiceOp, u64, Option<LeaveDelivery>),
     RevokeFriend(VoiceSessionScope, SteamId),
     RevokeRoom(VoiceSessionScope, u64, Option<u64>),
-    Notice(VoiceSessionScope, Wire),
+    Notice(VoiceSessionScope, Wire, tokio::time::Instant),
     ForCall(VoiceCallScope, Input),
     EngineEvent(VoiceCallScope, u64, voice::EngineEvent),
     // A wake, not a historical endpoint or a Settings acknowledgement.
@@ -249,7 +249,6 @@ enum Msg {
     FriendEnded(VoiceCallScope, bool),
     RoomJoinSettled(VoiceCallScope, RoomJoinResult, Option<RoomJoinDelivery>),
     RoomLeaveSettled(VoiceCallScope, bool),
-    ExpireInvite(VoiceInviteTicket),
     SetupTimeout(VoiceCallScope),
     SaveSettings(SettingsSave),
     DeviceList(VoiceSessionScope, u64, Option<DeviceLists>),
@@ -542,6 +541,7 @@ impl Voice {
             return true;
         };
         for notice in notices {
+            let received = tokio::time::Instant::now();
             if let Wire::Call(Notice::CallRequested { from, .. }) = &notice
                 && !may_ring(*from)
             {
@@ -560,7 +560,7 @@ impl Voice {
                         let _ = self.tx.send(Msg::RejoinRoom(*origin, *group, *room));
                     }
                 } else {
-                    let _ = self.tx.send(Msg::Notice(scope, notice));
+                    let _ = self.tx.send(Msg::Notice(scope, notice, received));
                 }
             }
         }
@@ -1734,6 +1734,19 @@ impl StatusOutbox {
     }
 }
 
+// A validated wire envelope owns one exact local invitation deadline.
+#[derive(Clone, Copy)]
+struct PendingInvite {
+    ticket: VoiceInviteTicket,
+    expires: tokio::time::Instant,
+}
+
+impl PendingInvite {
+    fn new(ticket: VoiceInviteTicket, received: tokio::time::Instant) -> Self {
+        Self { ticket, expires: received + RING_TIMEOUT }
+    }
+}
+
 // Only the existing media-start actions are deferred. Their original
 // authority and identity still belong to the reducer; no new call/accept
 // or microphone grant is synthesized by a timer.
@@ -1837,7 +1850,7 @@ struct Runner {
     // output before an eligible replacement, without a renewed deadline.
     ring_witness: Option<(PendingMonitorRing,Option<String>)>,
     monitor_engine: Option<PendingMonitorEngine>,
-    pending: BTreeMap<SteamId, VoiceInviteTicket>,
+    pending: BTreeMap<SteamId, PendingInvite>,
     retired: RetiredChats,
     voice_chat: Option<u64>,
     settings_saves: SettingsSaves,
@@ -2686,9 +2699,9 @@ impl Runner {
         // chat locally. Neither permits a new peer-only End for that old chat.
         self.friend_wire.observe_remote_end(voice_chat);
         if voice_chat == 0 || self.retired.contains(&voice_chat) { return None; }
-        let invited = self.pending.values().any(|ticket| ticket.voice_chat == voice_chat);
+        let invited = self.pending.values().any(|p| p.ticket.voice_chat == voice_chat);
         if self.voice_chat == Some(voice_chat) || invited {
-            self.pending.retain(|_, ticket| ticket.voice_chat != voice_chat);
+            self.pending.retain(|_, p| p.ticket.voice_chat != voice_chat);
             self.remember_retired(voice_chat);
             Some(Notice::Ended { voice_chat })
         } else {
@@ -2698,6 +2711,12 @@ impl Runner {
             self.retired.observe_unbound_end(voice_chat);
             None
         }
+    }
+
+    fn stop_ring(&mut self) {
+        self.monitor_ring = None;
+        self.ring = None;
+        self.ring_witness = None;
     }
 
     fn stop_engine(&mut self) {
@@ -2927,15 +2946,18 @@ impl Runner {
                 Action::InputDevice(id) => self.engine(|engine| engine.set_input_device(id)),
                 Action::OutputDevice(id) => self.engine(|engine| engine.set_output_device(id)),
                 Action::Ring(on) => {
-                    self.monitor_ring = None;
-                    self.ring = None;
-                    self.ring_witness=None;
+                    self.stop_ring();
                     if let Some(session) = session.filter(|s| on && self.is_current(machine, *s)) {
                         self.advance_monitor_ring(PendingMonitorRing {
                             session, outgoing: call.filter(|_| machine.state().call
                                 .is_some_and(|state| state.phase == CallPhase::Ringing)),
                             incoming:machine.state().incoming_tickets,
-                            expires:tokio::time::Instant::now()+RING_TIMEOUT,
+                            expires:call.filter(|_| machine.state().call
+                                .is_some_and(|state| state.phase == CallPhase::Ringing))
+                                .map(|_|tokio::time::Instant::now()+RING_TIMEOUT)
+                                .or_else(||self.pending.values().filter(|p| p.ticket.identifies(session)
+                                    && machine.matches_invite(p.ticket)).map(|p|p.expires).max())
+                                .unwrap_or_else(tokio::time::Instant::now),
                         },machine);
                     }
                 }
@@ -3248,6 +3270,7 @@ impl Runner {
     }
 
     fn publish(&mut self, machine: &mut Machine) {
+        self.expire_invites(machine, tokio::time::Instant::now());
         self.drive_monitor_handoff(machine);
         self.prune_status(machine);
         let scope = machine.call_scope();
@@ -3381,17 +3404,61 @@ impl Runner {
 
 impl Runner {
     fn current_invite(&self, machine: &Machine, session: VoiceSessionScope, ticket: VoiceInviteTicket) -> bool {
-        self.is_current(machine, session) && invite_matches(machine, &self.pending, session, ticket)
+        self.current_invite_at(machine, session, ticket, tokio::time::Instant::now())
+    }
+
+    fn current_invite_at(&self, machine: &Machine, session: VoiceSessionScope, ticket: VoiceInviteTicket,
+        now: tokio::time::Instant) -> bool {
+        self.is_current(machine, session)
+            && self.pending.get(&ticket.peer).is_some_and(|p| now < p.expires)
+            && invite_matches(machine, &self.pending, session, ticket)
+    }
+
+    fn invite_due(&self) -> Option<tokio::time::Instant> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.pending.values().filter(|p| p.ticket.session.epoch == epoch).map(|p| p.expires).min()
+    }
+
+    fn expire_invites(&mut self, machine: &mut Machine, now: tokio::time::Instant) -> bool {
+        let Some(session) = machine.session_scope().filter(|s| self.is_current(machine, *s)) else { return false; };
+        let expired: Vec<_> = self.pending.values()
+            .filter(|p| p.ticket.identifies(session) && now >= p.expires)
+            .map(|p| p.ticket).collect();
+        let changed = !expired.is_empty();
+        for ticket in expired {
+            self.retire_invite(machine, session, ticket);
+        }
+        changed
+    }
+
+    // Exact identity check, independent of deadline: expiry is itself a
+    // local terminal transition, not a remote decline or a renewed admission.
+    fn retire_invite(&mut self, machine: &mut Machine, session: VoiceSessionScope, ticket: VoiceInviteTicket) {
+        if !self.is_current(machine, session) || !ticket.identifies(session)
+            || !self.pending.get(&ticket.peer).is_some_and(|p| p.ticket == ticket) {
+            return;
+        }
+        let matches = machine.matches_invite(ticket);
+        self.pending.remove(&ticket.peer);
+        if matches {
+            self.remember_retired(ticket.voice_chat);
+            let actions = machine.retire_invite(session, ticket);
+            // Removing an invite only changes ringing. The generic actions()
+            // path clears room_lease whenever no call exists, including the
+            // still-pinned lease of a real JoinRoom click about to be reduced.
+            // Do not run call effects for a local invitation retirement.
+            debug_assert!(actions.iter().all(|a| matches!(a, Action::Ring(false))));
+            if actions.contains(&Action::Ring(false)) { self.stop_ring(); }
+        } else if self.voice_chat != Some(ticket.voice_chat) {
+            // A stale actor-side row may be retired without projecting a
+            // terminal event onto a newer call or invitation.
+            self.remember_retired(ticket.voice_chat);
+        }
     }
 
     fn drop_invite(&mut self, machine: &mut Machine, session: VoiceSessionScope, from: SteamId) {
-        if let Some(ticket) = self.pending.get(&from).copied()
-            && self.current_invite(machine, session, ticket)
-        {
-            self.pending.remove(&from);
-            self.remember_retired(ticket.voice_chat);
-            let actions = machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: ticket.voice_chat }));
-            self.actions(actions, machine);
+        if let Some(ticket) = self.pending.get(&from).map(|p| p.ticket) {
+            self.retire_invite(machine, session, ticket);
         }
     }
 
@@ -3688,6 +3755,7 @@ impl Runner {
     }
 
     fn op(&mut self, machine: &mut Machine, session: VoiceSessionScope, op: VoiceOp) {
+        self.expire_invites(machine, tokio::time::Instant::now());
         let busy = machine.call_scope().is_some();
         let mut picked_up = None;
         let op = match op {
@@ -3717,6 +3785,13 @@ impl Runner {
                     return;
                 };
                 self.drop_other_invites(machine, session, None);
+                // Local ring teardown must not replace or clear the original
+                // room lease. Recheck that exact witness after the teardown.
+                if !self.allows_room(group, room) {
+                    self.room_lease = None;
+                    (self.sink)(Event::VoiceRejected("Voice room membership changed; confirm again.".into()));
+                    return;
+                }
                 if let Ok(mut history) = ROOM_MOVE_HISTORY.lock() {
                     self.visits.begin(&mut history, session.account, group, room);
                 } else {
@@ -3731,6 +3806,9 @@ impl Runner {
                 }
                 // Only the original live invitation can authorize removal of
                 // any other pending invite or the ensuing AnswerCall.
+                // One actor turn: commit admission before any collateral invite
+                // retirement. A rejected stale click must not drop a fresh caller.
+                if !self.current_invite(machine, session, ticket) { return; }
                 self.drop_other_invites(machine, session, Some(ticket.peer));
                 picked_up = Some(ticket.voice_chat);
                 self.pending.remove(&ticket.peer);
@@ -3804,7 +3882,16 @@ impl Runner {
         }
     }
 
+    #[cfg(test)]
     fn notice(&mut self, machine: &mut Machine, session: VoiceSessionScope, notice: Wire) {
+        let now = tokio::time::Instant::now();
+        self.notice_at(machine, session, notice, now, now);
+    }
+
+    fn notice_at(&mut self, machine: &mut Machine, session: VoiceSessionScope, notice: Wire,
+        received: tokio::time::Instant, now: tokio::time::Instant) {
+        if !self.is_current(machine, session) { return; }
+        self.expire_invites(machine, now);
         let call = machine.call_scope();
         let notice = match notice {
             Wire::Remote {
@@ -3846,16 +3933,16 @@ impl Runner {
                 ) {
                     return;
                 }
+                // A delayed mailbox delivery must never mint a new five-minute invite.
+                if now >= received + RING_TIMEOUT {
+                    self.remember_retired(voice_chat);
+                    return;
+                }
                 let actions = machine.handle_session(session, Input::Notice(Notice::CallRequested { from, voice_chat }));
                 let Some(ticket) = machine.invitation(from).filter(|ticket| ticket.voice_chat == voice_chat) else {
                     return;
                 };
-                self.pending.insert(from, ticket);
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(RING_TIMEOUT).await;
-                    let _ = tx.send(Msg::ExpireInvite(ticket));
-                });
+                self.pending.insert(from, PendingInvite::new(ticket, received));
                 self.actions(actions, machine);
                 return;
             }
@@ -4134,16 +4221,16 @@ impl Runner {
     }
 }
 
-fn invite_matches(machine: &Machine, pending: &BTreeMap<SteamId, VoiceInviteTicket>,
+fn invite_matches(machine: &Machine, pending: &BTreeMap<SteamId, PendingInvite>,
     session: VoiceSessionScope, ticket: VoiceInviteTicket) -> bool {
-    ticket.identifies(session) && pending.get(&ticket.peer) == Some(&ticket)
+    ticket.identifies(session) && pending.get(&ticket.peer).is_some_and(|p| p.ticket == ticket)
         && machine.matches_invite(ticket)
 }
 
 fn eligible_invite(
     me: SteamId,
     busy: bool,
-    pending: &BTreeMap<SteamId, VoiceInviteTicket>,
+    pending: &BTreeMap<SteamId, PendingInvite>,
     retired: &RetiredChats,
     from: SteamId,
     voice_chat: u64,
@@ -4154,7 +4241,7 @@ fn eligible_invite(
         && voice_chat != 0
         && pending.len() < MAX_INVITES
         && !pending.contains_key(&from)
-        && !pending.values().any(|ticket| ticket.voice_chat == voice_chat)
+        && !pending.values().any(|p| p.ticket.voice_chat == voice_chat)
         && !retired.contains(&voice_chat)
 }
 
@@ -4169,9 +4256,10 @@ async fn run(
     let mut runner = Runner::new(tx, sink, epoch, capture);
     loop {
         let due = runner.status.due().into_iter().chain(runner.duplex.due())
-            .chain(runner.monitor_handoff_due()).min();
-        // One actor-owned deadline, not one spawned timer per status
-        // toggle. Give already queued state/revocation messages priority.
+            .chain(runner.monitor_handoff_due()).chain(runner.invite_due()).min();
+        // Actor-owned deadlines for status, duplex, handoff and admitted invites.
+        // Queued revocations retain priority; expiry is also checked before
+        // every consumed message, rather than queued behind that message.
         let msg = tokio::select! {
             biased;
             msg = rx.recv() => msg,
@@ -4185,6 +4273,12 @@ async fn run(
             }
         };
         let Some(msg) = msg else { break; };
+        // Even a continuously ready mailbox must not starve the deadline.
+        // Retire before consuming any queued UI gesture or wire retry.
+        if runner.expire_invites(&mut machine, tokio::time::Instant::now()) {
+            // A stale Op branch may continue early; publish retirement first.
+            runner.publish(&mut machine);
+        }
         match msg {
             Msg::Connection(conn, scope) => {
                 if runner.epoch.load(Ordering::Acquire) != scope.epoch
@@ -4286,9 +4380,9 @@ async fn run(
                     runner.op(&mut machine, call.session, op);
                 }
             }
-            Msg::Notice(scope, notice) if runner.is_current(&machine, scope) => {
+            Msg::Notice(scope, notice, received) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
-                runner.notice(&mut machine, scope, notice);
+                runner.notice_at(&mut machine, scope, notice, received, tokio::time::Instant::now());
             }
             Msg::MemberReadback(ticket, setup, verified) => {
                 runner.end_unauthorized_room(&mut machine);
@@ -4344,9 +4438,6 @@ async fn run(
                 }) {
                     runner.op(&mut machine, scope, VoiceOp::Leave);
                 }
-            }
-            Msg::ExpireInvite(ticket) if runner.current_invite(&machine, ticket.session, ticket) => {
-                runner.drop_invite(&mut machine, ticket.session, ticket.peer);
             }
             Msg::SetupTimeout(call) if runner.is_current(&machine, call.session) => {
                 if runner.transport.as_ref().is_some_and(|t| {
@@ -5658,7 +5749,7 @@ mod tests {
             // actual ringtone or transport; subsequent actor transitions are real.
             machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: chat + 1, from: peer }));
             let new_ticket = machine.invitation(peer).unwrap();
-            runner.pending.insert(peer, new_ticket);
+            runner.pending.insert(peer, PendingInvite::new(new_ticket, tokio::time::Instant::now()));
             runner.friend_opened(&mut machine, old, FriendOpen::Answer(chat), FriendResult::Opened(chat));
             runner.deliver(&mut machine, old, Input::RingTimeout);
             runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat }));
@@ -6648,7 +6739,9 @@ mod tests {
         let mut retired = RetiredChats::default();
         retired.remember(88);
         assert!(eligible_invite(1, false, &pending, &retired, 2, 44));
-        pending.insert(2, VoiceInviteTicket { session: VoiceSessionScope { account: 1, epoch: 1 }, peer: 2, voice_chat: 44, generation: 1 });
+        pending.insert(2, PendingInvite::new(VoiceInviteTicket {
+            session: VoiceSessionScope { account: 1, epoch: 1 }, peer: 2, voice_chat: 44, generation: 1,
+        }, tokio::time::Instant::now()));
         assert!(!eligible_invite(1, false, &pending, &retired, 2, 45));
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 44));
         assert!(!eligible_invite(1, true, &pending, &retired, 3, 55));
@@ -6676,6 +6769,132 @@ mod tests {
         assert!(fresh.admits_receipt(55));
     }
 
+    // Synthetic reducer/actor fixtures: no actual connection, ringtone, audio
+    // worker or timer. Seed the already-admitted ticket and its exact deadline.
+    fn m28k_seed_invite(runner: &mut Runner, machine: &mut Machine, session: VoiceSessionScope,
+        peer: SteamId, chat: u64, expires: tokio::time::Instant) -> VoiceInviteTicket {
+        let _ = machine.handle_session(session, Input::Notice(Notice::CallRequested { from: peer, voice_chat: chat }));
+        let ticket = machine.invitation(peer).unwrap();
+        runner.pending.insert(peer, PendingInvite { ticket, expires });
+        ticket
+    }
+
+    #[test]
+    fn m28k_invite_deadline_precedes_queued_accept_decline_and_wire_replay() {
+        for decline in [false, true] {
+            let session = VoiceSessionScope { account: 1, epoch: 7 };
+            let mut machine = Machine::new(1, VoiceSettings::default());
+            machine.bind_session(session);
+            let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
+            let deadline = tokio::time::Instant::now();
+            let expired = m28k_seed_invite(&mut runner, &mut machine, session, 2, 44, deadline);
+            let other = m28k_seed_invite(&mut runner, &mut machine, session, 3, 45, deadline + RING_TIMEOUT);
+            assert_eq!(runner.invite_due(), Some(deadline));
+            assert!(runner.current_invite_at(&machine, session, expired, deadline - Duration::from_millis(1)));
+            assert!(!runner.current_invite_at(&machine, session, expired, deadline));
+
+            // No timer wake is needed for this exact actor op to reject a
+            // stale click. No AnswerCall, new scope or collateral removal.
+            runner.op(&mut machine, session, if decline { VoiceOp::Decline(expired) } else { VoiceOp::Accept(expired) });
+            assert!(machine.call_scope().is_none() && !machine.microphone_authorized());
+            assert!(machine.invitation(2).is_none());
+            assert_eq!(machine.invitation(3), Some(other));
+            assert!(runner.retired.contains(&44));
+            assert!(rx.try_recv().is_err());
+            runner.notice_at(&mut machine, session,
+                Wire::Call(Notice::CallRequested { from: 2, voice_chat: 44 }), deadline, deadline);
+            assert!(machine.invitation(2).is_none());
+            let replacement = m28k_seed_invite(&mut runner, &mut machine, session, 2, 46, deadline + RING_TIMEOUT);
+            runner.retire_invite(&mut machine, session, expired);
+            runner.notice_at(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: 44 }), deadline, deadline);
+            assert_eq!(machine.invitation(2), Some(replacement));
+            assert!(!runner.current_invite_at(&machine, session, expired, deadline));
+            assert_eq!(runner.invite_due(), Some(deadline + RING_TIMEOUT));
+            assert!(runner.expire_invites(&mut machine, deadline + RING_TIMEOUT));
+            runner.publish(&mut machine); // no invitation or call remains
+            assert!(machine.state().incoming_tickets.is_empty());
+            assert!(runner.pending.is_empty() && runner.invite_due().is_none());
+            assert!(runner.retired.contains(&45) && runner.retired.contains(&46));
+            assert!(rx.try_recv().is_err());
+            assert!(!seen.lock().unwrap().iter().any(|e| matches!(e, Event::VoiceScope(Some(_)))));
+        }
+    }
+
+    #[test]
+    fn m28k_retiring_invites_preserves_only_pinned_room_lease_and_failed_join_stays_muted() {
+        for expired in [false, true] {
+            let session = VoiceSessionScope { account: 1, epoch: 9 };
+            let mut machine = Machine::new(session.account, VoiceSettings::default());
+            machine.bind_session(session);
+            let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+            let now = tokio::time::Instant::now();
+            let incoming = m28k_seed_invite(&mut runner, &mut machine, session, 2, 52,
+                if expired { now } else { now + RING_TIMEOUT });
+            // The actual JoinRoom mailbox sets this exact registry lease
+            // immediately before Runner::op. No CallScope exists yet.
+            let groups = w52_room_permission(&mut runner);
+            let lease = groups.voice_room_lease(3, 4).unwrap();
+            let ticket = VoiceRoomTicket { session, group: 3, room: 4, lease };
+            if expired { assert!(runner.expire_invites(&mut machine, now)); }
+            else { runner.drop_other_invites(&mut machine, session, None); }
+            assert!(runner.allows_room(3, 4));
+            assert_eq!(runner.room_lease, Some((3, 4, lease)));
+            assert!(machine.state().incoming_tickets.is_empty());
+            assert!(runner.retired.contains(&incoming.voice_chat));
+            // Pure reducer setup, real absent-CM Join settlement. No
+            // Action::Connect is executed, so no device or network is opened.
+            assert_eq!(machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 })), [Action::Connect]);
+            let call = machine.call_scope().unwrap();
+            let (delivery, receipt) = RoomJoinDelivery::new(ticket);
+            runner.preparing_join = Some((call, delivery.bind(call).unwrap()));
+            w52_room_await_join(&mut machine, call);
+            runner.start_room_join(call);
+            let Ok(Msg::RoomJoinSettled(origin, result, delivery)) = rx.try_recv() else { panic!("synthetic Join receipt") };
+            assert_eq!(origin, call);
+            assert_eq!(result, RoomJoinResult::NotSent);
+            runner.room_join_settled(&mut machine, origin, result, delivery);
+            assert_eq!(receipt.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(call))));
+            assert!(machine.call_scope().is_none() && machine.muted() && !machine.microphone_authorized());
+            assert!(runner.room_lease.is_none() && runner.capture_ticket.is_none());
+            runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::MediaBack));
+            runner.deliver(&mut machine, call, Input::Reply(Reply::Reported(Ok(()))));
+            assert!(machine.call_scope().is_none() && !machine.microphone_authorized());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn m28k_delayed_ingress_never_refreshes_deadline_and_failed_fresh_answer_stays_retired() {
+        let session = VoiceSessionScope { account: 1, epoch: 8 };
+        let mut machine = Machine::new(1, VoiceSettings::default());
+        machine.bind_session(session);
+        let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+        let at = tokio::time::Instant::now();
+        let expired = || Wire::Call(Notice::CallRequested { from: 2, voice_chat: 50 });
+        runner.notice_at(&mut machine, session, expired(), at, at + RING_TIMEOUT);
+        runner.notice_at(&mut machine, session, expired(), at + RING_TIMEOUT, at + RING_TIMEOUT);
+        assert!(runner.retired.contains(&50));
+        assert!(machine.state().incoming_tickets.is_empty() && runner.pending.is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let fresh = m28k_seed_invite(&mut runner, &mut machine, session, 2, 51, at + RING_TIMEOUT);
+        runner.op(&mut machine, session, VoiceOp::Accept(fresh));
+        let call = machine.call_scope().unwrap();
+        assert!(machine.muted() && !machine.microphone_authorized());
+        let Ok(Msg::FriendOpened(origin, FriendOpen::Answer(chat), result)) = rx.try_recv() else {
+            panic!("expected the synthetic absent-transport answer result");
+        };
+        assert_eq!(origin, call);
+        assert_eq!(chat, 51);
+        assert!(matches!(result, FriendResult::NotSent));
+        runner.friend_opened(&mut machine, origin, FriendOpen::Answer(chat), result);
+        assert!(machine.call_scope().is_none() && !machine.microphone_authorized());
+        assert!(runner.retired.contains(&51));
+        runner.notice_at(&mut machine, session, Wire::Call(Notice::CallRequested {from: 2, voice_chat: 51}), at, at);
+        assert!(machine.state().incoming_tickets.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn ui_w18_actor_pending_and_machine_must_match_before_invite_side_effects() {
         let session = VoiceSessionScope { account: 1, epoch: 1 };
@@ -6688,9 +6907,10 @@ mod tests {
         let a = incoming(&mut machine, 44);
         machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 44 }));
         let b = incoming(&mut machine, 45);
-        let pending = BTreeMap::from([(2, b)]);
+        let now = tokio::time::Instant::now();
+        let pending = BTreeMap::from([(2, PendingInvite::new(b, now))]);
         assert!(!invite_matches(&machine, &pending, session, a));
-        assert!(!invite_matches(&machine, &BTreeMap::from([(2, a)]), session, b));
+        assert!(!invite_matches(&machine, &BTreeMap::from([(2, PendingInvite::new(a, now))]), session, b));
         assert!(!invite_matches(&machine, &pending, session, VoiceInviteTicket { generation: a.generation, ..b }));
         assert!(!invite_matches(&machine, &pending, VoiceSessionScope { epoch: 2, ..session }, b));
         assert!(invite_matches(&machine, &pending, session, b));
