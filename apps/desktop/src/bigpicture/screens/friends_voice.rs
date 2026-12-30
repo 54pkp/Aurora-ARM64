@@ -8068,7 +8068,7 @@ mod tests {
         let visit = 11;
         let origin = leave_row_id(scope, visit);
         let surface = VoiceSurface { view, visit, session: Some(session), call: Some(scope),
-            call_presentation: Some((CallPhase::Ringing, false)), review: None };
+            call_presentation: Some((CallPhase::Ringing, false)), review: None, room_lease: None };
         let paint = w26_paint();
         let mut previous = VoiceGate::new(None, surface, 20, true, false);
         previous.observe(origin.with((t!("Cancel"), None::<&str>)), paint, &[], false);
