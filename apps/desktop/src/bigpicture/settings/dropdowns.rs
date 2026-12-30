@@ -1175,8 +1175,7 @@ pub(super) struct ListedDropdown {
 // Its footer/Back and outside scrim already own dismissal; an extra Cancel
 // row would be a fictional focus target among the real compatibility tools.
 fn compatibility_tool_listbox(origin: &ListedChoiceOrigin) -> bool {
-    origin.section == COMPATIBILITY
-        && origin.row == Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"))
+    option_sheet::compatibility_tool(origin.section, origin.row)
 }
 
 fn game_cap_menu(origin:&ListedChoiceOrigin) -> bool {
@@ -1752,7 +1751,10 @@ fn w51_listed_picker_geometry_detects_independent_text_contrast_and_dpr() {
 #[test]
 fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact_source() {
     use egui::{Event, Modifiers, PointerButton};
-    for (section, key) in [(COMPATIBILITY,"compat-tool"), (AUDIO,"audio-output-device"),
+    for (section, key) in [
+        #[cfg(target_os = "linux")]
+        (COMPATIBILITY,"compat-tool"),
+        (AUDIO,"audio-output-device"),
         (AUDIO,"audio-input-source"),(DOWNLOADS,"dl-region"),
         (ACCESSIBILITY,"disp-acc-colorblind"),(ACCESSIBILITY,"disp-reader-language"),
         (NOTIFICATIONS,"notif-toast-corner")] {
@@ -1802,7 +1804,11 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
         // The compatibility list has no invented Cancel option; its real
         // last row must be reachable and its existing Escape/Back closes with
         // no write. Other measured sheets retain their explicit Cancel row.
-        if section == COMPATIBILITY {
+        #[cfg(target_os = "linux")]
+        let compatibility = section == COMPATIBILITY;
+        #[cfg(not(target_os = "linux"))]
+        let compatibility = false;
+        if compatibility {
             assert_eq!(draw(&mut sheet,short,false,Some(Dir::Down),false,true,vec![]).0,None);
             let sheet_id = row.with(("listed-options", section, sheet.opened.as_ref().unwrap().1));
             assert_eq!(sheet.focus.current, Some(sheet_id.with(11usize)));
@@ -1820,6 +1826,9 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
     }
 }
 
+// Exercises the actual Compatibility root, which exists only on Linux.
+// The shared reflow fixture above still runs all real common rows elsewhere.
+#[cfg(target_os = "linux")]
 #[test]
 fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and_returns_exact_source() {
     use crate::bigpicture::Press;
@@ -1932,6 +1941,23 @@ fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and
         assert!(!bp.settings.listed_dropdown.is_open());
         assert_eq!(bp.focus.current, Some(source));
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn w52_nonlinux_system_origin_never_has_compatibility_listbox_semantics() {
+    let step = keyed_menu_step([("1".to_owned(), "Fixture".to_owned())], Some(0),
+        |_,_,_,_| panic!("fixture must never write settings"));
+    let origin = ListedChoiceOrigin { section: SYSTEM,
+        row: Id::unique(("bp-set-row", SYSTEM, "compat-tool")),
+        title: "Synthetic stale compatibility row".into(), value: "Fixture".into(),
+        options: step.menu.unwrap() };
+    assert!(!option_sheet::applies(origin.section, origin.row));
+    assert!(!compatibility_tool_listbox(&origin));
+    let common = ListedChoiceOrigin { section: AUDIO,
+        row: Id::unique(("bp-set-row", AUDIO, "audio-output-device")), ..origin };
+    assert!(option_sheet::applies(common.section, common.row));
+    assert!(!compatibility_tool_listbox(&common));
 }
 
 #[test]

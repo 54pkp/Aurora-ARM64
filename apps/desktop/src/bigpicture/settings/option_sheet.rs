@@ -1,11 +1,21 @@
 //! The explicitly evidenced native Settings option-list family. Keep the
 //! stable row scope here, independent of localized title, user data and value.
-use super::{ACCESSIBILITY, AUDIO, COMPATIBILITY, DISPLAY, DOWNLOADS, NOTIFICATIONS};
+use super::{ACCESSIBILITY, AUDIO, DISPLAY, DOWNLOADS, NOTIFICATIONS};
+#[cfg(target_os = "linux")]
+use super::COMPATIBILITY;
 use egui::{Id, Rect};
 
+// Compatibility is a real Linux-only page. On the other platforms the
+// same numeric rail position is SYSTEM, not a native compatibility source.
+pub(super) fn compatibility_tool(section: usize, row: Id) -> bool {
+    #[cfg(target_os = "linux")]
+    { section == COMPATIBILITY && row == Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool")) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (section, row); false }
+}
+
 pub(super) fn applies(section: usize, row: Id) -> bool {
-    [
-        (COMPATIBILITY, "compat-tool"),
+    compatibility_tool(section, row) || [
         (AUDIO, "audio-output-device"),
         (AUDIO, "audio-input-source"),
         (DOWNLOADS, "dl-region"),
@@ -26,10 +36,11 @@ pub(super) fn css_unit(view: Rect, scale: f32, pixels_per_point: f32) -> f32 {
 mod tests {
     use super::*;
 
-    // The six original rows must retain their exact admission contract.
+    // All original rows on this platform retain their exact admission contract.
     #[test]
     fn w52_settings_option_sheet_only_six_exact_section_row_ids() {
         for (section, key) in [
+            #[cfg(target_os = "linux")]
             (COMPATIBILITY, "compat-tool"),
             (AUDIO, "audio-output-device"),
             (AUDIO, "audio-input-source"),
@@ -43,11 +54,36 @@ mod tests {
             assert!(!applies(section, Id::unique(key)));
         }
         for (section, key) in [
-            (COMPATIBILITY, "compat-show-all"), (AUDIO, "audio-mic-volume"),
+            #[cfg(target_os = "linux")]
+            (COMPATIBILITY, "compat-show-all"),
+            (AUDIO, "audio-mic-volume"),
             (DOWNLOADS, "dl-speed"), (ACCESSIBILITY, "disp-acc-text-scale"),
             (super::super::GENERAL, "gen-lang"), (super::super::DISPLAY, "disp-resolution"),
         ] {
             assert!(!applies(section, Id::unique(("bp-set-row", section, key))));
+        }
+    }
+
+    #[test]
+    fn w52_compatibility_option_sheet_does_not_alias_system_on_any_platform() {
+        let system = super::super::SYSTEM;
+        let stale = Id::unique(("bp-set-row", system, "compat-tool"));
+        assert!(!compatibility_tool(system, stale));
+        assert!(!applies(system, stale));
+        #[cfg(target_os = "linux")]
+        {
+            assert_ne!(COMPATIBILITY, system);
+            let real = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+            assert!(compatibility_tool(COMPATIBILITY, real));
+            assert!(applies(COMPATIBILITY, real));
+            assert!(!compatibility_tool(system, real));
+            assert!(!compatibility_tool(COMPATIBILITY, stale));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No synthetic compatibility section: this is the real System
+            // route on Windows, at the former Linux-only rail position.
+            assert_eq!(system, 9);
         }
     }
 
