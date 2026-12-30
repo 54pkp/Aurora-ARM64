@@ -44,6 +44,7 @@ pub(super) struct ReturnFocus {
 pub(super) struct Navigation {
     parent: Option<ReturnFocus>,
     visit: Option<(u64,u64)>,
+    opened_at: Option<std::time::Instant>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     connected_origin: Option<super::system::WifiDetailsOrigin>,
 }
@@ -75,6 +76,7 @@ impl Navigation {
             scroll: finite_scroll(scroll),
             scroll_target: finite_scroll(scroll_target),
         });
+        self.opened_at = Some(std::time::Instant::now());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.connected_origin = None; }
         true
@@ -111,13 +113,20 @@ impl Navigation {
         self.visit==Some(visit)
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn opened_at(&self) -> Option<std::time::Instant> {
+        self.opened_at
+    }
+
     pub(super) fn back(&mut self) -> Option<ReturnFocus> {
+        self.opened_at = None;
         self.parent.take()
     }
 
     pub(super) fn clear(&mut self) {
         self.parent = None;
         self.visit = None;
+        self.opened_at = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.connected_origin = None; }
     }
@@ -396,8 +405,16 @@ fn project_with_device(input: &CachedNetwork<'_>, device: Option<&str>) -> [Read
     project_with_family(input, device, None)
 }
 
+#[cfg(test)]
 fn project_with_family(
     input: &CachedNetwork<'_>, device: Option<&str>, ipv6: Option<CachedIpv6<'_>>,
+) -> [Readout; 6] {
+    project_with_dns_report(input, device, ipv6, false)
+}
+
+fn project_with_dns_report(
+    input: &CachedNetwork<'_>, device: Option<&str>, ipv6: Option<CachedIpv6<'_>>,
+    no_dns_reported: bool,
 ) -> [Readout; 6] {
     let status = match input.link {
         Link::Connected => t!("Connected"),
@@ -440,7 +457,11 @@ fn project_with_family(
                 t!("Unknown"),t!("Wi-Fi operation pending")].contains(value)).unwrap_or(status)
     };
     let label = connected_reachability(input, label, ipv6);
-    let dns = routes.and_then(|routes| wifi_dns_text(routes.dns, device));
+    let dns = routes.and_then(|routes| {
+        wifi_dns_text(routes.dns, device).or_else(|| {
+            (no_dns_reported && routes.dns.is_empty()).then(|| t!("Not reported").to_owned())
+        })
+    });
     [
         readout("status", t!("Wi-Fi status"), Some(label.as_ref())),
         readout("ssid", "SSID", ssid),
@@ -982,7 +1003,7 @@ pub(super) fn draw_with_ipv6(
 ) -> BodyResult {
     draw_with_default_routes(
         ui, focus, clip, span, start_y, scale, active, place,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, None, None,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, None, None, false,
     )
 }
 
@@ -1006,7 +1027,7 @@ pub(super) fn draw_with_default_route_interfaces(
 ) -> BodyResult {
     draw_with_default_routes(ui, focus, clip, span, start_y, scale, active, place, snapshot,
         ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates,
-        default_interfaces.map(|families| families.map(|interface| (interface, false))))
+        default_interfaces.map(|families| families.map(|interface| (interface, false))), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1025,6 +1046,7 @@ pub(super) fn draw_with_default_routes(
     wifi_rate_kbps: Option<u64>,
     wifi_directional_rates: Option<WifiLinkRates>,
     default_routes: Option<DefaultRouteDetails<&str>>,
+    no_wifi_dns_reported: bool,
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
@@ -1051,7 +1073,9 @@ pub(super) fn draw_with_default_routes(
     let mut y = first.bottom();
     let mut focused_readout = None;
     let mut readout_scroll = None;
-    let [status, ssid, ipv4, gateway, dns, clock] = project_with_family(snapshot, ipv6.and_then(|sample| sample.device), ipv6);
+    let [status, ssid, ipv4, gateway, dns, clock] = project_with_dns_report(
+        snapshot, ipv6.and_then(|sample| sample.device), ipv6, no_wifi_dns_reported,
+    );
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     let wifi_owner = current_routes(snapshot).and(ipv6).and_then(|sample| sample.device);
     let wired_owner = ethernet.filter(|sample| ethernet_has_link(sample.status))
@@ -1912,7 +1936,7 @@ mod tests {
                                 focus.begin(ui, None, false);
                                 let origin = pane.top() - offset;
                                 let body = draw_with_default_routes(ui, &mut focus, pane, pane.x_range(),
-                                    origin, scale, true, Place::Page, &wifi, Some(inet6), None, None, None, Some(routes));
+                                    origin, scale, true, Place::Page, &wifi, Some(inet6), None, None, None, Some(routes), false);
                                 assert_eq!(body.action, None);
                                 row = focus.focused().expect("real details row registered").0;
                                 extent = body.next_y - origin;

@@ -119,6 +119,7 @@ pub(crate) struct RootWifiReadout<'a> {
     pub(crate) ipv4: Option<&'a str>,
     pub(crate) gateway: Option<&'a str>,
     pub(crate) dns: Vec<&'a str>,
+    pub(crate) no_dns_reported: bool,
     ipv6: Option<String>,
     gateway6: Option<String>,
     device: Option<&'a str>,
@@ -226,7 +227,9 @@ impl RootWifiReadout<'_> {
                 IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip.to_string()),
                 _ => None,
             }).collect();
-            let dns = if dns.is_empty() { unknown.to_owned() } else { dns.join(", ") };
+            let dns = if dns.is_empty() {
+                if self.no_dns_reported { i18n::t!("Not reported") } else { unknown }.to_owned()
+            } else { dns.join(", ") };
             if self.ipv6.is_some() || self.gateway6.is_some() {
                 let ipv6 = self.ipv6.as_deref().unwrap_or(unknown);
                 let gateway6 = self.gateway6.as_deref().unwrap_or(unknown);
@@ -423,6 +426,7 @@ fn project_readback<'a>(
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
         dns,
+        no_dns_reported: details.is_some_and(|raw| raw.dns_report_complete && raw.dns.is_empty()),
         ipv6: None,
         gateway6: None,
         device: details.map(|data| data.device.as_str()),

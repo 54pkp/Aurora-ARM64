@@ -416,6 +416,8 @@ pub(crate) struct WifiConnectionDetail {
     pub(crate) ip4_address: String,
     pub(crate) gateway: String,
     pub(crate) dns: Vec<String>,
+    // Set only along the scoped read path, never by legacy list consumers.
+    pub(crate) dns_report_complete: bool,
     /// Only the scoped worker may populate this. The legacy nmcli parser,
     /// profile/picker paths, and test defaults never supply directional rates.
     pub(crate) directional_link_rates: Option<WifiLinkRates>,
@@ -623,6 +625,7 @@ impl WifiRouteWitness {
         old.ip4_address == current.ip4_address
             && old.gateway == current.gateway
             && old.dns == current.dns
+            && (!old.dns.is_empty() || old.dns_report_complete == current.dns_report_complete)
             && group.ipv6 == closing.ipv6
     }
 
@@ -648,7 +651,19 @@ impl WifiRouteWitness {
         if self.ip6.is_none() || !self.default6 {
             ipv6.gateway = None;
         }
-        bound_scoped_dns(&mut detail.dns, [self.ip4.is_some(), self.ip6.is_some()]);
+        let configured = [self.ip4.is_some(), self.ip6.is_some()];
+        // Empty DNS is informative only for a complete, identified lease.
+        // An otherwise partial family remains unknown rather than proving
+        // that the connection reported no resolvers.
+        detail.dns_report_complete &= self.ap.is_some()
+            && configured.into_iter().any(|present| present)
+            && (!configured[0] || ipv4_host_rank(&detail.ip4_address).is_some())
+            && (!configured[1] || ipv6.address.is_some());
+        // An out-of-scope resolver cannot be shown and must not turn
+        // into positive proof of an empty list after family filtering.
+        detail.dns_report_complete &= detail.dns.iter()
+            .all(|server| configured[server.contains(':') as usize]);
+        bound_scoped_dns(&mut detail.dns, configured);
         ScopedWifiReadback {
             network: WifiNetworkDetails { detail, proxy },
             ap: self.ap.as_ref().and(ap),
@@ -669,6 +684,36 @@ pub(super) struct WifiLinkIdentity {
     pub(super) activation_path: String,
 }
 
+#[cfg(test)]
+pub(crate) fn bracketed_wifi_dns_fixture(
+    opening_dns: &str, closing_dns: &str, connectivity: u8,
+) -> Option<ScopedWifiReadback> {
+    // Use the production parser, AP/config witness, lease equality and
+    // reachability classification. No command/probe or network dependency.
+    const LEASE: &str = concat!(
+        "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+        "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/7\n",
+        "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/2\n",
+        "IP4.ADDRESS[1]:192.0.2.27/24\nIP4.GATEWAY:192.0.2.1\n",
+        "IP6.ADDRESS[1]:2001:db8::1/64\n",
+    );
+    let witness = WifiRouteWitness {
+        ap: Some("/org/freedesktop/NetworkManager/AccessPoint/5".to_owned()),
+        ip4: Some("/org/freedesktop/NetworkManager/IP4Config/8".to_owned()),
+        ip6: Some("/org/freedesktop/NetworkManager/IP6Config/9".to_owned()),
+        default4: true,
+        default6: false,
+        connectivity: [Some(connectivity), Some(connectivity)],
+    };
+    let (owner, detail, ipv6) = scoped_wifi_lease(&format!("{LEASE}{opening_dns}"))?;
+    let (closing_owner, closing_detail, closing_ipv6) = scoped_wifi_lease(&format!("{LEASE}{closing_dns}"))?;
+    if owner != closing_owner { return None; }
+    let mut group = witness.finish(detail, ipv6, HttpProxyState::Unknown,
+        Some(WifiBroadcast { ssid: "synthetic-same-ssid".into(), signal: Some(65) }));
+    group.reachability = witness.stable_reachability(&witness, &group.network.detail, &group.ipv6);
+    witness.same_lease_payload(&group, closing_detail, closing_ipv6).then_some(group)
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn nm_object_path(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(|id| {
@@ -687,7 +732,7 @@ pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
 pub(super) fn scoped_wifi_lease(
     raw: &str,
 ) -> Option<(WifiLinkIdentity, WifiConnectionDetail, WifiIpv6Readback)> {
-    let sample = select_nmcli_wifi(raw).ok()?;
+    let mut sample = select_nmcli_wifi(raw).ok()?;
     if sample.identity_changed
         || sample.duplicate_device
         || sample.competing_transition
@@ -704,6 +749,11 @@ pub(super) fn scoped_wifi_lease(
         device_path: sample.device_path,
         activation_path: sample.activation_path,
     };
+    // A malformed family is not a proved empty resolver list. Keep usable
+    // literals from the other family and never classify a lookup from this.
+    let invalid = sample.dns_invalid;
+    sample.detail.dns.retain(|value| !invalid[value.contains(':') as usize]);
+    sample.detail.dns_report_complete = !invalid.into_iter().any(|bad| bad);
     Some((identity, sample.detail, sample.ipv6))
 }
 
@@ -1619,6 +1669,7 @@ struct NmcliDeviceSample {
     kind: String,
     state: Option<u32>,
     connectivity: [Option<u8>; 2],
+    dns_invalid: [bool; 2],
     device_path: String,
     activation_path: String,
     identity_changed: bool,
@@ -1638,6 +1689,7 @@ impl NmcliDeviceSample {
         self.detail.dns.clear();
         self.ipv6 = WifiIpv6Readback::default();
         self.connectivity = [None; 2];
+        self.dns_invalid = [false; 2];
     }
 
     fn is_wifi(&self) -> bool {
@@ -1741,6 +1793,11 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
         Some(address)
     }
 
+    fn dns_field(key: &str) -> Option<(usize, &'static str)> {
+        ["IP4.DNS", "IP6.DNS"].into_iter().enumerate()
+            .find(|&(_, field)| key.starts_with(field))
+    }
+
     let mut row = NmcliDeviceSample::default();
     let mut latest = std::collections::BTreeMap::new();
     for line in raw.lines().map(str::trim) {
@@ -1750,6 +1807,9 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
         }
         let fields = unescape_nmcli_terse_fields(line);
         if fields.len() < 2 {
+            if let Some((family, _)) = dns_field(line) {
+                row.dns_invalid[family] = true;
+            }
             continue;
         }
         let key = fields[0].trim();
@@ -1840,15 +1900,20 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
             "IP6.GATEWAY" => {
                 row.ipv6.gateway = ipv6(value, &row.detail.device);
             }
-            _ if row.detail.dns.len() < 16 => {
-                let v4 = indexed(key, "IP4.DNS");
-                let v6 = indexed(key, "IP6.DNS");
-                let ip = if v4 {
-                    value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| !ip.is_unspecified())
-                        .map(std::net::IpAddr::V4)
+            _ => {
+                let Some((family, field)) = dns_field(key) else { continue };
+                if key == field && matches!(value, "" | "--") {
+                    continue;
+                }
+                let v6 = family == 1;
+                let ip = if !indexed(key, field) {
+                    None
                 } else if v6 {
                     ipv6(value, &row.detail.device).map(std::net::IpAddr::V6)
-                } else { None };
+                } else {
+                    value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| !ip.is_unspecified())
+                        .map(std::net::IpAddr::V4)
+                };
                 if let Some(ip) = ip {
                     let server = ip.to_string();
                     // Reserve independent capacity while the family proofs
@@ -1858,9 +1923,10 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
                     {
                         row.detail.dns.push(server);
                     }
+                } else {
+                    row.dns_invalid[family] = true;
                 }
             }
-            _ => {}
         }
     }
     finish(&mut row, &mut latest);
