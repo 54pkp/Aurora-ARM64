@@ -337,6 +337,64 @@ impl RetryTracker {
     }
 }
 
+// One retained tracker per owner/epoch/app, not one per path: moving A
+// -> B -> A must not resurrect A's retired retry cooldown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RetryScope<V> {
+    selected: Option<PathBuf>,
+    target: Option<PathBuf>,
+    volume: Option<V>,
+}
+
+#[derive(Clone, Debug)]
+struct ScopedRetryTracker<V> {
+    scope: RetryScope<V>,
+    frame: u64,
+    revision: u64,
+    tracker: RetryTracker,
+}
+
+impl<V: Eq> ScopedRetryTracker<V> {
+    fn sample(previous: Option<Self>, scope: RetryScope<V>, frame: u64, revision: u64,
+        owner: model::SteamId, lifecycle: TransferLifecycle, failure: Option<FailureKind>, now: f64) -> Self {
+        let mut tracker = previous.filter(|old| old.scope == scope && frame >= old.frame
+            && (frame <= old.frame.saturating_add(1) || revision == old.revision))
+            .map_or_else(RetryTracker::default, |old| old.tracker);
+        tracker.observe(owner, lifecycle, failure, now);
+        Self { scope, frame, revision, tracker }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_retry_tracker_target_mount_and_unobserved_job_do_not_reuse_old_cooldown() {
+    let scope = |name: &str, volume| RetryScope {
+        selected: None, target: Some(PathBuf::from(name)), volume: Some(volume),
+    };
+    let step = |previous, name, volume, frame, revision, lifecycle, now|
+        ScopedRetryTracker::sample(previous, scope(name, volume), frame, revision, 1,
+            lifecycle, Some(FailureKind::TransientNetwork), now);
+    let a = step(None, "fixture-a", 1, 1, 1, TransferLifecycle::Failed, 0.0);
+    let b = step(Some(a), "fixture-a", 1, 2, 2, TransferLifecycle::Active, 1.0);
+    let a = step(Some(b), "fixture-a", 1, 3, 3, TransferLifecycle::Failed, 2.0);
+    assert_eq!(a.tracker.attempts, 2);
+    let b = step(Some(a), "fixture-b", 1, 4, 4, TransferLifecycle::Failed, 3.0);
+    assert_eq!(b.tracker.attempts, 1);
+    let a = step(Some(b), "fixture-a", 1, 5, 5, TransferLifecycle::Failed, 4.0);
+    assert_eq!(a.tracker.attempts, 1);
+    let active = step(Some(a), "fixture-a", 1, 6, 6, TransferLifecycle::Active, 5.0);
+    let failed = step(Some(active), "fixture-a", 1, 7, 7, TransferLifecycle::Failed, 6.0);
+    assert_eq!(failed.tracker.attempts, 2);
+    let replaced = step(Some(failed), "fixture-a", 2, 8, 8, TransferLifecycle::Failed, 7.0);
+    assert_eq!(replaced.tracker.attempts, 1);
+    let same = step(Some(replaced), "fixture-a", 2, 20, 8, TransferLifecycle::Failed, 8.0);
+    assert_eq!(same.tracker.attempts, 1);
+    assert_eq!(same.tracker.cooldown_until, Some(7.0 + backoff_seconds(FailureKind::TransientNetwork, 1).unwrap() as f64));
+    let unseen = step(Some(same), "fixture-a", 2, 24, 10, TransferLifecycle::Failed, 9.0);
+    assert_eq!(unseen.tracker.attempts, 1);
+    assert_eq!(unseen.tracker.cooldown_until, Some(9.0 + backoff_seconds(FailureKind::TransientNetwork, 1).unwrap() as f64));
+}
+
 fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
     !online && (failed || unhealthy)
 }
@@ -505,15 +563,35 @@ pub(super) fn show(
     let failed = settled_failure(observed, queued || held, worker);
     let failure_kind = failed.map(|d| classify_failure(d.error.as_deref()));
 
+    let volume = path.and_then(|game| local::odin_storage::scanned_library(&game.library).ok());
+    let selected = path.map(|game| game.install_dir.clone());
+    let target = observed.and_then(|status| status.install_dir.clone()).or_else(|| selected.clone());
+    // A fresh-install error also owns an exact target; use only its matching
+    // discovery root, never infer a different mounted volume or probe live.
+    let target_volume = volume.clone().or_else(|| {
+        let parent = target.as_deref()?.parent()?;
+        let library = f.app.local.libraries.iter().find(|root|
+            root.join("steamapps/common") == parent)?;
+        local::odin_storage::scanned_library(library).ok()
+    });
+    let input_volume = target_volume.clone();
+    let scope = RetryScope { selected, target, volume: target_volume };
     let tracker_key = Id::unique((
         "bp-manage-retry-tracker", st.steam_id, st.launch_epoch, id,
-        path.map(|game| (&game.library, &game.install_dir)),
     ));
-    let tracker = ui.ctx().data_mut(|data| {
-        let mut state = data.get_temp::<RetryTracker>(tracker_key).unwrap_or_default();
-        state.observe(st.steam_id, lifecycle, failure_kind, f.now);
-        data.insert_temp(tracker_key, state);
-        state
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let revision = st.download_consent_revision();
+    let primary_tracker_sample = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let tracker = ctx.data_mut(|data| {
+        type Scoped = ScopedRetryTracker<local::odin_storage::LibraryId>;
+        let state = Scoped::sample(data.get_temp::<Scoped>(tracker_key), scope, frame, revision,
+            st.steam_id, lifecycle, failure_kind, f.now);
+        let tracker = state.tracker;
+        if primary_tracker_sample {
+            data.insert_temp(tracker_key, state);
+        }
+        tracker
     });
 
     if lifecycle == TransferLifecycle::Cancelled {
@@ -614,7 +692,6 @@ pub(super) fn show(
     };
     // The retry path is not a mount identity. An Update row must be
     // associated with the exact scanned volume before it can accept input.
-    let volume = path.and_then(|game| local::odin_storage::scanned_library(&game.library).ok());
     let action = if action == Choice::Update && volume.is_none() {
         Choice::CheckLocation
     } else {
@@ -639,17 +716,10 @@ pub(super) fn show(
         }
         Choice::Update => {
             let Some(g) = path else { return false };
-            *y = paint::wrapped(
-                ui.painter(),
-                pos2(left, *y),
-                &g.install_dir.display().to_string(),
-                w::font(18.0 * s),
-                c_text,
-                width,
-                usize::MAX,
-            )
-            .bottom()
-                + 10.0 * s;
+            let text = g.install_dir.display().to_string();
+            let galley = super::progress::transfer_status_galley(ui.painter(), &text, w::font(18.0 * s), width);
+            *y = paint::line_galley(ui.painter(), pos2(left, *y), egui::Align2::LEFT_TOP,
+                &text, galley, c_text).bottom() + 10.0 * s;
             t!("Update this installation with current settings")
         }
     };
@@ -690,21 +760,42 @@ pub(super) fn show(
     let frame = ctx.cumulative_frame_nr();
     let visible = rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect);
     let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
-    let (key, shown) = ctx.data_mut(|data| {
+    let (key, shown, prior_focus) = ctx.data_mut(|data| {
         type Readback = RetryInput<Option<local::odin_storage::LibraryId>>;
         let previous = data.get_temp::<Readback>(stamp_key);
-        let first = retry_input_first(previous.as_ref(), row, rect, &volume, frame);
+        let first = retry_input_first(previous.as_ref(), row, rect, &input_volume, frame);
         // A held pointer/touch release cannot migrate across a new ID after
         // a frame gap, storage replacement or geometry change.
         let key = row.with(first);
+        let prior_focus = data.get_temp::<Id>(focus_key);
         if primary && visible {
-            data.insert_temp(stamp_key, RetryInput { row, rect, volume: volume.clone(), frame, first });
+            data.insert_temp(stamp_key, RetryInput { row, rect, volume: input_volume.clone(), frame, first });
             data.insert_temp(focus_key, key);
         } else if primary {
             data.remove::<Readback>(stamp_key);
         }
-        (key, frame > first)
+        (key, frame > first, prior_focus)
     });
+    if primary && ui.is_enabled() && prior_focus.is_some_and(|prior|
+        prior != key && bp.focus.current == Some(prior))
+        && super::super::handoff::focused(ctx) && bp.page() == Page::GameManage(id)
+        && !bp.launch_dialog && !bp.manage.confirm_uninstall && bp.menu.is_none()
+        && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+    {
+        // Preserve controller focus when the old retry row is retired, but
+        // never replay its old A/touch on the replacement target or rectangle.
+        bp.preferred = Some(key);
+        bp.focus.redirect_direction(key);
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        if !visible {
+            // Remember the focus destination even before it is visible. Its
+            // separate input stamp remains absent until a whole painted row.
+            ctx.data_mut(|data| data.insert_temp(focus_key, key));
+            ui.scroll_to_rect(rect, None);
+        }
+        ctx.request_repaint();
+    }
     let hit = super::steam_or_aurora_row(
         bp,
         ui,
