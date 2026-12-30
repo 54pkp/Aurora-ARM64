@@ -24,6 +24,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::{self, Dir, Focus, Place, Scroller};
 use super::super::input::Press;
 use super::super::screens::with_library;
+use super::super::system::display_ergonomics::ViewScalePreference;
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
 pub(crate) use super::super::paint::GlyphFamily as SteamGlyphFamily;
@@ -2442,13 +2443,13 @@ fn paint_gear_header_scrim(p: &egui::Painter, screen: Rect, body: Rect, extent: 
 
 pub(crate) fn paint_launcher_detail_gear_header(
     bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
-    state: &GameGearMenuState,
+    state: &GameGearMenuState, mode: Option<ViewScalePreference>,
 ) {
     let launcher = bp.is_steam_skin() && !bp.in_game();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if launcher { qa_tool_properties::gear_visit(bp, ui, state.app_id, state.opened_at); }
     paint_launcher_detail_gear_header_if_eligible(
-        bp, ui, screen, scale, now, state, launcher,
+        bp, ui, screen, scale, now, state, launcher, mode,
     );
 }
 
@@ -2460,12 +2461,11 @@ fn qa84_gear_backdrop_key() -> Id {
 fn paint_qa84_detail_gear_backdrop(
     ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId,
 ) -> bool {
-    paint_qa84_detail_gear_backdrop_scoped(ui, drawer, scale, extent, app, false, None)
+    paint_qa84_detail_gear_backdrop_scoped(ui, drawer, scale, extent, app, false)
 }
 
 fn paint_qa84_detail_gear_backdrop_scoped(
     ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId, standard_text_scale: bool,
-    auto_root: Option<f32>,
 ) -> bool {
     let viewport = ui.max_rect();
     let p = ui.painter();
@@ -2486,7 +2486,7 @@ fn paint_qa84_detail_gear_backdrop_scoped(
     super::modal_backdrop_gl::paint_dialog_backdrop(p, viewport, scale, extent);
     // The backdrop and actual rows consume this exact same-pass scale;
     // never infer Auto from the incoming (possibly capped) page scale.
-    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale, auto_root);
+    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale, scale);
     ui.ctx().data_mut(|d| d.insert_temp(qa84_gear_backdrop_key(), Some(stamp)));
     true
 }
@@ -2496,39 +2496,41 @@ fn take_qa84_detail_gear_backdrop(ui: &Ui, drawer: Rect, app: AppId) -> bool {
     take_qa84_detail_gear_backdrop_scoped(ui, drawer, app).is_some()
 }
 
-fn take_qa84_detail_gear_backdrop_scoped(ui: &Ui, drawer: Rect, app: AppId) -> Option<(bool, Option<f32>)> {
+fn take_qa84_detail_gear_backdrop_scoped(ui: &Ui, drawer: Rect, app: AppId) -> Option<(bool, f32)> {
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx()
-        .data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect, bool, Option<f32>)>>(qa84_gear_backdrop_key()).flatten())
-        .and_then(|(stamped_pass, stamped_app, stamped_drawer, standard_text, auto_root)| {
+        .data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect, bool, f32)>>(qa84_gear_backdrop_key()).flatten())
+        .and_then(|(stamped_pass, stamped_app, stamped_drawer, standard_text, scale)| {
             (stamped_pass == pass && stamped_app == app && stamped_drawer == drawer)
-                .then_some((standard_text, auto_root))
+                .then_some((standard_text, scale))
         })
 }
 
 fn paint_launcher_detail_gear_header_if_eligible(
     bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
-    state: &GameGearMenuState, steam_launcher: bool,
+    state: &GameGearMenuState, steam_launcher: bool, mode: Option<ViewScalePreference>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let acc = bp.settings.ensure_accessibility_loaded();
     let high_contrast = acc.high_contrast;
     let standard_text_scale = acc.ui_text_scale_pct == 100;
-    // Absent mode can only resolve to Manual, never guessed Auto.
-    let auto = super::super::system::display_ergonomics::view_scale_preference(acc, 1.0)
-        .is_some_and(|mode| mode.is_auto());
+    let standard = steam_launcher && standard_text_scale && !high_contrast;
+    let auto = mode.is_some_and(ViewScalePreference::is_auto);
     let root = super::detail_body_paint::standard_auto_root_scale(
         ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(),
-        steam_launcher && standard_text_scale && !high_contrast, auto,
+        standard, auto,
         super::chrome::root_launcher_geometry_scale(ui.ctx()),
     );
-    let backdrop_scale = root.unwrap_or_else(|| super::detail_body_paint::detail_reference_scale(
-        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
+    // Decide whether this is a wide launcher surface independently of manual
+    // magnification: crossing 480 CSS px must not drop the full-screen scrim.
+    let room_scale = root.unwrap_or_else(|| properties_reference_scale(
+        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard,
     ));
+    let backdrop_scale = if use_panel_css_reference(standard, mode) { room_scale } else { s };
     if !steam_launcher
         || !primitives::rect_is_finite(screen)
-        || screen.width() < 760.0 * backdrop_scale
-        || screen.height() < 480.0 * backdrop_scale
+        || screen.width() < 760.0 * room_scale
+        || screen.height() < 480.0 * room_scale
         || bp.menu.is_some()
         || bp.quick_access.is_some()
         || bp.library_filter_drawer.is_some()
@@ -2545,7 +2547,7 @@ fn paint_launcher_detail_gear_header_if_eligible(
     let body = gear_menu_bounds(screen, backdrop_scale);
     if body.height() >= 152.0 * backdrop_scale
         && paint_qa84_detail_gear_backdrop_scoped(
-            ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale, root,
+            ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale,
         )
     {
         return;
@@ -2654,19 +2656,11 @@ pub(crate) fn draw_gear_menu(
     state.bound_owner = Some(model.steam_account);
 
     let backdrop_stamp = take_qa84_detail_gear_backdrop_scoped(ui, screen, state.app_id);
-    // When opened from Detail Gear at standard 100% text scale, lock to the
-    // single 1.42x SteamOS CSS scale (280x48 CSS -> 398x68px) instead of
-    // inheriting user_scale=1.3 double-inflation.
+    // Draw and interact at the exact scale of this pass's Detail scrim. Reapplying
+    // the Auto calibration here silently shrinks a committed Manual menu.
     let detail_eligible = model.detail_gear && !model.is_soundtrack;
-    let root = backdrop_stamp.and_then(|(standard, root)|
-        (detail_eligible && standard).then_some(root).flatten());
-    let s = root.unwrap_or_else(|| super::detail_body_paint::detail_reference_scale(
-        ui.max_rect(),
-        screen,
-        frame_s,
-        ui.ctx().pixels_per_point(),
-        detail_eligible && backdrop_stamp.is_some_and(|(standard, _)| standard),
-    ));
+    let s = backdrop_stamp.filter(|(standard, _)| detail_eligible && *standard)
+        .map_or(frame_s, |(_, painted_scale)| painted_scale);
 
     if (model.is_soundtrack && state.view != GearMenuView::Root)
         || (state.view == GearMenuView::RemoveFromCollection && !can_open_remove_collections(model))
@@ -3349,10 +3343,16 @@ fn properties_reference_scale(
     )
 }
 
+/// Manual is already represented in the incoming frame. An unknown mode retains
+/// the legacy reference fallback; only a positive Auto match can claim a ROOT stamp.
+fn use_panel_css_reference(standard: bool, mode: Option<ViewScalePreference>) -> bool {
+    standard && !matches!(mode, Some(ViewScalePreference::Manual(_)))
+}
+
 pub(crate) fn launcher_detail_panel_scale(
-    view: Rect, scale: f32, ppp: f32, on_launcher: bool,
+    view: Rect, scale: f32, ppp: f32, on_launcher: bool, mode: Option<ViewScalePreference>,
 ) -> f32 {
-    detail_panel_reference_scale(view, scale, ppp, on_launcher)
+    detail_panel_reference_scale(view, scale, ppp, use_panel_css_reference(on_launcher, mode))
 }
 
 fn properties_auto_root_scale(ui: &Ui, view: Rect, standard: bool, auto: bool) -> Option<f32> {
@@ -3367,6 +3367,19 @@ fn properties_auto_root_scale(ui: &Ui, view: Rect, standard: bool, auto: bool) -
         .is_some_and(|reserved| reserved > 0.0))
 }
 
+fn properties_frame_scale(
+    ui: &Ui, view: Rect, frame: f32, standard: bool, root_eligible: bool,
+    mode: Option<ViewScalePreference>,
+) -> (f32, Option<f32>) {
+    // A soundtrack or an unrelated cover keeps the pre-existing scale fallback.
+    let page_mode = mode.filter(|_| root_eligible);
+    let root = properties_auto_root_scale(ui, view, root_eligible, page_mode.is_some_and(ViewScalePreference::is_auto));
+    let scale = root.unwrap_or_else(|| properties_reference_scale(
+        ui.ctx().content_rect(), view, frame, ui.ctx().pixels_per_point(), use_panel_css_reference(standard, page_mode),
+    ));
+    (scale, root)
+}
+
 fn properties_header_allows_substrate(steam_launcher: bool, inherited: bool, interface: Option<bool>) -> bool {
     if steam_launcher { interface == Some(false) } else { !inherited }
 }
@@ -3375,7 +3388,7 @@ fn properties_header_allows_substrate(steam_launcher: bool, inherited: bool, int
 /// predicate used by top chrome. A covered route cannot expose the rail
 /// through a safety modal, and the FPS palette is not an interface preference.
 pub(crate) fn properties_header_panel_scale(
-    bp: &mut BigPicture, ui: &Ui, view: Rect, s: f32,
+    bp: &mut BigPicture, ui: &Ui, view: Rect, s: f32, legacy_view: f32,
 ) -> Option<f32> {
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let inherited = if steam_launcher { false } else {
@@ -3384,14 +3397,9 @@ pub(crate) fn properties_header_panel_scale(
     let interface = chrome::launcher_detail_high_contrast(bp, ui, steam_launcher);
     let acc = bp.settings.ensure_accessibility_loaded();
     let standard_props = steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast;
-    let auto = super::super::system::display_ergonomics::view_scale_preference(acc, 1.0)
-        .is_some_and(|mode| mode.is_auto());
-    properties_header_allows_substrate(steam_launcher, inherited, interface).then(|| {
-        properties_auto_root_scale(ui, view, standard_props, auto).unwrap_or_else(||
-            properties_reference_scale(
-                ui.ctx().content_rect(), view, s, ui.ctx().pixels_per_point(), standard_props,
-            ))
-    })
+    let mode = super::super::system::display_ergonomics::view_scale_preference(acc, legacy_view);
+    properties_header_allows_substrate(steam_launcher, inherited, interface)
+        .then(|| properties_frame_scale(ui, view, s, standard_props, standard_props, mode).0)
 }
 
 /// Pure 2-column geometry for the Game Properties Multi-Tab Modal (`PagedSettingsDialog`).
@@ -8291,23 +8299,21 @@ fn draw_properties_inner(
         || bp.page() != Page::GameManage(id) || f.app.state.properties_quota_read_status(id, quota_visit).is_none() {
         f.app.state.retire_properties_quota();
     }
-    let (standard_props, auto) = {
+    let (standard_props, mode) = {
         let acc = bp.settings.ensure_accessibility_loaded();
         (steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast,
-            super::super::system::display_ergonomics::view_scale_preference(acc, f.app.prefs.bigpicture_scale)
-                .is_some_and(|mode| mode.is_auto()))
+            super::super::system::display_ergonomics::view_scale_preference(acc, f.app.prefs.bigpicture_scale))
     };
     let soundtrack = crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id);
     // Local property sheets share their parent scale; independent covers
     // (especially OSK / game / PIN / QAM) keep their original fallback.
-    let root = properties_auto_root_scale(ui, f.view,
+    let (s, root) = properties_frame_scale(ui, f.view, frame_s, standard_props,
         standard_props && !soundtrack && bp.menu.is_none() && bp.quick_access.is_none()
             && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
             && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.shortcut_picker.is_none(),
-        auto);
-    let s = root.unwrap_or_else(|| properties_reference_scale(screen, f.view, frame_s, ppp, standard_props));
+        mode);
     bp.bg_want = Some(id);
     let reveal_key = Id::unique(("general-fold-reveal", id));
     ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(reveal_key));
@@ -13371,6 +13377,115 @@ mod tests {
 
 
     #[test]
+    fn w52_manual_gear_painted_scrim_and_touch_target_restore_manage_on_back() {
+        use crate::bigpicture::system::accessibility::AccessibilityConfig;
+        for ppp in [1.0, 1.42, 2.0] {
+            for factor in [1.0, 1.5] {
+                let mode = Some(ViewScalePreference::Manual(factor));
+                let frame = 1.38 * factor / ppp;
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+                let drawer = Rect::from_min_max(screen.min, screen.max - vec2(0.0, 42.0 * frame));
+                let mut bp = BigPicture::default();
+                bp.settings.set_accessibility_for_test(AccessibilityConfig::default());
+                let mut model = sample_game_gear_model(false, true);
+                model.detail_gear = true;
+                model.title = "Long localized game title ".repeat(12);
+                let manage = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+                let mut state = w29_gear_fixture(&model, GearMenuView::Root, "manage");
+                let mut now = 1.0;
+                let mut render = |state: &mut GameGearMenuState, events: Vec<egui::Event>| {
+                    now += 0.1;
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut manage_hit = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let s = launcher_detail_panel_scale(drawer, frame, ppp, true, mode);
+                        // A mixed/stale Auto stamp cannot reinterpret a committed Manual frame.
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen,
+                            Some(ViewScalePreference::Auto { restore: 1.3 }), frame);
+                        paint_launcher_detail_gear_header_if_eligible(&mut bp, ui, drawer, s, now, state, true, mode);
+                        assert_eq!(draw_gear_menu(state, ui, drawer, s, now, 0.0, &model), (None, false));
+                        manage_hit = ui.ctx().read_response(manage).map(|r| r.interact_rect);
+                        assert!(take_qa84_detail_gear_backdrop_scoped(ui, drawer, model.app_id).is_none());
+                    });
+                    out.textures_delta.clear();
+                    assert_eq!(out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+                        if r.rect == screen && r.fill == Color32::from_black_alpha(217))).count(), 1);
+                    manage_hit
+                };
+                let _ = render(&mut state, vec![]);
+                let row = render(&mut state, vec![]).expect("visible Manage hit target");
+                assert_eq!(state.input_guard.observed.iter().find(|w| w.id == manage).map(|w| w.rect), Some(row));
+                assert!((row.width() - 280.0 * frame).abs() < 0.5);
+                assert!((row.height() - (48.0 * frame).max(paint::MIN_HIT_TARGET_PX)).abs() < 0.5);
+                assert!(drawer.contains_rect(row));
+                // Tap inside the painted trailing edge, beyond the old capped 150% face.
+                let pos = row.right_center() - vec2(3.0, 0.0);
+                let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1), phase, pos, force: None };
+                let button = |pressed| egui::Event::PointerButton { pos, pressed,
+                    button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                let _ = render(&mut state, vec![egui::Event::PointerMoved(pos), touch(egui::TouchPhase::Start), button(true)]);
+                let _ = render(&mut state, vec![touch(egui::TouchPhase::End), button(false)]);
+                assert_eq!(state.view, GearMenuView::Manage);
+                assert!(!state.take_accepted_confirm());
+                assert!(!state.handle_press(Press::B, 2.0));
+                assert_eq!(state.view, GearMenuView::Root);
+                assert_eq!(state.focus.current, Some(manage));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_manual_properties_header_seam_and_scrolled_tail_match_painted_rail() {
+        for ppp in [1.0, 1.42, 2.0] {
+            for factor in [1.0, 1.5] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+                let frame = 1.38 * factor / ppp;
+                let body = Rect::from_min_max(pos2(0.0, 40.0 * frame), screen.max - vec2(0.0, 41.5 * frame));
+                let mode = Some(ViewScalePreference::Manual(factor));
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let (s, root) = properties_frame_scale(ui, body, frame, true, true, mode);
+                    assert_eq!((s, root), (frame, None));
+                    let unknown = properties_frame_scale(ui, body, frame, true, true, None);
+                    assert!((unknown.0 - frame.min(1.42 / ppp)).abs() < 0.001 && unknown.1.is_none());
+                    assert_eq!(properties_frame_scale(ui, body, frame, true, false, mode), unknown);
+                    assert_eq!(properties_frame_scale(ui, body, frame, false, false, None), (frame, None));
+                    let layout = compute_properties_layout(body, s);
+                    let band = Rect::from_min_max(screen.min, pos2(screen.right(), body.top()));
+                    paint_properties_header_backdrop(ui.painter(), band, s);
+                    assert!(ui.ctx().graphics(|g| g.get(ui.layer_id()).unwrap().all_entries().any(|sh|
+                        matches!(&sh.shape, egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_NAV_BG
+                            && (r.rect.right() - layout.nav_rect.right()).abs() < 0.01
+                            && r.rect.bottom() == body.top()))));
+                    let profile = RailProfile::for_view(screen.size().into(), body.size().into(), s, ppp, Some(false));
+                    assert_eq!(profile, RailProfile::OdinWide);
+                    let tail = GamePropertiesTab::Customization;
+                    let mut focus = Focus::default();
+                    focus.current = Some(tail.id());
+                    focus.begin(ui, None, true);
+                    assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (17, &"Long game title ".repeat(18)),
+                        GamePropertiesTab::General, &GamePropertiesTab::ALL, false, (s, frame), profile),
+                        Some(tail));
+                    let hit = ui.ctx().read_response(tail.id()).expect("revealed tail tab").interact_rect;
+                    assert!(layout.nav_rect.contains_rect(hit));
+                    assert!((hit.height() - (42.0 * frame).max(paint::MIN_HIT_TARGET_PX / ppp)).abs() < 0.01);
+                    assert!(!hit.contains(hit.right_center() + vec2(1.0, 0.0)));
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn w52_detail_gear_auto_root_stamp_raises_actual_138_row_and_is_one_shot() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         let ctx=egui::Context::default();
@@ -13389,7 +13504,7 @@ mod tests {
             let root=super::super::detail_body_paint::standard_auto_root_scale(
                 screen,drawer,ui.ctx().pixels_per_point(),true,true,
                 super::super::chrome::root_launcher_geometry_scale(ui.ctx())).unwrap();
-            assert!(paint_qa84_detail_gear_backdrop_scoped(ui,drawer,root,1.0,model.app_id,true,Some(root)));
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui,drawer,root,1.0,model.app_id,true));
             assert_eq!(draw_gear_menu(&mut state,ui,drawer,1.38,1.0,0.0,&model),(None,false));
             let row=ui.ctx().read_response(manage).expect("native Manage row").interact_rect;
             assert!((row.width()-397.6).abs()<0.5 && (row.height()-68.16).abs()<0.5);
@@ -13419,7 +13534,7 @@ mod tests {
         let manage_id = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
         state.focus.current = Some(manage_id);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true, None));
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
             assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
             let r = ui.ctx().read_response(manage_id).unwrap().interact_rect;
             assert!((r.width() - 280.0 * 1.42).abs() < 0.5, "got w={}", r.width());
@@ -13438,7 +13553,7 @@ mod tests {
         //    and locks both parent & child to 1.42x geometry.
         state.push_submenu(GearMenuView::Manage, manage_id);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true, None));
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
             assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
             let hide = ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0)).unwrap().interact_rect;
             assert!((hide.width() - 280.0 * 1.42).abs() < 0.5);
