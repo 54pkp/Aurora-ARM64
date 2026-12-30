@@ -577,7 +577,7 @@ impl Runtime {
             attempt.player.as_ref().is_some_and(playback::Movie::has_presented_frame))
         {
             // The hard playback cap is not evidence that the source failed.
-            self.finish(true)
+            self.finish(false)
         } else {
             self.finish_failed_source(now)
         }
@@ -1276,5 +1276,89 @@ mod tests {
         assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0,None).is_some());
         assert!(!choice_still_owned(&[changed_app],&ticket.choice));
         assert!(!choice_still_owned(&[item.clone(),item],&ticket.choice));
+    }
+
+    #[test]
+    fn m29e_preview_play_cap_b_cancel_and_app_switch_hide_exit_cleanly() {
+        let ctx = Context::default();
+        let at = Instant::now();
+        let scope = Scope { owner: 12, epoch: 4 };
+        let prefs = Prefs { owner: 12, id: 9, shuffle: false, resume: true };
+        let choice = Choice { id: 17, app_id: 10, url: "synthetic.fixture.webm".into() };
+        let make_preview = |player| Attempt {
+            scope,
+            cause: Cause::Preview(choice.id),
+            prefs,
+            at,
+            requested: false,
+            retiring: false,
+            preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame: 1 }),
+            selected: Some(choice.clone()),
+            player: Some(player),
+        };
+
+        // 1. A preview that already presented frames hitting PLAY_LIMIT completes
+        // cleanly without a bogus failure toast or automatic-source cooldown.
+        let mut played = Runtime {
+            active: Some(make_preview(playback::Movie::synthetic(true))),
+            ..Default::default()
+        };
+        assert_eq!(played.finish_if_due(false, at + PLAY_LIMIT), Some(FrameResult::Completed));
+        assert!(played.active.is_none());
+        assert!(played.failed_source.is_none());
+        assert!(played.legacy_intro());
+
+        // 2. An unpainted preview hitting LOAD_LIMIT still reports PreviewFailed
+        // without poisoning automatic launch/wake cooldown.
+        let mut load_timed_out = Runtime {
+            active: Some(make_preview(playback::Movie::synthetic(false))),
+            ..Default::default()
+        };
+        assert_eq!(load_timed_out.finish_if_due(false, at + LOAD_LIMIT), Some(FrameResult::PreviewFailed));
+        assert!(load_timed_out.failed_source.is_none());
+        assert!(load_timed_out.legacy_intro());
+
+        // 3. B cancel during preview drops the live probe immediately, never
+        // hands off Guide, and never records a source failure.
+        let (pending_player, probe_tx) = playback::Movie::pending_fixture();
+        let mut b_cancel = Runtime { active: Some(make_preview(pending_player)), ..Default::default() };
+        let presses = [(Press::Guide, false), (Press::B, false)];
+        assert_eq!(b_cancel.guide_handoff(&presses, true, true), None);
+        let skip = route_cover_presses(&presses, |_| panic!("not a volume press"));
+        assert!(skip);
+        assert_eq!(b_cancel.finish_if_due(skip, at), Some(FrameResult::Completed));
+        assert!(probe_tx.try_send(true).is_err());
+        assert!(b_cancel.failed_source.is_none());
+        assert!(b_cancel.legacy_intro());
+
+        // 4. App switch (hide) retires an active preview, drops its probe, clears
+        // queued next-frame preview ticket and return key fence, without
+        // suppressing legacy intro or erasing a confirmed wake ticket.
+        let (hide_player, hide_probe_tx) = playback::Movie::pending_fixture();
+        let mut hidden = Runtime::default();
+        hidden.gate.last_safe = Some(scope);
+        hidden.confirmed_wake();
+        hidden.active = Some(make_preview(hide_player));
+        let escape_down = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        ctx.run_ui(egui::RawInput { events: vec![escape_down], focused: true, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            assert!(enqueue_preview(ctx, scope, 8, choice.clone(), prefs));
+            hidden.preview_return = PreviewReturn::capture(ctx, scope, 8);
+            assert!(hidden.preview_return.is_some());
+            hidden.hide(ctx);
+            assert!(hidden.active.is_none());
+            assert!(hidden.preview_return.is_none());
+            assert!(ctx.data(|d| d.get_temp::<Preview>(preview_key())).is_none());
+        }).textures_delta.clear();
+        assert!(hide_probe_tx.try_send(true).is_err());
+        assert!(hidden.failed_source.is_none());
+        assert!(hidden.legacy_intro());
+        assert!(hidden.gate.take_wake(scope));
     }
 }
