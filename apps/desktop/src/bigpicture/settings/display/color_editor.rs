@@ -23,16 +23,7 @@ impl Control {
     fn steppable(self) -> bool { self.rail() || self == Self::Preset }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Visit {
-    owner: model::SteamId,
-    launch: u64,
-    connection: Option<u64>,
-    epochs: (u64, u64),
-    page: u64,
-    page_since: u64,
-    viewport: egui::ViewportId,
-}
+type Visit = DisplayColorVisit;
 
 fn scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Visit> {
     (bp.page() == Page::Settings && bp.is_steam_skin() && !bp.in_game()
@@ -598,7 +589,6 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
 #[path="../../../odin_sway/color/tuning.rs"]
 mod hdr_math;
 
-const HDR_DISCLOSURE: &str = "disp-hdr-tuning-preview";
 const HDR_STD: [usize; 4] = [8, 2, 4, 0];
 const HDR_SOFT: [usize; 4] = [6, 2, 4, 7];
 const HDR_COUNTS: [usize; 4] = [17, 7, 7, 21];
@@ -606,17 +596,12 @@ const HDR_KNOTS: [[u8; 3]; 8] = [
     [0,0,0], [4,4,4], [8,8,8], [12,12,12], [16,16,16], [16,3,1], [2,14,5], [7,4,16],
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HdrDraft {
-    visit: Visit, wake: u64, revision: u64, open: bool, steps: [usize; 4],
-}
-
 #[derive(Clone, Copy, Debug)]
 enum HdrAction { Toggle, Preset(usize), Parameter(usize, usize), Reset }
 
 impl HdrDraft {
     fn initial(visit: Visit, wake: u64) -> Self {
-        Self {visit, wake, revision: 0, open: false, steps: HDR_STD}
+        Self {visit, wake, generation: 0, revision: 0, open: false, steps: HDR_STD}
     }
     fn next(self, action: HdrAction) -> Option<Self> {
         let mut n = self;
@@ -639,33 +624,45 @@ impl HdrDraft {
     }
 }
 
-fn hdr_draft_id(ctx: &egui::Context) -> Id {
-    Id::unique(("native-g22-preview-only", ctx.viewport_id()))
-}
-fn hdr_draft(ctx: &egui::Context, visit: Visit, wake: u64) -> HdrDraft {
-    let id = hdr_draft_id(ctx);
-    ctx.data_mut(|d| {
-        match d.get_temp::<HdrDraft>(id) {
-            Some(s) if s.visit == visit && s.wake == wake => s,
-            Some(_) => {
-                d.remove::<HdrDraft>(id);
-                HdrDraft::initial(visit, wake)
-            }
-            None => HdrDraft::initial(visit, wake),
+fn hdr_draft(settings: &mut SettingsState, visit: Visit, wake: u64) -> HdrDraft {
+    if let Some(draft) = settings.hdr_preview_draft {
+        if draft.visit == visit && draft.wake == wake
+            && draft.generation == settings.hdr_preview_generation
+        {
+            return draft;
         }
-    })
+        // Identity or wake loss retires the prior gesture, even on an ABA.
+        settings.retire_hdr_preview();
+    }
+    let initial = HdrDraft {
+        generation: settings.hdr_preview_generation,
+        ..HdrDraft::initial(visit, wake)
+    };
+    settings.hdr_preview_draft = Some(initial);
+    initial
+}
+
+// Real local action sink: no Frame, broker, Action queue or persisted setting
+// is available here. The caller separately authenticates the painted scope.
+fn apply_hdr_preview(bp: &mut BigPicture, painted: HdrDraft, action: HdrAction) -> bool {
+    if painted.generation == u64::MAX
+        || painted.generation != bp.settings.hdr_preview_generation
+        || bp.settings.hdr_preview_draft != Some(painted)
+    {
+        return false;
+    }
+    let Some(next) = painted.next(action) else { return false; };
+    bp.settings.hdr_preview_draft = Some(next);
+    if matches!(action, HdrAction::Toggle) { focus_night_action(bp, HDR_DISCLOSURE); }
+    true
 }
 fn hdr_change(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, painted: HdrDraft, action: HdrAction) {
     if Some(painted.visit) != scope(bp, f, ctx) || current_wake_epoch() != painted.wake
         || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
         || settings_dropdown_closed_this_frame(bp, ctx) || ctx.current_pass_index() != 0
         || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
-        || hdr_draft(ctx, painted.visit, painted.wake) != painted { return; }
-    let Some(next) = painted.next(action) else { return; };
-    let id = hdr_draft_id(ctx);
-    ctx.data_mut(|d| d.insert_temp(id, next));
-    if matches!(action, HdrAction::Toggle) { focus_night_action(bp, HDR_DISCLOSURE); }
-    ctx.request_repaint();
+        || hdr_draft(&mut bp.settings, painted.visit, painted.wake) != painted { return; }
+    if apply_hdr_preview(bp, painted, action) { ctx.request_repaint(); }
 }
 
 fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
@@ -678,10 +675,10 @@ fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
     Row::StorageBar { label: label.into(), detail: note.into(), segments }
 }
 
-pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context) {
+pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
     let Some(visit) = scope(bp, f, ctx) else { return; };
-    let shown = hdr_draft(ctx, visit, current_wake_epoch());
-    hdr_rows(rows, shown, !f.app.demo && !f.app.exiting);
+    let shown = hdr_draft(&mut bp.settings, visit, current_wake_epoch());
+    hdr_rows(rows, shown, !f.app.demo && !f.app.exiting && shown.generation != u64::MAX);
 }
 
 fn hdr_rows(rows: &mut Vec<Row>, shown: HdrDraft, controls_enabled: bool) {
@@ -799,21 +796,105 @@ mod hdr_preview_tests {
 
     #[test]
     fn hdr_preview_drafts_do_not_cross_visits_or_wakes() {
-        let ctx = egui::Context::default();
         let a = HdrDraft::initial(visit(), 22).next(HdrAction::Toggle).unwrap()
-            .next(HdrAction::Preset(1)).unwrap();
-        let id = hdr_draft_id(&ctx);
-        ctx.data_mut(|d| d.insert_temp(id, a));
-        assert_eq!(hdr_draft(&ctx, a.visit, a.wake), a);
-        for next in [Visit {page:99,..a.visit}, Visit {launch:99,..a.visit},
-                     Visit {epochs:(99,99),..a.visit}, Visit {connection:Some(99),..a.visit}] {
-            ctx.data_mut(|d| d.insert_temp(id, a));
-            assert!(!hdr_draft(&ctx, next, 22).open);
-            assert!(!hdr_draft(&ctx, a.visit, 22).open);
+            .next(HdrAction::Preset(1)).unwrap().next(HdrAction::Parameter(0, 12)).unwrap();
+        for (next, wake) in [
+            (Visit {page:99,..a.visit}, 22), (Visit {page_since:99,..a.visit}, 22),
+            (Visit {launch:99,..a.visit}, 22), (Visit {epochs:(99,99),..a.visit}, 22),
+            (Visit {connection:Some(99),..a.visit}, 22), (a.visit, 23),
+        ] {
+            let mut bp = BigPicture::default();
+            bp.settings.hdr_preview_draft = Some(a);
+            assert_eq!(hdr_draft(&mut bp.settings, a.visit, a.wake), a);
+            let changed = hdr_draft(&mut bp.settings, next, wake);
+            assert!(!changed.open);
+            assert_eq!(changed.steps, HDR_STD);
+            let returned = hdr_draft(&mut bp.settings, a.visit, 22);
+            assert!(!returned.open);
+            assert_eq!(returned.steps, HDR_STD);
+            assert_ne!(returned.generation, a.generation);
+            assert!(!apply_hdr_preview(&mut bp, a, HdrAction::Reset));
         }
-        ctx.data_mut(|d| d.insert_temp(id, a));
-        assert!(!hdr_draft(&ctx, a.visit, 23).open);
-        assert!(!hdr_draft(&ctx, a.visit, 22).open);
+    }
+
+    #[test]
+    fn hdr_preview_back_section_roundtrip_discards_custom() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open_settings_at(DISPLAY, 1.0);
+        bp.settings.root_rendered = true;
+        let fixed = Visit { page: bp.page_focus_epoch, page_since: bp.page_since.to_bits(), ..visit() };
+        let wake = current_wake_epoch();
+        let opener = Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE));
+        let custom_row = Id::unique(("bp-set-row", DISPLAY, "disp-hdr-preview-ev"));
+        // Non-default in-memory SDR settings are independent of the preview.
+        bp.settings.color_engine.settings.apply_preset(color_pass::ColorPreset::Custom);
+        bp.settings.color_engine.settings.vibrancy = 1.2;
+        bp.settings.color_engine.settings.temperature_k = 5700;
+        let sdr = bp.settings.color_engine.settings;
+        let confirmed = bp.settings.color_edit_witness();
+
+        // Exercise the real local sink, all three actions and actual Back owner.
+        let open_custom = |bp: &mut BigPicture| {
+            let closed = hdr_draft(&mut bp.settings, fixed, wake);
+            assert!(!closed.open);
+            assert_eq!(closed.steps, HDR_STD);
+            let mut rows = Vec::new();
+            hdr_rows(&mut rows, closed, true);
+            assert!(matches!(&rows[..], [Row::Toggle {key, on:false, ..}] if key == HDR_DISCLOSURE));
+            assert!(apply_hdr_preview(bp, closed, HdrAction::Toggle));
+            let opened = hdr_draft(&mut bp.settings, fixed, wake);
+            assert!(apply_hdr_preview(bp, opened, HdrAction::Preset(1)));
+            let soft = hdr_draft(&mut bp.settings, fixed, wake);
+            assert_eq!(soft.steps, HDR_SOFT);
+            assert!(apply_hdr_preview(bp, soft, HdrAction::Parameter(0, 12)));
+            let custom = hdr_draft(&mut bp.settings, fixed, wake);
+            assert!(custom.open && custom.steps != HDR_STD && custom.steps != HDR_SOFT);
+            bp.focus.current = Some(custom_row);
+            bp.settings.last_focus = Some(custom_row);
+            custom
+        };
+        let prior = open_custom(&mut bp);
+        bp.settings.pending_step = Some((custom_row, 1));
+        assert!(consume_active_settings_back(&mut bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.settings.section, DISPLAY);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.settings.last_focus, Some(opener));
+        assert!(bp.settings.pending_step.is_none());
+        assert!(bp.settings.hdr_preview_draft.is_none());
+
+        let closed = hdr_draft(&mut bp.settings, fixed, wake);
+        assert!(!apply_hdr_preview(&mut bp, prior, HdrAction::Reset));
+        assert!(!closed.open && closed.steps == HDR_STD);
+        let second = open_custom(&mut bp);
+        // This is the actual rail's section-change boundary (the rail calls
+        // reset_themes_navigation on every focused section transition).
+        for section in [INTERFACE, DISPLAY] {
+            bp.settings.section = section;
+            bp.settings.reset_themes_navigation();
+        }
+        assert_eq!(bp.page_focus_epoch, fixed.page);
+        assert_eq!(bp.page_since.to_bits(), fixed.page_since);
+        assert_eq!(current_wake_epoch(), wake);
+        assert!(bp.settings.hdr_preview_draft.is_none());
+        let returned = hdr_draft(&mut bp.settings, fixed, wake);
+        assert!(!returned.open && returned.steps == HDR_STD);
+        assert!(!apply_hdr_preview(&mut bp, second, HdrAction::Reset));
+        assert!(!apply_hdr_preview(&mut bp, closed, HdrAction::Toggle));
+
+        // The closed return is the real entry row; selecting it alone can
+        // reopen Standard. It does not alter the confirmed CAS/write receipt.
+        assert!(apply_hdr_preview(&mut bp, returned, HdrAction::Toggle));
+        let reopened = hdr_draft(&mut bp.settings, fixed, wake);
+        assert_eq!(reopened.steps, HDR_STD);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.settings.color_engine.settings, sdr);
+        let after = bp.settings.color_edit_witness();
+        assert_eq!(after, confirmed);
+        assert_eq!(after.revision() - confirmed.revision(), 0, "zero confirmed color writes");
     }
 }
 

@@ -386,6 +386,32 @@ fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -
     measured.max((if time_zone { 96.0 } else { 64.0 }) * primitives::sanitize_scale(control_scale))
 }
 
+// Navigation-only display visit used by the SDR editor and the local HDR preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayColorVisit {
+    owner: model::SteamId,
+    launch: u64,
+    connection: Option<u64>,
+    epochs: (u64, u64),
+    page: u64,
+    page_since: u64,
+    viewport: egui::ViewportId,
+}
+
+const HDR_DISCLOSURE: &str = "disp-hdr-tuning-preview";
+
+// The draft belongs to the Settings visit, not the renderer or the confirmed
+// output broker. Context-free Back and rail retirement can discard it directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HdrDraft {
+    visit: DisplayColorVisit,
+    wake: u64,
+    generation: u64,
+    revision: u64,
+    open: bool,
+    steps: [usize; 4],
+}
+
 /// What Big Picture's settings remember while open (including cached probes).
 #[derive(Default)]
 pub struct SettingsState {
@@ -442,6 +468,9 @@ pub struct SettingsState {
     /// Launcher-only color readout; restores the Display parent's scroll on Back.
     display_color_readout_parent: Option<(f32, f32)>,
     display_color_readout_focus_pending: bool,
+    /// In-memory preview only; never read by the confirmed color broker.
+    hdr_preview_draft: Option<HdrDraft>,
+    hdr_preview_generation: u64,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -869,6 +898,44 @@ struct ControllerCalibrationParent {
 }
 
 fn focus_current_section_rail(bp: &mut BigPicture) { SettingsPageLayout::focus_current_section_rail(bp) }
+impl SettingsState {
+    fn retire_hdr_preview(&mut self) {
+        self.hdr_preview_draft = None;
+        // An old painted action must not compare equal after Back or rail ABA.
+        self.hdr_preview_generation = self.hdr_preview_generation.saturating_add(1);
+    }
+}
+
+fn consume_hdr_preview_back(bp: &mut BigPicture, wake: u64) -> bool {
+    if bp.settings.section != DISPLAY || bp.in_game() || !bp.settings.root_rendered
+        || bp.settings.input_test.is_some() || bp.settings.steam_theme_nav.is_open()
+        || bp.settings.display_color_readout_parent.is_some()
+        || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
+    {
+        return false;
+    }
+    let Some(draft) = bp.settings.hdr_preview_draft else { return false; };
+    if draft.generation != bp.settings.hdr_preview_generation
+        || draft.visit.page != bp.page_focus_epoch
+        || draft.visit.page_since != bp.page_since.to_bits()
+        || draft.visit.viewport != egui::ViewportId::ROOT || draft.wake != wake
+    {
+        bp.settings.retire_hdr_preview();
+        return false;
+    }
+    if !draft.open { return false; }
+    bp.settings.retire_hdr_preview();
+    let id = Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE));
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    bp.settings.pending_step = None;
+    true
+}
+
 fn back_from_root_body(bp: &mut BigPicture) -> bool { SettingsPageLayout::back_from_root_body(bp) }
 
 /// One active Settings layer handles Back, before the launcher pops the page.
@@ -1071,6 +1138,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
             && super::quick_access::steam_offline_switch::cancel_settings_review(bp))
         || (matches!(bp.page(), Page::Settings) && bp.settings.section == STORE_SETTINGS
             && account::consume_store_preferences_back(bp))
+        || consume_hdr_preview_back(bp, current_wake_epoch())
         || back_from_root_body(bp)
         || consume_saver_power_back(bp)
 }
