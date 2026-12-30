@@ -7601,3 +7601,7 @@
 "Your optional draft stays local and is not submitted." = "Необязательный черновик остаётся локальным и не отправляется."
 "No recording was admitted for saving" = "Нет записи, допущенной к сохранению"
 "Unable to read local recording usage" = "Не удалось узнать объём локальных записей"
+"No eligible screenshots are available." = "Нет подходящих скриншотов."
+"Screenshots are currently unavailable." = "Скриншоты временно недоступны."
+"Odin motion detected · No sensor timestamp" = "Движение Odin обнаружено · Нет метки времени датчика"
+"Start this game to configure Odin gyro as mouse." = "Запустите эту игру, чтобы настроить гироскоп Odin как мышь."

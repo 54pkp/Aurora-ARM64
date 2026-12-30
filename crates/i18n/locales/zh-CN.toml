@@ -7478,3 +7478,7 @@
 "Your optional draft stays local and is not submitted." = "可选草稿仅保存在本地，不会提交。"
 "No recording was admitted for saving" = "没有录制内容获准保存"
 "Unable to read local recording usage" = "无法读取本地录制占用空间"
+"No eligible screenshots are available." = "没有符合条件的截图。"
+"Screenshots are currently unavailable." = "截图暂时不可用。"
+"Odin motion detected · No sensor timestamp" = "检测到 Odin 运动信号 · 无传感器时间戳"
+"Start this game to configure Odin gyro as mouse." = "启动此游戏以配置 Odin 陀螺仪控制鼠标。"
