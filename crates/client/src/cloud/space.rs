@@ -15,6 +15,46 @@ struct Piece {
 #[derive(Default)]
 pub(super) struct Batch(Vec<Piece>);
 
+// Live, actor-internal preflight only. Never exported in the opaque review
+// receipt, logged, persisted, or shared with another account.
+pub(super) struct Observation {
+    parent_devices: BTreeMap<PathBuf, u64>,
+    totals: BTreeMap<u64, (u64, u64)>,
+}
+
+impl Observation {
+    pub(super) fn summary(&self) -> RestoreSpace {
+        self.totals.values().min_by_key(|&&(need, free)| i128::from(free) - i128::from(need))
+            .map_or(RestoreSpace::Unknown, |&(required, available)| RestoreSpace::Measured { required, available })
+    }
+
+    pub(super) fn materially_differs(&self, fresh: &Self) -> bool {
+        if self.parent_devices != fresh.parent_devices || self.totals.len() != fresh.totals.len()
+            || self.totals.iter().any(|(id, &(need, free))| {
+                fresh.totals.get(id).is_none_or(|&(next_need, next_free)| {
+                    need != next_need || (free < need) != (next_free < next_need)
+                })
+            })
+        {
+            return true;
+        }
+        // Match the frontend's minimum material delta: one human-readable
+        // capacity display step, never below one 4 KiB block. Use the last
+        // actually reviewed observation, not a drifting adjacent sample.
+        match (self.summary(), fresh.summary()) {
+            (RestoreSpace::Measured { required: need, available: free },
+             RestoreSpace::Measured { required: next_need, available: next_free }) => {
+                let mut unit = 1u64;
+                while unit < (1 << 40) && free.max(next_free) / unit >= 1024 {
+                    unit *= 1024;
+                }
+                need != next_need || free.abs_diff(next_free) >= (unit / 10).max(4096)
+            }
+            (a, b) => a != b,
+        }
+    }
+}
+
 impl Batch {
     pub(super) fn add(
         &mut self,
@@ -33,12 +73,16 @@ impl Batch {
 
     // Keep ordinary downloads even when the user chooses local for some
     // individual conflicts. Their temporaries are staged in this same batch.
-    pub(super) fn select(&mut self, names: &[String]) {
+    #[cfg(test)]
+    fn select(&mut self, names: &[String]) {
         self.0
             .retain(|p| p.selection.as_ref().is_none_or(|n| names.contains(n)));
     }
 
-    pub(super) async fn measure(self, account: u64, app: model::AppId) -> RestoreSpace {
+    pub(super) async fn measure(self, account: u64, app: model::AppId, selected: Option<&[String]>)
+        -> (Option<Observation>, RestoreSpace)
+    {
+        let selected = selected.map(<[String]>::to_vec);
         tokio::task::spawn_blocking(move || {
             let backups = crate::store::local_data_dir_for_read()
                 .join("cloud-backups")
@@ -51,26 +95,63 @@ impl Batch {
                 if !matches!(std::fs::symlink_metadata(journal),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 {
-                    return RestoreSpace::Unknown;
+                    return (None, RestoreSpace::Unknown);
                 }
             }
-            self.observe(&backups, volume)
-                .unwrap_or(RestoreSpace::Unknown)
+            self.observe_selection(&backups, selected.as_deref(), volume)
         })
         .await
-        .unwrap_or(RestoreSpace::Unknown)
+        .unwrap_or((None, RestoreSpace::Unknown))
     }
 
-    fn observe(
-        self,
+    fn observe_selection(
+        &self,
         backups: &Path,
+        selected: Option<&[String]>,
         mut sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
+    ) -> (Option<Observation>, RestoreSpace) {
+        // Price both the full visible plan and the actual selected subset
+        // from the same parent observations. Never mistake a per-file subset
+        // for a changed full review or query the same directory twice.
+        let mut samples = BTreeMap::<PathBuf, Option<(u64, u64)>>::new();
+        let mut sample_once = |parent: &Path, exists| {
+            *samples.entry(parent.to_path_buf()).or_insert_with(|| sample(parent, exists))
+        };
+        let shown = self.observe_plan(backups, None, &mut sample_once);
+        let actual = if let Some(names) = selected.filter(|names| self.0.iter().any(|p| {
+            p.selection.as_ref().is_some_and(|name| !names.contains(name))
+        })) {
+            self.observe_plan(backups, Some(names), &mut sample_once)
+                .as_ref().map_or(RestoreSpace::Unknown, Observation::summary)
+        } else {
+            shown.as_ref().map_or(RestoreSpace::Unknown, Observation::summary)
+        };
+        (shown, actual)
+    }
+
+    #[cfg(test)]
+    fn observe(
+        &self,
+        backups: &Path,
+        sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
     ) -> Option<RestoreSpace> {
+        self.observe_plan(backups, None, sample).map(|observation| observation.summary())
+    }
+
+    fn observe_plan(
+        &self,
+        backups: &Path,
+        selected: Option<&[String]>,
+        mut sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
+    ) -> Option<Observation> {
         // Count bytes without assuming that equal amounts of free space
         // identify the same volume, or that replacing an old file frees it now.
         let mut parents = BTreeMap::<PathBuf, (u64, bool)>::new();
-        for p in self.0 {
-            let dest = parents.entry(p.parent).or_default();
+        for p in &self.0 {
+            if selected.is_some_and(|names| p.selection.as_ref().is_some_and(|n| !names.contains(n))) {
+                continue;
+            }
+            let dest = parents.entry(p.parent.clone()).or_default();
             dest.0 = dest.0.checked_add(p.incoming?)?;
             dest.1 |= p.backup.is_some();
             if let Some(size) = p.backup {
@@ -79,19 +160,15 @@ impl Batch {
             }
         }
         let mut totals = BTreeMap::<u64, (u64, u64)>::new();
+        let mut parent_devices = BTreeMap::new();
         for (parent, (need, exists)) in parents {
             let (id, free) = sample(&parent, exists)?;
+            parent_devices.insert(parent, id);
             let entry = totals.entry(id).or_insert((0, free));
             entry.0 = entry.0.checked_add(need)?;
             entry.1 = entry.1.min(free);
         }
-        let (required, available) = totals
-            .into_values()
-            .min_by_key(|&(need, free)| i128::from(free) - i128::from(need))?;
-        Some(RestoreSpace::Measured {
-            required,
-            available,
-        })
+        (!totals.is_empty()).then_some(Observation { parent_devices, totals })
     }
 }
 
@@ -184,6 +261,84 @@ mod tests {
                 available: 35
             })
         );
+    }
+
+    #[test]
+    fn capacity_noise_keeps_confirmation_but_shortage_important_changes_and_remount_do_not() {
+        let observe = |a_free, other_free, a_dev, other_dev| {
+            example().observe_plan(Path::new("local-data"), None, |p, _| {
+                Some(if p == Path::new("a") || p == Path::new("b") { (a_dev, a_free) } else { (other_dev, other_free) })
+            }).unwrap()
+        };
+        let same = observe(126, 130, 7, 7);
+        assert!(!same.materially_differs(&observe(125, 130, 7, 7)));
+        assert!(same.materially_differs(&observe(124, 130, 7, 7)), "one byte matters if insufficient");
+        assert!(same.materially_differs(&observe(4200, 4300, 7, 7)), "material displayed capacity");
+        let across = observe(100, 45, 7, 8);
+        assert!(!across.materially_differs(&observe(1000, 45, 7, 8)), "unrelated volume not limiting");
+        assert!(across.materially_differs(&observe(100, 39, 7, 8)), "backup shortage");
+        assert!(across.materially_differs(&observe(100, 45, 7, 9)), "same values on a replaced volume");
+        assert!(across.materially_differs(&observe(100, 45, 7, 7)), "different grouping");
+    }
+
+    #[test]
+    fn exact_review_carries_measured_unknown_transitions_without_cross_account_reuse() {
+        use super::super::{CloudConflict, CloudReport, RemoteFile, Review, Target};
+        use std::sync::Arc;
+
+        let target = Target {
+            app_id: 7, steam_id: 17, install_dir: "fixture/a".into(),
+            steam_root: None, config: None, cell_id: 0, prefix_user: None,
+        };
+        let row = CloudConflict { name: "slot".into(), local_time: 1, local_size: 8,
+            cloud_time: 2, cloud_size: 8 };
+        let remote = RemoteFile { raw: "slot".into(), sha: "b".repeat(40),
+            time: 2, size: 8, size_reported: true };
+        let publish = |observation| {
+            let mut initial = Review::new(&target, None, None);
+            assert!(initial.observe(&row, Path::new("fixture/a/slot"), &"a".repeat(40),
+                &remote, None, &[]));
+            assert!(!initial.record_restore_observation(observation));
+            let mut report = CloudReport { app_id: 7, conflicts: vec![row.clone()], ..Default::default() };
+            let reviewed = initial.publish(&mut report).unwrap();
+            (reviewed, report)
+        };
+        let observation = || example().observe_plan(Path::new("local-data"), None, |_, _| Some((7, 126)));
+        let (reviewed, report) = publish(observation());
+        assert_eq!(report.restore_space(), Some(RestoreSpace::Measured { required: 125, available: 126 }));
+        let mut answer = Review::new(&target, Some(reviewed), report.review.as_ref());
+        assert!(answer.record_restore_observation(None), "known to unknown must refresh");
+
+        let (reviewed, report) = publish(None);
+        assert_eq!(report.restore_space(), Some(RestoreSpace::Unknown));
+        let mut answer = Review::new(&target, Some(reviewed), report.review.as_ref());
+        assert!(!answer.record_restore_observation(None), "stable advisory unknown");
+
+        let (reviewed, report) = publish(None);
+        let mut answer = Review::new(&target, Some(reviewed), report.review.as_ref());
+        assert!(answer.record_restore_observation(observation()), "unknown to known must refresh");
+
+        let (reviewed, _) = publish(observation());
+        let mut answer = Review::new(&target, Some(reviewed), Some(&Arc::new(())));
+        assert!(!answer.record_restore_observation(None), "foreign token did not carry capacity");
+        let (reviewed, report) = publish(observation());
+        let other = Target { steam_id: 18, ..target };
+        let mut answer = Review::new(&other, Some(reviewed), report.review.as_ref());
+        assert!(!answer.record_restore_observation(None), "foreign account did not carry capacity");
+    }
+
+    #[test]
+    fn full_review_and_selected_restore_share_the_same_volume_observations() {
+        let mut reads = BTreeMap::new();
+        let (shown, selected) = example().observe_selection(Path::new("local-data"), Some(&["two".into()]), |p, _| {
+            *reads.entry(p.to_owned()).or_insert(0) += 1;
+            Some((7, 60))
+        });
+        assert_eq!(reads.len(), 3);
+        assert!(reads.into_values().all(|n| n == 1));
+        assert_eq!(shown.unwrap().summary(), RestoreSpace::Measured { required: 125, available: 60 });
+        assert_eq!(selected, RestoreSpace::Measured { required: 35, available: 60 });
+        assert!(!selected.insufficient());
     }
 
     #[test]

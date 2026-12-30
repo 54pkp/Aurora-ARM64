@@ -2701,17 +2701,14 @@ async fn sync_reviewed_inner_with_quota(
     };
     // An inspection previews "use cloud"; an answer prices only the files
     // it actually selected. Never authorize a transfer from a displayed value.
-    let restore_requested = match &resolution {
-        review::ResolutionPlan::Apply { keep_cloud, .. } if !keep_cloud.is_empty() => {
-            restore_batch.select(keep_cloud);
-            true
-        }
-        _ => false,
+    let selected = match &resolution {
+        review::ResolutionPlan::Apply { keep_cloud, .. } if !keep_cloud.is_empty() => Some(keep_cloud.as_slice()),
+        _ => None,
     };
-    if restore_requested || (!conflicts.is_empty()
+    if selected.is_some() || (!conflicts.is_empty()
         && matches!(&resolution, review::ResolutionPlan::Inspect | review::ResolutionPlan::Refresh))
     {
-        let measured = restore_batch.measure(t.steam_id, t.app_id).await;
+        let (observation, actual) = restore_batch.measure(t.steam_id, t.app_id, selected).await;
         if revoked(&mut report, valid) {
             return report;
         }
@@ -2719,10 +2716,11 @@ async fn sync_reviewed_inner_with_quota(
             report.errors.push((String::new(), e));
             return report;
         }
-        review.restore_space = Some(measured);
-        if restore_requested && measured.insufficient() {
-            // Return another review before even the first upload, journal
-            // mutation or rollback copy. The user can free room and recheck.
+        let capacity_changed = review.record_restore_observation(observation);
+        if selected.is_some() && (capacity_changed || actual.insufficient()) {
+            // Changed volume / material capacity requires another decision,
+            // even if a new restore would fit. No transfer, journal mutation
+            // or rollback copy has begun. Publish the full fresh comparison.
             report.review_changed = true;
             return report;
         }

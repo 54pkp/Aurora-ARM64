@@ -851,6 +851,8 @@ impl LoginForm {
     }
 
     pub fn on_failed(&mut self, msg: &str, has_saved: bool) {
+        let offline_unavailable = self.loading_offline
+            && client::offline::OfflineUnavailable::is_startup_reason(msg);
         let redacted = redact_known_secrets(msg, &[&self.password, &self.code]);
         wipe_secret(&mut self.code);
         if self.submitted || self.signing_in.is_some() || self.offline_once.protected() {
@@ -869,6 +871,13 @@ impl LoginForm {
         }
         self.submitted = false;
         self.retire_recovery_card();
+        if offline_unavailable {
+            // Keep the original picker/account and existing admission gates.
+            // A cache denial is not a bad password or a temporary network error.
+            self.recovery_notice = Some(RecoveryNotice::CacheUnavailable);
+            self.sign_in_notice = Some(crate::offline_ui::SignInNotice::OfflineUnavailable);
+            self.password_error = None;
+        }
         self.signing_in = None;
         self.loading_offline = false;
         self.splash_offline_ready = false;
