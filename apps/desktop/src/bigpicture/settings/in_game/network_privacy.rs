@@ -129,6 +129,12 @@ impl Gate {
         self.confirmation = None;
         Some(expected.desired)
     }
+
+    fn cancel(&mut self, expected: Confirmation) -> bool {
+        if self.confirmation != Some(expected) { return false; }
+        self.confirmation = None;
+        true
+    }
 }
 
 fn gate_key(ctx: &egui::Context) -> Id {
@@ -137,6 +143,16 @@ fn gate_key(ctx: &egui::Context) -> Id {
 
 fn row_id(key: &str) -> Id {
     Id::unique(("bp-set-row", OVERLAY, key))
+}
+
+fn focus_row(bp: &mut BigPicture, key: &str) {
+    let id = row_id(key);
+    bp.focus.take_press();
+    bp.focus.pause_frame();
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(id);
 }
 
 fn admitted(bp: &BigPicture, f: &Frame, ctx: &egui::Context, shown: Shown, key: &str) -> bool {
@@ -153,16 +169,22 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     let actual = f.app.network_privacy_view();
     let id = gate_key(ctx); // no Context access from inside data_mut
     let relaxation = network_share_requires_confirmation(shown.view.mode, desired);
-    let accepted = ctx.data_mut(|data| {
+    let (review, apply) = ctx.data_mut(|data| {
         let mut gate = data.get_temp::<Gate>(id).unwrap_or_default();
         let accepted = gate.accept(shown, actual, allowed);
-        let proceed = if accepted && relaxation { gate.stage(shown, desired); false }
-            else if accepted { gate.confirmation = None; true } else { false };
+        let review = accepted && relaxation && gate.stage(shown, desired);
+        let apply = accepted && !relaxation;
+        if apply { gate.confirmation = None; }
         data.insert_temp(id, gate);
-        proceed
+        (review, apply)
     });
-    if accepted {
-        f.app.request_network_privacy(shown.visit.owner, shown.view, desired, false);
+    if review {
+        // The option chooser opened a new confirmation, not an immediate
+        // write. Start on the non-mutating choice for controller/keyboard.
+        focus_row(bp, CANCEL);
+    } else if apply && f.app.request_network_privacy(shown.visit.owner, shown.view, desired, false)
+        && key != KEY {
+        focus_row(bp, KEY);
     }
     ctx.request_repaint();
 }
@@ -182,6 +204,13 @@ fn note(view: Option<NetworkShareView>) -> String {
     text
 }
 
+fn observed_mode(view: NetworkShareView) -> &'static str {
+    // The proposed option is never used as the current value. When a safe
+    // narrowing is applied by the backend immediately, keep its actual value
+    // and the separate Failed/Pending status rather than undoing protection.
+    if view.published { mode_label(view.mode) } else { t!("Unavailable") }
+}
+
 fn unavailable_row() -> Row {
     // The explanation describes the policy, not a prior account's setting.
     Row::Info { label: t!("Steam Networking").into(), value: note(None) }
@@ -198,9 +227,16 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let (down, edge, escape) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
     let mut gate = ctx.data(|d| d.get_temp::<Gate>(id)).unwrap_or_default();
+    let previous = gate.confirmation;
     let shown = gate.present(visit, frame, view, down, edge, body, escape);
     let confirmation = gate.confirmation;
     ctx.data_mut(|d| d.insert_temp(id, gate));
+    if previous.is_some_and(|old| Some(old.visit) == visit) && confirmation.is_none()
+        && body && bp.focus.current.is_some_and(|id| id == row_id(CONFIRM) || id == row_id(CANCEL)) {
+        // A refreshed readback or Escape removed the review. Do not strand
+        // focus on a missing action, or restore it into another session.
+        focus_row(bp, KEY);
+    }
 
     rows.push(Row::Info { label: t!("More").into(), value: String::new() });
     let Some(shown) = shown else {
@@ -209,7 +245,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     };
     let selected = MODES.iter().position(|mode| *mode == view.mode).unwrap_or(0);
     let options = MODES.into_iter().map(|mode| (mode.to_string(), mode_label(mode).to_owned()));
-    rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), mode_label(view.mode).into(),
+    rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), observed_mode(view).into(),
         selected == 0, selected + 1 == MODES.len(),
         keyed_menu_step(options, Some(selected), move |bp, f, ctx, change| {
             if let Some(desired) = mode_pick(change) {
@@ -229,6 +265,19 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             label: t!("Confirm broader network address sharing").into(),
             value: format!("{} → {}", mode_label(expected.before.mode), mode_label(expected.desired)),
         });
+        rows.push(action_row(CANCEL, "", t!("Cancel"), act(move |bp, f, ctx| {
+            let allowed = admitted(bp, f, ctx, shown, CANCEL);
+            let actual = f.app.network_privacy_view();
+            let id = gate_key(ctx);
+            let removed = ctx.data_mut(|d| {
+                let mut gate = d.get_temp::<Gate>(id).unwrap_or_default();
+                let removed = gate.accept(shown, actual, allowed) && gate.cancel(expected);
+                d.insert_temp(id, gate);
+                removed
+            });
+            if removed { focus_row(bp, KEY); }
+            ctx.request_repaint();
+        })));
         rows.push(action_row(CONFIRM, "", t!("Confirm"), act(move |bp, f, ctx| {
             let allowed = admitted(bp, f, ctx, shown, CONFIRM);
             let actual = f.app.network_privacy_view();
@@ -243,27 +292,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             });
             if let Some(desired) = desired {
                 f.app.request_network_privacy(shown.visit.owner, shown.view, desired, true);
-                bp.focus.current = Some(row_id(KEY));
-                bp.preferred = Some(row_id(KEY));
-                bp.focus.pause_frame();
-            }
-            ctx.request_repaint();
-        })));
-        rows.push(action_row(CANCEL, "", t!("Cancel"), act(move |bp, f, ctx| {
-            let allowed = admitted(bp, f, ctx, shown, CANCEL);
-            let actual = f.app.network_privacy_view();
-            let id = gate_key(ctx);
-            let removed = ctx.data_mut(|d| {
-                let mut gate = d.get_temp::<Gate>(id).unwrap_or_default();
-                let removed = gate.accept(shown, actual, allowed) && gate.confirmation == Some(expected);
-                if removed { gate.confirmation = None; }
-                d.insert_temp(id, gate);
-                removed
-            });
-            if removed {
-                bp.focus.current = Some(row_id(KEY));
-                bp.preferred = Some(row_id(KEY));
-                bp.focus.pause_frame();
+                focus_row(bp, KEY);
             }
             ctx.request_repaint();
         })));
@@ -296,6 +325,40 @@ mod tests {
         assert_eq!(label, t!("Steam Networking"));
         assert!(value.contains(t!("Applies only to future managed game launches; existing privacy protections still apply.")));
         assert!(value.ends_with(t!("Unavailable")));
+    }
+
+    #[test]
+    fn m24l_network_privacy_does_not_display_a_pending_or_failed_relaxation_as_current() {
+        let before = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        let pending = NetworkShareView { pending: Some(3), ..before };
+        let rejected = NetworkShareView { failed: Some(3), ..before };
+        let observed = NetworkShareView { mode: 3, ..before };
+        assert_eq!(observed_mode(before), t!("Never"));
+        assert_eq!(observed_mode(pending), t!("Never"));
+        assert_eq!(observed_mode(rejected), t!("Never"));
+        assert!(note(Some(pending)).ends_with(t!("Pending")));
+        assert!(note(Some(rejected)).ends_with(t!("Failed")));
+        assert_eq!(observed_mode(observed), t!("Always"));
+        assert_eq!(observed_mode(NetworkShareView::default()), t!("Unavailable"));
+    }
+
+    #[test]
+    fn m24l_network_privacy_cancel_drops_only_the_exact_review() {
+        let view = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        let mut gate = Gate::default();
+        let v = visit(7, 8);
+        gate.present(Some(v), 1, view, false, false, true, false);
+        let shown = gate.present(Some(v), 2, view, false, false, true, false).unwrap();
+        assert!(gate.accept(shown, view, true));
+        assert!(gate.stage(shown, 3));
+        let stale = gate.confirmation.unwrap();
+        let next = gate.present(Some(v), 3, view, false, false, true, false).unwrap();
+        let current = gate.confirmation.unwrap();
+        assert!(!gate.cancel(stale));
+        assert!(gate.accept(next, view, true));
+        assert!(gate.cancel(current));
+        assert_eq!(gate.take_confirmed(next, current), None);
+        assert_eq!(observed_mode(next.view), t!("Never"));
     }
 
     #[test]
