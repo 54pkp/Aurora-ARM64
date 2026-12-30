@@ -95,7 +95,8 @@ mod gyro_overview;
 mod odin_gyro;
 pub use odin_gyro::game::{odin_gyro_game_enable, odin_gyro_game_enabled,
     odin_gyro_game_disable, odin_gyro_game_available, odin_gyro_game_endpoint, authorize_odin_gyro_game,
-    odin_gyro_game_calibration, odin_gyro_game_output_capability};
+    odin_gyro_game_calibration, odin_gyro_game_output_capability,
+    OwnedAnalogConsumer, OwnedAnalogPhysicalFrame, OwnedAnalogReport, OwnedAnalogTicket};
 pub use odin_gyro::{OdinGyroCalibration, OdinGyroCalibrationAction, odin_gyro_calibration,
     OdinGyroSample, OdinGyroStatus, odin_gyro_end_test, odin_gyro_generation,
     odin_gyro_sample, odin_gyro_status};

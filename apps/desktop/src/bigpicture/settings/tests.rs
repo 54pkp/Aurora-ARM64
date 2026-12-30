@@ -2769,6 +2769,50 @@ fn w49_friends_settings_rows_project_distinct_controls_and_a_synthetic_name() {
 }
 
 #[test]
+fn w52_favorite_compact_pref_is_owner_bound_and_other_compact_modes_unchanged() {
+    use crate::app::Prefs;
+    let mut prefs:Prefs=serde_json::from_str(r#"{"friends_compact":true,"qam_friends_compact":true}"#).unwrap();
+    prefs.favorite_friends_by_account.insert(7,vec![100,101]);
+    prefs.favorite_friends_by_account.insert(8,vec![102]);
+    prefs.favorite_friends=vec![103];
+    let buckets=prefs.favorite_friends_by_account.clone();
+    let legacy=prefs.favorite_friends.clone();
+    assert!(!prefs.favorite_friends_compact(Some(7)));
+    assert!(!prefs.favorite_friends_compact(Some(8)));
+    assert!(!prefs.favorite_friends_compact(None));
+    assert!(!prefs.set_favorite_friends_compact(0,false,true));
+    assert!(prefs.set_favorite_friends_compact(7,false,true));
+    assert!(!prefs.set_favorite_friends_compact(7,false,true),"stale CAS");
+    assert!(!prefs.favorite_friends_compact(Some(8)));
+    assert!(prefs.friends_compact&&prefs.qam_friends_compact);
+    // The actual native settings row carries an opaque current-scope ID.
+    let row=|owner,launch,login,visit|account::favorite_compact_preference_row(&prefs,Some((owner,launch,login,visit)));
+    let key=|r:Row|match r{Row::Toggle{key,on,enabled,..}=>(key,on,enabled),_=>panic!("actual favorite toggle")};
+    let a=key(row(7,1,2,3));
+    assert!(a.0.starts_with("friends-favorites-compact-")&&a.1&&a.2);
+    let b=key(row(8,1,2,3));
+    assert_ne!(a.0,b.0);
+    assert!(!b.1&&b.2);
+    for (launch,login,visit) in [(2,2,3),(1,3,3),(1,2,4)] {
+        assert_ne!(a.0,key(row(7,launch,login,visit)).0);
+    }
+    let unknown=key(account::favorite_compact_preference_row(&prefs,None));
+    assert!(!unknown.1&&!unknown.2);
+    let unbound=key(row(7,1,0,3));
+    assert!(!unbound.1&&!unbound.2);
+    let mut restored:Prefs=serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+    assert!(restored.favorite_friends_compact(Some(7)));
+    assert!(!restored.favorite_friends_compact(Some(8)));
+    assert!(restored.friends_compact&&restored.qam_friends_compact);
+    assert_eq!(restored.favorite_friends_by_account,buckets);
+    assert_eq!(restored.favorite_friends,legacy);
+    assert!(restored.set_favorite_friends_compact(7,true,false));
+    assert!(!restored.favorite_friends_compact(Some(7)));
+    assert_eq!(restored.favorite_friends_by_account,buckets);
+    assert_eq!(restored.favorite_friends,legacy);
+}
+
+#[test]
 fn w52_friend_category_two_independent_choices_keep_owner_scope() {
     let mut prefs=crate::app::Prefs::default();
     let off=crate::app::FriendCategoryPrefs::default();

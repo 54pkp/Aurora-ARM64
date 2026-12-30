@@ -6024,7 +6024,7 @@ mod row_renderer {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
                         let label_rows = if email_row { usize::MAX } else if nickname_preview || (steam_skin && section == FRIENDS_CHAT
-                            && (key == "friends-avatar-motion" || key.starts_with("friends-category-"))) {
+                            && (key == "friends-avatar-motion" || key.starts_with("friends-category-") || key.starts_with("friends-favorites-compact-"))) {
                             4
                         } else { settings_text_rows(steam_skin, 2) };
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
