@@ -54,8 +54,27 @@ struct Witness {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct Geometry {
+    area: Rect,
+    pixels_per_point: f32,
+    unit: f32,
+    text_scale: f32,
+    cards: [Rect; 5],
+    targets: [Rect; 5],
+}
+
+impl Geometry {
+    fn reflow_anchor(self, prior: Option<Self>, focus: Option<Control>, manual_scroll: bool) -> Option<Rect> {
+        if manual_scroll || prior.is_none_or(|prior| self == prior) { return None; }
+        let card = self.cards[focus?.index()];
+        card.is_positive().then_some(card)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Presentation {
     frame: u64,
+    geometry: Geometry,
     witness: Witness,
     targets: [Rect; 5],
     visible: [bool; 5],
@@ -86,7 +105,8 @@ impl InputGate {
     fn begin(&mut self, shown: Presentation, pointer: PointerInput) -> bool {
         let stable = self.prior.is_some_and(|prior|
             prior.frame.checked_add(1) == Some(shown.frame) && prior.active && shown.active
-            && prior.witness == shown.witness && prior.targets == shown.targets
+            && prior.witness == shown.witness && prior.geometry == shown.geometry
+            && prior.targets == shown.targets
             && prior.visible == shown.visible);
         if !stable { self.contact = None; self.neutral = false; }
         let ready = stable && self.neutral;
@@ -121,7 +141,7 @@ impl InputGate {
 }
 
 #[derive(Clone)]
-struct Editor { visit: Visit, gate: InputGate }
+struct Editor { visit: Visit, gate: InputGate, layout_geometry: Option<Geometry> }
 
 fn editor_id(ctx: &egui::Context) -> Id { Id::unique(("display-color-editor", ctx.viewport_id())) }
 
@@ -155,7 +175,7 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
     bp.focus.redirect_direction(Control::Vibrance.id());
     bp.settings.last_focus = Some(Control::Vibrance.id());
     let key = editor_id(ctx);
-    ctx.data_mut(|d| d.insert_temp(key, Editor { visit, gate: InputGate::default() }));
+    ctx.data_mut(|d| d.insert_temp(key, Editor { visit, gate: InputGate::default(), layout_geometry: None }));
     ctx.request_repaint();
 }
 
@@ -237,31 +257,63 @@ fn edit(colors: &mut color_pass::DisplayColorSettings, intent: Intent) {
     }
 }
 
-fn label(control: Control, colors: color_pass::DisplayColorSettings) -> String {
+fn caption(control: Control, colors: color_pass::DisplayColorSettings) -> (&'static str, String) {
     match control {
-        Control::Vibrance => format!("{}  {:.2}×", t!("Color vibrancy"), colors.vibrancy),
-        Control::Temperature => format!("{}  {}K", t!("Color temperature"), colors.temperature_k),
-        Control::Preset => format!("{}  ‹ {} ›", t!("Color Gamut Preset"), color_preset_label(colors.preset)),
-        Control::Reset => t!("Reset Display Colors to Default").into(),
-        Control::Back => t!("Back").into(),
+        Control::Vibrance => (t!("Color vibrancy"), format!("{:.2}×", colors.vibrancy)),
+        Control::Temperature => (t!("Color temperature"), format!("{}K", colors.temperature_k)),
+        Control::Preset => (t!("Color Gamut Preset"), format!("‹ {} ›", color_preset_label(colors.preset))),
+        Control::Reset => (t!("Reset Display Colors to Default"), String::new()),
+        Control::Back => (t!("Back"), String::new()),
     }
+}
+
+#[derive(Clone, Copy)]
+struct CaptionLayout {
+    label: Rect,
+    value: Rect,
+    height: f32,
+}
+
+fn caption_layout(p: &egui::Painter, font: &egui::FontId, label: &str, value: &str,
+    width: f32, gap: f32) -> CaptionLayout
+{
+    let measure = |text: &str, w: f32| p.layout(text.into(), font.clone(), Color32::WHITE, w).size();
+    let label_size = measure(label, width);
+    // Keep the existing value/arrows together whenever they fit on their own.
+    // The small spare point avoids wrapping on an exact fractional glyph edge.
+    let value_w = if value.is_empty() { 0.0 } else {
+        p.layout_no_wrap(value.into(), font.clone(), Color32::WHITE).size().x + 1.0
+    };
+    let inline = !value.is_empty() && value_w + gap + label_size.x <= width
+        && label_size.y <= p.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().y;
+    let label_rect = Rect::from_min_size(pos2(0.0, 0.0),
+        vec2(if inline { (width - value_w - gap).max(1.0) } else { width }, label_size.y));
+    let value_rect = if value.is_empty() { Rect::NOTHING } else {
+        let w = value_w.min(width).max(1.0);
+        let y = if inline { 0.0 } else { label_size.y + gap };
+        Rect::from_min_size(pos2(width - w, y), vec2(w, measure(value, w).y))
+    };
+    CaptionLayout { label: label_rect, value: value_rect, height: label_rect.bottom().max(value_rect.bottom()) }
 }
 
 #[derive(Clone)]
 struct Layout {
-    chart: Rect, cards: [Rect; 5], targets: [Rect; 5], labels: [Rect; 5],
+    chart: Rect, cards: [Rect; 5], targets: [Rect; 5], labels: [Rect; 5], values: [Rect; 5],
     reason: Rect, title: Rect, total: f32,
 }
 
 fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
-    captions: &[String; 5], reason: Option<&str>) -> Layout
+    captions: &[(&str, String); 5], reason: Option<&str>) -> Layout
 {
     let margin = (24.0 * unit).min(area.width() * 0.06);
     let width = (area.width() - 2.0 * margin).max(1.0);
     let left = area.left() + margin;
     let gap = (12.0 * unit).min(width * 0.04);
     let pad = (12.0 * unit).min(width * 0.07);
-    let label_h = |c: Control, w: f32| p.layout(captions[c.index()].clone(), font.clone(), Color32::WHITE, (w - 2.0 * pad).max(1.0)).size().y;
+    let measure_caption = |c: Control, w: f32| {
+        let (title, value) = &captions[c.index()];
+        caption_layout(p, font, title, value, (w - 2.0 * pad).max(1.0), gap)
+    };
     let title_h = p.layout(t!("Display colors").into(), font.clone(), Color32::WHITE, width).size().y + gap;
     let title = Rect::from_min_size(pos2(left, area.top() + gap), vec2(width, title_h));
     let chart = Rect::from_min_size(pos2(left, title.bottom() + gap), vec2(width,
@@ -272,28 +324,35 @@ fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
     let mut cards = [Rect::NOTHING; 5];
     let mut targets = [Rect::NOTHING; 5];
     let mut labels = [Rect::NOTHING; 5];
+    let mut values = [Rect::NOTHING; 5];
     let paired = width >= 460.0 * unit;
     let rail_w = if paired { (width - gap) * 0.5 } else { width };
-    let rail_label_h = label_h(Control::Vibrance, rail_w).max(label_h(Control::Temperature, rail_w));
+    let rail_captions = [Control::Vibrance, Control::Temperature].map(|c| measure_caption(c, rail_w));
+    let rail_label_h = rail_captions[0].height.max(rail_captions[1].height);
     let rail_h = (rail_label_h + (52.0 * unit) + 2.0 * pad).max(80.0 * unit);
     for (i, c) in [Control::Vibrance, Control::Temperature].into_iter().enumerate() {
         let x = if paired && i == 1 { left + rail_w + gap } else { left };
         let card = Rect::from_min_size(pos2(x, y), vec2(rail_w, rail_h));
         cards[c.index()] = card;
-        labels[c.index()] = Rect::from_min_size(card.min + vec2(pad, pad), vec2((rail_w - 2.0 * pad).max(1.0), rail_label_h));
+        let caption_offset = (card.min + vec2(pad, pad)).to_vec2();
+        labels[c.index()] = rail_captions[i].label.translate(caption_offset);
+        values[c.index()] = rail_captions[i].value.translate(caption_offset);
         targets[c.index()] = Rect::from_min_max(pos2(card.left() + pad, card.top() + pad + rail_label_h + gap),
             pos2(card.right() - pad, card.bottom() - pad));
         if !paired || i == 1 { y += rail_h + gap; }
     }
     for c in [Control::Preset, Control::Reset, Control::Back] {
-        let h = (label_h(c, width) + 2.0 * pad).max(46.0 * unit);
+        let caption = measure_caption(c, width);
+        let h = (caption.height + 2.0 * pad).max(46.0 * unit);
         let card = Rect::from_min_size(pos2(left, y), vec2(width, h));
         cards[c.index()] = card;
         targets[c.index()] = card;
-        labels[c.index()] = card.shrink(pad);
+        let caption_offset = (card.min + vec2(pad, pad)).to_vec2();
+        labels[c.index()] = caption.label.translate(caption_offset);
+        values[c.index()] = caption.value.translate(caption_offset);
         y += h + gap;
     }
-    Layout { chart, cards, targets, labels, reason, title, total: y - area.top() }
+    Layout { chart, cards, targets, labels, values, reason, title, total: y - area.top() }
 }
 
 fn paint_chart(ui: &mut Ui, rect: Rect, bp: &BigPicture, shown: Witness) {
@@ -327,13 +386,13 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     let area = f.view.intersect(ui.clip_rect());
     if !area.is_positive() || !area.is_finite() { retire_input(bp); editor.gate = InputGate::default(); ctx.data_mut(|d| d.insert_temp(key, editor)); return; }
     let unit = if f.s.is_finite() { f.s.clamp(0.5, 3.0) } else { 1.0 };
-    let text_scale = (bp.settings.accessibility_cfg.ui_text_scale_pct as f32 / 100.0).clamp(0.8, 1.5);
+    let text_scale = bp.settings.accessibility_cfg.ui_text_scale_factor();
     let font = w::font((18.0 * unit * text_scale).max(12.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
     child.set_clip_rect(area);
     let painter = child.painter().clone();
     painter.rect_filled(area, 0.0, Color32::from_rgb(21, 24, 29));
-    let captions = Control::ALL.map(|control| label(control, colors));
+    let captions = Control::ALL.map(|control| caption(control, colors));
     // The saved preset below is not a current applied HDR mapping. Display
     // both existing broker readouts together, including honest unknowns.
     let mut readouts = format!("{}\n{}", shown_witness.feedback.signaling_readout(),
@@ -341,22 +400,33 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
     if let Some(reason) = reason { readouts.push('\n'); readouts.push_str(reason); }
     let unscrolled = layout(&painter, area, unit, &font, &captions, Some(&readouts));
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let focused_control = Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id()));
+    let geometry = Geometry { area, pixels_per_point: ctx.pixels_per_point(), unit, text_scale,
+        cards: unscrolled.cards, targets: unscrolled.targets };
+    let manual_scroll = wheel != 0.0 || f.stick_scroll != 0.0;
     let (scroll_pos, scrolling) = {
         let sc = bp.scroller("rows");
         sc.target -= wheel;
         sc.target += f.stick_scroll;
+        if primary && let Some(card) = geometry.reflow_anchor(
+            editor.layout_geometry, focused_control, manual_scroll)
+        {
+            // Follow the same logical control across resize/text reflow, never a
+            // stale hit rectangle or a wheel/stick gesture on this frame.
+            sc.reveal(card.top() - area.top(), card.bottom() - area.top(), area.height(), 12.0 * unit);
+        }
         sc.clamp(unscrolled.total, area.height());
         let moving = sc.step(ui);
-        (sc.pos, moving || wheel != 0.0 || f.stick_scroll != 0.0 || (sc.pos-sc.target).abs() > 0.5)
+        (sc.pos, moving || manual_scroll || (sc.pos-sc.target).abs() > 0.5)
     };
     let offset = vec2(0.0, -scroll_pos);
-    let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
     let visit = editor.visit;
-    let mut shown = Presentation { frame: ctx.cumulative_frame_nr(), witness: shown_witness,
+    let mut shown = Presentation { frame: ctx.cumulative_frame_nr(), geometry, witness: shown_witness,
         targets: unscrolled.targets.map(|r| r.translate(offset)),
         visible: std::array::from_fn(|i| area.contains_rect(unscrolled.cards[i].translate(offset))
             && child.clip_rect().contains_rect(unscrolled.targets[i].translate(offset))),
-        focus: Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id())),
+        focus: focused_control,
         active: ui.is_visible() && ui.is_enabled() && crate::bigpicture::handoff::focused(&ctx) && !f.app.exiting
         && !f.app.demo && !ctx.will_discard() && listed_dropdown_root(bp)
         && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, &ctx) && !scrolling };
@@ -422,7 +492,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
         painter.rect_filled(card, paint::radius(3.0 * unit),
             if focus { Color32::from_rgb(53, 64, 78) } else { Color32::from_rgb(38, 43, 52) });
         if focus { painter.rect_stroke(card, paint::radius(3.0 * unit), egui::Stroke::new(2.0 * unit, Color32::WHITE), egui::StrokeKind::Inside); }
-        put_text(unscrolled.labels[i].translate(offset), &captions[i], ink);
+        put_text(unscrolled.labels[i].translate(offset), captions[i].0, ink);
+        if unscrolled.values[i].is_positive() {
+            put_text(unscrolled.values[i].translate(offset), &captions[i].1, ink);
+        }
         if control.rail() {
             let (idx, count) = index(control, colors);
             let ratio = idx as f32 / (count - 1) as f32;
@@ -474,12 +547,16 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
             ctx.request_repaint();
         }
     }
-    if primary { editor.gate.finish(shown); }
+    if primary {
+        editor.layout_geometry = Some(geometry);
+        editor.gate.finish(shown);
+    }
     else if !ctx.will_discard() {
         // A retained sizing pass can certify the geometry for the next
         // frame, but never consume the same-frame gesture again.
         if editor.gate.prior.is_none_or(|p| p.frame != shown.frame || p.witness != shown.witness
-            || p.targets != shown.targets || p.visible != shown.visible || p.active != shown.active) {
+            || p.geometry != shown.geometry || p.targets != shown.targets
+            || p.visible != shown.visible || p.active != shown.active) {
             editor.gate.contact = None;
             editor.gate.neutral = shown.active && !pointer.pressed && !pointer.down && !pointer.released;
         }
@@ -519,6 +596,9 @@ mod tests {
     }
     fn shot(frame: u64, witness: Witness) -> Presentation {
         Presentation { frame, witness, targets: screen_targets(), visible: [true; 5],
+            geometry: Geometry { area: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0)),
+                pixels_per_point: 1.0, unit: 1.0, text_scale: 1.0,
+                cards: screen_targets(), targets: screen_targets() },
             focus: Some(Control::Vibrance), active: true }
     }
     fn idle() -> PointerInput {
@@ -602,6 +682,8 @@ mod tests {
             shot(3, Witness { output_identity: Some((13, 3)), ..old }),
             shot(3, Witness { output_identity: Some((12, 4)), ..old }),
             shot(3, changed_preset),
+            // Old track happens to have the same rectangle after a DPI change.
+            Presentation { geometry: Geometry { pixels_per_point: 1.42, ..shot(3, old).geometry }, ..shot(3, old) },
             shot(3, Witness { output_identity: None, editable: false, ..old }),
             // Clipping changes even if the old track geometry remains.
             Presentation { visible: [false, true, true, true, true], ..shot(3, old) },
@@ -687,11 +769,11 @@ mod tests {
     #[test]
     fn w52_color_editor_long_captions_pair_or_stack_without_inverted_tracks() {
         let ctx = egui::Context::default();
-        let labels = ["Очень длинная подпись яркости и насыщенности".into(),
-            "Настройка цветовой температуры дисплея 9300K".into(),
-            "Ajustar una configuración de gama de colores muy larga".into(),
-            "Réinitialiser les couleurs de cet écran aux valeurs par défaut".into(),
-            "Back".into()];
+        let labels = [("Очень длинная подпись яркости и насыщенности", "1.25×".into()),
+            ("Настройка цветовой температуры дисплея", "9300K".into()),
+            ("Ajustar una configuración de gama de colores muy larga", "‹ sRGB ›".into()),
+            ("Réinitialiser les couleurs de cet écran aux valeurs par défaut", String::new()),
+            ("Back", String::new())];
         ctx.run_ui(egui::RawInput::default(), |ui| {
             for unit in [1.0, 1.15, 1.42, 1.5] {
                 for width in [320.0, 620.0, 1040.0, 1920.0] {
@@ -702,14 +784,84 @@ mod tests {
                         assert!(laid.cards[i].is_positive() && laid.cards[i].contains_rect(laid.targets[i]));
                         assert!(laid.targets[i].is_positive() && laid.cards[i].contains_rect(laid.labels[i]));
                         assert!(laid.cards[i].left() >= area.left() && laid.cards[i].right() <= area.right());
+                        if i < 3 {
+                            assert!(laid.values[i].is_positive() && laid.cards[i].contains_rect(laid.values[i]));
+                            assert!(!laid.labels[i].intersect(laid.values[i]).is_positive());
+                            if i < 2 {
+                                assert!(laid.targets[i].top() >= laid.labels[i].bottom());
+                                assert!(laid.targets[i].top() >= laid.values[i].bottom());
+                            }
+                        } else {
+                            assert!(!laid.values[i].is_positive());
+                        }
                         for j in (i+1)..5 { assert!(!laid.cards[i].intersect(laid.cards[j]).is_positive()); }
                     }
                     assert!(laid.reason.is_positive() && laid.cards[0].top() >= laid.reason.bottom());
                     assert!(laid.total >= laid.cards[4].bottom() - area.top());
                     if width >= 1040.0 { assert_eq!(laid.cards[0].top(), laid.cards[1].top()); }
-                    if width == 320.0 { assert!(laid.cards[1].top() > laid.cards[0].bottom()); }
+                    if width == 320.0 {
+                        assert!(laid.cards[1].top() > laid.cards[0].bottom());
+                        assert!(laid.values[1].top() > laid.labels[1].bottom());
+                    }
                 }
             }
         }).textures_delta.clear();
     }
+
+    #[test]
+    fn w52_color_editor_short_view_reflow_reveals_same_back_without_eating_manual_scroll() {
+        use crate::bigpicture::focus::Scroller;
+        let ctx = egui::Context::default();
+        let captions = [("Развернутое описание насыщенности цветов дисплея", "1.25×".into()),
+            ("Настройка цветовой температуры дисплея", "9300K".into()),
+            ("Réglage de la gamme des couleurs de l’écran", "‹ sRGB ›".into()),
+            ("Restaurar los colores predeterminados de la pantalla", String::new()),
+            ("Volver", String::new())];
+        let readout = "HDR signal: unknown\nLa sortie réelle n'est pas confirmée. L'ajustement des couleurs de cet écran est suspendu.";
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let geo = |area: Rect, ppp, unit, text_scale: f32| {
+                let font = w::font(18.0 * unit * text_scale);
+                let laid = layout(ui.painter(), area, unit, &font, &captions, Some(readout));
+                (Geometry { area, pixels_per_point: ppp, unit, text_scale,
+                    cards: laid.cards, targets: laid.targets }, laid)
+            };
+            let old_area = Rect::from_min_size(pos2(25.0, 16.0), vec2(1040.0, 640.0));
+            let (old, old_layout) = geo(old_area, 1.0, 1.0, 1.0);
+            let old_back = old.cards[Control::Back.index()];
+            let mut old_sc = Scroller::default();
+            old_sc.reveal(old_back.top() - old_area.top(), old_back.bottom() - old_area.top(), old_area.height(), 12.0);
+            old_sc.clamp(old_layout.total, old_area.height());
+            for (ppp, unit) in [(1.42, 1.0), (1.0, 1.42), (1.0, 1.5)] {
+                for text_scale in [1.0, 1.25, 1.5] {
+                    for width in [320.0, 620.0, 1040.0] {
+                        let area = Rect::from_min_size(pos2(25.0, 16.0), vec2(width, 240.0));
+                        let (new, laid) = geo(area, ppp, unit, text_scale);
+                        assert!(!laid.reason.intersect(laid.cards[0]).is_positive());
+                        assert_eq!(new.reflow_anchor(Some(old), Some(Control::Back), true), None);
+                        assert_eq!(new.reflow_anchor(Some(new), Some(Control::Back), false), None);
+                        assert_eq!(new.reflow_anchor(Some(old), None, false), None);
+                        for control in [Control::Temperature, Control::Preset, Control::Back] {
+                            let card = new.reflow_anchor(Some(old), Some(control), false).unwrap();
+                            assert_eq!(card, new.cards[control.index()]);
+                            let mut sc = Scroller::default();
+                            sc.pos = old_sc.target;
+                            sc.target = old_sc.target;
+                            sc.reveal(card.top() - area.top(), card.bottom() - area.top(), area.height(), 12.0 * unit);
+                            sc.clamp(laid.total, area.height());
+                            let shown = card.translate(vec2(0.0, -sc.target));
+                            if control == Control::Back || card.height() <= area.height() {
+                                assert!(area.expand(0.01).contains_rect(shown));
+                            } else {
+                                // A maximally wrapped tall card is readable by scrolling;
+                                // it is not converted into an actionable clipped card.
+                                assert!(!area.contains_rect(shown));
+                                assert!((shown.top() - area.top()).abs() < 0.01);
+                            }
+                        }
+                    }
+                }
+            }
+        }).textures_delta.clear();
+    }
+
 }
