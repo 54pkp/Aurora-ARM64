@@ -13,6 +13,11 @@ pub(crate) mod compat_label;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "download_builds.rs"]
 mod download_builds;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) enum DownloadTiming {
+    AvailableWindow(u8, u8),
+    Planned(String),
+}
 #[path = "library_news.rs"]
 mod news;
 #[path = "library_sort.rs"]
@@ -5334,7 +5339,9 @@ impl Library {
         // of the old per-game map and the new inherited default.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.auto_queued.retain_pending(|_, _, app|
-            Self::automatic_update_intent(saved.games.get(&app).map_or(0, |s| s.auto_update), desired));
+            Self::automatic_update_intent(saved.games.get(&app).map_or(0, |s| s.auto_update), desired)
+                && self.games.get(&app).map_or("", |s| s.branch.as_str())
+                    == saved.games.get(&app).map_or("", |s| s.branch.as_str()));
         self.default_auto_updates = desired;
         // A reread retires the review even when settings are unchanged.
         self.default_update_revision = self.default_update_revision.wrapping_add(1);
@@ -5436,8 +5443,10 @@ impl Library {
                         if let Some(egui) = &self.egui {
                             egui.request_repaint_after(wait);
                         }
-                    }
-                    return;
+                    } else { return; }
+                    // A genuine scheduler discovery may prepare exact eligible
+                    // releases, but only the actor can arm their individual timers.
+                    // A permission window alone still has no per-game deadline.
                 }
             }
         }
@@ -8783,7 +8792,19 @@ impl Library {
             let Some(rules) = self.auto_update_rules(ctx.state, flags) else { return false; };
             if !Self::automatic_update_admitted(rules.gate, s.auto_update, rules.inherited) { return false; }
             let release = owned.and_then(|app| client::download::auto_guard::Release::lookup(&request.branch, &app.branches));
+            let prepare = if let Some(range) = rules.window {
+                let (hm, seconds) = crate::bigpicture::system::local_clock_hm();
+                if !super::downloads::admits_update(Some(range), &hm) {
+                    if release.is_none() || super::downloads::next_update_check(range, &hm, seconds).is_none() { return false; }
+                    // Scheduling an update must never implicitly schedule a beta switch.
+                    let Some(copy) = installed else { return false; };
+                    let (build, branch) = local::manage::installed_build(copy);
+                    if build == 0 || branch != request.branch || ctx.local.incomplete_scans.contains(&copy.library) { return false; }
+                    Some(client::download::ScheduleWindow::from_hours(range.0, range.1))
+                } else { None }
+            } else { None };
             let Some(intent) = self.auto_queued.publish(rules.owner, rules.epoch, id, release) else { return false; };
+            let intent = if let Some(window) = prepare { intent.for_window(window) } else { intent };
             ctx.send(Command::AutoInstall(request, intent));
             return true;
         }
@@ -15247,6 +15268,12 @@ impl Library {
     }
 
     pub(crate) fn set_game_branch(&mut self, id: AppId, branch: String) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.games.get(&id).map_or("", |s| s.branch.as_str()) != branch {
+            // Before a new channel is visible, retire any old uncommitted offer;
+            // a delayed timer may not pin even if that old build still exists.
+            self.auto_queued.revoke(id);
+        }
         self.games.entry(id).or_default().branch = branch;
     }
 

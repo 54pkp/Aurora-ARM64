@@ -21852,7 +21852,8 @@ fn steam_downloads(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let integrity_ids:Vec<Id>=vec![];
 
-    let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    #[allow(unused_mut)] // only native actor-backed reservations enter this section
+    let [mut upcoming, mut scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut skip_policies = Vec::new();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -22003,6 +22004,10 @@ fn steam_downloads(
             updates.iter().map(|(id, ..)| lib.download_update_mode(cx.state.steam_id, *id)).collect()
         }).unwrap_or_default()
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut planned = if updates.is_empty() { Default::default() } else {
+        with_library(f.app, f.actions, |lib, cx| lib.deferred_update_labels(cx.state)).unwrap_or_default()
+    };
     // The terminal AppID cache alone does not identify a job. Query the
     // existing retained per-app receipts once; a new worker, queued or held
     // task never inherits an old result or recovery contact.
@@ -22040,8 +22045,22 @@ fn steam_downloads(
                 text: super::manage::auto_update_label(mode).to_owned(), error: false,
             };
         }
-        // The installed-copy snapshot has no due timestamp. Neither a
-        // preferred priority, the local window nor the next scan is a booking.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(timing) = planned.remove(&(*id, path.clone())) {
+            use crate::builtin::library::DownloadTiming::*;
+            match timing {
+                Planned(at) => {
+                    row.right_status = Re5DownloadRightStatus::Text { text: at, error: false };
+                    scheduled.push(row);
+                    continue;
+                }
+                AvailableWindow(from, to) => {
+                    let label = download_queue::available_hours(i18n::language(), from, to);
+                    if row.meta.is_empty() { row.meta = label; } else { row.meta.push_str(&format!(" · {label}")); }
+                }
+            }
+        }
+        // Even a known permitted window stays in Unscheduled without a live timer.
         unscheduled.push(row);
     }
     for d in completed {
@@ -24698,6 +24717,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             y = all_rect.bottom() + 16.0 * s;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut fallback_plans = with_library(f.app, f.actions, |lib, cx| lib.deferred_update_labels(cx.state)).unwrap_or_default();
         for (n, (uid, name, size, lib_path, required)) in updates.iter().enumerate() {
             let status = if *required {
                 t!("Update required · {size}", size = ui::bytes(*size))
@@ -24705,6 +24726,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 t!("An update is available.").to_string()
             } else {
                 t!("Cached version differs").to_string()
+            };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let status = match fallback_plans.remove(&(*uid, lib_path.clone())) {
+                Some(crate::builtin::library::DownloadTiming::Planned(at)) => format!(
+                    "{} · {at}", i18n::steam_loc_or("#Downloads_Section_Scheduled", "Scheduled")),
+                Some(crate::builtin::library::DownloadTiming::AvailableWindow(from, to)) => format!(
+                    "{status} · {}", download_queue::available_hours(i18n::language(), from, to)),
+                None => status,
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let row_id = view.with((*uid, lib_path));

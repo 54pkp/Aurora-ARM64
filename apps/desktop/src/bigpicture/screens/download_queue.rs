@@ -23,6 +23,17 @@ use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequ
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use client::download::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
 
+/// This label describes permission, never a booking for a title.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn available_hours(lang: i18n::Lang, from: u8, to: u8) -> String {
+    use i18n::Lang::*;
+    let caption = match lang {
+        English => "Available window", SimplifiedChinese => "可用时段",
+        French => "Plage autorisée", Spanish => "Horario permitido", Russian => "Допустимое время",
+    };
+    format!("{caption}: {from:02}:00–{to:02}:00")
+}
+
 /// The legend is display-only. Use the same native worker leased to the hero
 /// and do not substitute a raw AppID, which survives job and login changes.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

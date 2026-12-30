@@ -598,6 +598,7 @@ pub fn apply_throttle_to_progress(
 #[derive(Default)]
 struct LiveThrottle {
     policy: ThrottlePolicy,
+    schedule_revision: u64,
     workers: Vec<std::sync::Weak<depot::Progress>>,
 }
 
@@ -610,6 +611,10 @@ impl LiveThrottle {
     }
 
     fn publish(&mut self, policy: ThrottlePolicy) {
+        if (self.policy.auto_updates_enabled, self.policy.allowed_window)
+            != (policy.auto_updates_enabled, policy.allowed_window) {
+            self.schedule_revision = self.schedule_revision.wrapping_add(1);
+        }
         self.policy = policy;
         self.workers.retain(|w| {
             let Some(worker) = w.upgrade() else { return false };
@@ -935,6 +940,12 @@ pub fn speed_limit_kbps() -> u64 {
 /// Read the currently configured bandwidth/schedule throttle policy.
 pub fn active_throttle_policy() -> ThrottlePolicy {
     ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner()).policy
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn automatic_plan_policy() -> (ThrottlePolicy, u64) {
+    let live = ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner());
+    (live.policy, live.schedule_revision)
 }
 
 // Only new native automatic queue writes spend this gate. The committed
