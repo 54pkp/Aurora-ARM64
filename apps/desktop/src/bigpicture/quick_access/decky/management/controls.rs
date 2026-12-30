@@ -316,19 +316,33 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchEditSession {
+    route_id: Id,
+    entered_frame: u64,
+    last_frame: u64,
+}
+
 #[derive(Default)]
 pub(super) struct PluginSearch {
     query: String,
+    session: Option<SearchEditSession>,
 }
 
 impl PluginSearch {
     pub(super) fn clear(&mut self) {
         self.query.clear();
+        self.session = None;
     }
 
     #[cfg(test)]
     pub(super) fn fixture(query: &str) -> Self {
-        Self { query: query.to_owned() }
+        Self { query: query.to_owned(), session: None }
+    }
+
+    #[cfg(test)]
+    pub(super) fn query(&self) -> &str {
+        &self.query
     }
 
     pub(super) fn filter(&self) -> SearchTerms {
@@ -340,21 +354,64 @@ impl PluginSearch {
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, id: Id) -> bool {
         let rect = rows.next_rect(44.0);
         let clip = rows.clip.intersect(rows.ui.clip_rect());
-        let visible = rect.intersect(clip).is_positive();
-        let editable = rows.active && visible;
+        let active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible();
+        let full_visible = rect.is_positive()
+            && rect.is_finite()
+            && clip.is_positive()
+            && clip.is_finite()
+            && clip.contains_rect(rect);
         let hit = rows.focus.item(rows.ui, id, rect, Rect::NOTHING, rows.place);
         let text_id = id.with("query");
-        if editable && hit.activated {
-            rows.ui.memory_mut(|m| m.request_focus(text_id));
+        let frame = rows.ui.ctx().cumulative_frame_nr();
+        let discarding = rows.ui.ctx().will_discard();
+
+        // Only a continuing, same-route, same-visit edit session on a fully
+        // visible active row may keep egui text/IME focus across frames.
+        // Any deactivation, clipping, focus departure, or visit gap revokes
+        // stale text focus BEFORE TextEdit runs so queued IME/Text cannot
+        // mutate an unseen or covered query.
+        let same_visit = self.session.is_some_and(|s| {
+            s.route_id == id
+                && frame >= s.last_frame
+                && frame.saturating_sub(s.last_frame) <= 1
+        });
+        let had_text_focus = rows.ui.memory(|m| m.has_focus(text_id));
+        let session_can_keep_focus = active
+            && full_visible
+            && rows.focus.current == Some(id)
+            && same_visit
+            && had_text_focus;
+        let can_edit_now = session_can_keep_focus
+            && self.session.is_some_and(|s| frame > s.entered_frame);
+
+        if !can_edit_now && had_text_focus {
+            rows.ui.memory_mut(|m| m.surrender_focus(text_id));
         }
+        if !session_can_keep_focus {
+            self.session = None;
+        }
+
+        // Clipped pad-A only scrolls to reveal the row; it never requests text
+        // focus or edits the query.
+        if active && hit.activated && !full_visible {
+            rows.focus.moved = true;
+        }
+
+        // Pointer click on a fully visible active row can still enter focus,
+        // while a clipped or inactive row disables the TextEdit completely.
+        // When pad-A activates a newly focused row, defer request_focus until
+        // after TextEdit runs so same-frame A+Text cannot mutate the query.
+        let pad_enter = active && full_visible && hit.activated && !can_edit_now;
+        let field_enabled = active && full_visible;
         let mut field = egui::Ui::new(
             rows.ui.ctx().clone(),
             id.with("field"),
             egui::UiBuilder::new().max_rect(rect).layer_id(rows.ui.layer_id()),
         );
         field.set_clip_rect(clip);
+        let prev_query = if !can_edit_now { Some(self.query.clone()) } else { None };
         let response = field
-            .add_enabled_ui(editable, |ui| {
+            .add_enabled_ui(field_enabled, |ui| {
                 ui.add_sized(
                     rect.size(),
                     egui::TextEdit::singleline(&mut self.query)
@@ -365,23 +422,69 @@ impl PluginSearch {
                 )
             })
             .inner;
-        if editable && (response.gained_focus() || response.clicked()) {
+
+        let mut pointer_entered = false;
+        if field_enabled && (response.gained_focus() || response.clicked()) {
             rows.focus.current = Some(id);
             rows.focus.by_pointer = false;
+            pointer_entered = !can_edit_now;
         }
-        if rows.active && response.has_focus() && (!visible || rows.focus.current != Some(id)) {
-            rows.ui.memory_mut(|m| m.surrender_focus(text_id));
+
+        if let Some(prev) = prev_query {
+            if self.query != prev {
+                self.query = prev;
+            }
         }
+
+        if pad_enter {
+            if !discarding {
+                rows.ui.memory_mut(|m| m.request_focus(text_id));
+                self.session = Some(SearchEditSession {
+                    route_id: id,
+                    entered_frame: frame,
+                    last_frame: frame,
+                });
+            }
+        } else if pointer_entered {
+            if !discarding {
+                if !response.has_focus() {
+                    rows.ui.memory_mut(|m| m.request_focus(text_id));
+                }
+                self.session = Some(SearchEditSession {
+                    route_id: id,
+                    entered_frame: frame,
+                    last_frame: frame,
+                });
+            }
+        } else if session_can_keep_focus && (response.has_focus() || !can_edit_now) {
+            if !can_edit_now && !discarding {
+                rows.ui.memory_mut(|m| m.request_focus(text_id));
+            }
+            if !discarding {
+                if let Some(s) = &mut self.session {
+                    s.last_frame = frame;
+                }
+            }
+        } else {
+            self.session = None;
+            if response.has_focus() {
+                rows.ui.memory_mut(|m| m.surrender_focus(text_id));
+            }
+        }
+
         if rows.focus.current == Some(id) {
             rows.focus.ring_around_clipped(rect, 4.0 * rows.s, clip);
         }
         record_qa_focus_label(rows, id, rect, rows.focus.current == Some(id), t!("Search"));
 
-        let editing = editable && response.changed();
+        let editing = can_edit_now && !discarding && response.changed();
         let clear = !self.query.is_empty()
             && action_button(rows, id.with("clear"), icons::X, t!("Clear"), "", false);
         if clear {
             self.clear();
+            if rows.ui.memory(|m| m.has_focus(text_id)) {
+                rows.ui.memory_mut(|m| m.surrender_focus(text_id));
+            }
             rows.focus.current = Some(id);
             rows.focus.by_pointer = false;
         }

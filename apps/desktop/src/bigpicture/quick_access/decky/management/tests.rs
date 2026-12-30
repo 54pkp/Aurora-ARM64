@@ -3694,3 +3694,315 @@ async fn p09b_live_loader_full_lifecycle_on_readonly_plugins_root() {
     assert_eq!(fixture.grants.0.lock().unwrap().len(), 1);
     assert_eq!(fixture.grants.0.lock().unwrap()[0].name, "Sibling Stable");
 }
+
+#[test]
+fn w53_m29l_decky_filter_clipped_150_scale_reveals_only_and_blocks_same_frame_a_text() {
+    use crate::bigpicture::focus::{Focus, Place};
+
+    let ctx = d0411_ui_context();
+    let theme = ui::Theme::default();
+    let catalog = w52_plugin_focus_catalog();
+    let search_id = controls::catalog_search_id();
+    let text_id = search_id.with("query");
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 2400.0));
+    let mut focus = Focus::default();
+    focus.current = Some(search_id);
+    let mut search = controls::PluginSearch::fixture("Alpha");
+
+    let run_list = |ctx: &egui::Context,
+                    focus: &mut Focus,
+                    search: &mut controls::PluginSearch,
+                    clip: egui::Rect,
+                    active: bool,
+                    press_a: bool,
+                    events: Vec<egui::Event>| {
+        let mut intent = None;
+        let mut row_rect = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ui| {
+                focus.begin_drawer(ui, None, press_a, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus,
+                    clip,
+                    span: screen.x_range().shrink(12.0),
+                    y: 20.0,
+                    s: 1.5,
+                    active,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                intent = controls::list(
+                    &mut rows,
+                    Notice::Ready,
+                    None,
+                    Some(&catalog),
+                    true,
+                    controls::UpdateCheckView { checking: false, failed: false, candidates: None },
+                    controls::OverlapContext::default(),
+                    search,
+                );
+                row_rect = rows.focus.focused().map(|(rect, _)| rect);
+            },
+        );
+        out.textures_delta.clear();
+        (intent, row_rect.expect("search row must be registered"))
+    };
+
+    // Frame 0: measure exact search row geometry at narrow 150% scale.
+    let (intent, search_rect) = run_list(&ctx, &mut focus, &mut search, screen, true, false, Vec::new());
+    assert!(intent.is_none());
+    assert_eq!(search.query(), "Alpha");
+
+    // Clip so only a 4px bottom sliver of the search row is visible.
+    let sliver_clip = egui::Rect::from_min_max(
+        egui::pos2(0.0, search_rect.bottom() - 4.0),
+        egui::pos2(screen.right(), search_rect.bottom() + 480.0),
+    );
+    assert!(search_rect.intersect(sliver_clip).is_positive());
+    assert!(!sliver_clip.contains_rect(search_rect));
+
+    // Frame 1: clipped to a sliver + pad A + Text + IME in same frame.
+    // Must only scroll-reveal, never acquire text focus, never edit or send SearchChanged.
+    let (intent, _) = run_list(
+        &ctx,
+        &mut focus,
+        &mut search,
+        sliver_clip,
+        true,
+        true,
+        vec![
+            egui::Event::Text("x".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("y".into())),
+        ],
+    );
+    assert!(intent.is_none());
+    assert_eq!(search.query(), "Alpha");
+    assert!(focus.moved, "clipped pad A must request scroll reveal");
+    assert!(!ctx.memory(|m| m.has_focus(text_id)));
+
+    // Full clip containing the whole search row cleanly.
+    let full_clip = egui::Rect::from_min_max(
+        egui::pos2(0.0, (search_rect.top() - 16.0).max(0.0)),
+        egui::pos2(screen.right(), search_rect.bottom() + 480.0),
+    );
+    assert!(full_clip.contains_rect(search_rect));
+
+    // Frame 2: fully visible + pad A + Text in the SAME frame.
+    // Focus enters after TextEdit so same-frame Text cannot mutate query or emit SearchChanged.
+    let (intent, _) = run_list(
+        &ctx,
+        &mut focus,
+        &mut search,
+        full_clip,
+        true,
+        true,
+        vec![egui::Event::Text("z".into())],
+    );
+    assert!(intent.is_none());
+    assert_eq!(search.query(), "Alpha");
+    assert!(ctx.memory(|m| m.has_focus(text_id)));
+
+    // Frame 3: next frame on same route/visit with full visibility accepts fresh text.
+    let (intent, _) = run_list(
+        &ctx,
+        &mut focus,
+        &mut search,
+        full_clip,
+        true,
+        false,
+        vec![egui::Event::Text("!".into())],
+    );
+    assert!(matches!(intent, Some(controls::Intent::SearchChanged)));
+    let edited_query = search.query().to_owned();
+    assert!(edited_query.contains('!'));
+    assert_ne!(edited_query, "Alpha");
+    assert!(ctx.memory(|m| m.has_focus(text_id)));
+
+    // Frame 4: list scrolls/scales so the already-focused search row is clipped to a 4px sliver.
+    // Stale IME/Text focus must be revoked BEFORE TextEdit runs; query and result order stay intact.
+    let (intent, _) = run_list(
+        &ctx,
+        &mut focus,
+        &mut search,
+        sliver_clip,
+        true,
+        false,
+        vec![
+            egui::Event::Text("q".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("w".into())),
+        ],
+    );
+    assert!(intent.is_none());
+    assert_eq!(search.query(), edited_query);
+    assert!(!ctx.memory(|m| m.has_focus(text_id)));
+
+    // Frame 5: scrolled back into full view with NO fresh gesture; stray text is ignored.
+    let (intent, _) = run_list(
+        &ctx,
+        &mut focus,
+        &mut search,
+        full_clip,
+        true,
+        false,
+        vec![egui::Event::Text("k".into())],
+    );
+    assert!(intent.is_none());
+    assert_eq!(search.query(), edited_query);
+    assert!(!ctx.memory(|m| m.has_focus(text_id)));
+}
+
+#[test]
+fn w53_m29l_decky_filter_inactive_cover_revokes_focus_and_preserves_catalog_and_store_queries() {
+    use crate::bigpicture::focus::{Focus, Place};
+
+    let ctx = d0411_ui_context();
+    let theme = ui::Theme::default();
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(340.0, 760.0));
+    let catalog_id = controls::catalog_search_id();
+    let catalog_text_id = catalog_id.with("query");
+    let store_id = qa_id("decky-store-search");
+    let store_text_id = store_id.with("query");
+
+    let mut focus = Focus::default();
+    let mut catalog_search = controls::PluginSearch::fixture("Armada");
+    let mut store_search = controls::PluginSearch::fixture("Vela");
+
+    let run_search = |ctx: &egui::Context,
+                      focus: &mut Focus,
+                      search: &mut controls::PluginSearch,
+                      id: egui::Id,
+                      active: bool,
+                      press_a: bool,
+                      events: Vec<egui::Event>| {
+        let mut edited = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ui| {
+                focus.begin_drawer(ui, None, press_a, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus,
+                    clip: screen,
+                    span: screen.x_range().shrink(12.0),
+                    y: 40.0,
+                    s: 1.5,
+                    active,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                edited = search.show(&mut rows, id);
+            },
+        );
+        out.textures_delta.clear();
+        edited
+    };
+
+    // Enter focus on Catalog search (Frame 0: pad A -> Frame 1: fresh text).
+    focus.current = Some(catalog_id);
+    assert!(!run_search(&ctx, &mut focus, &mut catalog_search, catalog_id, true, true, Vec::new()));
+    assert!(ctx.memory(|m| m.has_focus(catalog_text_id)));
+    assert!(run_search(
+        &ctx,
+        &mut focus,
+        &mut catalog_search,
+        catalog_id,
+        true,
+        false,
+        vec![egui::Event::Text("2".into())],
+    ));
+    let catalog_after_edit = catalog_search.query().to_owned();
+    assert!(catalog_after_edit.contains('2'));
+    assert_ne!(catalog_after_edit, "Armada");
+    assert_eq!(store_search.query(), "Vela");
+
+    // Cover / deactivate (rows.active = false): must revoke old text focus immediately
+    // BEFORE TextEdit, preserve local query, and ignore Text/IME.
+    assert!(!run_search(
+        &ctx,
+        &mut focus,
+        &mut catalog_search,
+        catalog_id,
+        false,
+        false,
+        vec![
+            egui::Event::Text("blocked".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("ime".into())),
+        ],
+    ));
+    assert_eq!(catalog_search.query(), catalog_after_edit);
+    assert!(!ctx.memory(|m| m.has_focus(catalog_text_id)));
+
+    // Uncover cleanly (rows.active = true, no new gesture): stale Text must not edit.
+    assert!(!run_search(
+        &ctx,
+        &mut focus,
+        &mut catalog_search,
+        catalog_id,
+        true,
+        false,
+        vec![egui::Event::Text("stale".into())],
+    ));
+    assert_eq!(catalog_search.query(), catalog_after_edit);
+    assert!(!ctx.memory(|m| m.has_focus(catalog_text_id)));
+
+    // Switch to Store route: Store keeps and edits its own query independently.
+    focus.current = Some(store_id);
+    assert!(!run_search(
+        &ctx,
+        &mut focus,
+        &mut store_search,
+        store_id,
+        true,
+        true,
+        vec![egui::Event::Text("ignored_same_frame".into())],
+    ));
+    assert_eq!(store_search.query(), "Vela");
+    assert!(run_search(
+        &ctx,
+        &mut focus,
+        &mut store_search,
+        store_id,
+        true,
+        false,
+        vec![egui::Event::Text("X".into())],
+    ));
+    let store_after_edit = store_search.query().to_owned();
+    assert!(store_after_edit.contains('X'));
+    assert_ne!(store_after_edit, "Vela");
+    assert_eq!(catalog_search.query(), catalog_after_edit);
+    assert!(ctx.memory(|m| m.has_focus(store_text_id)));
+
+    // Return to Catalog after a visit gap, even if egui memory still held old focus.
+    focus.current = Some(catalog_id);
+    ctx.memory_mut(|m| m.request_focus(catalog_text_id));
+    assert!(!run_search(
+        &ctx,
+        &mut focus,
+        &mut catalog_search,
+        catalog_id,
+        true,
+        false,
+        vec![egui::Event::Text("ghost".into())],
+    ));
+    assert_eq!(catalog_search.query(), catalog_after_edit);
+    assert!(!ctx.memory(|m| m.has_focus(catalog_text_id)));
+
+    // Fresh focus return on Catalog edits Catalog only; Store query remains preserved.
+    assert!(!run_search(&ctx, &mut focus, &mut catalog_search, catalog_id, true, true, Vec::new()));
+    assert!(run_search(
+        &ctx,
+        &mut focus,
+        &mut catalog_search,
+        catalog_id,
+        true,
+        false,
+        vec![egui::Event::Text("!".into())],
+    ));
+    assert!(catalog_search.query().contains('!'));
+    assert_ne!(catalog_search.query(), catalog_after_edit);
+    assert_eq!(store_search.query(), store_after_edit);
+}
