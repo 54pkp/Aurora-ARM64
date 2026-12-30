@@ -142,20 +142,30 @@ pub(crate) fn steam_osk_badge_rect(
     scale: f32,
 ) -> Rect {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
-    let dim = (20.0 * s).min(rect.height() - 4.0 * s).min(rect.width() * 0.4).max(1.0);
-    let side_inset = 6.0 * s;
+    let dim = (20.0 * s)
+        .min((rect.height() - 4.0 * s).max(rect.height() * 0.6))
+        .min(rect.height())
+        .min(rect.width() * 0.4)
+        .max(1.0)
+        .min(rect.width().min(rect.height()).max(0.0));
+    let side_inset = (6.0 * s)
+        .min(rect.width() * 0.15)
+        .min(((rect.width() - dim) * 0.5).max(0.0));
     let bottom_inset = match placement {
         SteamOskActionPlacement::Spacebar => 7.0 * s,
         _ => 5.0 * s,
-    };
-    let cy = rect.bottom() - bottom_inset - dim * 0.5;
+    }
+    .min(((rect.height() - dim) * 0.5).max(0.0));
+    let cy = (rect.bottom() - bottom_inset - dim * 0.5)
+        .clamp(rect.top() + dim * 0.5, (rect.bottom() - dim * 0.5).max(rect.top() + dim * 0.5));
     let cx = match placement {
         SteamOskActionPlacement::LeftModifier => rect.right() - side_inset - dim * 0.5,
         SteamOskActionPlacement::RightModifier | SteamOskActionPlacement::Spacebar => {
             rect.left() + side_inset + dim * 0.5
         }
         SteamOskActionPlacement::Centered => rect.left() + side_inset + dim * 0.5,
-    };
+    }
+    .clamp(rect.left() + dim * 0.5, (rect.right() - dim * 0.5).max(rect.left() + dim * 0.5));
     Rect::from_center_size(pos2(cx, cy), vec2(dim, dim))
 }
 
@@ -167,26 +177,40 @@ pub(crate) fn steam_osk_label_anchor(
     scale: f32,
 ) -> (Pos2, Align2, Rect) {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let badge_reserve = if has_badge {
+        let badge = steam_osk_badge_rect(rect, placement, s);
+        let actual = match placement {
+            SteamOskActionPlacement::LeftModifier => (rect.right() - badge.left()) + 2.0 * s,
+            SteamOskActionPlacement::RightModifier
+            | SteamOskActionPlacement::Spacebar
+            | SteamOskActionPlacement::Centered => (badge.right() - rect.left()) + 2.0 * s,
+        };
+        actual.min(28.0 * s).min(rect.width() * 0.65)
+    } else {
+        0.0
+    };
+    let avail_w = (rect.width() - badge_reserve).max(0.0);
     // Keep the 12 CSS action-label line optically inside the visible cap.
-    let left_pad = (7.0 * s).min(rect.width() * 0.5);
-    let right_pad = (8.0 * s).min(rect.width() * 0.5);
-    let pad_b = (6.65 * s).min(rect.height() * 0.5);
-    let badge_reserve = if has_badge { 28.0 * s } else { 0.0 };
+    let left_pad = (7.0 * s).min(avail_w * 0.25);
+    let right_pad = (8.0 * s).min(avail_w * 0.25);
+    let pad_b = (6.65 * s).min(rect.height() * 0.35);
     match placement {
         SteamOskActionPlacement::LeftModifier => {
-            let max_x = (rect.right() - badge_reserve).max(rect.left() + left_pad);
+            let max_x = (rect.right() - badge_reserve).max(rect.left());
             let clip = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(max_x, rect.bottom()));
             (pos2(rect.left() + left_pad, rect.bottom() - pad_b), Align2::LEFT_BOTTOM, clip)
         }
         SteamOskActionPlacement::RightModifier => {
-            let min_x = (rect.left() + badge_reserve).min(rect.right() - right_pad);
+            let min_x = (rect.left() + badge_reserve).min(rect.right());
             let clip = Rect::from_min_max(pos2(min_x, rect.top()), pos2(rect.right(), rect.bottom()));
             (pos2(rect.right() - right_pad, rect.bottom() - pad_b), Align2::RIGHT_BOTTOM, clip)
         }
         SteamOskActionPlacement::Spacebar => {
             let min_x = (rect.left() + badge_reserve).min(rect.right());
             let clip = Rect::from_min_max(pos2(min_x, rect.top()), rect.max);
-            (pos2(rect.center().x, rect.center().y - 0.7 * s), Align2::CENTER_CENTER, clip)
+            let half = (rect.center().x - min_x).min(rect.right() - rect.center().x);
+            let anchor_x = if half > 4.0 * s { rect.center().x } else { clip.center().x };
+            (pos2(anchor_x, rect.center().y - 0.7 * s), Align2::CENTER_CENTER, clip)
         }
         SteamOskActionPlacement::Centered => {
             let min_x = (rect.left() + badge_reserve).min(rect.right());
@@ -772,7 +796,7 @@ fn layout_candidate_bar_core(
         let slot_gap = gap.min(slots_w / (2.0 * count as f32));
         let slot_w = (slots_w - slot_gap * (count - 1) as f32) / count as f32;
         for i in 0..count {
-            let left = x + i as f32 * (slot_w + slot_gap);
+            let left = (x + i as f32 * (slot_w + slot_gap)).min(slots_right);
             let right = if i + 1 == count { slots_right } else { (left + slot_w).min(slots_right) };
             candidate_rects.push(rail_cell(left, right));
         }
@@ -911,11 +935,27 @@ fn paint_ime_line(
         2.0 * left.min(right)
     };
     if width > 2.0 {
-        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, width - 1.0);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
-        paint_if_fits(p.layout_job(job));
+        let try_elide = |size: f32, max_w: f32| {
+            let mut f = font.clone();
+            f.size = size;
+            let mut job = egui::text::LayoutJob::simple(label.to_owned(), f, ink, max_w);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('\u{2026}');
+            paint_if_fits(p.layout_job(job))
+        };
+        if !try_elide(font.size, width - 1.0) {
+            let floor = 5.0_f32.min(font.size);
+            let mut size = font.size;
+            while size > floor {
+                size = (size * 0.84).max(floor);
+                if paint_if_fits(p.layout_no_wrap(label.to_owned(), FontId::new(size, font.family.clone()), ink))
+                    || try_elide(size, (width - 1.0).max(1.0))
+                {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2756,5 +2796,95 @@ mod tests {
             p.rect_filled(el.bottom_row[6], CornerRadius::ZERO, STEAM_OSK_DARK_INK);
             paint_steam_osk_utility_icon(p, el.bottom_row[6], SteamOskUtilityIcon::DismissKeyboard, Color32::WHITE, 1.0);
         });
+    }
+
+    #[test]
+    fn w52_m28o_action_badge_and_label_anchor_stay_inside_narrow_high_scale_caps() {
+        for s in [1.0_f32, 1.25, 1.42, 1.5, 1.875] {
+            for origin in [pos2(0.0, 0.0), pos2(137.37, 511.25)] {
+                for (w, h) in [(52.0, 44.0), (74.0, 44.0), (60.0, 28.0), (150.0, 44.0), (629.5, 44.0)] {
+                    let rect = Rect::from_min_size(origin, vec2(w, h));
+                    for placement in [
+                        SteamOskActionPlacement::LeftModifier,
+                        SteamOskActionPlacement::RightModifier,
+                        SteamOskActionPlacement::Spacebar,
+                        SteamOskActionPlacement::Centered,
+                    ] {
+                        let badge = steam_osk_badge_rect(rect, placement, s);
+                        assert!(badge.is_positive() && rect.expand(1e-3).contains_rect(badge));
+                        let (anchor, align, clip) = steam_osk_label_anchor(rect, placement, true, s);
+                        assert!(clip.is_positive() && rect.expand(1e-3).contains_rect(clip));
+                        match placement {
+                            SteamOskActionPlacement::LeftModifier => {
+                                assert_eq!(align, Align2::LEFT_BOTTOM);
+                                assert!(anchor.x < clip.right());
+                                assert!(clip.right() <= badge.left() + 1e-3);
+                            }
+                            SteamOskActionPlacement::RightModifier => {
+                                assert_eq!(align, Align2::RIGHT_BOTTOM);
+                                assert!(anchor.x > clip.left());
+                                assert!(badge.right() <= clip.left() + 1e-3);
+                            }
+                            SteamOskActionPlacement::Spacebar => {
+                                assert_eq!(align, Align2::CENTER_CENTER);
+                                assert!(badge.right() <= clip.left() + 1e-3);
+                                assert!(clip.expand(1e-3).contains(anchor));
+                            }
+                            SteamOskActionPlacement::Centered => {
+                                assert_eq!(align, Align2::CENTER_CENTER);
+                                assert!(badge.right() <= clip.left() + 1e-3);
+                                assert!(clip.expand(1e-3).contains(anchor));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m28o_candidate_bar_long_preedit_and_high_scale_preserve_controls_within_bounds() {
+        let ctx = text_only();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let preedit = "zhonghuarenmingongheguo  Pinyin limit reached";
+        let words = ["Alpha", "Beta", "Gamma", "Delta", "LongCandidatePhrase"];
+        for s in [1.25_f32, 1.5, 1.875] {
+            for origin in [pos2(117.37, 19.25), pos2(117.37, 512.75)] {
+                for bar_size in [vec2(300.0, 22.0), vec2(460.0, 28.0 * s)] {
+                    let bar = Rect::from_min_size(origin, bar_size);
+                    let mut painted_layout = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let lay = layout_candidate_bar_measured(ui.painter(), bar, &words, 12, 18, s);
+                        assert_eq!(lay.candidate_rects.len(), 5);
+                        assert_eq!(lay.page_rect.right(), bar.right());
+                        let mut cells = vec![lay.preedit_rect, lay.prev_btn];
+                        cells.extend_from_slice(&lay.candidate_rects);
+                        cells.extend([lay.next_btn, lay.page_rect]);
+                        for (i, cell) in cells.iter().enumerate() {
+                            assert!(cell.is_positive() && bar.contains_rect(*cell));
+                            assert!(!cells[i + 1..].iter().any(|o| cell.intersect(*o).is_positive()));
+                        }
+                        paint_candidate_bar(ui.painter(), &lay, preedit, &words, 0,
+                            Some(CandidateBarFocus::Word(4)), 12, 18, s);
+                        painted_layout = Some(lay);
+                    });
+                    out.textures_delta.clear();
+                    let lay = painted_layout.expect("candidate bar layout");
+                    for (cell, expected_text) in [
+                        (lay.prev_btn, Some("<")),
+                        (lay.next_btn, Some(">")),
+                        (lay.page_rect, Some("12/18")),
+                        (lay.preedit_rect, None),
+                    ] {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                            if shape.clip_rect == cell
+                                && expected_text.is_none_or(|want| t.galley.job.text == want)
+                                && cell.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
+                            "missing bounded text in {cell:?} at scale={s}");
+                    }
+                    assert!(out.shapes.iter().all(|shape| bar.expand(1e-3).contains_rect(shape.clip_rect)));
+                }
+            }
+        }
     }
 }

@@ -430,19 +430,27 @@ pub(crate) fn paint_host_cap_with_shine(
     {
         painted_badge = true;
         let box_rect = if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
-            badge_w = 26.0 * s;
             steam_osk_badge_rect(rect, action_placement, s)
         } else {
-            let badge_dim = if ordinary_reference { 20.0 * s } else { 18.0 * s };
+            let badge_dim = (if ordinary_reference { 20.0 * s } else { 18.0 * s })
+                .min((rect.height() - 4.0 * s).max(rect.height() * 0.6))
+                .min(rect.height())
+                .min(rect.width() * 0.4)
+                .max(1.0);
             badge_w = badge_dim + 4.0 * s;
             Rect::from_center_size(
                 pos2(rect.left() + badge_w * 0.5 + 4.0 * s, rect.center().y),
                 vec2(badge_dim, badge_dim),
             )
+            .intersect(rect)
         };
-        let glyph = remap_face(glyph, family, swapped_ab);
-        if !ordinary_reference || !super::glyphs::paint_official_osk_badge(&p, box_rect, glyph, family, focused) {
-            paint_glyph(&p, box_rect, glyph, family, glyph_style, s);
+        let badge_clip = clip.intersect(box_rect);
+        if badge_clip.is_positive() {
+            let badge_p = p.with_clip_rect(badge_clip);
+            let glyph = remap_face(glyph, family, swapped_ab);
+            if !ordinary_reference || !super::glyphs::paint_official_osk_badge(&badge_p, box_rect, glyph, family, focused) {
+                paint_glyph(&badge_p, box_rect, glyph, family, glyph_style, s);
+            }
         }
     }
     let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
@@ -481,30 +489,51 @@ pub(crate) fn paint_host_cap_with_shine(
         } else if ordinary_character || spacebar_caption { w::font(size) }
         else if shift_bold { w::font_bold(size) }
         else if medium { w::font_medium(size) } else { w::font_semibold(size) };
-    if !single || legend > 0.0 {
-        let width = p.layout_no_wrap(cap.label.to_owned(), font(size), ink).size().x;
-        let max_w = if spacebar_caption {
-            (rect.width() - 2.0 * badge_w - 8.0 * s).max(1.0)
+    let (anchor, align, text_area, max_w) =
+        if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
+            let (anchor, align, text_area) =
+                steam_osk_label_anchor(rect, action_placement, painted_badge, s);
+            let avail_w = match action_placement {
+                SteamOskActionPlacement::LeftModifier => text_area.right() - anchor.x,
+                SteamOskActionPlacement::RightModifier => anchor.x - text_area.left(),
+                SteamOskActionPlacement::Spacebar => {
+                    2.0 * (anchor.x - text_area.left()).min(text_area.right() - anchor.x)
+                }
+                SteamOskActionPlacement::Centered => text_area.width() - 8.0 * s,
+            }
+            .max(1.0);
+            (anchor, align, text_area, avail_w)
         } else {
-            (rect.width() - 8.0 * s - badge_w - legend).max(1.0)
+            let text_area = Rect::from_min_max(
+                pos2((rect.left() + badge_w + legend).min(rect.right()), rect.top()),
+                rect.max,
+            );
+            let pad = if single && legend == 0.0 { 2.0 } else { 8.0 * s };
+            let avail_w = (text_area.width() - pad).max(1.0);
+            (text_area.center(), Align2::CENTER_CENTER, text_area, avail_w)
         };
-        if width > max_w {
-            size = (size * max_w / width).clamp(if legend > 0.0 { 1.0 } else { 9.0 }, size);
+    if !cap.label.is_empty() && (!single || legend > 0.0 || !cap.compact_ime_face) {
+        let galley = p.layout_no_wrap(cap.label.to_owned(), font(size), ink);
+        let width = if single && legend == 0.0 {
+            galley.mesh_bounds.width()
+        } else {
+            galley.size().x.max(galley.mesh_bounds.width())
+        };
+        let height = galley.mesh_bounds.height();
+        let max_h = text_area.height().max(1.0);
+        let scale_w = if width > max_w { max_w / width } else { 1.0 };
+        let scale_h = if height > max_h { max_h / height } else { 1.0 };
+        let fit = scale_w.min(scale_h);
+        if fit < 1.0 {
+            let floor = if legend > 0.0 { 1.0 } else { 6.0 };
+            size = (size * fit).clamp(floor, size);
         }
     }
-    if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
-        let (anchor, align, text_area) = steam_osk_label_anchor(rect, action_placement, painted_badge, s);
-        if text_area.is_positive() {
-            p.with_clip_rect(text_area).text(anchor, align, cap.label, font(size), ink);
-        }
-    } else {
-        let text_area = Rect::from_min_max(pos2(rect.left() + badge_w + legend, rect.top()), rect.max);
+    let text_clip = text_area.intersect(clip);
+    if text_clip.is_positive() {
         // Long localized Cancel/Done labels and IME words must never paint over
-        // the physical-key badge or the candidate index in a narrow Steam cap.
-        if text_area.is_positive() {
-            p.with_clip_rect(text_area).text(text_area.center(), Align2::CENTER_CENTER,
-                cap.label, font(size), ink);
-        }
+        // the physical-key badge, candidate index, or outside the panel clip.
+        p.with_clip_rect(text_clip).text(anchor, align, cap.label, font(size), ink);
     }
 }
 
@@ -649,7 +678,7 @@ fn extended_row_layout(
         pos2(x, y), pos2((x + width).min(screen.right()), (y + h).min(screen.bottom())),
     );
     let cells = (0..count).map(|i| {
-        let left = row.left() + i as f32 * (cell + gap);
+        let left = (row.left() + i as f32 * (cell + gap)).min(row.right());
         let right = if i + 1 == count { row.right() } else { (left + cell).min(row.right()) };
         Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()))
     }).collect();
@@ -1598,5 +1627,116 @@ mod tests {
         let sr = text_rect("ShiftR").expect("Right Shift label");
         assert!(sl.left() < r_shift_l.center().x, "Left Shift bottom-left: {sl:?}");
         assert!(sr.right() > r_shift_r.center().x, "Right Shift bottom-right: {sr:?}");
+    }
+
+    #[test]
+    fn w52_m28o_clipped_host_cap_never_escapes_panel_clip_and_fits_high_scale_modifiers() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_bold(12.0).family, w::font_medium(12.0).family, w::font_semibold(14.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let colors = OskSkinColors::default();
+
+        // Part 1: partially clipped right-edge caps must never paint text past panel_clip.
+        let screen = Rect::from_min_size(pos2(17.37, 11.23), vec2(800.0, 480.0));
+        let panel_clip = Rect::from_min_size(pos2(17.37, 240.0), vec2(620.0, 200.0));
+        let right_edge_caps = [
+            (Rect::from_min_size(pos2(570.0, 250.0), vec2(110.0, 44.0)), SteamOskHostKey {
+                label: "Backspace", secondary_label: None, badge: Some(SteamGlyph::FaceX),
+                kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
+            }),
+            (Rect::from_min_size(pos2(570.0, 300.0), vec2(110.0, 44.0)), SteamOskHostKey {
+                label: "Caps", secondary_label: None, badge: Some(SteamGlyph::L3),
+                kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
+            }),
+            (Rect::from_min_size(pos2(540.0, 350.0), vec2(160.0, 44.0)), SteamOskHostKey {
+                label: "English (QWERTY)", secondary_label: None, badge: Some(SteamGlyph::FaceY),
+                kind: SteamOskKeyKind::Character, compact_ime_face: false,
+            }),
+            (Rect::from_min_size(pos2(605.0, 400.0), vec2(60.0, 44.0)), SteamOskHostKey {
+                label: "g", secondary_label: None, badge: None,
+                kind: SteamOskKeyKind::Character, compact_ime_face: false,
+            }),
+        ];
+        let mut clipped_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(panel_clip);
+            for (rect, cap) in right_edge_caps {
+                paint_host_cap(&p, rect, cap, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.5);
+            }
+        });
+        clipped_out.textures_delta.clear();
+        assert!(!clipped_out.shapes.is_empty());
+        assert!(clipped_out.shapes.iter().all(|s| panel_clip.expand(1e-3).contains_rect(s.clip_rect)));
+
+        // Part 2: narrow high-scale modifier caps keep readable labels disjoint from their badges.
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let r_caps = Rect::from_min_size(pos2(20.0, 300.0), vec2(52.0, 44.0));
+        let r_bksp = Rect::from_min_size(pos2(100.0, 300.0), vec2(74.0, 44.0));
+        let r_enter = Rect::from_min_size(pos2(200.0, 300.0), vec2(74.0, 44.0));
+        let r_space = Rect::from_min_size(pos2(300.0, 300.0), vec2(180.0, 44.0));
+        let mut narrow_out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            for (rect, label, badge, kind) in [
+                (r_caps, "Caps", SteamGlyph::L3, SteamOskKeyKind::Modifier),
+                (r_bksp, "Backspace", SteamGlyph::FaceX, SteamOskKeyKind::Modifier),
+                (r_enter, "Enter", SteamGlyph::Rt, SteamOskKeyKind::Modifier),
+                (r_space, "English (QWERTY)", SteamGlyph::FaceY, SteamOskKeyKind::Character),
+            ] {
+                paint_host_cap(p, rect, SteamOskHostKey {
+                    label, secondary_label: None, badge: Some(badge),
+                    kind, compact_ime_face: false,
+                }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.5);
+            }
+        });
+        narrow_out.textures_delta.clear();
+        for (label, rect, placement) in [
+            ("Caps", r_caps, SteamOskActionPlacement::LeftModifier),
+            ("Backspace", r_bksp, SteamOskActionPlacement::RightModifier),
+            ("Enter", r_enter, SteamOskActionPlacement::RightModifier),
+            ("English (QWERTY)", r_space, SteamOskActionPlacement::Spacebar),
+        ] {
+            let badge = steam_osk_badge_rect(rect, placement, 1.5);
+            let shape = narrow_out.shapes.iter().find(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text == label)).expect("painted action label");
+            assert!(rect.expand(1e-3).contains_rect(shape.clip_rect));
+            assert!(!shape.clip_rect.intersect(badge).is_positive(), "{label} clip overlapped badge");
+            let egui::Shape::Text(t) = &shape.shape else { unreachable!() };
+            let mesh = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+            assert!(mesh.is_positive() && shape.clip_rect.intersect(mesh).is_positive(),
+                "{label} must retain visible ink inside its clip");
+        }
+    }
+
+    #[test]
+    fn w52_m28o_extended_row_stays_inside_moved_fractional_screen_at_both_docks() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(w::font_medium(20.0).family, proportional);
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(pos2(137.37, 23.25), vec2(480.1, 320.2));
+        let variants = ['\u{00e0}', '\u{00e1}', '\u{00e2}', '\u{00e3}', '\u{00e4}', '\u{00e5}', '\u{00e6}', '\u{0101}'];
+        let colors = OskSkinColors::default();
+        for s in [1.25_f32, 1.42, 1.5] {
+            for (first_key_row, anchor_y) in [(true, screen.top() + 8.0), (false, screen.bottom() - 52.0)] {
+                let anchor = Rect::from_min_size(pos2(screen.right() - 42.0, anchor_y), vec2(42.0, 44.0));
+                let mut layout = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    layout = Some(paint_extended_row(
+                        ui.painter(), screen, anchor, &variants, 7, s, first_key_row, &colors,
+                    ));
+                });
+                out.textures_delta.clear();
+                let (row, cells) = layout.expect("extended row layout");
+                assert_eq!(cells.len(), variants.len());
+                assert!(screen.contains_rect(row));
+                assert!(cells.iter().all(|c| c.is_positive() && row.contains_rect(*c)));
+                assert!(cells.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
+                assert!(out.shapes.iter().all(|shape| row.expand(1e-3).contains_rect(shape.clip_rect)));
+            }
+        }
     }
 }
