@@ -2200,6 +2200,9 @@ pub(crate) fn draw(
         else {d.remove::<FriendReaderSession>(friend_session_id);}
     });
     let friend_online = f.app.state.online();
+    let favorite_view=FavoriteRailView::current(&f.app.prefs,
+        (!f.app.demo&&!f.app.exiting).then(||crate::offline_ui::session_owner(&f.app.state)).flatten(),
+        model.friend_owner,f.app.state.launch_epoch,f.app.qam_identity_epochs().0,bp.page_focus_epoch);
     let pane_scope = (!f.app.demo && !f.app.exiting
         && crate::offline_ui::session_owner(&f.app.state).is_some()
         && f.app.state.steam_id != 0 && f.app.qam_identity_epochs().0 != 0
@@ -2262,6 +2265,7 @@ pub(crate) fn draw(
         fresh_confirm,
         friend_online,
         reserved_header,
+        favorite_view,
     );
     if blocked || news_menu::blocking(ui.ctx()) {
         result.1 = news_menu::draw_menu(bp, ui, f, model);
@@ -2311,7 +2315,7 @@ fn draw_inner_calibrated(
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
-        calibrated_css, card_compat, other_pad_input, None, true, false, None)
+        calibrated_css, card_compat, other_pad_input, None, true, false, None, FavoriteRailView::default())
 }
 
 fn home_backplate_header_height(view: Rect, scale: f32, reserved: Option<f32>) -> f32 {
@@ -2355,6 +2359,7 @@ fn draw_inner_with_open_scope(
     fresh_confirm: bool,
     friend_online: bool,
     reserved_header: Option<f32>,
+    favorite_view: FavoriteRailView,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -2432,7 +2437,7 @@ fn draw_inner_with_open_scope(
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
         return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None,
-            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online);
+            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view);
     }
 
 
@@ -2864,7 +2869,7 @@ fn draw_inner_with_open_scope(
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit,
-        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online);
+        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view);
     // The lower strip may steal focus in this very pass. Both the neighbor
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
@@ -3689,6 +3694,7 @@ fn draw_lower_tabs(
     account: Option<(SteamId, u64)>,
     fresh_confirm: bool,
     friend_online: bool,
+    favorite_view: FavoriteRailView,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
@@ -3935,7 +3941,7 @@ fn draw_lower_tabs(
         ),
         HomeTab::Friends => draw_home_friends(
             bp, ui, content_left, panel_top, content_w, feed_clip, model,
-            cal_css, portrait_art, input.reduced_motion, s, view, friend_online,
+            cal_css, portrait_art, input.reduced_motion, s, view, friend_online, favorite_view,
         ),
         HomeTab::Recommended => {
             let entry = Rect::from_min_size(
@@ -5326,15 +5332,16 @@ fn draw_whats_new_cards(
 fn draw_home_friends(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect, model: &HomeModel,
     css: Option<f32>, portrait_art: Option<gap15::PortraitArt<'_>>, reduced_motion: bool, s: f32,
-    view: Rect, online: bool,
+    view: Rect, online: bool, favorite_view:FavoriteRailView,
 ) -> (f32, Option<HomeAction>) {
     let scale = css.unwrap_or(s);
+    let favorites=if favorite_view.owner.is_some(){model.friend_favorites.as_slice()}else{&[]};
     let (favorites_h, favorite_action) =
-        draw_home_friend_favorites(bp, ui, left, top, width, clip, &model.friend_favorites, scale);
+        draw_home_friend_favorites(bp, ui, left, top, width, clip, favorites, scale, favorite_view);
     let live_top = top + favorites_h;
     let (live_h, live_action) = if matches!(model.friend_activity, HomeFriendActivity::Offline) {
         (paint_lower_empty_notice(ui.painter(), left, live_top, width, t!("Unavailable"), scale), None)
-    } else if !model.friends.is_empty() || model.friend_favorites.is_empty() {
+    } else if !model.friends.is_empty() || favorites.is_empty() {
         if let Some(css) = css {
             draw_friends_panel_calibrated(bp, ui, left, live_top, width, clip, model, css, portrait_art)
         } else {
@@ -5350,11 +5357,98 @@ fn draw_home_friends(
     (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
 }
 
+// Read current presentation preferences on the actual draw, not the cached
+// HomeModel. A mismatched/unknown owner cannot lend its favorite rail.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct FavoriteRailView {
+    owner:Option<SteamId>,
+    launch:u64,
+    login:u64,
+    visit:u64,
+    compact:bool,
+}
+impl FavoriteRailView {
+    fn current(prefs:&crate::app::Prefs,owner:Option<SteamId>,model_owner:Option<SteamId>,
+        launch:u64,login:u64,visit:u64)->Self {
+        let owner=owner.filter(|&id|id!=0&&Some(id)==model_owner);
+        Self{owner,launch,login,visit,compact:prefs.favorite_friends_compact(owner)}
+    }
+    fn same_owner(self,other:Self)->bool {
+        self.owner.is_some()&&self.owner==other.owner&&self.launch==other.launch&&self.login==other.login
+    }
+}
+
+#[derive(Clone)]
+struct FavoriteRailReceipt {
+    frame:u64,
+    view:FavoriteRailView,
+    cards:Vec<Id>,
+    pitch:f32,
+}
+const FAVORITE_RAIL:&str="steam-home-friends-favorites";
+
+fn retire_favorite_rail_contact(ui:&Ui) {
+    let pointer=HomeRailInput::pointer_id(ui,FAVORITE_RAIL);
+    let gesture=Id::unique(("bp-home-news-gesture",FAVORITE_RAIL));
+    ui.ctx().data_mut(|d|{
+        d.remove::<(Id,u64)>(pointer);
+        d.remove::<NewsGesture>(gesture);
+    });
+}
+
+fn prepare_favorite_rail(bp:&mut BigPicture,ui:&Ui,view:FavoriteRailView,cards:Vec<Id>,pitch:f32)->bool {
+    let key=Id::unique(("home-favorite-rail-receipt",ui.ctx().viewport_id()));
+    let frame=ui.ctx().cumulative_frame_nr();
+    let previous=ui.ctx().data(|d|d.get_temp::<FavoriteRailReceipt>(key));
+    let same_owner=previous.as_ref().is_some_and(|old|old.view.same_owner(view));
+    let changed=previous.as_ref().is_none_or(|old|old.view!=view||old.cards!=cards
+        || old.pitch!=pitch||old.frame.saturating_add(1)<frame);
+    if changed {
+        retire_favorite_rail_contact(ui);
+        let old_focused=previous.as_ref().is_some_and(|old|
+            bp.focus.current.is_some_and(|id|old.cards.contains(&id)));
+        let current_focused=bp.focus.current.is_some_and(|id|cards.contains(&id));
+        if old_focused||current_focused {bp.focus.take_press();}
+        if old_focused&&(!same_owner||!current_focused) {
+            bp.focus.redirect_direction(HomeTab::Friends.id());
+        } else if current_focused {
+            bp.focus.moved=true;
+        }
+        if let Some(old)=previous.as_ref() {
+            let sc=bp.scroller(FAVORITE_RAIL);
+            if !same_owner {
+                *sc=Default::default();
+            } else if old.pitch.is_finite()&&old.pitch>0.0&&pitch.is_finite()&&pitch>0.0&&old.pitch!=pitch {
+                // Retain the same fractional card position across density
+                // changes. Normal rail reveal/clamp keeps the selected ID visible.
+                let ratio=pitch/old.pitch;
+                sc.pos*=ratio;
+                sc.target*=ratio;
+            }
+        }
+    }
+    ui.ctx().data_mut(|d|{
+        d.insert_temp(key,FavoriteRailReceipt{frame,view,cards,pitch});
+    });
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_favorites(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
-    favorites: &[HomeFriendFavorite], s: f32,
+    favorites: &[HomeFriendFavorite], s: f32, favorite_view:FavoriteRailView,
 ) -> (f32, Option<HomeAction>) {
+    let favorites=if favorite_view.owner.is_some(){favorites}else{&[]};
+    let compact=favorite_view.compact;
+    if !width.is_finite()||width<=0.0||!s.is_finite()||s<=0.0 {
+        retire_favorite_rail_contact(ui);
+        return (0.0,None);
+    }
+    let card_w=((if compact{176.0}else{206.0})*s).min(width);
+    let card_h=if compact{46.0*s}else{62.0*s};
+    let gap=if compact{8.0*s}else{10.0*s};
+    let transition=prepare_favorite_rail(bp,ui,favorite_view,
+        favorites.iter().map(HomeFriendFavorite::id).collect(),card_w+gap);
     if favorites.is_empty() {
         return (0.0, None);
     }
@@ -5362,27 +5456,35 @@ fn draw_home_friend_favorites(
     paint::line(&p, pos2(left, top), Align2::LEFT_TOP, t!("Favorites"),
         w::font_medium(18.0 * s), Color32::WHITE, width);
     let y = top + 32.0 * s;
-    let card_w = (206.0 * s).min(width);
-    let card_h = 62.0 * s;
-    let gap = 10.0 * s;
     let row = Rect::from_min_size(pos2(left,y), vec2(width,card_h));
     let content_w = favorites.len() as f32 * (card_w + gap) - gap;
-    let input = HomeRailInput::begin(bp, ui, "steam-home-friends-favorites", row, clip, content_w, s, false);
+    let mut input = HomeRailInput::begin(bp, ui, FAVORITE_RAIL, row, clip, content_w, s, false);
+    if transition {
+        // Keep the real registration but a touch that began before the new
+        // geometry/owner cannot open this or a newly exposed neighboring card.
+        input.press_at=None;
+        input.released_card=None;
+    }
     let mut action = None;
     for (i, favorite) in favorites.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left+local_x-input.scroll, y), vec2(card_w, card_h));
         let id = favorite.id();
         let (hit, open) = input.item(bp, ui, id, rect, gap);
-        if open && action.is_none() {
+        if open && !transition && ui.ctx().current_pass_index()==0
+            && !ui.ctx().will_discard() && action.is_none()
+        {
             bp.focus.current = Some(id);
             action = Some(HomeAction::OpenFriend(favorite.card.steam_id));
         }
         if !rect.intersects(clip) { continue; }
+        let p=p.with_clip_rect(rect.intersect(clip));
         let alpha = if hit.focused { 66 } else { 36 };
         p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(172, 178, 201, alpha));
         let friend = &favorite.card;
-        let avatar = Rect::from_min_size(rect.min + vec2(15.0 * s, 15.5 * s), vec2(31.0 * s, 31.0 * s));
+        let inset=(if compact{10.0*s}else{15.0*s}).min(card_w*0.15);
+        let avatar_size=(if compact{26.0*s}else{31.0*s}).min((card_w-2.0*inset).max(0.0));
+        let avatar = Rect::from_min_size(rect.min + vec2(inset,(card_h-avatar_size)*0.5), vec2(avatar_size,avatar_size));
         let avatar_url = art::avatar(friend.avatar_hash.as_deref());
         if !w::paint_cover_first(ui, avatar, &[avatar_url.as_str()], CornerRadius::ZERO) {
             p.rect_filled(avatar, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
@@ -5394,9 +5496,10 @@ fn draw_home_friend_favorites(
         let bar = home_scene_paint::paint_home_friend_presence_bar(&p, avatar, s, presence);
         let text_x = bar.right() + 6.0 * s;
         let available = (rect.right()-text_x-8.0*s).max(1.0);
-        paint::line(&p, pos2(text_x, rect.top()+11.5*s), Align2::LEFT_TOP,
+        let (name_y,status_y)=if compact{(5.0*s,25.0*s)}else{(11.5*s,32.0*s)};
+        paint::line(&p, pos2(text_x, rect.top()+name_y), Align2::LEFT_TOP,
             &friend.name, w::font(15.0*s), Color32::WHITE, available);
-        paint::line(&p, pos2(text_x, rect.top()+32.0*s), Align2::LEFT_TOP,
+        paint::line(&p, pos2(text_x, rect.top()+status_y), Align2::LEFT_TOP,
             &friend.status_text, w::font(12.0*s), presence, available);
         if hit.focused {
             bp.focus.hide_ring();
@@ -5404,7 +5507,7 @@ fn draw_home_friend_favorites(
         }
     }
     input.finish(bp, ui, content_w);
-    (32.0*s + card_h + 24.0*s, action)
+    (32.0*s + card_h + if compact{14.0*s}else{24.0*s}, action)
 }
 
 struct HomeActivityLine {
@@ -6462,7 +6565,7 @@ mod tests {
                 (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
                     view, top, scale: 1.42, now, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None);
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default());
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             out.textures_delta.clear();
@@ -7242,7 +7345,7 @@ mod tests {
                     };
                     let (_, action) = draw_inner_with_open_scope(
                         &mut bp, ui, input, &model, HomeBackdropStyle::Off, None, None,
-                        None, &[], false, None, true, online, None,
+                        None, &[], false, None, true, online, None, FavoriteRailView::default(),
                     );
                     assert_eq!(action, None);
                     assert!(!bp.focus.exists(friend_id));
@@ -11352,7 +11455,7 @@ mod tests {
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
                 let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0,
-                    None, Some(1.0), None, None, false, None, true, false);
+                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -11386,7 +11489,7 @@ mod tests {
                             ui.set_clip_rect(outer);
                             bp.focus.current = Some(id);
                             bp.focus.begin(ui, None, true);
-                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true, false);
+                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
                             assert_eq!(got, None, "offscreen or missing row cannot open");
                             if expected.is_some() {
                                 let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
@@ -11403,7 +11506,7 @@ mod tests {
                                 let original = ui.clip_rect();
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, active);
-                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active, false);
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active, false, FavoriteRailView::default());
                                 assert_eq!(ui.clip_rect(), original);
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("visible live row");
@@ -12210,7 +12313,7 @@ mod tests {
                         lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true, odin_recents: false,
                     }, &model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                    Some((live.owner, 1)), fresh, false, None,
+                    Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(),
                 );
             });
             out.textures_delta.clear();
@@ -12638,11 +12741,102 @@ mod tests {
 
 
     #[test]
+    fn w52_favorite_compact_rail_uses_exact_density_focus_and_owner() {
+        use crate::bigpicture::{Page,Tab};
+        use egui::{Event,Modifiers,PointerButton};
+        for s in [1.0,1.25,1.5] {
+            let ctx=egui::Context::default();
+            let bounds=Rect::from_min_size(Pos2::ZERO,vec2(330.0,600.0));
+            let mut bp=BigPicture::default();
+            bp.tab=Tab::Home;
+            bp.steam_home_tab=HomeTab::Friends;
+            let favorites=(0..5).map(|i|{
+                let mut card=sample_home_model(HomeTab::Friends).friends.remove(0);
+                card.steam_id=100+i;
+                card.name=format!("Fixture long favorite {i}");
+                card.status_text="Offline".into();
+                card.avatar_hash=None;
+                HomeFriendFavorite{card,online:false}
+            }).collect::<Vec<_>>();
+            let id=favorites[1].id();
+            bp.focus.current=Some(id);
+            let mut prefs=crate::app::Prefs::default();
+            let view=FavoriteRailView::current(&prefs,Some(7),Some(7),1,2,3);
+            assert!(!view.compact);
+            let draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
+                let mut result=(0.0,None);
+                let mut hit=None;
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(bounds),time:Some(now),events,..Default::default()},|ui|{
+                    bp.focus.begin(ui,None,press);
+                    result=draw_home_friend_favorites(bp,ui,10.0,10.0,310.0,bounds,cards,s,view);
+                    hit=bp.focus.focused().map(|(rect,_)|rect);
+                    bp.focus.end(&[],HomeTab::Friends.id());
+                });
+                output.textures_delta.clear();
+                (result,hit)
+            };
+            // Start with real selected identity in a narrow rail, not a
+            // fabricated hit rectangle. Set a visible nonzero scroll in old units.
+            let pitch=216.0*s;
+            bp.scroller(FAVORITE_RAIL).pos=pitch;
+            bp.scroller(FAVORITE_RAIL).target=pitch;
+            let ((regular,action),hit)=draw(&mut bp,1.0,view,vec![],false,&favorites);
+            assert_eq!(action,None);
+            assert!((regular-118.0*s).abs()<0.001);
+            assert!((hit.expect("actual regular card").height()-62.0*s).abs()<0.001);
+            assert_eq!(bp.focus.current,Some(id));
+            assert!(prefs.set_favorite_friends_compact(7,false,true));
+            let compact=FavoriteRailView::current(&prefs,Some(7),Some(7),1,2,3);
+            assert!(compact.compact);
+            let ((dense,action),hit)=draw(&mut bp,2.0,compact,vec![],true,&favorites);
+            assert_eq!(action,None,"density transition must retire old confirm");
+            assert!((dense-92.0*s).abs()<0.001&&dense<regular);
+            assert!((hit.expect("actual compact card").height()-46.0*s).abs()<0.001);
+            assert_eq!(bp.focus.current,Some(id));
+            assert!(bp.scroller(FAVORITE_RAIL).pos>0.0,"preserve rail position");
+            // Settle the existing scroller; new independent controller edge
+            // opens the exact same friend and normal B returns to its focus.
+            bp.scroller(FAVORITE_RAIL).pos=bp.scroller(FAVORITE_RAIL).target;
+            let _=draw(&mut bp,3.0,compact,vec![],false,&favorites);
+            assert_eq!(draw(&mut bp,4.0,compact,vec![],true,&favorites).0.1,
+                Some(HomeAction::OpenFriend(favorites[1].card.steam_id)));
+            bp.open(Page::Friend(favorites[1].card.steam_id),4.1);
+            bp.back(4.2);
+            assert_eq!(bp.focus.current,Some(id));
+            // A touch begun on compact geometry must not activate on the
+            // replacement regular paint. Use the real registered hit.
+            let _=draw(&mut bp,5.0,compact,vec![],false,&favorites);
+            bp.scroller(FAVORITE_RAIL).pos=bp.scroller(FAVORITE_RAIL).target;
+            let _=draw(&mut bp,5.05,compact,vec![],false,&favorites);
+            let target=ctx.read_response(id).expect("presented favorite").interact_rect.intersect(bounds);
+            assert!(target.is_positive());
+            let pos=target.center();
+            let button=|pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+            assert_eq!(draw(&mut bp,5.1,compact,vec![Event::PointerMoved(pos)],false,&favorites).0.1,None);
+            assert_eq!(draw(&mut bp,5.15,compact,vec![button(true)],false,&favorites).0.1,None);
+            assert!(prefs.set_favorite_friends_compact(7,true,false));
+            let regular_again=FavoriteRailView::current(&prefs,Some(7),Some(7),1,2,3);
+            assert_eq!(draw(&mut bp,5.2,regular_again,vec![button(false)],false,&favorites).0.1,None);
+            // Fresh account/reconnect with reused friend ID never inherits
+            // the preference, position or pressed target. Missing owner
+            // with a stale model projects no card, even with old data.
+            let other=FavoriteRailView::current(&prefs,Some(8),Some(8),2,3,4);
+            bp.focus.current=Some(id);
+            assert_eq!(draw(&mut bp,6.0,other,vec![],true,&favorites).0.1,None);
+            assert_eq!(bp.focus.current,Some(HomeTab::Friends.id()));
+            assert_eq!(bp.scroller(FAVORITE_RAIL).pos,0.0);
+            let mismatch=FavoriteRailView::current(&prefs,Some(8),Some(7),2,3,4);
+            assert_eq!(draw(&mut bp,7.0,mismatch,vec![],true,&favorites).0,(0.0,None));
+            assert_eq!(draw(&mut bp,8.0,other,vec![],false,&[]).0,(0.0,None));
+        }
+    }
+
+    #[test]
     fn steam_home_offline_favorite_and_dated_activity_return_to_exact_pad_or_touch_source() {
         use crate::bigpicture::{Page, Tab};
         use egui::{Event, Modifiers, PointerButton};
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
-        for favorite in [true, false] {
+        for (favorite,compact) in [(true,false),(true,true),(false,false)] {
             for touch in [true, false] {
                 let ctx = egui::Context::default();
                 let mut card = sample_home_model(HomeTab::Friends).friends.remove(0);
@@ -12670,7 +12864,8 @@ mod tests {
                     }, |ui| {
                         bp.focus.begin(ui, None, accept);
                         let (_, next) = if favorite {
-                            draw_home_friend_favorites(bp, ui, 10.0, 10.0, 780.0, bounds, &favorites, 1.0)
+                            draw_home_friend_favorites(bp, ui, 10.0, 10.0, 780.0, bounds, &favorites, 1.0,
+                                FavoriteRailView{owner:Some(7),launch:1,login:1,visit:1,compact})
                         } else {
                             begin_home_open_frame(bp, ui, bounds, HomeTab::Friends, None, 1.0, false, true);
                             draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds,

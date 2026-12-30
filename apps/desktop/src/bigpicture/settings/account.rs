@@ -767,6 +767,31 @@ pub(super) fn friend_category_preference_rows(prefs:&crate::app::Prefs, scope:Op
     }).collect()
 }
 
+// owner, actor/login generation, UI login generation, settings visit.
+// The preference is local presentation only, never a Steam favorites mutation.
+type FavoriteCompactScope = (u64,u64,u64,u64);
+
+pub(super) fn favorite_compact_preference_row(
+    prefs:&crate::app::Prefs,scope:Option<FavoriteCompactScope>,
+) -> Row {
+    let scope=scope.filter(|&(owner,launch,login,_)|owner!=0&&launch!=0&&login!=0);
+    let on=prefs.favorite_friends_compact(scope.map(|(owner,_,_,_)|owner));
+    let suffix=egui::Id::new(("friends-favorites-compact",scope)).value();
+    toggle_enabled(format!("friends-favorites-compact-{suffix:016x}"),
+        &i18n::steam_loc_or("#FriendSettings_CompactQuickAccess_Client",t!("Compact favorite friends area")),
+        if scope.is_some(){""}else{t!("Login required")},on,scope.is_some(),
+        act(move |bp,f,ctx| {
+            let Some((owner,launch,login,visit))=scope else{return;};
+            if matches!(bp.page(),Page::Settings)&&bp.settings.section==FRIENDS_CHAT
+                && bp.page_focus_epoch==visit&&!f.app.demo&&!f.app.exiting
+                && !ctx.will_discard()&&ctx.current_pass_index()==0&&super::super::handoff::focused(ctx)
+                && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
+                && f.app.state.launch_epoch==launch&&f.app.qam_identity_epochs().0==login
+                && f.app.prefs.set_favorite_friends_compact(owner,on,!on)
+            {ctx.request_repaint();}
+        }))
+}
+
 pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
     flags:AppFlags,steam_launcher:bool)->Vec<Row>
 {
@@ -799,6 +824,10 @@ pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui
         let index = rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
             .unwrap_or(rows.len());
         rows.insert(index,motion);
+        let favorite_scope=scope.map(|(owner,launch,visit)|(owner,launch,f.app.qam_identity_epochs().0,visit));
+        let favorite_index=rows.iter().position(|row|matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
+            .map_or(rows.len(),|index|index+1);
+        rows.insert(favorite_index,favorite_compact_preference_row(&f.app.prefs,favorite_scope));
         let remember = rows.iter().position(|row| matches!(row, Row::Toggle{key,..} if key == "friends-chat-disable-inline"))
             .map_or(rows.len(), |index| index + 1);
         rows.insert(remember, remember_open_chats_row(f));
