@@ -9955,6 +9955,7 @@ mod tests {
                             let pair = (cancel.rect, confirm.rect);
                             assert_eq!(*footer.get_or_insert(pair), pair);
                         });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         if frame == 0 {
                             let (title_text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                                 egui::Shape::Text(t) if t.galley.job.text.as_str() == heading.as_str() => {
@@ -9968,7 +9969,6 @@ mod tests {
                         } else if frame == 1 {
                             assert!(scroll.pos > 0.0, "long copy must scroll at {scale} / {text_pct}%");
                         }
-                        out.textures_delta.clear();
                     }
                     assert!(
                         heading_h >= prev_heading_h,
@@ -10013,7 +10013,7 @@ mod tests {
                 assert!(!hit.confirm_activated && !hit.cancel_activated);
                 assert_eq!(focus.current, Some(spec.cancel_id));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             if frame == 1 {
                 assert!(scroll.pos > 0.0);
             } else {
@@ -10084,7 +10084,7 @@ mod tests {
                             assert_eq!(*footer.get_or_insert(pair), pair);
                         }
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
                 assert!(
                     default_cancel_seen,
@@ -10141,7 +10141,7 @@ mod tests {
                     assert!(screen.contains_rect(back.rect));
                     assert_eq!(back.interact_rect, back.rect);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
         }
     }
