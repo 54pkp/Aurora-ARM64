@@ -7450,12 +7450,15 @@ mod row_renderer {
                                     Align2::CENTER_CENTER, icons::CHECK,
                                     w::font((20.0 * btn_s).min(check_slot).max(1.0)), check_col);
                             }
-                            // No new focus ID or second gesture. Unproven or
-                            // not fully revealed rows cannot dispatch at all.
+                            // Keep the original focus/confirm and ticket validation. A
+                            // projected click must also end the same physical row contact.
+                            let eligible = current.is_some() && identity_visible && !skin_overlay
+                                && child.is_enabled() && row_clip.contains_rect(r) && !child.ctx().will_discard();
+                            let released = bluetooth_overview::current_row_release(&child, id, r, row_clip, eligible);
+                            let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
                             if current.is_some() {
                                 dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
-                                    identity_visible && !skin_overlay && child.is_enabled() && row_clip.contains_rect(r)
-                                        && !child.ctx().will_discard(), None, act);
+                                    eligible && (!clicked || released), None, act);
                             }
                             continue;
                         }
