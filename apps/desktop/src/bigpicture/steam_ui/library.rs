@@ -494,6 +494,7 @@ impl ShortcutView {
 pub(crate) struct LibraryTabCounts {
     pub great_on_deck: usize,
     pub steamos_coverage:client::StoreOsCoverage,
+    pub steamos_resume:Option<client::StoreOsResumeOffer>,
     pub all_games: usize,
     pub installed: usize,
     pub favorites: usize,
@@ -1065,6 +1066,7 @@ pub(crate) struct DynamicFilterReturn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryAction {
     SelectTab(LibraryTab),
+    ResumeStoreOs {scope:FilterScope,offer:client::StoreOsResumeOffer},
     OpenGame(AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     OpenCollectionMember { collection: CollectionKey, member: client::collections::local::Member },
@@ -3095,6 +3097,10 @@ fn draw_inner(
         }
     }
 
+    let (next_y,resume_action)=draw_store_os_resume(bp,ui,content_left,y,content_w,clip,&input,model,s,action.is_none());
+    y=next_y;
+    if action.is_none(){action=resume_action;}
+
     // 6. Tab-specific content (`RemotePlay` notice, `Collections`, `NonSteam`, or `2:3` game/soundtrack grid).
     if model.active_tab == LibraryTab::RemotePlay
         && let Some(notice) = model.remote_play_notice
@@ -3255,6 +3261,77 @@ fn paint_library_backplate(p: &Painter, view: Rect, tabs: Rect, high_contrast: b
 }
 
 // ---------- Filter Header & Inline Search ----------
+
+fn compatibility_view(model:&LibraryModel)->bool{
+    model.active_tab==LibraryTab::GreatOnDeck
+        || (ordinary_game_gallery(model.active_tab)&&model.steamos_filter==SteamOsFilter::Compatible)
+}
+
+/// Only the exact incomplete current compatible view offers a continuation.
+pub(crate) fn store_os_resume_action(model:&LibraryModel)->Option<(FilterScope,client::StoreOsResumeOffer)>{
+    if !compatibility_view(model)||model.counts.steamos_coverage!=client::StoreOsCoverage::Incomplete
+        ||model.drilled_collection.is_some(){return None;}
+    let scope=model.filter_scope.filter(|s|s.owner!=0)?;
+    let offer=model.counts.steamos_resume?;
+    offer.valid_at(std::time::Instant::now()).then_some((scope,offer))
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct StoreOsResumePress{
+    scope:FilterScope, offer:client::StoreOsResumeOffer, frame:u64, viewport:egui::ViewportId,
+}
+
+pub(crate) fn take_store_os_resume_press(ui:&Ui,scope:FilterScope,offer:client::StoreOsResumeOffer)->bool{
+    let frame=ui.ctx().cumulative_frame_nr();
+    let viewport=ui.ctx().viewport_id();
+    let key=Id::unique(("bp-store-os-resume-press",viewport));
+    ui.data_mut(|d|{
+        let actual=d.get_temp::<StoreOsResumePress>(key);
+        d.remove::<StoreOsResumePress>(key);
+        actual==Some(StoreOsResumePress{scope,offer,frame,viewport})
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_store_os_resume(bp:&mut BigPicture,ui:&Ui,left:f32,top:f32,width:f32,clip:Rect,
+    input:&LibraryDrawInput<'_>,model:&LibraryModel,s:f32,can_activate:bool)->(f32,Option<LibraryAction>){
+    let frame=ui.ctx().cumulative_frame_nr();
+    let viewport=ui.ctx().viewport_id();
+    let key=Id::unique(("bp-store-os-resume-press",viewport));
+    ui.data_mut(|d|d.remove::<StoreOsResumePress>(key));
+    if !compatibility_view(model)||model.counts.steamos_coverage!=client::StoreOsCoverage::Incomplete
+        ||model.drilled_collection.is_some(){return(top,None);}
+    let Some((scope,offer))=store_os_resume_action(model) else {
+        let h=paint::row_height(40.0,s);
+        paint::line(ui.painter(),pos2(left,top+h*0.5),Align2::LEFT_CENTER,
+            t!("This compatibility check cannot be resumed."),w::font(SpTypography::FIELD_LABEL*s),
+            SpPalette::GREYNEUTRAL_11,width.max(1.0));
+        return(top+h+8.0*s,None);
+    };
+    let label=t!("Resume compatibility check");
+    let h=paint::row_height(44.0,s);
+    let bw=(paint::text_width(ui.painter(),label,w::font_semibold(15.0*s))+52.0*s).max(168.0*s).min(width);
+    let rect=Rect::from_min_size(pos2(left,top),vec2(bw,h));
+    let id=Id::unique(("bp-steamos-resume",scope,offer));
+    let mut gate=LibraryCardActivation::begin(bp,ui,input,model,"store-os-resume",!can_activate);
+    let previous=(bp.focus.current,bp.focus.by_pointer);
+    let hit=primitives::sp_button(ui,&mut bp.focus,id,rect,clip,None,label,SpButtonKind::Neutral,None,s);
+    let allowed=gate.allow(bp,ui,id,rect,clip,&hit)&&can_activate&&!ui.ctx().will_discard();
+    if model.games.is_empty()&&clip.contains_rect(rect)&&gate.active&&can_activate {
+        bp.preferred=Some(id);
+    }
+    if !allowed&&hit.response.as_ref().is_some_and(|r|r.clicked())&&previous.0!=Some(id){
+        bp.focus.current=previous.0;bp.focus.by_pointer=previous.1;
+        ui.ctx().request_repaint();
+    }
+    gate.finish(ui);
+    ui.ctx().request_repaint_after(offer.remaining(std::time::Instant::now()));
+    let action=allowed.then(||{
+        ui.data_mut(|d|d.insert_temp(key,StoreOsResumePress{scope,offer,frame,viewport}));
+        LibraryAction::ResumeStoreOs{scope,offer}
+    });
+    (rect.bottom()+16.0*s,action)
+}
 
 fn ordinary_game_gallery(tab: LibraryTab) -> bool {
     matches!(tab, LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
@@ -3677,7 +3754,7 @@ impl LibraryCardActivation {
         bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>,
         model: &LibraryModel, source: &'static str, paging: bool,
     ) -> Self {
-        let key = Id::unique(("bp-library-card-input", bp.in_game(), ui.ctx().viewport_id()));
+        let key = Id::unique((if source=="store-os-resume" {"bp-store-os-resume-input"} else {"bp-library-card-input"}, bp.in_game(), ui.ctx().viewport_id()));
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
@@ -10960,6 +11037,7 @@ mod tests {
             counts: LibraryTabCounts {
                 great_on_deck: 2,
                 steamos_coverage:client::StoreOsCoverage::Complete,
+                steamos_resume:None,
                 all_games: 4,
                 installed: 3,
                 favorites: 1,
@@ -11021,6 +11099,26 @@ mod tests {
             remote_play_notice: None,
             loading_library: false,
             offline_library_empty: false,
+        }
+    }
+
+    #[test]
+    fn w52_store_os_resume_view_does_not_manufacture_an_offer_from_incomplete_coverage(){
+        let mut model=sample_model(LibraryTab::GreatOnDeck);
+        model.counts.steamos_coverage=client::StoreOsCoverage::Incomplete;
+        assert!(compatibility_view(&model));
+        assert!(store_os_resume_action(&model).is_none());
+        model.games.clear();
+        assert!(store_os_resume_action(&model).is_none());
+        model.active_tab=LibraryTab::AllGames;
+        assert!(!compatibility_view(&model));
+        model.steamos_filter=SteamOsFilter::Compatible;
+        assert!(compatibility_view(&model));
+        assert!(store_os_resume_action(&model).is_none());
+        for tab in [LibraryTab::Collections,LibraryTab::NonSteam,LibraryTab::Soundtracks]{
+            model.active_tab=tab;
+            assert!(!compatibility_view(&model));
+            assert!(store_os_resume_action(&model).is_none());
         }
     }
 
@@ -12326,6 +12424,7 @@ mod tests {
         let full = LibraryTabCounts {
             great_on_deck: 1,
             steamos_coverage:client::StoreOsCoverage::Complete,
+            steamos_resume:None,
             all_games: 10,
             installed: 4,
             favorites: 2,

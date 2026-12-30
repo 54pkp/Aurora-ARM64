@@ -1259,6 +1259,9 @@ pub enum Command {
     GoOnline,
     /// Explicit reviewed request; legacy background recovery remains GoOnline.
     GoOnlineScoped(GoOnlineRequest),
+    /// Explicit one-use continuation of a currently advertised private
+    /// StoreOs coverage sweep. Contains no app IDs or new query.
+    ResumeStoreOsCoverage(StoreOsResumeOffer),
     /// Disconnect from Steam and keep going in offline mode.
     GoOffline,
     /// Answer a Steam Guard prompt.
@@ -2092,6 +2095,7 @@ impl std::fmt::Debug for Command {
             Command::VoiceSessionScoped(_, _) => f.write_str("VoiceSessionScoped(..)"),
             Command::VoiceRoomJoinScoped(_) => f.write_str("VoiceRoomJoinScoped(..)"),
             Command::CheckAppBeta(_) => f.write_str("CheckAppBeta(<redacted>)"),
+            Command::ResumeStoreOsCoverage(_) => f.write_str("ResumeStoreOsCoverage"),
             Command::LogOut => f.write_str("LogOut"),
         }
     }
@@ -2468,6 +2472,28 @@ pub enum StoreOsCoverage {
     Complete,
     Stale,
 }
+/// Opaque local actor-issued one-use offer. No AppID, roster, query or
+/// credentials are carried to the UI; the actor retains the bounded remainder.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StoreOsResumeOffer {
+    pub(crate) owner:SteamId,
+    pub(crate) epoch:u64,
+    pub(crate) generation:u64,
+    pub(crate) turn:u64,
+    pub(crate) serial:u64,
+    pub(crate) expires:std::time::Instant,
+}
+impl std::fmt::Debug for StoreOsResumeOffer {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("StoreOsResumeOffer(<redacted>)")}
+}
+impl StoreOsResumeOffer {
+    pub(crate) fn matches_scope(self,owner:SteamId,epoch:u64,generation:u64,turn:u64)->bool{
+        self.owner!=0&&self.epoch!=0&&self.turn!=0&&self.serial!=0
+            &&(self.owner,self.epoch,self.generation,self.turn)==(owner,epoch,generation,turn)
+    }
+    pub fn valid_at(self,now:std::time::Instant)->bool{now<self.expires}
+    pub fn remaining(self,now:std::time::Instant)->std::time::Duration{self.expires.saturating_duration_since(now)}
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct StoreOsCoveragePublication {
     pub owner: SteamId,
@@ -2475,6 +2501,7 @@ pub struct StoreOsCoveragePublication {
     pub generation: u64,
     pub turn: u64,
     pub status: StoreOsCoverage,
+    pub resume:Option<StoreOsResumeOffer>,
 }
 impl std::fmt::Debug for StoreOsCoveragePublication {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {

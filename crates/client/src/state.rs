@@ -245,6 +245,7 @@ pub struct State {
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     // Ephemeral coverage of the exact admitted catalogue; cached Apps never grant it.
     store_os_coverage: Option<crate::StoreOsCoveragePublication>,
+    store_os_resume_retired:Option<crate::StoreOsResumeOffer>,
     pub friends: HashMap<SteamId, Relationship>,
     // Cached/raw Friends cannot authorize scoped decisions.
     friend_request_epoch: Option<(SteamId, u64)>,
@@ -3093,7 +3094,12 @@ impl State {
                     && (old.generation!=p.generation || (old.status==Coverage::Complete && p.status!=Coverage::Complete))){
                     return;
                 }
-                self.store_os_coverage=Some(*p);
+                if p.resume.is_some_and(|offer|Some(offer)==self.store_os_resume_retired){return;}
+                let mut current=*p;
+                current.resume=current.resume.filter(|offer|p.status==Coverage::Incomplete
+                    && offer.matches_scope(p.owner,p.epoch,p.generation,p.turn)
+                    && offer.valid_at(std::time::Instant::now()));
+                self.store_os_coverage=Some(current);
             }
             _=>{}
         }
@@ -3114,6 +3120,23 @@ impl State {
         if let Some(c)=self.current_catalog_license.as_ref().filter(|c|c.owner==self.steam_id && c.epoch==self.launch_epoch){
             if c.turn==self.catalog_license_retired_turn{Coverage::Stale}else{Coverage::Loading}
         }else{Coverage::Unknown}
+    }
+
+    /// Only a fresh actor-issued offer belonging to this exact current
+    /// incomplete scope is visible. Local consumption cannot create success.
+    pub fn store_os_resume_offer(&self)->Option<crate::StoreOsResumeOffer>{
+        let p=self.store_os_coverage.filter(|p|self.store_os_scope_current(*p)
+            &&p.status==crate::StoreOsCoverage::Incomplete
+            &&self.current_catalog_license.as_ref().is_some_and(|license|license.apps.is_some()))?;
+        p.resume.filter(|offer|Some(*offer)!=self.store_os_resume_retired
+            &&offer.matches_scope(p.owner,p.epoch,p.generation,p.turn)
+            &&offer.valid_at(std::time::Instant::now()))
+    }
+    pub fn consume_store_os_resume_offer(&mut self,offer:crate::StoreOsResumeOffer)->bool{
+        if self.store_os_resume_offer()!=Some(offer){return false;}
+        self.store_os_resume_retired=Some(offer);
+        if let Some(p)=self.store_os_coverage.as_mut(){p.resume=None;}
+        true
     }
 
     /// Membership for this exact owner, authenticated epoch, and accepted
@@ -4863,7 +4886,7 @@ mod group_tests {
         s.apply(&Event::Apps(vec![app(1,0),app(2,0)]));
         assert_eq!(s.store_os_coverage(),C::Unknown);
         let begin=|owner,epoch,turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner,epoch,turn,apps:None});
-        let report=|owner,epoch,generation,turn,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{owner,epoch,generation,turn,status});
+        let report=|owner,epoch,generation,turn,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{owner,epoch,generation,turn,status,resume:None});
         s.apply(&report(7,1,0,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
         s.apply(&begin(7,1,1));assert_eq!(s.store_os_coverage(),C::Loading);
         s.apply(&report(7,1,0,1,C::Incomplete));assert_eq!(s.store_os_coverage(),C::Incomplete);
@@ -4885,6 +4908,45 @@ mod group_tests {
         s.apply(&Event::Link(crate::Link::Online));
         s.apply(&Event::LaunchEpoch{owner:8,epoch:2});
         s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
+    }
+
+    #[test]
+    fn w52_store_os_resume_offer_is_current_and_consumed_once(){
+        use crate::{StoreOsCoverage as C,StoreOsResumeOffer};
+        let mut s=State::default();
+        s.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        s.apply(&Event::Apps(vec![model::OwnedApp{app_id:1,kind:"game".into(),..Default::default()}]));
+        let begin=|turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner:7,epoch:1,turn,apps:None});
+        let licensed=|turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner:7,epoch:1,turn,
+            apps:Some(std::sync::Arc::new([1].into_iter().collect()))});
+        s.apply(&begin(1));s.apply(&licensed(1));
+        let offer=StoreOsResumeOffer{owner:7,epoch:1,generation:0,turn:1,serial:1,
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(30)};
+        let report=|o:StoreOsResumeOffer,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{
+            owner:7,epoch:1,generation:0,turn:o.turn,status,resume:Some(o)});
+        s.apply(&report(StoreOsResumeOffer{epoch:2,..offer},C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&report(offer,C::Incomplete));
+        assert_eq!(s.store_os_resume_offer(),Some(offer));
+        assert!(!s.consume_store_os_resume_offer(StoreOsResumeOffer{serial:2,..offer}));
+        assert!(s.consume_store_os_resume_offer(offer));
+        assert!(!s.consume_store_os_resume_offer(offer));
+        s.apply(&report(offer,C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&begin(2));
+        let fresh=StoreOsResumeOffer{turn:2,serial:2,..offer};
+        s.apply(&report(fresh,C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none()); // no complete current catalog witness
+        s.apply(&licensed(2));
+        s.apply(&report(StoreOsResumeOffer{expires:std::time::Instant::now(),..fresh},C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&report(fresh,C::Incomplete));
+        assert_eq!(s.store_os_resume_offer(),Some(fresh));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.store_os_resume_offer().is_none());
+        assert!(!s.consume_store_os_resume_offer(fresh));
     }
 
     #[test]
