@@ -1209,10 +1209,12 @@ impl ArmadaPowerTelemetry {
             Some(s) => Some(parse_busctl_u32(s)?),
             None => None,
         };
-        let temperature_c = match raw.temperature {
-            Some(s) => Some(parse_busctl_f32(s)?),
-            None => None,
-        };
+        // A missing, malformed or out-of-range sensor is not temperature
+        // evidence and must not erase a separately readable profile or fan.
+        // Power1.Temperature is already Celsius, never inferred from clocks.
+        let temperature_c = raw.temperature
+            .and_then(|s| parse_busctl_f32(s).ok())
+            .filter(|c| (0.0..=200.0).contains(c));
         let profile = match raw.profile {
             Some(s) => Some(ArmadaPowerProfile::parse_dbus(&parse_busctl_string(s)?)?),
             None => None,
@@ -1681,7 +1683,7 @@ pub(crate) fn queue_game_power_edit(game: u32, store: &client::perf_profile::Pro
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GamePowerReadout {
-    pub(crate) reason: &'static str,
+    pub(crate) requested_profile: Option<ArmadaPowerProfile>,
     pub(crate) active_profile: Option<ArmadaPowerProfile>,
     pub(crate) baseline_profile: Option<ArmadaPowerProfile>,
 }
@@ -1694,6 +1696,7 @@ const GAME_PROFILE_VALID: std::time::Duration = std::time::Duration::from_secs(1
 struct ProfileReadbackScope {
     issued: std::time::Instant,
     wake: u64,
+    ac: Option<bool>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1737,10 +1740,21 @@ impl TransitionJournal {
             && edit_wake.is_none_or(|wake| wake == live_wake)
     }
 
-    fn for_game(&self, game: Option<u32>, wake: u64, now: std::time::Instant) -> Option<GamePowerReadout> {
+    fn for_game(&mut self, game: Option<u32>, wake: u64, ac: Option<bool>,
+        now: std::time::Instant) -> Option<GamePowerReadout> {
         let scope = self.scope?;
-        self.receipt.filter(|_| self.game == game && scope.wake == wake
-            && now.checked_duration_since(scope.issued).is_some_and(|age| age < GAME_PROFILE_VALID))
+        if self.game != game {
+            return None;
+        }
+        if scope.wake != wake || scope.ac != ac {
+            // An observed input-source edge (including loss of evidence) or
+            // wake retires the display only. A later equal value must not
+            // resurrect this ticket. Existing worker ownership is untouched.
+            self.retire_readback_for(game);
+            return None;
+        }
+        self.receipt.filter(|_| now.checked_duration_since(scope.issued)
+            .is_some_and(|age| age < GAME_PROFILE_VALID))
     }
 }
 
@@ -1757,10 +1771,23 @@ fn game_profile_wake_epoch() -> u64 {
     { 0 }
 }
 
+/// Copy only the already accepted battery worker publication. This does not
+/// probe hardware, renew a sample, or infer the source from charge direction.
+pub(crate) fn observed_profile_ac_source() -> Option<bool> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    {
+        let pack = super::SystemStatus::latest_qam_battery_readback()?;
+        (!pack.fault).then_some(pack.ac).flatten()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    { None }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn game_power_readout(game: Option<u32>) -> Option<GamePowerReadout> {
+    let ac = observed_profile_ac_source();
     GAME_TRANSITIONS.try_lock().ok()?.for_game(game,
-        game_profile_wake_epoch(), std::time::Instant::now())
+        game_profile_wake_epoch(), ac, std::time::Instant::now())
 }
 
 #[cfg(target_os = "linux")]
@@ -1775,7 +1802,7 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
         // suspend does not make a pre-wake or late observation fresh.
         let wake = game_profile_wake_epoch();
         let (from, ticket) = journal.advance(game, ProfileReadbackScope {
-            issued: std::time::Instant::now(), wake,
+            issued: std::time::Instant::now(), wake, ac: observed_profile_ac_source(),
         });
         // Only explicit queued edits expire across wake. Lifecycle transfers
         // and restorations still use their existing game/ticket ownership.
@@ -1828,7 +1855,9 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                             let requested = if detail == "external_change" { None } else { requested };
                             // Idle plans need no write but still deserve an actual readback, not a default.
                             let active_profile = observed.or_else(live_game_power_profile);
-                            if !publish(GamePowerReadout { reason: detail, active_profile, baseline_profile: baseline }) { break; }
+                            if !publish(GamePowerReadout {
+                                requested_profile: requested, active_profile, baseline_profile: baseline,
+                            }) { break; }
                             if requested.is_some() && let Some(live) = observed && current() {
                                 record_last_requested_profile(live);
                             }
@@ -1838,7 +1867,9 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                         }
                         Err(detail) => {
                             let active_profile = live_game_power_profile();
-                            if !publish(GamePowerReadout { reason: "unconfirmed", active_profile, baseline_profile: baseline }) { break; }
+                            if !publish(GamePowerReadout {
+                                requested_profile: requested, active_profile, baseline_profile: baseline,
+                            }) { break; }
                             tracing::warn!(from_app = ?previous, to_app = ?game, reason = "unconfirmed", plan = reason, detail, ?requested,
                                 ?active_profile, baseline_profile = ?baseline, attempt = attempt + 1,
                                 "game power transition unconfirmed");
@@ -1865,24 +1896,24 @@ mod game_transition_tests {
         use super::{GamePowerReadout, ProfileReadbackScope, TransitionJournal};
         let mut j = TransitionJournal::default();
         let issued = std::time::Instant::now();
-        let scope = ProfileReadbackScope { issued, wake: 3 };
+        let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
         let (_, a) = j.advance(Some(1), scope);
         let receipt = GamePowerReadout {
-            reason: "game_override", active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
+            requested_profile: Some(P::Eco), active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
         };
         assert!(j.publish(Some(1), a, receipt));
         let (_, b) = j.advance(Some(2), scope);
-        assert_eq!(j.for_game(Some(1), 3, issued), None);
-        assert_eq!(j.for_game(Some(2), 3, issued), None);
+        assert_eq!(j.for_game(Some(1), 3, None, issued), None);
+        assert_eq!(j.for_game(Some(2), 3, None, issued), None);
         assert!(!j.publish(Some(1), a, receipt));
-        let failed = GamePowerReadout { reason: "unconfirmed", active_profile: None, ..receipt };
+        let failed = GamePowerReadout { active_profile: None, ..receipt };
         assert!(j.publish(Some(2), b, failed));
-        assert_eq!(j.for_game(Some(2), 3, issued), Some(failed));
+        assert_eq!(j.for_game(Some(2), 3, None, issued), Some(failed));
         let (_, next) = j.advance(Some(2), scope);
         assert!(!j.publish(Some(2), b, receipt));
         assert!(j.publish(Some(2), next, receipt));
         j.advance(None, scope);
-        assert_eq!(j.for_game(None, 3, issued), None);
+        assert_eq!(j.for_game(None, 3, None, issued), None);
     }
 
     #[test]
@@ -1891,28 +1922,57 @@ mod game_transition_tests {
         use std::time::{Duration, Instant};
 
         let issued = Instant::now();
-        let scope = ProfileReadbackScope { issued, wake: 3 };
+        let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
         let mut j = TransitionJournal::default();
         let (_, first) = j.advance(Some(7), scope);
         let old = GamePowerReadout {
-            reason: "game_override", active_profile: Some(P::Eco), baseline_profile: None,
+            requested_profile: Some(P::Eco), active_profile: Some(P::Eco), baseline_profile: None,
         };
         assert!(j.publish(Some(7), first, old));
-        assert_eq!(j.for_game(Some(7), 3, issued + Duration::from_secs(1)), Some(old));
-        assert_eq!(j.for_game(Some(7), 3, issued + GAME_PROFILE_VALID), None);
-        assert_eq!(j.for_game(Some(7), 4, issued + Duration::from_secs(1)), None);
+        assert_eq!(j.for_game(Some(7), 3, None, issued + Duration::from_secs(1)), Some(old));
+        assert_eq!(j.for_game(Some(7), 3, None, issued + GAME_PROFILE_VALID), None);
         j.retire_readback_for(Some(8));
-        assert_eq!(j.for_game(Some(7), 3, issued), Some(old));
+        assert_eq!(j.for_game(Some(7), 3, None, issued), Some(old));
+        assert_eq!(j.for_game(Some(7), 4, None, issued + Duration::from_secs(1)), None);
+        assert_eq!(j.for_game(Some(7), 3, None, issued), None); // no wake rollback
         j.retire_readback_for(Some(7));
         assert!(j.publish(Some(7), first, old)); // writer unchanged; receipt cannot return
-        assert_eq!(j.for_game(Some(7), 3, issued), None);
+        assert_eq!(j.for_game(Some(7), 3, None, issued), None);
         let after = issued + Duration::from_secs(1);
-        let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued: after, wake: 4 });
+        let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued: after, wake: 4, ac: None });
         assert!(!j.publish(Some(7), first, old));
         let fresh = GamePowerReadout { active_profile: Some(P::Balanced), ..old };
         assert!(j.publish(Some(7), next, fresh));
-        assert_eq!(j.for_game(Some(7), 4, issued), None);
-        assert_eq!(j.for_game(Some(7), 4, after), Some(fresh));
+        assert_eq!(j.for_game(Some(7), 4, None, issued), None);
+        assert_eq!(j.for_game(Some(7), 4, None, after), Some(fresh));
+    }
+
+    #[test]
+    fn qam_profile_keeps_request_and_actual_separate_and_never_replays_after_power_edge() {
+        use super::{GamePowerReadout, ProfileReadbackScope, TransitionJournal};
+        let issued = std::time::Instant::now();
+        let receipt = GamePowerReadout {
+            requested_profile: Some(P::Performance),
+            active_profile: Some(P::Eco),
+            baseline_profile: Some(P::Balanced),
+        };
+        for from in [None, Some(false), Some(true)] {
+            for to in [None, Some(false), Some(true)] {
+                let mut j = TransitionJournal::default();
+                let (_, first) = j.advance(Some(7), ProfileReadbackScope { issued, wake: 3, ac: from });
+                assert!(j.publish(Some(7), first, receipt));
+                assert_eq!(j.for_game(Some(8), 3, to, issued), None);
+                let got = j.for_game(Some(7), 3, from, issued).unwrap();
+                assert_eq!((got.requested_profile, got.active_profile), (Some(P::Performance), Some(P::Eco)));
+                assert_eq!(j.for_game(Some(7), 3, to, issued), (from == to).then_some(receipt));
+                assert!(j.publish(Some(7), first, receipt)); // existing ownership still current
+                assert_eq!(j.for_game(Some(7), 3, from, issued), (from == to).then_some(receipt));
+                let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued, wake: 4, ac: to });
+                assert!(!j.publish(Some(7), first, receipt)); // newer ticket
+                assert!(j.publish(Some(7), next, receipt));
+                assert_eq!(j.for_game(Some(7), 4, to, issued), Some(receipt));
+            }
+        }
     }
 
     #[test]
@@ -2036,7 +2096,7 @@ mod game_transition_tests {
                 true
             }).unwrap();
             let mut journal = TransitionJournal::default();
-            let scope = ProfileReadbackScope { issued, wake: 3 };
+            let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
             let (_, ticket) = journal.advance(Some(7), scope);
             let wake = Cell::new(3);
             let current = || journal.work_current(Some(7), ticket, Some(scope.wake), wake.get());
@@ -2066,10 +2126,10 @@ mod game_transition_tests {
             assert_eq!((live.get(), state.pre_game_baseline, state.last_owned, state.pending),
                 (P::Performance, Some(P::Balanced), Some(P::Performance), None));
 
-            let (_, fresh) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 4 });
+            let (_, fresh) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 4, ac: None });
             assert!(journal.work_current(Some(7), fresh, Some(4), 4));
             assert!(!journal.work_current(Some(7), ticket, Some(3), 4));
-            let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4 });
+            let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4, ac: None });
             assert!(journal.work_current(None, exit, None, 5));
             let mut restore = ProfileDispatch::default();
             assert_eq!(state.reconcile(None, None, || Some(live.get()), |target|
@@ -2089,7 +2149,7 @@ mod game_transition_tests {
         let mut dispatch = ProfileDispatch::default();
         let mut journal = TransitionJournal::default();
         let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope {
-            issued: std::time::Instant::now(), wake: 3,
+            issued: std::time::Instant::now(), wake: 3, ac: None,
         });
         let wake = Cell::new(3);
         let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
@@ -2115,7 +2175,7 @@ mod game_transition_tests {
         }).unwrap();
         let issued = std::time::Instant::now();
         let mut journal = TransitionJournal::default();
-        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 3 });
+        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 3, ac: None });
         let wake = Cell::new(3);
         let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
         let mut dispatch = ProfileDispatch::default();
@@ -2135,7 +2195,7 @@ mod game_transition_tests {
         assert_eq!(state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
             || panic!("retired edit cannot read again"), |_, _, _| panic!("no repeated write")),
             Err("game power edit retired"));
-        let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4 });
+        let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4, ac: None });
         assert!(journal.work_current(None, exit, None, 4));
         assert_eq!(state.reconcile(None, None, || Some(live.get()), |target| {
             writes.set(writes.get() + 1);
@@ -4211,12 +4271,17 @@ pub fn parse_busctl_f32(raw: &str) -> Result<f32, ArmadaPowerError> {
         expected: "f32",
         raw: raw.to_string(),
     })?;
-    let parsed = val
-        .parse::<f32>()
-        .map_err(|_| ArmadaPowerError::BusctlParse {
-            expected: "f32",
-            raw: raw.to_string(),
-        })?;
+    let parsed = match sig {
+        Some("d") => val.parse::<f64>().ok().map(|v| v as f32),
+        Some("i") => val.parse::<i32>().ok().map(|v| v as f32),
+        Some("u") => val.parse::<u32>().ok().map(|v| v as f32),
+        Some("n") => val.parse::<i16>().ok().map(f32::from),
+        Some("q") => val.parse::<u16>().ok().map(f32::from),
+        _ => None,
+    }.ok_or_else(|| ArmadaPowerError::BusctlParse {
+        expected: "typed finite numeric value",
+        raw: raw.to_string(),
+    })?;
     if !parsed.is_finite() {
         return Err(ArmadaPowerError::BusctlParse {
             expected: "finite f32",
@@ -5257,6 +5322,28 @@ mod tests {
         assert_eq!(tel.temperature_c, Some(58.5));
         assert_eq!(tel.profile, Some(ArmadaPowerProfile::Performance));
         assert_eq!(tel.governor, Some(CpuGovernor::Schedutil));
+    }
+
+    #[test]
+    fn qam_temperature_rejects_invalid_evidence_without_erasing_profile_or_fan() {
+        for (raw, expected) in [
+            (None, None), (Some("d 0"), Some(0.0)), (Some("d 200"), Some(200.0)),
+            (Some("v d 54.25"), Some(54.25)), (Some("i 52"), Some(52.0)),
+            (Some("u 52"), Some(52.0)), (Some("n 52"), Some(52.0)),
+            (Some("q 52"), Some(52.0)), (Some("d -0.1"), None),
+            (Some("d 200.1"), None), (Some("d 54250"), None),
+            (Some("d NaN"), None), (Some("d inf"), None), (Some("u -1"), None),
+            (Some("i 52.5"), None), (Some("q 52e0"), None),
+            (Some("d 52 53"), None), (Some("s 52"), None),
+        ] {
+            let readout = ArmadaPowerTelemetry::from_busctl_outputs(&ArmadaBusctlRawOutputs {
+                temperature: raw, profile: Some(r#"s "Balanced""#), fan_rpm: Some("u 1100"),
+                governor: None,
+            }).unwrap();
+            assert_eq!(readout.temperature_c, expected, "{raw:?}");
+            assert_eq!(readout.profile, Some(ArmadaPowerProfile::Balanced));
+            assert_eq!(readout.fan_rpm, Some(1100));
+        }
     }
 
     #[test]
