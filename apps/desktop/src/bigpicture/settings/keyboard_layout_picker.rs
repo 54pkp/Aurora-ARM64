@@ -46,10 +46,60 @@ impl Item {
 struct LayoutValues {
     before: OskPreferences,
     next: OskPreferences,
+    // A move is owned by a language and the exact neighbor it crossed,
+    // never by a row index that a backend refresh can reuse.
+    moves: Vec<(OskInputLanguage, OskInputLanguage)>,
 }
 
 impl LayoutValues {
-    fn new(before: OskPreferences) -> Self { Self { next: before.clone(), before } }
+    fn new(before: OskPreferences) -> Self {
+        Self { next: before.clone(), before, moves: Vec::new() }
+    }
+    fn refresh(&mut self, actual: &OskPreferences) -> bool {
+        if &self.before == actual { return false; }
+
+        let before = &self.before.enabled_languages;
+        let draft = &self.next.enabled_languages;
+        let mut next = actual.clone();
+        // Take membership and relative order from the newly published settings.
+        // Replay only this visit's net checkbox edits, never its whole old list.
+        next.enabled_languages.retain(|lang| !before.contains(lang) || draft.contains(lang));
+        for lang in draft.iter().copied().filter(|lang| !before.contains(lang)) {
+            if !next.enabled_languages.contains(&lang) { next.enabled_languages.push(lang); }
+        }
+        if next.enabled_languages.is_empty() {
+            // Edits valid in isolation could remove the backend's last item
+            // after a concurrent removal. Keep the published set, not a default.
+            next.enabled_languages.clone_from(&actual.enabled_languages);
+        }
+
+        let precedes = |items: &[OskInputLanguage], left, right| {
+            items.iter().position(|&lang| lang == left)
+                .zip(items.iter().position(|&lang| lang == right))
+                .is_some_and(|(left, right)| left < right)
+        };
+        self.moves.retain(|&(lang, anchor)| {
+            !precedes(before, lang, anchor) && precedes(draft, lang, anchor)
+                && next.enabled_languages.contains(&lang) && next.enabled_languages.contains(&anchor)
+        });
+        for &(lang, anchor) in &self.moves {
+            let (Some(from), Some(to)) = (
+                next.enabled_languages.iter().position(|&item| item == lang),
+                next.enabled_languages.iter().position(|&item| item == anchor),
+            ) else { continue; };
+            if from > to {
+                next.enabled_languages.remove(from);
+                next.enabled_languages.insert(to, lang);
+            }
+        }
+
+        next.current_layout = actual.current_layout.and_then(|old|
+            if next.enabled_languages.contains(&old) { Some(old) }
+            else { next.enabled_languages.first().copied() });
+        self.before = actual.clone();
+        self.next = next;
+        true
+    }
     fn items(&self) -> Vec<Item> {
         OskInputLanguage::ALL.into_iter().map(Item::Check)
             .chain(self.next.enabled_languages.iter().skip(1).copied().map(Item::Earlier)).collect()
@@ -62,8 +112,21 @@ impl LayoutValues {
                 self.next.enabled_languages.push(lang);
                 true
             }
-            Item::Check(lang) => self.next.toggle_language(lang),
-            Item::Earlier(lang) => self.next.move_layout_earlier(lang),
+            Item::Check(lang) => {
+                let removing = self.next.enabled_languages.contains(&lang);
+                let changed = self.next.toggle_language(lang);
+                if changed && removing { self.moves.retain(|&(left, right)| left != lang && right != lang); }
+                changed
+            }
+            Item::Earlier(lang) => {
+                let anchor = self.next.enabled_languages.iter().position(|&item| item == lang)
+                    .and_then(|i| i.checked_sub(1)).map(|i| self.next.enabled_languages[i]);
+                if let Some(anchor) = anchor && self.next.move_layout_earlier(lang) {
+                    self.moves.retain(|&pair| pair != (lang, anchor));
+                    self.moves.push((lang, anchor));
+                    true
+                } else { false }
+            }
         };
         if changed {
             // A temporary remove/re-add must not discard the user's original current
@@ -95,6 +158,8 @@ pub(super) struct LayoutDraft {
     offset: f32,
     root_scroll: (f32,f32),
     last_items: Vec<Item>,
+    snapshot_frame: Option<u64>,
+    snapshot_contact: bool,
     #[cfg(test)]
     visible_rows: Vec<(Item,Rect)>,
     drag: Option<(egui::Pos2, egui::Pos2, bool)>,
@@ -105,6 +170,7 @@ impl LayoutDraft {
         Self { scope, values: LayoutValues::new(before), opened, painted: None, back: None,
             focus: Focus::default(), geometry: SettingsPickerGeometry::default(), offset: 0.0,
             root_scroll:(0.0,0.0), last_items:Vec::new(), drag: None,
+            snapshot_frame:None, snapshot_contact:false,
             #[cfg(test)]
             visible_rows:Vec::new(),
         }
@@ -117,8 +183,25 @@ impl LayoutDraft {
     pub(super) fn visit_matches(&self, bp: &BigPicture, ctx: &egui::Context) -> bool {
         bp.settings.section == KEYBOARD
             && self.scope.visit == osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)
-            && self.values.before == bp.settings.osk_prefs
     }
+
+    fn refresh_snapshot(&mut self, frame: u64, actual: Option<&OskPreferences>) {
+        if actual.is_none_or(|actual| self.values.refresh(actual)) {
+            self.snapshot_frame = Some(frame);
+            self.painted = None;
+            self.back = None;
+            self.drag = None;
+        }
+    }
+}
+
+// Use only a coherent, currently published root snapshot. A transient copy
+// mismatch never closes the owner's sheet or changes its on-disk CAS witness.
+pub(super) fn published_prefs<'a>(bp: &'a BigPicture, ctx: &egui::Context) -> Option<&'a OskPreferences> {
+    let prefs = &bp.settings.osk_prefs;
+    (bp.settings.osk_prefs_loaded
+        && ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref() == Some(prefs))
+        .then_some(prefs)
 }
 
 pub(in crate::bigpicture::settings) fn can_edit(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
@@ -255,17 +338,29 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     // old input presentation.
     let (reflow, retired) = draft.geometry.observe_surface(ctx, screen,
         primitives::sanitize_scale(scale), Some(s), contact);
-    let reflow=reflow||(!draft.last_items.is_empty()&&draft.last_items!=items);
+    let snapshot_changed = draft.snapshot_frame == Some(frame);
+    if snapshot_changed && contact { draft.snapshot_contact = true; }
+    if !snapshot_changed && !contact { draft.snapshot_contact = false; }
+    let reflow=reflow || snapshot_changed || (!draft.last_items.is_empty()&&draft.last_items!=items);
+    let root=opener().with(("keyboard-checklist",draft.opened));
+    // When an Earlier row no longer exists, retain the actual language, not
+    // the next item occupying its old pixel rectangle.
+    if let Some(Item::Earlier(lang)) = draft.last_items.iter().copied()
+        .find(|item| Some(item.id(root)) == draft.focus.current && !items.contains(item))
+    {
+        draft.focus.current=Some(Item::Check(lang).id(root));
+    }
     draft.last_items=items.clone();
     #[cfg(test)]
     draft.visible_rows.clear();
-    let allowed = fresh && !reflow && !retired;
+    let allowed = fresh && !reflow && !retired && !draft.snapshot_contact;
     // Native B/Escape Done is explicit only on a fresh, neutral pass.
     // A simultaneous scroll/release is not a save or a second edge.
     if safe_back(draft, frame, allowed && !contact && !input.raw_move
         && wheel.abs()<=0.01 && draft.drag.is_none()) { return true; }
     let mut drag_delta=0.0;
     let mut scrolling=false;
+    let mut tap_origin=None;
     if allowed {
         if pressed {
             // If both edges arrived in one frame, the release must not
@@ -280,9 +375,9 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
                 if *dragging { drag_delta=pos.y-last.y; *last=pos; scrolling=true; }
             }
         }
+        if released && !scrolling { tap_origin=draft.drag.map(|(start,_,_)|start); }
         if released || !down { draft.drag=None; }
     } else { draft.drag=None; }
-    let root=opener().with(("keyboard-checklist",draft.opened));
     let previous=draft.focus.current;
     draft.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact&&!scrolling&&wheel.abs()<=0.01),
         allowed&&!contact&&input.confirm&&!input.raw_move&&!scrolling&&wheel.abs()<=0.01, |_|false,false);
@@ -345,7 +440,11 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
                 if matches!(item,Item::Check(_)){egui::WidgetType::CheckBox}else{egui::WidgetType::Button},
                 ui.is_enabled(),checked,item.label()));
         }
-        if allowed && !scrolling && wheel.abs()<=0.01 && !input.raw_move && hit.activated {
+        // Egui can expand a tap target beyond its drawn bounds. Require
+        // both physical ends inside this exact row, excluding the gutter.
+        let pointer_exact = !contact || (released && tap_origin.is_some_and(|pt|visible.contains(pt))
+            && pos.is_some_and(|pt|visible.contains(pt)));
+        if allowed && pointer_exact && !scrolling && wheel.abs()<=0.01 && !input.raw_move && hit.activated {
             if fully_visible {picked=Some(item);}
             else {
                 let start=rect.top()-body.top()+draft.offset;
@@ -402,8 +501,7 @@ pub(super) fn current_valid(bp:&BigPicture,ui:&Ui,f:&Frame)->bool {
     let ctx=ui.ctx();
     bp.settings.listed_dropdown.keyboard_layout.as_ref().is_some_and(|draft|
         Scope::current(bp,f,ctx)==Some(draft.scope) && draft.visit_matches(bp,ctx)
-        && ui.is_enabled() && bp.settings.osk_prefs_loaded
-        && ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref()==Some(&draft.values.before))
+        && ui.is_enabled())
 }
 
 pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
@@ -411,9 +509,17 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
     let Some(mut draft)=bp.settings.listed_dropdown.keyboard_layout.take() else {return;};
     let ctx=ui.ctx();
     let valid=Scope::current(bp,f,ctx)==Some(draft.scope) && draft.visit_matches(bp,ctx)
-        && ui.is_enabled() && bp.settings.osk_prefs_loaded
-        && ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref()==Some(&draft.values.before);
-    let commit=valid && draw_draft(&mut draft,ui,screen,f.s,input);
+        && ui.is_enabled();
+    let commit=if valid {
+        let current=published_prefs(bp,ctx);
+        if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+            draft.refresh_snapshot(ctx.cumulative_frame_nr(),current);
+        }
+        // Paint the real rows even while publication is settling; neither
+        // an old input nor a memory-only snapshot may submit a write.
+        let close=draw_draft(&mut draft,ui,screen,f.s,input);
+        current.is_some() && close
+    } else { false };
     if valid && !commit { bp.settings.listed_dropdown.keyboard_layout=Some(draft); return; }
     // Retire before the save; no repeated B/touch can reach this transaction.
     bp.settings.listed_dropdown.context=None;
@@ -705,4 +811,108 @@ mod tests {
         assert!(!d.commit(&mut actual,|_,_|panic!("stale draft must not save")).unwrap());
         assert_eq!(actual,old);
     }
+
+    #[test]
+    fn w52_live_layout_refresh_rebases_only_explicit_edits_and_preserves_latest_current() {
+        use OskInputLanguage::*;
+        let before=OskPreferences{enabled_languages:vec![EnUsQwerty,ZhCnPinyin,RuRu],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        let mut values=LayoutValues::new(before);
+        assert!(values.choose(Item::Check(ZhCnPinyin)));
+        assert!(values.choose(Item::Check(EnUsDvorak)));
+        assert!(values.choose(Item::Earlier(EnUsDvorak)));
+        // Backend removed the old current, reordered, added two layouts,
+        // and selected a new current while the sheet was open.
+        let mut actual=OskPreferences{enabled_languages:vec![FrFrAzerty,RuRu,ZhCnPinyin,EnUsColemak],
+            current_layout:Some(EnUsColemak),scale_pct:125,..Default::default()};
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next.enabled_languages,[FrFrAzerty,EnUsDvorak,RuRu,EnUsColemak]);
+        assert_eq!(values.next.current_layout,Some(EnUsColemak));
+        assert_eq!(values.next.scale_pct,125);
+        assert!(!values.refresh(&actual));
+        // A second refresh removes the anchor. Do not restore it, or flatten
+        // the latest untouched order to the original draft.
+        actual.enabled_languages=vec![EnUsColemak,FrFrAzerty,ZhCnPinyin,ElGr];
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next.enabled_languages,[EnUsColemak,FrFrAzerty,ElGr,EnUsDvorak]);
+        let before=actual.clone();
+        assert!(values.commit(&mut actual,|seen,next|{
+            assert_eq!(seen,&before);
+            assert_eq!(next.current_layout,Some(EnUsColemak));
+            Ok(())
+        }).unwrap());
+    }
+
+    #[test]
+    fn w52_live_layout_refresh_does_not_remove_the_backend_last_item_or_write_untouched() {
+        use OskInputLanguage::*;
+        let before=OskPreferences{enabled_languages:vec![EnUsQwerty,RuRu],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        let mut values=LayoutValues::new(before);
+        assert!(values.choose(Item::Check(EnUsQwerty)));
+        let mut actual=OskPreferences{enabled_languages:vec![EnUsQwerty],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next,actual);
+        assert!(!values.choose(Item::Check(EnUsQwerty)));
+        assert!(!values.commit(&mut actual,|_,_|panic!("never save a no-op")).unwrap());
+
+        let mut values=LayoutValues::new(actual.clone());
+        actual.enabled_languages.insert(0,EnUsColemak);
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next,actual);
+        assert!(!values.commit(&mut actual,|_,_|panic!("refresh alone cannot save")).unwrap());
+    }
+
+    #[test]
+    fn w52_live_layout_refresh_real_picker_retires_touch_and_same_frame_done_at_150_percent() {
+        use OskInputLanguage::*;
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1100.,740.));
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        bp.settings.osk_prefs_loaded=true;
+        let before=OskPreferences{enabled_languages:vec![EnUsQwerty,RuRu],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        bp.settings.osk_prefs=before.clone();
+        notifications::publish_osk_prefs(&ctx,&before);
+        let scope=Scope {visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+        let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
+        assert!(draft.values.choose(Item::Check(EnUsDvorak)));
+        let mut time=0.;
+        let mut pass=|bp:&BigPicture,draft:&mut LayoutDraft,presses:&[(Press,bool)],events:Vec<egui::Event>|{
+            time+=1./120.;
+            let mut closed=false;
+            let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),events,..Default::default()};
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+            let mut out=ctx.run_ui(raw,|ui|{
+                assert!(draft.visit_matches(bp,&ctx));
+                let input=capture(draft,&ctx,presses);
+                draft.refresh_snapshot(ctx.cumulative_frame_nr(),published_prefs(bp,&ctx));
+                closed=draw_draft(draft,ui,screen,1.5,&input);
+            });
+            out.textures_delta.clear();
+            closed
+        };
+        assert!(!pass(&bp,&mut draft,&[],vec![]));
+        assert!(!pass(&bp,&mut draft,&[],vec![]));
+        let pos=draft.visible_rows.iter().find(|(item,_)|*item==Item::Check(RuRu)).unwrap().1.center();
+        let edge=|pressed|vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert!(!pass(&bp,&mut draft,&[],edge(true)));
+        let old=bp.settings.osk_prefs.clone();
+        bp.settings.osk_prefs.enabled_languages=vec![RuRu,EnUsColemak,EnUsQwerty];
+        // Temporarily mismatched copies are not a new authoritative state.
+        assert!(!pass(&bp,&mut draft,&[(Press::B,false)],vec![]));
+        assert_eq!(draft.values.before,old);
+        notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
+        assert!(!pass(&bp,&mut draft,&[(Press::B,false)],edge(false)));
+        assert_eq!(draft.values.next.enabled_languages,[RuRu,EnUsColemak,EnUsQwerty,EnUsDvorak]);
+        assert_eq!(draft.values.next.current_layout,Some(EnUsQwerty));
+        assert!(!pass(&bp,&mut draft,&[],vec![]));
+        assert!(pass(&bp,&mut draft,&[(Press::B,false)],vec![]));
+        assert_eq!(bp.settings.osk_prefs.enabled_languages,[RuRu,EnUsColemak,EnUsQwerty]);
+        assert_ne!(Item::Check(EnUsDvorak).id(opener()),Item::Check(EnUsColemak).id(opener()));
+    }
+
 }
