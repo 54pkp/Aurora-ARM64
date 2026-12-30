@@ -21451,7 +21451,7 @@ fn steam_downloads(
             let show_bits = dl.tv_settings().show_bits;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let rate = |v: Option<u64>| v.map(|value| {
-                download_queue::observed_wire_rate(value, show_bits, |n| dl.tv_rate(n))
+                download_rate::observed_rate_label(value, show_bits)
             }).unwrap_or_else(|| "—".into());
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let rate = |v: Option<u64>| v.map(|value| dl.tv_rate(value)).unwrap_or_else(|| "—".into());
