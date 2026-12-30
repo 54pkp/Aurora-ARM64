@@ -6,6 +6,7 @@ use crate::codec::FRAME;
 
 pub(crate) const TAPS: usize = 96;
 pub(crate) const WINDOW: usize = FRAME + TAPS - 1;
+const SILENT_RUN: usize = 32;
 pub(crate) struct Echo {
     taps: [f32; TAPS],
     learned: bool,
@@ -31,10 +32,33 @@ impl Echo {
             return false;
         }
         let energy = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>();
-        if energy(reference) < 1e-5 || energy(mic) < 1e-8 {
+        let em = energy(mic);
+        if em < 1e-8 {
+            *self = Self::default();
+            return false;
+        }
+        if energy(reference) < 1e-5 {
             return false;
         }
 
+        // An aligned reference can still contain a tail during a silent mic
+        // run. Don't emit a negative copy or train on those samples, even if
+        // the run doesn't align with a hop. Keep normal zero crossings eligible.
+        let mut active = [true; FRAME];
+        let mut i = 0;
+        while i < FRAME {
+            if mic[i] != 0.0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < FRAME && mic[i] == 0.0 {
+                i += 1;
+            }
+            if i - start >= SILENT_RUN {
+                active[start..i].fill(false);
+            }
+        }
         let mut estimate = [0.0; FRAME];
         let prediction = |taps: &[f32; TAPS], window: &[f32]| {
             taps.iter()
@@ -44,11 +68,12 @@ impl Echo {
         };
         if self.learned {
             for (i, p) in estimate.iter_mut().enumerate() {
-                *p = prediction(&self.taps, &reference[i..i + TAPS]);
+                if active[i] {
+                    *p = prediction(&self.taps, &reference[i..i + TAPS]);
+                }
             }
         }
         let ep = energy(&estimate);
-        let em = energy(mic);
         let dot = mic.iter().zip(&estimate).map(|(x, p)| x * p).sum::<f32>();
         let agrees = ep > 1e-7 && dot > 0.0 && (0.40..=1.65).contains(&(dot / ep));
         let coherent = agrees && dot * dot > 0.89 * em * ep;
@@ -70,6 +95,9 @@ impl Echo {
                 let start = TAPS - 1 - lag;
                 let (mut dx, mut xx) = (0.0, 0.0);
                 for i in (0..FRAME).step_by(4) {
+                    if !active[i] {
+                        continue;
+                    }
                     let x = reference[start + i];
                     dx += mic[i] * x;
                     xx += x * x;
@@ -82,6 +110,9 @@ impl Echo {
         }
         let mut changed = false;
         for (i, d) in mic.iter_mut().enumerate() {
+            if !active[i] {
+                continue;
+            }
             let window = &reference[i..i + TAPS];
             let pred = prediction(&self.taps, window);
             let err = *d - pred;
