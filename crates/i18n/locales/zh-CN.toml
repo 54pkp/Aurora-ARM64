@@ -7694,3 +7694,4 @@
 "Invalid price" = "价格无效"
 "Sale ended" = "销售已结束"
 "Not yet available" = "尚未开始"
+"Check result before retrying: capture cancelled after dispatch." = "先核对结果再重试：截图请求发出后取消。"

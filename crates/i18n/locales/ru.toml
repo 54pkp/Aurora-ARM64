@@ -7824,3 +7824,4 @@
 "Invalid price" = "Недействительная цена"
 "Sale ended" = "Продажа завершена"
 "Not yet available" = "Ещё недоступно"
+"Check result before retrying: capture cancelled after dispatch." = "Проверьте результат перед повтором: запрос снимка отменён после отправки."

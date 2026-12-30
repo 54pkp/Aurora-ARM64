@@ -7700,3 +7700,4 @@
 "Invalid price" = "Precio no válido"
 "Sale ended" = "Venta finalizada"
 "Not yet available" = "Aún no disponible"
+"Check result before retrying: capture cancelled after dispatch." = "Comprueba el resultado antes de reintentar: captura cancelada tras el envío."
