@@ -21,6 +21,9 @@ pub(super) fn cancel_waiting(cmds: &mut super::Cmds, login: u64, app: AppId) -> 
         match &item.command {
             crate::Command::CancelVerify { app_id } if *app_id == app => Some(true),
             crate::Command::VerifyGame { game, .. } if game.app_id == app => Some(false),
+            // A later scoped verification is also a new check. The legacy
+            // AppID-only Cancel must not cross that request boundary.
+            crate::Command::VerifyGameScoped { request } if request.app_id() == app => Some(false),
             _ => None,
         }
     }).unwrap_or(false)
@@ -66,6 +69,7 @@ pub(super) fn start(
     let app_id = game.app_id;
     tokio::spawn(async move {
         if tx.is_closed() {
+            progress.cancel.store(true, Ordering::Release);
             return;
         }
         let worker = progress.clone();
@@ -89,17 +93,29 @@ pub(super) fn start(
                     break;
                 }
                 _ = tick.tick() => {
-                    sink(Event::Download(model::DownloadStatus {
-                        app_id,
-                        phase: model::DownloadPhase::Verifying,
-                        disk_done: progress.done_bytes.load(Ordering::Relaxed),
-                        disk_total: progress.total_bytes.load(Ordering::Relaxed),
-                        ..Default::default()
-                    }));
+                    // Keep the last readout until the terminal receipt, but
+                    // never publish a new numeric sample after cancellation.
+                    if !progress.cancel.load(Ordering::Acquire) {
+                        sink(Event::Download(legacy_verify_progress(app_id, &progress)));
+                    }
                 }
             }
         }
     });
+}
+
+/// The legacy Download-shaped observation is app-level only. Independent
+/// atomic counters can be inconsistent; an unknown denominator is not 100%.
+fn legacy_verify_progress(app_id: AppId, progress: &Progress) -> model::DownloadStatus {
+    let done = progress.done_bytes.load(Ordering::Acquire);
+    let total = progress.total_bytes.load(Ordering::Acquire);
+    model::DownloadStatus {
+        app_id,
+        phase: model::DownloadPhase::Verifying,
+        disk_done: done,
+        disk_total: if done <= total { total } else { 0 },
+        ..Default::default()
+    }
 }
 
 // The installed-depot reader deliberately skips unreadable rows for
@@ -209,6 +225,36 @@ mod tests {
         assert_eq!(cmds.deferred.len(), 3);
         assert!(cmds.deferred[0].issued < login);
         assert!(cmds.deferred[1].issued < cmds.deferred[2].issued);
+    }
+
+    #[test]
+    fn w53_legacy_cancel_never_crosses_a_new_scoped_verify_request() {
+        use super::super::{CloudInbox, Cmds, Queued};
+        use crate::Command;
+        let cloud = CloudInbox::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cmds = Cmds { rx, cloud: cloud.clone(), voice_rooms: Default::default(),
+            auto_downloads: true, remember_login: true, deferred: Default::default() };
+        let login = crate::download::held::ticket();
+        let request = crate::w28_integrity_fixture(7, 10, 42, 1, 1).request;
+        assert!(tx.send(Queued::new(Command::VerifyGameScoped { request }, &cloud)).is_ok());
+        assert!(tx.send(Queued::new(Command::CancelVerify { app_id: 42 }, &cloud)).is_ok());
+        assert!(!cancel_waiting(&mut cmds, login, 42));
+        assert_eq!(cmds.deferred.len(), 2);
+        assert!(matches!(&cmds.deferred[0].command, Command::VerifyGameScoped { .. }));
+    }
+
+    #[test]
+    fn w53_legacy_progress_does_not_claim_full_bar_from_inconsistent_counters() {
+        let p = Progress::default();
+        p.done_bytes.store(101, Ordering::Release);
+        p.total_bytes.store(100, Ordering::Release);
+        let inconsistent = legacy_verify_progress(42, &p);
+        assert_eq!((inconsistent.app_id, inconsistent.disk_done, inconsistent.disk_total), (42, 101, 0));
+        assert!(inconsistent.verifying() && inconsistent.install_dir.is_none());
+        p.total_bytes.store(200, Ordering::Release);
+        let current = legacy_verify_progress(42, &p);
+        assert_eq!((current.disk_done, current.disk_total), (101, 200));
     }
 
     #[test]

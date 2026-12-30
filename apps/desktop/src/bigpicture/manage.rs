@@ -1429,6 +1429,82 @@ pub(crate) fn move_ui_show(
     move_ui::show(bp, ui, f, g, busy, y, left, width);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PropertiesTransferState { Idle, Active, Recovery }
+
+pub(crate) fn is_cancelled_transfer_error(error: Option<&str>) -> bool {
+    error.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case("cancelled")
+            || s.eq_ignore_ascii_case("canceled")
+            || s.eq_ignore_ascii_case("download canceled.")
+            || s.eq_ignore_ascii_case("download cancelled.")
+            || s.trim_end_matches('.').eq_ignore_ascii_case("operation cancelled")
+            || s.trim_end_matches('.').eq_ignore_ascii_case("operation canceled")
+    })
+}
+
+fn properties_transfer_projection(
+    id: AppId, download: Option<&model::DownloadStatus>, queued: bool,
+    held: bool, worker: bool, selected: Option<&std::path::Path>,
+) -> PropertiesTransferState {
+    use model::DownloadPhase as P;
+    use PropertiesTransferState as S;
+    if id == 0 { return S::Idle; }
+    // A new admitted operation may precede its first DownloadStatus. Lock
+    // all app-level writes but do not invent a byte sample or success.
+    if queued || held || worker { return S::Active; }
+    let Some(d) = download.filter(|d| d.app_id == id) else { return S::Idle; };
+    if !matches!(d.phase, P::Done | P::Failed) && d.error.is_none() {
+        return S::Active;
+    }
+    if (d.phase == P::Failed || d.error.is_some()) && !is_cancelled_transfer_error(d.error.as_deref())
+        // A settled failure on a known different copy cannot own our actions.
+        && !selected.zip(d.install_dir.as_deref()).is_some_and(|(copy, target)| copy != target)
+    {
+        S::Recovery
+    } else { S::Idle }
+}
+
+pub(crate) fn properties_transfer_state(
+    state: &client::State, id: AppId, selected: Option<&model::InstalledGame>,
+) -> PropertiesTransferState {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker = crate::builtin::downloads::held_ui::worker_active(state, id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker = false;
+    properties_transfer_projection(id, state.downloads.get(&id), state.download_queue.contains(&id),
+        state.download_held(id), worker, selected.filter(|game| game.app_id == id)
+            .map(|game| game.install_dir.as_path()))
+}
+
+#[cfg(test)]
+#[test]
+fn w53_properties_transfer_is_exact_and_active_before_first_tick() {
+    use PropertiesTransferState as S;
+    use model::{DownloadPhase as P, DownloadStatus};
+    use std::path::Path;
+    let a = Path::new("/fixture/a");
+    let b = Path::new("/fixture/b");
+    let failed = DownloadStatus { app_id: 7, phase: P::Failed,
+        error: Some("network failure".into()), install_dir: Some(a.to_owned()), ..Default::default() };
+    let read = properties_transfer_projection;
+    assert_eq!(read(7, None, false, false, true, Some(a)), S::Active);
+    assert_eq!(read(7, Some(&failed), true, false, false, Some(a)), S::Active);
+    assert_eq!(read(7, Some(&failed), false, true, false, Some(a)), S::Active);
+    assert_eq!(read(7, Some(&failed), false, false, false, Some(a)), S::Recovery);
+    assert_eq!(read(7, Some(&failed), false, false, false, Some(b)), S::Idle);
+    assert_eq!(read(8, Some(&failed), false, false, false, Some(a)), S::Idle);
+    assert_eq!(read(7, Some(&failed), false, false, false, None), S::Recovery);
+    let unknown = DownloadStatus { install_dir: None, ..failed.clone() };
+    assert_eq!(read(7, Some(&unknown), false, false, false, Some(b)), S::Recovery);
+    let cancelled = DownloadStatus { error: Some("operation cancelled.".into()), ..failed.clone() };
+    assert_eq!(read(7, Some(&cancelled), false, false, false, Some(a)), S::Idle);
+    let verifying = DownloadStatus { phase: P::Verifying, error: None, ..failed.clone() };
+    assert_eq!(read(7, Some(&verifying), false, false, false, Some(b)), S::Active);
+    let done = DownloadStatus { phase: P::Done, error: None, ..failed };
+    assert_eq!(read(7, Some(&done), false, false, false, Some(a)), S::Idle);
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn progress_show(
     bp: &mut BigPicture,
