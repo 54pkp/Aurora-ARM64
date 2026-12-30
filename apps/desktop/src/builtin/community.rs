@@ -414,10 +414,17 @@ pub struct CtxSender<'a, 'b>(&'a Ctx<'b>);
 pub trait Sender {
     fn send(&self, cmd: Command);
     fn queue_text(&self, _owner: SteamId, _cmd: Command) -> bool { false }
+    fn track_group_text(&self, _owner: SteamId, _cmd: Command, _wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt> { None }
 }
 impl Sender for CtxSender<'_, '_> {
     fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
         self.0.state.steam_id == owner && self.0.queue_chat_text(cmd)
+    }
+    fn track_group_text(&self, owner: SteamId, cmd: Command, wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt>
+    {
+        self.0.track_group_chat_text(owner, cmd, wake)
     }
     fn send(&self, cmd: Command) {
         self.0.send(cmd);
@@ -426,6 +433,11 @@ impl Sender for CtxSender<'_, '_> {
 impl Sender for Client {
     fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
         self.queue_chat_text(owner, cmd)
+    }
+    fn track_group_text(&self, owner: SteamId, cmd: Command, wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt>
+    {
+        matches!(cmd, Command::SendGroupMessage { .. }).then(|| self.send_chat_tracked(owner, cmd, wake))
     }
     fn send(&self, cmd: Command) {
         Client::send(self, cmd);
@@ -552,16 +564,14 @@ fn direct_attachment_id(ui: &Ui, state: &State, recipient: ChatRecipient) -> egu
     ui.scope_id().with(("chat-attachment", state.steam_id, state.launch_epoch, recipient, ui.ctx().viewport_id()))
 }
 
-fn direct_attachment_open(ui: &Ui, state: &State, recipient: ChatRecipient) -> bool {
-    let id = direct_attachment_id(ui, state, recipient);
+fn direct_attachment_open(ui: &Ui, id: egui::Id) -> bool {
     ui.data(|d| d.get_temp::<ImagePicker>(id.with("image-picker")).is_some()
         || d.get_temp::<ChatAttachment>(id).is_some())
 }
 
-pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool) -> bool {
+fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool, draft_id: egui::Id) -> bool {
     let ctx = ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
-    let draft_id = direct_attachment_id(ui, state, recipient);
     let picker_id = draft_id.with("image-picker");
     let selected_id = draft_id.with("selected-frame");
     let pending_image = image_draft(&ctx, state.steam_id, state.launch_epoch, recipient);
@@ -569,7 +579,7 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client
         ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
         return false;
     }
-    if direct_attachment_open(ui, state, recipient) {
+    if direct_attachment_open(ui, draft_id) {
         ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
     } else if let Some(choice) = attachment_menu_choice(ui, t, in_overlay, pending_image) {
         match choice {
@@ -648,9 +658,11 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
     friend: SteamId, input: &mut String, height: f32, in_overlay: bool)
     -> (Option<Action>, Option<crate::app::VisibleChatReceipt>) {
     let recipient = ChatRecipient::Friend(friend);
+    // The composer is drawn in child Ui scopes. Its modal and the visit
+    // observer must use the same ID or switching peers retires the wrong key.
     let attachment_id = direct_attachment_id(ui, state, recipient);
     observe_attachment_surface(ui.ctx(), AttachmentSurface::Direct(attachment_id));
-    let notice_attachment_was_open = direct_attachment_open(ui, state, recipient);
+    let notice_attachment_was_open = direct_attachment_open(ui, attachment_id);
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
     let visit = super::chat_render::observe_direct_preview(ui.ctx(), state.steam_id, state.launch_epoch,
@@ -719,7 +731,7 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let recipient = ChatRecipient::Friend(friend);
-                let attachment_was_open = direct_attachment_open(ui, state, recipient);
+                let attachment_was_open = direct_attachment_open(ui, attachment_id);
                 let before = input.len();
                 let r = ui.add_enabled(
                     !attachment_was_open,
@@ -734,7 +746,7 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
                     client.send(Command::Typing { to: friend });
                 }
                 let send = !attachment_was_open && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let attachment_owns_frame = chat_attachment_menu(ui, t, state, client, recipient, in_overlay);
+                let attachment_owns_frame = chat_attachment_menu(ui, t, state, client, recipient, in_overlay, attachment_id);
                 let text_enabled = !attachment_was_open && !attachment_owns_frame;
                 let clicked = ui.add_enabled_ui(text_enabled, |ui| {
                     w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked()
@@ -753,7 +765,7 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
         ui.ctx().request_repaint();
     }
     let proof = if !in_overlay && state.chats.contains_key(&friend) && !notice_attachment_was_open
-        && !direct_attachment_open(ui, state, ChatRecipient::Friend(friend)) {
+        && !direct_attachment_open(ui, attachment_id) {
         crate::app::VisibleChatReceipt::painted(state, crate::app::VisibleChatTarget::Friend(friend),
             ui, feed.inner_rect, ui.ctx().cumulative_frame_nr())
     } else { None };
@@ -1592,6 +1604,70 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w53_m28v_direct_composer_cancels_and_retires_its_own_attachment_keys() {
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let mut state = State::default();
+        state.steam_id = 1;
+        state.launch_epoch = 4;
+        let peer = ChatRecipient::Friend(2);
+        let mut input = String::new();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            ui.data_mut(|data| data.insert_temp(id.with("image-picker"), ImagePicker::default()));
+            // No picker initialization, file access, or network: paint an empty fixture.
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(ui.data(|data| data.get_temp::<ImagePicker>(id.with("image-picker")).is_some()));
+        });
+        out.textures_delta.clear();
+
+        let escape = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(escape, |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(!ui.input(|i| i.key_pressed(Key::Escape)));
+            assert!(!direct_attachment_open(ui, id));
+        });
+        out.textures_delta.clear();
+
+        let path = std::path::PathBuf::from("synthetic.png");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let frame = ui.ctx().cumulative_frame_nr();
+            replace_image_draft(ui.ctx(), 1, 4, peer, Some(path.clone()));
+            ui.data_mut(|data| {
+                data.insert_temp(id, ChatAttachment::Image(path.clone()));
+                data.insert_temp(id.with("selected-frame"), frame);
+            });
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
+        });
+        out.textures_delta.clear();
+
+        for friend in [3, 2] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let id = direct_attachment_id(ui, &state, peer);
+                let _ = chat_body_visible(ui, &t, &state, &NoSend, friend, &mut input, 300.0, false);
+                assert!(!direct_attachment_open(ui, id));
+                assert!(ui.data(|data| data.get_temp::<u64>(id.with("selected-frame")).is_none()));
+                assert_eq!(image_draft(ui.ctx(), 1, 4, peer), Some(path.clone()));
+                assert!(image_draft(ui.ctx(), 1, 4, ChatRecipient::Friend(3)).is_none());
+            });
+            out.textures_delta.clear();
         }
     }
 

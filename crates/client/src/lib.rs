@@ -1423,8 +1423,8 @@ pub enum Command {
     BrowseGameServers { request_id: u64, filter: String, max: u32 },
     /// Discover game servers on the LAN via UDP A2S_INFO broadcast.
     DiscoverLanServers { request_id: u64 },
-    /// Query A2S info, player list, and server rules/convars for `"ip:port"`.
-    QueryServerDetails { addr: String },
+    /// Read A2S info and optionally players/rules for a single browser visit.
+    QueryBrowserServer { request_id: u64, addr: String, details: bool },
     /// Load Steam Community's "Recently Played With" coplay list.
     LoadRecentPlayers,
     /// Tell a friend you're typing.
@@ -1530,6 +1530,9 @@ pub enum Command {
     /// A game's reviews (Steam language name or "all"). `cursor`: the next
     /// page after the ones loaded (`AppReviews::cursor`); `None` for the first.
     LoadAppReviews { app_id: AppId, language: String, cursor: Option<String>, filter: model::ReviewFilter },
+    /// Public feed read consumed only by the review window that owns the request.
+    LoadAppReviewsScoped { app_id: AppId, language: String, cursor: Option<String>,
+        filter: model::ReviewFilter, request: std::sync::Weak<()> },
     /// Your store discovery queue (`rebuild` skips the current one and asks Steam for a fresh dozen).
     LoadDiscoveryQueue { country: String, rebuild: bool },
     /// Same queue request, scoped to one current logged-in presentation.
@@ -2030,7 +2033,7 @@ impl std::fmt::Debug for Command {
             Command::QueryServer { addr } => f.debug_struct("QueryServer").field("addr", addr).finish(),
             Command::BrowseGameServers { request_id, filter, max } => f.debug_struct("BrowseGameServers").field("request_id", request_id).field("filter", filter).field("max", max).finish(),
             Command::DiscoverLanServers { request_id } => f.debug_struct("DiscoverLanServers").field("request_id", request_id).finish(),
-            Command::QueryServerDetails { addr } => f.debug_struct("QueryServerDetails").field("addr", addr).finish(),
+            Command::QueryBrowserServer { request_id, addr, details } => f.debug_struct("QueryBrowserServer").field("request_id", request_id).field("addr", addr).field("details", details).finish(),
             Command::LoadRecentPlayers => f.write_str("LoadRecentPlayers"),
             Command::Typing { to } => f.debug_struct("Typing").field("to", to).finish(),
             Command::ReadOlderDirectHistory(_) => f.write_str("ReadOlderDirectHistory"),
@@ -2095,6 +2098,7 @@ impl std::fmt::Debug for Command {
             Command::LoadAppReviews { app_id, language, cursor, filter } => {
                 f.debug_struct("LoadAppReviews").field("app_id", app_id).field("language", language).field("cursor", cursor).field("filter", filter).finish()
             }
+            Command::LoadAppReviewsScoped { app_id, language, filter, .. } => f.debug_struct("LoadAppReviewsScoped").field("app_id", app_id).field("language", language).field("filter", filter).finish_non_exhaustive(),
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::DiscoveryPreferences { kind, change, .. } => f.debug_struct("DiscoveryPreferences").field("kind", kind).field("write", &change.is_some()).finish_non_exhaustive(),
@@ -2941,8 +2945,7 @@ pub enum Event {
     ServerInfo { addr: String, result: Result<crate::a2s::ServerInfo, String> },
     GameServerList { request_id: u64, result: Result<Vec<model::GameServerEntry>, String> },
     LanServerList { request_id: u64, servers: Vec<model::GameServerEntry> },
-    ServerPlayers { addr: String, result: Result<Vec<crate::a2s::ServerPlayer>, String> },
-    ServerRules { addr: String, result: Result<Vec<(String, String)>, String> },
+    BrowserServerPart { request_id: u64, addr: String, part: game_servers::BrowserServerPart },
     RecentPlayers(Result<Vec<model::RecentPlayer>, String>),
     CoplayRecorded { steam_id: SteamId, app_id: AppId, time: u64 },
     Blocked { steam_id: SteamId, result: Result<bool, String> },
@@ -2950,6 +2953,8 @@ pub enum Event {
     Reviews { steam_id: SteamId, page: u32, result: Result<model::UserReviews, String> },
     /// A page of a game's reviews (`more`: added after the loaded ones).
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
+    /// Does not update the shared, unscoped Store cache.
+    AppReviewsScoped { request: std::sync::Weak<()>, result: Result<model::AppReviews, String> },
     /// Your store discovery queue (app ids, next to see first).
     DiscoveryQueue(Result<Vec<AppId>, String>),
     /// A response never holds a strong handle that could revive a retired request.
@@ -4919,6 +4924,15 @@ impl Client {
     pub fn try_watch_wishlist_categories(&self, state:&State)->Option<WishlistCategoryWatch> {
         let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
         let (request,view)=WishlistCategoryRequest::watch(state)?;
+        tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
+        Some(view)
+    }
+
+    /// Explicit owner-only wishlist group read, bound to the current wishlist
+    /// membership ticket. This watch never authorizes a notification write.
+    pub fn try_watch_wishlist_category_membership(&self, state:&State)->Option<WishlistCategoryWatch> {
+        let ClientTx::Engine(tx,inbox)=&self.tx else{return None;};
+        let (request,view)=WishlistCategoryRequest::watch_membership(state)?;
         tx.send(session::Queued::new(Command::WishlistCategoryNotifications(request),inbox)).ok()?;
         Some(view)
     }

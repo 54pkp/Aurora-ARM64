@@ -286,6 +286,16 @@ impl<'a> Ctx<'a> {
     pub fn queue_chat_text(&self, cmd: Command) -> bool {
         self.state.online() && self.client.queue_chat_text(self.state.steam_id, cmd)
     }
+
+    /// A retained group draft is cleared only by the matching actor receipt.
+    pub fn track_group_chat_text(&self, owner: model::SteamId, cmd: Command,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<client::chat_delivery::Receipt>
+    {
+        (self.state.online() && self.state.steam_id == owner
+            && matches!(cmd, Command::SendGroupMessage { .. }))
+            .then(|| self.client.send_chat_tracked(owner, cmd, wake))
+    }
+
     pub fn resolve_cloud(
         &self, report: &model::CloudReport, install_dir: std::path::PathBuf, keep_local: Vec<String>,
         keep_cloud: Vec<String>, then_launch: Option<client::LaunchArgs>,

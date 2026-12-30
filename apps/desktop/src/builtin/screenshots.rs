@@ -108,6 +108,23 @@ fn visible(shots: &[ShotEntry], app: Option<AppId>, kind: Option<MediaKind>, pat
     shots.iter().any(|s| s.path == path && filter.accepts(Some(s.app_id), s.kind, false))
 }
 
+fn backup_path_is_current(
+    shots: &[ShotEntry],
+    app: Option<AppId>,
+    kind: Option<MediaKind>,
+    path: &Path,
+    observe: impl FnOnce(&Path) -> Option<ShotStamp>,
+) -> bool {
+    // Like preview and delete, manual backup must refer to the scanned row,
+    // not a different file that has since appeared at the same pathname.
+    let mut matching = shots.iter().filter(|shot| shot.path == path);
+    let Some(shot) = matching.next() else { return false };
+    matching.next().is_none()
+        && gallery_filter(app, kind).accepts(Some(shot.app_id), shot.kind, false)
+        && shot.stamp.is_some()
+        && same_shot(shot.stamp, observe(path))
+}
+
 fn filter_entries(
     shots: &[ShotEntry],
     filter_app: Option<AppId>,
@@ -286,7 +303,9 @@ impl Screenshots {
     }
 
     fn backup_path(&self, path: &Path) -> bool {
-        visible(&self.shots, self.filter_app, self.filter_kind, path) && Folder::image(&self.root, path).is_ok()
+        backup_path_is_current(&self.shots, self.filter_app, self.filter_kind, path, |path| {
+            Self::current_stamp(&self.root, path)
+        })
     }
 
     fn share_copy_path(&self, path: &Path) -> Option<String> {
@@ -909,6 +928,8 @@ impl Extension for Screenshots {
                                         if img_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                             if let Some(dir) = self.share_open_folder(&shot.path) {
                                                 let _ = open::that_detached(dir);
+                                            } else {
+                                                ctx.toast(t!("The library changed. Review your selection and try again."));
                                             }
                                         }
                                     } else if ui.is_rect_visible(img_rect) {
@@ -960,11 +981,15 @@ impl Extension for Screenshots {
                                                 if let Some(p) = self.share_copy_path(&shot.path) {
                                                     ui.ctx().copy_text(p);
                                                     ctx.toast(t!("Screenshot path copied"));
+                                                } else {
+                                                    ctx.toast(t!("The library changed. Review your selection and try again."));
                                                 }
                                             }
                                             if w::icon_button(ui, &t, icons::FOLDER, t!("Open folder"), false, 0).clicked() {
                                                 if let Some(dir) = self.share_open_folder(&shot.path) {
                                                     let _ = open::that_detached(dir);
+                                                } else {
+                                                    ctx.toast(t!("The library changed. Review your selection and try again."));
                                                 }
                                             }
                                         });
@@ -1083,11 +1108,15 @@ impl Extension for Screenshots {
                             if let Some(p) = self.share_copy_path(&view_path) {
                                 ui.ctx().copy_text(p);
                                 ctx.toast(t!("Screenshot path copied"));
+                            } else {
+                                ctx.toast(t!("The library changed. Review your selection and try again."));
                             }
                         }
                         if w::button(ui, &t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Primary, w::Size::Sm).clicked() {
                             if let Some(dir) = self.share_open_folder(&view_path) {
                                 let _ = open::that_detached(dir);
+                            } else {
+                                ctx.toast(t!("The library changed. Review your selection and try again."));
                             }
                         }
                 });
@@ -1159,6 +1188,38 @@ mod screenshot_scope_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_m28v_local_backup_requires_the_current_visible_media_receipt() {
+        let source = fixture_shot();
+        let path = &source.path;
+        let row = ShotEntry {
+            app_id: 42, name: "same-name.png".into(), path: path.clone(), modified: 10,
+            stamp: Some(source.stamp), kind: MediaKind::Screenshot,
+        };
+        let rows = std::slice::from_ref(&row);
+        let approve = |file: &Path| {
+            assert_eq!(file, path);
+            Some(source.stamp)
+        };
+        assert!(backup_path_is_current(rows, Some(42), Some(MediaKind::Screenshot), path, approve));
+        assert!(!backup_path_is_current(rows, Some(42), None, path, |_| None));
+
+        // Refresh returns a new receipt for the same name. The old row no
+        // longer authorizes an action even though there is still a file.
+        let next = ShotStamp {
+            len: source.stamp.len + 1,
+            ..source.stamp
+        };
+        assert!(!backup_path_is_current(rows, Some(42), None, path, |_| Some(next)));
+        let refreshed = ShotEntry { stamp: Some(next), ..row.clone() };
+        assert!(backup_path_is_current(&[refreshed.clone()], Some(42), None, path, |_| Some(next)));
+
+        for (app, kind) in [(Some(43), None), (None, Some(MediaKind::Clip))] {
+            assert!(!backup_path_is_current(rows, app, kind, path, |_| panic!("hidden row")));
+        }
+        assert!(!backup_path_is_current(&[row, refreshed], None, None, path, |_| panic!("ambiguous row")));
     }
 
     #[test]

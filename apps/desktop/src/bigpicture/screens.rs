@@ -152,6 +152,9 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    if wishlist_groups_scope(bp, ui, f).is_none() {
+        ui.ctx().data_mut(|d| d.remove::<WishlistGroupsHandle>(wishlist_groups_key(ui)));
+    }
     retire_friend_category_return_elsewhere(bp, ui.ctx());
     store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
@@ -16757,6 +16760,66 @@ fn store_status_readout(ui: &Ui, f: &Frame, top: f32, icon: &str, title: &str, b
     super::steam_skin_store_extra::paint_store_status(ui.painter(), area, (icon, title, body), colors, f.s);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WishlistGroupsScope {
+    owner: model::SteamId,
+    epoch: u64,
+    login: u64,
+    connection: u64,
+    entered_at: u64,
+    page_epoch: u64,
+}
+
+type WishlistGroupsHandle = std::sync::Arc<std::sync::Mutex<WishlistGroups>>;
+
+struct WishlistGroups {
+    scope: WishlistGroupsScope,
+    last_frame: u64,
+    painted: Option<(u64,Id)>,
+    watch: Option<client::WishlistCategoryWatch>,
+    selected: Option<u64>,
+    refused: bool,
+}
+
+fn wishlist_groups_key(ui: &Ui) -> Id {
+    Id::unique(("bp-wish-category-groups",ui.ctx().viewport_id()))
+}
+
+fn wishlist_groups_scope(bp: &BigPicture, ui: &Ui, f: &Frame) -> Option<WishlistGroupsScope> {
+    if bp.page()!=Page::Wishlist || !bp.active || bp.in_game() || bp.menu.is_some()
+        || bp.quick_access.is_some() || bp.pin_modal_open() || bp.is_lock_screen_active()
+        || bp.launch_modal_owns_input() || bp.guide_chord_sheet
+        || bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+        || f.app.demo || f.app.exiting || !ui.is_enabled() || !ui.is_visible()
+        || !crate::bigpicture::handoff::focused(ui.ctx())
+    { return None; }
+    let login=f.app.qam_identity_epochs().0;
+    if login==0 { return None; }
+    let state=&f.app.state;
+    Some(WishlistGroupsScope{
+        owner:super::identity::viewer(state)?,epoch:state.launch_epoch,login,
+        connection:state.store_preferences_connection()?,
+        entered_at:bp.page_since.to_bits(),page_epoch:bp.page_focus_epoch,
+    })
+}
+
+fn wishlist_next_group(ids:&[u64], current:Option<u64>, backward:bool)->Option<u64> {
+    let n=ids.len();
+    if n==0 { return None; }
+    let index=current.and_then(|id|ids.iter().position(|&other|id==other));
+    let next=match (index,backward) {
+        (Some(i),false)=>(i+1)%n,
+        (Some(i),true)=>(i+n-1)%n,
+        (None,false)=>0,
+        (None,true)=>n-1,
+    };
+    Some(ids[next])
+}
+
+fn wishlist_group_rows(rows:&[WishlistRow], members:&[AppId])->Vec<WishlistRow> {
+    rows.iter().filter(|row| members.binary_search(&row.app_id).is_ok()).cloned().collect()
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
     use super::steam_skin_store_extra as ssse;
@@ -16787,6 +16850,23 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         .unwrap_or((WishlistFilter::All, WishlistSort::Rank, 0));
     let prev_filter = filter;
     let prev_sort = sort;
+    let group_key=wishlist_groups_key(ui);
+    let group_scope=wishlist_groups_scope(bp,ui,f);
+    let group_handle=group_scope.map(|scope|ui.ctx().data_mut(|d|{
+        if let Some(existing)=d.get_temp::<WishlistGroupsHandle>(group_key)
+            && existing.lock().is_ok_and(|prior|prior.scope==scope
+                && (prior.last_frame==frame||prior.last_frame.checked_add(1)==Some(frame)))
+        {
+            return existing;
+        }
+        let group=std::sync::Arc::new(std::sync::Mutex::new(WishlistGroups{
+            scope,last_frame:frame,painted:None,watch:None,selected:None,refused:false,
+        }));
+        d.insert_temp(group_key,group.clone());
+        group
+    }));
+    let mut group=group_handle.as_ref().and_then(|handle|handle.lock().ok());
+    if let Some(group)=group.as_mut() {group.last_frame=frame;}
 
     heading(ui, f, &mut y, t!("Your wishlist"));
 
@@ -16800,6 +16880,13 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     };
     let view_epoch = f.app.state.launch_epoch;
     let view_ready = members == ssse::WishlistMembership::Ready;
+    if !view_ready && let Some(group)=group.as_mut() {
+        // Stop the old actor read immediately if its wishlist membership
+        // ceases to be ready, even before a new ticket has been published.
+        group.watch=None;
+        group.refused=group.selected.is_some();
+        group.painted=None;
+    }
     let scope_key = focus_key.with("scope");
     let membership_scope=Id::unique((owner,view_epoch,visit,f.app.demo));
     let scope = Id::unique((membership_scope,
@@ -16924,16 +17011,124 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         ui.ctx().request_repaint();
     }
 
-    if filter != prev_filter || sort != prev_sort {
+    let mut selected_rows=None;
+    let mut group_unknown=None;
+    let mut group_banner=None;
+    let mut group_projection=Id::unique("bp-wish-no-group");
+    if let Some(group)=group.as_mut().filter(|_|view_ready) {
+        use client::WishlistCategoryReadout as Readout;
+        let mut readout=group.watch.as_ref().map(|w|w.readout(&f.app.state));
+        if matches!(&readout,Some(Readout::Unavailable(client::WishlistCategoryError::NotCurrent))){
+            group.watch=None;
+            group.refused=true;
+        }
+        let watches=group.watch.as_ref().map(|w|w.view_id());
+        let is_loading=matches!(&readout,Some(Readout::Loading|Readout::Saving));
+        let ready=match &readout {
+            Some(Readout::Ready(snapshot))=>snapshot.categories(&f.app.state)
+                .map(|rows|(snapshot.request_id(),rows)),
+            _=>None,
+        };
+        let control=Id::unique((group.scope,watches,ready.map(|(v,_)|v),is_loading,group.refused));
+        let armed=group.painted.is_some_and(|(old,version)|old.checked_add(1)==Some(frame)&&version==control)
+            && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+        let group_chip=|bp:&mut BigPicture, label:&str, key:&str, x:&mut f32, y:&mut f32|{
+            place_chip(bp,ui,f,control.with(key),None,label,false,x,y)&&armed
+        };
+        let start=group.watch.is_none()&&!group.refused
+            && group_chip(bp,t!("Wishlist category"),"categories",&mut x,&mut y);
+        let refresh=(group.watch.is_some()||group.refused)&&!is_loading
+            && group_chip(bp,t!("Refresh"),"refresh-groups",&mut x,&mut y);
+        let clear=group.selected.is_some()
+            && group_chip(bp,t!("Clear"),"clear-group",&mut x,&mut y);
+        let mut step=None;
+        let mut conflicting_steps=false;
+        if ready.is_some_and(|(_,rows)|!rows.is_empty()) {
+            let label=t!("Wishlist category");
+            let prev=group_chip(bp,&format!("\u{2039} {label}"),"previous-group",&mut x,&mut y);
+            let next=group_chip(bp,&format!("{label} \u{203a}"),"next-group",&mut x,&mut y);
+            conflicting_steps=prev&&next;
+            if prev!=next {step=Some(prev);}
+        }
+        // An ambiguous batch has no winner. All commands here are local
+        // state changes or explicit reads; never a notification/wishlist edit.
+        if !conflicting_steps && start as usize+refresh as usize+clear as usize+step.is_some() as usize==1 {
+            if start||refresh {
+                group.watch=f.app.client.try_watch_wishlist_category_membership(&f.app.state);
+                group.refused=group.watch.is_none();
+                readout=group.watch.as_ref().map(|_|Readout::Loading);
+            } else if clear {
+                group.selected=None;
+            } else if let (Some(back),Some((_,rows)))=(step,ready) {
+                let ids:Vec<_>=rows.iter().map(client::WishlistCategory::id).collect();
+                group.selected=wishlist_next_group(&ids,group.selected,back);
+            }
+            ui.ctx().request_repaint();
+        }
+        group.painted=Some((frame,control));
+
+        let status=match &readout {
+            Some(Readout::Loading|Readout::Saving)=>{
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                Some(t!("Loading?"))
+            }
+            Some(Readout::Unavailable(_))=>Some(t!("Wishlist categories are unavailable.")),
+            None if group.refused=>Some(t!("Wishlist categories are unavailable.")),
+            _=>None,
+        };
+        if let Some(id)=group.selected {
+            let proof=match &readout {
+                Some(Readout::Ready(snapshot))=>snapshot.categories(&f.app.state)
+                    .and_then(|rows|rows.iter().find(|row|row.id()==id).map(|row|(snapshot,rows,row))),
+                _=>None,
+            };
+            if let Some((snapshot,rows,row))=proof
+                && let Some(apps)=snapshot.member_app_ids(&f.app.state,id)
+            {
+                selected_rows=Some(wishlist_group_rows(&all_rows,apps));
+                group_projection=Id::unique((group.scope,id,snapshot.request_id(),true));
+                let name=row.name_for_current_visual_ui();
+                let duplicate_group=rows.iter().filter(|other|other.name_for_current_visual_ui().trim()==name.trim());
+                let total=duplicate_group.clone().count();
+                let position=1+duplicate_group.filter(|other|other.id()<id).count();
+                group_banner=Some(if total>1 {
+                    format!("{position}/{total}  {name}  ({})",apps.len())
+                } else {format!("{name}  ({})",apps.len())});
+            } else {
+                group_projection=Id::unique((group.scope,id,group.watch.as_ref().map(|w|w.view_id()),false));
+                group_unknown=Some(status.unwrap_or_else(||t!("Wishlist categories are unavailable.")));
+            }
+        } else if let Some(status)=status {
+            group_banner=Some(status.to_owned());
+        } else if matches!(&readout,Some(Readout::Ready(snapshot))
+            if snapshot.categories(&f.app.state).is_some_and(|rows|rows.is_empty()))
+        {
+            group_banner=Some(t!("No wishlist categories to show.").to_owned());
+        }
+    }
+    let same_group=ui.ctx().data_mut(|d|{
+        let key=scope_key.with("category-projection");
+        let old=d.get_temp::<Id>(key);
+        d.insert_temp(key,group_projection);
+        old==Some(group_projection)
+    });
+    if filter != prev_filter || sort != prev_sort || !same_group {
         page = 0;
         pending_focus = None;
     }
     y += 86.0 * s;
+    if let Some(label)=group_banner {
+        // Private group names are paint-only, not widget IDs or metadata.
+        let rect=ssse::paint_wishlist_summary(ui.painter(),pos2(left,y),&label,
+            if steam_skin {super::steam_skin::SpPalette::GREYNEUTRAL_12}else{f.t.text_dim},width,s);
+        y=rect.bottom()+12.0*s;
+    }
 
-    let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
+    let visible = if group_unknown.is_some() {Vec::new()}
+        else {filter_and_sort_wishlist_rows(selected_rows.as_deref().unwrap_or(&all_rows),filter,sort)};
     // Rebind a surviving exact AppID across quote-driven sorting, including
     // a market replacement for this same wishlist visit, not another owner.
-    if same_membership && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
+    if same_membership && same_group && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
         && let Some(anchor) = wishlist_row_anchor_page(&visible, bp.focus.current)
     {
         page = anchor;
@@ -16945,12 +17140,32 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         row.app_id,Some(row.price_label.as_str()),row.discount)).collect();
     let card_ids=visible.iter().flat_map(|row|[
         Id::unique(("bp-wish-row",row.app_id)),Id::unique(("bp-wish-remove",row.app_id))]).collect();
-    store_shelf::fence_wishlist(bp,ui,Id::unique((scope,view_ready,filter as u8,sort as u8,page)),
-        card_ids,offer_ids,pos2(left,y),width,s,ui.clip_rect().intersect(f.view),same_membership,
+    store_shelf::fence_wishlist(bp,ui,Id::unique((scope,view_ready,filter as u8,sort as u8,page,group_projection)),
+        card_ids,offer_ids,pos2(left,y),width,s,ui.clip_rect().intersect(f.view),same_membership&&same_group,
         Id::unique(if filter==WishlistFilter::OnSale {"bp-wish-filter-sale"} else {"bp-wish-filter-all"}));
+    if let Some(status)=group_unknown {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(state_key, (filter,sort,0usize));
+            d.remove::<ssse::WishlistPageFocus>(focus_key);
+        });
+        store_status_readout(ui,f,y,icons::HEART,status,"");
+        return y-top+380.0*s;
+    }
+    if selected_rows.as_ref().is_some_and(Vec::is_empty) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(state_key, (filter,sort,0usize));
+            d.remove::<ssse::WishlistPageFocus>(focus_key);
+        });
+        store_status_readout(ui,f,y,icons::HEART,t!("No matching games"),"");
+        return y-top+380.0*s;
+    }
     if visible.is_empty() {
         use ssse::{WishlistEmpty, WishlistMembership};
-        let empty_state = ssse::wishlist_empty(members, all_rows.len(), offers);
+        let (row_count,filtered_offers)=if let Some(rows)=selected_rows.as_ref() {
+            (rows.len(),ssse::WishlistOffers::observe(rows.iter().map(|r|r.discount),batch_done,
+                batch.as_ref().is_some_and(|b|b.done&&b.error.is_some())))
+        } else {(all_rows.len(),offers)};
+        let empty_state = ssse::wishlist_empty(members,row_count,filtered_offers);
         let next_page = match empty_state {
             WishlistEmpty::EmptyWishlist | WishlistEmpty::NoMatchingGames => 0,
             WishlistEmpty::MembersPending | WishlistEmpty::OffersPending => page,
@@ -16974,7 +17189,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
                 Some((icons::STORE, t!("Store"))),
             ),
             WishlistEmpty::OffersPending => {
-                offer_message = offers.message();
+                offer_message = filtered_offers.message();
                 (offer_message.as_str(), "", None)
             }
             WishlistEmpty::NoMatchingGames => (
@@ -17050,7 +17265,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         let ids: Vec<AppId> = page_rows.iter().map(|row| row.app_id).collect();
         let manual = bp.focus.last_dir.is_some() || ui.input(|i| i.key_pressed(egui::Key::Tab)
             || i.pointer.any_pressed() || (bp.focus.by_pointer && i.pointer.delta() != egui::Vec2::ZERO));
-        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), frame, manual, &ids) {
+        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort).with(group_projection), frame, manual, &ids) {
             bp.focus.current = Some(id);
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
@@ -17106,7 +17321,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             // destination. Clearing it now makes Focus::end fall back to the All chip.
             pending_focus = visible[next_start..next_end].iter().find(|row| row.app_id != 0).map(|row|
                 super::steam_skin_store_extra::WishlistPageFocus { owner, issued_frame: frame,
-                    view: wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), first_app: row.app_id });
+                    view: wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort).with(group_projection), first_app: row.app_id });
             let sc = bp.scroller("page");
             sc.pos = 0.0;
             sc.target = 0.0;
@@ -18091,12 +18306,59 @@ fn offline_store_detail<T>(visible: Option<bool>, cached: impl FnOnce() -> Optio
     }
 }
 
+fn store_detail_action_focus_id(scope: impl std::hash::Hash, generation: u64, scale: f32, width: f32) -> Id {
+    Id::unique(("bp-sa-main", scope, generation, scale.to_bits(), width.to_bits()))
+}
+
+#[test]
+fn m28v_store_detail_focus_does_not_follow_replaced_payload_or_scale() {
+    let id_at = |generation, scale, width, package| {
+        store_detail_action_focus_id((42u32, package), generation, scale, width)
+    };
+    let initial = id_at(8, 1.0, 1920.0, 13u32);
+    assert_eq!(initial, id_at(8, 1.0, 1920.0, 13));
+    assert_ne!(initial, id_at(9, 1.0, 1920.0, 13));
+    assert_ne!(initial, id_at(8, 1.5, 1920.0, 13));
+    assert_ne!(initial, id_at(8, 1.0, 900.0, 13));
+    assert_ne!(initial.with("gift"), id_at(8, 1.0, 1920.0, 14).with("gift"));
+}
+
+// Product action identities are scoped to the exact accepted detail and
+// current paint. Crossing loading, refresh or resize retires the old press.
+fn retire_store_detail_input(bp: &mut BigPicture, ui: &Ui, app: AppId, action: Option<Id>) {
+    let key = Id::unique("bp-store-detail-action-paint");
+    let now = (bp.page_focus_epoch, app, action);
+    let previous = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<(u64, AppId, Option<Id>)>(key);
+        if previous != Some(now) {
+            d.insert_temp(key, now);
+        }
+        previous
+    });
+    if previous != Some(now) {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        if let Some(old) = previous.and_then(|p| p.2)
+            && [old, old.with("gift"), old.with("wish-reload"),
+                old.with(("wish", true)), old.with(("wish", false))].iter().any(|id| Some(*id) == bp.focus.current)
+        {
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+        }
+    }
+    if action.is_none() && bp.store_handoff.is_some_and(|(handoff, _)| handoff.product() == Some(app)) {
+        bp.store_handoff = None;
+        bp.store_review_origin = None;
+    }
+}
+
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
-    restore_store_origin(bp, &f.app.state);
+    use crate::builtin::store::{DetailOffer, FreeClaim, detail_demo_label};
     let s = f.s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     if !f.app.state.online() {
+        retire_store_detail_input(bp, ui, id, None);
         // Cached text only; neither art, trailer/reviews nor mutating controls
         // may mint a worker or imply a current license in an offline visit.
         let detail = with_store(f.app, f.actions, |store, cx| {
@@ -18131,6 +18393,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
+            retire_store_detail_input(bp, ui, id, None);
             if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
             if empty(bp, ui, f, top, icons::WARNING, t!("Mature content"), t!("This game contains content you chose to hide in your store preferences."), Some((icons::STORE, t!("View page")))) == Some(true) {
                 with_store(f.app, f.actions, |store, _| store.allow_big_picture_page(id));
@@ -18138,113 +18401,120 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             return 500.0 * s;
         }
         Some(Err(error)) => {
+            retire_store_detail_input(bp, ui, id, None);
             if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
             return store_details_error(bp, ui, f, top, id, &error);
         }
         None => {
+            retire_store_detail_input(bp, ui, id, None);
             if steam_skin { store_editions::suspend(bp, ui, f, id, true); }
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
         }
     }
-    if let Some((handoff, first)) = bp.store_handoff
-        && let Some(target) = handoff.product()
-        && target == id
-    {
-        // A refreshed or withheld detail cannot keep an old paid handoff live.
-        // Inspect the accepted slot only; reviewing must not start another read.
-        let paid = with_store(f.app,f.actions,|st,_|st.cached_details(id)).flatten().filter(|d|!d.is_free);
-        let valid = match handoff {
-            StoreHandoff::StoreAppPurchase(_) => ownership == Source::NotInCurrentCatalog &&
-                paid.as_ref().is_some_and(|d|d.package_id.is_none_or(|package|package==0)),
-            StoreHandoff::StoreAppGift(_) => paid.is_some() && matches!(ownership, Source::CurrentLicense | Source::NotInCurrentCatalog),
-            _ => false,
-        };
-        if valid {
-            return store_handoff_confirm(bp, ui, f, top, handoff, first);
-        }
-        bp.store_handoff = None;
-        restore_store_origin(bp, &f.app.state);
-    }
-    bp.bg_want = Some(id);
     let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
-        Some(Ok(details)) => Some(details),
+        Some(Ok(details)) => details,
         Some(Err(error)) => {
+            retire_store_detail_input(bp, ui, id, None);
             if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
             return store_details_error(bp, ui, f, top, id, &error);
         }
-        None => None,
+        None => {
+            retire_store_detail_input(bp, ui, id, None);
+            if steam_skin { store_editions::suspend(bp, ui, f, id, true); }
+            empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
+            return 500.0 * s;
+        }
     };
+    let Some((generation, offer, pkg)) = with_store(f.app, f.actions, |st, cx| {
+        let generation = st.detail_action_generation(id)?;
+        let offer = st.detail_current_offer(cx, &details);
+        let pkg = st.detail_cart_package(cx, id, &details).map(|price| price.0);
+        Some((generation, offer, pkg))
+    }).flatten() else {
+        retire_store_detail_input(bp, ui, id, None);
+        if steam_skin { store_editions::suspend(bp, ui, f, id, true); }
+        empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
+        return 500.0 * s;
+    };
+    // Compare source-proven versions before the existing action strip.
+    // The comparison never selects a package or changes purchase authority.
+    let turn = f.app.state.current_catalog_license.as_ref().map(|r| r.turn);
+    use super::steam_skin_store_extra::{CartPresence, cart_presence};
+    let free = matches!(offer, DetailOffer::Free | DetailOffer::FreeTrial);
+    let payable = offer == DetailOffer::Paid;
+    // The existing stay-local review remains usable for a proven paid App
+    // with no advertised package. An unverified raw package cannot fall into it.
+    let local_purchase_review = payable && details.package_id.is_none_or(|package| package == 0);
+    let ticket = (!f.app.demo && !bp.in_game())
+        .then(|| f.app.state.cart_ticket())
+        .flatten();
+    let presence = if unowned && payable {
+        pkg.map(|p| cart_presence(ticket.as_ref().and(f.app.state.cart.as_deref()), p))
+    } else {
+        None
+    };
+    let main_id = store_detail_action_focus_id(
+        (id, offer, ownership, f.app.state.steam_id, f.app.state.launch_epoch, turn,
+            pkg, presence, ticket.as_ref().map(|t| std::sync::Arc::as_ptr(t) as usize)),
+        generation,
+        s,
+        f.view.width(),
+    );
+    retire_store_detail_input(bp, ui, id, Some(main_id));
+    if let Some((handoff, first)) = bp.store_handoff
+        && handoff.product() == Some(id)
+    {
+        let expected_source = match handoff {
+            StoreHandoff::StoreAppPurchase(_) if unowned && local_purchase_review => Some(main_id),
+            StoreHandoff::StoreAppGift(_) if payable && pkg.is_some() && (owned || unowned) => {
+                Some(main_id.with("gift"))
+            }
+            _ => None,
+        };
+        if expected_source.is_some() && bp.store_review_origin.as_ref().map(|origin| origin.source) == expected_source {
+            return store_handoff_confirm(bp, ui, f, top, handoff, first);
+        }
+        // No returning focus to a replaced product generation/offer or into
+        // a newly enabled control on the very input that invalidated review.
+        bp.store_handoff = None;
+        bp.store_review_origin = None;
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    restore_store_origin(bp, &f.app.state);
+    bp.bg_want = Some(id);
     let mut y = top + 20.0 * s;
     let left = f.view.left() + f.pad;
     let header = Rect::from_min_size(pos2(left, y), vec2(640.0 * s, 300.0 * s));
     let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
     let c = paint::faded(ui, header.expand(40.0 * s), k);
-    let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
+    let header_url = &details.header;
     let header_r = if steam_skin { 4.0 * s } else { 14.0 * s };
     paint::shadow(c.painter(), header, header_r, s, 0.8, Color32::from_black_alpha(220));
-    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(header_r)) {
+    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), header_url, paint::radius(header_r)) {
         paint::skeleton(&c, &f.t, header, paint::radius(header_r));
     }
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
     let p = ui.painter().clone();
     let owned = ownership == Source::CurrentLicense;
-    let unowned = ownership == Source::NotInCurrentCatalog && details.is_some();
-    match &details {
-        Some(d) => {
-            let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
-            let mut ty = r.bottom() + 16.0 * s;
-            let meta: Vec<String> = [d.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "), d.release_date.clone(), d.developers.first().cloned().unwrap_or_default()].into_iter().filter(|x| !x.is_empty()).collect();
-            paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(19.0 * s), f.t.text_faint, tw);
-            ty += 38.0 * s;
-            paint::wrapped(&p, pos2(tx, ty), &d.short_description, w::font(22.0 * s), f.t.text_dim, tw, 5);
-        }
-        None => {
-            let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-            p.text(pos2(tx, y), Align2::LEFT_TOP, name, w::font_bold(44.0 * s), f.t.text);
-            paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(tx, y + 80.0 * s), vec2(tw.min(700.0 * s), 120.0 * s)), paint::radius(8.0 * s));
-        }
-    }
+    let unowned = ownership == Source::NotInCurrentCatalog;
+    let r = paint::wrapped(&p, pos2(tx, y), &details.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
+    let mut ty = r.bottom() + 16.0 * s;
+    let meta: Vec<String> = [details.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        details.release_date.clone(), details.developers.first().cloned().unwrap_or_default()]
+        .into_iter().filter(|x| !x.is_empty()).collect();
+    paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(19.0 * s), f.t.text_faint, tw);
+    ty += 38.0 * s;
+    paint::wrapped(&p, pos2(tx, ty), &details.short_description, w::font(22.0 * s), f.t.text_dim, tw, 5);
     y = header.bottom() + 44.0 * s;
 
-    // Compare source-proven versions before the existing action strip.
-    // The comparison never selects a package or changes purchase authority.
-    let turn = f.app.state.current_catalog_license.as_ref().map(|r| r.turn);
-    use super::steam_skin_store_extra::{CartPresence, cart_presence};
-    use crate::builtin::store::FreeClaim;
-    let identity = Id::unique((
-        "bp-sa-main",
-        id,
-        ownership,
-        f.app.state.steam_id,
-        f.app.state.launch_epoch,
-        turn,
-    ));
-    let free = details.as_ref().is_some_and(|d| d.is_free);
-    let pkg = details
-        .as_deref()
-        .and_then(|d| d.package_id)
-        .filter(|&p| p != 0);
-    let ticket = (!f.app.demo && !bp.in_game())
-        .then(|| f.app.state.cart_ticket())
-        .flatten();
-    let presence = if unowned && !free {
-        pkg.map(|p| cart_presence(ticket.as_ref().and(f.app.state.cart.as_deref()), p))
-    } else {
-        None
-    };
-    let main_id = if unowned && !free {
-        identity.with((
-            pkg,
-            presence,
-            ticket.as_ref().map(|t| std::sync::Arc::as_ptr(t) as usize),
-        ))
-    } else {
-        identity
-    };
     if steam_skin {
-        store_editions::show(bp, ui, f, &mut y, id, details.as_deref(), main_id);
+        store_editions::show(bp, ui, f, &mut y, id, payable.then_some(details.as_ref()), main_id);
     }
     let width = (f.view.right() - f.pad - left).max(1.0);
     let mut strip = CommerceStrip::new(left, y, width);
@@ -18253,9 +18523,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     } else {
         FreeClaim::Unknown
     };
-    let mut note: Option<&str> = None;
+    let mut note: Option<&str> = (offer == DetailOffer::FreeTrial).then(detail_demo_label);
     let mut self_gift = false;
-    if owned || unowned {
+    if owned || (unowned && (free || (payable && (pkg.is_some() || local_purchase_review)))) {
         bp.preferred = Some(main_id);
     }
     if (!free && owned) || (free && free_claim == FreeClaim::Owned) {
@@ -18293,6 +18563,13 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         }
     } else if !unowned {
         note = Some(t!("License not confirmed"));
+    } else if offer == DetailOffer::ComingSoon {
+        note = Some(t!("Coming soon"));
+    } else if offer == DetailOffer::TrialWithoutLicenseOffer {
+        note = Some(detail_demo_label());
+    } else if !payable || (pkg.is_none() && !local_purchase_review) {
+        // Missing terms are not an asserted geo restriction.
+        note = Some(t!("Unavailable"));
     } else {
         if !f.app.demo
             && let Some(load) = f.app.state.cart_load(false)
@@ -18300,7 +18577,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.app.client.send(load);
         }
         let purchase = StoreHandoff::StoreAppPurchase(id);
-        let can_review = !bp.in_game() && StoreReview::capture(&f.app.state, purchase).is_some();
+        let can_review = local_purchase_review && !bp.in_game()
+            && StoreReview::capture(&f.app.state, purchase).is_some();
         let (label, eligible) = match presence {
             Some(CartPresence::SelfItem) => (t!("In cart").to_string(), true),
             Some(CartPresence::Unknown) => (t!("Your cart").to_string(), true),
@@ -18354,6 +18632,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
             return strip.bottom() - top + 20.0 * s;
         }
+    }
+    if unowned && !free && offer != DetailOffer::TrialWithoutLicenseOffer {
+        // Wishlist is independent of the regional purchase surface.
         let demo = f.app.demo;
         if !demo && let Some(load) = f.app.state.wishlist_load(false) {
             f.app.client.send(load);
@@ -18363,7 +18644,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-sa-wish-reload", id)),
+                main_id.with("wish-reload"),
                 0.0,
                 Some(icons::REFRESH),
                 t!("Reload wishlist"),
@@ -18387,7 +18668,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-sa-wish", id, wished)),
+                main_id.with(("wish", wished)),
                 0.0,
                 Some(icons::HEART),
                 label,
@@ -18447,7 +18728,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .bottom()
             + 14.0 * s;
     }
-    if (owned || unowned) && details.as_ref().is_some_and(|d| !d.is_free) {
+    if (owned || unowned) && payable && pkg.is_some() {
         let gift = StoreHandoff::StoreAppGift(id);
         let source = main_id.with("gift");
         let eligible = !bp.in_game() && StoreReview::capture(&f.app.state, gift).is_some();
@@ -18468,13 +18749,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         }
         y = actions.bottom() + 24.0 * s;
     }
-    if let Some(d) = &details {
-        let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
-        paint_store_compat_badges(ui, f, left, &mut y, d, pics_deck);
-        y += 28.0 * s;
-    } else {
-        y += 26.0 * s;
-    }
+    let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
+    paint_store_compat_badges(ui, f, left, &mut y, &details, pics_deck);
+    y += 28.0 * s;
 
     // Trailers: play over the page (A pauses, left/right seek, B closes).
     let trailers = with_store(f.app, f.actions, |st, _| st.trailers_for(id)).unwrap_or_default();
@@ -33391,6 +33668,24 @@ mod steam_skin_screens_tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn m28v_wishlist_group_quick_select_and_exact_filter_intersection() {
+        let first=WishlistRow{app_id:7,rank:1,added:2,name:"same".into(),discount:Some(0),price_label:"".into()};
+        let second=WishlistRow{app_id:9,rank:2,added:1,name:"same".into(),discount:Some(25),price_label:"".into()};
+        let rows=vec![first,second];
+        assert!(wishlist_group_rows(&rows,&[]).is_empty());
+        assert_eq!(wishlist_group_rows(&rows,&[7])[0].app_id,7);
+        assert_eq!(wishlist_group_rows(&rows,&[9])[0].app_id,9);
+        let filtered=filter_and_sort_wishlist_rows(&wishlist_group_rows(&rows,&[7]),
+            client::wishlist::WishlistFilter::OnSale,client::wishlist::WishlistSort::Rank);
+        assert!(filtered.is_empty());
+        assert_eq!(wishlist_next_group(&[5,6,9],None,false),Some(5));
+        assert_eq!(wishlist_next_group(&[5,6,9],None,true),Some(9));
+        assert_eq!(wishlist_next_group(&[5,6,9],Some(9),false),Some(5));
+        assert_eq!(wishlist_next_group(&[9,5,6],Some(9),true),Some(6));
+        assert_eq!(wishlist_next_group(&[],Some(9),false),None);
     }
 
     #[test]

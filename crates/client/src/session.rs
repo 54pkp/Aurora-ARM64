@@ -12913,15 +12913,18 @@ async fn online(
                         sink(Event::LanServerList { request_id, servers });
                     });
                 }
-                Some(Command::QueryServerDetails { addr }) => {
+                Some(Command::QueryBrowserServer { request_id, addr, details }) => {
+                    use crate::game_servers::BrowserServerPart;
                     let sink = sink.clone();
                     tokio::task::spawn_blocking(move || {
                         let info = crate::a2s::query(&addr);
-                        sink(Event::ServerInfo { addr: addr.clone(), result: info });
-                        let players = crate::a2s::query_players(&addr);
-                        sink(Event::ServerPlayers { addr: addr.clone(), result: players });
-                        let rules = crate::a2s::query_rules(&addr);
-                        sink(Event::ServerRules { addr, result: rules });
+                        sink(Event::BrowserServerPart { request_id, addr: addr.clone(), part: BrowserServerPart::Info(info) });
+                        if details {
+                            let players = crate::a2s::query_players(&addr);
+                            sink(Event::BrowserServerPart { request_id, addr: addr.clone(), part: BrowserServerPart::Players(players) });
+                            let rules = crate::a2s::query_rules(&addr);
+                            sink(Event::BrowserServerPart { request_id, addr, part: BrowserServerPart::Rules(rules) });
+                        }
                     });
                 }
                 Some(Command::LoadRecentPlayers) => {
@@ -12989,6 +12992,17 @@ async fn online(
                         let more = cursor.is_some();
                         let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
                         sink(Event::AppReviews { app_id, filter, more, result });
+                    });
+                }
+                Some(Command::LoadAppReviewsScoped { app_id, language, cursor, filter, request }) => {
+                    if request.strong_count() == 0 { continue; }
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        if request.strong_count() == 0 { return; }
+                        let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
+                        if request.strong_count() != 0 {
+                            sink(Event::AppReviewsScoped { request, result });
+                        }
                     });
                 }
                 Some(Command::LoadMyReview { app_id }) => st.review(app_id, None, sink),

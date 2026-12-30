@@ -8,6 +8,7 @@ use super::chat_image_picker::{
 };
 use super::community::{AttachmentChoice, AttachmentReview, Sender, attachment_menu_choice, attachment_offline_reason, attachment_review, chat_message_continuation, chat_message_group, format_time, game_invite_card};
 use client::{ChatAttachment, ChatRecipient, Command, State};
+use client::chat_delivery::{Receipt as SendReceipt, Status as SendStatus, Target as SendTarget};
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -45,6 +46,7 @@ enum GroupSendFeedback {
     Offline,
     Reconnecting,
     Rejected,
+    Unconfirmed,
 }
 
 impl GroupSendFeedback {
@@ -53,6 +55,7 @@ impl GroupSendFeedback {
             Self::Offline => t!("You're offline"),
             Self::Reconnecting => t!("Reconnecting…"),
             Self::Rejected => t!("Not sent"),
+            Self::Unconfirmed => t!("Message unconfirmed"),
         }
     }
 }
@@ -232,6 +235,25 @@ impl GroupAttachments {
     }
 }
 
+type GroupRoom = (GroupChatId, ChatRoomId);
+type ConfirmedRow = (u64, u32);
+
+#[derive(Clone, Copy)]
+struct ReadingAnchor {
+    row: ConfirmedRow,
+    y: f32,
+    offset: f32,
+    awaiting_history: bool,
+}
+
+impl ReadingAnchor {
+    fn correction(self, row: ConfirmedRow, y: f32, offset: f32) -> Option<f32> {
+        let delta = self.y - y;
+        (self.row == row && (self.awaiting_history || (self.offset - offset).abs() <= 0.5)
+            && delta.is_finite() && delta.abs() > 0.5).then_some(delta)
+    }
+}
+
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
     notice_receipt: Option<crate::app::VisibleChatReceipt>,
@@ -248,7 +270,10 @@ pub struct GroupUiState {
     pub modal: Option<GroupModal>,
     member_scope: Option<(SteamId, GroupChatId)>,
     last_search: Option<String>,
-    send_feedback: Option<(SteamId, GroupChatId, ChatRoomId, GroupSendFeedback)>,
+    reading_anchors: HashMap<super::chat_render::GroupPreviewScope, ReadingAnchor>,
+    feed_online: bool,
+    send_pending: HashMap<GroupRoom, SendReceipt>,
+    send_feedback: HashMap<GroupRoom, GroupSendFeedback>,
 }
 
 impl Default for GroupUiState {
@@ -268,7 +293,10 @@ impl Default for GroupUiState {
             modal: None,
             member_scope: None,
             last_search: None,
-            send_feedback: None,
+            reading_anchors: HashMap::new(),
+            feed_online: false,
+            send_pending: HashMap::new(),
+            send_feedback: HashMap::new(),
         }
     }
 }
@@ -311,6 +339,16 @@ impl GroupUiState {
         }
         self.bind_view_owner(state.steam_id);
         self.view_login = Some(state.launch_epoch);
+        let online = group_online(state);
+        if self.feed_online && !online {
+            // Re-fetch the recent page on reconnection, even when a readable
+            // cache survives. Neither its anchor nor the unsent text is reset.
+            self.loaded_channels.clear();
+            for receipt in self.send_pending.values() {
+                receipt.disconnect();
+            }
+        }
+        self.feed_online = online;
     }
 
     fn observe_history_view(&mut self, state: &State, room: Option<(GroupChatId, ChatRoomId)>, frame: u64) {
@@ -641,6 +679,9 @@ pub fn group_view(
         ui_state.attachments.observe(None, frame);
     }
     let Some(g) = current_group(state, group_id).cloned() else {
+        if group_online(state) {
+            ui_state.reading_anchors.retain(|scope, _| scope.group != group_id);
+        }
         ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
         super::chat_render::observe_group_preview(ui.ctx(), None);
@@ -657,6 +698,7 @@ pub fn group_view(
     let selected = selected_text_room(&g, ui_state.chat_id);
     ui_state.chat_id = selected;
     let Some(active_chat_id) = selected else {
+        ui_state.reading_anchors.retain(|scope, _| scope.group != group_id);
         ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
         super::chat_render::observe_group_preview(ui.ctx(), None);
@@ -672,6 +714,8 @@ pub fn group_view(
     };
 
     let perms = group_permissions(state, &g);
+    ui_state.reading_anchors.retain(|scope, _| scope.group != group_id
+        || (perms.can_view_history && unique_room(&g, scope.room).is_some_and(|r| !r.voice_allowed)));
     let total_h = height.max(80.0);
     let top_y = ui.cursor().top();
     // Channel strip.
@@ -821,6 +865,7 @@ fn message_feed(
         if m.ordinal != 0 { *counts.entry((m.time, m.ordinal)).or_default() += 1; }
     }
     let scope = widget_scope(ui, state, g.id, chat_id);
+    let previous_anchor = ui_state.reading_anchors.get(&scope).copied();
     let composer_id = ui.scope_id().with(("gc-composer", scope));
     let composer_h = ui.data(|d| d.get_temp::<f32>(composer_id)).unwrap_or(46.0);
     let gap = 8.0;
@@ -836,7 +881,15 @@ fn message_feed(
             .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let offset = viewport.top();
+                let clip = ui.clip_rect();
+                let manual_scroll = ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down());
+                let mut first_visible = None;
+                let mut tail_bottom = None;
+                let mut restoring = false;
+                let last_ack = g.channel(chat_id).filter(|ch| ch.has_unread()).map(|ch| ch.time_last_ack);
+                let mut unread_shown = false;
                 if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
                     && state.group_more_history.get(&(g.id, chat_id)) == Some(&true)
                 {
@@ -862,59 +915,110 @@ fn message_feed(
                     w::empty(ui, t, icons::CHAT, title, hint);
                 }
                 let mut last: Option<(SteamId, u64)> = None;
-                for m in &msgs {
+                for (row_index, m) in msgs.iter().enumerate() {
                     // A duplicated confirmed wire key cannot identify one
                     // mutable message. Do not borrow another row's controls.
                     if m.ordinal != 0 && counts.get(&(m.time, m.ordinal)) != Some(&1) {
                         last = None;
                         continue;
                     }
-                    if m.deleted {
-                        ui.add_space(4.0);
-                        ui.label(w::text(t!("(message deleted)"), 12.5, t.text_faint).italics());
+                    if !visible_group_row(m) {
+                        continue;
+                    }
+                    if !unread_shown && group_unread_boundary(last_ack, state.steam_id, m) {
+                        ui.label(w::text_bold(t!("Unread"), 12.0, t.accent));
+                        ui.separator();
                         last = None;
-                        continue;
+                        unread_shown = true;
                     }
-                    if let Some(srv) = &m.server_msg {
-                        ui.add_space(4.0);
-                        ui.label(w::text(format!("{} · {}", server_message_text(state, m.from, srv), format_time(m.time)), 12.0, t.text_faint).italics());
-                        last = None;
-                        continue;
-                    }
-                    if m.text.is_empty() && m.media.is_empty() && m.invite.is_none() && m.group_invite.is_none() {
-                        continue;
-                    }
-                    let new_group = !same_message_group(last, m);
-                    let message_id = message_widget_id(ui.id().with(scope).with(media_visit), m);
-                    if new_group {
-                        ui.add_space(10.0);
-                        let p = state.persona(m.from);
-                        let me = m.from == state.steam_id;
-                        let name = if p.name.is_empty() {
-                            if me { t!("You").to_string() } else { m.from.to_string() }
+                    let top = ui.next_widget_position().y;
+                    'paint_row: {
+                        if m.deleted {
+                            ui.add_space(4.0);
+                            ui.label(w::text(t!("(message deleted)"), 12.5, t.text_faint).italics());
+                            last = None;
+                            break 'paint_row;
+                        }
+                        if let Some(srv) = &m.server_msg {
+                            ui.add_space(4.0);
+                            ui.label(w::text(format!("{} · {}", server_message_text(state, m.from, srv), format_time(m.time)), 12.0, t.text_faint).italics());
+                            last = None;
+                            break 'paint_row;
+                        }
+                        let new_group = !same_message_group(last, m);
+                        let message_id = message_widget_id(ui.id().with(scope).with(media_visit), m);
+                        if new_group {
+                            ui.add_space(10.0);
+                            let p = state.persona(m.from);
+                            let me = m.from == state.steam_id;
+                            let name = if p.name.is_empty() {
+                                if me { t!("You").to_string() } else { m.from.to_string() }
+                            } else {
+                                p.display_name()
+                            };
+                            let color = if me {
+                                t.accent
+                            } else if g.owner_id == m.from {
+                                t.away
+                            } else {
+                                t.text
+                            };
+                            chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
+                                ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
+                                    perms, m, ui_state, actions, media_visit, message_id));
+                            });
                         } else {
-                            p.display_name()
-                        };
-                        let color = if me {
-                            t.accent
-                        } else if g.owner_id == m.from {
-                            t.away
-                        } else {
-                            t.text
-                        };
-                        chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
-                            ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
-                                perms, m, ui_state, actions, media_visit, message_id));
-                        });
-                    } else {
-                        chat_message_continuation(ui, |ui| {
-                            ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
-                                perms, m, ui_state, actions, media_visit, message_id));
-                        });
+                            chat_message_continuation(ui, |ui| {
+                                ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
+                                    perms, m, ui_state, actions, media_visit, message_id));
+                            });
+                        }
+                        last = Some((m.from, m.time));
                     }
-                    last = Some((m.from, m.time));
+
+                    // Position is relative to the actually clipped feed; the
+                    // confirmed row identity survives inserts and text edits.
+                    let bottom = ui.next_widget_position().y - ui.spacing().item_spacing.y;
+                    if m.ordinal != 0 {
+                        let row = (m.time, m.ordinal);
+                        let y = top - clip.top();
+                        if first_visible.is_none() && top < clip.bottom() && bottom > clip.top() {
+                            first_visible = Some(ReadingAnchor { row, y, offset, awaiting_history: false });
+                        }
+                        if !manual_scroll
+                            && let Some(delta) = previous_anchor.and_then(|a| a.correction(row, y, offset))
+                        {
+                            ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                            restoring = true;
+                        }
+                        if row_index + 1 == msgs.len() && top < clip.bottom() && bottom > clip.top() {
+                            tail_bottom = Some(bottom);
+                        }
+                    }
                 }
+                (offset, first_visible, tail_bottom, restoring)
             });
+        let (paint_offset, anchor, tail_bottom, restoring) = feed.inner;
+        let offset = feed.state.clamped_offset().y;
+        let offset_changed = (feed.state.unclamped_offset().y - paint_offset).abs() > 0.5;
+        let at_tail = feed.content_size.y - offset - feed.inner_rect.height() <= 1.0;
+        if offset_changed {
+            // Offset updates are applied to geometry on the next paint.
+            ui.ctx().request_repaint();
+        }
+        if msgs.is_empty() && perms.can_view_history {
+            if let Some(anchor) = ui_state.reading_anchors.get_mut(&scope) {
+                // The scroll area's offset can clamp while the scoped cache
+                // is absent. Recover from the actual row if it returns.
+                anchor.awaiting_history = true;
+            }
+        } else {
+            if let Some(anchor) = anchor.filter(|_| !offset_changed && !at_tail && !restoring) {
+                ui_state.reading_anchors.insert(scope, anchor);
+            } else {
+                ui_state.reading_anchors.remove(&scope);
+            }
+        }
         // mark_group_read acknowledges the channel summary as well as the local tail.
         let visible = feed.inner_rect.intersect(ui.clip_rect());
         if !in_overlay && history.is_some() && perms.can_view_history
@@ -923,6 +1027,7 @@ fn message_feed(
                 crate::app::VisibleChatTarget::Group(g.id, chat_id), ui, visible, ui.ctx().cumulative_frame_nr());
         }
         if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
+            && !restoring && !offset_changed
             && ui.is_rect_visible(visible)
             && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
             && let Some(ch) = g.channel(chat_id)
@@ -931,8 +1036,8 @@ fn message_feed(
             && last.ordinal != 0 && counts.get(&(last.time, last.ordinal)) == Some(&1)
             && last.time <= u64::from(u32::MAX)
             && last.group_id == g.id && last.chat_id == chat_id
-            && group_tail_readable(last.time, ch.time_last_message,
-                feed.content_size.y - feed.state.clamped_offset().y - (visible.bottom() - feed.inner_rect.top()))
+            && tail_bottom.is_some_and(|bottom| group_tail_readable(
+                last.time, ch.time_last_message, bottom - visible.bottom()))
         {
             actions.push(Action::MarkGroupRead { group_id: g.id, chat_id });
         }
@@ -946,12 +1051,20 @@ fn message_feed(
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             let active_chat = ui_state.chat_id;
+            let room = (g.id, chat_id);
             let send_feedback = &mut ui_state.send_feedback;
+            let send_pending = &mut ui_state.send_pending;
             let attachments = &mut ui_state.attachments;
             let attachment_was_open = attachments.opened();
-            let input = ui_state.input.select(state.steam_id, (g.id, chat_id));
-            // An attachment review never edits or dispatches the text draft.
-            if !attachment_was_open {
+            let input = ui_state.input.select(state.steam_id, room);
+            if let Some(status) = send_pending.get(&room).map(SendReceipt::status)
+                && settle_group_send(status, input, send_feedback, room)
+            {
+                send_pending.remove(&room);
+            }
+            let awaiting_receipt = send_pending.contains_key(&room);
+            // An attachment review or unresolved send cannot edit the draft.
+            if !attachment_was_open && !awaiting_receipt {
                 mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
             }
             let ch_name = g
@@ -966,10 +1079,9 @@ fn message_feed(
             };
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(perms.can_chat, |ui| {
-                    let before_len = input.len();
                     let edit = ui
                         .add_enabled(
-                            !attachment_was_open,
+                            !attachment_was_open && !awaiting_receipt,
                             egui::TextEdit::singleline(input)
                                 .id_salt(("room-input", scope))
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
@@ -978,10 +1090,8 @@ fn message_feed(
                                 .desired_width((ui.available_width() - 80.0).max(0.0)),
                         )
                         .with_edit_menu();
-                    if input.len() != before_len || input.trim().is_empty() {
-                        if send_feedback.is_some_and(|(o, gid, cid, _)| (o, gid, cid) == (state.steam_id, g.id, chat_id)) {
-                            *send_feedback = None;
-                        }
+                    if edit.changed() || input.trim().is_empty() {
+                        send_feedback.remove(&room);
                     }
                     let send = !attachment_was_open && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let attachment_scope = (active_chat == Some(chat_id) && perms.can_chat
@@ -995,7 +1105,7 @@ fn message_feed(
                         });
                     }
                     let frame = ui.ctx().cumulative_frame_nr();
-                    let text_enabled = !attachment_was_open && !attachments.opened()
+                    let text_enabled = !awaiting_receipt && !attachment_was_open && !attachments.opened()
                         && attachments.menu_frame != Some(frame);
                     let clicked = ui.add_enabled_ui(text_enabled, |ui| {
                         w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked()
@@ -1015,26 +1125,35 @@ fn message_feed(
                                     .collect();
                                 let refs: Vec<(u32, &str)> = member_names.iter().map(|(id, n)| (*id, n.as_str())).collect();
                                 let encoded = model::chat::encode_mentions(input.trim(), &refs);
-                                if client.queue_text(state.steam_id, Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded }) {
-                                    input.clear();
-                                    *send_feedback = None;
-                                    edit.request_focus();
+                                let ctx = ui.ctx().clone();
+                                if let Some(receipt) = client.track_group_text(
+                                    state.steam_id, Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded },
+                                    Box::new(move || ctx.request_repaint()),
+                                ).filter(|r| r.admitted() && r.matches(state.steam_id,
+                                    SendTarget::Group { group: g.id, room: chat_id }))
+                                {
+                                    send_pending.insert(room, receipt);
+                                    send_feedback.remove(&room);
+                                    ui.ctx().request_repaint();
                                 } else {
-                                    *send_feedback = Some((state.steam_id, g.id, chat_id, GroupSendFeedback::Rejected));
+                                    send_feedback.insert(room, GroupSendFeedback::Rejected);
                                 }
                             }
                             Err(Some(fb)) => {
-                                *send_feedback = Some((state.steam_id, g.id, chat_id, fb));
+                                send_feedback.insert(room, fb);
                             }
                             Err(None) => {}
                         }
                     }
                 });
             });
-            if let Some((o, gid, cid, fb)) = *send_feedback {
-                if (o, gid, cid) == (state.steam_id, g.id, chat_id) {
-                    let color = if fb == GroupSendFeedback::Rejected { t.danger } else { t.away };
-                    ui.label(w::text(fb.label(), 12.0, color));
+            if send_pending.contains_key(&room) {
+                ui.label(w::text(t!("Sending…"), 12.0, t.text_dim));
+            } else if let Some(&feedback) = send_feedback.get(&room) {
+                let color = if feedback == GroupSendFeedback::Rejected { t.danger } else { t.away };
+                ui.label(w::text(feedback.label(), 12.0, color));
+                if feedback == GroupSendFeedback::Unconfirmed {
+                    ui.label(w::text(t!("Check the conversation before sending again."), 11.5, t.text_dim));
                 }
             }
         });
@@ -1043,6 +1162,31 @@ fn message_feed(
         ui.data_mut(|d| d.insert_temp(composer_id, measured));
         ui.ctx().request_repaint();
     }
+}
+
+fn settle_group_send(status: SendStatus, draft: &mut String,
+    feedback: &mut HashMap<GroupRoom, GroupSendFeedback>, room: GroupRoom) -> bool {
+    match status {
+        SendStatus::Pending => return false,
+        SendStatus::Accepted => {
+            draft.clear();
+            feedback.remove(&room);
+        }
+        SendStatus::Unconfirmed => { feedback.insert(room, GroupSendFeedback::Unconfirmed); }
+    }
+    true
+}
+
+fn visible_group_row(m: &GroupMessage) -> bool {
+    m.deleted || m.server_msg.is_some() || !m.text.is_empty() || !m.media.is_empty()
+        || m.invite.is_some() || m.group_invite.is_some()
+}
+
+fn group_unread_boundary(last_ack: Option<u32>, owner: SteamId, row: &GroupMessage) -> bool {
+    // The summary watermark is a timestamp, not a row ordinal. Do not
+    // guess which rows in the acknowledged second were individually read.
+    row.from != owner && row.ordinal != 0 && !row.deleted && row.server_msg.is_none()
+        && last_ack.is_some_and(|ack| row.time > u64::from(ack))
 }
 
 fn empty_feed_labels(link: client::Link, cached: bool) -> (&'static str, &'static str) {
@@ -2220,6 +2364,105 @@ mod tests {
         ui.bind_view_owner(11);
         assert!(ui.modal.is_none());
         assert!(ui.input.select(11, (42, 2)).is_empty());
+    }
+
+    fn group_feed_row(time: u64, ordinal: u32, text: &str) -> GroupMessage {
+        GroupMessage {
+            group_id: 42, chat_id: 2, from: 76561197960265730, time, ordinal,
+            text: text.into(), invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: false, media: vec![],
+        }
+    }
+
+    #[test]
+    fn w53_prepend_restores_confirmed_row_not_screen_offset() {
+        let anchor = ReadingAnchor { row: (20, 2), y: -7.0, offset: 140.0, awaiting_history: false };
+        assert_eq!(anchor.correction((19, 2), 23.0, 140.0), None);
+        assert_eq!(anchor.correction((20, 2), 53.0, 140.0), Some(-60.0));
+        assert_eq!(anchor.correction((20, 2), -7.0, 140.0), None);
+        assert_eq!(anchor.correction((20, 2), 53.0, 145.0), None);
+        assert_eq!(ReadingAnchor { awaiting_history: true, ..anchor }.correction((20, 2), 53.0, 0.0),
+            Some(-60.0));
+    }
+
+    #[test]
+    fn w53_unread_divider_needs_peer_row_beyond_confirmed_watermark() {
+        let owner = 76561197960265729;
+        let mut row = group_feed_row(20, 1, "synthetic row");
+        assert!(!group_unread_boundary(None, owner, &row));
+        assert!(!group_unread_boundary(Some(20), owner, &row));
+        assert!(group_unread_boundary(Some(19), owner, &row));
+        assert!(!group_unread_boundary(Some(19), row.from, &row));
+        row.deleted = true;
+        assert!(!group_unread_boundary(Some(19), owner, &row));
+        row.deleted = false;
+        row.ordinal = 0;
+        assert!(!group_unread_boundary(Some(19), owner, &row));
+    }
+
+    #[test]
+    fn w53_group_view_reconnect_reloads_recent_and_ack_requires_actual_tail() {
+        let mut state = access_state(true, true);
+        let room = (42, 2);
+        state.group_text_roster.entry(room.0).or_default().insert(room.1);
+        state.group_messages.insert(room, vec![group_feed_row(1, 1, "synthetic older row")]);
+        let mut view = GroupUiState { show_members: false, ..Default::default() };
+        let t = Theme::default();
+        let ctx = egui::Context::default();
+        let client = BanRecorder::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 600.0))),
+            focused: true, ..Default::default()
+        };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo {
+            focused: Some(true), minimized: Some(false), ..Default::default()
+        });
+        let paint = |state: &State, view: &mut GroupUiState| {
+            let mut actions = Vec::new();
+            for _ in 0..3 {
+                actions.clear();
+                ctx.run_ui(raw.clone(), |ui| {
+                    group_view(ui, &t, state, &client, 42, view, &mut actions, false, 400.0);
+                }).textures_delta.clear();
+            }
+            actions.into_iter().any(|a| matches!(a, Action::MarkGroupRead { group_id: 42, chat_id: 2 }))
+        };
+        assert!(!paint(&state, &mut view));
+        view.input.select(state.steam_id, room).push_str("retryable");
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 5 };
+        assert!(!paint(&state, &mut view));
+        assert_eq!(view.input.select(state.steam_id, room).as_str(), "retryable");
+        assert!(view.loaded_channels.is_empty());
+        state.link = client::Link::Online;
+        state.group_messages.insert(room, vec![group_feed_row(1, 1, "older"), group_feed_row(2, 2, "")]);
+        assert!(!paint(&state, &mut view)); // summary matches, but the tail was not drawn.
+        let reads = client.0.borrow().iter().filter(|c| matches!(c,
+            Command::LoadGroupHistory { group_id: 42, chat_id: 2, before: None })).count();
+        assert_eq!(reads, 2);
+        state.group_messages.insert(room, vec![group_feed_row(1, 1, "older"), group_feed_row(2, 2, "new")]);
+        assert!(paint(&state, &mut view));
+    }
+
+    #[test]
+    fn w53_group_draft_is_retained_until_matching_definitive_acceptance() {
+        let mut view = GroupUiState::default();
+        let state = access_state(true, true);
+        view.bind_view(&state);
+        let a = (42, 2);
+        let b = (42, 3);
+        let draft = view.input.select(state.steam_id, a);
+        draft.push_str("retryable");
+        assert!(!settle_group_send(SendStatus::Pending, draft, &mut view.send_feedback, a));
+        assert_eq!(draft.as_str(), "retryable");
+        assert!(settle_group_send(SendStatus::Unconfirmed, draft, &mut view.send_feedback, a));
+        assert_eq!(view.send_feedback.get(&a), Some(&GroupSendFeedback::Unconfirmed));
+        assert_eq!(view.send_feedback.get(&b), None);
+        view.input.select(state.steam_id, b).push_str("other room");
+        let draft = view.input.select(state.steam_id, a);
+        assert_eq!(draft.as_str(), "retryable");
+        assert!(settle_group_send(SendStatus::Accepted, draft, &mut view.send_feedback, a));
+        assert!(draft.is_empty());
+        assert_eq!(view.input.select(state.steam_id, b).as_str(), "other room");
     }
 
     #[test]
