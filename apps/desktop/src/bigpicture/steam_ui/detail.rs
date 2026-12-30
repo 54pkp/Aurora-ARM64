@@ -14295,8 +14295,11 @@ mod tests {
                     state: model::InstallState::Installed, size_on_disk: 1, last_updated: Some(20),
                     last_update_bytes: None, last_played: None, playtime_minutes: None,
                 };
-                app.local.games = vec![copy.clone()];
-                app.local.installations = vec![copy];
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    app.local.installations = vec![copy.clone()];
+                }
+                app.local.games = vec![copy];
             }
             let mut bp = BigPicture::default();
             bp.active = true;
@@ -14382,7 +14385,10 @@ mod tests {
             if installed {
                 assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
                 app.local.games[0].install_dir = root.join("steamapps").join("common").join("other-a");
-                app.local.installations[0] = app.local.games[0].clone();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    app.local.installations[0] = app.local.games[0].clone();
+                }
                 app.local_rev = app.local_rev.wrapping_add(1);
                 let replaced = frame(&mut bp, &mut app, up());
                 assert_ne!(replaced.0, retired.0, "the same Play label cannot act on a replacement copy");
