@@ -2835,7 +2835,9 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         && running()
     {
         let at = Instant::now();
-        let valid = || Instant::now() < at + ambient_light::PROBE_BUDGET && running()
+        let deadline = at + ambient_light::PROBE_BUDGET;
+        backend.begin(deadline);
+        let valid = || Instant::now() < deadline && running()
             && job.ambient_permit.as_ref().is_some_and(|permit|permit.live());
         let observed=backend.ambient_lux(&valid);
         if observed.is_ok() && valid(){report.adaptive_panel=backend.adaptive_panel();}
