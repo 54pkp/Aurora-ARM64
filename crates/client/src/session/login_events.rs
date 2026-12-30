@@ -188,6 +188,21 @@ impl LoginEvents {
         }))
     }
 
+    /// One terminal per original startup-movie read; replacing or dropping
+    /// this LoginEvents revokes it before the next request reaches the UI.
+    pub(super) fn startup_movie_terminal(&self, ticket: model::StartupMovieTicket) -> Sink {
+        let sink = self.chat.clone();
+        let consumed = std::sync::atomic::AtomicBool::new(false);
+        Arc::new(move |event| {
+            if !matches!(&event, Event::StartupMoviesFinished { ticket: t, .. } if *t == ticket)
+                || consumed.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return;
+            }
+            sink(event);
+        })
+    }
+
     // A submitted preference can queue behind a family refresh. Recheck
     // its original connection after acquiring the async gate. Only the
     // Tokio guard survives this check, never the synchronous read lock.
@@ -292,6 +307,8 @@ fn account_event(event: &Event) -> bool {
             | Reviews { .. }
             | CardSet { .. }
             | ProfileEdit(_)
+            | StartupMoviesStarted { .. }
+            | StartupMoviesFinished { .. }
             | ProfileSaved { .. }
             | SupportTickets(_)
             | SupportTicket { .. }
@@ -360,6 +377,33 @@ fn account_event(event: &Event) -> bool {
             | PropertiesQuotaResult { .. }
             | PropertiesQuotaTypedResult { .. }
     )
+}
+
+#[cfg(test)]
+#[test]
+fn m29yd_movie_terminal_replacement_is_independent_and_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let profile = LoginEvents::new(&output);
+    let t = model::StartupMovieTicket { owner: 7, epoch: 11, generation: 1 };
+    let t2 = model::StartupMovieTicket { generation: 2, ..t };
+    let old = LoginEvents::new(&output);
+    let old_terminal = old.startup_movie_terminal(t);
+    drop(old);
+    let fresh = LoginEvents::new(&output);
+    let terminal = fresh.startup_movie_terminal(t2);
+    let event = |ticket| Event::StartupMoviesFinished {
+        ticket, result: Err(model::StartupMovieFailure::RequestFailed)
+    };
+    old_terminal(event(t));
+    terminal(event(t)); // mismatched terminal does not consume the fresh ticket
+    assert!(rx.try_recv().is_err());
+    (profile.events)(Event::ProfileEdit(Err("synthetic web failure".into())));
+    assert!(matches!(rx.try_recv(), Ok(Event::ProfileEdit(Err(_)))));
+    terminal(event(t2));
+    terminal(event(t2));
+    assert!(matches!(rx.try_recv(),Ok(Event::StartupMoviesFinished { ticket,.. }) if ticket == t2));
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]

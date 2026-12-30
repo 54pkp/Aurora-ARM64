@@ -1524,6 +1524,8 @@ pub enum Command {
     LoadMarketHistory,
     /// Your profile's editable details, privacy, owned items, themes, and featured badge.
     LoadProfileEdit { language: String },
+    /// Read the current actor's startup-movie ownership over CM alone.
+    LoadStartupMovies { language: String },
     SaveProfileInfo(Box<model::ProfileEdit>),
     SaveProfilePrivacy(model::ProfilePrivacy),
     /// Upload a picture file as your avatar.
@@ -2118,6 +2120,7 @@ impl std::fmt::Debug for Command {
             Command::LoadMyListings => f.write_str("LoadMyListings"),
             Command::LoadMarketHistory => f.write_str("LoadMarketHistory"),
             Command::LoadProfileEdit { language } => f.debug_struct("LoadProfileEdit").field("language", language).finish(),
+            Command::LoadStartupMovies { language } => f.debug_struct("LoadStartupMovies").field("language", language).finish(),
             Command::SaveProfileInfo(_) => f.write_str("SaveProfileInfo"),
             Command::SaveProfilePrivacy(p) => f.debug_tuple("SaveProfilePrivacy").field(p).finish(),
             Command::UploadAvatar { path } => f.debug_struct("UploadAvatar").field("path", path).finish(),
@@ -2967,6 +2970,11 @@ pub enum Event {
     MyListings(Result<model::MyListings, String>),
     MarketHistory(Result<model::MarketHistory, String>),
     ProfileEdit(Result<model::ProfileEdit, String>),
+    StartupMoviesStarted { ticket: model::StartupMovieTicket },
+    StartupMoviesFinished {
+        ticket: model::StartupMovieTicket,
+        result: Result<model::StartupMovieInventory, model::StartupMovieFailure>,
+    },
     ProfileSaved { what: model::ProfileSave, result: Result<(), String> },
     /// (code, name) for [`Command::LoadLocations`].
     Locations { country: Option<String>, state: Option<String>, result: Result<Vec<(String, String)>, String> },
