@@ -1103,6 +1103,11 @@ pub(crate) fn draw_with_shortcut(
         ui, layout.bounds, false, left_width + right_width, extent,
         SpPalette::GREYNEUTRAL_2, "bp-menu", s, paint_scrim,
     );
+    // Reserve only the visible sliding drawer, not its backdrop scrim or
+    // its full open width while it is entering/leaving the viewport.
+    if ui.is_visible() && ui.painter().opacity() > 0.0 && !ui.ctx().will_discard() {
+        crate::shell::reserve_left_drawer_rect(ui.ctx(), panel.intersect(layout.bounds));
+    }
     let viewport = Rect::from_min_size(panel.min, vec2(left_width, panel.height()));
     let body_clip = viewport.intersect(layout.bounds);
     let body_ui = menu::clipped_child(ui, viewport, body_clip);

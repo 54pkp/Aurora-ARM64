@@ -2644,6 +2644,10 @@ fn qam_panel_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-painted-qam-panel", viewport))
 }
 
+fn left_drawer_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("m29l-painted-left-drawer", viewport))
+}
+
 fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
@@ -2715,6 +2719,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let keyboard_regions = KeyboardNoticeRegion::ALL.map(|region| region.key(input.viewport_id));
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
+            data.remove::<ToastPaintFootprint>(left_drawer_key(input.viewport_id));
             data.remove::<ToastPaintFootprint>(controller);
             data.remove::<ToastPaintFootprint>(controller_view_tabs);
             for key in controller_view_empty { data.remove::<ToastPaintFootprint>(key); }
@@ -2837,6 +2842,15 @@ pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
 
 pub(crate) fn painted_qam_panel_rect(ctx: &egui::Context) -> Option<Rect> {
     current_toast_paint_rect(ctx, qam_panel_key(ctx.viewport_id()))
+}
+
+/// Geometry only, from the drawer's actual clipped paint in this pass.
+pub(crate) fn reserve_left_drawer_rect(ctx: &egui::Context, rect: Rect) {
+    reserve_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()), rect);
+}
+
+fn painted_left_drawer_rect(ctx: &egui::Context) -> Option<Rect> {
+    current_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()))
 }
 
 /// Called by the actual visible controller row painter, including unavailable
@@ -3181,6 +3195,7 @@ fn render_toasts(
     let notice = notice_rect.filter(|rect| rect.is_finite()).map(|rect| rect.intersect(viewport))
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
+    let left_drawer = steam_skin.then(|| painted_left_drawer_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
     let controller_view_tabs=steam_skin.then(||painted_controller_view_tabs(ctx)).flatten();
     let controller_view_empty = if steam_skin { painted_controller_view_empty(ctx) } else { [None; 3] };
@@ -3249,7 +3264,14 @@ fn render_toasts(
         .chain(controller_top.iter().copied().flatten()).chain(controller_view_tabs).chain(clock)
         .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
-    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision;
+    // A clear configured corner keeps its ordinary stack and motion. Use
+    // the whole entry sweep to avoid crossing the drawer at another tick.
+    let left_collision = !base_scoped && left_drawer.is_some_and(|drawer| {
+        let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
+        let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor, reduced);
+        placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap).intersects(drawer)
+    });
+    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && steam_skin;
@@ -3260,7 +3282,7 @@ fn render_toasts(
     if scoped_slot {
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
-            .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
+            .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
             .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
             .chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
@@ -3279,7 +3301,7 @@ fn render_toasts(
             // A nearer opposite-half slot must not prevent a same-half full
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
-            if moved.is_none() && (!storage.is_empty() || protected || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
+            if moved.is_none() && (!storage.is_empty() || protected || left_drawer.is_some() || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
                 || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()
                 || controller_view_empty.iter().any(Option::is_some)) {
                 // Preserve the complete label/body and font sizes: try a
@@ -3894,6 +3916,122 @@ fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
 }
 
 #[cfg(test)]
+#[test]
+fn m29l_left_drawer_toasts_replay_real_paint_and_keep_deadline() {
+    use crate::app::Toast;
+    use crate::bigpicture::focus::{Focus, Scroller};
+    use crate::bigpicture::steam_ui::main_menu::{
+        MainMenuModel, MainMenuRoute, MainMenuScope, MainMenuSelection,
+        build_idle_menu_rows, draw_with_shortcut,
+    };
+    use crate::bigpicture::system::notif_rules::ToastCorner::{BottomLeft, TopLeft, TopRight};
+
+    let title = "Fixture notice";
+    let body = "Original deadline";
+    let theme = Theme::default();
+    let model = MainMenuModel {
+        active_route: MainMenuRoute::Home,
+        running_game: None,
+        settings_update_pending: false,
+    };
+    let rows = build_idle_menu_rows(&model);
+    for (width, scale, corner, expect_room) in [
+        (1280.0, 1.0, TopLeft, true),
+        (1280.0, 1.0, BottomLeft, true),
+        (640.0, 1.42, BottomLeft, true),
+        (340.0, 1.42, TopLeft, false),
+        (1280.0, 1.0, TopRight, true),
+    ] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 720.0));
+        let aperture = Rect::from_min_max(egui::pos2(0.0, 24.0), screen.max - vec2(0.0, 36.0));
+        let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        let mut frame = |now, extent: Option<f32>, reduced| {
+            let mut drawer = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                ..Default::default()
+            }, |ui| {
+                assert!(painted_left_drawer_rect(ui.ctx()).is_none());
+                if let Some(extent) = extent {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let (action, _) = draw_with_shortcut(
+                        &mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                        ui, screen, scale, extent, 0.0, false, true, false, false,
+                        &model, None, None, Some(aperture), true,
+                    );
+                    assert!(action.is_none());
+                }
+                drawer = painted_left_drawer_rect(ui.ctx());
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true,
+                    reduced, true, corner, now, None);
+            });
+            let painted = |label: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    Some((text.pos.x, shape.clip_rect, ink))
+                }
+                _ => None,
+            });
+            if extent == Some(1.0) && width >= 640.0 {
+                assert!(painted(&rows[0].label).is_some(), "actual Home row");
+                assert!(painted(&rows[7].label).is_some(), "actual Power row");
+            }
+            let toast = painted(title);
+            let details = painted(body);
+            assert_eq!(toast.is_some(), details.is_some(), "complete notice or no notice");
+            for (_, clip, ink) in [toast, details].into_iter().flatten() {
+                assert!(ink.is_positive() && clip.expand(0.01).contains_rect(ink), "complete text ink");
+            }
+            out.textures_delta.clear();
+            (drawer, toast)
+        };
+        let _ = frame(0.1, None, true); // Let the toast Area measure once.
+        let (_, baseline) = frame(0.2, None, true);
+        let (baseline_x, _, _) = baseline.expect("unobstructed configured corner");
+        let mut last_right = 0.0;
+        for (now, extent) in [(0.28, 0.3), (0.40, 0.7), (0.65, 1.0)] {
+            let (drawer, toast) = frame(now, Some(extent), false);
+            let drawer = drawer.expect("real drawer geometry during the sweep");
+            assert!(aperture.contains_rect(drawer));
+            assert!(drawer.right() > last_right);
+            last_right = drawer.right();
+            if corner == TopRight {
+                let (x, _, ink) = toast.expect("clear custom corner");
+                assert!(!ink.intersects(drawer));
+                if now >= 0.40 {
+                    assert!((x - baseline_x).abs() < 4.0, "clear corner unchanged after entry");
+                }
+            } else if let Some((_, clip, ink)) = toast {
+                assert!(!ink.intersects(drawer));
+                assert!(clip.left() >= drawer.right(), "card clip must clear the drawer");
+            } else if expect_room {
+                panic!("available complete notice slot");
+            }
+            if extent == 1.0 && !expect_room {
+                assert!(toast.is_none(), "no room must suppress paint");
+            }
+        }
+        let (closing, toast) = frame(1.0, Some(0.45), false);
+        let closing = closing.expect("visible closing strip");
+        assert!(closing.right() < last_right);
+        if let Some((_, _, ink)) = toast {
+            assert!(!ink.intersects(closing));
+        }
+        assert!(frame(1.1, Some(0.0), true).0.is_none());
+        let (drawer, restored) = frame(3.0, None, true);
+        assert!(drawer.is_none());
+        assert!((restored.expect("unexpired notice restored").0 - baseline_x).abs() < 4.0);
+        assert!(frame(5.0, None, true).1.is_none());
+        assert!(cards.is_empty(), "neither occlusion nor closing renews the deadline");
+    }
+}
+
 #[test]
 fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new_ttl() {
     use crate::app::Toast;
