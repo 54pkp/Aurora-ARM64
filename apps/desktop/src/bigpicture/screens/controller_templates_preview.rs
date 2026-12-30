@@ -122,6 +122,9 @@ fn panel_id(origin: &Origin, opened_frame: u64) -> Id {
 fn owner_in_front(bp: &BigPicture) -> bool {
     bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog && !bp.osk_open()
         && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet
+        && !bp.chat_input_blocked && !bp.is_lock_screen_active()
 }
 
 pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
@@ -197,6 +200,8 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
             state.screen = Screen::Preview(template);
             state.phase_frame = now;
             state.preferred = back_id(panel, state.screen);
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
             set_scroll(bp, (0.0, 0.0));
             focus_row(bp, state.preferred);
         }
@@ -204,6 +209,8 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
             state.screen = Screen::List;
             state.phase_frame = now;
             state.preferred = template_id(panel, template);
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
             // Input capture precedes identity checks in draw. Preserve the card
             // and position, but do not write them into an unverified visit.
             state.list_return_pending = true;
@@ -234,14 +241,22 @@ fn close(bp: &mut BigPicture, requested_back: bool) -> bool {
     // Direct Back can arrive before this frame has sampled the login/visit.
     // Do not write the old page's focus or scroller until its own entry draws.
     bp.settings.controller_templates.return_to =
-        (requested_back && bp.page() == Page::Controller(state.origin.game))
+        (requested_back && bp.page() == Page::Controller(state.origin.game)
+            && bp.root_return_frame != Some(state.context.cumulative_frame_nr()))
             .then_some((state.origin, state.old_scroll));
     state.context.request_repaint();
     true
 }
 
 pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
-    if !matches!(bp.page(), Page::Controller(_)) || !owner_in_front(bp) { return false; }
+    let Page::Controller(game) = bp.page() else { return false; };
+    if !owner_in_front(bp) { return false; }
+    if bp.settings.controller_templates.active.as_ref()
+        .is_some_and(|active| active.origin.game != game)
+    {
+        invalidate(bp);
+        return false;
+    }
     let state = &bp.settings.controller_templates;
     // Direct back can arrive in addition to the captured button in the same
     // frame. Consume the duplicate before it leaves the returned list or page.
@@ -256,12 +271,18 @@ pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
 pub(in crate::bigpicture) fn capture(
     bp: &mut BigPicture, ctx: &Context, presses: &mut Vec<(Press, bool)>, foreground: bool,
 ) -> bool {
-    if !matches!(bp.page(), Page::Controller(_)) {
+    let Page::Controller(game) = bp.page() else {
         return false;
-    }
+    };
     if !foreground || !owner_in_front(bp) || !handoff::focused(ctx) {
         invalidate(bp);
         return false; // the current overlay, not this retired pane, owns input
+    }
+    if bp.settings.controller_templates.active.as_ref()
+        .is_some_and(|active| active.origin.game != game)
+    {
+        invalidate(bp);
+        return false;
     }
     if transition_frame(bp, ctx) {
         presses.clear();
@@ -327,7 +348,9 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: 
         bp.settings.controller_templates.return_to = None;
         return;
     };
-    if owner_in_front(bp) && ui.is_enabled() && handoff::focused(ui.ctx()) {
+    if owner_in_front(bp) && ui.is_enabled() && handoff::focused(ui.ctx())
+        && bp.root_return_frame != Some(ui.ctx().cumulative_frame_nr())
+    {
         restore_opener(bp, &origin);
     } else {
         bp.settings.controller_templates.return_to = None;
@@ -1124,5 +1147,42 @@ mod tests {
         frame(&ctx, |ui| {
             assert!(!open_from_hit(&mut bp, ui, first.clone(), view(), true));
         });
+    }
+
+    #[test]
+    fn m28j_stale_game_or_modal_overlay_never_swallows_back_or_retains_old_template() {
+        let ctx = Context::default();
+        let first = origin(54321);
+        let mut bp = virtual_controller(&ctx, first.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, first.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))));
+
+        // A foreground modal overlay must own Back instead of the underlying template preview.
+        bp.guide_chord_sheet = true;
+        frame(&ctx, |_| {
+            assert!(!handle_direct_back(&mut bp));
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,
+                Screen::Preview(ControllerTemplateId::NintendoFaceLayout));
+        });
+        bp.guide_chord_sheet = false;
+
+        // Switching to another game's controller page must retire the stale preview without consuming B.
+        bp.open(Page::Controller(99999), 0.2);
+        frame(&ctx, |ui| {
+            let mut presses = vec![(Press::B, false)];
+            assert!(!capture(&mut bp, ui.ctx(), &mut presses, true));
+            assert_eq!(presses, [(Press::B, false)]);
+        });
+        assert!(!is_open(&bp) && bp.settings.controller_templates.return_to.is_none());
+
+        // Direct Back also retires a stale-game preview without eating the new game's Back.
+        let mut bp = virtual_controller(&ctx, first.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, first.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))));
+        bp.open(Page::Controller(99999), 0.2);
+        frame(&ctx, |_| {
+            assert!(!handle_direct_back(&mut bp));
+        });
+        assert!(!is_open(&bp) && bp.settings.controller_templates.return_to.is_none());
     }
 }

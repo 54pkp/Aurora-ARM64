@@ -500,6 +500,9 @@ pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) ->
 fn owner_is_foreground(bp: &BigPicture) -> bool {
     bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog && !bp.osk_open()
         && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet
+        && !bp.chat_input_blocked && !bp.is_lock_screen_active()
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -556,9 +559,6 @@ fn close(bp: &mut BigPicture) -> bool {
 // not authority to take focus from an OSK, drawer, or its retiring frame.
 fn may_restore_view_parent(bp: &BigPicture, ctx: &Context) -> bool {
     owner_is_foreground(bp)
-        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
-        && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet
-        && !bp.chat_input_blocked && !bp.is_lock_screen_active()
         && bp.root_return_frame != Some(ctx.cumulative_frame_nr())
 }
 
@@ -622,7 +622,16 @@ fn invalidate_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
 }
 
 pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
-    if !matches!(bp.page(), Page::Controller(_)) || !owner_is_foreground(bp) {
+    let Page::Controller(game) = bp.page() else {
+        return false;
+    };
+    if !owner_is_foreground(bp) {
+        return false;
+    }
+    if bp.settings.layout_view.active.as_ref()
+        .is_some_and(|view| view.origin.visit.game != game)
+    {
+        invalidate(bp);
         return false;
     }
     let state = &bp.settings.layout_view;
@@ -639,8 +648,7 @@ pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
 fn select_view(bp: &mut BigPicture, selection: ViewSelection, focus: Id) -> bool {
     let Some(view) = &mut bp.settings.layout_view.active else { return false; };
     if view.selection == selection
-        || (selection.surface == ViewSurface::Gamepad && selection.group != 0
-            && selection.group >= view.snapshot.group_count(selection))
+        || (selection.group != 0 && selection.group >= view.snapshot.group_count(selection))
     {
         return false;
     }
@@ -684,7 +692,16 @@ fn view_navigation(view: &ActiveView, f6: bool, f7: bool, lb: bool, rb: bool) ->
 pub(in crate::bigpicture) fn capture(
     bp: &mut BigPicture, ctx: &Context, presses: &mut Vec<(Press, bool)>, foreground: bool,
 ) -> bool {
-    if !foreground || !matches!(bp.page(), Page::Controller(_)) {
+    let Page::Controller(game) = bp.page() else {
+        return false;
+    };
+    if !foreground || !owner_is_foreground(bp) {
+        return false;
+    }
+    if bp.settings.layout_view.active.as_ref()
+        .is_some_and(|view| view.origin.visit.game != game)
+    {
+        invalidate(bp);
         return false;
     }
     if bp.settings.layout_view.closed_in_frame == Some(ctx.cumulative_frame_nr()) {
@@ -2572,6 +2589,82 @@ mod tests {
         assert!(send.try_send(synthetic_payload(Ok(None))).is_ok());
         assert!(state.take_read().is_none() && state.flight.is_none());
         assert_eq!(state.active.as_ref().unwrap().read, Some(ReadState::Failed));
+    }
+
+    #[test]
+    fn m28j_stale_game_overlay_and_group_bounds_fence_view_back_and_switching() {
+        let vdf = r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" {
+                "one" { "title" "First Set" }
+                "two" { "title" "Second Set" }
+                "Desktop" { "title" "Desktop" }
+            }
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "key_press VK_1B" } } } }
+            } }
+            "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
+            "preset" { "id" "2" "name" "Desktop" "group_source_bindings" { "1" "button_diamond active" } }
+        }"#;
+        let doc = LayoutDocument::parse(vdf).unwrap();
+        let original = doc.write();
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let mut open = ctx.run_ui(fixture_input(vec![]), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+        });
+        open.textures_delta.clear();
+        let scope = bp.settings.layout_view.active.as_ref().unwrap().scope;
+
+        // Out-of-bounds Desktop group is rejected; valid Gamepad action-set switch succeeds.
+        assert!(!select_view(&mut bp, ViewSelection { surface: ViewSurface::Desktop, group: 1 },
+            scope.surface_id(ViewSurface::Desktop)));
+        assert!(select_view(&mut bp, ViewSelection { surface: ViewSurface::Gamepad, group: 1 },
+            scope.group_button(true)));
+        assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection,
+            ViewSelection { surface: ViewSurface::Gamepad, group: 1 });
+
+        // Foreground modal overlay owns Back instead of the underlying read-only view.
+        bp.guide_chord_sheet = true;
+        let mut modal = ctx.run_ui(fixture_input(vec![]), |ui| {
+            let mut batch = vec![(Press::B, false)];
+            assert!(!capture(&mut bp, ui.ctx(), &mut batch, true));
+            assert_eq!(batch, [(Press::B, false)]);
+            assert!(!handle_direct_back(&mut bp));
+        });
+        modal.textures_delta.clear();
+        assert!(is_open(&bp));
+        bp.guide_chord_sheet = false;
+
+        // Switching to another game retires the stale view without consuming B.
+        bp.open(Page::Controller(99), 2.0);
+        let mut switched = ctx.run_ui(fixture_input(vec![]), |ui| {
+            let mut batch = vec![(Press::B, false)];
+            assert!(!capture(&mut bp, ui.ctx(), &mut batch, true));
+            assert_eq!(batch, [(Press::B, false)]);
+        });
+        switched.textures_delta.clear();
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.return_to.is_none());
+
+        // Direct Back also retires a stale-game view without swallowing Back.
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let mut open2 = ctx.run_ui(fixture_input(vec![]), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+        });
+        open2.textures_delta.clear();
+        bp.open(Page::Controller(99), 2.0);
+        let mut direct = ctx.run_ui(fixture_input(vec![]), |_| {
+            assert!(!handle_direct_back(&mut bp));
+        });
+        direct.textures_delta.clear();
+        assert!(!is_open(&bp));
+        assert_eq!(doc.write(), original);
     }
 
 }
