@@ -4497,6 +4497,46 @@ impl OskState {
         steam_extra_pages
     }
 
+    fn measure_search_dock(&self,ctx:&egui::Context,screen:Rect,host_scale:f32,anchor:Rect)
+        ->(Rect,Option<Rect>,bool)
+    {
+        let metrics=SteamOskGeometry::measure(effective_steam_osk_scale(ctx,screen,host_scale,self),self);
+        let top=metrics.search_dock_top(screen,self,anchor);
+        let shell=metrics.panel(screen,top);
+        (shell,search_field_outside_shell(screen,anchor,shell,top),top)
+    }
+
+    /// Search body draws before the expanded header and OSK. Its reserved
+    /// header band has the same vertical extent as the actual search cell
+    /// (the right indicator cluster only changes that cell's width).
+    /// Reuse the real dock and relocated field geometry. Reserve a complete
+    /// horizontal result band, not a fake hit under either panel or field.
+    /// This is only layout: the actual header still owns its field and the
+    /// subsequent current-frame dock receipt; no input authority is issued.
+    pub(super) fn search_results_band(&mut self,ctx:&egui::Context,screen:Rect,host_scale:f32,
+        header_band:Rect)->Option<Rect>
+    {
+        if !is_steam_skin(ctx)||!screen.is_finite()||!screen.is_positive()
+            ||!header_band.is_finite()||!header_band.is_positive()||self.cancel_owner
+        {return None;}
+        // Same existing idempotent overlay preparation as the real header.
+        // Never use an earlier field_rect/foreign avoid_rect to pick the dock.
+        self.prepare_overlay_preferences(ctx);
+        let (shell,field,top)=self.measure_search_dock(ctx,screen,host_scale,header_band);
+        let shell=shell.intersect(screen);
+        if !shell.is_finite()||!shell.is_positive(){return None;}
+        let mut band=screen;
+        if top {
+            band.min.y=shell.bottom().max(field.map_or(shell.bottom(),|r|r.bottom()));
+        }else{
+            band.max.y=shell.top();
+            if let Some(field)=field.filter(|r|*r!=header_band.intersect(screen)){
+                band.max.y=band.bottom().min(field.top());
+            }
+        }
+        Some(band.intersect(screen))
+    }
+
     pub(super) fn prepare_search_field(&mut self, ctx: &egui::Context, screen: Rect,
         host_scale: f32, anchor: Rect) -> Option<Rect> {
         self.search_dock_frame = None;
@@ -4508,10 +4548,7 @@ impl OskState {
         // adjusted field is then the one real owner's rect; do not feed it
         // back into the dock choice during this same frame.
         self.field_rect = Some(anchor);
-        let metrics = SteamOskGeometry::measure(
-            effective_steam_osk_scale(ctx, screen, host_scale, self), self);
-        let top = metrics.search_dock_top(screen, self, anchor);
-        let field = search_field_outside_shell(screen, anchor, metrics.panel(screen, top), top);
+        let (_,field,top)=self.measure_search_dock(ctx,screen,host_scale,anchor);
         self.field_rect = field;
         self.search_dock_frame = Some(SearchDockFrame {
             frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), screen, field, top,
@@ -14987,6 +15024,12 @@ mod tests {
                     state.avoid_rect = Some(Rect::from_min_size(pos2(20.0, 900.0), vec2(200.0, 45.0)));
                     if composing { state.pinyin.push('n'); }
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let header=Rect::from_min_max(screen.min,pos2(screen.right(),anchor.bottom()));
+                        let prior_field=state.field_rect;
+                        let body=state.search_results_band(ui.ctx(),screen,1.42,header)
+                            .expect("current Search body reserve");
+                        assert_eq!(state.field_rect,prior_field,"body never owns the Search editor");
+                        assert!(state.search_dock_frame.is_none(),"body never issues a dock receipt");
                         let field = state.prepare_search_field(ui.ctx(), screen, 1.42, anchor).expect("safe Search field");
                         let plan = state.search_dock_frame.expect("current frame dock");
                         let metrics = SteamOskGeometry::measure(
@@ -14996,8 +15039,16 @@ mod tests {
                         assert!(screen.contains_rect(field) && !field.intersect(shell).is_positive());
                         assert_eq!(state.field_rect, Some(field));
                         assert_eq!(plan.top, position == OskPositionMode::DockTop);
-                        if plan.top { assert_eq!(field.top(), shell.bottom()); }
-                        else { assert_eq!(field, anchor); }
+                        if plan.top {
+                            assert_eq!(field.top(), shell.bottom());
+                            assert_eq!(body.top(),field.bottom());
+                        }else{
+                            assert_eq!(field, anchor);
+                            assert_eq!(body.bottom(),shell.top());
+                        }
+                        let visible=body.intersect(Rect::from_min_max(
+                            pos2(screen.left(),header.bottom()),pos2(screen.right(),screen.bottom()-40.0)));
+                        assert!(!visible.intersect(shell).is_positive()&&!visible.intersect(field).is_positive());
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), Some(plan.top));
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
                     });

@@ -3113,6 +3113,7 @@ fn draw_inner(
         LibraryTab::Collections => {
             if let Some((key, col_name)) = &model.drilled_collection {
                 let crumb = collection_back_id(key, library_grid_focus_scope(&input, model));
+                let mut back_gate = LibraryCardActivation::begin(bp, ui, &input, model, "collection-back", false);
                 let (grid_top, crumb_action) = draw_collection_breadcrumb(
                     bp,
                     ui,
@@ -3122,6 +3123,7 @@ fn draw_inner(
                     clip,
                     crumb,
                     col_name,
+                    &mut back_gate,
                     {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { if is_typed_collection(model) { model.typed_members.len() } else { model.games.len() } }
@@ -3130,6 +3132,7 @@ fn draw_inner(
                     },
                     s,
                 );
+                back_gate.finish(ui);
                 let (bottom, grid_action) = {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
@@ -3754,7 +3757,14 @@ impl LibraryCardActivation {
         bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>,
         model: &LibraryModel, source: &'static str, paging: bool,
     ) -> Self {
-        let key = Id::unique((if source=="store-os-resume" {"bp-store-os-resume-input"} else {"bp-library-card-input"}, bp.in_game(), ui.ctx().viewport_id()));
+        // The breadcrumb and the grid both paint every frame. Their receipts
+        // cannot share a history or they would evict each other before input.
+        let slot = match source {
+            "store-os-resume" => "bp-store-os-resume-input",
+            "collection-back" => "bp-library-collection-back-input",
+            _ => "bp-library-card-input",
+        };
+        let key = Id::unique((slot, bp.in_game(), ui.ctx().viewport_id()));
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
@@ -3991,6 +4001,42 @@ impl LibraryGridFocusObservation {
             && (empty_control || (!by_pointer && current.is_none_or(|current| current == id))))
             .then_some(id)
     }
+}
+
+/// Preserve a real, scoped row across an empty projection. Transfer its
+/// outstanding input only on the boundary, never on later empty frames:
+/// Clear and Back must accept a fresh press once their paint is settled.
+fn observe_empty_grid(
+    bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, scope: Option<LibraryGridFocusScope>,
+    observation_key: Id, old: Option<LibraryGridFocusObservation>,
+) {
+    let Some(mut old) = old.filter(|old| scope.is_some() && old.focused.is_some()
+        && !model.loading_library && !model.offline_library_empty) else {
+        ui.data_mut(|d| d.remove::<LibraryGridFocusObservation>(observation_key));
+        return;
+    };
+    if !old.empty && old.focused.map(|(id, _)| id) == bp.focus.current {
+        let next = EmptyClearSelection::from_model(model).map(|_| Id::unique("bp-steam-lib-empty-clear-filters"))
+            .or_else(|| old.collection.as_ref().map(|key| collection_back_id(key, scope)));
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        if let Some(id) = next {
+            bp.focus.redirect_direction(id);
+            ui.ctx().request_repaint();
+        }
+    }
+    old.scope = scope;
+    old.empty = true;
+    old.geometry = None;
+    old.opened_detail = false;
+    old.revealing = None;
+    old.manual_owner = None;
+    ui.data_mut(|d| d.insert_temp(observation_key, old));
+}
+
+fn quiet_grid_refill(bp: &BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>) -> bool {
+    !bp.focus.moved && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
 }
 
 fn grid_focus_interactive(ui: &Ui, model: &LibraryModel, clip: Rect) -> bool {
@@ -4270,6 +4316,177 @@ fn library_grid_plan(
     plan
 }
 
+// Registration includes virtual focus/return targets. It is deliberately
+// broader than the set whose pixels can contribute to the current body.
+// Do not send an invisible card through the resident painter: an offscreen
+// empty/Pending probe would mark it Loading and refresh the shared art LRU.
+fn library_cover_paint_intersects(rect: Rect, clip: Rect, glow: f32, focused: bool,
+    reduced: bool, scale: f32, date_h: f32) -> bool
+{
+    if !rect.is_positive() || !rect.is_finite() || !clip.is_positive() { return false; }
+    let shown = primitives::sp_capsule_card_rect(rect, glow, reduced);
+    let s = primitives::sanitize_scale(scale);
+    // Include the actual resting 5+3 shadow, focus bloom/drop shadow and
+    // rounding fringe. Date/metric strips may remain visible after the art
+    // itself scrolls past the edge; retain those real paint contributions.
+    let shadow = if focused || glow > 0.01 { 64.0 * s } else { 8.0 * s };
+    let extent = shown.expand(shadow + 1.0)
+        .union(recent_date_strip_rect(shown, date_h * (shown.width() / rect.width())));
+    extent.intersect(clip).is_positive()
+}
+
+// This is only a short-lived bounded schedule, not a second texture cache.
+// Source lookup on the real visible paint path always remains authoritative.
+// No URI, private paths, decoded image or GPU handle is retained here.
+const LIBRARY_WARM_PER_FRAME: usize = 4;
+const LIBRARY_WARM_CANDIDATES: usize = 64;
+const LIBRARY_WARM_RECENT: usize = 96;
+#[derive(Clone, Default)]
+struct LibraryCoverWarm {
+    scope: Option<Id>,
+    frame: Option<u64>,
+    remaining: usize,
+    clock: Option<f64>,
+    recent: std::collections::VecDeque<(Id, f64)>,
+}
+impl LibraryCoverWarm {
+    fn bind(&mut self, scope: Id, frame: u64, now: f64) {
+        if self.scope != Some(scope) || self.frame.is_none_or(|old| frame < old || frame.saturating_sub(old) > 1)
+            || self.clock.is_some_and(|old| now < old) || !now.is_finite()
+        {
+            *self = Self { scope: Some(scope), ..Default::default() };
+        }
+        if self.frame != Some(frame) {
+            self.remaining = LIBRARY_WARM_PER_FRAME;
+            self.frame = Some(frame);
+        }
+        self.clock = Some(now);
+    }
+
+    fn reserve(&mut self, key: Id, now: f64) -> bool {
+        if self.remaining == 0 || !now.is_finite() { return false; }
+        if let Some(index) = self.recent.iter().position(|(k,_)| *k == key) {
+            let (_, next) = self.recent.remove(index).unwrap();
+            if now < next {
+                self.recent.push_back((key,next));
+                return false;
+            }
+        }
+        self.remaining -= 1;
+        if self.recent.len() >= LIBRARY_WARM_RECENT { self.recent.pop_front(); }
+        self.recent.push_back((key,now + 0.15));
+        true
+    }
+
+    fn finish(&mut self, key: Id, now: f64, loading: bool) {
+        if let Some((_,next)) = self.recent.iter_mut().find(|(k,_)| *k == key) {
+            // A pending resolver can be polled again soon. A completed miss
+            // or hit only throttles speculative rework, never visible lookup.
+            *next = now + if loading { 0.15 } else { 2.0 };
+        }
+    }
+}
+
+fn library_art_language() -> &'static str {
+    client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
+}
+
+fn library_warm_art_scope(scope: Option<LibraryGridFocusScope>, art: Option<gap15::PortraitArt<'_>>) -> Option<Id> {
+    let scope=scope?;
+    let (root,_,account)=art?;
+    if account==0 || !root.is_absolute() || model::steam_id_to_account(scope.parent.owner)!=account {
+        return None;
+    }
+    // Deliberately not tab, collection, focus ID or scroll origin: the same
+    // authenticated game in another group uses the same checked art route.
+    Some(Id::new(("library-art-owner",root,scope.parent.owner,account,scope.login,library_art_language())))
+}
+
+fn library_warm_bucket(app: AppId, px: Vec2) -> Id {
+    // Ask the real widget URL size policy, rather than reimplement its
+    // quantization. This string is only hashed, not fetched or stored.
+    let uri = w::sized_url(&art::capsule_for_locale(app,library_art_language(),true),px,true);
+    Id::new((app,uri))
+}
+
+fn library_cover_warm_key(ui: &Ui, in_game: bool) -> Id {
+    Id::unique(("library-cover-warm-schedule",ui.ctx().viewport_id(),in_game))
+}
+
+fn library_focus_art_slot(ui: &Ui, in_game: bool) -> Id {
+    Id::new(("steam-library-recent-focus-portraits",ui.ctx().viewport_id(),in_game))
+}
+
+fn library_warm_indices(plan: &LibraryGridPlan, top: f32, clip: Rect, height: f32,
+    strip: f32, stride: f32, shift: f32, focus: Option<usize>) -> Vec<usize>
+{
+    let range = |at| plan.registration_ranges(at,clip,height,strip,stride,None,None)[0].clone();
+    let mut result = Vec::new();
+    let mut add = |index| {
+        if result.len() < LIBRARY_WARM_CANDIDATES && !result.contains(&index) { result.push(index); }
+    };
+    if let Some(focus)=focus { add(focus); }
+    // Use the real clamped scroller destination when available; it wins over
+    // neighbours in the direction of travel even on a large RT/LT jump.
+    if shift.is_finite() && shift.abs() >= 0.5 {
+        let target=top+shift;
+        let start=plan.rows.partition_point(|&(_,y)| target+y+height+strip<=clip.top());
+        let end=plan.rows.partition_point(|&(_,y)| target+y<clip.bottom());
+        let incoming=plan.row_range(start.min(end),end);
+        if shift>0.0 {
+            for i in incoming.rev().take(LIBRARY_WARM_CANDIDATES) { add(i); }
+        } else {
+            for i in incoming.take(LIBRARY_WARM_CANDIDATES) { add(i); }
+        }
+    }
+    let near=range(top);
+    if shift>0.0 {
+        for i in near.rev().take(LIBRARY_WARM_CANDIDATES) { add(i); }
+    } else {
+        for i in near.take(LIBRARY_WARM_CANDIDATES) { add(i); }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prewarm_library_covers(ui: &Ui, in_game: bool, art_scope: Option<Id>, art: Option<gap15::PortraitArt<'_>>,
+    model: &LibraryModel, indices: impl IntoIterator<Item=usize>, card: impl Fn(usize)->Rect, clip: Rect,
+    painted: &std::collections::HashSet<AppId>, now: f64)
+{
+    let slot=library_cover_warm_key(ui,in_game);
+    let Some(scope)=art_scope.filter(|_| ui.is_visible() && ui.is_enabled() && !ui.ctx().will_discard()) else {
+        ui.data_mut(|d| d.remove::<LibraryCoverWarm>(slot));
+        return;
+    };
+    let frame=ui.ctx().cumulative_frame_nr();
+    let ppp=ui.pixels_per_point();
+    let mut remaining=ui.data_mut(|d| {
+        let warm=d.get_temp_mut_or_default::<LibraryCoverWarm>(slot);
+        warm.bind(scope,frame,now);
+        warm.remaining
+    });
+    for index in indices {
+        if remaining==0 {break;}
+        let Some(item)=model.games.get(index) else {continue;};
+        if item.app_id==0 || item.soundtrack || model::art::is_shortcut_app_id(item.app_id)
+            || painted.contains(&item.app_id) {continue;}
+        let rect=card(index);
+        if !rect.is_finite() || !rect.is_positive() || rect.intersect(clip).is_positive() {continue;}
+        let key=library_warm_bucket(item.app_id,rect.size()*ppp);
+        let admitted=ui.data_mut(|d|d.get_temp_mut_or_default::<LibraryCoverWarm>(slot).reserve(key,now));
+        if !admitted {continue;}
+        remaining-=1;
+        // Exactly the existing per-AppId custom/local/CDN portrait resolver,
+        // including its real source/density, permission and bounded worker.
+        // Unlike a virtual card paint, this does not mark resident Loading.
+        let lookup=gap15::prefetch_portrait_urls(ui,art,item.app_id,rect);
+        let urls:Vec<_>=lookup.urls.iter().map(String::as_str).collect();
+        let (status,_)=w::cover_texture_first_for_size(ui,rect.size(),&urls);
+        let loading=lookup.pending.is_pending() || matches!(status,w::CoverStatus::Loading);
+        ui.data_mut(|d|d.get_temp_mut_or_default::<LibraryCoverWarm>(slot).finish(key,now,loading));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule_grid(
     bp: &mut BigPicture,
@@ -4300,23 +4517,15 @@ fn draw_capsule_grid(
     }
     if model.games.is_empty() {
         let key = library_grid_cache_key(ui, bp.in_game());
-        ui.data_mut(|data| data.remove::<std::sync::Arc<LibraryGridCache>>(key));
+        let warm_key = library_cover_warm_key(ui,bp.in_game());
+        let focus_art_slot=library_focus_art_slot(ui,bp.in_game());
+        ui.data_mut(|data| {
+            data.remove::<std::sync::Arc<LibraryGridCache>>(key);
+            data.remove::<LibraryCoverWarm>(warm_key);
+            data.remove::<FocusArtCache>(focus_art_slot);
+        });
         if interactive {
-            ui.ctx().data_mut(|data| {
-                let keep = old.filter(|old| scope.is_some() && old.focused.is_some()
-                    && !model.loading_library && !model.offline_library_empty);
-                if let Some(mut old) = keep {
-                    old.scope = scope;
-                    old.empty = true;
-                    old.geometry = None;
-                    old.opened_detail = false;
-                    old.revealing = None;
-                    old.manual_owner = None;
-                    data.insert_temp(observation_key, old);
-                } else {
-                    data.remove::<LibraryGridFocusObservation>(observation_key);
-                }
-            });
+            observe_empty_grid(bp, ui, model, scope, observation_key, old);
         }
         // A typed collection can still show shortcuts after losing its last
         // Steam game. Keep its original layout without dropping the game anchor.
@@ -4401,9 +4610,7 @@ fn draw_capsule_grid(
     // The host can still hold the original ID when an empty body has no
     // controls. Treat that case as a return too: the empty frame may have
     // reset the page scroller, even if the ID and row have not moved.
-    let resumed = if interactive && !bp.focus.moved && !pointer_gesture
-        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
-    {
+    let resumed = if interactive && quiet_grid_refill(bp, ui, input) {
         old.as_ref().and_then(|old| plan.resume_after_empty(old, bp.focus.current, bp.focus.by_pointer))
     } else {
         None
@@ -4572,6 +4779,30 @@ fn draw_capsule_grid(
         }
     }
 
+    let paint_clip=clip.intersect(input.view).intersect(ui.clip_rect());
+    let paint_date_h=date_h.max(measured.map_or(0.0,|unit|45.0*unit));
+    // Preserve the virtual hit graph (including the previous manual focus)
+    // while retiring only genuinely invisible paint and resident accesses.
+    visible_cells.retain(|(index,rect,hit)| {
+        let has_date=metric_mode.is_some() || timestamp(*index).is_some();
+        let paints=library_cover_paint_intersects(*rect,paint_clip,hit.glow,hit.focused,reduced_motion,
+            s,if has_date {paint_date_h}else{0.0});
+        if !paints && hit.focused {
+            bp.focus.hide_ring();
+            bp.bg_want=Some(model.games[*index].app_id);
+        }
+        paints
+    });
+    let art_scope=library_warm_art_scope(scope,input.game_art)
+        .filter(|_| interactive && !ui.ctx().will_discard());
+    let focus_art_slot=library_focus_art_slot(ui,bp.in_game());
+    // Retire old decoded-material receipts even on a frame with no measured
+    // focused cover. A same-account re-login is a different source owner.
+    ui.data_mut(|d| {
+        if let Some(owner)=art_scope {
+            d.get_temp_mut_or_default::<FocusArtCache>(focus_art_slot).bind(owner);
+        } else { d.remove::<FocusArtCache>(focus_art_slot); }
+    });
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     // Steam (including compact/fallback layouts) always submits one sharp
     // body under the dialog. Spatially offset capsule copies must never stand
@@ -4590,16 +4821,16 @@ fn draw_capsule_grid(
     // Draw the focused portrait's material behind all cards. At most one
     // private cache job is outstanding; missing/unsafe assets keep old paint.
     let mut focused_portrait = None;
-    let material = measured.zip(focused).and_then(|(unit, (_, index))| {
+    let material = measured.zip(paint_focus.and_then(|id|plan.index_of(id))).and_then(|(unit,index)| {
         let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
         let resting = entry.1;
-        if !resting.intersects(clip) { return None; }
+        if !resting.intersect(paint_clip).is_positive() { return None; }
         let game = &model.games[index];
         let art = input.game_art?;
         // The focused fallback and its material use the same frame-local
         // resolver result, including Loading/Failed and the exact base size.
         let lookup = gap15::portrait_art(ui, Some(art), game.app_id, resting);
-        let textures = recent_focus_textures(ui, art, game.app_id, resting, &lookup);
+        let textures = art_scope.and_then(|owner| recent_focus_textures(ui,art,owner,focus_art_slot,game.app_id,resting,&lookup));
         focused_portrait = Some((index, lookup));
         let (capsule, glow) = textures?;
         let owner = Id::unique((art.2, bp.page_since.to_bits(), model.active_tab, game.app_id, glow.id()));
@@ -4673,7 +4904,8 @@ fn draw_capsule_grid(
         };
         let spread = backdrop.for_card(resting, clip);
         let ppp = ui.pixels_per_point();
-        let settled = input.reduced_motion || input.now - bp.focus.changed_at >= 0.55;
+        let settled = input.reduced_motion || (focused.map(|(id,_)|id)==paint_focus
+            && input.now - bp.focus.changed_at >= 0.55);
         let projection = measured.filter(|_| spread == 0.0 && settled)
             .map(|unit| recent_focus_projection(resting, unit, input.reduced_motion, ppp));
         let ordinary_steam = bp.is_steam_skin() && matches!(model.active_tab,
@@ -4762,6 +4994,21 @@ fn draw_capsule_grid(
             bp.focus.hide_ring();
         }
         bp.bg_want = Some(item.app_id);
+    }
+
+    // Actual visible painting owns the loader first. Afterwards reserve at
+    // most four speculative current-app requests for the impending viewport.
+    // The schedule doesn't touch the resident LRU or hold texture handles.
+    if let Some(owner)=art_scope.filter(|_|action.is_none() && !model.search_open && paint_clip.is_positive()) {
+        let shift = {let sc=bp.scroller("page");sc.pos-sc.target};
+        let pending=library_warm_indices(&plan,top,paint_clip,card_size.y,date_h,row_h,shift,
+            paint_focus.and_then(|id|plan.index_of(id)));
+        let painted:std::collections::HashSet<_>=visible_cells.iter().map(|(i,_,_)|model.games[*i].app_id).collect();
+        prewarm_library_covers(ui,bp.in_game(),Some(owner),
+            input.game_art,model,pending,&card,paint_clip,&painted,input.now);
+    } else {
+        let key=library_cover_warm_key(ui,bp.in_game());
+        ui.data_mut(|d|d.remove::<LibraryCoverWarm>(key));
     }
 
     // Slight viewport-edge attenuation follows the clipped shelf, not each card or the pinned controls.
@@ -5046,6 +5293,8 @@ fn paint_ready_library_glow(
 fn recent_focus_textures(
     ui: &Ui,
     art: gap15::PortraitArt<'_>,
+    owner_key: Id,
+    slot: Id,
     app: AppId,
     rect: Rect,
     lookup: &gap15::CardArtLookup,
@@ -5062,7 +5311,6 @@ fn recent_focus_textures(
         else { return None; };
     if image.size[0] >= image.size[1] || image.pixels.len() > 4_000_000 { return None; }
 
-    let owner_key = Id::new((root, owner));
     let dim = rect.size() * ctx.pixels_per_point();
     if !dim.x.is_finite() || !dim.y.is_finite() || dim.x < 1.0 || dim.y < 1.0
         || dim.x > 8192.0 || dim.y > 8192.0 || image.pixels.len() > 1_250_000
@@ -5074,7 +5322,6 @@ fn recent_focus_textures(
     // the destination rect. Reuse only the identical decoded Arc and URI
     // within the same owner/app; its pending job keeps its original size key.
     let source_key = Id::new((owner_key, app, uri));
-    let slot = Id::new("steam-library-recent-focus-portraits");
     let source = Arc::downgrade(&image);
     let cached = ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_insert_with(slot, FocusArtCache::default);
@@ -5116,11 +5363,12 @@ fn recent_focus_textures(
             ctx.load_texture("library-focus-glow", glow, egui::TextureOptions::LINEAR),
         ));
         ctx.data_mut(|d| {
-            let cache = d.get_temp_mut_or_insert_with(slot, FocusArtCache::default);
-            if cache.owner == Some(owner_key)
+            if let Some(mut cache)=d.get_temp::<FocusArtCache>(slot)
+                && cache.owner == Some(owner_key)
                 && let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key && entry.source.ptr_eq(&source))
             {
                 entry.handles = painted;
+                d.insert_temp(slot,cache);
             }
         });
         drop(permit);
@@ -5402,6 +5650,7 @@ fn draw_collection_breadcrumb(
     clip: Rect,
     back_id: Id,
     name: &str,
+    activation: &mut LibraryCardActivation,
     count: usize,
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
@@ -5410,6 +5659,7 @@ fn draw_collection_breadcrumb(
     let back_w = (paint::text_width(ui.painter(), back_label, w::font_semibold(14.0 * s)) + 52.0 * s)
         .max(96.0 * s).min(width);
     let back_rect = Rect::from_min_size(pos2(left, top), vec2(back_w, row_h));
+    let previous_focus = (bp.focus.current, bp.focus.by_pointer);
     let hit = primitives::sp_button(
         ui,
         &mut bp.focus,
@@ -5442,8 +5692,16 @@ fn draw_collection_breadcrumb(
     paint::line(&painter, pos2(count_x, title_y), Align2::LEFT_CENTER,
         &counter, font, SpPalette::HIGH_EMPHASIS, count_w);
 
-    let action = (hit.activated && !bp.focus.moved && super::super::recording_full_rect(back_rect, clip))
-        .then_some(LibraryAction::ExitCollection);
+    // Back keeps its logical identity, but a press from an empty section
+    // must not exit a refilled collection (or vice versa) before the grid
+    // gets a chance to restore the member that owned focus.
+    let settled = activation.allow(bp, ui, back_id.with(count == 0), back_rect, clip, &hit);
+    let action = (settled && !bp.focus.moved).then_some(LibraryAction::ExitCollection);
+    if !settled && hit.response.as_ref().is_some_and(|r| r.clicked()) && previous_focus.0 != Some(back_id) {
+        bp.focus.current = previous_focus.0;
+        bp.focus.by_pointer = previous_focus.1;
+        ui.ctx().request_repaint();
+    }
     let bottom = if on_same_row { back_rect.bottom() } else { title_y + row_h * 0.5 };
     (bottom + 16.0 * s, action)
 }
@@ -8295,6 +8553,79 @@ mod tests {
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(frame(&mut bp, &model, false), None);
         assert_eq!(frame(&mut bp, &model, true), Some(LibraryAction::OpenGame(picked.app_id)));
+    }
+
+    #[test]
+    fn w52_dynamic_sections_last_row_clear_back_and_refill_require_fresh_input() {
+        use egui::{Event, Modifiers, PointerButton};
+        let theme = Theme::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let state = w41_fixture_identity();
+        for filtered in [false, true] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut full = sample_model(LibraryTab::Collections);
+            let collection = CollectionKey::AccountDynamic {owner: 7, id: "fictional-orchard".into()};
+            full.drilled_collection = Some((collection.clone(), "Fictional Orchard".into()));
+            full.active_filter_count = usize::from(filtered);
+            full.games.truncate(1);
+            let game = &mut full.games[0];
+            game.app_id = 9_000_123;
+            game.title = "Fictional Apricot".into();
+            game.focus_id = Id::unique(("w52-orchard", game.app_id));
+            let target = game.focus_id;
+            let mut empty = full.clone();
+            empty.games.clear();
+            let mut input = base_draw_input(view, &theme);
+            input.family_state = Some(&state);
+            let back = collection_back_id(&collection, library_grid_focus_scope(&input, &full));
+            let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+            let control = if filtered {clear} else {back};
+            let frame = |bp: &mut BigPicture, m: &LibraryModel, press: bool, events: Vec<Event>| {
+                let mut action = None;
+                ctx.run_ui(egui::RawInput {screen_rect: Some(view), focused: true, events,
+                    ..Default::default()}, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.preferred = None;
+                    bp.focus.begin(ui, None, press);
+                    // Include the real breadcrumb ahead of the body, as in draw().
+                    // A body-only harness cannot detect a stale A exiting here.
+                    let mut g = LibraryCardActivation::begin(bp, ui, &input, m, "collection-back", false);
+                    let (top, crumb) = draw_collection_breadcrumb(bp, ui, 24.0, 20.0,
+                        1200.0, view, back, "Fictional Orchard", &mut g, m.games.len(), 1.0);
+                    g.finish(ui);
+                    let metrics = compute_library_grid_metrics(view, 1.0);
+                    let (_, grid) = draw_capsule_grid(bp, ui, 24.0, top, 1200.0, view, &input, &metrics, m, 1.0);
+                    action = crumb.or(grid);
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, LibraryTab::Collections.id());
+                }).textures_delta.clear();
+                action
+            };
+            bp.focus.current = Some(target);
+            assert_eq!(frame(&mut bp, &full, false, vec![]), None);
+            assert_eq!(frame(&mut bp, &empty, true, vec![]), None);
+            assert_eq!(bp.focus.current, Some(control));
+            assert_eq!(frame(&mut bp, &empty, false, vec![]), None);
+            assert_eq!(frame(&mut bp, &empty, true, vec![]),
+                Some(if filtered {LibraryAction::ClearFilters} else {LibraryAction::ExitCollection}));
+            assert_eq!(frame(&mut bp, &full, true, vec![]), None, "refill must not exit/open");
+            assert_eq!(bp.focus.current, Some(target));
+            assert_eq!(frame(&mut bp, &full, true, vec![]), Some(LibraryAction::OpenGame(9_000_123)));
+
+            // Last row disappears while Back is held. Its stable logical ID
+            // and geometry cannot certify a release from the other section.
+            bp.focus.current = Some(back);
+            frame(&mut bp, &full, false, vec![]);
+            let pos = bp.focus.focused().unwrap().0.center();
+            let edge = |pressed| Event::PointerButton {pos, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE};
+            frame(&mut bp, &full, false, vec![Event::PointerMoved(pos)]);
+            assert_eq!(frame(&mut bp, &full, false, vec![edge(true)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(true)]), None);
+            assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), Some(LibraryAction::ExitCollection));
+        }
     }
 
     #[test]
@@ -11205,6 +11536,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_library_cover_work_is_viewport_bounded_when_paging_a_thousand_games() {
+        let mut model=sample_model(LibraryTab::AllGames);
+        let fixture=model.games[0].clone();
+        model.games=(0..1000).map(|i| LibraryCapsuleItem {
+            app_id:i as AppId+100_001, focus_id:Id::new(("synthetic-cover",i)),..fixture.clone()
+        }).collect();
+        let cols=6;
+        let width=100.0;
+        let height=160.0;
+        let stride=190.0;
+        let strip=20.0;
+        let clip=Rect::from_min_size(Pos2::ZERO,vec2(660.0,550.0));
+        let plan=LibraryGridPlan::build(&model,cols,stride,None,false,None,None);
+        let mut warm=LibraryCoverWarm::default();
+        let mut old_draws=0;
+        let mut new_draws=0;
+        let mut warm_work=0;
+        // A long forward visit, then return to the same current source in
+        // reverse; frame clock advances, all ids/geometry are synthetic.
+        for (frame,page) in (0..20).chain((0..20).rev()).enumerate() {
+            let top=-(page as f32*3.0)*stride-30.0;
+            let rect=|i:usize|Rect::from_min_size(pos2((i%cols)as f32*110.0,top+(i/cols)as f32*stride),vec2(width,height));
+            let near=sparse_library_indices(plan.registration_ranges(top,clip,height,strip,stride,None,None))
+                .filter(|&i| {
+                    let r=rect(i); r.bottom()+strip+stride>clip.top() && r.top()-stride<clip.bottom()
+                }).collect::<Vec<_>>();
+            old_draws+=near.len();
+            let keep=near.iter().copied().filter(|&i|
+                library_cover_paint_intersects(rect(i),clip,0.0,false,false,1.0,strip)).collect::<Vec<_>>();
+            // No actually clipped cover or date-band image has been removed.
+            assert!(near.iter().all(|&i| !recent_tile_target(rect(i),strip,true).intersect(clip).is_positive()
+                || keep.contains(&i)));
+            new_draws+=keep.len();
+            let focus=Some((page as usize*3+1)*cols);
+            let shift=if frame<20 {-3.0*stride}else{3.0*stride};
+            let indices=library_warm_indices(&plan,top,clip,height,strip,stride,shift,focus);
+            assert_eq!(indices.first().copied(),focus);
+            assert!(indices.len()<=LIBRARY_WARM_CANDIDATES);
+            assert_eq!(indices.iter().copied().collect::<std::collections::HashSet<_>>().len(),indices.len());
+            warm.bind(Id::new("same-fixture-owner"),frame as u64,frame as f64*0.016);
+            let mut count=0;
+            for i in indices {
+                if keep.contains(&i) || rect(i).intersect(clip).is_positive(){continue;}
+                if warm.reserve(Id::new(model.games[i].app_id),frame as f64*0.016) {
+                    count+=1;
+                    warm.finish(Id::new(model.games[i].app_id),frame as f64*0.016,false);
+                }
+            }
+            assert!(count<=LIBRARY_WARM_PER_FRAME);
+            assert!(warm.recent.len()<=LIBRARY_WARM_RECENT);
+            warm_work+=count;
+        }
+        assert!(new_draws<old_draws, "virtual draw work {old_draws} -> {new_draws}");
+        assert!(new_draws+warm_work<old_draws, "total actual paint + speculative scheduling {old_draws} -> {}",
+            new_draws+warm_work);
+    }
+
+    #[test]
+    fn w52_library_cover_warm_dedup_reuses_group_app_but_ordinary_paint_is_independent() {
+        let mut warm=LibraryCoverWarm::default();
+        let scope=Id::new(("owner",7,9,"english"));
+        let next_scope=Id::new(("owner",7,10,"english"));
+        let app=123_001;
+        let a=library_warm_bucket(app,vec2(280.0,420.0));
+        let same=library_warm_bucket(app,vec2(281.0,421.0));
+        assert_eq!(a,same,"same actual sized URI bucket");
+        assert_ne!(a,library_warm_bucket(app+1,vec2(281.0,421.0)));
+        assert_ne!(a,library_warm_bucket(app,vec2(900.0,1350.0)));
+        warm.bind(scope,1,0.0);
+        assert!(warm.reserve(a,0.0));
+        warm.finish(a,0.0,false);
+        // Another group or second UI pass cannot consume this work budget
+        // again for the same game; visual lookup does not consult this book.
+        warm.bind(scope,1,0.0);
+        assert!(!warm.reserve(same,0.0));
+        for i in 0..3 {assert!(warm.reserve(Id::new(("other",i)),0.0));}
+        assert!(!warm.reserve(Id::new("fifth"),0.0));
+        warm.bind(scope,2,0.02);
+        assert!(!warm.reserve(same,0.02));
+        warm.bind(next_scope,3,0.04);
+        assert!(warm.reserve(a,0.04),"new login cannot borrow old scheduling proof");
+        warm.finish(a,0.04,true);
+        warm.bind(next_scope,4,0.10);
+        assert!(!warm.reserve(a,0.10));
+        warm.bind(next_scope,5,0.20);
+        assert!(warm.reserve(a,0.20),"pending may retry only after cooldown");
+        warm.bind(next_scope,7,0.23);
+        assert!(warm.reserve(a,0.23),"skipped Library visit retires the old schedule");
+        let clip=Rect::from_min_size(Pos2::ZERO,vec2(100.0,100.0));
+        let visible=Rect::from_min_size(pos2(0.0,0.0),vec2(100.0,150.0));
+        assert!(library_cover_paint_intersects(visible,clip,1.0,true,false,1.0,20.0));
+        assert!(!library_cover_paint_intersects(visible.translate(vec2(0.0,-400.0)),clip,0.0,false,false,1.0,20.0));
+        assert!(library_cover_paint_intersects(visible.translate(vec2(0.0,-160.0)),clip,0.0,false,false,1.0,20.0),
+            "date-only edge remains visible");
     }
 
     #[test]

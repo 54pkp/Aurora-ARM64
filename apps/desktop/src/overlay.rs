@@ -7211,6 +7211,145 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     });
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordingHud {
+    Starting,
+    Manual { elapsed: Option<u64> },
+    Replay { retained_ms: u64 },
+    Stopping,
+    Unavailable,
+}
+
+impl RecordingHud {
+    pub(crate) fn for_source(
+        expected: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        observed: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        now_secs: u64,
+        read: impl FnOnce(&crate::bigpicture::system::recording::RecordingScope)
+            -> Option<crate::bigpicture::system::recording::RecordingCapabilityReadback>,
+    ) -> Option<Self> {
+        let expected = expected.filter(|scope| scope.valid() && Some(*scope) == observed)?;
+        Self::from_readback(read(expected)?, now_secs)
+    }
+
+    // An ordinary drawer stops the live stream. Its already-issued, unspent
+    // sealed tail can still describe retained time, never a running recorder.
+    pub(crate) fn from_seal(
+        expected: &crate::bigpicture::system::recording::RecordingScope,
+        unspent: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        covered: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        read_ms: impl FnOnce(&crate::bigpicture::system::recording::RecordingScope) -> Option<u64>,
+    ) -> Option<Self> {
+        if !expected.valid() || unspent != Some(expected) || covered != Some(expected) { return None; }
+        let ms = read_ms(expected).filter(|ms| *ms > 0)?;
+        Some(Self::Replay {
+            retained_ms: ms.min(u64::from(crate::bigpicture::system::recording::DEFAULT_CLIP_DURATION_SECS) * 1000),
+        })
+    }
+
+    // Only the closed contiguous window from the current output is a replay
+    // length. The capture start clock belongs to manual elapsed time, not it.
+    pub(crate) fn from_readback(
+        read: crate::bigpicture::system::recording::RecordingCapabilityReadback,
+        now_secs: u64,
+    ) -> Option<Self> {
+        use crate::bigpicture::system::recording::{DEFAULT_CLIP_DURATION_SECS, RecordingReadbackPhase as Phase};
+        match (read.phase, read.sealed_replay_ms) {
+            (Phase::Starting, _) => Some(Self::Starting),
+            (Phase::Healthy { .. }, Some(ms)) => Some(Self::Replay {
+                retained_ms: ms.min(u64::from(DEFAULT_CLIP_DURATION_SECS) * 1000),
+            }),
+            (Phase::Healthy { started_unix_secs }, None) => Some(Self::Manual {
+                elapsed: now_secs.checked_sub(started_unix_secs),
+            }),
+            (Phase::Stopping, _) => Some(Self::Stopping),
+            (Phase::Failed { .. }, _) => Some(Self::Unavailable),
+            (Phase::Idle, _) => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Starting => t!("Waiting for the approved game stream").to_owned(),
+            Self::Manual { elapsed: Some(s) } =>
+                format!("{} {:02}:{:02}", t!("Recording active"), s / 60, s % 60),
+            Self::Manual { elapsed: None } => t!("Recording active").to_owned(),
+            Self::Replay { retained_ms } => {
+                let time = crate::bigpicture::system::recording::format_duration_secs((retained_ms / 1000) as u32);
+                let fraction = retained_ms % 1000;
+                if fraction == 0 { format!("{}: {time}", t!("Current retained replay")) }
+                else { format!("{}: {time}.{fraction:03}", t!("Current retained replay")) }
+            }
+            Self::Stopping => t!("Recording is busy").to_owned(),
+            Self::Unavailable => t!("Unavailable").to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_hud_source_tests {
+    use super::RecordingHud as Hud;
+    use crate::bigpicture::system::recording::{RecordingCapabilityReadback as Read,
+        RecordingReadbackPhase as Phase, RecordingScope as Scope};
+
+    fn scope() -> Scope { Scope { account: 1, app_id: 2, session: 3, output: "fixture-A".into() } }
+    fn frame(t: u64, phase: Phase, sealed: Option<u64>) -> Option<Hud> {
+        let root = scope();
+        Hud::for_source(Some(&root), Some(&root), t, |_| Some(Read { phase, sealed_replay_ms: sealed }))
+    }
+
+    #[test]
+    fn w52_replay_hud_frames_use_closed_ms_not_launch_time() {
+        assert_eq!(frame(100, Phase::Starting, Some(30_000)), Some(Hud::Starting));
+        let healthy = Phase::Healthy { started_unix_secs: 100 };
+        for (wall, ms, expected) in [(101, 0, 0), (140, 1, 1), (125, 9_951, 9_951),
+            (160, 29_999, 29_999), (300, 30_000, 30_000), (700, 49_000, 30_000)] {
+            assert_eq!(frame(wall, healthy, Some(ms)), Some(Hud::Replay { retained_ms: expected }));
+        }
+        assert_eq!(frame(125, healthy, None), Some(Hud::Manual { elapsed: Some(25) }));
+        assert_eq!(frame(99, healthy, None), Some(Hud::Manual { elapsed: None }));
+        assert_eq!(frame(171, Phase::Stopping, Some(29_999)), Some(Hud::Stopping));
+        assert_eq!(frame(172, Phase::Failed { reason: "fixture interrupted" }, Some(29_999)), Some(Hud::Unavailable));
+        assert_eq!(frame(173, Phase::Idle, Some(29_999)), None);
+    }
+
+    #[test]
+    fn w52_replay_hud_ordinary_cover_never_extends_an_expiring_or_spent_tail() {
+        let original = scope();
+        let other = Scope { output: "fixture-B".into(), ..scope() };
+        for t in [19_999, 20_000, 20_001] {
+            let live_ticket = (t < 20_000).then_some(&original);
+            let value = Hud::from_seal(&original, live_ticket, Some(&original), |_| Some(9_951));
+            assert_eq!(value, (t < 20_000).then_some(Hud::Replay { retained_ms: 9_951 }));
+        }
+        for (ticket, manager) in [(None, Some(&original)), (Some(&original), None),
+            (Some(&other), Some(&original)), (Some(&original), Some(&other))] {
+            assert_eq!(Hud::from_seal(&original, ticket, manager, |_| panic!("old/consumed")), None);
+        }
+        for ms in [None, Some(0)] {
+            assert_eq!(Hud::from_seal(&original, Some(&original), Some(&original), |_| ms), None);
+        }
+    }
+
+    #[test]
+    fn w52_replay_hud_switch_retires_prior_output_before_probe() {
+        let old = scope();
+        for new in [Scope { output: "fixture-B".into(), ..old.clone() },
+            Scope { session: 4, ..old.clone() }, Scope { app_id: 4, ..old.clone() },
+            Scope { account: 4, ..old.clone() }] {
+            assert_eq!(Hud::for_source(Some(&old), Some(&new), 5, |_| panic!("read stale source")), None);
+            assert_eq!(Hud::for_source(Some(&new), Some(&new), 5, |_| None), None);
+            assert_eq!(Hud::for_source(Some(&new), Some(&new), 6, |_| Some(Read {
+                phase: Phase::Starting, sealed_replay_ms: Some(29_999) })), Some(Hud::Starting));
+        }
+        assert_eq!(Hud::for_source(Some(&old), None, 7, |_| panic!("missing source")), None);
+        assert_eq!(Hud::for_source(None, Some(&old), 8, |_| panic!("unbound source")), None);
+        let invalid = Scope { output: String::new(), ..old };
+        assert_eq!(Hud::for_source(Some(&invalid), Some(&invalid), 9, |_| panic!("invalid")), None);
+    }
+}
+
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
     if !active || !app.overlay.recording_toolbar_open { return; }
     let bg = if steam_skin {
@@ -7246,6 +7385,10 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
                             app.overlay.recording_toolbar_open = false;
                         }
                     });
+                    let game = app.overlay.ingame.as_ref().map(|session| session.conn.app_id);
+                    if let Some(status) = crate::bigpicture::recording_game_hud(app, &app.bigpicture, game) {
+                        ui.label(status.label());
+                    }
                 });
         });
 }

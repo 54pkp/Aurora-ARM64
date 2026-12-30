@@ -713,12 +713,15 @@ impl RunningNotesEditor {
 enum CaptureChoice { Manual, Background, Stop, Replay }
 
 impl CaptureChoice {
-    fn label(self) -> &'static str {
+    fn label(self, replay_ms: Option<u64>) -> String {
         match self {
-            Self::Manual => t!("Start recording"),
-            Self::Background => t!("Start background recording"),
-            Self::Stop => t!("Stop recording"),
-            Self::Replay => t!("Save last 30 seconds"),
+            Self::Manual => t!("Start recording").to_owned(),
+            Self::Background => t!("Start background recording").to_owned(),
+            Self::Stop => t!("Stop recording").to_owned(),
+            Self::Replay => match replay_ms {
+                Some(ms) => t!("Save last {seconds}s", seconds = format!("{}.{:03}", ms / 1000, ms % 1000)).to_owned(),
+                None => t!("Save recording").to_owned(),
+            },
         }
     }
 }
@@ -728,7 +731,7 @@ struct RunningRecorder {
     identity: Option<(SteamId, AppId, u64)>,
     review: Option<(super::system::recording::RecordingScope, CaptureChoice, u64, f64)>,
     pending: Option<(super::system::recording::RecordingScope, u64)>,
-    notice: Option<(super::system::recording::RecordingScope, &'static str)>,
+    notice: Option<(super::system::recording::RecordingScope, String, std::time::Instant)>,
     button: usize,
 }
 
@@ -751,12 +754,15 @@ impl RunningRecorder {
                 ui.label(t!("Unavailable")); close = ui.button(t!("Back")).clicked() || press;
                 return;
             };
-            let scope = manager.running_scope().filter(|s| s.account == identity.0 && s.app_id == id);
+            let scope = manager.running_scope().filter(|s| super::recording_scope_identity(s) == identity);
             if !active || self.review.as_ref().is_some_and(|(shown, _, _, deadline)| {
                 scope.as_ref() != Some(shown) || !now.is_finite() || now >= *deadline
             }) { self.review = None; self.button = 0; }
             if self.pending.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.pending = None; }
-            if self.notice.as_ref().is_some_and(|(s, _)| Some(s) != scope.as_ref()) { self.notice = None; }
+            let clock = std::time::Instant::now();
+            if self.notice.as_ref().is_some_and(|(s, _, end)| Some(s) != scope.as_ref() || clock >= *end) {
+                self.notice = None;
+            }
             let Some(scope) = scope else {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 ui.label(crate::odin_sway::recording_scope::unavailable_reason());
@@ -768,9 +774,23 @@ impl RunningRecorder {
             if let Some((key, job)) = self.pending.as_ref()
                 && let Some(receipt) = manager.save_receipt(key, *job)
             {
-                self.notice = Some((scope.clone(), if receipt.result.is_ok() { t!("Saved") } else { t!("Unable to save changes") }));
+                let verified = app.verified_hud_replay_ms(key, *job)
+                    .filter(|ms| receipt.duration_ms == Some(*ms));
+                let msg = match super::recording_terminal_outcome(&receipt.result, verified) {
+                    Ok(ms) => format!("{}: {} ms", t!("Clip saved"), ms),
+                    Err(reason) => reason.message().to_owned(),
+                };
+                self.notice = Some((scope.clone(), msg, clock + std::time::Duration::from_secs(5)));
                 self.pending = None;
             }
+            let hud = (app.recording_ui.matches_session(identity.0, app.state.launch_epoch, Some(identity))
+                && app.recording_ui.target(Some(identity)) == Some(&scope))
+                .then(|| manager.scope_capability_readback(&scope)).flatten()
+                .and_then(|read| crate::overlay::RecordingHud::from_readback(read, recording::now_unix_secs()));
+            let replay_ms = match hud {
+                Some(crate::overlay::RecordingHud::Replay { retained_ms }) if retained_ms > 0 => Some(retained_ms),
+                _ => None,
+            };
             let state = manager.state_for_scope(&scope);
             let recording = manager.active_scope().as_ref() == Some(&scope) && matches!(state, RecordingState::Recording { .. });
             let saving = self.pending.is_some() || matches!(state, RecordingState::Saving);
@@ -781,14 +801,14 @@ impl RunningRecorder {
                 CaptureChoice::Manual => idle && ready && mode == RecordingMode::Manual,
                 CaptureChoice::Background => idle && ready && mode == RecordingMode::Background,
                 CaptureChoice::Stop => recording && !saving,
-                CaptureChoice::Replay => recording && !saving && mode == RecordingMode::Background,
+                CaptureChoice::Replay => recording && !saving && mode == RecordingMode::Background && replay_ms.is_some(),
             };
             if self.review.as_ref().is_some_and(|(_, op, _, _)| !allowed(*op)) { self.review = None; self.button = 0; }
             if saving { ui.label(t!("Saving")); }
-            else if recording { ui.label(t!("Recording active")); }
-            if let Some((_, msg)) = &self.notice { ui.label(*msg); }
+            else if let Some(status) = hud { ui.label(status.label()); }
+            if let Some((_, msg, _)) = &self.notice { ui.label(msg.as_str()); }
             if let Some((shown, op, opened, deadline)) = self.review.clone() {
-                ui.label(op.label());
+                ui.label(op.label(replay_ms));
                 if dir.is_some() { self.button = 1 - self.button.min(1); }
                 let cancel = ui.selectable_label(self.button == 0, t!("Cancel")).clicked() || (press && self.button == 0);
                 let confirm = ui.selectable_label(self.button == 1, t!("Confirm")).clicked() || (press && self.button == 1);
@@ -808,9 +828,9 @@ impl RunningRecorder {
                     match response {
                         Ok(admission) => {
                             self.pending = admission.map(|a| (a.scope, a.job_id));
-                            self.notice = Some((scope, t!("Requested")));
+                            self.notice = Some((scope, t!("Requested").to_owned(), clock + std::time::Duration::from_secs(5)));
                         }
-                        Err(reason) => self.notice = Some((scope, reason)),
+                        Err(reason) => self.notice = Some((scope, reason.to_owned(), clock + std::time::Duration::from_secs(5))),
                     }
                 }
             } else {
@@ -819,7 +839,7 @@ impl RunningRecorder {
                 let n = ops.len() + 1;
                 if let Some(d) = dir { self.button = if matches!(d, Dir::Left | Dir::Up) { (self.button + n - 1) % n } else { (self.button + 1) % n }; }
                 for (i, op) in ops.into_iter().enumerate() {
-                    let click = ui.add_enabled_ui(allowed(op), |ui| ui.selectable_label(self.button == i, op.label()).clicked()).inner;
+                    let click = ui.add_enabled_ui(allowed(op), |ui| ui.selectable_label(self.button == i, op.label(replay_ms)).clicked()).inner;
                     if active && allowed(op) && (click || (press && self.button == i)) {
                         self.review = Some((scope.clone(), op, frame, now + 15.0));
                         self.button = 0; break;

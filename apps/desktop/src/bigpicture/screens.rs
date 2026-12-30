@@ -19210,6 +19210,35 @@ fn re5_paused_transfer(d: &model::DownloadStatus) -> bool {
     d.paused && d.error.is_none() && matches!(d.phase, Preparing | Checking | Downloading)
 }
 
+// Checking's network counter may still describe the preceding repair. A hold
+// masks the activity, so recover the underlying local stage only from this
+// same worker frame's raw status and matching admitted counters. This is
+// display-only: it cannot turn verify into a resumable download.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn queue_phase_sample(
+    id: AppId, mut sample: client::download::TransferReadback, raw: Option<&model::DownloadStatus>,
+) -> (client::download::TransferReadback, Option<model::DownloadPhase>) {
+    use client::download::{TransferActivity as Activity, TransferAmount};
+    use model::DownloadPhase as Phase;
+    let local = match sample.phase {
+        Activity::Checking => Some(Phase::Checking),
+        Activity::LocalVerify => Some(Phase::Verifying),
+        Activity::Paused(reason) => raw.filter(|d| id != 0 && d.app_id == id && d.error.is_none()
+            && matches!(d.phase, Phase::Checking | Phase::Verifying)).and_then(|d| {
+                let held = client::download::transfer_readback(d, true, Some(reason));
+                (held.network == sample.network && held.disk == sample.disk).then_some(d.phase)
+            }),
+        _ => None,
+    };
+    if local.is_some() {
+        sample.network = TransferAmount { done: 0, total: None };
+        sample.network_bps = 0;
+        sample.eta_seconds = None;
+        if matches!(sample.phase, Activity::Paused(_)) { sample.disk_bps = 0; }
+    }
+    (sample, local)
+}
+
 // Project only the signed typed sample. Unknown totals stay absent (0 is the
 // legacy display adapter's sentinel, never a measured zero-denominator).
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -19229,6 +19258,16 @@ fn project_native_transfer(id: AppId, m: client::download::TransferReadback) -> 
         downloaded: m.network.done, download_total: m.network.total.unwrap_or(0),
         disk_done: m.disk.done, disk_total: m.disk.total.unwrap_or(0),
         speed:m.network_bps, disk_speed:m.disk_bps, reused:m.reused_bytes, ..Default::default() })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_queue_worker(
+    id: AppId, sample: client::download::TransferReadback, raw: Option<&model::DownloadStatus>,
+) -> Option<model::DownloadStatus> {
+    let (sample, local) = queue_phase_sample(id, sample, raw);
+    let mut shown = project_native_transfer(id, sample)?;
+    if let Some(phase) = local { shown.phase = phase; }
+    Some(shown)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19701,7 +19740,7 @@ fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
 }
 
 fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
-    (re5_paused_transfer(d) && d.shown().1 != 0)
+    (re5_paused_transfer(d) && d.phase != model::DownloadPhase::Checking && d.shown().1 != 0)
         .then(|| (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
@@ -19821,6 +19860,20 @@ fn re5_storage_pause_notice(
         .then_some(Re5StoragePauseNotice { rect, galley, progress_band: None, extra_height })
 }
 
+// Action authority stays with the caller's live lease. An independent
+// integrity check has its own cancellation ticket, never a transfer toggle.
+fn re5_worker_toggle(d: &model::DownloadStatus, permitted: bool) -> Option<(Re5DownloadAction, String)> {
+    use model::DownloadPhase::{Preparing, Checking, Downloading};
+    if !permitted || d.error.is_some() || !matches!(d.phase, Preparing | Checking | Downloading) { return None; }
+    Some(if d.paused {
+        (Re5DownloadAction::Resume(d.app_id), if d.phase == Checking { t!("Resume").to_owned() }
+            else { i18n::steam_loc_or("#Downloads_Resume_Tooltip", "Resume download") })
+    } else {
+        (Re5DownloadAction::Pause(d.app_id), if d.phase == Checking { t!("Pause").to_owned() }
+            else { i18n::steam_loc_or("#Downloads_Pause_Tooltip", "Pause download") })
+    })
+}
+
 fn re5_download_observed_bars(
     d: &model::DownloadStatus,
     activity: Option<client::download::TransferActivity>,
@@ -19867,10 +19920,20 @@ fn re5_download_active_bars(
     use model::DownloadPhase::*;
     use super::steam_skin_views::{ActiveDiskBarData, ActiveNetBarData};
 
+    if d.phase == Checking {
+        // Depot checking measures bytes as it enumerates files. Neither its
+        // growing denominator nor a previous wire reservation is a percent.
+        let mut label = i18n::steam_loc_or("#Downloads_DetailedState_Validating", "Validating files");
+        if d.paused {
+            label = format!("{} · {label}", i18n::steam_loc_or("#Downloads_State_Paused", "Paused"));
+        }
+        if d.disk_done > 0 { label.push_str(&format!(" · {}", ui::bytes(d.disk_done))); }
+        return (None, None, Some(label));
+    }
     if re5_paused_transfer(d) {
         return (None, None, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
     }
-    let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Checking | Downloading | Finishing) {
+    let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Downloading | Finishing) {
         let clamped = d.downloaded.min(d.download_total);
         let complete = clamped >= d.download_total;
         let label = if d.paused {
@@ -19895,7 +19958,7 @@ fn re5_download_active_bars(
 
     let preallocating = re5_download_preallocating(d);
     let disk_active = preallocating || (d.disk_total > 0
-        && (matches!(d.phase, Checking | Verifying | Finishing)
+        && (matches!(d.phase, Verifying | Finishing)
             || (d.phase == Downloading && (d.disk_done > 0 || d.disk_speed > 0))));
     let disk_bar = if disk_active {
         let clamped = d.disk_done.min(d.disk_total);
@@ -19903,7 +19966,6 @@ fn re5_download_active_bars(
         let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
         let label = match d.phase {
             _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
-            Checking => i18n::steam_loc_or("#Downloads_DetailedState_Validating", "Validating files"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
             Finishing => i18n::steam_loc_or("#Downloads_DetailedState_Finalizing", "Finalizing"),
             Preparing => i18n::steam_loc_or("#Downloads_DetailedState_Preallocating", "Reserving Space"),
@@ -19918,7 +19980,6 @@ fn re5_download_active_bars(
         Some(match d.phase {
             _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
             Preparing => i18n::steam_loc_or("#Downloads_DetailedState_Starting", "Starting Download"),
-            Checking => i18n::steam_loc_or("#Downloads_DetailedState_Validating", "Validating files"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
             Finishing => i18n::steam_loc_or("#Downloads_DetailedState_Finalizing", "Finalizing"),
             _ => i18n::steam_loc_or("#Downloads_DetailedState_Downloading", "Downloading data"),
@@ -20128,8 +20189,9 @@ fn re5_download_row(
     let stable = re5_download_hero_action_continuous(ui, row, action_target, browse && !bp.focus.moved);
     let pointer_action = re5_download_pointer_action(ui, row, action_target, browse && !bp.focus.moved,
         clicked, controller_before || bp.recording_fresh_a);
-    let activated = !bp.focus.moved && (pointer_action
-        || (stable && controller_before && !pointer_busy && hit.as_ref().is_some_and(|h| h.activated)));
+    let activated = !bp.focus.moved && download_queue::transfer_activation(stable, controller_before,
+        download_queue::fresh_transfer_press(bp,ui), pointer_busy,
+        hit.as_ref().is_some_and(|h| h.activated), pointer_action);
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
     let opts_pressed = browse && request_options;
     if let Some(response) = hit.and_then(|h| h.response).filter(|r| r.hovered()) {
@@ -20928,12 +20990,15 @@ fn re5_download_top_input(
     let hit = downloads_focus_item(&mut bp.focus, ui, row.key, rect, ui.clip_rect(), &row.title);
     bp.preferred = Some(row.key);
     let right_clicked = hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
-    let activate = if let Some(button) = action_rect.filter(|_| row.primary.is_some()) {
-        // Keep the hero's logical focus/restoration ID across Pause/Resume,
-        // but use the visible single icon plate as the physical action
-        // surface and require a stable previous stamp for a fresh A too.
-        // An A/down from the old direction may reveal/focus, not toggle the
-        // new direction in the same transition frame.
+    // A pending hero's body opens only its options. It shares a logical
+    // ID with its pending list row, so both paths need a fresh contact
+    // on the *same* visible role, geometry and queue revision.
+    let surface = if row.primary.is_some() {
+        action_rect
+    } else {
+        (!row.options.is_empty()).then(|| rect.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()))
+    };
+    let activate = if let Some(button) = surface {
         let enabled = browse && !bp.focus.moved;
         let stable = re5_download_hero_action_continuous(ui, row, button, enabled);
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
@@ -20941,12 +21006,11 @@ fn re5_download_top_input(
             || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
         let pointer = re5_download_pointer_action(ui, row, button, enabled, clicked,
             controller_before || bp.recording_fresh_a);
-        enabled && (pointer || (stable && controller_before && !pointer_busy && hit.activated))
+        enabled && download_queue::transfer_activation(stable, controller_before,
+            download_queue::fresh_transfer_press(bp,ui), pointer_busy, hit.activated, pointer)
     } else {
         ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
-        // Pending/missing primary can still expose the existing safe options
-        // surface; it is not a Pause/Resume control.
-        hit.activated && !bp.focus.moved && row.primary.is_none()
+        false
     };
     let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
     if hit.focused { bp.focus.hide_ring(); }
@@ -21168,7 +21232,8 @@ fn steam_downloads(
             && job.login_epoch == f.app.state.launch_epoch
     });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let native_status = native_current.and_then(|job| project_native_transfer(job.app, job.metrics));
+    let native_status = native_current.and_then(|job|
+        project_queue_worker(job.app, job.metrics, f.app.state.downloads.get(&job.app)));
     // Keep the admitted raw phase/paused bit from this frame: projected
     // Waiting/Offline/Paused labels do not identify the underlying depot phase.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -21359,7 +21424,8 @@ fn steam_downloads(
         let activity = None;
         let waiting_or_offline = re5_download_wait_status(activity).is_some();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let bars_status = current_metrics.and_then(|sample| project_native_transfer(id, sample))
+        let bars_status = current_metrics.and_then(|sample|
+            project_queue_worker(id, sample, f.app.state.downloads.get(&id)))
             .unwrap_or_else(|| {
                 let mut status = (*d).clone();
                 status.speed = 0;
@@ -21393,7 +21459,8 @@ fn steam_downloads(
         let eta_text = eta.map(|mins| {
             i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(mins)])
         });
-        let controls = can_control(d);
+        let toggle = re5_worker_toggle(d, can_control(d));
+        let controls = toggle.is_some();
         let layout = ssv::layout_downloads_active_top_section(
             top_rect, net_bar.is_some(), disk_bar.is_some(), throttle_text.is_some(), controls, s,
         );
@@ -21426,13 +21493,7 @@ fn steam_downloads(
         let hero_key = Id::unique(("bp-re5-dl-hero", owner, id));
         let mut row = Re5DownloadRow::new(hero_key, Some(id), title.clone(), String::new());
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
-        if controls {
-            let toggle_act = if d.paused { Re5DownloadAction::Resume(id) } else { Re5DownloadAction::Pause(id) };
-            let toggle_lbl = if d.paused {
-                i18n::steam_loc_or("#Downloads_Resume_Tooltip", "Resume download")
-            } else {
-                i18n::steam_loc_or("#Downloads_Pause_Tooltip", "Pause download")
-            };
+        if let Some((toggle_act, toggle_lbl)) = toggle {
             hero_primary_label = Some(toggle_lbl.clone());
             row.primary = Some((toggle_act, toggle_lbl));
         }
@@ -22029,6 +22090,10 @@ fn steam_downloads(
         }
         ui.data_mut(|d| d.insert_temp(Id::unique(("bp-download-footer", owner)), (frame, bp.focus.current, footer)));
     }
+    if download_queue::settle_transfer_selection(bp,ui,f,top,s,lower_menu_identity,top_item,
+        hero_row.as_ref(),&groups,browse && menu.is_none() && chosen.is_none()) {
+        chosen = None;
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if download_queue::settle_cancel_focus(bp,ui,f,top,s,native.as_ref(),
         browse&&menu.is_none()&&chosen.is_none()){
@@ -22457,6 +22522,76 @@ mod re5_download_tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_verify_transition_hero_follows_verify_repair_check_and_pause() {
+        use client::download::{transfer_readback, TransferActivity, TransferPause};
+        use model::{DownloadPhase as Phase, DownloadStatus};
+        let id = 42;
+        let mut d = DownloadStatus { app_id: id, phase: Phase::Verifying, downloaded: 20,
+            download_total: 80, speed: 10, disk_done: 12, disk_total: 48, disk_speed: 3,
+            ..Default::default() };
+        let observed = |raw: &DownloadStatus, rates| {
+            let (sample, _) = qualify_top_rates(transfer_readback(raw, true, None), rates);
+            let shown = project_queue_worker(id, sample, Some(raw)).unwrap();
+            let bars = re5_download_observed_bars(&shown, Some(sample.phase));
+            (sample, shown, bars)
+        };
+        let (verify, shown, (wire, disk, _)) = observed(&d, Some((0, 3)));
+        assert_eq!(verify.phase, TransferActivity::LocalVerify);
+        assert!(wire.is_none() && disk.unwrap().percent == 25);
+        assert!(verify.eta_seconds.is_none() && re5_worker_toggle(&shown, true).is_none());
+
+        d.phase = Phase::Downloading;
+        let (repair, shown, (wire, _, _)) = observed(&d, Some((10, 3)));
+        assert_eq!((wire.unwrap().fraction, repair.network_bps, repair.eta_seconds), (0.25, 10, Some(6)));
+        assert_eq!(re5_worker_toggle(&shown, true).unwrap().0, Re5DownloadAction::Pause(id));
+        d.paused = true;
+        let (held_repair, shown, _) = observed(&d, Some((10, 3)));
+        assert_eq!((held_repair.network_bps, held_repair.disk_bps, held_repair.eta_seconds), (0, 0, None));
+        assert_eq!(re5_paused_head_percent(&shown), Some(25));
+        assert_eq!(re5_worker_toggle(&shown, true).unwrap().0, Re5DownloadAction::Resume(id));
+
+        // The wire counters and rates are deliberately left at the repair's values.
+        d.phase = Phase::Checking;
+        d.disk_done = 31;
+        for paused in [false, true, false] {
+            d.paused = paused;
+            let (sample, shown, (wire, disk, status)) = observed(&d, Some((10, 3)));
+            assert_eq!((shown.phase, shown.paused), (Phase::Checking, paused));
+            assert_eq!((shown.downloaded, shown.download_total, shown.speed, shown.disk_speed), (0, 0, 0, 0));
+            assert_eq!((sample.eta_seconds, re5_paused_head_percent(&shown)), (None, None));
+            let status = status.expect("unfinalized checking shows bytes, not a percentage");
+            assert!(wire.is_none() && disk.is_none() && status.contains(&ui::bytes(31)) && !status.contains('%'));
+            let (action, label) = re5_worker_toggle(&shown, true).unwrap();
+            if paused {
+                assert_eq!(sample.phase, TransferActivity::Paused(TransferPause::Unspecified));
+                assert_eq!((action, label.as_str()), (Re5DownloadAction::Resume(id), t!("Resume")));
+            } else {
+                assert_eq!(sample.phase, TransferActivity::Checking);
+                assert_eq!((action, label.as_str()), (Re5DownloadAction::Pause(id), t!("Pause")));
+            }
+            assert!(re5_worker_toggle(&shown, false).is_none());
+        }
+        let (check, _, _) = observed(&d, Some((0, 3)));
+        assert_eq!((check.network_bps, check.disk_bps, check.eta_seconds), (0, 3, None));
+    }
+
+    #[test]
+    fn w52_verify_transition_never_relabels_an_unmatched_paused_worker() {
+        use client::download::{transfer_readback, TransferPause};
+        use model::{DownloadPhase as Phase, DownloadStatus};
+        let d = DownloadStatus { app_id: 42, phase: Phase::Checking, downloaded: 75, disk_done: 16,
+            ..Default::default() };
+        let held = transfer_readback(&d, true, Some(TransferPause::Storage));
+        let (local, stage) = queue_phase_sample(42, held, Some(&d));
+        assert_eq!((stage, local.network.done, local.disk.done), (Some(Phase::Checking), 0, 16));
+        let wrong_id = DownloadStatus { app_id: 43, ..d.clone() };
+        let stale = DownloadStatus { disk_done: 15, ..d.clone() };
+        for raw in [None, Some(&wrong_id), Some(&stale)] {
+            assert_eq!(queue_phase_sample(42, held, raw), (held, None));
+        }
     }
 
     #[test]
@@ -22998,8 +23133,8 @@ mod re5_download_tests {
                 disk_done: 2, disk_total: 100, ..Default::default() };
             let (net, disk, status) = re5_download_active_bars(&paused);
             assert!(net.is_none() && disk.is_none() && status.is_some());
-            assert_eq!(re5_paused_head_percent(&paused), Some(21));
-            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), Some(2));
+            assert_eq!(re5_paused_head_percent(&paused), (phase != Checking).then_some(21));
+            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase != Checking).then_some(2));
             assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, disk_total: 0, ..paused.clone() }), None);
             for ineligible in [DownloadStatus { paused: false, ..paused.clone() },
                 DownloadStatus { phase: Verifying, ..paused.clone() }, DownloadStatus { phase: Queued, ..paused.clone() },

@@ -7926,7 +7926,7 @@ mod categories {
             use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
                 recording_controls, recording_identity};
             use super::RecordingSettingsButton as B;
-            use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
+            use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
             let control = recording_controls(f.app, surface);
             let authority = Self::recording_authority(f, &control);
@@ -7940,13 +7940,13 @@ mod categories {
             ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
             let mut rows = system::game_recording_rows(bp, f, ctx);
-            let (global_mode, retained_replay) = {
+            let (global_mode, retained_replay, source) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                // The authority already binds the viewer/login and launch. The
-                // manager additionally certifies the exact scope and live grant.
+                // Use the *same* source observation for both phase and window.
+                let source = retained_target.as_ref().and_then(|scope| manager.scope_capability_readback(scope));
                 (manager.config().mode, system::recording_retained_replay_row(
-                    retained_target.as_ref(), |scope| manager.scope_capability_readback(scope),
-                ))
+                    retained_target.as_ref(), |_| source,
+                ), source)
             };
             let no_session = super::recording_summary::no_session(&control,&visit.authority,
                 visit.discard_review.is_some() || visit.consent_started.is_some()
@@ -7966,13 +7966,7 @@ mod categories {
                     _=>t!("Unknown").into(),
                 }
             } else {
-                match &control.state {
-                    Some(RecordingState::Recording { .. }) => t!("Recording"),
-                    Some(RecordingState::Saving) => t!("Saving"),
-                    Some(RecordingState::Idle) => t!("Idle"),
-                    Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
-                    None => t!("Recording requires the active game and exclusive output"),
-                }.to_owned()
+                super::recording_summary::session_status(source, control.state.as_ref())
             };
             if let Some(row) = rows.first_mut() {
                 *row = Row::Info { label: t!("Game Recording").into(), value: status };

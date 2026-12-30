@@ -32,6 +32,43 @@ struct Visit {
     // Rotated on a link boundary even if the account and login epoch stayed the same.
     connection: Arc<()>,
     link: Link,
+    transport: TransportObservation,
+}
+
+/// Actor loss can precede the UI Link event. Observing that loss must retire
+/// the original receipt/row token, not just hide a clone for one frame.
+/// A later actor recovery alone cannot reauthorize the old readout.
+#[derive(Clone, Copy)]
+struct TransportObservation {
+    actor_online: bool,
+    lost_before_link: bool,
+}
+
+impl TransportObservation {
+    fn new(actor_online: bool) -> Self {
+        Self { actor_online, lost_before_link: false }
+    }
+
+    fn observe(&mut self, link: Link, actor_online: bool,
+        connection: &mut Arc<()>, receipts: &mut Receipts) {
+        if self.actor_online == actor_online { return; }
+        if self.actor_online && !actor_online && link == Link::Online {
+            self.lost_before_link = true;
+        }
+        self.actor_online = actor_online;
+        *connection = Arc::new(());
+        *receipts = Receipts { pending: CloudPendingReadout::Stale, ..Receipts::default() };
+    }
+
+    fn current_actor_online(self) -> bool {
+        self.actor_online && !self.lost_before_link
+    }
+}
+
+impl Visit {
+    fn observe_actor(&mut self, online: bool, receipts: &mut Receipts) {
+        self.transport.observe(self.link, online, &mut self.connection, receipts);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,8 +214,40 @@ fn keeps_connection(prior: (Owner, bool), next: (Owner, bool), same_view: bool, 
     prior == next && same_view && !logged_in
 }
 
+/// LoggedIn can leave the previous launch epoch in State until the matching
+/// LaunchEpoch arrives. The UI cannot bind a new login to that stale epoch.
+#[derive(Default)]
+struct LoginBoundary {
+    awaiting: Option<(SteamId, u64)>,
+}
+
+impl LoginBoundary {
+    fn accept(&mut self, state: &State, event: &Event) -> bool {
+        if let Event::LoggedIn { steam_id, .. } = event {
+            self.awaiting = Some((*steam_id, state.launch_epoch));
+            return false;
+        }
+        if matches!(event, Event::Connecting | Event::LoggedOut { .. }
+            | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. }) {
+            self.awaiting = None;
+            return false;
+        }
+        if let Some((owner, floor)) = self.awaiting {
+            if !matches!(event, Event::LaunchEpoch { owner: actual, epoch }
+                if *actual == owner && *epoch > floor
+                    && Owner::current(state) == Some(Owner { id: owner, epoch: *epoch }))
+            {
+                return false;
+            }
+            self.awaiting = None;
+        }
+        true
+    }
+}
+
 thread_local! {
     static OVERVIEW: RefCell<Option<(Visit, Receipts)>> = const { RefCell::new(None) };
+    static LOGIN_BOUNDARY: RefCell<LoginBoundary> = const { RefCell::new(LoginBoundary { awaiting: None }) };
 }
 
 /// Called by the existing Settings observer *after* the admitted event is applied.
@@ -191,10 +260,18 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
     {
         return;
     }
+    let admitted = LOGIN_BOUNDARY.with_borrow_mut(|boundary| boundary.accept(state, event));
     OVERVIEW.with_borrow_mut(|slot| {
+        if !admitted {
+            *slot = None;
+            return;
+        }
         let candidate = Owner::current(state).zip(crate::offline_ui::cloud_view())
-            .filter(|(owner, view)| view.snapshot().is_some_and(|summary| summary.owner == owner.id));
-        let Some((owner, view)) = candidate else {
+            .and_then(|(owner, view)| {
+                let summary = view.snapshot().filter(|summary| summary.owner == owner.id)?;
+                Some((owner, view, summary.online))
+            });
+        let Some((owner, view, actor_online)) = candidate else {
             *slot = None;
             return;
         };
@@ -204,21 +281,45 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
             matches!(event, Event::LoggedIn { .. }),
         ))
         {
-            *slot = Some((Visit { owner, view, connection: Arc::new(()), link: state.link }, Receipts::default()));
+            // Only a genuine owner/login/epoch or UI link boundary admits a
+            // fresh observation after an actor-only transport loss.
+            *slot = Some((Visit { owner, view, connection: Arc::new(()), link: state.link,
+                transport: TransportObservation::new(actor_online) }, Receipts::default()));
         }
         if let Some((visit, receipts)) = slot {
             // Offline and reconnecting share no online transfer permit but
             // are not the same visible state. Refresh without inventing a turn.
             visit.link = state.link;
-            if online {
+            visit.observe_actor(actor_online, receipts);
+            if online && visit.transport.current_actor_online() {
                 receipts.observe(state, event);
             }
         }
     });
 }
 
+/// Revalidate the actor's live view at the actual paint boundary. Keep the
+/// retirement in the source slot and retire action tokens before cloning rows.
+fn current_overview() -> Option<(Visit, Receipts, client::cloud::CloudRuntimeSummary)> {
+    let live = crate::offline_ui::cloud_view();
+    OVERVIEW.with_borrow_mut(|slot| {
+        let summary = slot.as_ref().and_then(|(visit, _)| {
+            live.as_ref().filter(|view| view.same_login(&visit.view))?
+                .snapshot().filter(|summary| summary.owner == visit.owner.id)
+        });
+        let Some(summary) = summary else {
+            *slot = None;
+            return None;
+        };
+        let (visit, receipts) = slot.as_mut()?;
+        visit.observe_actor(summary.online, receipts);
+        Some((visit.clone(), receipts.clone(), summary))
+    })
+}
+
 pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
-    let bound = OVERVIEW.with_borrow(|slot| slot.as_ref().map(|(visit, _)| visit.clone()));
+    let overview = current_overview();
+    let bound = overview.as_ref().map(|(visit, _, _)| visit.clone());
     let cloud_policy_view = bound.clone();
     let screenshots_policy_view = bound.clone();
     let gallery_view = bound.clone();
@@ -250,19 +351,11 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
                 } else { stale_settings(f, ctx); }
             })),
     ];
-    let Some((visit, receipts)) = OVERVIEW.with_borrow(Clone::clone) else {
+    let Some((visit, receipts, s)) = overview else {
         rows.push(info(t!("Cloud activity"), t!("No current account data")));
         return rows;
     };
-    let Some(s) = crate::offline_ui::cloud_view()
-        .filter(|live| live.same_login(&visit.view))
-        .and_then(|live| live.snapshot())
-        .filter(|s| s.owner == visit.owner.id)
-    else {
-        rows.push(info(t!("Cloud activity"), t!("No current account data")));
-        return rows;
-    };
-    let (connection, receipts) = receipts.for_display(visit.link, s.online);
+    let (connection, receipts) = receipts.for_display(visit.link, visit.transport.current_actor_online());
     let online = connection == CloudConnection::Online;
     let hold_reason = connection.hold_reason();
     let active = receipts.active_games(online, s.active.iter().copied());
@@ -418,7 +511,11 @@ fn current_policy_view(view: &CloudRuntimeView, f: &Frame<'_>) -> bool {
 fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     let s = &f.app.state;
     !f.app.demo && visit.owner.is_current(s) && s.online() == (visit.link == Link::Online)
-        && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(&visit.view))
+        && f.app.client.cloud_runtime_view(s.steam_id)
+            .filter(|v| v.same_login(&visit.view))
+            .and_then(|v| v.snapshot())
+            .is_some_and(|summary| summary.owner == visit.owner.id
+                && summary.online == visit.transport.actor_online)
         && OVERVIEW.with_borrow(|slot| slot.as_ref().is_some_and(|(now, _)|
             Arc::ptr_eq(&now.connection, &visit.connection)))
 }
@@ -674,6 +771,90 @@ mod tests {
         assert_eq!(connection, CloudConnection::Online);
         assert_eq!(current.pending.ready().unwrap().0, key);
         assert_eq!(current.last_transfer, Some((45, 90)));
+    }
+
+    #[test]
+    fn w52_cloud_network_detail_actor_loss_retires_same_page_before_ui_link() {
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 4 };
+        let mut receipts = Receipts {
+            pending: CloudPendingReadout::Ready { key, apps: [41].into_iter().collect() },
+            working: [(42, 1)].into_iter().collect(),
+            conflicts: [(43, Some(2))].into_iter().collect(),
+            last: Some((44, 100, CloudRunResult::Failed)),
+            last_issue: Some(CloudIssue::PermissionChanged),
+            last_transfer: Some((45, 90)),
+        };
+        let mut transport = TransportObservation::new(true);
+        let mut connection = Arc::new(());
+        let old_button = connection.clone();
+        transport.observe(Link::Online, false, &mut connection, &mut receipts);
+        assert!(!Arc::ptr_eq(&old_button, &connection));
+        assert!(receipts.working.is_empty() && receipts.conflicts.is_empty());
+        assert!(receipts.last.is_none() && receipts.last_issue.is_none() && receipts.last_transfer.is_none());
+        assert_eq!(receipts.pending, CloudPendingReadout::Stale);
+        let lost = connection.clone();
+        // The actor becoming online ahead of the UI boundary must not make
+        // the previous failure/count/button reappear.
+        transport.observe(Link::Online, true, &mut connection, &mut receipts);
+        assert!(!Arc::ptr_eq(&lost, &connection));
+        assert!(!transport.current_actor_online());
+        let (connection_label, display) = receipts.clone().for_display(Link::Online, transport.current_actor_online());
+        assert_eq!(connection_label, CloudConnection::Unverified);
+        let (count, rows) = pending_readout(connection_label, &display.pending,
+            &Default::default(), |_,_| panic!("retired source cannot build an action"));
+        assert!(matches!(count, Some(Row::Info { value, .. }) if value == t!("Not yet verified")));
+        assert!(rows.is_empty());
+
+        // Real UI connection/epoch replacement creates a fresh witness, not
+        // re-entry or a second request. Only State's admitted paired event
+        // can publish the next button.
+        let mut state = online_state(7, 8);
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        let new_key = CloudPendingKey { owner: 7, login_epoch: 9, connection: 5, read: 1 };
+        let restored = TransportObservation::new(true);
+        assert!(restored.current_actor_online());
+        let mut current = Receipts::default();
+        use client::cloud::{CloudPendingPublication, CloudPendingPublicationState as P};
+        apply(&mut current, &mut state, Event::CloudPendingPaired(CloudPendingPublication { key, state: P::Ready {
+            pending: [41].into_iter().collect(), owned: [41].into_iter().collect(),
+        } }));
+        assert!(current.pending.ready().is_none());
+        apply(&mut current, &mut state, Event::CloudPendingPaired(CloudPendingPublication { key: new_key, state: P::Loading }));
+        apply(&mut current, &mut state, Event::CloudPendingPaired(CloudPendingPublication { key: new_key, state: P::Ready {
+            pending: [73].into_iter().collect(), owned: [73].into_iter().collect(),
+        } }));
+        let (_, rows) = pending_readout(CloudConnection::Online, &current.pending, &Default::default(), |read, id| {
+            assert_eq!((read,id),(new_key,73));
+            act(|_,_,_| {})
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(current.pending.ready().unwrap().0,new_key);
+    }
+
+    #[test]
+    fn w52_cloud_network_detail_relogin_waits_for_matching_applied_epoch() {
+        let mut state = online_state(7, 8);
+        let mut boundary = LoginBoundary::default();
+        let relog = Event::LoggedIn { steam_id: 7, account: "same-synthetic-owner".into() };
+        state.apply(&relog);
+        assert_eq!(state.launch_epoch, 8, "State retains its prior epoch until LaunchEpoch");
+        assert!(!boundary.accept(&state, &relog));
+        let online = Event::Link(Link::Online);
+        state.apply(&online);
+        assert!(!boundary.accept(&state, &online));
+        for old in [
+            Event::LaunchEpoch { owner: 8, epoch: 9 },
+            Event::LaunchEpoch { owner: 7, epoch: 8 },
+        ] {
+            state.apply(&old);
+            assert!(!boundary.accept(&state, &old));
+        }
+        let current = Event::LaunchEpoch { owner: 7, epoch: 9 };
+        state.apply(&current);
+        assert!(boundary.accept(&state, &current));
+        assert_eq!(Owner::current(&state), Some(Owner { id: 7, epoch: 9 }));
     }
 
     #[test]
