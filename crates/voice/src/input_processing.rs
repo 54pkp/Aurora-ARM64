@@ -132,8 +132,14 @@ impl InputProcessor {
         let mut sum = 0.0f32;
         let mut peak = 0.0f32;
         let bypass = self.config == InputProcessingConfig::default();
+        let mut damaged = false;
         for x in samples.iter_mut() {
-            *x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+            *x = if x.is_finite() {
+                x.clamp(-1.0, 1.0)
+            } else {
+                damaged = true;
+                0.0
+            };
             if bypass {
                 *x = (*x * manual).clamp(-1.0, 1.0);
             } else {
@@ -143,6 +149,16 @@ impl InputProcessor {
         }
         if bypass {
             return;
+        }
+        if damaged {
+            // Render the surviving samples from a clean state, and don't use
+            // the damaged frame to seed the next frame's gain or gate.
+            self.reset();
+        }
+        if peak == 0.0 {
+            // Keep the gate's normal hold/release, but never carry a speech
+            // boost across hard silence.
+            self.auto_gain = 1.0;
         }
         let rms = (sum / FRAME as f32).sqrt();
         if let Some(open) = self.config.noise_gate.threshold() {
@@ -167,7 +183,8 @@ impl InputProcessor {
         // a sudden peak while the gain controller catches up.
         let (start, end) = if self.config.auto_gain_control {
             let voice = self.gate_open && rms >= FLOOR;
-            let cap = if voice { (0.96 / peak).min(MAX_GAIN) } else { 1.0 };
+            // Respect attenuation, but include fader boosts in peak headroom.
+            let cap = (0.96 / (peak * manual.max(1.0))).min(if voice { MAX_GAIN } else { 1.0 });
             let start = self.auto_gain.min(cap);
             let desired = if voice { (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN).min(cap) } else { 1.0 };
             let approach = if desired < start { 0.55 } else { 0.08 };
@@ -187,6 +204,9 @@ impl InputProcessor {
             let gate_amp = self.gate_level as f32 / GATE_FULL as f32;
             let auto = start + (i + 1) as f32 * delta;
             *x = (*x * gate_amp * auto * manual).clamp(-1.0, 1.0);
+        }
+        if damaged {
+            self.reset();
         }
     }
 }
@@ -287,6 +307,60 @@ mod duplex_tests {
         let mut silent = [0.0; FRAME];
         assert!(!dsp.noise(&mut silent));
         assert_eq!(silent, [0.0; FRAME]);
+    }
+
+    #[test]
+    fn w52_echo_never_injects_reference_into_silent_runs() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let reference = sequence(32147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&reference), &reference));
+        }
+        let reference = sequence(502_507, 0.27);
+        let mut mic = echo_of(&reference);
+        mic[..93].fill(0.0);
+        mic[317..383].fill(0.0);
+        assert!(dsp.echo(&mut mic, &reference));
+        assert!(mic[..93].iter().all(|&x| x == 0.0));
+        assert!(mic[317..383].iter().all(|&x| x == 0.0));
+
+        let mut silence = [0.0; FRAME];
+        assert!(!dsp.echo(&mut silence, &reference));
+        assert_eq!(silence, [0.0; FRAME]);
+        let near = sequence::<FRAME>(940_321, 0.20);
+        let echo = echo_of(&reference);
+        let mut actual = std::array::from_fn(|i| echo[i] + near[i]);
+        let mut fresh = actual;
+        assert_eq!(
+            dsp.echo(&mut actual, &reference),
+            DuplexFilters::default().echo(&mut fresh, &reference)
+        );
+        assert_eq!(actual, fresh);
+    }
+
+    #[test]
+    fn w52_noise_leaves_hop_edges_and_silent_hops_unchanged() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..12 {
+            dsp.noise(&mut sequence(18201 + 57 * k, 0.025));
+        }
+        let mut pcm = sequence::<FRAME>(341_005, 0.025);
+        pcm[32 * 8..32 * 9].fill(0.0);
+        let dry = pcm;
+        assert!(dsp.noise(&mut pcm));
+        for (processed, input) in pcm.chunks_exact(32).zip(dry.chunks_exact(32)) {
+            assert_eq!(processed[0], input[0]);
+            assert_eq!(processed[31], input[31]);
+        }
+        assert_eq!(pcm[32 * 8..32 * 9], [0.0; 32]);
+        assert!(pow(&pcm) < 0.35 * pow(&dry));
+
+        let mut damaged = dry;
+        damaged[17] = f32::NAN;
+        assert!(!dsp.noise(&mut damaged));
+        let mut next = dry;
+        assert!(!dsp.noise(&mut next));
+        assert_eq!(next, dry);
     }
 }
 
@@ -440,5 +514,36 @@ mod tests {
         assert_eq!(render(&mut p, signal, 1.0), signal);
         p.configure(config);
         assert_eq!(render(&mut p, signal, 1.0), reference);
+    }
+
+    #[test]
+    fn w52_voice_processing_isolates_gain_across_hard_silence_and_damage() {
+        let make = || processor(NoiseGateLevel::Off, true);
+        let signal = [0.025; FRAME];
+        let expected = render(&mut make(), signal, 1.0);
+        let mut p = make();
+        for damaged in [false, true] {
+            for _ in 0..30 {
+                render(&mut p, signal, 1.0);
+            }
+            let mut interrupted = [0.0; FRAME];
+            if damaged {
+                interrupted = signal;
+                interrupted[0] = f32::INFINITY;
+                interrupted[17] = f32::NAN;
+            }
+            let actual = render(&mut p, interrupted, 1.0);
+            assert!(actual.iter().all(|v| v.is_finite()));
+            assert_eq!(actual[0], 0.0);
+            assert_eq!(actual[17], 0.0);
+            assert_eq!(render(&mut p, signal, 1.0), expected);
+        }
+
+        let mut transient = signal;
+        transient[FRAME / 2] = 0.7;
+        for manual in [0.5, 1.0, 4.0] {
+            let out = render(&mut p, transient, manual);
+            assert!(out.iter().all(|x| x.abs() <= 0.960_001));
+        }
     }
 }
