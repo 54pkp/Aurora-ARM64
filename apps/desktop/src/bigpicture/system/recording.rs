@@ -7791,18 +7791,27 @@ fn replay_output_tail_matches_source(video: ReplayVideoCoverage, source: &Replay
         && visible <= max + 2
 }
 
+// The encoder and mux check use the cut length, which excludes any leading
+// audio before the first captured picture. The frozen press window still
+// bounds the cut, every source PTS and the exposure of the final picture.
+#[cfg(any(target_os="linux",test))]
+fn replay_verified_video_report(report:&str,window:std::ops::Range<u64>,export_length:u64,
+    decoded_frames:u64,source:&ReplaySourceCoverage,segments:usize)->Option<ReplayVideoCoverage>{
+    if export_length==0 || export_length>window.end.checked_sub(window.start)? {return None;}
+    let (video,pts_us)=replay_output_video_timeline(report,export_length,decoded_frames)?;
+    (replay_output_matches_source(&pts_us,source,segments)
+        && replay_output_tail_matches_source(video,source,window.start,window.end)).then_some(video)
+}
+
 #[cfg(target_os="linux")]
-fn probe_replay_video_duration(probe:&Path,stage:&Path,begin:u64,end:u64,decoded_frames:u64,
-    source:ReplaySourceCoverage,segments:usize,current:&impl Fn()->bool)->Option<ReplayVideoCoverage>{
-    let length = end.checked_sub(begin)?;
+fn probe_replay_video_duration(probe:&Path,stage:&Path,window:std::ops::Range<u64>,export_length:u64,
+    decoded_frames:u64,source:ReplaySourceCoverage,segments:usize,current:&impl Fn()->bool)->Option<ReplayVideoCoverage>{
     let file=fs::File::open(stage).ok()?;
     let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_packets",
         "-show_entries","packet=pts_time,duration_time,flags:format=start_time","-of","compact=p=1:nk=0",
         "-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
-    let (video,pts_us)=replay_output_video_timeline(&report,length,decoded_frames)?;
-    (replay_output_matches_source(&pts_us,&source,segments)
-        && replay_output_tail_matches_source(video,&source,begin,end)).then_some(video)
+    replay_verified_video_report(&report,window,export_length,decoded_frames,&source,segments)
 }
 // Audio proof for the finalized replay MP4. Both tracks use the same absolute
 // container clock. Keep exact 48kHz sample ticks; an AAC track label, packet
@@ -8157,7 +8166,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         if !current(){return Err("Recording publication authorization revoked");}
         let (mux_duration,decoded_frames)=decoded.ok_or("Replay output could not be decoded")?;
         if !tail_output_duration_ok(mux_duration,export_length){return Err("Replay mux duration differs from requested captured interval");}
-        let coverage=probe_replay_video_duration(probe,&stage,begin,end,decoded_frames,coverage,selected.len(),&current);
+        let coverage=probe_replay_video_duration(probe,&stage,begin..end,export_length,decoded_frames,coverage,selected.len(),&current);
         if !current(){return Err("Recording publication authorization revoked");}
         let video=coverage.ok_or("Replay video does not cover the requested captured interval")?;
         let measured=video.duration_ms;
@@ -10683,6 +10692,65 @@ mod ui_w09_k3_scope_tests{
         assert!(replay_export_cut(&source(&[0,500]),0,500,0,true).is_none());
         assert!(replay_export_cut(&source(&[]),0,500,0,true).is_none());
         assert!(replay_export_cut(&s,1_000,31_001,900,true).is_none());
+    }
+
+    // Offline packet metadata only. The final exposure can differ from the
+    // source by 1-2ms after the native and MP4 timebase rounding steps.
+    fn aligned_replay_packet_report(source:&ReplaySourceCoverage,last_hold_ms:u64)->String {
+        let pts=&source.pts_ms;
+        let mut report=String::new();
+        for (i,&ms) in pts.iter().enumerate() {
+            let pts_time=replay_microseconds_text((ms-pts[0])*1000);
+            let duration_time=replay_microseconds_text(pts.get(i+1).map_or(last_hold_ms,|next|*next-ms)*1000);
+            let flags=if i==0 {"K__"} else {"___"};
+            report.push_str(&format!("packet|pts_time={pts_time}|duration_time={duration_time}|flags={flags}\n"));
+        }
+        report+"format|start_time=0.000000\n"
+    }
+
+    #[test]
+    fn w53_replay_cut_max_lead_uses_export_length_without_relaxing_source_proof() {
+        let (begin,end)=(1_000,2_000);
+        let source=ReplaySourceCoverage {pts_ms:(1_150..2_000u64).step_by(50).collect::<Vec<_>>().into_boxed_slice()};
+        let (offset,length)=replay_export_cut(&source,begin,end,900,true).unwrap();
+        let frames=source.pts_ms.len() as u64;
+        assert_eq!((offset,length),(250,850));
+        for loss in [1,2] {
+            let report=aligned_replay_packet_report(&source,50-loss);
+            assert!(replay_output_video_timeline(&report,end-begin,frames).is_none());
+            let video=replay_verified_video_report(&report,begin..end,length,frames,&source,1).unwrap();
+            assert_eq!(video.duration_ms,length-loss);
+        }
+        // All expected pictures decoded, but the last hold is 10ms too short.
+        let short=aligned_replay_packet_report(&source,40);
+        assert!(replay_output_video_timeline(&short,length,frames).is_some());
+        assert!(replay_verified_video_report(&short,begin..end,length,frames,&source,1).is_none());
+        // A missing interior picture still fails even when the decoder and
+        // packet count agree and the presentation end remains correct.
+        let report=aligned_replay_packet_report(&source,50);
+        let missing=report.lines().filter(|line|!line.starts_with("packet|pts_time=0.050000|"))
+            .collect::<Vec<_>>().join("\n");
+        assert!(replay_output_video_timeline(&missing,length,frames-1).is_some());
+        assert!(replay_verified_video_report(&missing,begin..end,length,frames-1,&source,1).is_none());
+    }
+
+    #[test]
+    fn w53_replay_cut_startup_accepts_149ms_and_keeps_the_original_window() {
+        let (begin,end)=(1_000,1_300);
+        let source=ReplaySourceCoverage {pts_ms:Box::new([1_150,1_200,1_250])};
+        let (offset,length)=replay_export_cut(&source,begin,end,1_000,true).unwrap();
+        assert_eq!((offset,length),(150,150));
+        let report=aligned_replay_packet_report(&source,49);
+        assert!(replay_output_video_timeline(&report,end-begin,3).is_none());
+        let verify=|report:&str,window,length| replay_verified_video_report(report,window,length,3,&source,1);
+        assert_eq!(verify(&report,begin..end,length).unwrap().duration_ms,149);
+        assert!(verify(&aligned_replay_packet_report(&source,20),begin..end,length).is_none());
+        // The packet timeline alone would allow both: enforce the frozen
+        // span on the declared length and the first source PTS independently.
+        assert!(verify(&report,(begin+150)..end,length+1).is_none());
+        assert!(verify(&report,(begin+151)..end,length-1).is_none());
+        assert!(verify(&report,begin..(end+20),length).is_none());
+        assert!(verify(&report,begin..end,0).is_none());
     }
 
     #[test]
