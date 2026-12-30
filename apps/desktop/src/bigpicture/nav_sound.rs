@@ -445,21 +445,28 @@ pub(super) fn finish_reader_feedback(ctx: &egui::Context, focused: bool, speech_
     if focused && !speech_claimed && let Some(cues) = cues {
         let now = Instant::now();
         let mut focus = None;
-        let mut action_admitted = false;
+        let mut action = None;
         for (cue, permit, at) in cues {
             if !permit.current() || now.saturating_duration_since(at) > MAX_QUEUE_AGE {
                 continue;
             }
-            if cue == Cue::FocusMove {
-                focus = Some((permit, at));
-            } else {
-                action_admitted |= submit_cue_at(cue, Some(permit), at);
+            let priority = match cue {
+                Cue::FocusMove => {
+                    focus = Some((permit, at));
+                    continue;
+                }
+                Cue::Confirm => 0,
+                Cue::TabSwitch => 1,
+                Cue::Back => 2,
+            };
+            if action.as_ref().is_none_or(|(old, _, _, _)| priority > *old) {
+                action = Some((priority, cue, permit, at));
             }
         }
-        // A touch action and gamepad traversal can occupy the same ROOT frame.
-        // Give precedence to the action rather than race the worker with an
-        // incidental focus tick. An action rejected by the live gates does not
-        // reserve the slot or hide a different eligible tick.
+        // Resolve competing accepted actions before waking the worker: a
+        // terminal Back/TabSwitch supersedes a same-frame Confirm. Never race
+        // the worker by enqueuing both, or play an incidental focus tick too.
+        let action_admitted = action.is_some_and(|(_, cue, permit, at)| submit_cue_at(cue, Some(permit), at));
         if !action_admitted && let Some((permit, at)) = focus {
             submit_cue_at(Cue::FocusMove, Some(permit), at);
         }
@@ -657,6 +664,26 @@ fn observe_master_policy(policy: PlaybackPolicy) -> u64 {
     #[cfg(test)]
     if CAPTURED_CUES.with(|slot| slot.borrow().is_some()) { return 0; }
     shared_mailbox().observe_master_policy(policy)
+}
+
+/// Publish cached system audio readback, never query a backend on the UI
+/// thread. The Odin path already tracks the observed default-output route.
+pub(super) fn observe_system_audio(status: &super::system::SystemStatus) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        let (output_generation, switching) =
+            (Some(status.controls.qam_output_generation()), status.controls.switching);
+        #[cfg(not(target_arch = "aarch64"))]
+        let (output_generation, switching) = (None, false);
+
+        shared_mailbox().observe_audio_readback(
+            output_generation,
+            switching || status.volume_muted || status.volume_percent == Some(0),
+        );
+    }
+    #[cfg(any(not(target_os = "linux"), test))]
+    let _ = status;
 }
 
 fn input_focus_generation() -> u64 {
@@ -1181,6 +1208,9 @@ struct Mailbox {
     pending: Mutex<PendingCues>,
     generation: AtomicU64,
     focus_generation: AtomicU64,
+    #[cfg(any(target_os = "linux", test))]
+    output_generation: AtomicU64,
+    output_blocked: AtomicBool,
     limiter: Mutex<RateLimiter>,
     backoff: Mutex<FailureBackoff>,
     available: AtomicBool,
@@ -1193,6 +1223,9 @@ impl Mailbox {
             pending: Mutex::new(PendingCues::default()),
             generation: AtomicU64::new(0),
             focus_generation: AtomicU64::new(0),
+            #[cfg(any(target_os = "linux", test))]
+            output_generation: AtomicU64::new(0),
+            output_blocked: AtomicBool::new(false),
             limiter: Mutex::new(RateLimiter::default()),
             backoff: Mutex::new(FailureBackoff::default()),
             available: AtomicBool::new(true),
@@ -1211,8 +1244,27 @@ impl Mailbox {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn observe_audio_readback(&self, output_generation: Option<u64>, blocked: bool) {
+        // The UI owns this publication, while the player may already hold a
+        // cue. Fence both queued and taken work without waiting for its lock.
+        if blocked {
+            self.output_blocked.store(true, Ordering::Release);
+        }
+        let changed_route = output_generation.is_some_and(|next| {
+            self.output_generation.swap(next, Ordering::AcqRel) != next
+        });
+        if changed_route || blocked {
+            self.revoke_master();
+        }
+        if !blocked {
+            self.output_blocked.store(false, Ordering::Release);
+        }
+    }
+
     fn authorized(&self, item: &QueuedCue) -> bool {
-        self.master_generation() == item.generation
+        !self.output_blocked.load(Ordering::Acquire)
+            && self.master_generation() == item.generation
             && (item.cue != Cue::FocusMove
                 || self.focus_generation.load(Ordering::Acquire) == item.focus_generation)
             && item.owner.as_ref().is_none_or(InputPermit::current)
@@ -1510,6 +1562,85 @@ mod tests {
             }).textures_delta.clear();
         });
         assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
+    }
+
+    #[test]
+    fn m28k_retained_root_plays_one_terminal_action_in_either_order_and_fresh_confirm_next_frame() {
+        let ctx = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            for (terminal, confirm_first) in [(Cue::Back, true), (Cue::Back, false),
+                (Cue::TabSwitch, true), (Cue::TabSwitch, false)] {
+                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        let (first, second) = if confirm_first {
+                            (Cue::Confirm, terminal)
+                        } else {
+                            (terminal, Cue::Confirm)
+                        };
+                        assert!(play_input_cue(ctx, Cue::FocusMove, true));
+                        assert!(play_with_policy(first, policy));
+                        assert!(play_input_cue(ctx, second, true));
+                        assert!(!play_with_policy(terminal, policy)); // generic duplicate
+                    }
+                    finish_reader_feedback(ctx, true, false);
+                }).textures_delta.clear();
+            }
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                {
+                    let _frame = input_frame(ctx);
+                    let policy = set_input_policy(ctx, audible());
+                    assert!(play_with_policy(Cue::Confirm, policy));
+                }
+                finish_reader_feedback(ctx, true, false);
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [Cue::Back, Cue::Back, Cue::TabSwitch, Cue::TabSwitch, Cue::Confirm]);
+    }
+
+    #[test]
+    fn m28k_audio_readback_fences_queued_and_taken_cues_without_spending_budget() {
+        let mailbox = Mailbox::new();
+        let owner = InputEpoch::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let permit = |frame| owner.permit(mailbox.master_generation())
+            .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire));
+        let take = || mailbox.pending.lock().unwrap().take().unwrap();
+
+        mailbox.observe_audio_readback(Some(11), false);
+        let retained = permit(1);
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(0), Some(retained.clone())));
+        let taken = take();
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(1), Some(permit(2))));
+        mailbox.observe_audio_readback(Some(11), false);
+        assert!(mailbox.authorized(&taken)); // unchanged audible readback is stable
+        {
+            let pending = mailbox.pending.lock().unwrap();
+            mailbox.observe_audio_readback(Some(12), false);
+            assert!(!mailbox.authorized(pending.as_ref().unwrap()));
+        }
+        assert!(!mailbox.admit_playback(&taken, at(2)));
+        assert!(!mailbox.admit_playback(&take(), at(2)));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, at(2), Some(retained)));
+
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(3), Some(permit(3))));
+        let playing = take();
+        assert!(mailbox.admit_playback(&playing, at(3)));
+        mailbox.observe_audio_readback(Some(12), true);
+        assert!(!mailbox.authorized(&playing));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, at(4), Some(permit(4))));
+        assert!(!mailbox.try_enqueue(Cue::Back, at(4)));
+        mailbox.observe_audio_readback(Some(13), false); // A -> B -> A, new witness
+        assert!(!mailbox.authorized(&playing));
+        assert!(mailbox.try_enqueue_owned(Cue::Back, at(5), Some(permit(5))));
+        assert!(mailbox.admit_playback(&take(), at(5)));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, at(6), Some(permit(6))));
     }
 
     #[test]
