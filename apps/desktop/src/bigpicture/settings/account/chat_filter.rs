@@ -652,6 +652,53 @@ fn refocus_body(bp: &mut BigPicture, row: &str) {
     set_body_focus(bp, row_id(row), scroll);
 }
 
+fn build_review_rows(
+    observed: ChatPolicyStatus,
+    readback: Option<ChatPolicyReview>,
+    draft: Option<Draft>,
+    attempt: Option<Attempt>,
+    origin: Origin,
+    turn: Turn,
+) -> Vec<Row> {
+    let mut rows=readout_rows(observed);
+    if let Some(draft)=draft{
+        rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
+        rows.push(desired_row(draft.edit,t!("Review changes")));
+        rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
+            confirm(bp,f,ctx,turn,draft))));
+        rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
+            discard_intent(bp,f,ctx,turn))));
+    }else if let Some(attempt)=attempt{
+        let label=if attempt.phase==AttemptPhase::Saving {t!("Saving…")} else {t!("Not confirmed")};
+        rows.push(desired_row(attempt.edit,label));
+        if attempt.phase!=AttemptPhase::Saving{
+            rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
+                discard_intent(bp,f,ctx,turn))));
+        }
+    }else if let Some(readback)=readback{
+        edit_rows(&mut rows,turn,readback);
+    }
+    let lang=i18n::language();
+    rows.push(Row::Info{label:review_scope_label_for_lang(lang).into(),
+        value:review_scope_note_for_lang(lang).into()});
+    rows.push(Row::Info{label:t!("Text filtering only").into(),
+        value:t!("Does not block or unblock anyone.").into()});
+    rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
+        if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
+    })));
+    if draft.is_none()&&can_read(origin,observed,observed){
+        let caption=match observed{
+            ChatPolicyStatus::NotRequested=>t!("Read"),
+            ChatPolicyStatus::Reported(_)=>t!("Refresh"),
+            _=>t!("Retry"),
+        };
+        rows.push(action_row(READ,icons::REFRESH,caption,act(move|bp,f,ctx|{
+            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){submit(bp,f,ctx,observed);}
+        })));
+    }
+    rows
+}
+
 /// Return Some only while the actual policy subpage owns this section.
 /// Its data is never persisted or re-exposed on the parent.
 pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Option<Vec<Row>>{
@@ -702,43 +749,7 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     if let Some(after)=repaint_after{
         ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
     }
-    let mut rows=readout_rows(observed);
-    if let Some(draft)=draft{
-        rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
-        rows.push(desired_row(draft.edit,t!("Review changes")));
-        rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
-            confirm(bp,f,ctx,turn,draft))));
-        rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
-            discard_intent(bp,f,ctx,turn))));
-    }else if let Some(attempt)=attempt{
-        let label=if attempt.phase==AttemptPhase::Saving {t!("Saving…")} else {t!("Not confirmed")};
-        rows.push(desired_row(attempt.edit,label));
-        if attempt.phase!=AttemptPhase::Saving{
-            rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
-                discard_intent(bp,f,ctx,turn))));
-        }
-    }else if let Some(readback)=readback{
-        edit_rows(&mut rows,turn,readback);
-    }
-    let lang=i18n::language();
-    rows.push(Row::Info{label:review_scope_label_for_lang(lang).into(),
-        value:review_scope_note_for_lang(lang).into()});
-    rows.push(Row::Info{label:t!("Text filtering only").into(),
-        value:t!("Does not block or unblock anyone.").into()});
-    rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
-        if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
-    })));
-    if draft.is_none()&&can_read(origin,observed,observed){
-        let caption=match observed{
-            ChatPolicyStatus::NotRequested=>t!("Read"),
-            ChatPolicyStatus::Reported(_)=>t!("Refresh"),
-            _=>t!("Retry"),
-        };
-        rows.push(action_row(READ,icons::REFRESH,caption,act(move|bp,f,ctx|{
-            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){submit(bp,f,ctx,observed);}
-        })));
-    }
-    Some(rows)
+    Some(build_review_rows(observed,readback,draft,attempt,origin,turn))
 }
 
 pub(in crate::bigpicture::settings) fn manage_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->Row{
@@ -1180,16 +1191,26 @@ mod tests {
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
         assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CONFIRM || key == CANCEL)));
 
-        // Frame D: Saving cannot be fake-cancelled (no CANCEL row, and direct discard_intent is a no-op).
-        bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(Attempt {
+        // Frame D: Saving cannot be fake-cancelled (no CANCEL row while Pending,
+        // and even an armed discard_intent is a no-op; once non-Pending without fresh
+        // readback, rows() downgrades to RefreshRequired and exposes CANCEL).
+        let saving = Attempt {
             edit: ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity),
             phase: AttemptPhase::Saving,
-        });
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
-        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Saving…")))));
-        assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+        };
+        assert_eq!(saving.outcome(ChatPolicyStatus::Pending, None), AttemptOutcome::Unchanged);
+        bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(saving);
         let saving_turn = bp.settings.chat_filter.turn(o);
+        let pending_rows = build_review_rows(ChatPolicyStatus::Pending, None, None, Some(saving), o, saving_turn);
+        assert!(pending_rows.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Saving…")))));
+        assert!(!pending_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+        assert!(!pending_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == READ)));
+        let mut arm_frame = ctx.run_ui(neutral_raw(), |ui| {
+            assert_eq!(arm(&bp, ui.ctx(), o), saving_turn);
+        });
+        textures.finish(&mut arm_frame);
         let mut full = ctx.run_ui(neutral_raw(), |ui| {
+            assert_eq!(arm(&bp, ui.ctx(), o), saving_turn);
             let mut actions = Vec::new();
             let f = Frame {
                 app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
@@ -1197,11 +1218,17 @@ mod tests {
                 lb: false, rb: false, start: false, stick_scroll: 0.0,
             };
             discard_intent(&mut bp, &f, ui.ctx(), saving_turn);
+            assert!(!consume(ui.ctx(), saving_turn), "armed gesture was consumed before hitting Saving guard");
         });
         textures.finish(&mut full);
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt
             .is_some_and(|a| a.phase == AttemptPhase::Saving));
         assert!(rx.try_recv().is_err(), "Saving must not be fake-undone");
+        let downgraded = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt
+            .is_some_and(|a| a.phase == AttemptPhase::RefreshRequired));
+        assert!(downgraded.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Not confirmed")))));
+        assert!(downgraded.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
 
         // Frame E: Account switch retires visit cleanly and returns parent Friends & Chat rows.
         app.state.steam_id = o.owner + 1;
