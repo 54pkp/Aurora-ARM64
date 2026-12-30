@@ -3249,6 +3249,7 @@ mod tests {
     fn consent_is_revoked_without_a_draw_and_cannot_activate_the_picker() {
         use crate::bigpicture::{BigPicture, focus::Place, quick_access::{QuickAccess, Section, SECTIONS}};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
@@ -3310,6 +3311,7 @@ mod tests {
                     && ui.is_visible() && ui.opacity() >= 0.99 && ui.is_rect_visible(rect);
                 pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
             });
+            textures.finish(&mut output);
             assert!(!output.shapes.is_empty() && visible && !pointer_busy);
             let tab = qa.active_steam_tab();
             qa.body_input_gate.presented(tab, qa.tab_motion.slide.is_none(), visible, pointer_busy);
@@ -3325,8 +3327,6 @@ mod tests {
             assert!(qa.decky.detail.is_none() && !qa.pending.press);
             qa.input(&[(Press::A, false)], 2.);
             assert!(!qa.pending.press && qa.closing.is_none());
-            // CPU-only fixture: no integration consumes the font atlas upload.
-            output.textures_delta.clear();
         }
     }
 
@@ -3404,6 +3404,7 @@ mod tests {
         ] {
             for read_only in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let (mut h, _events, mut input) = harness();
                 h.read_only = read_only;
                 h.image = Some(ctx.load_texture(
@@ -3411,8 +3412,8 @@ mod tests {
                     ColorImage::filled([1, 1], Color32::WHITE),
                     TextureOptions::NEAREST,
                 ));
-                let paint = |h: &mut Host, pressed| {
-                    ctx.run_ui(RawInput {
+                let mut paint = |h: &mut Host, pressed| {
+                    let mut out = ctx.run_ui(RawInput {
                         screen_rect: Some(rect),
                         events: vec![Event::PointerButton {
                             pos: pos2(100., 100.),
@@ -3438,7 +3439,8 @@ mod tests {
                             rect,
                             None,
                         );
-                    }).textures_delta.clear();
+                    });
+                    textures.finish(&mut out);
                 };
                 paint(&mut h, true);
                 let Ok(Action::Page(down)) = input.try_recv() else { panic!() };
@@ -3501,6 +3503,7 @@ mod tests {
         use crate::bigpicture::focus::{Focus, Place};
         use egui::{Event, PointerButton, RawInput};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
         let button = |y, pressed| Event::PointerButton {
             pos: pos2(100., y),
@@ -3522,7 +3525,7 @@ mod tests {
                 events: vec![button(100., true), button(end, false), Event::PointerGone],
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 h.point(
                     &DrawerRows {
                         ui,
@@ -3539,9 +3542,8 @@ mod tests {
                     rect,
                     None,
                 );
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(h.gesture.is_some(), granted);
             for kind in ["down", "up"] {
                 let Ok(Action::Page(v)) = input.try_recv() else { panic!() };
@@ -3562,6 +3564,7 @@ mod tests {
         for (cover, forwarded) in [(None, true), (Some(notice), false)] {
             let (mut h, _events, mut input) = harness();
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let raw = RawInput {
                 focused: true,
                 screen_rect: Some(rect),
@@ -3577,7 +3580,7 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 // Pin the synthetic smooth delta so this tests routing, not egui's timing.
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14.));
                 h.point(
@@ -3596,9 +3599,8 @@ mod tests {
                     rect,
                     cover,
                 );
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
 
             if forwarded {
                 let Ok(Action::Page(v)) = input.try_recv() else {
@@ -3880,6 +3882,7 @@ mod tests {
     fn persistent_review_scrolls_third_choice_into_view_blocks_repeat_and_emits_remember() {
         use crate::bigpicture::focus::{Focus, Place, Scroller};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
@@ -3909,7 +3912,7 @@ mod tests {
         let mut focus = Focus::default();
         focus.current = Some(qa_id("decky-deny"));
         let mut scroll = Scroller::default();
-        let draw = |h: &mut Host,
+        let mut draw = |h: &mut Host,
                     focus: &mut Focus,
                     scroll: &mut Scroller,
                     dir: Option<Dir>,
@@ -3921,7 +3924,7 @@ mod tests {
                 events: extra,
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 focus.begin_drawer(ui, dir, press, |_| false, false);
                 let top = viewport.top() - scroll.pos;
                 let mut rows = DrawerRows {
@@ -3940,9 +3943,8 @@ mod tests {
                 height = rows.y - top;
                 let deny = qa_id("decky-deny");
                 focus.end(&[deny], deny);
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
             scroll.follow_drawer(focus, viewport, false);
             scroll.clamp(height, viewport.height());
             scroll.pos = scroll.target;
@@ -4010,6 +4012,7 @@ mod tests {
     fn non_persistent_and_save_failed_behave_safely() {
         use crate::bigpicture::focus::{Focus, Place};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [w::font(17.5), w::font_medium(17.5), w::font_semibold(20.5), w::font_bold(24.0)] {
@@ -4035,9 +4038,9 @@ mod tests {
         let viewport = Rect::from_min_size(pos2(0., 0.), vec2(500., 600.));
         let mut focus = Focus::default();
         focus.current = Some(qa_id("decky-deny"));
-        let step = |h: &mut Host, focus: &mut Focus, dir: Option<Dir>| {
+        let mut step = |h: &mut Host, focus: &mut Focus, dir: Option<Dir>| {
             let mut end_y = 0.0_f32;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, dir, false, |_| false, false);
                 let mut rows = DrawerRows {
                     ui,
@@ -4055,9 +4058,8 @@ mod tests {
                 end_y = rows.y;
                 let deny = qa_id("decky-deny");
                 focus.end(&[deny], deny);
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
             end_y
         };
         let y_before_save_failed = step(&mut h, &mut focus, None);
@@ -4491,6 +4493,7 @@ mod tests {
         use super::super::inventory::Status;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (mut h, events, input) = harness();
         h.plugin_name = "PluginA".into();
         h.plugin_version = Some("1.0.0".into());
@@ -4508,7 +4511,7 @@ mod tests {
         let viewport = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
         let mut focus = Focus::default();
         let mut nav = None;
-        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             let mut rows = DrawerRows {
                 ui,
                 theme: &Theme::default(),
@@ -4522,9 +4525,8 @@ mod tests {
                 open_style: true,
             };
             nav = h.show(&mut rows, &other_plugin);
-        })
-        .textures_delta
-        .clear();
+        });
+        textures.finish(&mut out);
 
         assert!(matches!(nav, Some(Navigation::Back)));
         assert!(events.is_closed());
@@ -4706,6 +4708,7 @@ mod tests {
         let (tx, mut actions) = mpsc::channel(2);
         host.actions = Some(tx);
         let ctx = host.ctx.clone();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
         host.image = Some(ctx.load_texture(
             "decky-resume-test",
@@ -4728,8 +4731,8 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        let paint = |host: &mut Host, events| {
-            ctx.run_ui(
+        let mut paint = |host: &mut Host, events| {
+            let mut out = ctx.run_ui(
                 RawInput { screen_rect: Some(rect), events, ..Default::default() },
                 |ui| host.point(
                     &DrawerRows {
@@ -4740,7 +4743,8 @@ mod tests {
                     rect,
                     None,
                 ),
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut out);
         };
         // There is now room for an action, but not permission to feed the
         // old/hidden plugin frame. Native system buttons still pass through.
@@ -4779,6 +4783,7 @@ mod tests {
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::LegacyCompatibility] {
             for pad in [true, false] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut fonts = egui::FontDefinitions::default();
                 let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                 for font in [w::font(17.5), w::font(18.0), w::font(23.0),
@@ -4805,7 +4810,7 @@ mod tests {
                 focus.current = Some(back);
                 let viewport = Rect::from_min_size(pos2(0.,0.),vec2(420.,720.));
 
-                let draw = |host: &mut Host, focus: &mut Focus, events: Vec<Event>, press: bool| {
+                let mut draw = |host: &mut Host, focus: &mut Focus, events: Vec<Event>, press: bool| {
                     let mut nav = None;
                     let mut rect = None;
                     let mut out = ctx.run_ui(RawInput {screen_rect:Some(viewport),focused:true,
@@ -4818,7 +4823,7 @@ mod tests {
                         rect = ui.ctx().read_response(reconnect).map(|r|r.interact_rect.intersect(viewport));
                         if nav.is_none() { focus.end(&[back,reconnect],back); }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     (nav,rect)
                 };
 
@@ -4881,6 +4886,7 @@ mod tests {
         use crate::bigpicture::focus::{Focus, Place};
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let plugin = Plugin {
             name: "Vela".into(),
             version: Some("1.0.0".into()),
@@ -4891,7 +4897,7 @@ mod tests {
         };
         let viewport = Rect::from_min_size(pos2(0., 0.), vec2(400., 480.));
 
-        let run_with_failure = |failure: Failure, press_reconnect: bool| {
+        let mut run_with_failure = |failure: Failure, press_reconnect: bool| {
             let (mut h, _events, _input) = harness();
             h.failure = Some(Fault::Loader(failure));
             let mut focus = Focus::default();
@@ -4900,7 +4906,7 @@ mod tests {
             }
             let mut nav = None;
             let mut end_y = 0.0_f32;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, press_reconnect, |_| false, false);
                 let mut rows = DrawerRows {
                     ui,
@@ -4918,9 +4924,8 @@ mod tests {
                 end_y = rows.y;
                 let back = qa_id("decky-back");
                 focus.end(&[back], back);
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
             (nav, end_y)
         };
 
@@ -5034,14 +5039,16 @@ mod tests {
     fn w13_dom_ack_commit_only_after_current_ticket_acceptance() {
         let (mut h, _events, mut input) = harness();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut now = 0.0;
         let mut frame = |h: &mut Host, keys: &[Press], events: Vec<egui::Event>| {
             now += 0.32;
             h.keys.extend_from_slice(keys);
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
-            }, |ui| h.keyboard(ui, screen, 0.72, &Theme::default(), now, true)).textures_delta.clear();
+            }, |ui| h.keyboard(ui, screen, 0.72, &Theme::default(), now, true));
+            textures.finish(&mut out);
         };
         h.gesture = Some(Instant::now());
         h.keyboard_request(json!({"type":"keyboard","id":7,"secret":false,
@@ -5132,6 +5139,7 @@ mod tests {
 
         for from_pad in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = egui::FontDefinitions::default();
             let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
             for font in [
@@ -5193,7 +5201,7 @@ mod tests {
                         back_rect = ui.ctx().read_response(back_id).map(|r| r.interact_rect);
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (nav, back_rect)
             };
 
@@ -5244,6 +5252,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for font in [
@@ -5305,7 +5314,7 @@ mod tests {
                 // Read inside the active pass (egui 0.37 swaps prev/this_pass at end_pass without clearing this_pass).
                 back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts: Vec<String> = out
                 .shapes
                 .iter()
