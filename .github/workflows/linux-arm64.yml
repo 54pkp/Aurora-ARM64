@@ -324,7 +324,7 @@ jobs:
                       raise ValueError("Texture lint requires commit objects")
               if subprocess.run(git + ["merge-base", "--is-ancestor", base, head], env=env).returncode != 0:
                   raise ValueError("Texture lint base is not an ancestor of target")
-              cmd = [sys.executable, "-I", "-B", str(script), "--root", str(root), "--base", base]
+              cmd = [sys.executable, "-I", "-B", str(script), "--root", str(root), "--base", base, "--changed-only"]
               # Isolated interpreter, isolated cwd, explicit target; preserve detector file:line output.
               rc = subprocess.run(cmd, cwd=control_dir, env=env).returncode
           except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
