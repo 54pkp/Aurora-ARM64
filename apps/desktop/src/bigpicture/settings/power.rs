@@ -40,9 +40,13 @@ fn step_power_preset<T: Copy + Ord>(presets: &[T], current: T, delta: i32) -> T 
 
 const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_error";
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
-static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
+const CHARGE_SAVE_ERROR: &str = "aurora_power_charge_save_error";
 static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static CHARGE_PREF_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+fn charge_save_error_visible(recorded: Option<(u64, u64)>, visit: u64, wake: u64) -> bool {
+    recorded == Some((visit, wake))
+}
 const CHARGE_CAP_TTL:Duration=Duration::from_secs(15);
 #[cfg(any(test, target_os = "linux"))]
 const CHARGE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(3);
@@ -440,7 +444,13 @@ impl ChargeJournal {
             _ => None,
         };
         let readback = self.probe_readback(cap);
-        self.evidence.observe_completed_probe(result, readback, started, sampled);
+        self.evidence.observe_completed_probe_for_expected(
+            result,
+            self.request.policy.expected_readback_pct(),
+            readback,
+            started,
+            sampled,
+        );
     }
 }
 
@@ -617,6 +627,34 @@ impl ChargeReceiptEvidence {
         self.project(Some(result), true, current, false);
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    fn observe_completed_probe_for_expected(&mut self, result: armada_power::ChargeResult,
+        expected_pct: u8, readback: Option<(bool, u8)>, started: Instant, sampled: Instant) {
+        let current = readback.filter(|_| charge_probe_fresh(started, sampled, sampled));
+        self.project_for_expected(Some(result), expected_pct, true, current, false);
+    }
+
+    fn project_for_expected(&mut self, result: Option<armada_power::ChargeResult>,
+        expected_pct: u8, same_policy: bool, current: Option<(bool, u8)>,
+        fresh_probe_pending: bool) -> ChargeReceiptView {
+        // If an earlier Unconfirmed/Stale transaction is followed by a fresh
+        // same-generation hardware reading that already matches the configured
+        // target, retire the stale failure receipt instead of contradicting the
+        // live hardware reading (without claiming the old write applied it).
+        if !self.expired
+            && same_policy
+            && matches!(
+                result,
+                Some(armada_power::ChargeResult::Unconfirmed(_) | armada_power::ChargeResult::Stale)
+            )
+            && current == Some((true, expected_pct))
+        {
+            self.expired = true;
+            return ChargeReceiptView::Expired;
+        }
+        self.project(result, same_policy, current, fresh_probe_pending)
+    }
+
     fn project(&mut self, result: Option<armada_power::ChargeResult>, same_policy: bool,
         current: Option<(bool, u8)>, fresh_probe_pending: bool) -> ChargeReceiptView {
         use armada_power::ChargeResult::Unconfirmed;
@@ -644,6 +682,25 @@ enum ChargeEditMode {
     Change { apply: bool },
     Retry(u64),
     ApplyConfigured,
+}
+
+fn charge_control_note(
+    pending: ChargePendingView,
+    saved: Option<armada_power::ChargeLimitPolicy>,
+    observed_actual: Option<u8>,
+    charge: &ChargeView,
+    enabled: bool,
+) -> String {
+    if let Some(note) = pending.note() {
+        note.to_owned()
+    } else if saved.is_none() {
+        t!("Charge limit preference could not be read").to_owned()
+    } else if matches!((saved, observed_actual), (Some(policy), Some(pct)) if pct != policy.expected_readback_pct()) {
+        let mismatch = t!("Configured charge limit differs from the hardware reading");
+        if enabled { mismatch.to_owned() } else { format!("{mismatch} · {}", charge.message()) }
+    } else {
+        charge.message().to_owned()
+    }
 }
 
 fn charge_recovery_mode(
@@ -1168,13 +1225,9 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let (actual, status) = charge.readback(scope_live, pending);
     let (display_actual, display_status, display_ac) = active_charge_display(
         !f.app.demo && charge_gate.current(), pending, (actual, status), Some(&battery));
-    let note = if let Some(note) = pending.note() { note.to_owned() }
-        else if saved.is_none() { t!("Charge limit preference could not be read").to_owned() }
-        else if matches!((saved, display_actual), (Some(policy), Some(pct)) if pct != policy.expected_readback_pct()) {
-            let mismatch = t!("Configured charge limit differs from the hardware reading");
-            if enabled { mismatch.to_owned() } else { format!("{mismatch} · {}", charge.message()) }
-        }
-        else { charge.message().to_owned() };
+    // Check `actual` from the live Settings probe so passive-worker lag after
+    // resume, replug or vendor rejection never hides a real configured/effective mismatch.
+    let note = charge_control_note(pending, saved, actual, &charge, enabled);
     let toggle_cap = cap.clone();
     out.push(charge_enabled_row(saved, enabled, &note, act(move |bp, f, ctx| {
         let Some(pol) = saved else { return; };
@@ -1209,7 +1262,13 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         let fresh_probe_pending = matches!(&charge, ChargeView::Waiting | ChargeView::Stale);
         let old_evidence = j.evidence;
         let same_policy = prefs.same_charge(j.saved) && saved == Some(j.request.policy);
-        let view = j.evidence.project(j.result, same_policy, current, fresh_probe_pending);
+        let view = j.evidence.project_for_expected(
+            j.result,
+            j.request.policy.expected_readback_pct(),
+            same_policy,
+            current,
+            fresh_probe_pending,
+        );
         if j.evidence != old_evidence {
             ctx.data_mut(|d| {
                 if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|old|
@@ -1247,7 +1306,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:label.into(),danger:false,checked:false,
             act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(cap),pol,pol,mode))});
     }
-    if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire){
+    let save_error = ctx.data(|d| d.get_temp::<(u64, u64)>(Id::unique(CHARGE_SAVE_ERROR)));
+    if charge_save_error_visible(save_error, charge_scope.visit, charge_scope.wake) {
         out.push(Row::Info{label:t!("Battery charge limit").into(),value:t!("Charge limit preference write not confirmed").into()});
     }
     #[cfg(target_os = "linux")]
@@ -1765,7 +1825,6 @@ pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimi
         let json=serde_json::to_string_pretty(&policy).map_err(|_|Error::new(ErrorKind::InvalidData,"charge preference serialization"))?;
         persist_charge_policy_with(previous,policy,||read_charge_pref(&path),||display_ergonomics::save_json_atomic_private(&path,&json))
     })();
-    CHARGE_PREFERENCE_SAVED.store(result.is_ok(),std::sync::atomic::Ordering::Release);
     result
 }
 fn retryable_charge(
@@ -1815,9 +1874,13 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         bp.settings.charge_limit_loaded = observed.is_some();
         update_preference_readback(ctx, |memo| memo.charge = observed);
         CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
-        ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), (scope.visit, scope.wake));
+            d.remove::<ChargeJournal>(journal_key());
+        });
         ctx.request_repaint();return;
     }
+    ctx.data_mut(|d| d.remove::<(u64, u64)>(Id::unique(CHARGE_SAVE_ERROR)));
     bp.settings.charge_limit_policy=next;
     update_preference_readback(ctx, |memo| memo.charge = Some(next));
     let ticket=CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
@@ -2753,6 +2816,83 @@ mod w16_charge_pref_tests{
         let old=armada_power::ChargeLimitPolicy::default();let mut next=old;next.enabled=true;
         let n=Cell::new(0);
         assert!(persist_charge_policy_with(old,next,||{n.set(n.get()+1);Ok(Some(if n.get()==1{old}else{next}))},||panic!("stale save")).is_err());
+    }
+
+    #[test]
+    fn w52_m27u_charge_control_note_reports_mismatch_from_probe_even_before_passive_corroboration() {
+        use armada_power::{ChargeProbe::ReadOnly, ChargeSettingsProbe};
+        let configured = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 85 };
+        let view = ChargeView::Probe(ChargeSettingsProbe::without_status(ReadOnly(70)));
+        // Passive battery worker still lags (None), but Settings probe already observed 70% != 85%.
+        assert_eq!(
+            charge_control_note(ChargePendingView::Idle, Some(configured), Some(70), &view, true),
+            t!("Configured charge limit differs from the hardware reading")
+        );
+        assert_eq!(
+            charge_control_note(ChargePendingView::Idle, Some(configured), Some(70), &view, false),
+            format!("{} · {}", t!("Configured charge limit differs from the hardware reading"), view.message())
+        );
+        assert_eq!(
+            charge_control_note(ChargePendingView::Idle, Some(configured), Some(85), &view, true),
+            view.message()
+        );
+        assert_eq!(
+            charge_control_note(ChargePendingView::Current, Some(configured), Some(70), &view, false),
+            t!("Charge limit request pending")
+        );
+        assert_eq!(
+            charge_control_note(ChargePendingView::Retiring, Some(configured), Some(70), &view, false),
+            t!("Charge limit review expired; effect not confirmed")
+        );
+        assert_eq!(
+            charge_control_note(ChargePendingView::Idle, None, Some(70), &view, false),
+            t!("Charge limit preference could not be read")
+        );
+    }
+
+    #[test]
+    fn w52_m27u_charge_receipt_retires_unconfirmed_once_same_generation_matches_target() {
+        use armada_power::ChargeResult::{Stale, Unconfirmed};
+        use ChargeReceiptView::{Expired, Outcome};
+
+        // Delayed hardware convergence: write returned Unconfirmed(Some(70)), then fresh probe reads 80%.
+        let mut evidence = ChargeReceiptEvidence::default();
+        assert_eq!(
+            evidence.project_for_expected(Some(Unconfirmed(Some(70))), 80, true, Some((true, 70)), false),
+            Outcome(Unconfirmed(Some(70)))
+        );
+        // Once hardware reads 80% on the same generation, stale failure receipt retires as Expired (never Applied).
+        assert_eq!(
+            evidence.project_for_expected(Some(Unconfirmed(Some(70))), 80, true, Some((true, 80)), false),
+            Expired
+        );
+        // Later drift back to 70% must not resurrect the retired failure receipt.
+        assert_eq!(
+            evidence.project_for_expected(Some(Unconfirmed(Some(70))), 80, true, Some((true, 70)), false),
+            Expired
+        );
+
+        // Same convergence rule for a Stale receipt and background observe_completed_probe_for_expected.
+        let start = Instant::now();
+        let sampled = start + Duration::from_millis(50);
+        let mut bg = ChargeReceiptEvidence::default();
+        bg.observe_completed_probe_for_expected(Stale, 80, Some((true, 80)), start, sampled);
+        assert_eq!(bg.project_for_expected(Some(Stale), 80, true, Some((true, 80)), false), Expired);
+
+        // A different-generation 80% also expires (already handled by charge_receipt_view).
+        let mut replaced = ChargeReceiptEvidence::default();
+        assert_eq!(
+            replaced.project_for_expected(Some(Unconfirmed(Some(70))), 80, true, Some((false, 80)), false),
+            Expired
+        );
+    }
+
+    #[test]
+    fn w52_m27u_charge_save_error_retires_on_wake_or_reentry() {
+        assert!(charge_save_error_visible(Some((7, 3)), 7, 3));
+        assert!(!charge_save_error_visible(Some((7, 3)), 8, 3)); // page re-entry
+        assert!(!charge_save_error_visible(Some((7, 3)), 7, 4)); // suspend/resume
+        assert!(!charge_save_error_visible(None, 7, 3));
     }
 }
 
