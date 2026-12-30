@@ -26732,7 +26732,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
 
 mod chat_emoticons;
 mod chat_history;
-mod chat_invites;
+pub(super) mod chat_invites;
 mod quick_chat;
 
 /// The chat's message history (scrolls with up/down while focused).
