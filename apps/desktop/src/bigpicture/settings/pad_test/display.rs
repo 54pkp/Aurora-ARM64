@@ -239,7 +239,8 @@ fn displayed_device<'a>(initial: &'a Device, view: &'a View) -> &'a Device {
 struct TouchWitness {
     shown: Option<(Id, Rect)>,
     frame: u64,
-    armed: bool,
+    // Captured when the pointer goes down, never inferred from the release frame.
+    armed: Option<Id>,
     down: bool,
     consumed: Option<u64>,
 }
@@ -287,6 +288,10 @@ impl Canvas<'_> {
     // Keep the old widget IDs (keyboard/accessibility focus), but only authorize a touch
     // against the same, completely presented target throughout its down/up gesture.
     fn button(&self, ui: &Ui, rect: Rect, id: Id, enabled: bool) -> (egui::Response, bool) {
+        self.button_in_scope(ui, rect, id, enabled, self.touch_scope)
+    }
+
+    fn button_in_scope(&self, ui: &Ui, rect: Rect, id: Id, enabled: bool, scope: Id) -> (egui::Response, bool) {
         let enabled = enabled && ui.is_enabled() && rect.is_positive()
             && self.p.clip_rect().contains_rect(rect);
         let hit = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
@@ -305,23 +310,25 @@ impl Canvas<'_> {
         ));
         let shown = enabled.then_some((self.touch_scope, rect));
         let pointer_clicked = hit.clicked_by(primary);
+        let down_on_target = hit.is_pointer_button_down_on();
         let pointer_ok = ui.ctx().data_mut(|data| {
             let before = data.get_temp::<TouchWitness>(key).unwrap_or_default();
             let stable = shown.is_some() && shown == before.shown
                 && frame <= before.frame.saturating_add(1);
+            let same_down = before.armed == Some(scope);
             let armed = stable && !scrolled && if pressed {
-                down && !released && hit.is_pointer_button_down_on()
+                down && !released && down_on_target
                     && origin.is_some_and(|p| rect.contains(p))
             } else {
-                down && !released && before.armed
+                down && !released && same_down
             };
             // egui can batch a clean tap into one input frame. An older held contact
             // never borrows that later press to validate its own release.
             let click = pointer_clicked && stable && !scrolled && released && before.consumed != Some(frame)
-                && (before.armed || (pressed && !before.down && !down))
+                && (same_down || (pressed && !before.down && !down))
                 && pos.is_some_and(|p| rect.contains(p));
             let consumed = if click { Some(frame) } else { before.consumed };
-            data.insert_temp(key, TouchWitness { shown, frame, armed, down, consumed });
+            data.insert_temp(key, TouchWitness { shown, frame, armed: armed.then_some(scope), down, consumed });
             click
         });
         let clicked = enabled && if pointer_clicked { pointer_ok } else { hit.clicked() };
@@ -504,7 +511,7 @@ impl Canvas<'_> {
     fn key(&self, x: f32, y: f32, width: f32, label: &str, bit: u32, view: &View) {
         let t = self.t;
         let seen = view.seen.0 & bit != 0;
-        let on = view.live.as_ref().is_some_and(|l| Buttons::from_live(l).0 & bit != 0);
+        let on = view.live.as_ref().is_some_and(|l| Buttons::observed(l).0 & bit != 0);
         let accent = self.accent_color();
         let raised = self.raised_color();
         let bg = if on {
@@ -728,7 +735,7 @@ fn detail_axes<const N: usize>(values: [Option<f32>; N], digits: usize) -> Strin
 }
 
 impl Canvas<'_> {
-    fn detail_tabs(&self, ui: &Ui, active: Section, tabs_enabled: bool, motion_capable: bool) -> Option<Section> {
+    fn detail_tabs(&self, ui: &Ui, active: Section, tabs_enabled: bool, motion_capable: bool, scope: Id) -> Option<Section> {
         let mut picked = None;
         for (i, (section, label)) in Section::available(motion_capable).iter().copied().zip([
             t!("General"), t!("Left stick"), t!("Right stick"), t!("Motion sensors"),
@@ -736,7 +743,7 @@ impl Canvas<'_> {
             let x = TAB_X + i as f32 * TAB_STEP;
             let rect = self.box_at(x, 86.0, TAB_W, TAB_H);
             let enabled = tabs_enabled && ui.is_enabled();
-            let (response, clicked) = self.button(ui, rect, Id::unique(("calibration-readback-section", i)), enabled);
+            let (response, clicked) = self.button_in_scope(ui, rect, Id::unique(("calibration-readback-section", i)), enabled, scope);
             let selected = section == active;
             let hot = enabled && (response.hovered() || response.has_focus());
             let color = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_PILL }
@@ -937,8 +944,11 @@ fn draw(
     } else {
         d.device_header(displayed_device(pad, view), detail.is_some());
     }
+    // A shoulder round-trip or expired sample can change the reader epoch without
+    // painting an intervening frame. Bind tab pointer-down, not the global Close.
+    let tab_scope = d.touch_scope.with((view.generation, view.details.as_ref().map(|reader| reader.revision())));
     let picked = detail.and_then(|(section, _, capable, enabled)|
-        d.detail_tabs(ui, section, !leaving && enabled, capable));
+        d.detail_tabs(ui, section, !leaving && enabled, capable, tab_scope));
     let mut calibrate_clicked = false;
     if let Some((section, sample, capable, _)) = detail.filter(|(section, _, _, _)| *section != Section::General) {
         d.read_only_detail(section, sample, capable, view, c);
@@ -1332,6 +1342,167 @@ mod tests {
         assert_eq!(render(after_scroll, &next, event(tap_point, false)), (false, true, false));
     }
 
+    // Logical screen points correspond to the official 1920x1080, DPR 1.42 capture.
+    fn controller_raw_input(zoom: f32, events: Vec<egui::Event>) -> RawInput {
+        let mut input = RawInput { focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.) / (1.42 * zoom))),
+            events, ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+        input
+    }
+
+    #[test]
+    fn m30n_pad_test_unmapped_axes_never_claim_neutral() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                for zoom in [1.0_f32, 1.5] {
+                    let ctx = test_context();
+                    ctx.set_zoom_factor(zoom);
+                    let mut textures = FrameTextures::default();
+                    // egui applies a pending zoom by reusing the previous viewport
+                    // rect for one pass. Consume that real output before interaction.
+                    let mut warmup = ctx.run_ui(controller_raw_input(zoom, vec![]), |_| {});
+                    textures.finish(&mut warmup);
+                    let pad = Device { id: "same-open-pad".into(), name: "Synthetic".into(), backend: "SDL3",
+                        vendor: 1, product: 2, has_gyro: false };
+                    let mut tracking = super::super::details::Tracking::default();
+                    let start = std::time::Instant::now();
+                    // Same connection: full -> removed right -> partial -> missing
+                    // capability ABI on both sides -> restored, actually centered.
+                    for (index, right_x, right_y, right_t, left) in [
+                        (0, Some(true), Some(true), Some(true), Some(true)),
+                        (1, Some(false), Some(false), Some(false), Some(true)),
+                        (2, Some(true), Some(false), Some(false), Some(true)),
+                        (3, None, None, None, None),
+                        (4, Some(true), Some(true), Some(true), Some(true)),
+                    ] {
+                        let mut input = LiveInput { raw_lx: 0.61, lx: 0.50, raw_ly: -0.22, ly: -0.18,
+                            raw_lt: 0.47, lt: 0.33, ..Default::default() };
+                        input.pad_test.axes = [left, left, right_x, right_y, left, right_t];
+                        if index == 2 { input.raw_rx = 0.50; input.rx = 0.25; }
+                        let now = start + std::time::Duration::from_millis(index * 16);
+                        tracking.ingest(&input, None, now, false);
+                        let sample = tracking.sample(now).unwrap().0;
+                        let view = View { live: Some(super::super::visible(&input)), details: Some(tracking.clone()),
+                            ..View::default() };
+                        for section in [Section::General, Section::Right, Section::Left] {
+                            let mut scale = 0.;
+                            let mut out = ctx.run_ui(controller_raw_input(zoom, vec![]), |ui| {
+                                scale = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap().2;
+                                draw_read_only(ui, &Theme::default(), zoom, &pad, &view, PadCalibration::default(),
+                                    false, false, section, Some(sample), false, true);
+                            });
+                            textures.finish(&mut out);
+                            assert!((out.pixels_per_point - 1.42 * zoom).abs() < 0.01);
+                            let has = |expected: &str| out.shapes.iter().any(|s| matches!(&s.shape,
+                                egui::Shape::Text(t) if t.galley.job.text == expected));
+                            if section == Section::General {
+                                let centers = usize::from(left == Some(true)) + usize::from(right_y == Some(true));
+                                for radius in [7.5, 12.] {
+                                    assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                                        egui::Shape::Circle(c) if (c.radius - radius * scale).abs() < 0.01)).count(), centers);
+                                }
+                                assert_eq!(has("47%  →  33%"), left == Some(true));
+                                assert_eq!(has("0%  →  0%"), right_t == Some(true));
+                                if index == 2 { assert!(has("X +0.50    Y —")); }
+                            } else if section == Section::Right {
+                                if right_t == Some(true) {
+                                    assert!(has("0%  →  0%") && has("X +0.00     Y +0.00"));
+                                } else {
+                                    let missing = t!("Unavailable");
+                                    assert!(has(&format!("{missing}  →  {missing}")));
+                                    let x = if index == 2 { "+0.50" } else { missing };
+                                    assert!(has(&format!("X {x}     Y {missing}")));
+                                    assert!(!has("X +0.00     Y +0.00"));
+                                }
+                            } else {
+                                assert_eq!(has("47%  →  33%"), left == Some(true));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m30n_read_only_tab_touch_cannot_cross_unpainted_epoch() {
+        use super::super::details::{Tracking, MAX_SAMPLE_AGE};
+        use std::time::{Duration, Instant};
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                for zoom in [1.0_f32, 1.5] {
+                    let ctx = test_context();
+                    ctx.set_zoom_factor(zoom);
+                    let mut textures = FrameTextures::default();
+                    // egui applies a pending zoom by reusing the previous viewport
+                    // rect for one pass. Consume that real output before interaction.
+                    let mut warmup = ctx.run_ui(controller_raw_input(zoom, vec![]), |_| {});
+                    textures.finish(&mut warmup);
+                    let pad = Device { id: "tab-fixture".into(), name: "Pad".into(), backend: "SDL3",
+                        vendor: 1, product: 2, has_gyro: false };
+                    let bound = std::sync::Arc::new(pad.clone());
+                    let neutral = LiveInput::default();
+                    let mut reader = Tracking::default();
+                    let mut at = Instant::now();
+                    reader.ingest(&neutral, None, at, false);
+                    let mut render = |r: &Tracking, now: Instant, enabled: bool, events| {
+                        let sample = r.sample(now).map(|(s, _)| s);
+                        let view = View { bound: Some(bound.clone()), generation: Some(9), live: Some(neutral.clone()),
+                            details: Some(r.clone()), ..Default::default() };
+                        let mut result = (false, None);
+                        let mut out = ctx.run_ui(controller_raw_input(zoom, events), |ui| {
+                            result = draw_read_only(ui, &Theme::default(), zoom, &pad, &view,
+                                PadCalibration::default(), false, false, r.section, sample, false, enabled);
+                        });
+                        textures.finish(&mut out);
+                        assert!((out.pixels_per_point - 1.42 * zoom).abs() < 0.01);
+                        result
+                    };
+                    let event = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }];
+                    assert_eq!(render(&reader, at, true, vec![]), (false, None)); // warmup
+                    let right = ctx.read_response(Id::unique(("calibration-readback-section", 2usize))).unwrap().rect.center();
+                    for gap in [false, true] {
+                        assert_eq!(render(&reader, at, true, event(right, true)), (false, None));
+                        let down_revision = reader.revision();
+                        if gap {
+                            at += MAX_SAMPLE_AGE + Duration::from_millis(1);
+                            reader.ingest(&neutral, Some(0), at, false); // no unavailable draw
+                        } else {
+                            let mut previous = 0;
+                            for bits in [0x0200, 0, 0x0100, 0] {
+                                at += Duration::from_millis(1);
+                                reader.ingest(&LiveInput { raw_buttons: bits, ..Default::default() }, Some(previous), at, false);
+                                if bits == 0x0200 { assert_eq!(reader.section, Section::Left); }
+                                previous = bits;
+                            } // no draw during General -> Left -> General
+                        }
+                        assert_eq!(reader.section, Section::General);
+                        assert_ne!(reader.revision(), down_revision);
+                        assert_eq!(render(&reader, at, true, event(right, false)), (false, None));
+                        assert_eq!(render(&reader, at, true, event(right, true)), (false, None));
+                        assert_eq!(render(&reader, at, true, event(right, false)), (false, Some(Section::Right)));
+                    }
+                    // A genuinely new down on the first repaint of a new epoch is
+                    // valid on a still-presented device/rect; it must not need two taps.
+                    at += MAX_SAMPLE_AGE + Duration::from_millis(1);
+                    reader.ingest(&neutral, None, at, false);
+                    assert_eq!(render(&reader, at, true, event(right, true)), (false, None));
+                    assert_eq!(render(&reader, at, true, event(right, false)), (false, Some(Section::Right)));
+                    assert_eq!(render(&reader, at, false, event(right, true)), (false, None));
+                    assert_eq!(render(&reader, at, false, event(right, false)), (false, None));
+                    let close = ctx.read_response(Id::unique("close-controller-test")).unwrap().rect.center();
+                    assert_eq!(render(&reader, at, false, event(close, true)), (false, None));
+                    at += MAX_SAMPLE_AGE + Duration::from_millis(1);
+                    reader.ingest(&neutral, None, at, false);
+                    assert_eq!(render(&reader, at, false, event(close, false)), (true, None));
+                }
+            });
+        }
+    }
+
     #[test]
     fn read_only_general_routes_only_supported_tabs_and_hides_missing_axes() {
         for capable in [false, true] {
@@ -1339,7 +1510,7 @@ mod tests {
             let mut textures = FrameTextures::default();
             let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
                 vendor: 1, product: 2, has_gyro: capable };
-            let live = LiveInput { raw_lx: f32::NAN, has_motion: true,
+            let live = LiveInput { pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() }, raw_lx: f32::NAN, has_motion: true,
                 gyro: [0.0, 1.0, 2.0], ..Default::default() };
             let mut tracking = super::super::details::Tracking::default();
             let now = std::time::Instant::now();
@@ -1371,7 +1542,7 @@ mod tests {
         let mut textures = FrameTextures::default();
         let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
             vendor: 1, product: 2, has_gyro: false };
-        let mut reading = LiveInput {
+        let mut reading = LiveInput { pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() },
             raw_lx: 0.46, raw_ly: -0.31, lx: 0.22, ly: -0.13, raw_lt: 0.79, lt: 0.37,
             raw_rx: -0.57, raw_ry: 0.63, rx: -0.35, ry: 0.48, raw_rt: 0.81, rt: 0.58,
             ..Default::default()
@@ -1624,7 +1795,7 @@ mod tests {
             battery_percent: None,
             has_rumble: true,
             has_gyro: false,
-            live: LiveInput::default(),
+            live: LiveInput { pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() }, ..Default::default() },
         };
         let selected = Device::from(&pad);
         let observer = || View {
@@ -1674,7 +1845,7 @@ mod tests {
                 Some((selected.id.as_str(), back_at)));
         }
         assert!(view.exit);
-        pad.live = LiveInput::default();
+        pad.live = LiveInput { pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() }, ..Default::default() };
         let release_at = back_at + HOLD + Duration::from_millis(16);
         view.ingest_pads(&selected, std::slice::from_ref(&pad), false, release_at);
         assert!(view.held.is_none());

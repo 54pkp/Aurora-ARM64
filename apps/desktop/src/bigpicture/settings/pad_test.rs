@@ -1588,6 +1588,14 @@ impl Buttons {
         }
         Self(result)
     }
+
+    // Only the read-only key and tested-history use the paired physical click.
+    // Probe chords, Back handling and the game/raw button mask retain their semantics.
+    fn observed(live: &LiveInput) -> Self {
+        let mut bits = Self::from_live(live);
+        if live.pad_test.paired_click { bits.0 |= Self::TOUCH; }
+        bits
+    }
 }
 
 fn rounded(v: f32, scale: f32, min: f32, max: f32) -> f32 {
@@ -1604,6 +1612,7 @@ fn visible(live: &LiveInput) -> LiveInput {
     let mut v = live.clone();
     // The rounded display sample must never advertise authority for its values.
     v.raw_gyro_report = None;
+    v.pad_test.axes = [None; 6]; // only the original, unrounded analog projection carries this proof
     v.fallback_quicktest = None; // rounded display values are not producer evidence
     for x in [
         &mut v.raw_lx,
@@ -2295,7 +2304,7 @@ impl View {
                     self.probe_key_edge = true;
                 }
             }
-            let pressed = Buttons::from_live(&pad.live);
+            let pressed = Buttons::observed(&pad.live);
             // A held confirm or stuck button on entry must not mark that
             // control as tested or prevent checking other buttons.
             let pending = self.opening.get_or_insert(pressed);
@@ -3808,6 +3817,7 @@ pub(super) fn fixture(bp: &mut BigPicture, ctx: &Context) {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn example() -> Test {
     let input = LiveInput {
+        pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() },
         raw_lx: 0.49,
         raw_ly: 0.44,
         lx: 0.41,
@@ -3918,7 +3928,9 @@ mod selection_tests {
             battery_percent: None,
             has_rumble: false,
             has_gyro: false,
-            live: LiveInput { raw_buttons, ..Default::default() },
+            live: LiveInput { raw_buttons,
+                pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() },
+                ..Default::default() },
         }
     }
 
@@ -4888,6 +4900,45 @@ mod selection_tests {
         assert!(!test.button_exit_barrier(|| at + QUIET - Duration::from_millis(1), true).0);
         assert!(test.button_exit_barrier(|| at + QUIET, true).0);
         assert!(test.shared.lock().unwrap().retired);
+    }
+
+    #[test]
+    fn m30n_pad_test_pairs_independent_touch_click() {
+        use client::pads::{NativeTouchCapabilities, TouchpadFinger};
+        let at = Instant::now();
+        let pair = NativeTouchCapabilities { paired: true, click: [true, true, false],
+            contact: [true, true, false], ..Default::default() };
+        let mut pad = odin_deck("sdl-1#ip=odin-0");
+        let selected = Device::from(&pad);
+        for side in 0..2 {
+            let mut view = View::default();
+            let mut fingers = [TouchpadFinger::default(); 3];
+            let publish = |v: &mut View, p: &mut DetectedController, caps, sample: &[TouchpadFinger; 3]| {
+                p.live.pad_test.observe_pair(caps, sample);
+                v.ingest_pads(&selected, std::slice::from_ref(p), false, at);
+                Buttons::observed(v.live.as_ref().unwrap()).0 & Buttons::TOUCH
+            };
+            fingers[side].down = true;
+            assert_eq!(publish(&mut view, &mut pad, pair, &fingers), 0); // contact only
+            fingers[side].click = true;
+            assert_eq!(publish(&mut view, &mut pad, NativeTouchCapabilities::default(), &fingers), 0);
+            assert_eq!(publish(&mut view, &mut pad, NativeTouchCapabilities {
+                paired: true, ..Default::default() }, &fingers), 0); // unproven button
+            assert_eq!(view.seen.0 & Buttons::TOUCH, 0);
+            assert_eq!(publish(&mut view, &mut pad, pair, &fingers), Buttons::TOUCH);
+            assert_eq!(Buttons::from_live(&pad.live).0 & Buttons::TOUCH, 0); // no game/probe remap
+            fingers[side].click = false;
+            assert_eq!(publish(&mut view, &mut pad, pair, &fingers), 0);
+            assert_eq!(view.seen.0 & Buttons::TOUCH, Buttons::TOUCH);
+            let replacement = odin_deck("sdl-7#ip=odin-0");
+            view.ingest_pads(&selected, std::slice::from_ref(&replacement), false, at);
+            assert_eq!(view.bound.as_ref().unwrap().id, replacement.id);
+            assert_eq!(view.seen.0 & Buttons::TOUCH, 0);
+            assert_eq!(Buttons::observed(view.live.as_ref().unwrap()).0 & Buttons::TOUCH, 0);
+        }
+        // A normal single surface keeps the standard physical SDL touchpad button.
+        pad.live.touchpad = true;
+        assert_eq!(Buttons::observed(&pad.live).0 & Buttons::TOUCH, Buttons::TOUCH);
     }
 
     #[test]
