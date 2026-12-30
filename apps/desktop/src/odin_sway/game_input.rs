@@ -852,6 +852,11 @@ fn poll_gyro(
     if !shared.same(&receipt.target,Instant::now()){
         shared.close_gate(&gate);drop(lease);return Availability::Checking.into();
     }
+    if !selected && let Some(&(pid,born))=shared.cursor_process.get() {
+        let keep=shared.clone();let observed=receipt.target.clone();let open=gate.clone();
+        lease.bind_native_right_reader(key.owner,key.login,pid,born,
+            Arc::new(move||open.load(Acquire) && keep.same(&observed,Instant::now())));
+    }
     state.active=Some(Active{target:receipt.target.clone(),device,serial:receipt.serial,gate,lease,shared:shared.clone()});
     Availability::Checking.into()
 }

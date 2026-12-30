@@ -3535,6 +3535,19 @@ pub fn spawn_with_steamclient(
     pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
 ) -> Result<Child, String> {
+    spawn_with_steamclient_route(app, install_dir, args, ipc_env, account, pads, overlay, ignore_physical_pads,
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        vela_npusr,
+    ).map(|(child,_)|child)
+}
+
+/// Whether this actual successful launch staged the verified native ELF client.
+/// This flag only restricts the optional read-only channel; it cannot grant input.
+pub(crate) fn spawn_with_steamclient_route(
+    app: &OwnedApp, install_dir: &Path, args: &LaunchArgs, ipc_env: &str, account: &str,
+    pads: Option<&str>, overlay: Option<(u16, &str)>, ignore_physical_pads: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] vela_npusr: Option<VelaNpusr>,
+) -> Result<(Child,bool), String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let private = odin_launch::private_play_root(app.app_id)?;
     let connect = safe_connect_args(&args.connect)?;
@@ -3692,11 +3705,15 @@ pub fn spawn_with_steamclient(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let native_readable=!uses_proton && linux_guest_so.is_some() && private.is_none();
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let native_readable=false;
     spawn_tracked_render_child(
         &mut cmd, app.app_id, args.generation.as_ref(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
-    ).map_err(|e| {
+    ).map(|child|(child,native_readable)).map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
     })

@@ -2208,6 +2208,8 @@ struct GyroOutputState {
     last_write: Option<GyroLastWrite>,
     last_sequence: u64,
     pending_relative: Option<GyroRelativePending>,
+    native_read_gate: Option<NativeReadGate>,
+    native_right: Option<NativeRightSample>,
 }
 impl GyroOutputState {
     fn clear(&mut self) {
@@ -2215,6 +2217,8 @@ impl GyroOutputState {
         self.target = None;
         self.receipt = GyroOutputReceipt::Unavailable;
         self.last_write = None;
+        self.native_right = None;
+        self.native_read_gate = None;
         self.last_sequence = 0;
     }
     fn valid(&mut self, app:model::AppId, device:u32, id:&str, ready:bool)->Option<GyroOutputTarget> {
@@ -2229,6 +2233,7 @@ impl GyroOutputState {
         }
     }
     fn observe(&mut self, app:model::AppId,device:u32,id:&str,valid:bool){
+        self.native_right = None; // each real producer iteration must replace its own observation
         if valid && app!=0 && device!=0 {self.endpoint=Some((GyroInputEndpoint{app,device_generation:device,id:id.to_owned()},std::time::Instant::now()));}
         else {self.endpoint=None;self.clear();}
     }
@@ -2429,6 +2434,43 @@ impl GyroForegroundLease {
 
     /// History of the exact still-live lease, distinct from this sample's Idle.
     pub fn last_write(&self) -> Option<GyroLastWrite> { self.readback().last_write }
+}
+// Read-only native Steam Input, bound to the very same sampler and real
+// compositor lease. A display proof or virtual-pad count cannot install it.
+struct NativeReadGate {
+    owner:u64, login:u64, pid:u32, born:u64, epoch:u64,
+    current:std::sync::Arc<dyn Fn()->bool + Send + Sync>,
+}
+#[derive(Clone,Copy)]
+struct NativeRightSample {epoch:u64,device:u32,settings:(u64,u64),physical:[i16;2],axes:[i16;2],at:std::time::Instant}
+impl GyroForegroundLease {
+    pub fn bind_native_right_reader(&self, owner:u64, login:u64, pid:u32, born:u64,
+        current:std::sync::Arc<dyn Fn()->bool + Send + Sync>) {
+        if !std::ptr::eq(self.output,gyro_output_state()) || owner==0 || login==0 || pid<=1 || born==0 {return;}
+        let Ok(mut s)=self.output.lock() else{return};
+        if s.target.as_ref().is_some_and(|t|t.epoch==self.epoch) && current(){
+            s.native_read_gate=Some(NativeReadGate{owner,login,pid,born,epoch:self.epoch,current});
+        }
+    }
+}
+pub(crate) fn native_right_frame(owner:u64,login:u64,app:u32,pid:u32)
+    -> Option<(u64,u32,[i16;2],[i16;2],u32)> {
+    let (epoch,session,born,gate)={
+        let s=gyro_output_state().try_lock().ok()?;let g=s.native_read_gate.as_ref()?;let t=s.target.as_ref()?;
+        if g.epoch!=t.epoch || (owner,login,pid)!=(g.owner,g.login,g.pid) || t.app!=app {return None;}
+        (g.epoch,t.session,g.born,g.current.clone())
+    };
+    if !gate() || !crate::verify_managed_launch_process(owner,login,app,session,pid,born) {return None;}
+    let s=gyro_output_state().try_lock().ok()?;
+    let x=s.native_right?;let t=s.target.as_ref()?;let (d,_)=s.endpoint.as_ref()?;
+    let now=std::time::Instant::now();
+    if !gate() || t.expires<=now || x.epoch!=epoch || t.epoch!=epoch || t.session!=session
+        || t.app!=app || t.device!=x.device || d.device_generation!=x.device || d.id!=t.id
+        || d.app!=app || active_game_app_id()!=app || inspection::active()
+        || !odin_gyro::analog_consumer::native_settings_match(x.settings,crate::input_config::native_gyro_read_revision(app)){return None;}
+    let left=std::time::Duration::from_millis(20).checked_sub(now.checked_duration_since(x.at)?)?;
+    let us=u32::try_from(left.as_micros()).ok()?;
+    (us>0).then_some((epoch,x.device,x.physical,x.axes,us))
 }
 impl Drop for GyroForegroundLease {
     fn drop(&mut self){
@@ -7311,6 +7353,8 @@ mod platform {
         native_source_gate: super::NativeSourceGate,
         native_receipt_owner: super::NativeReceiptOwner,
         native_axis_gate: super::NativeAxisGate,
+        odin_right_manual: Option<Instant>,
+        odin_right_released: bool,
         native_dpad_gate: super::NativeDpadGate,
         native_touch_gate: super::NativeTouchGate,
         gp: Gp,
@@ -8098,6 +8142,8 @@ mod platform {
                         native_source_gate: Default::default(),
                         native_receipt_owner: Default::default(),
                         native_axis_gate: Default::default(),
+                        odin_right_manual: None,
+                        odin_right_released: true,
                         native_dpad_gate: Default::default(),
                         native_touch_gate: Default::default(),
                         gp,
@@ -8178,6 +8224,7 @@ mod platform {
             let ergo = super::ergonomics();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
+            let native_settings_before = crate::input_config::native_gyro_read_revision(game_id);
             let (game_cfg, game_deadzone) = crate::input_config::game_controller_config_with_deadzone(game_id);
             let sole_input = pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) }
                 && !pair.defer_input(pad.kernel_input.as_deref())).count() == 1;
@@ -8810,8 +8857,20 @@ mod platform {
                         let gyro_live = o.gyro_output_aim.admit_scoped_live(
                             o.gyro_scope.is_some(), current_scope, fresh, trigger,
                         );
+                        // The explicit Odin native game route owns this same calibrated
+                        // controller. A manual vector (including a bound touch/remap)
+                        // wins as a pair; its release must not replay prior motion.
+                        let odin_right = odin_session && native_gyro_output
+                            && (o.deck_proof_required && deck_ready || pair.bound_primary(o.kernel_input.as_deref()))
+                            && gyro_config.is_some_and(|c| c.behavior == super::gyro::GyroBehavior::AsRightStick)
+                            && (scoped_tuning.is_some_and(|t| t.gyro_mode == super::ScopedGyroMode::AsRightStick)
+                                || game_cfg.as_ref().is_some_and(|g| g.gyro_behavior == super::ScopedGyroMode::AsRightStick));
+                        let allow_right = !odin_right || super::odin_gyro::analog_consumer::allow_native_right(
+                            &mut o.odin_right_manual, &mut o.odin_right_released,
+                            [untuned_physical_base.rx, untuned_physical_base.ry], [base.rx, base.ry],
+                            report.map(|stamp| stamp.received_at), Instant::now());
                         let mut vstate = base;
-                        if gyro_live
+                        if gyro_live && allow_right
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
                         {
                             super::apply_gyro_projection(output, &mut vstate);
@@ -8893,6 +8952,16 @@ mod platform {
                         };
                         o.last_action_vpad_buttons = written.as_ref().ok().map(|_| vstate.buttons);
                         if let Ok(did_write) = &written {
+                            if odin_right && allowed && connected && gyro_current && !revoked && !gyro_revoked
+                                && let (Some(t),Some(stamp),Some(settings))=(target.as_ref(),report,native_settings_before)
+                                && super::odin_gyro::analog_consumer::native_settings_match(settings,crate::input_config::native_gyro_read_revision(game_id))
+                                && scope_guard.native_read_gate.as_ref().is_some_and(|g|g.epoch==t.epoch && (g.current)())
+                                && scoped_gyro.as_ref().is_none_or(|r|r.still_current()) {
+                                let physical=[base.rx,base.ry];
+                                scope_guard.native_right=Some(super::NativeRightSample{epoch:t.epoch,device:o.launcher_id,settings,
+                                    physical,axes:if physical==[0,0] && allow_right {[vstate.rx,vstate.ry]}else{physical},
+                                    at:stamp.received_at});
+                            }
                             if target.is_some() && projected && *did_write {
                                 scope_guard.ack_virtual();
                             }

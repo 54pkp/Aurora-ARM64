@@ -11,6 +11,12 @@
 
 #[path = "../../steamclient/src/protocol.rs"]
 pub mod protocol;
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[path="../../steamclient/src/native_right_wire.rs"]
+mod right_wire;
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[path="ipc_native_right.rs"]
+mod native_right;
 
 use crate::text_request::{TextRequestKey, TextRequests};
 use model::AppId;
@@ -68,6 +74,10 @@ pub struct Server {
 struct Slot {
     app_id: AppId,
     invite_lobby: crate::invite_receipt::LobbySeat,
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    native_reading: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    native_read_launch: bool,
     events: std::collections::VecDeque<(u128, GameEvent)>,
     text: TextRequests<(u128, GameEvent)>,
     next_event: u128,
@@ -80,6 +90,10 @@ struct Slot {
 impl Slot {
     fn new(app_id: AppId) -> Self {
         Self {
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            native_reading:Default::default(),
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            native_read_launch:false,
             app_id, invite_lobby: Default::default(), events: Default::default(), text: Default::default(), next_event: 0,
             notify: tokio::sync::watch::channel(()).0,
             lifetime: tokio::sync::watch::channel(()).0,
