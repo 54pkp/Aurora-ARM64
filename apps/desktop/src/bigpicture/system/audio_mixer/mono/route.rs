@@ -173,18 +173,54 @@ impl Graph {
         result.sort_by_key(|p| p.id);
         Some(result)
     }
+    fn bluetooth_duplex(&self, row: &Value, dev: &Value, device_id: u32) -> bool {
+        let p = props(row);
+        let dp = props(dev);
+        for key in ["api.bluez5.profile", "bluez5.profile", "device.profile.name"] {
+            for props in [p, dp] {
+                if let Some(profile) = props[key].as_str() {
+                    let lower = profile.to_ascii_lowercase();
+                    let playback_only = (lower.starts_with("a2dp-sink")
+                        || lower.starts_with("a2dp_sink")
+                        || lower.starts_with("bap-sink")
+                        || lower.starts_with("bap_sink"))
+                        && !lower.contains("duplex")
+                        && !lower.contains("faststream");
+                    if !playback_only {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.rows.iter().any(|r| {
+            interface(r, "Node")
+                && integer(&props(r)["device.id"]) == Some(device_id)
+                && !flag(&props(r)["node.virtual"])
+                && props(r)["media.class"].as_str().is_some_and(|c| {
+                    c == "Audio/Source"
+                        || c.starts_with("Audio/Source/")
+                        || c == "Audio/Duplex"
+                        || c.starts_with("Audio/Duplex/")
+                })
+        })
+    }
     fn physical(&self, name: &str) -> Option<Target> {
         let row = self.node_row(name)?;
         let p = props(row);
         if p["media.class"] != "Audio/Sink" || flag(&p["node.virtual"])
-            || name.starts_with(PREFIX) { return None; }
+            || flag(&p["node.network"]) || name.starts_with(PREFIX) { return None; }
         let node = Node::parse(row)?;
         let device_id = integer(&p["device.id"])?;
         let dev = unique(self.rows.iter().filter(|r| interface(r,"Device") && id(r) == Some(device_id)))?;
-        // A real ALSA or Bluetooth playback device, not another virtual
-        // sink whose output could lead back to our inlet.
-        if !matches!(props(dev)["device.api"].as_str(), Some("alsa" | "bluez5")) { return None; }
-        let device_serial = serial(&props(dev)["object.serial"])?;
+        let dev_props = props(dev);
+        if flag(&dev_props["node.network"]) { return None; }
+        // A real local ALSA or Bluetooth playback-only device, not a network
+        // sink, Bluetooth duplex call profile, or another virtual sink whose
+        // output could lead back to our inlet.
+        let api = dev_props["device.api"].as_str()?;
+        if !matches!(api, "alsa" | "bluez5") { return None; }
+        if api == "bluez5" && self.bluetooth_duplex(row, dev, device_id) { return None; }
+        let device_serial = serial(&dev_props["object.serial"])?;
         if !self.unique_object(device_id, device_serial) { return None; }
         let ports = self.ports(node.id, true)?;
         let channels = ports.iter().map(|p| p.channel.as_str()).collect::<BTreeSet<_>>();
@@ -207,7 +243,8 @@ impl Graph {
         // re-enumeration. Requiring a fully resolved device here would turn
         // that torn external output into a false affirmative Mono receipt.
         let hardware: BTreeSet<_> = self.rows.iter()
-            .filter(|r| interface(r, "Node") && props(r)["media.class"] == "Audio/Sink"
+            .filter(|r| interface(r, "Node")
+                && matches!(props(r)["media.class"].as_str(), Some("Audio/Sink" | "Audio/Duplex"))
                 && !flag(&props(r)["node.virtual"]))
             .filter_map(id).collect();
         self.rows.iter().filter(|r| interface(r, "Link")).all(|link| {
@@ -1162,5 +1199,142 @@ mod tests {
         let same = duplicate[2]["metadata"][0].clone();
         duplicate[2]["metadata"].as_array_mut().unwrap().push(same);
         assert!(graph(&duplicate,&p.inlet).is_none());
+    }
+
+    #[test]
+    fn w52_m27l_mono_distinguishes_network_bluetooth_duplex_and_hardware_mono() {
+        // 1. Network audio sinks are never local physical playback targets.
+        let mut net_api = graph_rows();
+        net_api[2]["metadata"][0]["value"]["name"] = json!("raop_sink.living_room");
+        net_api[3]["info"]["props"]["device.api"] = json!("raop");
+        net_api[4]["info"]["props"]["node.name"] = json!("raop_sink.living_room");
+        assert!(Plan::new(&graph(&net_api, "raop_sink.living_room").unwrap(), "net-api").is_none());
+
+        let mut net_flag = graph_rows();
+        net_flag[4]["info"]["props"]["node.network"] = json!(true);
+        assert!(Plan::new(&graph(&net_flag, "alsa_output.card.stereo").unwrap(), "net-flag").is_none());
+
+        // 2. Bluetooth A2DP playback-only is allowed, while Bluetooth duplex
+        // (HFP/HSP profile, BAP duplex, FastStream, Audio/Duplex, or companion
+        // capture source on the same bluez5 device) is rejected.
+        let bt_name = "bluez_output.headset.1";
+        let bt_base = || {
+            let mut rows = graph_rows();
+            rows[2]["metadata"][0]["value"]["name"] = json!(bt_name);
+            rows[2]["metadata"][1]["value"]["name"] = json!(bt_name);
+            rows[3]["info"]["props"]["device.api"] = json!("bluez5");
+            rows[4]["info"]["props"]["node.name"] = json!(bt_name);
+            rows
+        };
+        let mut a2dp = bt_base();
+        a2dp[4]["info"]["props"]["api.bluez5.profile"] = json!("a2dp-sink-ldac");
+        let a2dp_plan = Plan::new(&graph(&a2dp, bt_name).unwrap(), "bt-a2dp").unwrap();
+        create(&mut a2dp, &a2dp_plan);
+        let a2dp_active = graph(&a2dp, &a2dp_plan.inlet).unwrap();
+        let (inlet, outlet) = a2dp_active.pair(&a2dp_plan, 44, &a2dp_plan.target).unwrap();
+
+        for profile in ["headset-head-unit", "headset-head-unit-msbc", "bap-duplex", "a2dp-sink-faststream"] {
+            let mut hfp = bt_base();
+            hfp[4]["info"]["props"]["api.bluez5.profile"] = json!(profile);
+            hfp.retain(|r| id(r) != Some(6) && id(r) != Some(7));
+            hfp.push(port(6, 5, "MONO", "in"));
+            assert!(Plan::new(&graph(&hfp, bt_name).unwrap(), "bt-hfp").is_none(), "profile {profile} must be rejected");
+        }
+        let mut bt_duplex_class = bt_base();
+        bt_duplex_class[4]["info"]["props"]["media.class"] = json!("Audio/Duplex");
+        assert!(Plan::new(&graph(&bt_duplex_class, bt_name).unwrap(), "bt-duplex-class").is_none());
+
+        let mut bt_companion_mic = bt_base();
+        bt_companion_mic.push(json!({"id":20,"type":"PipeWire:Interface:Node","info":{"props":{
+            "object.serial":200,"device.id":4,"node.name":"bluez_input.headset.1","media.class":"Audio/Source"}}}));
+        assert!(Plan::new(&graph(&bt_companion_mic, bt_name).unwrap(), "bt-mic").is_none());
+
+        // Switching an active A2DP mono route into Bluetooth duplex revokes
+        // readback and permanently retires rollback authority.
+        let mut switched_to_hfp = a2dp.clone();
+        switched_to_hfp[4]["info"]["props"]["api.bluez5.profile"] = json!("headset-head-unit-msbc");
+        let mut authority = RestoreAuthority::default();
+        authority.published();
+        assert_eq!(
+            authority.observe(a2dp_plan.readback(
+                graph(&switched_to_hfp, &a2dp_plan.inlet).as_ref(), 44, Some(&inlet), Some(&outlet)
+            )),
+            Readback::Revoked
+        );
+        assert!(authority.release_target(&a2dp_plan, &a2dp_active, 44, Some(&inlet), Some(&outlet)).is_none());
+
+        // 3. Local ALSA hardware mono speaker is distinct from BT duplex and
+        // network audio: switching from stereo mono to it revokes the old
+        // route (never carries over On), while a fresh explicit enable can
+        // bind its MONO port.
+        let mut hw_mono = graph_rows();
+        hw_mono[2]["metadata"][0]["value"]["name"] = json!("alsa_output.handheld.mono");
+        hw_mono[2]["metadata"][1]["value"]["name"] = json!("alsa_output.handheld.mono");
+        hw_mono[4]["info"]["props"]["node.name"] = json!("alsa_output.handheld.mono");
+        hw_mono[4]["info"]["props"]["object.serial"] = json!(550);
+        hw_mono.retain(|r| id(r) != Some(6) && id(r) != Some(7));
+        hw_mono.push(port(6, 5, "MONO", "in"));
+        let hw_mono_graph = graph(&hw_mono, "alsa_output.handheld.mono").unwrap();
+        assert_eq!(
+            a2dp_plan.readback(Some(&hw_mono_graph), 44, Some(&inlet), Some(&outlet)),
+            Readback::Revoked
+        );
+        let mono_plan = Plan::new(&hw_mono_graph, "hw-mono").unwrap();
+        assert_eq!(mono_plan.target.channels(), vec!["MONO"]);
+        let out: Value = serde_json::from_str(&mono_plan.argv()[11]).unwrap();
+        assert_eq!(out["audio.position"], json!(["MONO"]));
+    }
+
+    #[test]
+    fn w52_m27l_mono_same_name_switch_and_reconnect_prevent_stale_writeback() {
+        let same_name = "alsa_output.usb-dac.stereo";
+        let mut rows = graph_rows();
+        rows[2]["metadata"][0]["value"]["name"] = json!(same_name);
+        rows[2]["metadata"][1]["value"]["name"] = json!(same_name);
+        rows[4]["info"]["props"]["node.name"] = json!(same_name);
+        let original = graph(&rows, same_name).unwrap();
+        let plan = Plan::new(&original, "dac-1").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+
+        // Simultaneous duplicate same-name sink: ambiguous, revokes and blocks restore.
+        let mut dup = rows.clone();
+        dup.push(json!({"id":30,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":300,"device.api":"alsa"}}}));
+        dup.push(json!({"id":31,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":310,"device.id":30,
+            "node.name":same_name,"media.class":"Audio/Sink"}}}));
+        let mut dup_auth = RestoreAuthority::default();
+        dup_auth.published();
+        assert_eq!(
+            dup_auth.observe(plan.readback(graph(&dup, &plan.inlet).as_ref(), 44, Some(&inlet), Some(&outlet))),
+            Readback::Revoked
+        );
+        assert!(dup_auth.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)).is_none());
+
+        // Sequential same-name replacement (second identical USB DAC):
+        // old route must not write back default.audio.sink to the new device.
+        let mut swapped = rows.clone();
+        swapped[3]["info"]["props"]["object.serial"] = json!(410);
+        swapped[4]["info"]["props"]["object.serial"] = json!(510);
+        let mut swap_auth = RestoreAuthority::default();
+        swap_auth.published();
+        assert_eq!(
+            swap_auth.observe(plan.readback(graph(&swapped, &plan.inlet).as_ref(), 44, Some(&inlet), Some(&outlet))),
+            Readback::Revoked
+        );
+        assert!(!plan.can_restore(&graph(&swapped, &plan.inlet).unwrap(), 44, Some(&inlet)));
+        assert!(swap_auth.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)).is_none());
+
+        // Once the retired loopback nodes are gone, a fresh explicit request
+        // immediately binds the new same-name device with its own serials.
+        let mut fresh_rows = graph_rows();
+        fresh_rows[2]["metadata"][0]["value"]["name"] = json!(same_name);
+        fresh_rows[2]["metadata"][1]["value"]["name"] = json!(same_name);
+        fresh_rows[3]["info"]["props"]["object.serial"] = json!(410);
+        fresh_rows[4]["info"]["props"]["node.name"] = json!(same_name);
+        fresh_rows[4]["info"]["props"]["object.serial"] = json!(510);
+        let fresh_plan = Plan::new(&graph(&fresh_rows, same_name).unwrap(), "dac-2").unwrap();
+        assert_eq!((fresh_plan.target.device_serial, fresh_plan.target.node.serial), (410, 510));
+        assert_ne!(fresh_plan.inlet, plan.inlet);
     }
 }

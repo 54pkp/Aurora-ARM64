@@ -259,6 +259,40 @@ mod tests {
         let fresh = gate.present(Some(changed_visit), 16, actual, false, false).unwrap();
         assert_eq!(gate.accept(fresh, actual, true), Some(false));
     }
+
+    #[test]
+    fn w52_m27l_mono_route_handoff_clears_old_on_and_recovers_interactivity() {
+        let mut gate = EdgeFence::default();
+        let route_a_on = Observed { enabled: true, input_epoch: 10, ..Default::default() };
+        gate.present(Some(visit()), 1, route_a_on, false, false);
+        let stale_a = gate.present(Some(visit()), 2, route_a_on, false, false).unwrap();
+        assert!(!stale_a.blocked);
+
+        // Route cutover / reconnect withdraws the old On receipt into pending.
+        let retiring = Observed { pending: true, input_epoch: 11, ..Default::default() };
+        let busy = gate.present(Some(visit()), 3, retiring, false, false).unwrap();
+        assert!(!busy.actual.enabled && busy.blocked);
+        assert_eq!(gate.accept(stale_a, retiring, true), None);
+
+        // Teardown completes on the newly available route: first frame blocks
+        // accidental carry-over, immediate next frame recovers interactivity.
+        let available = Observed {
+            enabled: false,
+            pending: false,
+            failure: Some(MonoFailure::Readback),
+            input_epoch: 11,
+        };
+        let transition = gate.present(Some(visit()), 4, available, false, false).unwrap();
+        assert!(!transition.actual.enabled && transition.blocked);
+        assert_eq!(gate.accept(stale_a, available, true), None);
+        assert_eq!(gate.accept(transition, available, true), None);
+
+        let interactive = gate.present(Some(visit()), 5, available, false, false).unwrap();
+        assert!(!interactive.actual.enabled && !interactive.blocked);
+        assert_eq!(gate.accept(stale_a, available, true), None);
+        assert_eq!(gate.accept(interactive, available, true), Some(true));
+        assert_eq!(gate.accept(interactive, available, true), None);
+    }
 }
 
 #[cfg(test)]
