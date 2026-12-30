@@ -12763,14 +12763,36 @@ mod tests {
             let mut prefs=crate::app::Prefs::default();
             let view=FavoriteRailView::current(&prefs,Some(7),Some(7),1,2,3);
             assert!(!view.compact);
+            let labels = HomeTab::ALL.map(HomeTab::label);
+            let tabs: [SpTabItem<'_>; 3] = std::array::from_fn(|i| SpTabItem {
+                id: HomeTab::ALL[i].id(), label: labels[i].as_str(), count: None, unread_dot: false,
+            });
+            let tab_row = Rect::from_min_size(pos2(10.0, 2.0), vec2(310.0, 40.0 * s));
             let draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
                 let mut result=(0.0,None);
                 let mut hit=None;
                 let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(bounds),time:Some(now),events,..Default::default()},|ui|{
                     bp.focus.begin(ui,None,press);
-                    result=draw_home_friend_favorites(bp,ui,10.0,10.0,310.0,bounds,cards,s,view);
+                    // Production registers the real lower tabs before their rail.
+                    // Passing the fallback ID to Focus::end alone does not register it.
+                    let before_tabs = bp.focus.current;
+                    let tab_action = draw_odin_home_tab_row(
+                        ui, &mut bp.focus, tab_row, bounds, &tabs, HomeTab::Friends.index(),
+                        GlyphFamily::SteamDeck, s, HomeTabRowStyle::NewsPane,
+                    );
+                    if before_tabs.is_some_and(|target| favorites.iter().any(|favorite| favorite.id() == target)) {
+                        assert_eq!(tab_action, None, "a favorite's input must not activate the fallback tab");
+                    }
+                    result=draw_home_friend_favorites(bp,ui,10.0,64.0*s,310.0,bounds,cards,s,view);
                     hit=bp.focus.focused().map(|(rect,_)|rect);
-                    bp.focus.end(&[],HomeTab::Friends.id());
+                    let directed_to_friends = bp.focus.current == Some(HomeTab::Friends.id());
+                    let assigned = bp.focus.end(&[],HomeTab::Friends.id());
+                    if directed_to_friends {
+                        assert!(hit.is_some_and(|rect| rect.is_positive() && rect.intersects(tab_row)),
+                            "semantic fallback must be the registered, visible Friends tab");
+                        assert!(!assigned, "reconciliation must retain the real tab, not select a neighbor");
+                        assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()));
+                    }
                 });
                 output.textures_delta.clear();
                 (result,hit)
@@ -12817,6 +12839,15 @@ mod tests {
             assert!(prefs.set_favorite_friends_compact(7,true,false));
             let regular_again=FavoriteRailView::current(&prefs,Some(7),Some(7),1,2,3);
             assert_eq!(draw(&mut bp,5.2,regular_again,vec![button(false)],false,&favorites).0.1,None);
+            // A membership change preserves an existing card, but cannot reuse
+            // its old confirm or send a removed card's confirm to a neighbor.
+            bp.focus.current = Some(id);
+            assert_eq!(draw(&mut bp, 5.3, regular_again, vec![], true, &favorites[..4]).0.1, None);
+            assert_eq!(bp.focus.current, Some(id));
+            let removed = favorites.iter().filter(|card| card.id() != id).cloned().collect::<Vec<_>>();
+            assert_eq!(draw(&mut bp, 5.4, regular_again, vec![], true, &removed).0.1, None);
+            assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()));
+            let _ = draw(&mut bp, 5.5, regular_again, vec![], false, &favorites);
             // Fresh account/reconnect with reused friend ID never inherits
             // the preference, position or pressed target. Missing owner
             // with a stale model projects no card, even with old data.
@@ -12825,8 +12856,14 @@ mod tests {
             assert_eq!(draw(&mut bp,6.0,other,vec![],true,&favorites).0.1,None);
             assert_eq!(bp.focus.current,Some(HomeTab::Friends.id()));
             assert_eq!(bp.scroller(FAVORITE_RAIL).pos,0.0);
+            bp.focus.current = Some(id);
+            assert_eq!(draw(&mut bp, 6.25, other, vec![], true, &[]).0, (0.0, None));
+            assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()), "empty favorites return to the real tab");
+            let _ = draw(&mut bp, 6.5, other, vec![], false, &favorites);
+            bp.focus.current = Some(id);
             let mismatch=FavoriteRailView::current(&prefs,Some(8),Some(7),2,3,4);
             assert_eq!(draw(&mut bp,7.0,mismatch,vec![],true,&favorites).0,(0.0,None));
+            assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()), "stale owner cannot restore a card");
             assert_eq!(draw(&mut bp,8.0,other,vec![],false,&[]).0,(0.0,None));
         }
     }
