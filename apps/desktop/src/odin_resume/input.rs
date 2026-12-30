@@ -678,40 +678,62 @@ mod tests {
         let mut stamp = InputStamp::default();
         let mut output = WakeOutputState::default();
         let mut reader = WakeSampleTrack::default();
+        let mut overtaken = WakeSampleTrack::default();
         assert_eq!(reader.observe(stamp, true), Some(true));
+        assert_eq!(overtaken.observe(stamp, true), Some(true));
 
         // Cycle 1: sleep -> wake, pre-ready sample arrives before output witness.
         stamp.invalidate(Action::PrepareForSleep);
         let sleep1 = stamp;
         assert!(reader.transition(sleep1));
         assert_eq!(reader.observe(sleep1, true), Some(false), "blocking PrepareForSleep stamp must never dispatch");
+        assert!(overtaken.transition(sleep1));
+        assert_eq!(overtaken.observe(sleep1, true), Some(false));
         stamp.invalidate(Action::Resume);
         let wake1 = stamp;
         assert!(reader.transition(wake1));
+        assert!(overtaken.transition(wake1));
         output.clean(wake1, at);
         let mut wake1_pre_ready = wake1;
         wake1_pre_ready.sampled_before_output = true;
         assert_eq!(reader.observe(wake1_pre_ready, true), Some(false));
+        assert_eq!(overtaken.observe(wake1_pre_ready, true), Some(false));
 
         // Consecutive second suspend before Wake #1 output becomes ready.
         stamp.invalidate(Action::PrepareForSleep);
         let sleep2 = stamp;
         assert!(reader.transition(sleep2));
-        assert_eq!(reader.observe(sleep2, true), Some(false));
+        assert_eq!(reader.observe(sleep2, true), Some(false), "blocking second PrepareForSleep stamp must never dispatch");
         stamp.invalidate(Action::Resume);
         let wake2 = stamp;
-        assert!(reader.transition(wake2), "baseline from Wake #1 pre-ready sample stays continuous");
+        assert!(reader.transition(wake2), "baseline from observed sleep2 sample stays continuous");
+        assert!(overtaken.transition(wake2), "baseline from Wake #1 pre-ready sample stays continuous when sleep2 overtakes reader");
         output.clean(wake2, at);
         output.witness(wake1, true, false);
         assert!(!output.permits(wake2, at), "stale Wake #1 witness cannot open Wake #2");
         output.witness(wake2, true, false);
         assert!(output.permits(wake2, at));
 
-        // Delayed Wake #1 sample can only baseline, never dispatch; Wake #2 first real sample dispatches.
-        assert_eq!(reader.observe(wake1, true), Some(false));
-        assert_eq!(reader.observe(wake2, true), Some(true));
-        // Once a Wake #2 sample is observed, any even later Wake #1 sample is discarded.
+        // Path A (reader already observed a newer sleep2 sample):
+        // an older Wake #1 sample must be discarded rather than regressing the sleep2 baseline;
+        // a delayed sleep2 sample can only baseline, never dispatch; Wake #2 first real sample dispatches.
         assert_eq!(reader.observe(wake1, true), None);
+        assert_eq!(reader.observe(sleep2, true), Some(false));
+        assert_eq!(reader.observe(wake2, true), Some(true));
+        // Once a Wake #2 sample is observed, any even later sleep2 or Wake #1 sample is discarded.
+        assert_eq!(reader.observe(sleep2, true), None);
+        assert_eq!(reader.observe(wake1, true), None);
+
+        // Path B (sleep2 + wake2 overtook reader before any sleep2 sample was observed):
+        // delayed Wake #1 and then delayed sleep2 samples can only baseline in order;
+        // once sleep2 is observed an older Wake #1 sample is discarded, and Wake #2 first real sample dispatches.
+        assert_eq!(overtaken.observe(wake1, true), Some(false));
+        assert_eq!(overtaken.observe(sleep2, true), Some(false));
+        assert_eq!(overtaken.observe(wake1, true), None);
+        assert_eq!(overtaken.observe(wake2, true), Some(true));
+        // Once a Wake #2 sample is observed, any even later sleep2 or Wake #1 sample is discarded.
+        assert_eq!(overtaken.observe(sleep2, true), None);
+        assert_eq!(overtaken.observe(wake1, true), None);
     }
 
     #[test]
