@@ -5359,9 +5359,8 @@ mod tests {
             [Press::Guide, Press::Start, Press::A, Press::B]);
         for (family, odin, home, expected_glyph) in [
             (GlyphFamily::Xbox, Some(PageChrome::Home), true, SteamGlyph::XboxStart),
-            (GlyphFamily::Nintendo, Some(PageChrome::Home), true, SteamGlyph::Menu),
-            (GlyphFamily::Keyboard, Some(PageChrome::Home), true, SteamGlyph::KeyCap("M")),
             (GlyphFamily::Xbox, None, true, SteamGlyph::Menu),
+            (GlyphFamily::Keyboard, Some(PageChrome::Home), true, SteamGlyph::KeyCap("M")),
             (GlyphFamily::Nintendo, Some(PageChrome::Home), true, SteamGlyph::Menu),
         ] {
             let prompts = hints.iter().enumerate().map(|(i, (press, label))| FooterPrompt {
