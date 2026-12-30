@@ -10747,6 +10747,7 @@ async fn online(
         if home_thread_action.as_ref().is_some_and(|job| !job.current(&st)) {
             if let Some(job) = home_thread_action.take() { job.request.finish(None, None); }
         }
+        let deferred_due = st.next_deferred_deadline();
         tokio::select! {
             result = next_home_thread_action(&mut home_thread_action) => {
                 if let Some(job) = home_thread_action.take() {
@@ -13581,10 +13582,20 @@ async fn online(
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
-            _ = reconnect_tick.tick(), if st.reconnect_wake_enabled() || st.has_deferred_automatic() => {
+            regular_tick = async {
+                if let Some(due) = deferred_due {
+                    let delay = due.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+                    tokio::select! {
+                        _ = reconnect_tick.tick() => true,
+                        _ = tokio::time::sleep(delay) => false,
+                    }
+                } else { reconnect_tick.tick().await; true }
+            }, if st.reconnect_wake_enabled() || st.has_deferred_automatic() => {
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = regular_tick;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    if st.reconnect_wake_enabled() {
+                    if regular_tick && st.reconnect_wake_enabled() {
                         st.held.prune_reconnect();
                         if st.held.has_reconnect_wake() { st.publish_held(sink); }
                     }
@@ -15724,6 +15735,15 @@ impl Online {
             || self.queue.iter().any(|r| r.app_id == id)
     }
 
+    // Earliest deadline owned by a real candidate, not the next reconnect poll.
+    // This in-process wait never wakes the OS or changes transfer permission.
+    fn next_deferred_deadline(&self) -> Option<std::time::SystemTime> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.deferred_automatic.iter().filter_map(|entry| entry.deadline()).min() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    }
+
     fn has_deferred_automatic(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { !self.deferred_automatic.is_empty() }
@@ -15772,8 +15792,13 @@ impl Online {
             self.retry_deferred_automatic(storage, sink, done);
             return;
         }
+        let prepare_only = intent.prepare_window();
+        if prepare_only.is_some_and(|w| {
+            let policy = crate::download::active_throttle_policy();
+            !policy.auto_updates_enabled || policy.allowed_window != Some(w)
+        }) { return; }
         let mut request = Some(req);
-        if self.enqueue_automatic_now(&mut request, &intent, storage) {
+        if prepare_only.is_none() && self.enqueue_automatic_now(&mut request, &intent, storage) {
             self.deferred_automatic.retain(|entry| entry.request.app_id != id);
             self.pump(sink, done);
             self.save_downloads(sink);
@@ -15784,7 +15809,8 @@ impl Online {
                 return;
             }
             if !intent.current(scope, id, Some(&release)) { return; }
-            let candidate = DeferredAutomatic { scope, intent, request, release };
+            let mut candidate = DeferredAutomatic::new(scope, intent, request, release);
+            candidate.arm_current();
             // Keep original discovery order; a newly discovered release may
             // supersede the same App's old candidate, but duplicates cannot
             // replace the originally retained selection.
@@ -15813,6 +15839,7 @@ impl Online {
             if entry.scope != scope || scope.owner == 0 || self.automatic_in_queue(id)
                 || !entry.intent.current(scope, id, Some(&entry.release)) { continue; }
             if !self.automatic_owner_live() || !self.apps_fresh || !self.held.catalog_ready {
+                entry.unplan();
                 self.deferred_automatic.push_back(entry);
                 continue;
             }
@@ -15821,11 +15848,16 @@ impl Online {
                 continue;
             }
             if !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) || storage_busy(storage, id) {
+                entry.unplan();
                 self.deferred_automatic.push_back(entry);
                 continue;
             }
-            // The owned selection is unchanged and the current catalog
-            // still confirms the exact release. Do not repin a new release.
+            if entry.arm_current() {
+                self.deferred_automatic.push_back(entry);
+                continue;
+            }
+            // A timer only wakes the existing path. The final admission under
+            // the live policy lock still checks the original request and intent.
             let mut request = Some(entry.request);
             if self.enqueue_automatic_now(&mut request, &entry.intent, storage) {
                 admitted = true;
