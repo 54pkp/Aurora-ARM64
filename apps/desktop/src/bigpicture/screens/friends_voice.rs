@@ -1433,13 +1433,21 @@ impl RoomReviewLayout {
 // full aperture so scrolling does not change the hit geometry.
 fn voice_invite_heading(ui: &Ui, width: f32, view_height: f32, scale: f32,
     name: &str, answer: &str, decline: &str) -> (VoiceGalley, f32) {
+    voice_pair_heading(ui, width, view_height, scale, name, (answer, None), decline, |s| 39.0 * s)
+}
+
+// A friend's changing display name is informational. Reserve the *measured*
+// actions and intervening readouts before spending lines on the name. Keep
+// the requested scale whenever both actions and a line of identity fit.
+fn voice_pair_heading(ui: &Ui, width: f32, view_height: f32, scale: f32,
+    name: &str, first: (&str, Option<&str>), second: &str, between: impl Fn(f32) -> f32)
+    -> (VoiceGalley, f32) {
     let floor = scale.min(0.75);
     let mut s = scale;
     loop {
-        let controls = VoiceCardLayout::new(ui, width, view_height, s, answer, None, None).height
-            + VoiceCardLayout::new(ui, width, view_height, s, decline, None, None).height;
-        // Heading inset, one phase/status line and the two card row gaps.
-        let reserved = controls + (22.0 + 17.0 + 22.0 + 10.0) * s;
+        let controls = VoiceCardLayout::new(ui, width, view_height, s, first.0, None, first.1).height
+            + VoiceCardLayout::new(ui, width, view_height, s, second, None, None).height;
+        let reserved = controls + (22.0 + 10.0) * s + between(s);
         let measure = |rows| voice_wrapped_text(ui, name, w::font_bold(24.0 * s), width, rows);
         let mut rows = 8;
         let mut heading = measure(rows);
@@ -2362,6 +2370,23 @@ impl DismissedReview {
         frame == dismissed || frame == dismissed.saturating_add(1)
     }
 
+    // Physical Back removes the pending review before the receiving frame
+    // sees the actor's withdrawal. Keep its exact opener as a navigation
+    // witness only; the normal VoiceFocusReturn gate decides whether a real
+    // friend row can adopt it. A different invitation, call, login, visit or
+    // deliberate selection must never be the recipient of a retired edge.
+    fn withdrawn_friend(&self, view: View, session: Option<VoiceSessionScope>, visit: u64,
+        frame: u64, state: &State, focused: Option<Id>) -> Option<VoiceFocusReturn> {
+        let Self::Confirmation(p) = self else { return None };
+        let Confirm::Accept(ticket) = p.action else { return None };
+        if focused != Some(p.origin) || !p.valid(view, session, visit, frame)
+            || !ticket.identifies(p.session) || !can_start(state, CallTarget::Friend(ticket.peer)) {
+            return None;
+        }
+        Some(VoiceFocusReturn::new(FeedbackPlace { view, session: p.session, visit, frame },
+            p.origin, VoiceFocusOwner::Invitation(ticket)))
+    }
+
     fn current(&self, view: View, session: Option<VoiceSessionScope>, visit: u64, frame: u64,
         state: &State, requests: &VoiceRequests, live_room: impl Fn(VoiceRoomTicket) -> bool) -> bool {
         match self {
@@ -2490,7 +2515,12 @@ impl Controls {
             } else {
                 // Once stale, it cannot reclaim focus even if an old label or
                 // selection happens to reappear before the next paint.
-                clear_old_origin(bp, review.origin());
+                if let Some(handoff) = review.withdrawn_friend(view, session, visit, frame,
+                    &f.app.state, bp.focus.current) {
+                    handoff.remember(ui.ctx());
+                } else {
+                    clear_old_origin(bp, review.origin());
+                }
                 ui.ctx().data_mut(|d| d.remove::<(u64, DismissedReview)>(voice_id("dismissed-review-origin")));
                 None
             }
@@ -2809,18 +2839,39 @@ pub(super) fn call_phase_label(phase: CallPhase) -> &'static str {
 fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
-    panel.stage_text(ui, &target_name(state, call.target), true);
-    panel.stage_text(ui, call_phase_label(call.phase), false);
-    // A recovering or retired route may still carry the previous device
-    // error. Keep the phase and scoped safety controls, not that readback.
-    if call.phase == CallPhase::InCall && target_allowed(state, scope.target) {
-        if call.mic_problem.is_some() { panel.stage_text(ui, t!("Microphone unavailable"), false); }
-        // Safety rows still precede the optional group editor. Keep an
-        // actual current output fault visible even if details are covered.
-        if call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable) {
-            panel.stage_text(ui, t!("Speakers unavailable"), false);
-        }
+    let phase = call_phase_label(call.phase);
+    let name = target_name(state, call.target);
+    let current = call.phase == CallPhase::InCall && target_allowed(state, scope.target);
+    let mic_problem = current && call.mic_problem.is_some();
+    let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
+    let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
+    let rejected = controls.requests.leave_rejected == Some(scope);
+    let leave_label = leaving.map(|(_, since)| request_label(f.now, since));
+    let normal_scale = panel.scale;
+    let leave = t!("Leave voice chat");
+    let revoke = t!("Mute and revoke microphone permission");
+    if matches!(scope.target, CallTarget::Friend(_)) {
+        let labels = [Some(phase), mic_problem.then(|| t!("Microphone unavailable")),
+            output_problem.then(|| t!("Speakers unavailable"))];
+        let status_lines = usize::from(rejected) + usize::from(leave_label.is_some())
+            + usize::from(leave_label == Some(t!("Not confirmed")));
+        // Do not use panel.y here. Scrolling would otherwise continuously
+        // resize the cards under a physical contact. Fit the whole safety
+        // group to a stationary aperture, keeping all actual diagnostics.
+        let (heading, s) = voice_pair_heading(ui, panel.width, panel.clip.height(), normal_scale,
+            &name, (leave, leave_label), revoke, |s| {
+                labels.iter().flatten().map(|text|
+                    voice_wrapped_text(ui, text, w::font_medium(17.0 * s), panel.width, 8).size().y + 22.0 * s
+                ).sum::<f32>() + status_lines as f32 * 39.0 * s
+            });
+        panel.scale = s;
+        panel.stage_galley(ui, heading, SpPalette::HIGH_EMPHASIS);
+    } else {
+        panel.stage_text(ui, &name, true);
     }
+    panel.stage_text(ui, phase, false);
+    if mic_problem { panel.stage_text(ui, t!("Microphone unavailable"), false); }
+    if output_problem { panel.stage_text(ui, t!("Speakers unavailable"), false); }
     // An ordinary group form no longer hides these rows. The actual launcher
     // keyboard, however, still owns both controller and pointer while visible.
     let keyboard = egui::LayerId::new(egui::Order::Foreground, Id::unique("bp-osk-overlay"));
@@ -2828,14 +2879,11 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
     let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
         && controls.intent.is_none() && !keyboard_open && !ui.ctx().will_discard();
     let leave_id = leave_row_id(scope, controls.visit);
-    let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
-    let rejected = controls.requests.leave_rejected == Some(scope);
-    let leave_label = leaving.map(|(_, since)| request_label(f.now, since));
     // A receipt transition still fences every activation for the current
     // frame. Keep the current Leave position through waiting and that fence;
     // another visit or call generation cannot adopt it.
     let retain_current = enabled && controls.device_picker.is_none() && (leaving.is_some() || rejected);
-    if panel.card_with_voice_reader(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label,
+    if panel.card_with_voice_reader(bp, ui, leave_id, leave, None, leave_label,
         true, enabled && leaving.is_none(), retain_current, Some((scope, VoiceReaderControl::Leave))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
@@ -2858,10 +2906,10 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
     }
     // A visible explicit revoke dispatches immediately, even with a muted/error readback.
     if panel.card_with_voice_reader(bp, ui, voice_id((scope, "revoke")),
-        t!("Mute and revoke microphone permission"), None, None, true, enabled, false,
-        Some((scope, VoiceReaderControl::Revoke))) {
+        revoke, None, None, true, enabled, false, Some((scope, VoiceReaderControl::Revoke))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
+    panel.scale = normal_scale;
 }
 
 // State and Settings are separate actor events. A member activity sample
@@ -7265,6 +7313,92 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(voice_id("confirmation-dismissed"), 11u64));
         assert!(panel_input_fence(&ctx, 11, false, false, false));
         assert!(!panel_input_fence(&ctx, 12, false, false, false));
+    }
+
+    #[test]
+    fn w52_voice_participant_back_and_withdrawal_restore_exact_friend_without_activate() {
+        let (mut state, session, _) = w17_state(CallTarget::Friend(9));
+        state.phase = client::state::Phase::LoggedIn;
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        state.friends.insert(9, Relationship::Friend);
+        state.friends.insert(7_009, Relationship::Friend);
+        let ticket = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+        let action = Confirm::Accept(ticket);
+        let origin = voice_id((ticket, "accept"));
+        let view = View::Friend(None); // side-by-side with another eligible friend
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Voice(session, VoiceRoute::Friends(None)));
+        let visit = bp.page_focus_epoch;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let pending = Pending { view, session, action, visit, armed_frame: frame, seen_frame: frame,
+                origin, room_members: None };
+            ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), pending));
+            bp.focus.current = Some(confirmation_id(action, "confirm-cancel"));
+            assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
+            assert!(panel_input_fence(ui.ctx(), frame, false, false, false));
+            let (_, bookmark) = ui.ctx().data(|d| d.get_temp::<(u64, DismissedReview)>(
+                voice_id("dismissed-review-origin"))).unwrap();
+            assert_eq!(bp.focus.current, Some(origin));
+            let current = |state: &State, view, visit, frame, focus|
+                bookmark.withdrawn_friend(view, Some(session), visit, frame, state, focus);
+            assert!(current(&state, view, visit+1, frame, Some(origin)).is_none());
+            assert!(current(&state, View::Friend(Some(7_009)), visit, frame, Some(origin)).is_none());
+            assert!(current(&state, view, visit, frame+2, Some(origin)).is_none());
+            assert!(current(&state, view, visit, frame, Some(Id::new("other"))).is_none());
+            let mut split = state.clone();
+            split.voice.incoming = vec![9];
+            assert!(current(&split, view, visit, frame, Some(origin)).is_none());
+            split.voice.incoming.clear();
+            split.voice.incoming_tickets = vec![VoiceInviteTicket { generation: 2, ..ticket }];
+            assert!(current(&split, view, visit, frame, Some(origin)).is_none());
+            let mut removed = state.clone();
+            removed.friends.remove(&9);
+            assert!(current(&removed, view, visit, frame, Some(origin)).is_none());
+            let prior = current(&state, view, visit, frame, bp.focus.current).unwrap();
+            assert!(prior.observe(prior.place, &state, Some(origin), false, |_| false).is_none());
+            let returned = prior.observe(prior.place, &state, Some(origin), true, |_| false).unwrap();
+            let row = friend_start_row_id(Some(session), 9);
+            assert!(keep_voice_return(&mut bp, ui, row, Some(returned)));
+            assert_eq!(bp.focus.current, Some(row));
+            assert!(!bp.focus.controller_press_on(row));
+            assert!(route_visible(&state, view, session, Intent::Confirmed(action), |_| false).is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_voice_participant_long_name_reserves_both_real_safety_cards_at_150() {
+        let ctx = egui::Context::default();
+        let name = "SyntheticLongVoiceParticipant".repeat(20);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [250.0, 370.0] {
+                for height in [260.0, 360.0] {
+                    let phase_height = |s| voice_wrapped_text(ui, "In voice chat", w::font_medium(17.0*s),
+                        width, 8).size().y + 22.0*s;
+                    let leave = ("Leave voice chat", None);
+                    let revoke = "Mute and revoke microphone permission";
+                    let height_used = |title: &VoiceGalley, s| title.size().y + phase_height(s)
+                        + VoiceCardLayout::new(ui, width, height, s, leave.0, None, leave.1).height
+                        + VoiceCardLayout::new(ui, width, height, s, revoke, None, None).height + 32.0*s;
+                    let old = voice_wrapped_text(ui, &name, w::font_bold(36.0), width, 8);
+                    assert!(height_used(&old, 1.5) > height);
+                    let (title, s) = voice_pair_heading(ui, width, height, 1.5, &name, leave, revoke, phase_height);
+                    assert!(height_used(&title, s) <= height + 0.01);
+                    for label in [leave.0, revoke] {
+                        let card = VoiceCardLayout::new(ui, width, height, s, label, None, None);
+                        assert!(card.height >= paint::MIN_HIT_TARGET_PX && !card.title.elided);
+                    }
+                }
+            }
+            let (short, scale) = voice_pair_heading(ui, 600.0, 600.0, 1.5, "Ada",
+                ("Leave voice chat", None), "Mute and revoke microphone permission", |s| 45.0 * s);
+            assert!(!short.elided);
+            assert_eq!(scale, 1.5);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
