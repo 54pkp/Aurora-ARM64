@@ -6775,6 +6775,7 @@
 "Store recommendations" = "Рекомендации магазина"
 "Checking layout" = "Проверка раскладки"
 "No source layout" = "Нет исходной раскладки"
+"Local SDL input mapping. Not a Steam layout, desktop mapping or in-game action." = "Локальное сопоставление ввода SDL. Это не раскладка Steam, не раскладка рабочего стола и не действие в игре."
 "Right stick sensitivity" = "Чувствительность правого стика"
 "Right stick invert Y" = "Инверсия оси Y правого стика"
 "Right trackpad invert Y" = "Инверсия оси Y правого трекпада"

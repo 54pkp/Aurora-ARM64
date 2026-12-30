@@ -6667,6 +6667,7 @@
 "Store recommendations" = "Recommandations du magasin"
 "Checking layout" = "Vérification de la disposition"
 "No source layout" = "Aucune disposition source"
+"Local SDL input mapping. Not a Steam layout, desktop mapping or in-game action." = "Mappage d’entrée SDL local. Il ne s’agit ni d’une configuration Steam, ni d’un mappage du bureau, ni d’une action en jeu."
 "Right stick sensitivity" = "Sensibilité du stick droit"
 "Right stick invert Y" = "Inverser l’axe Y du stick droit"
 "Right trackpad invert Y" = "Inverser l’axe Y du pavé tactile droit"
