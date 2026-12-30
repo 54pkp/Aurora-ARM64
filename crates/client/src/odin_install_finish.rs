@@ -21,13 +21,17 @@ pub(crate) fn publishing(progress: &depot::Progress) -> bool {
 // A delayed button can arrive after the last progress poll. Hold the same
 // mutex as Progress::set_phase until the worker can see the cancel flag.
 // A rejected cancellation must not remove the active request or its receipt.
+// Once the worker has already ended or cancellation was already recorded,
+// ignore duplicate cancel requests so failed/cancelled transfers never emit
+// redundant rollback/cancel responses.
 pub(crate) fn cancel_transfer(progress: &depot::Progress) -> bool {
     let phase = progress.phase.lock().unwrap();
-    if matches!(*phase, depot::Phase::Finishing | depot::Phase::Done) {
+    if matches!(*phase, depot::Phase::Finishing | depot::Phase::Done)
+        || progress.ended.load(std::sync::atomic::Ordering::Acquire)
+    {
         return false;
     }
-    progress.cancel.store(true, std::sync::atomic::Ordering::Release);
-    true
+    !progress.cancel.swap(true, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Flush actual counters even when the worker beats the first progress tick.
@@ -157,5 +161,37 @@ mod tests {
         assert_eq!(d.phase, DownloadPhase::Failed);
         assert_eq!((d.downloaded, d.speed, d.disk_speed), (3, 0, 0));
         assert!(!d.paused);
+    }
+
+    #[test]
+    fn duplicate_cancel_and_post_end_cancel_are_rejected() {
+        use depot::Phase::*;
+        use std::sync::atomic::Ordering;
+        for phase in [Preparing, Checking, Downloading] {
+            let ended = depot::Progress::default();
+            ended.set_phase(phase);
+            ended.ended.store(true, Ordering::Release);
+            assert!(!cancel_transfer(&ended));
+            assert!(!ended.cancel.load(Ordering::Acquire));
+
+            let live = depot::Progress::default();
+            live.set_phase(phase);
+            assert!(cancel_transfer(&live));
+            assert!(live.cancel.load(Ordering::Acquire));
+            assert!(!cancel_transfer(&live));
+            assert!(live.cancel.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn duplicate_terminal_after_typed_cancel_does_not_resurrect_entry() {
+        let mut state = State::default();
+        state.apply(&Event::Download(last(sample(DownloadPhase::Downloading), 0)));
+        state.apply(&Event::DownloadFinished { app_id: 7, result: Err(crate::DownloadFinishError::Cancelled) });
+        assert!(!state.downloads.contains_key(&7));
+        state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+        assert!(!state.downloads.contains_key(&7));
+        state.apply(&Event::DownloadFinished { app_id: 7, result: Err("disk unavailable".into()) });
+        assert!(!state.downloads.contains_key(&7));
     }
 }
