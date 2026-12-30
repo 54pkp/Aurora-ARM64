@@ -2102,7 +2102,7 @@ mod tests {
                 assert_eq!(g.text(), detail);
             }
         });
-        crate::test_textures::FrameTextures::default().finish(&mut output);
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]

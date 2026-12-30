@@ -857,8 +857,15 @@ fn prime_visible_settings_rows(
     ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, screen: Rect, clip: Rect,
     selected: Id, rows: &[(Id, Rect)],
 ) {
+    textures.finish(&mut visible_settings_rows_frame(ctx, bp, screen, clip, selected, rows));
+}
+
+fn visible_settings_rows_frame(
+    ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, clip: Rect,
+    selected: Id, rows: &[(Id, Rect)],
+) -> egui::FullOutput {
     bp.focus.current = Some(selected);
-    let mut out = ctx.run_ui(egui::RawInput {
+    ctx.run_ui(egui::RawInput {
         focused: true, screen_rect: Some(screen), ..Default::default()
     }, |ui| {
         assert!(ui.is_enabled() && ui.is_visible());
@@ -872,8 +879,7 @@ fn prime_visible_settings_rows(
         }
         bp.focus.end(&[selected], selected);
         assert_eq!(bp.focus.current, Some(selected));
-    });
-    textures.finish(&mut out);
+    })
 }
 
 #[test]
@@ -1882,34 +1888,40 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
     assert_eq!(step_osk_position(OskPositionMode::DockTop, -1), OskPositionMode::DockBottom);
 }
 
-fn virtual_osk_theme_open(ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
+fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
+    virtual_osk_theme_open_with(ctx, bp, |out| crate::test_textures::finish_frame(ctx, out));
+}
+
+fn virtual_osk_theme_open_with(
+    ctx: &egui::Context, bp: &mut BigPicture, mut finish: impl FnMut(&mut egui::FullOutput),
+) {
     let Row::Choice { key, .. } = osk_theme_row(&bp.settings.osk_prefs, i18n::language(), osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)) else {
         panic!("real Keyboard theme row missing");
     };
     let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let id = osk_position_dropdown::theme_root_focus_id();
-    prime_visible_settings_rows(ctx, textures, bp, screen, screen, id, &[(id, rect)]);
+    finish(&mut visible_settings_rows_frame(ctx, bp, screen, screen, id, &[(id, rect)]));
     let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
         let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
         assert!(try_open_osk_theme_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
         assert!(!try_open_osk_position_row(bp, ctx, osk_position_dropdown::ROW_KEY, true, true));
     });
-    textures.finish(&mut out);
+    finish(&mut out);
     assert!(bp.settings.osk_theme_dropdown.is_open());
 }
 
 fn virtual_osk_theme_frame(
-    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, bp: &mut BigPicture, presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, focused: bool, writes: &mut Vec<OskThemePreset>,
 ) {
-    virtual_osk_theme_frame_with(ctx, textures, bp, presses, events, focused,
+    virtual_osk_theme_frame_with(ctx, bp, presses, events, focused,
         |_, prefs| { writes.push(prefs.theme); Ok(()) }).unwrap();
 }
 
 fn virtual_osk_theme_frame_with(
-    ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, focused: bool,
     mut save: impl FnMut(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1923,7 +1935,7 @@ fn virtual_osk_theme_frame_with(
             result = Err(err);
         }
     });
-    textures.finish(&mut out);
+    crate::test_textures::finish_frame(ctx, &mut out);
     result
 }
 
@@ -1966,7 +1978,7 @@ impl W17OskPicker {
     fn open(self, ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture) {
         match self {
             Self::Position => virtual_position_open(ctx, textures, bp),
-            Self::Theme => virtual_osk_theme_open(ctx, textures, bp),
+            Self::Theme => virtual_osk_theme_open_with(ctx, bp, |out| textures.finish(out)),
         }
     }
 
@@ -2160,15 +2172,14 @@ fn w52_osk_theme_only_publishes_confirmed_choice_and_keeps_cache_on_error() {
 fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it() {
     use super::super::Press;
     let ctx = egui::Context::default();
-    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let before = bp.settings.osk_prefs.clone();
     let mut writes = vec![];
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
     let mut attempts = 0;
-    let err = virtual_osk_theme_frame_with(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, |old, next| {
+    let err = virtual_osk_theme_frame_with(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, |old, next| {
         attempts += 1;
         assert_eq!(old, &before);
         assert_eq!(next.theme, OskThemePreset::NightShift);
@@ -2179,9 +2190,9 @@ fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it
     assert_eq!(attempts, 1);
     assert_eq!(bp.settings.osk_prefs, before);
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert!(writes.is_empty(), "reopening then confirming the saved theme must do nothing");
     assert_eq!(bp.settings.osk_prefs, before);
@@ -2191,14 +2202,13 @@ fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it
 fn w52_osk_theme_picker_rejects_prior_visit_even_if_theme_matches() {
     use super::super::Press;
     let ctx = egui::Context::default();
-    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let before = bp.settings.osk_prefs.clone();
     let mut writes = vec![];
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert!(writes.is_empty());
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs, before);
@@ -2216,17 +2226,9 @@ fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
     assert_ne!(step_osk_theme(from, 2), theme, "old arrow is still one step");
     warm_keyboard_area_once(&ctx, from);
     assert_eq!(next_painted_q(&ctx, from), OskSkinColors::for_preset(from).key_idle);
-    // Share the same Context-owned renderer cache as the OSK test helpers
-    // (M28LO-OSK-STACK). Their warm-up already uploaded this font atlas.
-    let cache = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<FrameTextures>>>(
-            Id::unique("osk-position-dropdown-test-textures"),
-        ).clone()
-    });
-    let mut textures = cache.lock().unwrap();
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut bp);
     let mut writes = Vec::new();
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
     let index = OskThemePreset::ALL.iter().position(|&p| p == theme).unwrap();
     let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", t!("Keyboard theme"), index)))
         .expect("real theme option response").rect.center();
@@ -2235,16 +2237,15 @@ fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
             pressed, modifiers: egui::Modifiers::NONE },
     ];
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], pointer(true), true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], pointer(true), true, &mut writes);
     assert!(writes.is_empty(), "opening pointer press never writes");
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::A, false)], pointer(false), true, &mut writes);
     assert_eq!(writes, [theme]);
     assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.scroller("rows").pos, 27.0);
     assert_eq!(bp.scroller("rows").target, 53.0);
-    drop(textures);
     // The setter's own published context, not a test-supplied theme, drives OSK.
     assert_eq!(next_painted_q(&ctx, theme), OskSkinColors::for_preset(theme).key_idle);
 }
@@ -2301,17 +2302,16 @@ fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() 
 fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
     use super::super::Press;
     let ctx = egui::Context::default();
-    let mut textures = FrameTextures::default();
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
     let original = bp.settings.osk_prefs.theme;
     let mut writes = Vec::new();
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false), (Press::B, false)], vec![], true, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false), (Press::B, false)], vec![], true, &mut writes);
     assert!(matches!(bp.page(), Page::Settings));
     assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
     assert!(!settings_dropdown_open(&bp));
 
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut bp);
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
         bp.back(1.0);
         assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
@@ -2320,25 +2320,25 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
         assert!(capture_settings_dropdown(&mut bp, &ctx, &mut same_frame, true, true).blocks_background);
         assert!(same_frame.is_empty());
     });
-    textures.finish(&mut out);
+    crate::test_textures::finish_frame(&ctx, &mut out);
 
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut bp);
     let escape = egui::Event::Key {
         key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![escape], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![escape], true, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs.theme, original);
 
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![egui::Event::WindowFocused(false)], false, &mut writes);
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![egui::Event::WindowFocused(false)], false, &mut writes);
     assert!(!settings_dropdown_open(&bp));
     assert_eq!(bp.settings.osk_prefs.theme, original);
 
-    virtual_osk_theme_open(&ctx, &mut textures, &mut bp);
+    virtual_osk_theme_open(&ctx, &mut bp);
     set_osk_theme(&mut bp.settings, &ctx, original, OskThemePreset::OdinDark, |_, _| Ok(())).unwrap();
-    virtual_osk_theme_frame(&ctx, &mut textures, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::OdinDark);
     assert!(!settings_dropdown_open(&bp));
     assert!(writes.is_empty());

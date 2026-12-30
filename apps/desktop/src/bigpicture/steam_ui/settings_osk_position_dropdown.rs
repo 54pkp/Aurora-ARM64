@@ -1478,21 +1478,20 @@ pub(super) mod tests {
     #[test]
     fn w52_osk_theme_text_reflow_keeps_pad_focus_until_fresh_confirm() {
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let mut picker = ThemeDropdown::default();
         let live = OskThemePreset::SteamDeckDefault;
-        open_theme(&ctx, &mut textures, &mut picker, live);
-        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], false), ThemeOutcome::Open);
-        assert_eq!(run_theme(&ctx, &mut textures, vec![], |ui| {
+        open_theme(&ctx, &mut picker, live);
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], false), ThemeOutcome::Open);
+        assert_eq!(run_theme(&ctx, vec![], |ui| {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), Some(Dir::Down), false)
         }), ThemeOutcome::Open);
         let target = OskThemePreset::NightShift;
         let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
         assert_eq!(picker.focus.current, Some(id));
         crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
-        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], true), ThemeOutcome::Open);
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true), ThemeOutcome::Open);
         assert_eq!(picker.focus.current, Some(id));
-        assert_eq!(theme_frame(&ctx, &mut textures, &mut picker, live, vec![], true),
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true),
             ThemeOutcome::Selected(Selection { from: live, to: target }));
     }
 
@@ -1768,12 +1767,11 @@ pub(super) mod tests {
 
     fn open_theme(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         picker: &mut ThemeDropdown,
         live: OskThemePreset,
     ) {
         assert_eq!(
-            run_theme(ctx, textures, vec![], |ui| {
+            run_theme(ctx, vec![], |ui| {
                 assert!(picker.open(ctx, true, live));
                 picker.draw(ui, screen(), 1.0, live, i18n::language(), None, true)
             }),
@@ -1783,7 +1781,6 @@ pub(super) mod tests {
 
     fn run_theme(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         events: Vec<Event>,
         mut draw: impl FnMut(&Ui) -> ThemeOutcome,
     ) -> ThemeOutcome {
@@ -1799,19 +1796,18 @@ pub(super) mod tests {
                 outcome.get_or_insert_with(|| draw(ui));
             },
         );
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(ctx, &mut out);
         outcome.expect("real Keyboard theme picker frame")
     }
 
     fn theme_frame(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         picker: &mut ThemeDropdown,
         live: OskThemePreset,
         events: Vec<Event>,
         confirm: bool,
     ) -> ThemeOutcome {
-        run_theme(ctx, textures, events, |ui| {
+        run_theme(ctx, events, |ui| {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, confirm)
         })
     }
@@ -1855,7 +1851,6 @@ pub(super) mod tests {
 
     fn real_keyboard_frame(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         osk: &mut OskState,
     ) -> egui::FullOutput {
         let full = keyboard_screen();
@@ -1878,24 +1873,8 @@ pub(super) mod tests {
                 );
             },
         );
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(ctx, &mut out);
         out
-    }
-
-    fn with_ctx_textures<R>(
-        ctx: &egui::Context,
-        run: impl FnOnce(&mut FrameTextures) -> R,
-    ) -> R {
-        let cache = ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<FrameTextures>>>(
-                Id::unique("osk-position-dropdown-test-textures"),
-            )
-            .clone()
-        });
-        let mut textures = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        run(&mut textures)
     }
 
     fn q_response(ctx: &egui::Context) -> (egui::Response, Rect) {
@@ -1935,9 +1914,8 @@ pub(super) mod tests {
         fills
     }
 
-    fn warm_keyboard_area_once_with(
+    pub(in crate::bigpicture::settings) fn warm_keyboard_area_once(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         preset: OskThemePreset,
     ) {
         assert!(
@@ -1945,7 +1923,7 @@ pub(super) mod tests {
             "only a new Context needs the invisible sizing frame"
         );
         let mut osk = OskState::default();
-        let first = real_keyboard_frame(ctx, textures, &mut osk);
+        let first = real_keyboard_frame(ctx, &mut osk);
         assert_eq!(osk.theme_preset, preset, "preferences already sync in sizing");
         let (response, q) = q_response(ctx);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("egui saved the measured Area");
@@ -1960,13 +1938,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::bigpicture::settings) fn warm_keyboard_area_once(ctx: &egui::Context, preset: OskThemePreset) {
-        with_ctx_textures(ctx, |textures| warm_keyboard_area_once_with(ctx, textures, preset));
-    }
-
-    fn next_painted_q_with(
+    pub(in crate::bigpicture::settings) fn next_painted_q(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         preset: OskThemePreset,
     ) -> egui::Color32 {
         let mut osk = OskState::default();
@@ -1974,7 +1947,7 @@ pub(super) mod tests {
             egui::AreaState::load(ctx, keyboard_area_id()).and_then(|area| area.size).is_some(),
             "a visible sample (including after commit) must not run another sizing frame"
         );
-        let out = real_keyboard_frame(ctx, textures, &mut osk);
+        let out = real_keyboard_frame(ctx, &mut osk);
         let area = egui::AreaState::load(ctx, keyboard_area_id()).expect("visible keyboard Area");
         let bounds = osk.rendered_key_bounds().expect("real overlay registered keys");
         assert_eq!(osk.theme_preset, preset);
@@ -1993,15 +1966,10 @@ pub(super) mod tests {
         fills[0]
     }
 
-    pub(in crate::bigpicture::settings) fn next_painted_q(ctx: &egui::Context, preset: OskThemePreset) -> egui::Color32 {
-        with_ctx_textures(ctx, |textures| next_painted_q_with(ctx, textures, preset))
-    }
-
     #[test]
     fn m5_osk_theme_nonadjacent_target_is_written_once_and_paints_exact_next_keycap() {
         use super::super::super::steam_skin_osk::OskSkinColors;
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let mut bp = boxed_bigpicture();
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         let mut sink = ThemeFixtureSink::default();
@@ -2009,14 +1977,14 @@ pub(super) mod tests {
         let from = sink.prefs.theme;
         let target = OskThemePreset::HighContrast;
         assert!(index(target).abs_diff(index(from)) > 1);
-        warm_keyboard_area_once_with(&ctx, &mut textures, from);
-        let previous_fill = next_painted_q_with(&ctx, &mut textures, from);
+        warm_keyboard_area_once(&ctx, from);
+        let previous_fill = next_painted_q(&ctx, from);
         assert_eq!(previous_fill, OskSkinColors::for_preset(from).key_idle);
 
         let mut picker = ThemeDropdown::default();
-        open_theme(&ctx, &mut textures, &mut picker, from);
+        open_theme(&ctx, &mut picker, from);
         assert_eq!(
-            theme_frame(&ctx, &mut textures, &mut picker, from, vec![], false),
+            theme_frame(&ctx, &mut picker, from, vec![], false),
             ThemeOutcome::Open
         );
         let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
@@ -2036,22 +2004,22 @@ pub(super) mod tests {
                 },
             ]
         };
-        let opening_press = theme_frame(&ctx, &mut textures, &mut picker, from, pointer(true), true);
+        let opening_press = theme_frame(&ctx, &mut picker, from, pointer(true), true);
         assert_eq!(opening_press, ThemeOutcome::Open);
         sink.accept(&ctx, opening_press);
         assert_eq!(sink.writes, 0);
-        let release = theme_frame(&ctx, &mut textures, &mut picker, from, pointer(false), true);
+        let release = theme_frame(&ctx, &mut picker, from, pointer(false), true);
         assert!(matches!(release, ThemeOutcome::Selected(_)));
         sink.accept(&ctx, release);
         sink.accept(&ctx, release); // Duplicate receipt rejected by typed live-value guard.
         assert_eq!(sink.writes, 1);
         assert_eq!(sink.prefs.theme, target);
         assert_eq!(
-            theme_frame(&ctx, &mut textures, &mut picker, target, vec![], true),
+            theme_frame(&ctx, &mut picker, target, vec![], true),
             ThemeOutcome::Closed
         );
 
-        let fill = next_painted_q_with(&ctx, &mut textures, target);
+        let fill = next_painted_q(&ctx, target);
         assert_ne!(fill, previous_fill);
         assert_eq!(fill, OskSkinColors::for_preset(target).key_idle);
         assert_ne!(
@@ -2063,7 +2031,6 @@ pub(super) mod tests {
     #[test]
     fn m5_osk_theme_back_escape_and_lost_focus_beat_confirm_without_writing() {
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let mut sink = ThemeFixtureSink::default();
         sink.publish(&ctx);
         let live = sink.prefs.theme;
@@ -2071,9 +2038,9 @@ pub(super) mod tests {
         assert!(!picker.open(&ctx, false, live));
         assert_ne!(theme_root_focus_id(), root_focus_id());
 
-        open_theme(&ctx, &mut textures, &mut picker, live);
+        open_theme(&ctx, &mut picker, live);
         assert_eq!(
-            run_theme(&ctx, &mut textures, vec![], |ui| {
+            run_theme(&ctx, vec![], |ui| {
                 // Virtual host gives B priority over the entire A/B batch.
                 assert!(picker.cancel_from_host());
                 assert!(picker.closed_this_frame(&ctx));
@@ -2083,7 +2050,7 @@ pub(super) mod tests {
             ThemeOutcome::Closed
         );
 
-        open_theme(&ctx, &mut textures, &mut picker, live);
+        open_theme(&ctx, &mut picker, live);
         let escape = Event::Key {
             key: Key::Escape,
             physical_key: None,
@@ -2091,17 +2058,15 @@ pub(super) mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let result = theme_frame(&ctx, &mut textures, &mut picker, live, vec![escape], true);
+        let result = theme_frame(&ctx, &mut picker, live, vec![escape], true);
         assert_eq!(result, ThemeOutcome::Cancelled);
         sink.accept(&ctx, result);
 
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         sink.publish(&ctx);
-        open_theme(&ctx, &mut textures, &mut picker, live);
+        open_theme(&ctx, &mut picker, live);
         let result = theme_frame(
             &ctx,
-            &mut textures,
             &mut picker,
             live,
             vec![Event::WindowFocused(false)],
