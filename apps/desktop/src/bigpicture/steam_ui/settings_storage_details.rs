@@ -350,6 +350,9 @@ pub(super) struct StorageRootFocusRows {
     copies: Vec<StorageFocusCopy>,
     ids: Vec<Id>,
     layout: Vec<Id>,
+    has_bar: bool,
+    details_row: Option<Id>,
+    media_rows: Vec<(StorageMediaAction, Id)>,
 }
 impl StorageRootFocusRows {
     pub(super) fn from_rows(rows: &[super::Row]) -> Self {
@@ -367,6 +370,7 @@ impl StorageRootFocusRows {
                 }
             }
         }
+        let selected_row = out.selected.as_ref().map(ReadOnlyLibrarySelection::from_volume);
         for row in rows {
             // Anonymous geometry witness only; not a storage action identity.
             let geometry = match row {
@@ -389,6 +393,7 @@ impl StorageRootFocusRows {
             out.layout.push(geometry);
             match row {
                 Row::StorageTabs{tabs,..} => out.ids.extend(tabs.iter().map(|tab|tab.key.tab_id())),
+                Row::StorageBar{..} => out.has_bar = true,
                 Row::Button{key,act:Act::InspectStorageCopy(copy),..} => {
                     let id=Id::unique(("bp-set-row",STORAGE,key.as_str()));
                     if copy.row_id()==id && out.selected.is_some() && copy.volume.volume()==out.selected.as_ref() {
@@ -398,8 +403,27 @@ impl StorageRootFocusRows {
                         out.ids.push(id);
                     }
                 }
-                Row::Button{key,..}|Row::Choice{key,..}|Row::Toggle{key,..} =>
-                    out.ids.push(Id::unique(("bp-set-row",STORAGE,key.as_str()))),
+                Row::Button{key,..}|Row::Choice{key,..}|Row::Toggle{key,..} => {
+                    let id = Id::unique(("bp-set-row", STORAGE, key.as_str()));
+                    out.ids.push(id);
+                    if let Some(selection) = selected_row.as_ref() {
+                        if id == selection.row_id() {
+                            out.details_row = Some(id);
+                        } else {
+                            for action in [
+                                StorageMediaAction::Screenshots,
+                                StorageMediaAction::Recordings,
+                                StorageMediaAction::Background,
+                                StorageMediaAction::RecordingSettings,
+                            ] {
+                                if id == action.root_id(selection) {
+                                    out.media_rows.push((action, id));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 _=>(),
             }
         }
@@ -451,6 +475,20 @@ impl StorageRootFocusRows {
     pub(super) fn same_selected_mount(&self, old:&Self)->bool {
         self.selected.as_ref().zip(old.selected.as_ref()).is_some_and(|(a,b)|a.same_instance(b))
     }
+    fn other_info(&self) -> Option<Id> {
+        self.has_bar.then(|| self.selected.as_ref().map(root_other_info_id)).flatten()
+    }
+    fn media_action(&self, id: Id) -> Option<StorageMediaAction> {
+        if !self.contains(id) { return None; }
+        let mut matches = self.media_rows.iter().filter(|(_, row)| *row == id);
+        matches.next().filter(|_| matches.next().is_none()).map(|(action, _)| *action)
+    }
+    fn media_row(&self, action: StorageMediaAction) -> Option<Id> {
+        let mut matches = self.media_rows.iter().filter(|(kind, _)| *kind == action);
+        matches.next().filter(|_| matches.next().is_none())
+            .map(|(_, id)| *id)
+            .filter(|id| self.contains(*id))
+    }
     pub(super) fn focus_after_change(&self, old:Option<&Self>, requested:Option<Id>)->Option<Id> {
         // A volume explicitly selected on the preceding frame is already the
         // exact current tab. Preserve it, not the previous volume's copy.
@@ -471,6 +509,15 @@ impl StorageRootFocusRows {
                     }
                 }
                 if self.same_selected_mount(old) {
+                    if old.other_info() == Some(id) {
+                        return self.other_info().or_else(|| self.selected_tab());
+                    }
+                    if old.details_row == Some(id) && old.contains(id) {
+                        return self.details_row.filter(|id| self.contains(*id)).or_else(|| self.selected_tab());
+                    }
+                    if let Some(action) = old.media_action(id) {
+                        return self.media_row(action).or_else(|| self.selected_tab());
+                    }
                     let mut copies=old.copies.iter().filter(|copy|copy.row==id);
                     if let Some(copy)=copies.next().filter(|_|copies.next().is_none()) {
                         let mut current=self.copies.iter().filter(|next|copy.same_card(next));
@@ -518,7 +565,7 @@ impl StorageRootFocusRows {
     }
 
     pub(super) fn rendered_focus(&self,current:Option<Id>,rendered:&[Id])->Option<Id> {
-        current.filter(|id|self.contains(*id)&&rendered.contains(id))
+        current.filter(|id| (self.contains(*id) || self.other_info() == Some(*id)) && rendered.contains(id))
             .or_else(||self.selected_tab().filter(|id|rendered.contains(id)))
     }
 }
@@ -4929,6 +4976,219 @@ mod tests {
         assert!(!label.galley.elided);
         assert!(text_clip.expand(0.5).contains_rect(label.galley.rect.translate(label.pos.to_vec2())));
         assert!(!sample(1.5, 0.0, false).0.1, "unchanged layout does not fight manual scroll");
+    }
+
+    #[test]
+    fn m27u_storage_root_focus_keeps_other_info_details_and_media_across_same_mount_refresh() {
+        use super::super::{Act, Row};
+        let at = Instant::now();
+        let a = root_focus_volume("/fixture/dup-label/a", 11, at);
+        let b = root_focus_volume("/fixture/dup-label/b", 12, at);
+        let build = |selected: &VolumeKey, tabs: &[VolumeKey], with_media: bool| {
+            let selection = ReadOnlyLibrarySelection::from_volume(selected);
+            let mut rows = vec![
+                Row::StorageTabs {
+                    tabs: tabs.iter().map(|key| VolumeTab {
+                        key: key.clone(), title: "Steam Library".into(),
+                        capacity: "64.0 GB free / 128.0 GB".into(), preferred: false,
+                        kind: StorageKind::ExternalUsb,
+                    }).collect(),
+                    selected: selected.clone(),
+                },
+                Row::StorageBar {
+                    label: selected.root.display().to_string(),
+                    detail: "Non-Steam 4.00 GB".into(),
+                    segments: vec![],
+                },
+                Row::Button {
+                    key: selection.row_key(), icon: icons::DRIVES,
+                    label: "Storage details".into(), danger: false, checked: false,
+                    act: Act::EnterStorageDetails(selection.clone()),
+                },
+            ];
+            if with_media {
+                rows.push(Row::Button {
+                    key: StorageMediaAction::Screenshots.row_key(&selection),
+                    icon: icons::DRIVES, label: "Screenshots".into(),
+                    danger: false, checked: false, act: Act::Effect(Box::new(|_, _, _| ())),
+                });
+            }
+            (selection, StorageRootFocusRows::from_rows(&rows))
+        };
+
+        let (sel_old, old) = build(&a, &[a.clone(), b.clone()], true);
+        let other_id = root_other_info_id(&a);
+        let old_details = sel_old.row_id();
+        let old_media = StorageMediaAction::Screenshots.root_id(&sel_old);
+
+        // Same physical mount with a fresh receipt preserves current focus
+        // across Non-Steam info, Storage details, and Media rows.
+        let refreshed = VolumeKey { receipt: at + Duration::from_secs(1), ..a.clone() };
+        let b_refreshed = VolumeKey { receipt: refreshed.receipt, ..b.clone() };
+        let (sel_new, next) = build(&refreshed, &[refreshed.clone(), b_refreshed.clone()], true);
+        let new_details = sel_new.row_id();
+        let new_media = StorageMediaAction::Screenshots.root_id(&sel_new);
+        assert_ne!(old_details, new_details);
+        assert_ne!(old_media, new_media);
+        assert_eq!(next.focus_after_change(Some(&old), Some(other_id)), Some(other_id));
+        assert_eq!(next.rendered_focus(Some(other_id), &[refreshed.tab_id(), other_id]), Some(other_id));
+        assert_eq!(next.rendered_focus(Some(other_id), &[refreshed.tab_id()]), Some(refreshed.tab_id()));
+        assert_eq!(next.focus_after_change(Some(&old), Some(old_details)), Some(new_details));
+        assert_eq!(next.focus_after_change(Some(&old), Some(old_media)), Some(new_media));
+
+        // If a media row becomes unavailable on refresh, fall back to the active tab.
+        let (_, no_media) = build(&refreshed, &[refreshed.clone(), b_refreshed.clone()], false);
+        assert_eq!(no_media.focus_after_change(Some(&old), Some(old_media)), Some(refreshed.tab_id()));
+
+        // A replacement mount at the exact same path and display label must NOT
+        // inherit focus onto the new mount's details/media/info rows.
+        let replaced = root_focus_volume("/fixture/dup-label/a", 99, refreshed.receipt);
+        let (_, remounted) = build(&replaced, &[replaced.clone(), b_refreshed], true);
+        assert_eq!(remounted.focus_after_change(Some(&old), Some(other_id)), Some(replaced.tab_id()));
+        assert_eq!(remounted.focus_after_change(Some(&old), Some(old_details)), Some(replaced.tab_id()));
+        assert_eq!(remounted.focus_after_change(Some(&old), Some(old_media)), Some(replaced.tab_id()));
+    }
+
+    #[test]
+    fn m27u_long_game_zero_usage_refresh_units_and_last_item_back_scale_matrix() {
+        use crate::bigpicture::{focus::Scroller, picture_scale,
+            system::display_ergonomics::ViewScalePreference as V};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let receipt = Instant::now();
+        let root_a = PathBuf::from("/run/media/fixture/SteamLibraryA/SteamLibrary");
+        let root_b = PathBuf::from("/run/media/fixture/SteamLibraryB/SteamLibrary");
+        let mut entry_a = w37_observed_entry(root_a.to_str().unwrap(), 0, 0);
+        entry_a.mount_summary.total_bytes = u64::MAX;
+        entry_a.breakdown.games_bytes = 500;
+        let long_zero_name = format!("{}ZeroUsageUnbrokenTitle", "超长本地化游戏标题".repeat(12));
+        entry_a.cached_copies = vec![
+            CachedCopy { app_id: 101, name: "Standard Game".into(), base_bytes: 500,
+                install_dir: root_a.join("steamapps/common/std") },
+            CachedCopy { app_id: 202, name: long_zero_name.clone(), base_bytes: 0,
+                install_dir: root_a.join("steamapps/common/zero") },
+        ];
+        let entry_b = w37_observed_entry(root_b.to_str().unwrap(), 1024, 303);
+        let key_a = root_focus_volume(root_a.to_str().unwrap(), 21, receipt);
+        let key_b = root_focus_volume(root_b.to_str().unwrap(), 22, receipt);
+        assert_ne!(key_a.tab_id(), key_b.tab_id());
+
+        // Verify zero-usage copy card attribution and formatting.
+        let copy_zero = StorageCopyRow {
+            volume: ReadOnlyLibrarySelection::from_volume(&key_a),
+            app_id: 202, install_dir: root_a.join("steamapps/common/zero"),
+        };
+        let zero_card = storage_copy_card(&entry_a, &copy_zero, None).expect("zero-usage copy card");
+        assert_eq!(zero_card.title, long_zero_name);
+        assert_eq!(zero_card.total, format!("≥ {}", ui::bytes(0)));
+        assert!(storage_copy_card(&entry_b, &copy_zero, None).is_none());
+
+        // Verify large-disk and zero-denominator guards.
+        assert_eq!(capacity_amount(0), ui::bytes(0));
+        assert_eq!(capacity_amount(u64::MAX), format!("16777216.0 {}", t!("TB")));
+        assert_eq!(list_amount(u128::MAX), format!("≥ 16777216.0 {}", t!("TB")));
+        assert!(volume_segments([Some(10), None, None, None, None, Some(0)], 0).is_empty());
+        assert!(root_capacity_spans([Some(10), None, None, None, None, Some(0)], Some(0)).is_none());
+
+        // Matrix across Auto + 100%/125%/150% UI and text scales:
+        // verify refresh sort header + capacity legend have no overlap,
+        // long zero-usage last item is scrollable and readable, and Back returns cleanly.
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let pane = Rect::from_min_size(pos2(120.0, 20.0), egui::vec2(340.0, 260.0));
+        let selected = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let entries = [entry_a, entry_b];
+        let snapshot = VolumeSnapshot::Ready { receipt, entries: &entries };
+        let last_game_id = game_focus_id(&root_a, &GameLine {
+            app_id: 202, name: long_zero_name.clone(), bytes: 0,
+        }, 1);
+        for v in [V::Auto { restore: 1.0 }, V::Manual(1.0), V::Manual(1.25), V::Manual(1.5)] {
+            let s = picture_scale(screen, 1.0, 1.0, None, v.effective_multiplier(), false);
+            for pct in [100_u8, 125, 150] {
+                let text = settings_paint::text_scale_factor(pct);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let p = ui.painter();
+                    let label_font = settings_paint::with_text_scale(w::font(16.0 * s), text);
+                    let value_font = settings_paint::with_text_scale(w::font(12.0 * s), text);
+                    // Refreshing sort header ("Items 2 · Scanning…") never overlaps sort control.
+                    let sort_captions = storage_top_apps::RootOrder::ALL.map(|o| o.label());
+                    let sort = RootSortLayout::new(p, pos2(12.0, 12.0), pane.width() - 24.0, s,
+                        &format!("{} 2 · {}", t!("Items"), t!("Scanning…")),
+                        sort_captions[0], sort_captions.into_iter(), &label_font);
+                    assert!(!sort.control.intersects(sort.count_rect));
+
+                    // Capacity legend height stays identical between scanning (unknown) and measured.
+                    let scanning = RootCapacity {
+                        volume: key_a.clone(), frame: 0, pass: 0,
+                        values: [None, None, None, None, None, Some(0)], total: Some(u64::MAX),
+                    };
+                    let measured = RootCapacity {
+                        values: [Some(500), Some(0), Some(0), Some(0), Some(1024), Some(0)], ..scanning.clone()
+                    };
+                    assert_eq!(
+                        paint_root_capacity(p, pane.min, pane.width(), s, text, root_a.to_str().unwrap(), &scanning, true).0,
+                        paint_root_capacity(p, pane.min, pane.width(), s, text, root_a.to_str().unwrap(), &measured, true).0,
+                    );
+
+                    // Long zero-usage game card fits viewport without overlapping total.
+                    let (card, _) = StorageCopyLayout::for_viewport(p, pane.width(), s,
+                        &zero_card.title, &zero_card.facts, &zero_card.total,
+                        label_font, value_font, pane.height());
+                    let row = Rect::from_min_size(pane.min, egui::vec2(pane.width(), card.height));
+                    let (title_r, _, total_r) = card.text_rects(row);
+                    assert!(card.height <= pane.height());
+                    assert!(!title_r.intersect(total_r).is_positive());
+                });
+                out.textures_delta.clear();
+
+                // Scroll to last (zero-usage long-name) item in details view, then activate Back.
+                let mut focus = Focus::default();
+                focus.current = Some(last_game_id.with(selected.row_id()));
+                let mut initial_bounds = Rect::NOTHING;
+                let mut extent = 0.0;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let res = draw_observed(ui, &mut focus, pane, pane.top(), s, text, true,
+                        &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
+                    assert!(!res.back);
+                    extent = res.next_y - pane.top();
+                    initial_bounds = focus.focused().expect("last zero-usage game focused").0;
+                });
+                out.textures_delta.clear();
+                let mut scroll = Scroller::default();
+                scroll.reveal(initial_bounds.top() - pane.top(), initial_bounds.bottom() - pane.top(),
+                    pane.height(), 16.0 * s);
+                scroll.clamp(extent, pane.height());
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let res = draw_observed(ui, &mut focus, pane, pane.top() - scroll.target, s, text, true,
+                        &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
+                    assert!(!res.back);
+                    let visible = focus.focused().expect("revealed last item").0;
+                    assert!(visible.bottom() <= pane.bottom() + 0.5);
+                });
+                out.textures_delta.clear();
+
+                // Activating Back at scroll 0 returns cleanly (read-only, no manage/media).
+                focus.current = Some(back_id());
+                let mut back_triggered = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, true);
+                    let res = draw_observed(ui, &mut focus, pane, pane.top(), s, text, true,
+                        &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
+                    back_triggered = res.back && !res.manage && res.media.is_none();
+                });
+                out.textures_delta.clear();
+                assert!(back_triggered);
+            }
+        }
     }
 
     #[test]
