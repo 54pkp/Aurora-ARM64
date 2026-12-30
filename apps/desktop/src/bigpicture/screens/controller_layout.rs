@@ -6,7 +6,7 @@ mod community_browse;
 mod action_set_editor;
 mod personal_save;
 mod axis_controls;
-use axis_controls::{DeadzoneReadback,StickField};
+use axis_controls::{DeadzoneReadback,StickField,TriggerField};
 use client::pads::NativeStickSide;
 #[path = "gap11_r5.rs"]
 mod gap11;
@@ -2952,7 +2952,7 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TriggerAnalog(TriggerField,[bool;2]),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
     fn menu(self)->Option<NativeMenuPage>{
@@ -3539,7 +3539,7 @@ impl ConfigReview {
         if route_review && endpoint.is_some() && resolved.as_ref()!=endpoint{return None;}
         let endpoint=resolved.as_ref();
         if let ReviewKind::Native(source,_)=kind && !native_touch_source_current(endpoint,source){return None;}
-        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
+        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let (expected, deadzone, trigger_committed) = if matches!(kind, ReviewKind::Deadzone | ReviewKind::Trigger) {
@@ -3556,7 +3556,7 @@ impl ConfigReview {
         } else {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
-        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
         if (kind.menu().is_some() || matches!(kind,ReviewKind::Native(source,_) if source.is_stick_ring()))
             && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
@@ -3587,6 +3587,10 @@ impl ConfigReview {
             ReviewKind::Stick(field)=>{
                 let Some(ticket)=self.axis_ticket.as_ref()else{return (field.title(),vec![],usize::MAX);};
                 let (labels,index)=field.options(ticket.tuning);(field.title(),labels,index)
+            }
+            ReviewKind::TriggerAnalog(field,caps)=>{
+                let Some(ticket)=self.axis_ticket.as_ref()else{return (field.title(),vec![],usize::MAX);};
+                let (labels,index)=field.options(ticket.tuning,caps);(field.title(),labels,index)
             }
             ReviewKind::TouchMode(side)=>{
                 let modes=touch_mode_choices(side);
@@ -3728,7 +3732,7 @@ impl ConfigReview {
         if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
-            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
+            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
         if let Some(page)=self.kind.menu() {
@@ -3763,6 +3767,13 @@ impl ConfigReview {
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
             let Some(next)=field.next(ticket.tuning,index)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
+        }
+        if let ReviewKind::TriggerAnalog(field,caps)=self.kind{
+            if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
+            let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
+            if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps){return false;}
+            let Some(next)=field.next(ticket.tuning,caps,index)else{return false;};
             return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if let ReviewKind::TouchMode(side)=self.kind{
@@ -4696,6 +4707,15 @@ impl Picker {
         let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
         if axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){self.record_controller_save(false);return;}
         let Some(mut review)=ConfigReview::capture(ReviewKind::Stick(field),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
+        if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
+        review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
+    }
+    fn open_trigger_review(&mut self,field:TriggerField,caps:[bool;2],origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
+        if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
+        let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
+        if axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){self.record_controller_save(false);return;}
+        if !field.supported(caps) || client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps){self.record_controller_save(false);return;}
+        let Some(mut review)=ConfigReview::capture(ReviewKind::TriggerAnalog(field,caps),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
     }
@@ -6882,7 +6902,7 @@ fn draw_steam_configurator_editor(
         }
         false
     };
-    let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads){
+    let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers){
         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
         axis_quick_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
             scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id))
@@ -7114,12 +7134,37 @@ fn draw_steam_configurator_editor(
                 for (idx, icon, name) in [(group.full,full_icon,full),(group.soft,soft_icon,soft)] {
                     if native_row(bp,picker,&mut y,idx,icon,name) { return view.height(); }
                 }
-                // Actual continuous native axis is independent of the click
-                // commands. A read-only fact, not an unsupported dropdown.
-                let card = layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                axis_controls::paint_trigger_axis(&body_painter,card,cs,group.axis,
-                    endpoint_available && native_identity.is_some(), f.t.text_dim);
-                y += card_h + card_gap;
+                // These are the actual independent analog source and range
+                // for this exact scoped controller, not digital command edits.
+                let tuning=axis_state.tuning.filter(|_|native_identity.is_some() && endpoint_available);
+                let caps=native_selected.as_ref().and_then(client::pads::native_trigger_capabilities).unwrap_or([false;2]);
+                for (n,field) in TriggerField::fields(group.right).into_iter().enumerate() {
+                    let index=20+side*3+n;
+                    let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                    let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
+                    let enabled=tuning.is_some() && axis_state.proof.is_some() && field.supported(caps);
+                    let row_id=row_key("drop",index);
+                    if !enabled && bp.focus.current==Some(row_id){
+                        bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+                    }
+                    let hit=enabled.then(||bp.focus.item(ui,row_id,control,body_clip,Place::Page));
+                    let focused=hit.as_ref().is_some_and(|h|h.focused);
+                    if focused {bp.focus.hide_ring();}
+                    let value=if !field.supported(caps){t!("Unavailable").into()}
+                        else{tuning.map_or_else(||axis_state.reason(AxisField::StickGain).into(),|t|field.current(t))};
+                    if !enabled && matches!(field,TriggerField::Output(_)) {
+                        axis_controls::paint_trigger_axis(&body_painter,card,cs,group.axis,false,f.t.text_dim);
+                    }else{
+                        cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,field.title(),&value,
+                            if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
+                    }
+                    y+=card_h+card_gap;
+                    if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
+                        && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
+                        picker.open_trigger_review(field,caps,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
+                        ui.ctx().request_repaint();return view.height();
+                    }
+                }
             }
         }
         Tab::Joysticks => {
@@ -10576,7 +10621,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 && !native_touch_source_current(review.endpoint.as_ref(),source)){
                 picker.back();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
             }
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)){
                 let pad_required=matches!(review.kind,ReviewKind::Axis(field) if field.is_pad());
                 let snapshot=client::poll_controllers();
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
@@ -10584,6 +10629,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let current=review.axis_ticket.as_ref().is_some_and(|ticket|
                     observed.as_ref()==Some(&ticket.endpoint) && (!pad_required||axis_pad_capable(&ticket.endpoint))
                     && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
+                    && (!matches!(review.kind,ReviewKind::TriggerAnalog(_,caps) if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps)))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
@@ -10626,7 +10672,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
-            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_));
+            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
             if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
                 let Some(next)=field.next(ticket.tuning,index)else{
@@ -10662,7 +10708,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)){
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
