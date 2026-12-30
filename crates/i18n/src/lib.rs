@@ -630,7 +630,123 @@ mod tests {
         }
     }
 
-    /// Every `t!("...")` in the app, as written in the code.
+    /// Decode the cooked Rust string literal after the opening quote. The
+    /// catalog key is the runtime value, not the source spelling.
+    fn cooked_key(source: &str) -> Option<(String, usize)> {
+        let mut chars = source.char_indices().peekable();
+        let mut key = String::new();
+        while let Some((offset, ch)) = chars.next() {
+            match ch {
+                '"' => return Some((key, offset + 1)),
+                '\\' => match chars.next()?.1 {
+                    '"' => key.push('"'),
+                    '\'' => key.push('\''),
+                    '\\' => key.push('\\'),
+                    'n' => key.push('\n'),
+                    'r' => key.push('\r'),
+                    't' => key.push('\t'),
+                    '0' => key.push('\0'),
+                    'x' => {
+                        let high = chars.next()?.1.to_digit(16)?;
+                        let low = chars.next()?.1.to_digit(16)?;
+                        let value = high * 16 + low;
+                        if value > 0x7f { return None; }
+                        key.push(char::from_u32(value)?);
+                    }
+                    'u' => {
+                        if chars.next()?.1 != '{' { return None; }
+                        let mut value = 0;
+                        let mut digits = 0;
+                        loop {
+                            match chars.next()?.1 {
+                                '}' if digits > 0 => break,
+                                '_' if digits > 0 => continue,
+                                ch => {
+                                    if digits == 6 { return None; }
+                                    value = value * 16 + ch.to_digit(16)?;
+                                    digits += 1;
+                                }
+                            }
+                        }
+                        key.push(char::from_u32(value)?);
+                    }
+                    '\n' => {
+                        while chars.peek().is_some_and(|(_, c)| matches!(*c, ' ' | '\t' | '\n' | '\r')) {
+                            chars.next();
+                        }
+                    }
+                    '\r' if chars.peek().is_some_and(|(_, c)| *c == '\n') => {
+                        chars.next();
+                        while chars.peek().is_some_and(|(_, c)| matches!(*c, ' ' | '\t' | '\n' | '\r')) {
+                            chars.next();
+                        }
+                    }
+                    _ => return None,
+                },
+                '\r' if chars.peek().is_some_and(|(_, c)| *c == '\n') => {
+                    chars.next();
+                    key.push('\n');
+                }
+                '\r' => return None,
+                _ => key.push(ch),
+            }
+        }
+        None // Never accept a partial/truncated literal as a catalog key.
+    }
+
+    /// Keep the existing t!("...") discovery scope, decoding each literal
+    /// only once and ignoring the suffix of other macro names.
+    fn scan_app_strings(source: &str, keys: &mut Vec<String>) {
+        let mut consumed = 0;
+        for (start, marker) in source.match_indices("t!(\"") {
+            if start < consumed || source[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let value_start = start + marker.len();
+            if let Some((key, bytes)) = cooked_key(&source[value_start..]) {
+                consumed = value_start + bytes;
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m27q_app_strings_scanner_uses_complete_runtime_literals() {
+        let source = r###"
+t!("Steam needs a remembered sign-in to start offline. Sign in to Steam online with \"Remember me\" first.");
+t!("Backslash \\ before a quote \" and after \\");t!("Next");
+t!("中文 café 🎮");t!("Unicode \u{4e2d}\u{1_f3ae} \x41");t!("Line\nTab\tReturn\rNul\0Apostrophe\'");
+t!("Continued\
+    string");
+format!("Not translatable"); print!("Not a key"); unrelated_t!("Wrong macro");
+t!("Next");t!("Escaped \" then unfinished
+"###;
+        let mut keys = Vec::new();
+        scan_app_strings(source, &mut keys);
+        assert_eq!(keys, [
+            "Steam needs a remembered sign-in to start offline. Sign in to Steam online with \"Remember me\" first.",
+            "Backslash \\ before a quote \" and after \\",
+            "Next",
+            "中文 café 🎮",
+            "Unicode 中🎮 A",
+            "Line\nTab\tReturn\rNul\0Apostrophe'",
+            "Continuedstring",
+        ]);
+        assert_eq!(cooked_key("a\\\r\n \tb\""), Some(("ab".into(), 8)));
+        assert_eq!(cooked_key("a\r\nb\""), Some(("a\nb".into(), 5)));
+        for truncated in ["unfinished", "trail\\", "escaped\\\"", "\\u{12", "\\x4", "\\bad\""] {
+            assert_eq!(cooked_key(truncated), None);
+        }
+
+        // Check the real caller in the actual project, not just a fixture.
+        let used = app_strings();
+        assert!(used.contains(&keys[0]));
+        assert!(!used.iter().any(|key| key == r#"Steam needs a remembered sign-in to start offline. Sign in to Steam online with \"#));
+    }
+
+    /// Every cooked `t!("...")` in the app, as evaluated at runtime.
     fn app_strings() -> Vec<String> {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut keys: Vec<String> = Vec::new();
@@ -646,18 +762,7 @@ mod tests {
                     continue;
                 }
                 let src = std::fs::read_to_string(&p).unwrap();
-                let parts: Vec<&str> = src.split("t!(\"").collect();
-                for (i, part) in parts.iter().enumerate().skip(1) {
-                    // Skip `format!(`, `print!(` and similar.
-                    if parts[i - 1].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                        continue;
-                    }
-                    let Some(end) = part.find('"') else { continue };
-                    let key = &part[..end];
-                    if !keys.iter().any(|k| k == key) {
-                        keys.push(key.to_string());
-                    }
-                }
+                scan_app_strings(&src, &mut keys);
             }
         }
         keys
@@ -670,7 +775,7 @@ mod tests {
         for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::English) {
             let table = table(lang).unwrap();
             let missing: Vec<&String> = keys.iter().filter(|k| !table.contains_key(k.as_str())).collect();
-            assert!(missing.is_empty(), "missing {lang:?} strings:\n{}", missing.iter().map(|m| format!("\"{m}\" = \"\"")).collect::<Vec<_>>().join("\n"));
+            assert!(missing.is_empty(), "missing {lang:?} strings:\n{}", missing.iter().map(|m| format!("{m:?} = \"\"")).collect::<Vec<_>>().join("\n"));
         }
     }
 
