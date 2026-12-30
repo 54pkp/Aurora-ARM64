@@ -18078,6 +18078,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             let visible = store.big_picture_access(cx, id).and_then(Result::ok);
             offline_store_detail(visible, || store.big_picture_details(cx, id).and_then(Result::ok))
         }).unwrap_or(OfflineStoreDetail::Unavailable);
+        if steam_skin {
+            store_editions::suspend(bp, ui, f, id, !matches!(&detail, OfflineStoreDetail::Hidden));
+        }
         if let OfflineStoreDetail::Hidden = detail {
             store_status_readout(ui, f, top, icons::LOCK, t!("Mature content"),
                 t!("This game contains content you chose to hide in your store preferences."));
@@ -18103,13 +18106,18 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
             if empty(bp, ui, f, top, icons::WARNING, t!("Mature content"), t!("This game contains content you chose to hide in your store preferences."), Some((icons::STORE, t!("View page")))) == Some(true) {
                 with_store(f.app, f.actions, |store, _| store.allow_big_picture_page(id));
             }
             return 500.0 * s;
         }
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        Some(Err(error)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
         None => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, true); }
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
         }
@@ -18136,7 +18144,10 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     bp.bg_want = Some(id);
     let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
         Some(Ok(details)) => Some(details),
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        Some(Err(error)) => {
+            if steam_skin { store_editions::suspend(bp, ui, f, id, false); }
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
         None => None,
     };
     let mut y = top + 20.0 * s;
