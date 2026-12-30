@@ -479,13 +479,14 @@ mod tests {
             model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
             model::OwnedApp { app_id: 101, kind: "tool".into(), ..Default::default() },
         ]));
-        let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
+        let receipt = |owner, epoch, turn, apps: Option<&[AppId]>| Event::CurrentCatalogLicense(
             CurrentCatalogLicense {
                 owner, epoch, turn,
-                apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
+                apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
             },
         );
-        state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+        state.apply(&receipt(7, 9, 1, None));
+        state.apply(&receipt(7, 9, 1, Some(&[42, 100, 101])));
 
         let live_a = scope(7, 9, 42, 1);
         assert!(live_a.current(&state));
@@ -501,31 +502,46 @@ mod tests {
         assert_eq!(panel.status(&state), Status::Unavailable);
         assert!(panel.scope.is_none() && panel.fault.is_none() && panel.review_return.is_none());
         state.apply(&Event::Link(Link::Online));
-        panel.enter(Some(live_a), 11);
+        state.apply(&receipt(7, 9, 1, Some(&[42, 100, 101])));
+        assert!(!live_a.current(&state));
+
+        // Reconnect admits a new login epoch and a fresh catalogue turn.
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "owner_a".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        let recovered_a = scope(7, 10, 42, 1);
+        state.apply(&receipt(7, 10, 1, None));
+        state.apply(&receipt(7, 9, 1, Some(&[42, 100, 101])));
+        assert!(!recovered_a.current(&state));
+        state.apply(&receipt(7, 10, 1, Some(&[42, 100, 101])));
+        assert!(!live_a.current(&state));
+        panel.enter(Some(recovered_a), 11);
         assert_eq!(panel.status(&state), Status::Unread);
 
         // Tab/page exit retires stale fault and review_return, bumping revision.
         panel.fail(Status::Interrupted);
-        panel.review_return = Some(live_a);
+        panel.review_return = Some(recovered_a);
         let rev_before_exit = panel.revision();
         panel.enter(None, 12);
         assert_ne!(panel.revision(), rev_before_exit);
         assert!(panel.fault.is_none() && panel.review_return.is_none());
 
         // Account switch retires previous owner's fault and review return.
-        panel.enter(Some(live_a), 13);
+        panel.enter(Some(recovered_a), 13);
         panel.fail(Status::Unconfirmed);
-        panel.review_return = Some(live_a);
+        panel.review_return = Some(recovered_a);
         let rev_before_switch = panel.revision();
         state.apply(&Event::LoggedIn { steam_id: 8, account: "owner_b".into() });
         state.apply(&Event::Link(Link::Online));
-        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 11 });
         state.apply(&Event::Apps(vec![
             model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
         ]));
-        state.apply(&receipt(8, 10, 1, &[42]));
-        assert!(!live_a.current(&state));
-        let live_b = scope(8, 10, 42, 1);
+        let live_b = scope(8, 11, 42, 1);
+        state.apply(&receipt(8, 11, 1, None));
+        state.apply(&receipt(7, 11, 1, Some(&[42])));
+        assert!(!live_b.current(&state));
+        state.apply(&receipt(8, 11, 1, Some(&[42])));
+        assert!(!recovered_a.current(&state));
         assert!(live_b.current(&state));
         panel.enter(Some(live_b), 14);
         assert_ne!(panel.revision(), rev_before_switch);
