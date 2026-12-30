@@ -76,13 +76,9 @@ pub(super) fn command_inherited_label(source: NativeSource) -> &'static str {
     }
 }
 pub(super) fn command_label(source: NativeSource, target: Option<NativeTarget>, program: Option<&NativeCommandProgram>) -> String {
-    let trigger = matches!(source, NativeSource::RtFull | NativeSource::RtSoft | NativeSource::LtFull | NativeSource::LtSoft);
-    if !trigger {
-        return program.map(|p| format!("{} ({})", t!("Commands"), p.commands.len()))
-            .unwrap_or_else(|| target.map_or_else(|| source.inherited_label(), NativeTarget::label).into());
-    }
     if let Some(program) = program {
-        if !program.valid() { return t!("Unavailable").into(); }
+        // A valid source has either a direct target or a program, never both.
+        if target.is_some() || !program.valid() { return t!("Unavailable").into(); }
         if let [cmd] = program.commands.as_slice()
             && cmd.activator == NativeActivator::Press && cmd.subcommands.is_empty()
         {
@@ -90,11 +86,7 @@ pub(super) fn command_label(source: NativeSource, target: Option<NativeTarget>, 
         }
         return format!("{} ({})", t!("Commands"), program.commands.len());
     }
-    match target {
-        Some(NativeTarget::Unbound) => "Unbound".into(),
-        Some(target) => target.label().into(),
-        None => t!("Inherit").into(),
-    }
+    target.map_or_else(|| command_inherited_label(source), NativeTarget::label).into()
 }
 
 pub(super) fn paint_trigger_axis(p: &Painter, card: Rect, s: f32, axis: &str, available: bool, ink: Color32) {
@@ -650,6 +642,23 @@ mod tests {
             assert!(picker.back());
             assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
         }}
+    }
+
+    #[test]
+    fn m26h_card_reports_the_current_source_target_after_clear_or_set_switch() {
+        let source = NativeSource::LeftStickClick;
+        let mut p = NativeCommandProgram { commands: vec![NativeCommand { id: 7,
+            target: NativeTarget::Y, activator: NativeActivator::Press, subcommands: vec![] }] };
+        assert_eq!(command_label(source,None,Some(&p)), "Y");
+        assert_eq!(command_label(source,Some(NativeTarget::Unbound),None), "Unbound");
+        assert_eq!(command_label(source,None,None), "L3");
+        p.commands[0].target = NativeTarget::Rt;
+        assert_eq!(command_label(source,None,Some(&p)), "RT");
+        p.commands[0].subcommands.push(NativeTarget::B);
+        assert_eq!(command_label(source,None,Some(&p)), format!("{} (1)", t!("Commands")));
+        assert_eq!(command_label(source,Some(NativeTarget::X),Some(&p)), t!("Unavailable"));
+        p.commands.clear();
+        assert_eq!(command_label(source,None,Some(&p)), t!("Unavailable"));
     }
 
     #[test]

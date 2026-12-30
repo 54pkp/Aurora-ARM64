@@ -120,6 +120,18 @@ fn command_label(c:&NativeCommand) -> String {
     label
 }
 
+// IDs from a checked program are opaque nonzero u32s, not a contiguous
+// counter. At the numeric boundary, skip live IDs and original IDs removed
+// in this draft: a replacement must never impersonate a saved command.
+fn next_command_id(after: u32, live: &[NativeCommand], original: &[NativeCommand]) -> u32 {
+    let mut id = after;
+    loop {
+        id = id.wrapping_add(1).max(1);
+        if !live.iter().chain(original).any(|c| c.id == id) { return id; }
+        // Each validated list has at most MAX_NATIVE_COMMANDS entries.
+    }
+}
+
 impl Draft {
     pub(super) fn new(single:Option<NativeTarget>,program:Option<&NativeCommandProgram>) -> Option<Self> {
         let edit=match (single,program) {
@@ -130,8 +142,8 @@ impl Draft {
             (None,None)=>NativeCommandEdit::Inherit,
             _=>return None,
         };
-        let next_id=match &edit {NativeCommandEdit::Program(p)=>p.commands.iter().map(|c|c.id).max()
-            .unwrap_or(0).checked_add(1).unwrap_or(0),_=>1};
+        let next_id=match &edit {NativeCommandEdit::Program(p)=>next_command_id(
+            p.commands.iter().map(|c|c.id).max().unwrap_or(0), &p.commands, &[]),_=>1};
         Some(Self{original:edit.clone(),edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
@@ -215,7 +227,7 @@ impl Draft {
         NativeTarget::CHOICES.into_iter().filter(|&target| {
             if target==NativeTarget::Unbound {return false;}
             match slot {
-                Slot::New=>self.commands().len()<MAX_NATIVE_COMMANDS && self.next_id!=0,
+                Slot::New=>self.commands().len()<MAX_NATIVE_COMMANDS,
                 Slot::Main(id)=>self.command(id).is_some_and(|c|!c.subcommands.contains(&target)),
                 Slot::AddSub(id)=>self.command(id).is_some_and(|c|c.target!=target
                     && c.subcommands.len()<MAX_NATIVE_SUBCOMMANDS && !c.subcommands.contains(&target)),
@@ -231,7 +243,7 @@ impl Draft {
         let title=match self.page {
             Page::List=>{
                 for c in self.commands() {rows.push((Main(c.id),command_label(c)));}
-                if self.commands().len()<MAX_NATIVE_COMMANDS && self.next_id!=0 {rows.push((AddMain,t!("Add command").into()));}
+                if self.commands().len()<MAX_NATIVE_COMMANDS {rows.push((AddMain,t!("Add command").into()));}
                 rows.push((Inherit,t!("Use layout default").into()));
                 rows.push((Unbound,t!("Clear this source binding").into()));
                 rows.push((Save,t!("Save").into()));
@@ -336,7 +348,8 @@ impl Draft {
                 match slot {
                     Slot::New=>{
                         let id=self.next_id;
-                        self.next_id=self.next_id.checked_add(1).unwrap_or(0);
+                        let original = match &self.original {NativeCommandEdit::Program(p)=>p.commands.as_slice(),_=>&[]};
+                        self.next_id=next_command_id(id,self.commands(),original);
                         if !matches!(&self.edit,NativeCommandEdit::Program(_)){
                             self.edit=NativeCommandEdit::Program(NativeCommandProgram{commands:vec![]});
                         }
@@ -397,7 +410,7 @@ impl Draft {
                 }
                 self.remembered_timings.retain(|(command,_)|*command!=id);
                 if self.commands().is_empty(){self.edit=NativeCommandEdit::Inherit;}
-                self.go(Page::List,neighbor.or(Some(if self.next_id!=0 {AddMain}else{Cancel})));
+                self.go(Page::List,neighbor.or(Some(AddMain)));
             }
             MoveSub(id,i,down)=>{
                 let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
@@ -423,6 +436,72 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m26h_set_preview_types_known_key_mouse_and_wheel_without_executing_opaque_commands() {
+        let raw = r#""controller_mappings" {
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" {
+                "binding" "key_press SPACE" "binding" "mouse_button RIGHT"
+                "binding" "mouse_button WHEEL_DOWN" "binding" "unknown_example OPAQUE"
+            } } } } } }
+            "preset" { "name" "Walk" "group_source_bindings" { "1" "button_diamond active" } }
+        }"#;
+        let (_, sets) = client::parse_vdf_summary(raw);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].bindings.len(), 1);
+        let (source, input, labels) = &sets[0].bindings[0];
+        assert_eq!((source.as_str(), input.as_str()), ("button_diamond", "button_a"));
+        assert_eq!(labels, &[
+            client::Output::Key(0x20).display_label(), client::Output::MouseButton(2).display_label(),
+            client::Output::Wheel(-1).display_label(), "Unknown (unknown_example OPAQUE)".to_owned(),
+        ]);
+    }
+
+    #[test]
+    fn m26h_memory_layout_keys_mouse_and_axis_follow_the_selected_set_and_explicit_clear() {
+        use super::super::Preview;
+        use client::{Control, LayoutDocument, Output};
+        let mut live = LayoutDocument::parse(r#""controller_mappings" {
+            "actions" { "Walk" { "title" "Walking" } "Drive" { "title" "Driving" } }
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" {
+                "bindings" { "binding" "key_press SPACE" } } } } } }
+            "group" { "id" "2" "inputs" { "button_a" { "activators" { "Full_Press" {
+                "bindings" { "binding" "mouse_button RIGHT" } } } } } }
+            "group" { "id" "3" "mode" "relative_mouse" }
+            "group" { "id" "4" "mode" "joystick_move" "settings" { "output_joystick" "1" } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings"
+                { "1" "button_diamond active" "3" "left_joystick active" } }
+            "preset" { "id" "1" "name" "Drive" "group_source_bindings"
+                { "2" "button_diamond active" "4" "left_joystick active" } }
+        }"#).unwrap();
+        let check = |doc: &LayoutDocument, set, button: Output, vector: Output| {
+            let decoded = LayoutDocument::parse(&doc.write()).unwrap();
+            let map = decoded.legacy_map_for_set(Some(set), &[]).unwrap();
+            let preview = Preview::new(decoded);
+            for (control, out) in [(Control::A, button), (Control::LeftStick, vector)] {
+                assert_eq!(map.0.get(&control), Some(&vec![out.clone()]));
+                assert_eq!(preview.legacy.get(&control), map.0.get(&control));
+                assert!(preview.rows.iter().any(|(name, values)|
+                    *name == control.name() && *values == vec![Some(out.display_label())]));
+            }
+        };
+        check(&live, "Walk", Output::Key(0x20), Output::MouseMove);
+        let old = live.write();
+        let mut draft = live.clone();
+        draft.set_binding(Control::A, &Output::MouseButton(5));
+        check(&draft, "Walk", Output::MouseButton(5), Output::MouseMove);
+        drop(draft); // A discarded in-memory proposal never reaches runtime.
+        assert_eq!(live.write(), old);
+        live.set_legacy_startup_set(Some("Drive")).unwrap();
+        let right = Output::Pad(Control::RightStick);
+        check(&live, "Drive", Output::MouseButton(2), right.clone());
+        live.set_binding(Control::A, &Output::Unassigned);
+        check(&live, "Drive", Output::Unassigned, right.clone());
+        live.clear_binding(Control::A); // Remove override, inherit this set, not Walk.
+        check(&live, "Drive", Output::MouseButton(2), right);
+        live.set_legacy_startup_set(Some("Walk")).unwrap();
+        check(&live, "Walk", Output::Key(0x20), Output::MouseMove);
+    }
+
     #[test]
     fn w52_native_command_real_dropdown_rekeys_old_touch_and_controller_after_subview_back() {
         use crate::bigpicture::{focus::Focus,paint,steam_ui::primitives::{sp_dropdown_overlay_owned,SpDropdownOutcome}};
@@ -701,6 +780,55 @@ mod tests {
         assert!(exact_return_scope((&"drive-key",&7),(Some(&"drive-key"),Some(&7))));
         assert!(!exact_return_scope((&"drive-key",&7),(Some(&"walk-key"),Some(&7))));
         assert!(!exact_return_scope((&"drive-key",&7),(Some(&"drive-key"),Some(&8))));
+    }
+
+    #[test]
+    fn m26a_sparse_back_grip_ids_keep_both_activators_subcommand_order_and_cancel_scope() {
+        use NativeTarget as T;
+        use Row::*;
+        let mk=|id,target| NativeCommand {id,target,activator:NativeActivator::Press,subcommands:vec![]};
+        let saved=NativeCommandProgram {commands:vec![mk(1,T::A),mk(u32::MAX-1,T::B)]};
+        let other=NativeCommandProgram {commands:vec![mk(1,T::Y)]};
+        let mut draft=Draft::new(None,Some(&saved)).unwrap();
+        let mut other_draft=Draft::new(None,Some(&other)).unwrap();
+        let step=|d:&mut Draft,row|{
+            assert!(d.options().1.iter().any(|(r,_)|*r==row),"missing live row: {row:?}");
+            assert_eq!(d.choose(row),Decision::Continue);
+        };
+        // Remove a saved ID, then allocate on either side of u32::MAX. A
+        // command created after wrap must not take the removed command's ID.
+        step(&mut draft,Main(1)); step(&mut draft,RemoveMain(1));
+        step(&mut draft,AddMain); step(&mut draft,ChooseTarget(T::X));
+        step(&mut draft,EditActivator(u32::MAX));
+        step(&mut draft,ChooseActivator(NativeActivator::LongPress{hold_ms:500}));
+        for target in [T::A,T::B,T::Y] {
+            step(&mut draft,AddSub(u32::MAX)); step(&mut draft,ChooseTarget(target));
+        }
+        step(&mut draft,OpenSub(u32::MAX,2));
+        step(&mut draft,MoveSub(u32::MAX,2,false));
+        assert!(draft.back()); assert!(draft.back());
+        step(&mut draft,AddMain); step(&mut draft,ChooseTarget(T::Y));
+        step(&mut draft,EditActivator(2));
+        step(&mut draft,ChooseActivator(NativeActivator::DoublePress{window_ms:300}));
+        assert!(draft.back());
+        let Decision::Save(NativeCommandEdit::Program(proposal))=draft.choose(Save)
+            else {panic!("explicit save required")};
+        assert!(proposal.valid());
+        assert_eq!(proposal.commands.iter().map(|c|c.id).collect::<Vec<_>>(),
+            vec![u32::MAX-1,u32::MAX,2]);
+        assert_eq!(proposal.commands[1].targets().collect::<Vec<_>>(),vec![T::X,T::A,T::Y,T::B]);
+        assert_eq!(proposal.commands[1].activator,NativeActivator::LongPress{hold_ms:500});
+        assert_eq!(proposal.commands[2].activator,NativeActivator::DoublePress{window_ms:300});
+        // Other action-set/source with the same ID remains independent.
+        step(&mut other_draft,Main(1)); step(&mut other_draft,EditActivator(1));
+        step(&mut other_draft,ChooseActivator(NativeActivator::LongPress{hold_ms:500}));
+        assert!(other_draft.back()); assert_eq!(other_draft.choose(Cancel),Decision::Cancel);
+        assert_eq!(Draft::new(None,Some(&other)).unwrap().choose(Save),Decision::Unchanged);
+        assert_eq!(saved.commands.len(),2);
+        // A reopened valid program already containing MAX must also expose Add.
+        let mut again=Draft::new(None,Some(&proposal)).unwrap();
+        step(&mut again,AddMain); step(&mut again,ChooseTarget(T::X));
+        assert!(again.command(1).is_some()); // not reserved by the reopened program
     }
 
     #[test]
