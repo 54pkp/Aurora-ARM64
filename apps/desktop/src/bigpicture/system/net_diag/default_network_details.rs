@@ -14,7 +14,7 @@ pub(crate) use crate::bigpicture::system::telemetry::Wifi;
 pub(crate) enum Wifi {
     Unknown, Connected, Disconnected, Connecting, Blocked, Unavailable,
 }
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 /// A peer address taken only from the witnessed NetworkManager AP or an
 /// exact kernel station header. Not a profile name or scanned SSID.
@@ -119,6 +119,9 @@ pub(crate) struct RootWifiReadout<'a> {
     pub(crate) ipv4: Option<&'a str>,
     pub(crate) gateway: Option<&'a str>,
     pub(crate) dns: Vec<&'a str>,
+    ipv6: Option<String>,
+    gateway6: Option<String>,
+    device: Option<&'a str>,
     pub(crate) reachability: WifiReachability,
     proxy_mode: Option<HttpProxyState>,
 }
@@ -183,8 +186,21 @@ impl RootWifiReadout<'_> {
             let name = self.ssid.map(str::to_owned).unwrap_or_else(|| format!("SSID {unknown}"));
             let ipv4 = self.ipv4.unwrap_or(unknown);
             let gateway = self.gateway.unwrap_or(unknown);
-            let dns = if self.dns.is_empty() { unknown.to_owned() } else { self.dns.join(", ") };
-            format!("{name} · IP {ipv4} · GW {gateway} · DNS {dns}")
+            // Format scoped IPv6 DNS in this root view; preserve the raw cache
+            // for the Steam Details projection, which applies its own scope.
+            let dns: Vec<_> = self.dns.iter().filter_map(|value| match value.parse::<IpAddr>().ok()? {
+                IpAddr::V6(ip) => scoped_ipv6(ip, self.device),
+                IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip.to_string()),
+                _ => None,
+            }).collect();
+            let dns = if dns.is_empty() { unknown.to_owned() } else { dns.join(", ") };
+            if self.ipv6.is_some() || self.gateway6.is_some() {
+                let ipv6 = self.ipv6.as_deref().unwrap_or(unknown);
+                let gateway6 = self.gateway6.as_deref().unwrap_or(unknown);
+                format!("{name} · IPv4 {ipv4} · IPv4 GW {gateway} · IPv6 {ipv6} · IPv6 GW {gateway6} · DNS {dns}")
+            } else {
+                format!("{name} · IP {ipv4} · GW {gateway} · DNS {dns}")
+            }
         } else {
             unknown.to_owned()
         };
@@ -220,16 +236,23 @@ fn broadcast_name(value:&str)->Option<&str>{
 
 fn ipv4(value: &str, allow_cidr: bool) -> Option<&str> {
     let text = known(value)?;
-    let literal = if let Some((ip, prefix)) = text.split_once('/') {
-        if !allow_cidr || prefix.parse::<u8>().ok()? > 32 {
-            return None;
-        }
-        ip
+    if !allow_cidr && text.contains('/') {
+        return None;
+    }
+    super::ipv4_host_rank(text)?;
+    Some(text)
+}
+
+// Only a current, scoped Wi-Fi readback may supply IPv6. In particular a
+// link-local address without its owning interface is not an address to display.
+fn scoped_ipv6(ip: Ipv6Addr, device: Option<&str>) -> Option<String> {
+    super::ipv6_scope_rank(ip)?;
+    if ip.is_unicast_link_local() {
+        let device = device.filter(|name| super::is_valid_net_device(name))?;
+        Some(format!("{ip}%{device}"))
     } else {
-        text
-    };
-    let ip = literal.parse::<Ipv4Addr>().ok()?;
-    (!ip.is_unspecified()).then_some(text)
+        Some(ip.to_string())
+    }
 }
 
 pub(crate) fn project<'a>(
@@ -242,7 +265,7 @@ pub(crate) fn project<'a>(
     let details = cached
         .filter(|data| data.association == current
             && current.is_some_and(|identity|identity.generation!=0
-                &&known(identity.device).is_some()
+                &&super::is_valid_net_device(identity.device)
                 &&identity.device == data.detail.device.as_str()))
         .map(|data| data.detail);
     project_readback(link, observed_ssid.and_then(broadcast_name), unsettled, details, None)
@@ -295,8 +318,30 @@ pub(crate) fn project_bound(
     );
     // Only the admitted, exact group provides reachability. Old routes,
     // SSID, device health and the Steam connection supply no substitute.
-    readout.reachability = observed.map_or(WifiReachability::Unknown, |group| group.reachability);
+    if let Some(group) = observed {
+        let device = Some(group.network.detail.device.as_str());
+        readout.ipv6 = group.ipv6.address
+            .filter(|&(_, bits)| bits <= 128)
+            .and_then(|(ip, bits)| scoped_ipv6(ip, device).map(|text| format!("{text}/{bits}")));
+        readout.gateway6 = group.ipv6.gateway.and_then(|ip| scoped_ipv6(ip, device));
+    }
+    readout.reachability = observed.map_or(WifiReachability::Unknown, admitted_reachability);
     (readout, observed)
+}
+
+// A coherent group can prove local connectivity without Internet access.
+// Reject contradictory positive readbacks, not a valid IPv6-only group.
+fn admitted_reachability(group: &ScopedWifiReadback) -> WifiReachability {
+    let v4 = super::ipv4_host_rank(&group.network.detail.ip4_address);
+    let v6 = group.ipv6.address
+        .filter(|&(_, bits)| bits <= 128)
+        .and_then(|(ip, _)| super::ipv6_scope_rank(ip));
+    match group.reachability {
+        WifiReachability::Full if v4 != Some(1) && v6 != Some(2) => WifiReachability::Unknown,
+        WifiReachability::Portal | WifiReachability::Limited if v4.is_none() && v6.is_none() =>
+            WifiReachability::Unknown,
+        reachability => reachability,
+    }
 }
 
 /// When the producer withdraws its current association evidence, neither a
@@ -330,7 +375,7 @@ fn project_readback<'a>(
     // A scoped receipt must still identify an actual interface. This is not
     // a new probe; reject a malformed/empty receipt rather than fabricating
     // a route for the active health label.
-    let details = if active { details.filter(|data|known(&data.device).is_some()) } else { None };
+    let details = if active { details.filter(|data|super::is_valid_net_device(&data.device)) } else { None };
     let dns = details.into_iter().flat_map(|data| &data.dns)
         .filter_map(|value| {
             let text = known(value)?;
@@ -343,6 +388,9 @@ fn project_readback<'a>(
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
         dns,
+        ipv6: None,
+        gateway6: None,
+        device: details.map(|data| data.device.as_str()),
         reachability: WifiReachability::Unknown,
         proxy_mode: proxy_mode.map(|mode| if active&&details.is_some() { mode } else { HttpProxyState::Unknown }),
     }
@@ -594,6 +642,101 @@ mod tests {
         assert!(admitted.is_none());
         assert_eq!((shown.ssid, shown.ipv4, shown.gateway), (None, None, None));
         assert!(shown.dns.is_empty());
+        assert_eq!(shown.reachability, WifiReachability::Unknown);
+    }
+
+    #[test]
+    fn w52_bound_wifi_readout_distinguishes_link_local_internet_and_recovery() {
+        let mut group = ScopedWifiReadback {
+            network: WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::Unknown },
+            ap: None, ipv6: super::super::WifiIpv6Readback::default(),
+            link_rate_kbps: None, reachability: WifiReachability::Full,
+        };
+        for invalid in ["", "0.0.0.0/24", "127.0.0.1/8", "224.0.0.1/24", "192.0.2.255/24"] {
+            group.network.detail.ip4_address = invalid.into();
+            let (shown, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+            assert!(admitted.is_some());
+            assert_eq!(shown.link, Wifi::Connected);
+            assert_eq!(shown.ipv4, None);
+            assert_eq!(shown.reachability, WifiReachability::Unknown);
+        }
+        group.reachability = WifiReachability::NoInternet;
+        assert_eq!(project_bound(Wifi::Connected, false, Some(&group)).0.reachability,
+            WifiReachability::NoInternet);
+        group.network.detail.ip4_address = "169.254.10.2/16".into();
+        group.reachability = WifiReachability::Limited;
+        assert_eq!(project_bound(Wifi::Connected, false, Some(&group)).0.reachability, WifiReachability::Limited);
+        group.reachability = WifiReachability::Full;
+        assert_eq!(project_bound(Wifi::Connected, false, Some(&group)).0.reachability, WifiReachability::Unknown);
+        group.network.detail.ip4_address.clear();
+        group.ipv6.address = Some(("2001:db8::17".parse().unwrap(), 64));
+        assert_eq!(project_bound(Wifi::Connected, false, Some(&group)).0.reachability, WifiReachability::Full);
+        let (busy, admitted) = project_bound(Wifi::Connected, true, Some(&group));
+        assert!(admitted.is_none());
+        assert_eq!((busy.link, busy.reachability, busy.ipv4), (Wifi::Unknown, WifiReachability::Unknown, None));
+        group.ipv6.address = None;
+        group.network.detail.ip4_address = "192.0.2.10/24".into();
+        let (recovered, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+        assert!(admitted.is_some());
+        assert_eq!((recovered.link,recovered.reachability,recovered.ipv4),
+            (Wifi::Connected, WifiReachability::Full, Some("192.0.2.10/24")));
+    }
+
+    #[test]
+    fn w52_roam_root_shows_only_current_dual_stack_and_portal_evidence() {
+        // Two distinct complete readbacks can share a broadcast SSID. An
+        // absent/retired group never inherits the previous group's fields.
+        let mut group = ScopedWifiReadback {
+            network: WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::NotConfigured },
+            ap: Some(super::super::WifiBroadcast { ssid: "Same synthetic SSID".into(), signal: Some(65) }),
+            ipv6: super::super::WifiIpv6Readback::default(),
+            link_rate_kbps: None,
+            reachability: WifiReachability::Full,
+        };
+        let (first, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+        assert!(admitted.is_some());
+        assert!(first.detail_value().contains("192.0.2.10/24"));
+        assert_eq!(first.reachability, WifiReachability::Full);
+        for (link, pending, receipt) in [
+            (Wifi::Connected, false, None),
+            (Wifi::Connected, true, Some(&group)),
+            (Wifi::Disconnected, false, Some(&group)),
+        ] {
+            let (retired, admitted) = project_bound(link, pending, receipt);
+            assert!(admitted.is_none());
+            assert_eq!(retired.reachability, WifiReachability::Unknown);
+            assert!(!retired.detail_value().contains("192.0.2.10"));
+            assert!(!retired.detail_value().contains("Same synthetic SSID"));
+        }
+        group.network.detail.ip4_address.clear();
+        group.network.detail.gateway.clear();
+        group.network.detail.dns = vec!["fe80::53".into(), "2001:db8::53".into()];
+        group.ipv6.address = Some(("2001:db8::17".parse().unwrap(), 64));
+        group.ipv6.gateway = Some("fe80::1".parse().unwrap());
+        for reachability in [WifiReachability::Full, WifiReachability::Portal,
+            WifiReachability::Limited, WifiReachability::NoInternet] {
+            group.reachability = reachability;
+            let (shown, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+            assert!(admitted.is_some());
+            assert_eq!(shown.ssid, Some("Same synthetic SSID"));
+            assert_eq!(shown.ipv4, None);
+            assert_eq!(shown.reachability, reachability);
+            let detail = shown.detail_value();
+            assert!(detail.contains("IPv6 2001:db8::17/64"));
+            assert!(detail.contains("IPv6 GW fe80::1%wlan-test"));
+            assert!(detail.contains("fe80::53%wlan-test, 2001:db8::53"));
+            assert!(!detail.contains("192.0.2."));
+        }
+        group.ipv6.address = Some(("::1".parse().unwrap(), 64));
+        group.ipv6.gateway = None;
+        group.reachability = WifiReachability::Full;
+        let (shown, _) = project_bound(Wifi::Connected, false, Some(&group));
+        assert_eq!(shown.reachability, WifiReachability::Unknown);
+        assert!(!shown.detail_value().contains("IPv6 ::1"));
+        group.network.detail.device = "invalid%fixture".into();
+        let (shown, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+        assert!(admitted.is_none());
+        assert!(!shown.detail_value().contains("wlan-test"));
         assert_eq!(shown.reachability, WifiReachability::Unknown);
     }
 
