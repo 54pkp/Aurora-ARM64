@@ -123,8 +123,9 @@ mod tests {
         };
         let programs = NativeCommandBank::from([
             (S::LeftStickRing, hold(T::Y, 200)),
-            (S::LtFull, hold(T::B, 100)),
+            (S::LtFull, hold(T::B, 150)),
         ]);
+        assert!(programs.values().all(NativeCommandProgram::valid));
         let route = |layer| Some(((1, 2, 3, 4), Some(layer), None, &entries, &programs));
         let configs = [
             DualStageTriggerConfig { mode: TriggerResponseMode::HipFireAggressive,
@@ -154,26 +155,90 @@ mod tests {
         assert_eq!(sample(7, 0, outer, outer, full, full, 0), 0); // held during warmup
         assert_eq!(sample(7, 10, 0, 0, 0, 0, 0), 0);
         assert_eq!(sample(7, 20, outer, outer, full, full, 0), x); // skipped LT soft
-        assert_eq!(sample(7, 119, hysteresis_band, hysteresis_band, full, full, 0), x);
-        assert_eq!(sample(7, 120, hysteresis_band, hysteresis_band, full, full, 0), b | x);
+        assert_eq!(sample(7, 169, hysteresis_band, hysteresis_band, full, full, 0), x);
+        assert_eq!(sample(7, 170, hysteresis_band, hysteresis_band, full, full, 0), b | x);
         assert_eq!(sample(7, 219, hysteresis_band, hysteresis_band, full, full, 0), b | x);
         assert_eq!(sample(7, 220, hysteresis_band, hysteresis_band, full, full, 0), b | x | y);
         assert_eq!(sample(7, 221, 22500, 22500, 0, full, 0), x); // both left releases
         assert_eq!(sample(7, 222, hysteresis_band, hysteresis_band, 13000, full, 0), a | x);
         assert_eq!(sample(7, 223, outer, outer, full, full, 0), a | x); // phased upgrade
-        assert_eq!(sample(7, 323, outer, outer, full, full, 0), a | b | x);
+        assert_eq!(sample(7, 373, outer, outer, full, full, 0), a | b | x);
         assert_eq!(sample(7, 423, outer, outer, full, full, 0), a | b | x | y);
 
         assert_eq!(sample(8, 424, outer, outer, full, full, 0), 0);
         assert_eq!(sample(8, 425, 10000, 0, 0, full, 0), 0); // apparent ring center
         assert_eq!(sample(8, 426, outer, outer, full, 0, 0), 0);
-        assert_eq!(sample(8, 526, outer, outer, full, full, 0), b | x);
-        assert_eq!(sample(8, 527, outer, 0, full, full, 1), b | x);
-        assert_eq!(sample(8, 528, outer, outer, full, full, 0), b | x);
-        assert_eq!(sample(8, 529, 0, 0, 0, 0, 0), 0);
-        assert_eq!(sample(8, 530, outer, outer, full, 0, 0), 0);
-        assert_eq!(sample(8, 630, outer, outer, full, 0, 0), b);
-        assert_eq!(sample(8, 730, outer, outer, full, 0, 0), b | y);
-        assert_eq!(sample(8, 731, 0, 0, 0, 0, 0), 0);
+        assert_eq!(sample(8, 576, outer, outer, full, full, 0), b | x);
+        assert_eq!(sample(8, 577, outer, 0, full, full, 1), b | x);
+        assert_eq!(sample(8, 578, outer, outer, full, full, 0), b | x);
+        assert_eq!(sample(8, 579, 0, 0, 0, 0, 0), 0);
+        assert_eq!(sample(8, 580, outer, outer, full, 0, 0), 0);
+        assert_eq!(sample(8, 730, outer, outer, full, 0, 0), b);
+        assert_eq!(sample(8, 780, outer, outer, full, 0, 0), b | y);
+        assert_eq!(sample(8, 781, 0, 0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn m28u_ring_chord_releases_independently_and_double_pair_retires_on_fast_switch() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+            haptics::DualStageTriggerConfig,
+        };
+        use crate::vpad::VirtualPadState;
+        use NativeSource as S;
+        use NativeTarget as T;
+
+        let entries = std::collections::BTreeMap::new();
+        let chord = |target, activator| NativeCommandProgram {
+            commands: vec![NativeCommand { id: 1, target, activator, subcommands: vec![T::A] }],
+        };
+        let programs = NativeCommandBank::from([
+            (S::LeftStickRing, chord(T::Y, NativeActivator::DoublePress { window_ms: 200 })),
+            (S::LtSoft, chord(T::X, NativeActivator::Press)),
+        ]);
+        assert!(programs.values().all(NativeCommandProgram::valid));
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let foot = serde_json::json!({"set": "Foot", "index": 7});
+        let wheel = serde_json::json!({"set": "Wheel", "index": 8});
+        let mut sample = |layer, ms, lx, lt| {
+            let scope = if layer == 7 { &foot } else { &wheel };
+            let route = Some(((1, 2, 3, 4), Some(42), Some((scope, None)), &entries, &programs));
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let (triggers, trigger_blocked) = gate.sample_native_sources(
+                route, 0, [lt, 0], [DualStageTriggerConfig::default(); 2], 0.1,
+                [Default::default(); 2], [None; 2], [true; 2], now,
+            );
+            let (rings, ring_blocked) = gate.sample_stick_rings(
+                route, [lx, 0, 0, 0], VirtualPadState { lx, ..Default::default() }, 0, now,
+            );
+            let projected = gate.project_programs(route, triggers | rings,
+                trigger_blocked | ring_blocked, now);
+            let mut output = VirtualPadState::default();
+            projected.apply(&mut output);
+            output.buttons
+        };
+        let (a, x, y) = (T::A.mask(), T::X.mask(), T::Y.mask());
+        let outer = 30000;
+        let soft = 13000;
+        assert_eq!(sample(7, 0, 0, 0), 0);
+        assert_eq!(sample(7, 10, outer, soft), a | x);
+        assert_eq!(sample(7, 20, 0, soft), a | x);
+        assert_eq!(sample(7, 30, outer, soft), a | x | y);
+        // Both chords share A. Releasing one cannot clear the other's A.
+        assert_eq!(sample(7, 40, 0, soft), a | x);
+        assert_eq!(sample(7, 50, outer, soft), a | x); // nonoverlapping third tap
+        assert_eq!(sample(7, 60, 0, soft), a | x);
+
+        assert_eq!(sample(8, 61, outer, soft), 0); // held sources + pending pair
+        assert_eq!(sample(7, 62, outer, soft), 0); // fast switch back
+        assert_eq!(sample(7, 63, outer, soft), 0);
+        assert_eq!(sample(7, 64, 0, 0), 0);
+        assert_eq!(sample(7, 65, outer, soft), a | x); // genuinely new first tap
+        assert_eq!(sample(7, 66, 0, soft), a | x);
+        assert_eq!(sample(7, 67, outer, soft), a | x | y);
+        assert_eq!(sample(7, 68, outer, 0), a | y);
+        assert_eq!(sample(7, 69, 0, 0), 0);
     }
 }
