@@ -48,6 +48,20 @@ pub(super) fn finish_read(
     Some(if physical == [0, 0] { projection.unwrap_or(physical) } else { physical })
 }
 
+/// A sample cannot outlive the settings or activation that authorized it, even within its TTL.
+pub(in crate::pads) fn native_settings_match(sampled: (u64, u64), current: Option<(u64, u64)>) -> bool {
+    current == Some(sampled)
+}
+
+#[cfg(test)]
+#[test]
+fn native_sample_rejects_revoked_settings_before_ttl() {
+    assert!(native_settings_match((3, 7), Some((3, 7))));
+    assert!(!native_settings_match((3, 7), None));
+    assert!(!native_settings_match((3, 7), Some((3, 8))));
+    assert!(!native_settings_match((3, 7), Some((4, 7))));
+}
+
 /// Enforce manual priority at the actual native pad's calibrated boundary.
 /// A held vector always wins as a unit, including the release sample.
 /// Only a report after the release may contribute again. The caller still
@@ -74,8 +88,32 @@ pub(in crate::pads) fn allow_native_right(
 }
 
 #[cfg(test)]
+#[path="../../../../steamclient/src/native_right_wire.rs"]
+mod native_test_wire;
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_sample_to_real_wire_and_getter_contract_without_transport_io(){
+        use super::native_test_wire as wire;
+        use std::time::{Duration,Instant};
+        let start=Instant::now();let mut manual=None;let mut released=false;
+        let mut read=|dt:u64,stamp:u64,physical:[i16;2],focus:bool,connected:bool|{
+            let at=start+Duration::from_millis(dt);
+            let allow=allow_native_right(&mut manual,&mut released,physical,physical,
+                Some(start+Duration::from_millis(stamp)),at);
+            let effective=if allow{[900,-700]}else{physical};
+            wire::selected([("right_joystick","joystick_move",1)].into_iter(),||{
+                let f=wire::make_response(wire::READ,(3,8),||focus,||connected.then_some((3,8,physical,effective,15_000)))?;
+                Some(wire::Axes::decode(&f,(3,8),Duration::from_micros(350))?.output)
+            })
+        };
+        assert_eq!(read(1,1,[42,0],true,true),Some([42,0]));
+        assert_eq!(read(2,1,[0,0],true,true),Some([0,0]));
+        assert_eq!(read(3,3,[0,0],true,true),Some([900,-700]));
+        assert_eq!(read(4,4,[0,0],false,true),None);
+        assert_eq!(read(5,5,[0,0],true,false),None);
+    }
     #[test]
     fn native_physical_or_remapped_pair_wins_through_release() {
         let at = Instant::now();

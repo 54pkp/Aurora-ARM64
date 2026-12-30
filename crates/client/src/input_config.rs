@@ -3175,6 +3175,15 @@ pub fn active_game_app_id() -> AppId {
     ACTIVE_GAME_APP_ID.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Nonblocking identity of the already verified settings used by the SDL producer.
+pub(crate) fn native_gyro_read_revision(app: AppId) -> Option<(u64, u64)> {
+    let epoch = ACTIVE_ACTIVATION.load(Acquire);
+    let cache = GAME_CONTROLLER_CONFIG_CACHE.get()?.try_lock().ok()?;
+    if app == 0 || active_game_app_id() != app || !cache.verified_current()
+        || ACTIVE_ACTIVATION.load(Acquire) != epoch { return None; }
+    Some((epoch, cache.readback_generation))
+}
+
 /// Look up per-game controller runtime overrides with bounded content-checked reload.
 pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConfig> {
     game_controller_config_with_deadzone(app_id).0
