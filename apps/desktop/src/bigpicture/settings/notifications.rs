@@ -2305,7 +2305,7 @@ struct ThemePointsOrigin {
     kind: ThemePointsKind,
     owner: u64,
     login: u64,
-    connection: u64,
+    connection_floor: u64,
     visit: u64,
     entered_at: u64,
     painted_at: u64,
@@ -2321,13 +2321,11 @@ impl ThemePointsOrigin {
     {
         if bp.page() != Page::Settings || bp.settings.section != kind.section()
             || !bp.active || !bp.is_steam_skin() || bp.in_game()
-            || demo || exiting || state.account == "demo"
-            || state.phase != client::state::Phase::LoggedIn || !state.online()
-            || state.steam_id == 0 || state.launch_epoch == 0 || bp.page_focus_epoch == 0
-            || !now.is_finite()
+            || demo || exiting || bp.page_focus_epoch == 0 || !now.is_finite()
         { return None; }
-        Some(Self { kind, owner: state.steam_id, login: state.launch_epoch,
-            connection: state.connection_attempt.filter(|n| *n != 0)?,
+        let (owner, login, connection_floor) =
+            crate::builtin::store::Store::native_theme_points_session(state)?;
+        Some(Self { kind, owner, login, connection_floor,
             visit: bp.page_focus_epoch, entered_at: bp.page_since.to_bits(),
             painted_at: now.to_bits() })
     }
@@ -2438,11 +2436,24 @@ fn open_theme_points(origin: ThemePointsOrigin, bp: &mut BigPicture, ctx: &egui:
         && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store)
     {
         crate::builtin::store::Store::route_native_theme_points_entry(
-            ctx, origin.owner, origin.login, origin.connection, bp.page_focus_epoch,
+            ctx, origin.owner, origin.login, origin.connection_floor, bp.page_focus_epoch,
             origin.kind == ThemePointsKind::StartupMovie);
         ctx.request_repaint();
         true
     } else { false }
+}
+
+// The two exclusive host rows use the existing measured right-button card.
+// Do not add a shared Row variant or change any other Settings layout.
+pub(super) fn theme_points_card_copy(section: usize, key: &str) -> Option<(String, String)> {
+    let kind = [ThemePointsKind::Keyboard, ThemePointsKind::StartupMovie]
+        .into_iter().find(|kind| kind.section() == section && kind.key() == key)?;
+    let note = if kind == ThemePointsKind::Keyboard {
+        i18n::steam_loc_or("#Settings_Keyboard_PointsShop_Desc",
+            "Use your Steam Points to acquire more Keyboard Themes to customize your Steam experience.").into()
+    } else { String::new() };
+    let caption = i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop_Visit", "Visit the Points Shop").into();
+    Some((note, caption))
 }
 
 fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigPicture,
@@ -2451,16 +2462,10 @@ fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigP
     let origin = ThemePointsOrigin::capture(kind, bp, f);
     observe_theme_points_witness(kind, origin, bp, f, ctx);
     let title = kind.title();
-    let note = if origin.is_none() {
-        t!("This page needs a connection to Steam.").to_owned()
-    } else if kind == ThemePointsKind::Keyboard {
-        i18n::steam_loc_or("#Settings_Keyboard_PointsShop_Desc",
-            "Use your Steam Points to acquire more Keyboard Themes to customize your Steam experience.").into()
-    } else { String::new() };
-    out.push(Row::Info { label: title, value: note });
     if let Some(origin) = origin {
-        let label = i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop_Visit", "Visit the Points Shop");
-        out.push(action_row(kind.key(), icons::STOREFRONT, &label, theme_points_action(origin)));
+        out.push(action_row(kind.key(), icons::STOREFRONT, &title, theme_points_action(origin)));
+    } else {
+        out.push(Row::Info { label: title, value: t!("This page needs a connection to Steam.").to_owned() });
     }
 }
 
@@ -2475,34 +2480,64 @@ mod theme_points_tests {
         bp.open(Page::Settings, 1.0);
         bp.settings.section = kind.section();
         let mut state = client::State::default();
-        state.phase = client::state::Phase::LoggedIn;
-        state.link = client::Link::Online;
-        state.account = "synthetic".into();
-        state.steam_id = 17;
-        state.launch_epoch = 3;
-        state.connection_attempt = Some(9);
+        state.apply(&client::Event::ConnectingScoped { attempt: 9 });
+        assert_eq!(state.connection_attempt, Some(9));
+        state.apply(&client::Event::LoggedIn { steam_id: 17, account: "synthetic".into() });
+        assert_eq!(state.connection_attempt, None);
+        state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 3 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert_eq!(state.connection_attempt_floor, 9);
+        assert_eq!(state.catalog_license_epoch, 3);
         (bp, state)
     }
 
     #[test]
     fn w52_theme_points_origin_is_current_account_connection_visit_and_frame() {
-        let kind=ThemePointsKind::Keyboard;
-        let (mut bp,mut state)=fixture(kind);
-        let original=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).unwrap();
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,3.0),Some(original));
-        state.steam_id=18;
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.steam_id=17;state.launch_epoch=4;
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.launch_epoch=3;state.connection_attempt=Some(10);
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.connection_attempt=None;
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
-        state.connection_attempt=Some(9);
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,true,false,2.0).is_none());
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,true,2.0).is_none());
-        bp.settings.section=APPEARANCE;
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
+        use client::Event;
+        for kind in [ThemePointsKind::Keyboard, ThemePointsKind::StartupMovie] {
+            let (mut bp,mut state)=fixture(kind);
+            let capture=|bp:&BigPicture,state:&client::State|ThemePointsOrigin::capture_state(kind,bp,state,false,false,2.0);
+            let original=capture(&bp,&state).unwrap();
+            assert_eq!((original.owner,original.login,original.connection_floor),(17,3,9));
+            assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,3.0),Some(original));
+            // A late old attempt cannot alter the currently established session.
+            state.apply(&Event::ConnectingScoped { attempt: 9 });
+            assert_eq!(capture(&bp,&state),Some(original));
+            // Same-account LoggedIn clears the catalog epoch before LaunchEpoch;
+            // a late old publication or Online alone cannot re-arm the old scope.
+            state.apply(&Event::LoggedIn { steam_id:17,account:"synthetic".into() });
+            assert_eq!(state.connection_attempt,None);
+            assert_eq!(state.catalog_license_epoch,0);
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:3 });
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:4 });
+            let fresh=capture(&bp,&state).unwrap();
+            assert_ne!(fresh,original);
+            assert_eq!((fresh.login,fresh.connection_floor),(4,9));
+            state.apply(&Event::Link(client::Link::Offline));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            // A new pre-auth attempt is not a logged-in authorization.
+            state.apply(&Event::ConnectingScoped { attempt:10 });
+            assert_eq!(state.connection_attempt,Some(10));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LoggedIn { steam_id:18,account:"synthetic-other".into() });
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:6 });
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:18,epoch:7 });
+            let switched=capture(&bp,&state).unwrap();
+            assert_eq!((switched.owner,switched.login,switched.connection_floor),(18,7,10));
+            assert_ne!(switched,original);
+            assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,true,false,2.0).is_none());
+            assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,true,2.0).is_none());
+            bp.settings.section=if kind==ThemePointsKind::Keyboard{APPEARANCE}else{KEYBOARD};
+            assert!(capture(&bp,&state).is_none());
+        }
     }
 
     #[test]
@@ -2510,7 +2545,7 @@ mod theme_points_tests {
         let ctx=egui::Context::default();
         let (bp,state)=fixture(ThemePointsKind::Keyboard);
         let a=ThemePointsOrigin::capture_state(ThemePointsKind::Keyboard,&bp,&state,false,false,2.0).unwrap();
-        let b=ThemePointsOrigin{connection:10,..a};
+        let b=ThemePointsOrigin{connection_floor:10,..a};
         let first=next_theme_points_witness(None,a,1,true);
         assert!(!first.armed);
         let pressed=next_theme_points_witness(Some(first),a,2,false);
