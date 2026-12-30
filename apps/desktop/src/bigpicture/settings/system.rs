@@ -471,6 +471,18 @@ impl SettingsAudioReadback {
             .and_then(|at| now.checked_duration_since(at)).is_none_or(|age| age >= AUDIO_REFRESH)
     }
 
+    // The first graph read can run alongside the managed pair. Once a
+    // graph has been requested, wait for an actual queued/active managed
+    // read to finish rather than repeatedly probing the older generation.
+    fn needs_coherent_probe(&mut self, now: Instant, waiting_before: bool, output_mismatch: bool) -> bool {
+        let first = self.visit.as_ref().is_some_and(|v| self.generation == v.id);
+        if !waiting_before && output_mismatch && self.fresh(now).is_some() {
+            self.recheck_output(now);
+        }
+        let due = self.needs_probe(now);
+        due && (!waiting_before || first)
+    }
+
     fn repaint_in(&self, now: Instant) -> Duration {
         let remaining = |at: Instant, ttl: Duration| {
             ttl.saturating_sub(now.checked_duration_since(at).unwrap_or_default())
@@ -1832,6 +1844,10 @@ pub(super) fn audio_slider_view(ctx: &egui::Context, key: &str) -> Option<AudioS
     ctx.data(|data| data.get_temp(Id::new(("w13-audio-slider", key))))
 }
 
+fn settings_audio_generation_matches(ticket: Option<AudioTicket>, published: Option<u64>, current: Option<u64>) -> bool {
+    current.is_some() && published == current && ticket.is_some_and(|t| t.output_generation == current)
+}
+
 fn settings_master_volume_available(
     managed_available: bool,
     managed_volume: Option<u8>,
@@ -1860,6 +1876,11 @@ impl SettingsMixerReadback {
 
     fn managed_ready(self) -> bool {
         self.can_adjust && self.target_known && self.level_known && self.mute_known
+    }
+
+    fn reason_while_pending(self, node: Option<&SettingsAudioNode>, pending: bool) -> &'static str {
+        let reason = self.unavailable_reason(node);
+        if pending && !reason.is_empty() { t!("Checking audio devices…") } else { reason }
     }
 
     fn unavailable_reason(self, node: Option<&SettingsAudioNode>) -> &'static str {
@@ -2488,28 +2509,44 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let busy = pending || settings_managed_audio_busy(bp);
     let now = Instant::now();
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    let managed_generation=Some(bp.sys_status.controls.settings_output_generation());
-    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-    let managed_generation=None;
+    let cached_generation = Some(bp.sys_status.controls.settings_output_generation());
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    let output_join=bp.settings.audio_readback.fresh(now)
-        .and_then(|snapshot|snapshot.graph.as_ref().map(|graph|(snapshot,graph)))
-        .is_some_and(|(snapshot,graph)|graph.verified.current(SettingsAudioKind::Output)
-            .is_some_and(|node|bp.sys_status.controls.settings_output_matches(node,
-                graph.output_port(&node.target),graph.output_epoch,snapshot.ticket.output_generation,now)));
+    let projected_output_join = bp.settings.audio_readback.fresh(now)
+        .and_then(|snapshot| snapshot.graph.as_ref().map(|graph| (snapshot, graph)))
+        .is_some_and(|(snapshot, graph)| graph.verified.current(SettingsAudioKind::Output)
+            .is_some_and(|node| bp.sys_status.controls.settings_output_matches(node,
+                graph.output_port(&node.target), graph.output_epoch, snapshot.ticket.output_generation, now)));
+    // Each due managed read is enqueued in the same update before choosing
+    // a graph ticket. The published UI snapshot can lag that lock; it may
+    // not authorize a control using the newer generation or mixer sample.
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let managed_reads = if graph_allowed {
+        let observed = bp.settings.audio_readback.fresh(now).and_then(|s|
+            s.graph.as_ref()?.verified.current(SettingsAudioKind::Input).map(|node| (s.observed_at, node)))
+            .filter(|_| !busy);
+        bp.system.request_settings_audio(ctx, !busy, !projected_output_join, observed, &bp.sys_status.controls)
+    } else { None };
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let managed_generation = managed_reads.map(|r| r.output_generation);
     #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-    let output_join=true;
-    if graph_allowed && !busy {
-        #[cfg(all(target_os="linux",target_arch="aarch64"))]
-        bp.system.request_settings_output(ctx,!output_join);
-        if !output_join && bp.settings.audio_readback.fresh(now).is_some() {
-            bp.settings.audio_readback.recheck_output(now);
-        }
-    }
+    let managed_generation = None;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let (waiting_before, output_pending, mixer_pending) = managed_reads
+        .map(|r| (r.waiting_before, r.output_pending, r.mixer_pending)).unwrap_or((false, false, false));
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let (waiting_before, output_pending, mixer_pending) = (false, false, false);
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let coherent_generation = settings_audio_generation_matches(
+        bp.settings.audio_readback.fresh(now).map(|s| s.ticket), cached_generation, managed_generation);
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let output_join = coherent_generation && projected_output_join
+        && managed_reads.is_some_and(|r| r.output_projection_current);
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let output_join = true;
     let readback = &mut bp.settings.audio_readback;
-    let needs_probe = readback.needs_probe(now);
+    let needs_probe = readback.needs_coherent_probe(now, waiting_before, graph_allowed && !busy && !output_join);
     if !busy && graph_allowed && needs_probe && let Some(ticket) =
-        readback.issue_with_output_generation(now,managed_generation) {
+        readback.issue_with_output_generation(now, managed_generation) {
         readback.rx = Some(start_audio_probe(f, ctx.clone(), ticket));
     }
     if graph_allowed { ctx.request_repaint_after(readback.repaint_in(now)); }
@@ -2519,44 +2556,38 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let graph = snapshot.and_then(|s| s.graph.as_ref());
     let live = graph.map(|s| &s.verified);
     let busy_or_unavailable = if busy { t!("Applying audio change…") } else if live.is_none() {
-        if readback.rx.is_some() { t!("Checking audio devices…") } else { t!("Audio backend unavailable") }
+        if readback.rx.is_some() || output_pending || mixer_pending { t!("Checking audio devices…") } else { t!("Audio backend unavailable") }
     } else { "" };
     let ready = !busy && live.is_some() && graph_allowed;
     let output = live.and_then(|s| s.current(SettingsAudioKind::Output));
     let input = live.and_then(|s| s.current(SettingsAudioKind::Input));
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if graph_allowed {
-        let observed = snapshot.zip(input).filter(|_| ready).map(|(s, node)| (s.observed_at, node));
-        bp.system.request_settings_mixer(ctx, observed);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os="linux", target_arch="aarch64"))]
     let output_ready = ready && output_join && settings_master_volume_available(
         bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,
     );
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let output_ready = ready && settings_master_volume_available(true, output.and_then(|n| n.volume), output);
-    // The input readiness conjunction and output's existing capability gate
-    // are unchanged; explain each independent managed readback separately.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    // Existing per-direction capability and physical identity checks still
+    // apply after the same-generation published readback is confirmed.
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
     let output_mixer = SettingsMixerReadback {
         can_adjust: bp.sys_status.can_set_volume, target_known: output_join,
         level_known: bp.sys_status.volume_percent.is_some(), mute_known: output_join,
     };
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
     let input_mixer = SettingsMixerReadback {
         can_adjust: bp.sys_status.can_set_mic,
-        target_known: bp.sys_status.controls.mic_source_id.is_some()
+        target_known: coherent_generation && managed_reads.is_some_and(|r| r.mixer_projection_current)
+            && bp.sys_status.controls.mic_source_id.is_some()
             && input.is_some_and(|node| bp.sys_status.controls.settings_mic_source_matches(node)),
         level_known: bp.sys_status.controls.mic_volume_pct.is_some(),
         mute_known: bp.sys_status.controls.mic_muted.is_some(),
     };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let (output_mixer, input_mixer) = (SettingsMixerReadback::GRAPH_ONLY, SettingsMixerReadback::GRAPH_ONLY);
     let input_ready = ready && input_mixer.managed_ready();
-    let output_reason = if !output_join && readback.rx.is_some() {
-        t!("Checking audio devices…")
-    } else {output_mixer.unavailable_reason(output)};
-    let input_reason = input_mixer.unavailable_reason(input);
+    let output_reason = output_mixer.reason_while_pending(output, readback.rx.is_some() || output_pending);
+    let input_reason = input_mixer.reason_while_pending(input, readback.rx.is_some() || mixer_pending);
     let gain_reason = |mixer_reason: &'static str| {
         if busy_or_unavailable.is_empty() { mixer_reason } else { busy_or_unavailable }
     };
@@ -7576,6 +7607,54 @@ mod w19_audio_freshness_tests {
         late.edit=Some(AudioEditOutcome::Confirmed{preferred_sink:None,dock:None});
         assert!(bp.settings.audio_readback.accept(t+Duration::from_millis(41),late).is_none());
         assert!(bp.settings.audio_readback.fresh(t+Duration::from_millis(41)).is_none());
+    }
+
+    #[test]
+    fn w52_settings_audio_graph_first_waits_for_managed_pair_and_rejoins_new_generation() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut r = SettingsAudioReadback::default();
+        r.observe_visit(visit(1), 1, t);
+        assert!(r.needs_coherent_probe(t, true, true), "first graph may run in parallel");
+        let old = r.issue_with_output_generation(t, Some(0)).unwrap();
+        r.accept(at(10), packet(old, at(10), server(1), false));
+        assert!(!r.needs_coherent_probe(at(2_100), true, true), "managed read is still in flight");
+        assert!(!settings_audio_generation_matches(Some(old), Some(0), Some(1)));
+        assert!(!settings_audio_generation_matches(Some(old), Some(1), Some(1)));
+        assert!(!settings_audio_generation_matches(Some(old), Some(0), None));
+        assert!(r.needs_coherent_probe(at(2_200), false, true));
+        let current = r.issue_with_output_generation(at(2_200), Some(1)).unwrap();
+        assert_ne!(old, current);
+        let svc = server(1);
+        let mut fresh = packet(current, at(2_201), svc, false);
+        let output = SettingsAudioNode { target: target(svc, SettingsAudioKind::Output, 50, "speaker"),
+            label: "speaker".into(), volume: Some(41), mute: Some(false), is_default: true,
+            active_profile: None, profiles: vec![] };
+        let input = SettingsAudioNode { target: target(svc, SettingsAudioKind::Input, 60, "mic"),
+            label: "mic".into(), volume: Some(45), mute: Some(false), is_default: true,
+            active_profile: None, profiles: vec![] };
+        fresh.graph.as_mut().unwrap().verified.nodes = vec![output.clone(), input.clone()];
+        r.accept(at(2_201), fresh);
+        assert!(r.accept(at(2_202), packet(old, at(2_202), svc, false)).is_none());
+        let ticket = r.fresh(at(2_202)).map(|s| s.ticket);
+        let joined = settings_audio_generation_matches(ticket, Some(1), Some(1));
+        assert!(joined);
+        let missing = SettingsMixerReadback { can_adjust: true, target_known: false,
+            level_known: true, mute_known: true };
+        assert_eq!(missing.reason_while_pending(Some(&output), true), t!("Checking audio devices…"));
+        assert_eq!(missing.reason_while_pending(Some(&input), false), missing.unavailable_reason(Some(&input)));
+        assert!(!missing.managed_ready());
+        let joined_mixer = SettingsMixerReadback { target_known: joined, ..missing };
+        assert!(joined_mixer.managed_ready());
+        assert!(settings_master_volume_available(joined_mixer.managed_ready(), Some(41), Some(&output)));
+        assert!(joined_mixer.reason_while_pending(Some(&input), false).is_empty());
+        assert!(!r.needs_coherent_probe(at(2_202), false, false));
+        assert!(!settings_audio_generation_matches(ticket, Some(1), Some(2)));
+        assert!(!r.needs_coherent_probe(at(8_201), true, true));
+        assert!(r.fresh(at(8_201)).is_none(), "six-second expiry is not renewed by waiting");
+        r.retire();
+        assert!(!r.needs_coherent_probe(at(8_202), false, true));
+        assert!(r.accept(at(8_203), packet(current, at(8_203), svc, false)).is_none());
     }
 
     #[test]
