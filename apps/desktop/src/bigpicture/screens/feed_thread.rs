@@ -378,7 +378,9 @@ impl Reader {
         self.actions.availability=(None,None);
         self.intent=None;
         self.resume=None;
-        self.suspended=None;
+        if stage == Stage::Unavailable {
+            self.suspended=None;
+        }
         self.editor_scroll=None;
         self.rows.clear();
         self.cursor = None;
@@ -392,13 +394,13 @@ impl Reader {
             text: std::mem::take(&mut self.actions.draft),
             cursor: self.actions.cursor.take(),
             scroll: self.editor_scroll.unwrap_or(fallback_scroll),
-        });
+        }).or_else(|| self.suspended.take());
         self.set_failed(Stage::Unknown);
         self.suspended = suspended;
     }
 
     fn begin(&mut self, f: &Frame, ctx: &Context, older: bool) {
-        if self.pending.is_some() || self.actions.engaged() { return; }
+        if self.pending.is_some() || self.actions.busy() { return; }
         let cursor = if older {
             let Some(cursor) = self.cursor.clone() else { return; };
             Some(cursor)
@@ -455,7 +457,7 @@ impl Reader {
     fn cancel_action(&mut self,ctx:&Context)->Id {
         let uncertain=self.actions.sending;
         self.visit.cancel_actions();
-        self.actions.cancel(); self.intent=None;
+        self.actions.cancel(); self.intent=None; self.suspended=None;
         if uncertain {
             self.rows.clear(); self.cursor=None; self.access=None;
             self.stage=Stage::Unknown; self.revision=self.revision.saturating_add(1);
@@ -463,8 +465,17 @@ impl Reader {
         }
         self.actions.focus(self.origin.screen(ctx.viewport_id()))
     }
-    fn action_failed(&mut self,bp:&mut BigPicture,ctx:&Context,reason:&'static str) {
-        self.set_failed(Stage::Unknown);
+    fn action_failed(&mut self,bp:&mut BigPicture,ctx:&Context,reason:&'static str,preserve_draft:bool) {
+        let scroll = ThreadScroll::capture(bp.scroller("page"), self.scale);
+        if preserve_draft {
+            self.actions.pending=None;
+            self.actions.offer=None;
+            self.actions.sending=false;
+            self.suspend_for_readback(scroll);
+        } else {
+            self.suspended=None;
+            self.set_failed(Stage::Unknown);
+        }
         self.actions.feedback=Some(reason);
         self.revision=self.revision.saturating_add(1);
         bp.focus.take_press(); bp.recording_fresh_a=false;
@@ -474,7 +485,7 @@ impl Reader {
     }
     fn action_poll(&mut self,bp:&mut BigPicture,f:&Frame,ctx:&Context) {
         if self.actions.offer.as_ref().is_some_and(|offer|!offer.is_live()) {
-            self.action_failed(bp,ctx,"Review expired. Check the thread again."); return;
+            self.action_failed(bp,ctx,"Review expired. Check the thread again.",true); return;
         }
         let Some(post)=self.origin.source(bp,f.app) else{return;};
         let Some(pending)=self.actions.pending.as_mut() else{return;};
@@ -497,6 +508,8 @@ impl Reader {
                 match effect {
                     FriendThreadActionEffect::ReplyPosted{..}=>{
                         self.actions.draft.clear();
+                        self.actions.cursor=None;
+                        self.suspended=None;
                         self.rows.clear(); self.cursor=None; self.access=None;
                         self.actions.availability=(None,None);
                         self.revision=self.revision.saturating_add(1);
@@ -515,7 +528,7 @@ impl Reader {
                 bp.focus.by_pointer=false; bp.focus.take_press(); bp.recording_fresh_a=false;
             }
             _=>self.action_failed(bp,ctx,if sending {"Action unconfirmed. Reload before trying again."}
-                else {"Could not verify the thread action."}),
+                else {"Could not verify the thread action."},!sending),
         }
         ctx.request_repaint();
     }
@@ -543,7 +556,7 @@ impl Reader {
                 let Some(kind)=self.intent else{return;};
                 let Some(offer)=self.actions.offer.take().filter(|offer|offer.is_live()
                     && kind.matches(offer.intent(),&self.actions.draft)) else {
-                    self.action_failed(bp,ctx,"Review expired. Check the thread again."); return;
+                    self.action_failed(bp,ctx,"Review expired. Check the thread again.",true); return;
                 };
                 (f.app.client.try_confirm_home_friend_thread_action(&self.visit,&f.app.state,post,
                     self.origin.language,offer,move||wake.request_repaint()),kind,true)
@@ -561,7 +574,7 @@ impl Reader {
             _=>return,
         };
         if !sending {self.actions.set_return(choice);}
-        if pending.is_none() {self.action_failed(bp,ctx,"Could not verify the thread action.");return;}
+        if pending.is_none() {self.action_failed(bp,ctx,"Could not verify the thread action.",!sending);return;}
         self.intent=Some(intent);
         self.actions.pending=pending; self.actions.sending=sending;
         self.actions.feedback=None; self.actions.advance();
@@ -665,7 +678,7 @@ pub(super) fn page(
         if reader.actions.availability.0==Some(true)
             && HomeFriendThreadVisit::verified_home_family(&f.app.state)==Some(parked.family) {
             reader.actions.draft=parked.text;
-            reader.actions.cursor=parked.cursor;
+            reader.actions.cursor=parked.cursor.filter(|c| c.current(&reader.actions.draft));
             reader.actions.set_return(Choice::Edit);
             reader.actions.advance();
             reader.editor_scroll=Some(parked.scroll);
@@ -697,7 +710,7 @@ pub(super) fn page(
     let mut selection=None;
     let action_active=display && real_pass && reader.pending.is_none();
     let (height, action) = status_thread::draw_home_scoped_with_prefix(bp,ui,f,top,screen,revision,
-        stage,rows,display&&reader.cursor.is_some(),real_pass&&!reader.actions.engaged(),
+        stage,rows,display&&reader.cursor.is_some(),real_pass&&!reader.actions.busy(),
         |bp,ui,f,left,width,y,bounds|{
             if let Some(post)=source {
                 if display || reader.actions.feedback.is_some() {
@@ -935,5 +948,20 @@ mod tests {
         assert!(!can_append(&[comment(1), comment(2)], &[comment(1), comment(4)]));
         assert!(!can_append(&[comment(1)], &[comment(4), comment(4)]));
         assert!(!can_append(&[comment(1)], &[comment(0)]));
+    }
+
+    #[test]
+    fn w52_m28o_home_settled_draft_does_not_block_history_or_retry() {
+        let mut actions = Actions::default();
+        actions.draft = "settled home draft".into();
+        assert!(actions.engaged() && !actions.busy());
+        actions.cancel_transient(Some("Could not verify the thread action."));
+        assert_eq!(actions.draft, "settled home draft");
+        assert_eq!(actions.feedback, Some("Could not verify the thread action."));
+        assert!(!actions.busy());
+        actions.sending = true;
+        assert!(actions.busy());
+        actions.cancel();
+        assert!(!actions.engaged() && !actions.busy());
     }
 }
