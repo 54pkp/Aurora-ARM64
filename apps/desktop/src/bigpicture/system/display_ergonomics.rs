@@ -2043,6 +2043,60 @@ mod tests {
     }
 
     #[test]
+    fn w53_night_kelvin_and_tint_reset_merge_reopen_consistency() {
+        let base = NightModeConfig {
+            enabled: true,
+            use_schedule: true,
+            schedule: NightModeSchedule::from_hm(22, 0, 7, 0),
+            color_temp_kelvin: DEFAULT_COLOR_TEMP_KELVIN,
+            advanced: None,
+        };
+        let tint = NightTint::try_from([32, 82, -15]).unwrap();
+        let edited = NightModeConfig {
+            color_temp_kelvin: 4200,
+            advanced: Some(tint),
+            ..base
+        };
+        // Concurrent schedule update merges cleanly with kelvin + tint edit and preserves unknown keys.
+        let other = NightModeConfig {
+            schedule: base.schedule.with_start_hour(21),
+            ..base
+        };
+        let mut raw = serde_json::to_value(other).unwrap();
+        raw["future_night_field"] = serde_json::json!("keep");
+        let merged = merge_preference_fields(&base, &edited, &other, &mut raw).unwrap();
+        assert_eq!(merged.color_temp_kelvin, 4200);
+        assert_eq!(merged.clamped_kelvin(), 4200);
+        assert_eq!(merged.advanced, Some(tint));
+        assert_eq!(merged.schedule.start_minute(), 21 * 60);
+        assert_eq!(raw["future_night_field"], "keep");
+
+        // Stale kelvin edit against a newer disk value is rejected with WouldBlock.
+        let stale = NightModeConfig { color_temp_kelvin: 3000, ..base };
+        let mut race_raw = raw.clone();
+        let err = merge_preference_fields(&base, &stale, &merged, &mut race_raw).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // Reopen round-trip preserves exact kelvin/tint and HDR bypass guard without mutating config.
+        let reopened: NightModeConfig = serde_json::from_str(&serde_json::to_string(&merged).unwrap()).unwrap();
+        assert_eq!(reopened, merged);
+        assert_eq!(reopened.evaluate_with_output(23 * 60, false, true).status, NightModeStatus::BypassedForHdr);
+        assert_eq!(reopened.evaluate_with_output(23 * 60, false, false).status, NightModeStatus::Active);
+
+        // Resetting back to default kelvin + no advanced tint removes `advanced` cleanly on disk.
+        let reset = NightModeConfig {
+            color_temp_kelvin: DEFAULT_COLOR_TEMP_KELVIN,
+            advanced: None,
+            ..merged
+        };
+        let after_reset = merge_preference_fields(&merged, &reset, &merged, &mut raw).unwrap();
+        assert_eq!(after_reset.color_temp_kelvin, DEFAULT_COLOR_TEMP_KELVIN);
+        assert_eq!(after_reset.advanced, None);
+        assert!(raw.get("advanced").is_none());
+        assert_eq!(raw["future_night_field"], "keep");
+    }
+
+    #[test]
     fn power_sleep_policy_decision_matrix_ac_battery_activity_and_manual_drop() {
         let mut policy = PowerSleepPolicy {
             version: 1,
