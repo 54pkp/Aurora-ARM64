@@ -34985,10 +34985,10 @@ mod steam_skin_screens_tests {
         assert_eq!(first_in_second.disk.values.as_slice(), &[10.0, 8.0]);
         history.record(at(1100), (0, 5), false);
         let view = history.view(at(1100), false);
-        // A fresh receipt in the same second replaces the bucket; network and
-        // disk samples are bytes/sec, and no Link boundary was observed.
-        assert_eq!(view.net, [20.0, 0.0]);
-        assert_eq!(view.disk.values.as_slice(), &[10.0, 5.0]);
+        // The same second retains each axis's measured high; the live pair
+        // below is still the newest receipt, without any Link boundary.
+        assert_eq!(view.net, [20.0, 8.0]);
+        assert_eq!(view.disk.values.as_slice(), &[10.0, 8.0]);
         assert_eq!(view.disk.breaks.as_slice(), &[false, false]);
         assert_eq!(view.rates, Some((0, 5)));
         assert_eq!(view.peak, Some(20));
