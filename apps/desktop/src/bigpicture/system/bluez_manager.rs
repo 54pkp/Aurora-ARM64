@@ -217,6 +217,30 @@ fn ends_bt_device_scope(
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn ends_bt_forget_scope(expected: &BtDeviceWitness, adapter: &str,
+    event: BtDeviceScopeEvent<'_>, remove_acknowledged: bool) -> bool {
+    // Only our affirmative RemoveDevice reply can retire the selected object
+    // intentionally. A target removal in flight is ambiguous; fail closed.
+    if remove_acknowledged && matches!(&event,
+        BtDeviceScopeEvent::Removed { path, adapter: false, device: true }
+            if *path == expected.path.as_str()) {
+        return false;
+    }
+    ends_bt_device_scope(expected, adapter, event)
+}
+
+// An observed adapter's address and power are immutable authority for this
+// operation. A malformed changed value is different from an absent key.
+#[cfg(any(test, target_os = "linux"))]
+fn adapter_scope_changed(expected_address: &str, powered: Option<Option<bool>>,
+    address: Option<Option<&str>>, invalidated: &[String]) -> bool {
+    powered.is_some_and(|value| value != Some(true))
+        || address.is_some_and(|value| value.and_then(|mac| normalize_mac(mac).ok()).as_deref()
+            != Some(expected_address))
+        || invalidated.iter().any(|key| key == "Powered" || key == "Address")
+}
+
+#[cfg(any(test, target_os = "linux"))]
 async fn while_bt_device_scope<T>(
     loss: impl std::future::Future<Output = ()>,
     operation: impl std::future::Future<Output = T>,
@@ -244,6 +268,62 @@ mod w52_bound_device_state_tests {
             paired: true,
             connected,
         }
+    }
+
+    #[tokio::test]
+    async fn w53_bt_pair_connect_cancel_aborts_pending_connect_without_holding_job() {
+        use BtNativeFailure::*;
+        struct RpcDrop<'a>(&'a Cell<bool>);
+        impl Drop for RpcDrop<'_> { fn drop(&mut self) { self.0.set(true); } }
+        let selected = witness(false);
+        let session = BtPairSession::new(selected.mac.clone(), "Synthetic selected peer".into());
+        assert!(session.finish_pair());
+        let local_writer = tokio::sync::Mutex::new(());
+        let dropped = Cell::new(false);
+        let (sent, in_flight) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let _guard = local_writer.try_lock().expect("same local writer RAII pattern");
+            while_bt_device_scope(std::future::pending(), while_live_pair(Some(session.as_ref()), async {
+                let _drop = RpcDrop(&dropped);
+                sent.send(()).unwrap();
+                // A synthetic exact-bound Connect has sent its call; no reply.
+                std::future::pending::<Result<(), BtNativeFailure>>().await
+            })).await.expect("scope itself stayed live")
+        };
+        let cancel = async {
+            in_flight.await.unwrap();
+            assert!(local_writer.try_lock().is_err(), "writer remains held during Connect");
+            session.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(worker, cancel)
+        }).await.expect("cancel must wake blocked Connect, not wait for outer job timeout");
+        assert_eq!(result, Err(Cancelled));
+        assert!(dropped.get(), "pending local RPC wait dropped");
+        assert!(local_writer.try_lock().is_ok(), "caller RAII writer released immediately");
+        assert_eq!(session.accept_live_sample(Some(true), Instant::now()), Err(Cancelled),
+            "late remote success cannot revive retired local request");
+        assert!(!session.target_retired(), "user cancellation is not a fabricated target loss");
+        let pre = BtPairSession::new(selected.mac.clone(), "Pre-cancel fixture".into());
+        pre.cancel();
+        let never_polled = Cell::new(false);
+        assert_eq!(while_live_pair(Some(pre.as_ref()), async {
+            never_polled.set(true);
+            Ok::<(), BtNativeFailure>(())
+        }).await, Err(Cancelled));
+        assert!(!never_polled.get(), "cancel-before-subscribe must never poll Connect");
+        let raced = BtPairSession::new(selected.mac.clone(), "Reply race".into());
+        assert_eq!(while_live_pair(Some(raced.as_ref()), async {
+            // The RPC future itself becomes ready after terminal publication;
+            // the final live check must still reject this late success.
+            raced.cancel();
+            Ok(())
+        }).await, Err(Cancelled));
+        let expired = BtPairSession::new(selected.mac, "Abandoned view".into());
+        expired.locked().visible_at = Instant::now() - PAIR_VIEW_LEASE + Duration::from_millis(20);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), while_live_pair(
+            Some(expired.as_ref()), std::future::pending::<Result<(), BtNativeFailure>>(),
+        )).await.expect("unrenewed view lease must wake blocked Connect"), Err(TargetChanged));
     }
 
     #[test]
@@ -457,25 +537,47 @@ impl BtForgetObservation {
 async fn drive_bound_forget<O, OF, W, WF>(
     expected: &BtDeviceWitness,
     expires: Instant,
+    acknowledged: &AtomicBool,
     mut observe: O,
     remove: W,
-) -> Result<(), String>
+) -> Result<(), BtNativeFailure>
 where
     O: FnMut() -> OF,
-    OF: std::future::Future<Output = Result<BtForgetObservation, String>>,
+    OF: std::future::Future<Output = Result<BtForgetObservation, BtNativeFailure>>,
     W: FnOnce() -> WF,
-    WF: std::future::Future<Output = Result<(), String>>,
+    WF: std::future::Future<Output = Result<(), BtNativeFailure>>,
 {
     let before = observe().await?;
     if Instant::now() >= expires || !before.permits_remove(expected) {
-        return Err("Bluetooth forget target changed, expired or unavailable".into());
+        return Err(BtNativeFailure::TargetChanged);
     }
     remove().await?;
-    let after = observe().await.map_err(|_| "Bluetooth device removal could not be confirmed")?;
+    // Only this exact successful reply qualifies its subsequent removal event;
+    // no permission to issue a second write or act on a replacement.
+    acknowledged.store(true, AtomicOrdering::Release);
+    let after = observe().await?;
+    if after.owner != expected.owner || after.adapter != expected.adapter || !after.powered
+        || after.adapter_address.as_deref().is_some_and(|address| address != expected.adapter_address.as_str()) {
+        return Err(BtNativeFailure::TargetChanged);
+    }
     if !after.confirms_remove(expected) {
-        return Err("Bluetooth device removal could not be confirmed".into());
+        return Err(BtNativeFailure::Unconfirmed);
     }
     Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn drive_scoped_forget<O, OF, W, WF>(expected: &BtDeviceWitness, expires: Instant,
+    acknowledged: &AtomicBool, loss: impl std::future::Future<Output = ()>,
+    observe: O, remove: W) -> Result<(), BtNativeFailure>
+where
+    O: FnMut() -> OF,
+    OF: std::future::Future<Output = Result<BtForgetObservation, BtNativeFailure>>,
+    W: FnOnce() -> WF,
+    WF: std::future::Future<Output = Result<(), BtNativeFailure>>,
+{
+    while_bt_device_scope(loss, drive_bound_forget(expected, expires, acknowledged, observe, remove))
+        .await.ok_or(BtNativeFailure::TargetChanged)?
 }
 
 #[cfg(test)]
@@ -509,6 +611,133 @@ mod w41_bound_forget_tests {
     }
 
     #[tokio::test]
+    async fn w53_bt_bound_forget_scope_loss_aborts_inflight_remove_and_scan_detects_address_swap() {
+        use BtNativeFailure::*;
+        use BtDeviceScopeEvent::*;
+        struct RpcDrop<'a>(&'a Cell<bool>);
+        impl Drop for RpcDrop<'_> { fn drop(&mut self) { self.0.set(true); } }
+        let expected = device();
+        let adapter = "/org/bluez/hci0";
+        // Distinct lifecycle observations use the same classifier and scoped
+        // drive as the production signal watcher; no actual D-Bus connection.
+        for kind in 0..5 {
+            let acknowledged = AtomicBool::new(false);
+            let dispatched = Cell::new(0);
+            let reads = Cell::new(0);
+            let dropped = Cell::new(false);
+            let (sent, in_flight) = tokio::sync::oneshot::channel();
+            let loss = async {
+                in_flight.await.unwrap();
+                assert!(!acknowledged.load(AtomicOrdering::Acquire));
+                let event = match kind {
+                    0 => Removed { path: adapter, adapter: true, device: false },
+                    1 => Removed { path: &expected.path, adapter: false, device: true },
+                    2 => OwnerChanged { service: "org.bluez", current: ":1.8" },
+                    3 => {
+                        assert!(adapter_scope_changed(&expected.adapter_address, None,
+                            Some(Some("02:00:00:00:00:99")), &[]));
+                        AdapterPowerUnavailable
+                    }
+                    _ => {
+                        assert!(adapter_scope_changed(&expected.adapter_address, None, None,
+                            &["Address".into()]));
+                        AdapterPowerUnavailable
+                    }
+                };
+                assert!(ends_bt_forget_scope(&expected, adapter, event,
+                    acknowledged.load(AtomicOrdering::Acquire)));
+            };
+            let result = tokio::time::timeout(Duration::from_secs(1), drive_scoped_forget(
+                &expected, Instant::now() + Duration::from_secs(2), &acknowledged, loss,
+                || { reads.set(reads.get()+1); ready(Ok(sample(&expected, true))) },
+                || async {
+                    dispatched.set(dispatched.get()+1);
+                    let _drop = RpcDrop(&dropped);
+                    sent.send(()).unwrap();
+                    std::future::pending::<Result<(), BtNativeFailure>>().await
+                },
+            )).await.expect("scope loss must wake the pending RemoveDevice");
+            assert_eq!(result, Err(TargetChanged));
+            assert_eq!((reads.get(), dispatched.get()), (1,1), "no retry or false readback after loss");
+            assert!(dropped.get());
+            assert!(!acknowledged.load(AtomicOrdering::Acquire));
+        }
+        // A normal affirmative reply followed by complete absence is the
+        // sole success. If the intended Device1 removal is then observed it
+        // is not confused with an adapter/owner/address loss.
+        let ack = AtomicBool::new(false);
+        let reads = Cell::new(0);
+        assert_eq!(drive_scoped_forget(&expected, Instant::now()+Duration::from_secs(2), &ack,
+            std::future::pending(), || {
+                let before = reads.get() == 0;
+                reads.set(reads.get()+1);
+                assert_eq!(ack.load(AtomicOrdering::Acquire), !before);
+                ready(Ok(sample(&expected, before)))
+            }, || ready(Ok(()))).await, Ok(()));
+        assert!(!ends_bt_forget_scope(&expected, adapter,
+            Removed { path: &expected.path, adapter: false, device: true }, true));
+        assert!(ends_bt_forget_scope(&expected, adapter,
+            Removed { path: adapter, adapter: true, device: false }, true));
+        assert!(ends_bt_forget_scope(&expected, adapter,
+            OwnerChanged { service: "org.bluez", current: ":1.8" }, true));
+        assert!(ends_bt_forget_scope(&expected, adapter, AdapterPowerUnavailable, true));
+        let typed_ack = AtomicBool::new(false);
+        assert_eq!(drive_scoped_forget(&expected, Instant::now()+Duration::from_secs(2), &typed_ack,
+            std::future::pending(), || ready(Ok(sample(&expected,true))),
+            || ready(Err(PermissionDenied))).await, Err(PermissionDenied));
+        assert!(!typed_ack.load(AtomicOrdering::Acquire));
+        let after_ack = AtomicBool::new(false);
+        let reads = Cell::new(0);
+        assert_eq!(drive_scoped_forget(&expected, Instant::now()+Duration::from_secs(2), &after_ack,
+            std::future::pending(), || {
+                let n = reads.get(); reads.set(n+1);
+                ready(if n == 0 { Ok(sample(&expected,true)) } else { Err(DaemonNotRunning) })
+            }, || ready(Ok(()))).await, Err(DaemonNotRunning));
+        assert!(after_ack.load(AtomicOrdering::Acquire));
+        assert_eq!(reads.get(), 2, "successful write without same-scope readback is not success");
+
+        // Same exact normalized address is harmless; unknown/changed values
+        // and invalidated properties end the scan. Test both preflight and
+        // an actually started synthetic discovery's scoped select.
+        let address = "02:AA:00:00:00:01";
+        assert!(!adapter_scope_changed(address, Some(Some(true)), Some(Some("02:aa:00:00:00:01")), &[]));
+        assert!(!adapter_scope_changed(address, None, None, &["Discovering".into()]));
+        for (power, changed_address, invalid) in [
+            (None, Some(Some("02:AA:00:00:00:99")), vec![]),
+            (None, Some(None), vec![]),
+            (None, Some(Some("invalid")), vec![]),
+            (None, None, vec!["Address".into()]),
+            (Some(Some(false)), None, vec![]),
+            (Some(None), None, vec![]),
+            (None, None, vec!["Powered".into()]),
+        ] {
+            assert!(adapter_scope_changed(address, power, changed_address, &invalid));
+        }
+        let scan = BluetoothScanSession::new(Duration::from_secs(10));
+        let request = scan.0.as_ref();
+        let binding = DiscoveryBinding { generation: request.generation, adapter: adapter.into(),
+            adapter_address: address.into(), owner: ":1.7".into(), connection: ":1.99".into() };
+        assert!(request.bind(binding.clone()));
+        let mut replacement = binding.clone();
+        replacement.adapter_address = "02:AA:00:00:00:99".into();
+        assert!(!request.can_start(&replacement));
+        let (sent, started) = tokio::sync::oneshot::channel();
+        let stopping = AtomicBool::new(false);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), drive_scoped_discovery(
+            request, &binding, async {
+                started.await.unwrap();
+                assert!(adapter_scope_changed(&binding.adapter_address, None,
+                    Some(Some(replacement.adapter_address.as_str())), &[]));
+            }, async { sent.send(()).unwrap(); true },
+            async { stopping.store(true,AtomicOrdering::Release); true }, || {},
+        )).await.expect("adapter address swap must wake scan immediately");
+        assert_eq!(outcome, DiscoveryOutcome::AdapterChanged);
+        assert!(!stopping.load(AtomicOrdering::Acquire), "never send Stop to replacement");
+        request.finish(outcome);
+        assert_eq!(request.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::AdapterChanged));
+    }
+
+    #[tokio::test]
     async fn w41_forget_foreign_reused_or_stale_target_never_sends_remove() {
         let expected = device();
         let mut wrong_owner = sample(&expected, true);
@@ -531,15 +760,15 @@ mod w41_bound_forget_tests {
         for first in [wrong_owner, wrong_adapter, wrong_path, reused_mac, different_state,
             unpaired, duplicate, incomplete, sample(&expected, false)] {
             let mut before = Some(first);
-            assert!(drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2),
+            assert!(drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2), &AtomicBool::new(false),
                 || ready(Ok(before.take().expect("preflight only"))),
-                || -> std::future::Ready<Result<(), String>> { panic!("uncertain target must not send RemoveDevice") },
+                || -> std::future::Ready<Result<(), BtNativeFailure>> { panic!("uncertain target must not send RemoveDevice") },
             ).await.is_err());
         }
         let mut before = Some(sample(&expected, true));
-        assert!(drive_bound_forget(&expected, Instant::now(),
+        assert!(drive_bound_forget(&expected, Instant::now(), &AtomicBool::new(false),
             || ready(Ok(before.take().expect("preflight only"))),
-            || -> std::future::Ready<Result<(), String>> { panic!("expired target must not send RemoveDevice") },
+            || -> std::future::Ready<Result<(), BtNativeFailure>> { panic!("expired target must not send RemoveDevice") },
         ).await.is_err());
     }
 
@@ -568,20 +797,20 @@ mod w41_bound_forget_tests {
             (Ok(path_without_interface), true, false, 2),
             (Ok(powered_off), true, false, 2),
             (Ok(stale_mapped_mac), true, false, 2),
-            (Err("synthetic inventory error".into()), true, false, 2),
+            (Err(BtNativeFailure::PermissionDenied), true, false, 2),
         ] {
             let mut before = Some(sample(&expected, true));
             let mut after = Some(after);
             let reads = Cell::new(0);
             let writes = Cell::new(0);
-            let result = drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2),
+            let result = drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2), &AtomicBool::new(false),
                 || {
                     reads.set(reads.get() + 1);
                     ready(before.take().map(Ok).unwrap_or_else(|| after.take().expect("no retry")))
                 },
                 || {
                     writes.set(writes.get() + 1);
-                    ready(if write_ok { Ok(()) } else { Err("synthetic write rejection".into()) })
+                    ready(if write_ok { Ok(()) } else { Err(BtNativeFailure::Rejected) })
                 },
             ).await;
             assert_eq!(result.is_ok(), success);
@@ -1395,6 +1624,9 @@ struct PairState {
     saw_connection: bool,
     target_retired: bool,
     terminal: Option<BtNativeFailure>,
+    // Sticky even if the user cancels before the worker subscribes. Every
+    // terminal transition is published while holding the same PairState lock.
+    terminal_wake: tokio::sync::watch::Sender<bool>,
     visible_at: Instant,
     phase: PairPhase,
     entry: Option<PairEntry>,
@@ -1425,6 +1657,7 @@ impl PairState {
         self.entry = None;
         self.keyboard_prompt_id = None;
         if let Some((_, Some(tx))) = self.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
+        self.terminal_wake.send_replace(true);
     }
 }
 
@@ -1450,6 +1683,7 @@ impl BtPairSession {
             mac, device_name,
             state: std::sync::Mutex::new(PairState {
                 active: true, saw_connection: false, target_retired: false, terminal: None,
+                terminal_wake: tokio::sync::watch::channel(false).0,
                 visible_at: Instant::now(), phase: PairPhase::Ready, entry: None,
                 keyboard_prompt_id: None, pending: None,
             }),
@@ -1588,11 +1822,9 @@ impl BtPairSession {
         let (_, tx) = s.pending.take().expect("checked above under lock");
         s.entry = None;
         if matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel) {
-            s.terminal.get_or_insert(reason.unwrap_or(if matches!(choice, BtPairDecision::Reject) {
+            s.cancel_with(reason.unwrap_or(if matches!(choice, BtPairDecision::Reject) {
                 BtNativeFailure::Rejected
             } else { BtNativeFailure::Cancelled }));
-            s.active = false;
-            s.keyboard_prompt_id = None;
         }
         if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel_with(BtNativeFailure::Failed); return false; }
         true
@@ -1678,6 +1910,48 @@ impl BtPairSession {
     }
     fn fail_with(&self, reason: BtNativeFailure) { self.locked().cancel_with(reason); }
     pub(crate) fn cancel(&self) { self.fail_with(BtNativeFailure::Cancelled); }
+
+    #[cfg(any(test, target_os = "linux"))]
+    async fn wait_terminal(&self) -> BtNativeFailure {
+        let mut wake = self.locked().terminal_wake.subscribe();
+        loop {
+            let deadline = {
+                let mut state = self.locked();
+                Self::expire(&mut state, Instant::now());
+                if !state.active {
+                    return state.terminal.unwrap_or(BtNativeFailure::Cancelled);
+                }
+                // UI renewal can move this deadline; recheck under the lock
+                // at the old deadline. Never renew it from the worker.
+                let mut deadline = state.visible_at + PAIR_VIEW_LEASE;
+                if let Some((prompt, _)) = &state.pending {
+                    deadline = deadline.min(prompt.requested_at + PAIR_PROMPT_TIMEOUT);
+                }
+                deadline
+            };
+            tokio::select! {
+                biased;
+                _ = wake.changed() => {},
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+            }
+        }
+    }
+}
+
+// The operation may be an outstanding Connect RPC or its exact readback.
+// Cancel drops that wait immediately; it is not authority to send Disconnect.
+#[cfg(any(test, target_os = "linux"))]
+async fn while_live_pair<T>(pair: Option<&BtPairSession>,
+    operation: impl std::future::Future<Output = Result<T, BtNativeFailure>>) -> Result<T, BtNativeFailure> {
+    let Some(session) = pair else { return operation.await; };
+    tokio::select! {
+        biased;
+        reason = session.wait_terminal() => Err(reason),
+        result = operation => {
+            session.accept_live_sample(None, Instant::now())?;
+            result
+        }
+    }
 }
 
 /// Cancellation belongs to this outstanding Pair, not just to its Device1 path.
@@ -1778,6 +2052,7 @@ pub(crate) enum DiscoveryStatus {
 struct DiscoveryBinding {
     generation: u64,
     adapter: String,
+    adapter_address: String,
     owner: String,
     connection: String,
 }
@@ -1826,6 +2101,7 @@ impl BluetoothDiscovery {
         let mut state = self.locked();
         if binding.generation != self.generation
             || binding.adapter != "/org/bluez/hci0"
+            || normalize_mac(&binding.adapter_address).ok().as_deref() != Some(binding.adapter_address.as_str())
             || binding.owner.is_empty()
             || binding.connection.is_empty()
             || state.status != DiscoveryStatus::Starting
@@ -2012,6 +2288,23 @@ async fn drive_discovery(
     match tokio::time::timeout_at(tokio::time::Instant::from_std(close_by), stop).await {
         Ok(true) => outcome,
         _ => DiscoveryOutcome::StopUnconfirmed,
+    }
+}
+
+// Scope loss, unlike a user Stop, cannot authorize a command on a possibly
+// replaced adapter. The owning private D-Bus sender is released by the caller.
+#[cfg(any(test, target_os = "linux"))]
+async fn drive_scoped_discovery(request: &BluetoothDiscovery, binding: &DiscoveryBinding,
+    scope_lost: impl std::future::Future<Output = ()> + Send,
+    start: impl std::future::Future<Output = bool> + Send,
+    stop: impl std::future::Future<Output = bool> + Send,
+    changed: impl Fn() + Send) -> DiscoveryOutcome {
+    let overall = tokio::time::Instant::from_std(request.total_deadline());
+    tokio::select! {
+        biased;
+        _ = scope_lost => DiscoveryOutcome::AdapterChanged,
+        _ = tokio::time::sleep_until(overall) => DiscoveryOutcome::TimedOut,
+        result = drive_discovery(request, binding, start, stop, changed) => result,
     }
 }
 
@@ -2409,6 +2702,15 @@ pub(crate) mod native {
         }
 
         async fn lost(&mut self, expected: &BtDeviceWitness) {
+            self.lost_with_forget_ack(expected, None).await;
+        }
+
+        async fn lost_forget(&mut self, expected: &BtDeviceWitness, acknowledged: &AtomicBool) {
+            self.lost_with_forget_ack(expected, Some(acknowledged)).await;
+        }
+
+        async fn lost_with_forget_ack(&mut self, expected: &BtDeviceWitness,
+            acknowledged: Option<&AtomicBool>) {
             use futures_util::StreamExt;
 
             loop {
@@ -2416,23 +2718,21 @@ pub(crate) mod native {
                 let gone = tokio::select! {
                     msg = self.removed.next() => {
                         match msg.and_then(|msg| msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>().ok()) {
-                            Some((path, interfaces)) => ends_bt_device_scope(expected, &self.adapter, Removed {
+                            Some((path, interfaces)) => ends_bt_forget_scope(expected, &self.adapter, Removed {
                                 path: path.as_str(),
                                 adapter: interfaces.iter().any(|name| name == ADAPTER),
                                 device: interfaces.iter().any(|name| name == DEVICE),
-                            }),
+                            }, acknowledged.is_some_and(|ack| ack.load(AtomicOrdering::Acquire))),
                             None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
                         }
                     }
                     msg = self.power.next() => {
                         match msg.and_then(|msg| msg.body().deserialize::<(String, Properties, Vec<String>)>().ok()) {
                             Some((interface, changed, invalidated)) => interface == ADAPTER
-                                && (changed.get("Powered").is_some_and(|v| bool::try_from(v).ok() != Some(true))
-                                    || invalidated.iter().any(|name| name == "Powered")
-                                    || changed.get("Address").is_some_and(|v|
-                                        <&str>::try_from(v).ok().and_then(|mac| normalize_mac(mac).ok()).as_deref()
-                                            != Some(expected.adapter_address.as_str()))
-                                    || invalidated.iter().any(|name| name == "Address"))
+                                && adapter_scope_changed(&expected.adapter_address,
+                                    changed.get("Powered").map(|v| bool::try_from(v).ok()),
+                                    changed.get("Address").map(|v| <&str>::try_from(v).ok()),
+                                    &invalidated)
                                 && ends_bt_device_scope(expected, &self.adapter, AdapterPowerUnavailable),
                             None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
                         }
@@ -2613,7 +2913,7 @@ pub(crate) mod native {
         } else {
             DeviceScopeMonitor::arm(bus, name, expected).await?
         };
-        while_bt_device_scope(scope.lost(expected), async {
+        while_bt_device_scope(scope.lost(expected), while_live_pair(pair, async {
             // Pairing may have established the connection already; confirm the
             // exact returned object once more rather than issue a redundant write.
             if cmd.args[0] == "connect" && expected.paired && expected.connected {
@@ -2634,7 +2934,7 @@ pub(crate) mod native {
             confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
                 || require_live_action_target(bus, name, expected, false, pair)).await?;
             Ok(())
-        }).await.ok_or_else(|| {
+        })).await.ok_or_else(|| {
             if let Some(session) = pair {
                 session.retire_target();
                 session.failure().unwrap_or(BtNativeFailure::TargetChanged)
@@ -2646,17 +2946,23 @@ pub(crate) mod native {
     /// command can never reconstruct or redirect the selected object.
     pub(crate) async fn bound_forget(
         bus: &Connection, name: &str, expected: &BtDeviceWitness, expires: Instant,
-    ) -> Result<(), String> {
-        let adapter = hci_path(name)?;
-        let target = OwnedObjectPath::try_from(expected.path.as_str()).map_err(|e| e.to_string())?;
-        drive_bound_forget(expected, expires,
+    ) -> Result<(), BtNativeFailure> {
+        let adapter = hci_path(name).map_err(|_| BtNativeFailure::TargetChanged)?;
+        let target = OwnedObjectPath::try_from(expected.path.as_str()).map_err(|_| BtNativeFailure::TargetChanged)?;
+        // Subscribe before preflight so a buffered loss cannot be hidden by
+        // a later superficially identical inventory. After a successful RPC
+        // only expected selected Device1 removal is non-terminal.
+        let mut scope = DeviceScopeMonitor::arm(bus, name, expected).await?;
+        let acknowledged = AtomicBool::new(false);
+        drive_scoped_forget(expected, expires, &acknowledged,
+            scope.lost_forget(expected, &acknowledged),
             || async move {
-                let (_, _, readback) = observe_inventory(bus, name, Some(expected)).await.map_err(|e| e.to_string())?;
+                let (_, _, readback) = observe_inventory(bus, name, Some(expected)).await?;
                 Ok(readback)
             },
             || async move {
                 bus.call_method(Some(expected.owner.as_str()), adapter.as_str(), Some(ADAPTER),
-                    "RemoveDevice", &(target,)).await.map_err(|e| e.to_string())?;
+                    "RemoveDevice", &(target,)).await.map_err(|e| native_failure(&e))?;
                 Ok(())
             },
         ).await
@@ -2720,10 +3026,18 @@ pub(crate) mod native {
                 .await.map_err(|_| ())?;
             let owners = dbus.receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)])
                 .await.map_err(|_| ())?;
+            let reply = bus.call_method(Some(owner.as_str()), adapter.as_str(), Some(PROPS),
+                "GetAll", &(ADAPTER,)).await.map_err(|_| ())?;
+            let values: Properties = reply.body().deserialize().map_err(|_| ())?;
+            if values.get("Powered").and_then(|v| bool::try_from(v).ok()) != Some(true) {
+                return Err(());
+            }
+            let adapter_address = values.get("Address").and_then(|v| <&str>::try_from(v).ok())
+                .and_then(|mac| normalize_mac(mac).ok()).ok_or(())?;
             if bluez_owner(&bus).await? != owner { return Err(()); }
-            Ok((bus, owner, removed, power, owners))
+            Ok((bus, owner, adapter_address, removed, power, owners))
         }).await;
-        let (bus, owner, mut removed, mut power, mut owners) = match setup {
+        let (bus, owner, adapter_address, mut removed, mut power, mut owners) = match setup {
             Ok(Ok(bound)) => bound,
             Ok(Err(())) => return DiscoveryOutcome::Unavailable,
             Err(_) => return DiscoveryOutcome::StartTimedOut,
@@ -2732,6 +3046,7 @@ pub(crate) mod native {
         let binding = DiscoveryBinding {
             generation: request.generation,
             adapter: adapter.clone(),
+            adapter_address,
             owner: owner.as_str().to_owned(),
             connection: connection.as_str().to_owned(),
         };
@@ -2741,19 +3056,21 @@ pub(crate) mod native {
                 tokio::select! {
                     msg = removed.next() => {
                         let Some(msg) = msg else { break };
-                        let Ok((path, interfaces)) = msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>() else { continue };
+                        let Ok((path, interfaces)) = msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>() else { break };
                         if binding.adapter_removed(path.as_str(), interfaces.iter().any(|i| i == ADAPTER)) { break; }
                     }
                     msg = power.next() => {
                         let Some(msg) = msg else { break };
-                        let Ok((interface, changed, invalidated)) = msg.body().deserialize::<(String, Properties, Vec<String>)>() else { continue };
-                        if interface == ADAPTER && (changed.get("Powered").is_some_and(|v| bool::try_from(v).ok() != Some(true))
-                            || invalidated.iter().any(|i| i == "Powered"))
+                        let Ok((interface, changed, invalidated)) = msg.body().deserialize::<(String, Properties, Vec<String>)>() else { break };
+                        if interface == ADAPTER && adapter_scope_changed(&binding.adapter_address,
+                            changed.get("Powered").map(|v| bool::try_from(v).ok()),
+                            changed.get("Address").map(|v| <&str>::try_from(v).ok()),
+                            &invalidated)
                         { break; }
                     }
                     msg = owners.next() => {
                         let Some(msg) = msg else { break };
-                        let Ok((service, _, current)) = msg.body().deserialize::<(String, String, String)>() else { continue };
+                        let Ok((service, _, current)) = msg.body().deserialize::<(String, String, String)>() else { break };
                         if binding.owner_replaced(&service, &current) { break; }
                     }
                 }
@@ -2770,12 +3087,7 @@ pub(crate) mod native {
         // A vanished adapter/daemon is no longer our target. Drop the old
         // private sender rather than calling Stop on a replacement adapter.
         let overall = tokio::time::Instant::from_std(request.total_deadline());
-        let outcome = tokio::select! {
-            biased;
-            _ = scope_lost => DiscoveryOutcome::AdapterChanged,
-            _ = tokio::time::sleep_until(overall) => DiscoveryOutcome::TimedOut,
-            result = drive_discovery(request, &binding, start, stop, changed) => result,
-        };
+        let outcome = drive_scoped_discovery(request, &binding, scope_lost, start, stop, changed).await;
         // Close the dedicated connection explicitly when possible (including
         // after an unconfirmed Stop); dropping it is the bounded fallback.
         let _ = tokio::time::timeout_at(overall, bus.close()).await;
@@ -3180,6 +3492,7 @@ mod w22_bluetooth_discovery_tests {
         DiscoveryBinding {
             generation: request.generation,
             adapter: "/org/bluez/hci0".into(),
+            adapter_address: "02:00:00:00:00:01".into(),
             owner: ":1.100".into(),
             connection: connection.into(),
         }
