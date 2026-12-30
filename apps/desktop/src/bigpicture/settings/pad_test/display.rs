@@ -398,6 +398,77 @@ impl Canvas<'_> {
         }
     }
 
+    // Only the ordinary button test uses a larger name slot. Keep metadata
+    // at its measured width and the existing calibration tabs/drawing intact.
+    // An unusually long hardware caption gets readable pages, not unreadable
+    // microscopic glyphs or an ellipsis; no extra gamepad gesture is required.
+    fn button_test_device_header(&self, ui: &Ui, pad: &Device) {
+        let (name, meta) = device_subtitle(pad);
+        let left = 44.0;
+        let width = 840.0;
+        let font = w::font_semibold(19.0 * self.text_scale);
+        let meta_w = if meta.is_empty() { 0.0 } else {
+            (paint::text_width(self.p, &meta, font.clone()) / self.s + 4.0).min(width * 0.55)
+        };
+        let name_w = width - meta_w - if meta_w > 0.0 { 20.0 } else { 0.0 };
+        if name.is_empty() || paint::text_width(self.p, &name, font) <= (name_w - 2.0) * self.s {
+            self.device_header(pad, false);
+            return;
+        }
+        let rect = Rect::from_min_size(self.point(left, 66.0), vec2(name_w, 47.0) * self.s);
+        let color = self.text_dim_color();
+        let shape = |text: &str, size: f32| {
+            let mut job = egui::text::LayoutJob::simple(
+                text.to_owned(), w::font_semibold(size * self.text_scale), color, rect.width());
+            job.wrap.break_anywhere = true;
+            self.p.layout_job(job)
+        };
+        let mut font_size = 19.0;
+        let mut galley = shape(&name, font_size);
+        for size in [16.0, 14.0] {
+            if galley.size().y <= rect.height() { break; }
+            font_size = size;
+            galley = shape(&name, font_size);
+        }
+        let mut page = None;
+        if galley.size().y > rect.height() {
+            // Row text comes from the actual full shaping, not a byte count.
+            // One or two measured rows per page with a stable readable font.
+            let lines: Vec<_> = galley.rows.iter().map(|row| row.text()).collect();
+            let max_height = galley.rows.iter().map(|row| row.rect().height()).fold(0.0_f32, f32::max);
+            let per_page = ((rect.height() / max_height.max(1.0)).floor() as usize).clamp(1, 2);
+            let count = lines.len().div_ceil(per_page).max(1);
+            let stamp = self.touch_scope.with(("button-device-name", &name,
+                rect.width().to_bits(), rect.height().to_bits()));
+            let now = ui.input(|i| if i.time.is_finite() { i.time } else { 0.0 });
+            let start = ui.ctx().data_mut(|data| {
+                let start = data.get_temp::<f64>(stamp).unwrap_or(now);
+                data.insert_temp(stamp, start);
+                start
+            });
+            let elapsed = (now - start).max(0.0);
+            let index = (elapsed / 4.0).floor() as usize % count;
+            let shown = lines[index * per_page..(index * per_page + per_page).min(lines.len())].join("\n");
+            galley = shape(&shown, font_size);
+            page = Some(format!("{}/{}", index + 1, count));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((4.0 - elapsed % 4.0).max(0.05)));
+        }
+        let painter = self.p.with_clip_rect(rect);
+        let actual = galley.job.text.clone();
+        paint::line_galley(&painter, egui::pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER,
+            &actual, galley, color);
+        // Full sanitized caption is also exposed immediately to pointer/focus
+        // help without making the name a test button or a new navigation action.
+        ui.interact(rect, self.touch_scope.with("button-device-caption"), egui::Sense::hover())
+            .on_hover_text(name.clone());
+        if meta_w > 0.0 {
+            self.text(left + name_w + 20.0, 88.0, meta_w, Align2::LEFT_CENTER, &meta, color, 19.0);
+            if let Some(page) = page {
+                self.text(left + name_w + 20.0, 106.0, meta_w, Align2::LEFT_CENTER, &page, color, 13.0);
+            }
+        }
+    }
+
     fn motion_title(&self, y: f32, label: &str, color: Color32) {
         // The three readings have their own fixed columns, never width traded
         // against or covered by a localized measurement title.
@@ -837,6 +908,10 @@ fn draw(
         touch_scope: Id::new((
             pad.id.as_str(), pad.name.as_str(), pad.backend, pad.vendor, pad.product,
             view.bound.as_ref().map(|device| std::sync::Arc::as_ptr(device) as usize),
+            // Reused native IDs or Arc allocation addresses cannot carry an
+            // earlier touch-down into a fresh root-test visit or stale sample.
+            view.button_test_root().then_some((view.button_visit, view.generation,
+                view.button_input_revision, view.disconnected, view.live.is_some())),
             detail.map(|(section, _, _, _)| section as u8), swap,
         )),
     };
@@ -846,7 +921,14 @@ fn draw(
     d.p.rect_filled(screen, 0, d.bg_color());
     d.label_box(d.box_at(374.0, 43.0, 660.0, 56.0), Align2::LEFT_CENTER,
         t!("Controller input test"), text_col, 34.0);
-    d.device_header(displayed_device(pad, view), detail.is_some());
+    if view.button_test_root() {
+        // The selected/bound caption remains truthful during a sample lapse;
+        // the central waiting/disconnected state never lights old keys.
+        let selected = view.bound.as_deref().filter(|_| !view.disconnected).unwrap_or(pad);
+        d.button_test_device_header(ui, selected);
+    } else {
+        d.device_header(displayed_device(pad, view), detail.is_some());
+    }
     let picked = detail.and_then(|(section, _, capable, enabled)|
         d.detail_tabs(ui, section, !leaving && enabled, capable));
     let mut calibrate_clicked = false;
@@ -1323,6 +1405,33 @@ mod tests {
         current.name = "\u{202e}Twin\tPad".into();
         assert_eq!(device_subtitle(&current).0, "Twin Pad");
         assert_eq!(current.id, "new-fixture");
+    }
+
+    #[test]
+    fn w52_root_button_test_long_caption_wraps_without_eliding_at_150_percent() {
+        let pad = Device { id: "fixture-long-root".into(),
+            name: "Precision wireless controller for accessible play and handheld testing across environments".into(),
+            backend: "SDL3", vendor: 0x045e, product: 0x028e, has_gyro: false };
+        let ctx = test_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / 1.5, 720.0 / 1.5));
+        let view = View { host: Some(super::super::TestOrigin::ExistingRoot),
+            bound: Some(std::sync::Arc::new(pad.clone())), live: Some(LiveInput::default()),
+            ..View::default() };
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            draw_with_gyro(ui, &Theme::default(), 1.5, &pad, &view, PadCalibration::default(), false, false, None);
+        });
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some((shape.clip_rect, t)), _ => None,
+        }).collect::<Vec<_>>();
+        let text_rect = |t: &egui::epaint::TextShape| {
+            Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.size())
+        };
+        let (clip, caption) = texts.iter().find(|(_, t)| t.galley.job.text == pad.name).unwrap();
+        let (_, identity) = texts.iter().find(|(_, t)| t.galley.job.text == "SDL3  ·  045E:028E").unwrap();
+        assert!(!caption.galley.elided && !identity.galley.elided);
+        assert!(clip.expand(1.0).contains_rect(text_rect(caption)));
+        assert!(text_rect(caption).right() < text_rect(identity).left());
     }
 
     #[test]
